@@ -1,10 +1,12 @@
 #include "galactic/fleet_stacks.hpp"
 #include "galactic/fleet_member_placement.hpp"
+#include "galactic/transit_marker_pick.hpp"
 
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <optional>
 #include <map>
 #include <limits>
 #include <string>
@@ -37,6 +39,27 @@ std::vector<const ObservedFleet*> view(const std::vector<ObservedFleet>& cards) 
 }
 
 int case_galactic_fleet_stacks_tests() {
+    {
+        // #10304: the transit marker pick. Camera at the origin looking down -Z; the viewport centre is the straight-ahead point.
+        TransitPickCamera camera;
+        camera.eye = {0, 0, 0}; camera.forward = {0, 0, -1}; camera.right = {1, 0, 0}; camera.up = {0, 1, 0};
+        camera.tangent = 0.5F; camera.width = 1000; camera.height = 500; camera.near_plane = 1;
+        const std::vector<TransitPickMarker> markers{{7, {0, 0, -100}}, {3, {50, 0, -100}}, {9, {0, 0, 100}}};
+        // depth 100: scale = 500 / (2 * 100 * 0.5) = 5 px per unit, so fleet 3 sits 250 px right of the centre.
+        assert(pick_transit_marker(markers, camera, 500, 250, 24) == std::optional<std::uint64_t>{7});
+        assert(pick_transit_marker(markers, camera, 740, 250, 24) == std::optional<std::uint64_t>{3});
+        assert(!pick_transit_marker(markers, camera, 600, 250, 24));       // between the two, outside both radii
+        assert(!pick_transit_marker(markers, camera, 500, 300, 24));       // 50 px below the marker
+        assert(pick_transit_marker(markers, camera, 500, 270, 24) == std::optional<std::uint64_t>{7}); // 20 px below still hits
+        // a marker behind the camera is never picked, even where its mirror projection would land.
+        assert(!pick_transit_marker(std::vector<TransitPickMarker>{{9, {0, 0, 100}}}, camera, 500, 250, 24));
+        // equal distance: the lower fleet id wins whatever the order.
+        const std::vector<TransitPickMarker> twins{{8, {0, 0, -100}}, {2, {0, 0, -100}}};
+        assert(pick_transit_marker(twins, camera, 500, 250, 24) == std::optional<std::uint64_t>{2});
+        assert(!pick_transit_marker({}, camera, 500, 250, 24));
+        camera.tangent = 0;
+        assert(!pick_transit_marker(markers, camera, 500, 250, 24));
+    }
     {
         // GHUD-S97: whole/Ctrl stacks vacate; an ordinary member retains the
         // remainder only when the authored component requests ghost art.

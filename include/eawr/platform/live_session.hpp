@@ -96,6 +96,14 @@ struct LivePresentationCall {
     std::vector<std::string> arguments;
 };
 
+// The script calls the battle's audio takes, in one queue so a play followed by a stop stays in that order
+// (docs/behaviour/object-presentation-calls.md): the object sound calls, music, speech, volume and the voice switches.
+[[nodiscard]] inline bool is_script_audio_call(const std::string_view name) {
+    return name == "Play_SFX_Event" || name == "Stop_SFX_Event" || name == "Play_Music" || name == "Stop_All_Music"
+        || name == "Resume_Mode_Based_Music" || name == "Stop_All_Speech" || name == "Master_Volume_Restore"
+        || name == "Allow_Localized_SFX" || name == "Weather_Audio_Pause" || name.starts_with("SFXManager.Allow_");
+}
+
 // One order for the session's command queue (scripted and debug orders; a local player's input
 // arrives through Options::command_source instead). The issuer is the commanding player; the
 // units are nonzero and strictly increasing. Without `tick` the order is stamped with the next
@@ -136,9 +144,31 @@ struct LiveLandMemberMotion {
     // so the view reads each member's squad from the motion frame instead of a start-time list.
     sim::EntityId squad_object{};
 };
+// LC-51, LR5-05..18. Owner status, never a render instance. Waiting is hidden.
+// The session-wide sequence would disclose other players' arrivals. Leave it and
+// the passenger identities out of the presentation copy.
+struct LiveLandLanding {
+    enum class Phase : std::uint8_t { waiting = 0, landing = 1, unloading = 2, departing = 3 };
+    sim::tactical::PlayerId owner{};
+    sim::tactical::TypeId company{};
+    sim::math::Vec2 point{};
+    sim::math::Fixed yaw{}, transport_z{};
+    std::uint64_t created_frame{};
+    Phase phase{};
+    std::uint64_t phase_frame{}, hold_until{};
+    std::uint32_t phase_length{}, groups_done{};
+};
+struct LiveLandTransport {
+    LiveLandLanding state;
+    const units::LandLandingData* transport{}; // borrowed from the viewer's immutable land content
+};
 struct LiveLandMotion {
     std::uint64_t tick{};
     std::vector<LiveLandMemberMotion> members;
+    std::vector<LiveLandLanding> landings;
+    // Replace the entire sample. A missed tick or an unresolved model has no substitute.
+    void bind_landings(std::uint64_t presented, sim::tactical::PlayerId player,
+        const sim::tactical::LandSessionContent& content, std::vector<LiveLandTransport>& output) const;
 };
 
 // #558: what one completed tick cost the simulation thread, in wall-clock milliseconds. `phases`
@@ -353,6 +383,16 @@ public:
         // they carry, never restamped; refusals go to rejected_orders(). It must outlive the
         // simulation thread: stop() the session before destroying what it reads.
         std::function<std::vector<sim::tactical::PlayerCommand>(std::uint64_t next_tick)> command_source{};
+        // #10201 (retail: a reinforcement call-in made while the game is paused runs at once): called on the simulation thread
+        // on every pass while the battle is paused, in a solo session. It returns the queued reinforcement call-ins of the local
+        // player (keyed to the completed tick, in issue order); each runs in the paused frame (TacticalSession::
+        // reinforce_in_paused_frame): the objects exist and count to the population at once and the frame is published again,
+        // with no world tick. Unset: they wait in command_source for the next tick, as before.
+        std::function<std::vector<sim::tactical::PlayerCommand>(std::uint64_t completed_tick)> paused_command_source{};
+        // How the paused frame treated what paused_command_source returned: `ran` ran and are recorded; `declined` could not run
+        // there (a birth that waits for the next tick, a refused admission) and are the source's again, to hand back later.
+        std::function<void(std::vector<sim::tactical::PlayerCommand> ran, std::vector<sim::tactical::PlayerCommand> declined)>
+            paused_command_done{};
         // Scripts beside the world (#79): the world steps inside their scripted session, whose
         // commands join the replay; the tick hashes stay the world's.
         std::shared_ptr<const LiveScripts> scripts{};
@@ -399,6 +439,10 @@ public:
         };
         std::vector<DebugStory> debug_story{};
         std::vector<LiveStoryPresentationRequest> debug_story_lock{};
+        // Standalone human seat only. Independent of map reveal and fog history.
+        std::optional<sim::tactical::PlayerId> land_landing_player{};
+        // The standalone land command source's human. Unattended lobby rows can also be marked human.
+        std::optional<sim::tactical::PlayerId> local_land_player{};
     };
 
     // The pool size of the game build: the hardware threads minus the Godot main and render
@@ -538,8 +582,9 @@ public:
     [[nodiscard]] std::vector<LiveStoryRequest> take_story_requests();
     [[nodiscard]] std::vector<LiveStoryPresentationRequest> take_story_presentation_requests();
     // The object-presentation calls (audio, camera, fog, radar blips, particles) made since the last call, in script order.
+    // The audio calls (is_script_audio_call) are not among them: they stay queued for take_audio_calls, which the battle audio asks.
     [[nodiscard]] std::vector<LivePresentationCall> take_presentation_calls();
-    [[nodiscard]] std::vector<LivePresentationCall> take_presentation_calls_named(std::string_view name);
+    [[nodiscard]] std::vector<LivePresentationCall> take_audio_calls();
 
     // Stops and joins the simulation thread; idempotent. The session keeps its last state.
     void stop();

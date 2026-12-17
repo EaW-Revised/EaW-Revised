@@ -4,6 +4,7 @@
 // offsets a key call gives, the ease of a transition, the attached-object cases and the return to the player's camera.
 
 #include "../../support/check.hpp"
+#include "eawr/presentation/camera/script_scroll.hpp"
 #include "eawr/presentation/camera/story_cinematic.hpp"
 
 #include <array>
@@ -259,6 +260,45 @@ void test_the_return_to_the_player() {
     expect(instant && near(instant->eye, {1, 2, 3}) && near(instant->target, {4, 5, 6}), "a zero-second return arrives within a tick or two");
 }
 
+// OPC-20: Scroll_Camera_To outside and under a cinematic.
+void test_the_script_scroll() {
+    camera::ScriptScroll scroll;
+    expect(!scroll.step({0, 0}, std::nullopt), "no scroll: the camera is left alone");
+    scroll.start({30, 40}, std::nullopt);
+    auto step = scroll.step({0, 0}, std::nullopt);
+    expect(step && !step->arrived && near(step->look_at[0], 6) && near(step->look_at[1], 8), "a step is ten units toward the target");
+    step = scroll.step({106, 8}, std::nullopt); // the player panned away: the scroll goes on from there
+    expect(step && !step->arrived && scroll.active(), "the player's input does not stop it");
+    step = scroll.step({27, 36}, std::nullopt);
+    expect(step && step->arrived && near(step->look_at[0], 30) && near(step->look_at[1], 40) && !step->follow && !scroll.active(),
+        "within one step it snaps onto the target and ends");
+    scroll.start({100, 0}, 5U);
+    step = scroll.step({0, 0}, std::array<double, 2>{0.0, 100.0});
+    expect(step && !step->arrived && near(step->look_at[1], 10), "the target moves with the object");
+    step = scroll.step({0, 95}, std::array<double, 2>{0.0, 100.0});
+    expect(step && step->arrived && step->follow == 5U, "on arrival the camera follows the object");
+
+    // A target far outside the map: the camera, held inside the bounds, still arrives.
+    const camera::ScriptScroll::Bounds map{{-50, -50}, {50, 50}};
+    scroll.start({100000, -100000}, std::nullopt);
+    std::array<double, 2> look_at{};
+    int steps = 0;
+    while (scroll.active() && steps < 100) {
+        step = scroll.step(look_at, std::nullopt, map);
+        look_at = step->look_at;
+        ++steps;
+    }
+    expect(!scroll.active() && near(look_at[0], 50) && near(look_at[1], -50), "a target outside the bounds is reached at the edge");
+
+    camera::StoryCinematic cinematic;
+    cinematic.start(0.0, {0, -50, 100}, {0, 0, 0});
+    cinematic.scroll_to(10.0, {100, 0, 0}, std::nullopt, camera::script_scroll_step);
+    const auto half = cinematic.pose(15.0, no_objects);
+    expect(half && near(half->target, {50, 0, 0}) && near(half->eye, {50, -50, 100}), "a tick per ten units, the camera offset kept");
+    const auto done = cinematic.pose(40.0, no_objects);
+    expect(done && near(done->target, {100, 0, 0}) && near(done->eye, {100, -50, 100}), "and it holds at the target");
+}
+
 void test_rejections() {
     camera::StoryCinematic cinematic;
     cinematic.start(0.0, {0, 0, 0}, {1, 1, 1});
@@ -280,6 +320,7 @@ int main() {
     test_the_target_track_is_separate();
     test_an_attached_key();
     test_the_return_to_the_player();
+    test_the_script_scroll();
     test_rejections();
     if (failures != 0) {
         std::cerr << failures << " story cinematic contract failure(s)\n";

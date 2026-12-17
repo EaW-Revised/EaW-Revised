@@ -141,6 +141,7 @@ void expect(const bool condition, const std::string_view message) {
             }
         }
     }
+    sensors.insert(sensors.end(), fixture.extra_sensors.begin(), fixture.extra_sensors.end());
     std::sort(sensors.begin(), sensors.end(), [](const auto& a, const auto& b) { return a.type_id < b.type_id; });
     auto created = tactical::TacticalSession::create(fixture.setup, sensors, fixture.durability, fixture.motion, std::nullopt, fixture.weapons,
         tactical::VictoryRules{}, tactical::AbilityTable{}, tactical::EconomyRules{}, fixture.box);
@@ -561,6 +562,9 @@ int main(const int argc, char** argv) {
     test_bomber_hardpoint_approach();
     test_group_move();
     test_group_escort();
+    test_solo_group_move();
+    test_group_move_lanes();
+    test_solo_team_idle();
     test_refused_member_find();
     test_solo_fighter();
     test_survivor_formation_slots();

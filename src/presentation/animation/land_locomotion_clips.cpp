@@ -1,9 +1,40 @@
 #include "eawr/presentation/animation/land_locomotion_clips.hpp"
+#include "eawr/sim/tactical/types.hpp"
 
 #include <algorithm>
 #include <cmath>
 
 namespace eawr::presentation::animation {
+double land_clip_fraction(const double presented_tick, const std::uint64_t tick, const std::uint64_t shot_step) noexcept {
+    // Combat events carry the step's starting tick. The snapshot counts completed steps.
+    if (tick && shot_step == tick - 1) return 0.0;
+    const double delta = presented_tick - static_cast<double>(tick);
+    return delta > 0.0 && delta < 1.0 ? delta : 0.0;
+}
+
+std::uint64_t land_clip_position(const std::uint64_t position, const std::uint32_t frames,
+    const float fps, const float rate, const bool loop, const double ticks) noexcept {
+    if (!frames) return 0;
+    if (!(ticks > 0.0 && ticks <= 1.0)) return position;
+    const auto end = static_cast<std::uint64_t>(frames) * land_clip_subdivisions;
+    const double step = std::round(static_cast<double>(fps) * std::max(rate, 0.0F)
+        * land_clip_subdivisions / sim::tactical::logical_frames_per_second);
+    if (!std::isfinite(step) || step < 0.0) return position;
+    // Scale before wrapping so even multiple strides per tick retain their phase.
+    const double amount = std::round(step * ticks);
+    if (loop) {
+        const auto increment = static_cast<std::uint64_t>(std::fmod(amount, static_cast<double>(end)));
+        return (position % end + increment) % end;
+    }
+    if (position >= end || amount >= static_cast<double>(end - position)) return end;
+    return position + static_cast<std::uint64_t>(amount);
+}
+
+float land_outgoing_weight(const std::uint64_t elapsed, const std::uint64_t duration, const double fraction) noexcept {
+    if (elapsed >= duration) return 0.0F;
+    return 1.0F - static_cast<float>(static_cast<double>(elapsed) + fraction) / static_cast<float>(duration);
+}
+
 namespace {
 float movement_rate(const LandClipInputs& i, float authored) noexcept {
     const float fraction = i.maximum_speed > 0 ? i.speed / i.maximum_speed : 0;

@@ -463,6 +463,10 @@ pass ends, with the report summary, or with `EAWR-MODS-SVC-0009` after a cancel.
 and answers `{"cancelled": true|false}` right away. `loadcheck.result` takes a profile id and returns the latest
 cached report for it, with diagnostics rows paged by `cursor`.
 
+While the file index reads the copies it hashes (most of the time of a large chain), extra events with stage
+`reading mod files (GB)` (`(MB)` under 1 GB) count `done` of `total` in that unit; clients show stage, done and total
+as they come.
+
 Params are `{"profile":"<id>"}` for start and result; result additionally accepts `limit` (1..500,
 default 100) and an opaque `cursor`. Start returns `{"report":{scope,stage,ok,error_count,warning_count,content_code,requirements,diagnostics}}`.
 Protocol 1.6 adds `elapsed_ms` to each completed report: an integer, nonnegative wall-clock duration in

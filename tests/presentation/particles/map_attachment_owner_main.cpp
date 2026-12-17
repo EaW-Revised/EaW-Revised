@@ -175,7 +175,9 @@ Host make_host(const std::vector<bool>& socket_visible, const std::vector<bool>&
 }
 
 // The bind-pose admission plan MapMode builds, with the same Q24 path.
-particles::MapEffectPlan plan_host(const Host& host, const std::size_t capacity, const std::size_t budget) {
+particles::MapEffectPlan plan_host(const Host& host, const std::size_t capacity, const std::size_t budget,
+                                   const std::span<const std::uint8_t> visibility = {},
+                                   const std::span<const std::uint8_t> hidden = {}) {
     std::vector<std::optional<math::Mat3x4>> frames(host.model.bones.size());
     const auto pose = host.bind->sample({});
     expect(bool(pose), "bind pose samples");
@@ -185,8 +187,50 @@ particles::MapEffectPlan plan_host(const Host& host, const std::size_t capacity,
     const std::vector<particles::EffectEvidence> effects{
         {particles::EffectKind::particle, capacity}, {particles::EffectKind::particle, capacity}};
     const particles::MapEffectPlacementInput input{&host.model, &host.placement, frames, effects,
-        particles::VisibilityEvidence::bind_pose, std::nullopt, std::nullopt, {}};
+        particles::VisibilityEvidence::bind_pose, std::nullopt, std::nullopt, hidden, {}, visibility};
     return particles::plan_map_effects(std::span(&input, 1), 20260922U, budget);
+}
+
+// BP-77: the live construction plan uses the clip's bone visibility while
+// retaining the ordinary proxy flags, variant gates and capacity checks.
+void test_construction_pose() {
+    using Cause = particles::MapEffectCause;
+    Host host = make_host({true, false, false, false}, {false, true, false, false});
+    if (!host.player || !host.bind) return;
+    const auto on = host.player->sample_position(3, 2);
+    const auto off = host.player->sample_position(2, 1);
+    expect(on && off, "build samples at an intermediate position and the final playable frame");
+    if (!on || !off) return;
+    const auto visibility = [](const playback::Pose& pose) {
+        std::vector<std::uint8_t> mask;
+        for (const auto& bone : pose.bones) mask.push_back(static_cast<std::uint8_t>(bone.visible));
+        return mask;
+    };
+    const auto mask = visibility(on.value());
+    const auto plan = plan_host(host, 64, 64, mask);
+    expect(plan.records[0].cause == Cause::hidden_bone && plan.allocated_capacity == 64
+        && plan.records[1].status == particles::MapEffectStatus::admitted,
+        "the clip hides a bind-visible bone and reveals a bind-hidden one");
+    expect(plan_host(host, 64, 64, visibility(off.value())).allocated_capacity == 0,
+        "the final off frame removes both emitters");
+    expect(plan_host(host, 64, 64).records[1].cause == Cause::hidden_bone,
+        "the same model outside the clip keeps its bind plan");
+    expect(plan_host(host, 64, 63, mask).records[1].cause == Cause::capacity_exhausted,
+        "revealing a bone cannot bypass the budget");
+    const std::array<std::uint8_t, 2> hidden{0, 1};
+    expect(plan_host(host, 64, 64, mask, hidden).records[1].cause == Cause::hardpoint_state,
+        "a hidden hardpoint still suppresses its proxy");
+    auto& proxy = host.model.proxies[1];
+    proxy.visible = false;
+    expect(plan_host(host, 64, 64, mask).records[1].cause == Cause::hidden_proxy,
+        "the clip cannot unhide an authored-hidden proxy");
+    proxy.visible = true;
+    proxy.name = host.placement.effects[1].proxy_name = "Unselected_ALT1";
+    expect(plan_host(host, 64, 64, mask).records[1].cause == Cause::missing_alt_selection,
+        "the clip cannot select an alternate");
+    proxy.name = host.placement.effects[1].proxy_name = "Unselected_LOD0";
+    expect(plan_host(host, 64, 64, mask).records[1].cause == Cause::missing_lod_selection,
+        "the clip cannot select a LOD");
 }
 
 struct Spawned final {
@@ -221,6 +265,9 @@ struct OwnerRun final {
     std::vector<particles::MapOwnerEvent> events;
     std::vector<std::uint64_t> hashes;
     std::vector<std::size_t> live;
+    std::vector<std::size_t> particles_alive;
+    std::size_t spawned_hidden{};
+    std::vector<std::uint32_t> reset_samples;
     std::vector<particles::EmitterFrame> frames;
     std::uint32_t generations{}, detaches{}, drains_released{}, drains_cut_short{};
     std::size_t peak_live{}, released_at_end{}, resources_after{}, backend_live_after{};
@@ -243,8 +290,11 @@ OwnerRun drive(const Host& host, const particles::MapEffectRecord& record, const
         expect(bool(pose), "clip samples");
         auto step = owner.step(sample, pose.value(), test_camera());
         if (!step) { run.failed = true; break; }
+        if (step.value().drains_reset) run.reset_samples.push_back(sample);
         run.hashes.push_back(step.value().stats.hash);
         run.live.push_back(step.value().live_instances);
+        run.particles_alive.push_back(step.value().stats.particles);
+        if (!step.value().visible) run.spawned_hidden += step.value().stats.advance.spawned;
         run.frames.push_back(*owner.last_frame());
         run.capacity_held = run.capacity_held && owner.live_capacity() <= record.capacity + headroom;
     }
@@ -257,6 +307,7 @@ OwnerRun drive(const Host& host, const particles::MapEffectRecord& record, const
     expect(bool(released), "owner release succeeds");
     run.released_at_end = released ? released.value() : 0;
     expect(bool(owner.release_all()) && owner.released(), "a second release is a no-op");
+    expect(backend.invalid == 0, "owner only updates and destroys live resources");
     run.resources_after = registry.live_backend_resources();
     run.backend_live_after = backend.live.size();
     run.seeds = log.seeds;
@@ -313,16 +364,33 @@ void test_owner_transition() {
            "a fixed seed and clip repeat every sample");
 }
 
-// Without leave_particles the hide releases at once and nothing drains.
-void test_owner_release_without_drain() {
-    const Host host = make_host(reference_visibility(), std::vector<bool>(31, false));
+// BP-48 with leave_particles clear. The first hide outlasts the particles,
+// the second ends early and the last is still draining at teardown.
+void test_owner_hide_without_leave_particles() {
+    const Host host = make_host(pattern(31, {{6, 14}, {20, 21}, {27, 31}}), std::vector<bool>(31, false));
     if (!host.player) return;
     const auto plan = plan_host(host, 64, 256);
-    const OwnerRun run = drive(host, plan.records[0], 60, attached_spray(false), 64);
-    expect(!run.failed && run.generations == 2 && run.detaches == 1 && run.drains_released == 0,
-           "an immediate release leaves no drain");
-    expect(run.live[18] == 0 && run.live[41] == 0 && run.live[42] == 1, "hidden samples hold nothing");
-    expect(run.resources_after == 0, "released cleanly");
+    const OwnerRun run = drive(host, plan.records[0], 84, attached_spray(false), 64);
+    expect(!run.failed && run.live.size() == 84, "clear-flag owner completes every sample");
+    if (run.live.size() != 84) return;
+    std::vector<std::uint32_t> hides;
+    for (const auto& event : run.events) {
+        if (!event.detached) continue;
+        hides.push_back(event.sample);
+        expect(event.detached == particles::EffectDetachState::draining && event.live_instances == 1,
+               "each hide leaves a drain");
+    }
+    expect(hides == std::vector<std::uint32_t>{18, 60, 81} && run.spawned_hidden == 0,
+           "each hide stops emission once");
+    expect(run.particles_alive[17] > 0 && run.particles_alive[18] > 0 && run.particles_alive[21] > 0,
+           "particles survive the hide and keep draining");
+    expect(run.drains_released == 1 && run.live[41] == 0 && run.particles_alive[41] == 0 && run.live[42] == 1,
+           "the first drain expires before the next visible sample");
+    expect(run.particles_alive[62] > 0 && run.reset_samples == std::vector<std::uint32_t>{63}
+           && run.live[63] == 1 && run.generations == 3 && run.peak_live == 1 && run.drains_cut_short == 0,
+           "an early return resets the pending drain and starts one fresh generation");
+    expect(run.particles_alive[83] > 0 && run.released_at_end == 1 && run.resources_after == 0
+           && run.backend_live_after == 0, "teardown releases the final hidden drain and its resources");
 }
 
 // T2 case A: an always-visible, stationary clip reproduces the static path.
@@ -422,8 +490,65 @@ void test_headroom_and_capacity_edge() {
     expect(!particles::map_owner_capacity_fits(10, 0, 9), "an allocation above budget never fits");
 }
 
-// T3: a bone toggling every clip frame (0.1 s) keeps live capacity bounded
-// and cuts drains short.
+// V-05 control on the same sampled clip. Respawn overlaps the old drain
+// until the next hide needs its slot.
+OwnerRun drive_respawn(const Host& host, const particles::MapEffectRecord& record,
+                       const bool leave_particles = true, const std::uint32_t samples = 90) {
+    OwnerRun run;
+    RecordingBackend backend;
+    particles::EffectRegistry registry(backend);
+    Spawned log;
+    particles::AttachmentLifecycle life(registry, spawner(attached_spray(leave_particles), record.capacity, &log),
+        record.seed, particles::ReappearancePolicy::respawn, particles::map_owner_max_draining,
+        particles::HidePolicy::detach);
+    const auto bone = host.model.proxies[record.proxy_ordinal].bone;
+    for (std::uint32_t sample = 0; sample < samples; ++sample) {
+        const auto pose = particles::map_owner_sample(*host.player, sample);
+        if (!pose) { run.failed = true; break; }
+        const auto frame = particles::map_owner_frame(pose.value(), bone, host.placement.transform->matrix, test_fixed);
+        if (!frame) { run.failed = true; break; }
+        const auto step = life.step(pose.value().bones[bone].visible, frame.value(), nullptr,
+                                    particles::map_owner_delta(sample), test_camera());
+        if (!step) { run.failed = true; break; }
+        if (!leave_particles && step.value().detached) {
+            expect(step.value().detached == particles::EffectDetachState::released
+                   && registry.live_backend_resources() == 0 && backend.live.empty(),
+                   "D-03 releases the reference generation and its resources on the hide sample");
+        }
+        run.hashes.push_back(step.value().stats.hash);
+        run.live.push_back(step.value().live_instances);
+        run.peak_live = std::max(run.peak_live, step.value().live_instances);
+        run.capacity_held = run.capacity_held && step.value().live_instances * record.capacity <= 2 * record.capacity;
+    }
+    run.generations = life.generations();
+    run.detaches = life.detaches();
+    run.drains_released = life.drains_released();
+    run.drains_cut_short = life.drains_cut_short();
+    run.seeds = log.seeds;
+    expect(bool(life.release_all()), "respawn control releases");
+    const auto second_release = life.release_all();
+    expect(second_release && second_release.value() == 0, "a second reference release is a no-op");
+    expect(backend.invalid == 0, "reference only updates and destroys live resources");
+    run.resources_after = registry.live_backend_resources();
+    run.backend_live_after = backend.live.size();
+    return run;
+}
+
+// D-03 reference detach releases immediately when leave_particles is clear.
+void test_reference_release_without_drain() {
+    const Host host = make_host(reference_visibility(), std::vector<bool>(31, false));
+    if (!host.player) return;
+    const auto plan = plan_host(host, 64, 256);
+    const OwnerRun run = drive_respawn(host, plan.records[0], false, 60);
+    expect(!run.failed && run.generations == 2 && run.detaches == 1 && run.drains_released == 0,
+           "an immediate release leaves no drain");
+    expect(run.live.size() == 60 && run.live[18] == 0 && run.live[41] == 0 && run.live[42] == 1,
+           "hidden samples hold nothing");
+    expect(run.resources_after == 0 && run.backend_live_after == 0, "released cleanly");
+}
+
+// T3: a bone toggling every clip frame (0.1 s) returns before its
+// half-second particles expire. BP-48 resets at the return, not at hide.
 void test_rapid_toggle_bound() {
     std::vector<bool> toggling(31);
     for (std::size_t frame = 0; frame < toggling.size(); ++frame) toggling[frame] = frame % 2 == 0;
@@ -431,12 +556,28 @@ void test_rapid_toggle_bound() {
     if (!host.player) return;
     const auto plan = plan_host(host, 64, 256);
     const auto& record = plan.records[0];
-    const OwnerRun run = drive(host, record, 90, attached_spray(), record.capacity);
+    const OwnerRun owner = drive(host, record, 90, attached_spray(), record.capacity);
+    expect(!owner.failed && owner.live.size() == 90 && owner.live[3] == 1 && owner.live[5] == 1,
+           "the first hidden interval keeps the drain alive");
+    expect(owner.capacity_held && owner.peak_live == 1 && owner.generations == 15 && owner.detaches == 15,
+           "every return starts one generation without overlapping the old one");
+    expect(owner.reset_samples == std::vector<std::uint32_t>{6, 12, 18, 24, 30, 36, 42, 48, 54, 60, 66, 72, 78, 84}
+           && owner.drains_cut_short == 0 && owner.drains_released == 0,
+           "only the visible edges clear pending drains");
+    expect(owner.released_at_end == 1 && owner.resources_after == 0 && owner.backend_live_after == 0,
+           "teardown releases the final hidden drain");
+    const OwnerRun again = drive(host, record, 90, attached_spray(), record.capacity);
+    expect(!again.failed && again.hashes == owner.hashes && again.live == owner.live && again.seeds == owner.seeds,
+           "rapid reset is deterministic");
+
+    const OwnerRun run = drive_respawn(host, record);
+    expect(run.live.size() == 90 && run.live[6] == 2 && run.seeds == owner.seeds,
+           "reference respawn keeps the old drain beside the same new generation");
     expect(!run.failed, "rapid toggling steps succeed");
     expect(run.capacity_held && run.peak_live <= 2, "live capacity never exceeds allocation plus headroom");
     expect(run.drains_cut_short > 0 && run.generations > 10, "rapid toggling respawns and cuts drains short");
     expect(run.resources_after == 0 && run.backend_live_after == 0, "rapid toggling leaks nothing");
-    const OwnerRun repeat = drive(host, record, 90, attached_spray(), record.capacity);
+    const OwnerRun repeat = drive_respawn(host, record);
     expect(repeat.hashes == run.hashes && repeat.live == run.live && repeat.seeds == run.seeds,
            "rapid toggling is deterministic");
 }
@@ -603,8 +744,10 @@ void test_clock() {
 
 int main() {
     test_clock();
+    test_construction_pose();
     test_owner_transition();
-    test_owner_release_without_drain();
+    test_reference_release_without_drain();
+    test_owner_hide_without_leave_particles();
     test_owner_always_visible_matches_static();
     test_bind_pose_has_no_edges();
     test_headroom_and_capacity_edge();

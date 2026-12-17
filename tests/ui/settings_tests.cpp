@@ -868,6 +868,23 @@ void test_camera_keys() {
 }
 
 void test_frame_pacing() {
+    for (const int limit : {-1, 0, 1, 30, 60, 117, 120, 144, 240}) {
+        for (const bool vsync : {false, true}) {
+            ui::VideoSettings mode;
+            mode.vsync = vsync;
+            mode.frame_rate_limit = limit;
+            const bool query = ui::frame_rate_uses_refresh(mode);
+            expect(query == (vsync || limit < 0), "fixed and uncapped modes with vsync off skip the monitor query");
+            for (const double hz : {-1.0, 29.9, 30.0, 59.94, 119.88, 143.98, 165.0, 1001.0}) {
+                for (const bool focused : {false, true}) {
+                    for (const bool menu : {false, true}) {
+                        expect(ui::frame_rate_cap(mode, query ? hz : -1.0, menu, focused)
+                            == ui::frame_rate_cap(mode, hz, menu, focused), "monitor query elision preserves the cap");
+                    }
+                }
+            }
+        }
+    }
     ui::VideoSettings video;
     video.vsync = false;
     expect(video.frame_rate_limit == 120, "ST-P2: fresh render cap is 120 FPS");

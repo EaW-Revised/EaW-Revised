@@ -199,10 +199,10 @@ struct StackAccumulator final {
 //    the observer is not part of): each keeps its own icon so its colour, title
 //    and unit list follow it. Owners are taken in ascending id order: the first
 //    in the left icon, the second in the right icon; every local fleet merges
-//    into the centre icon. With no local fleet the third owner takes the centre.
-//    A further owner (rare) merges into the right icon while a local fleet holds
-//    the centre, else into the centre icon; a merged icon keeps the lowest owner id
-//    it holds.
+//    into the centre icon. With no local fleet the centre is free for the third
+//    owner. Any owner beyond those (rare) shares an icon: the right one when local
+//    fleets hold the centre, else the centre one. A shared icon keeps the lowest
+//    owner id it holds.
 // The raid overlay (no producer yet), true-type remapping and transported contents are
 // not published yet and stay seams.
 [[nodiscard]] inline std::vector<FleetStackIcon> fleet_stack_icons(

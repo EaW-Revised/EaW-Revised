@@ -55,6 +55,17 @@ python -m tools.lua_api_scan --workshop-root <workshop folder> --stock-root <unp
 Run it after any change to a host's binding tables or a mod update, and refresh with `--update-baseline` in the same
 change that fixes a gap.
 
+A change that binds a script function refreshes both stored lists, then reads the diff:
+
+```
+python -m tools.lua_api_scan --workshop-root <workshop folder> --stock-root <unpacked stock view> --update-baseline
+python -m tools.lua_api_scan.surface
+```
+
+The first needs every mod of every profile installed (a missing profile's rows are dropped). Its diff should only remove
+rows; an added row is a call no host binds, or a registration the reader cannot see (add the helper to `follow` in
+`scan_config.json`). The second rewrites `bound_in` in `plan/inventories/lua-engine-surface.json` and needs no mods.
+
 ## Limits
 
 - Bindings are read statically: a registration behind a helper that is not in `follow`, or one made from a runtime table,

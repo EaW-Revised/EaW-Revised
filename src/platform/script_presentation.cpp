@@ -38,18 +38,31 @@ std::vector<LiveLetterboxRequest> letterbox(std::span<const script::authoritativ
 namespace {
 
 constexpr std::string_view point_camera_call = "Point_Camera_At";
+constexpr std::string_view scroll_camera_call = "Scroll_Camera_To";
+constexpr std::string_view remove_all_text_call = "Remove_All_Text";
 
 const std::string* call_name(const script::authoritative::ScriptCommand& command) {
     if (command.verb != script::foc::verb_presentation_call || command.arguments.empty()) return nullptr;
     return std::get_if<std::string>(&command.arguments[0].data);
 }
 
-// OPC-13 words after the name: x, y, z as raw fixed-point integers, then the object ID or "-".
+// OPC-13 and OPC-20 words after the name: x, y, z as raw fixed-point integers, then the object ID or "-" (for a scroll, the
+// object the camera follows on arrival).
 std::optional<StoryRequest> point_camera(const script::authoritative::ScriptCommand& command) {
     const auto* name = call_name(command);
-    if (name == nullptr || *name != point_camera_call || command.arguments.size() < 4) return std::nullopt;
+    if (name == nullptr || (*name != point_camera_call && *name != scroll_camera_call) || command.arguments.size() < 4)
+        return std::nullopt;
     StoryRequest request;
-    request.kind = StoryRequestKind::point_camera;
+    request.kind = *name == point_camera_call ? StoryRequestKind::point_camera : StoryRequestKind::scroll_camera;
+    if (request.kind == StoryRequestKind::scroll_camera && command.arguments.size() == 5) {
+        const auto* word = std::get_if<std::string>(&command.arguments[4].data);
+        if (word != nullptr && *word != "-") {
+            std::uint64_t id{};
+            const auto parsed = std::from_chars(word->data(), word->data() + word->size(), id);
+            if (parsed.ec != std::errc{} || parsed.ptr != word->data() + word->size()) return std::nullopt;
+            request.object = id;
+        }
+    }
     for (std::size_t axis = 0; axis < 3; ++axis) {
         const auto* word = std::get_if<std::string>(&command.arguments[axis + 1].data);
         std::int64_t raw{};
@@ -89,8 +102,19 @@ std::vector<LiveStoryPresentationRequest> lock_controls(std::span<const script::
 std::vector<LivePresentationCall> calls(std::span<const script::authoritative::ScriptCommand> commands, const std::uint64_t tick) {
     std::vector<LivePresentationCall> made;
     for (const auto& command : commands) {
+        // OPC-23: Start_Cinematic_Camera, unless it is given false, puts the mode's ambient music back, in call order with the
+        // script's music calls (the story request itself is story()'s).
+        if (command.verb == script::authoritative::verb_story_camera && command.arguments.size() == 2) {
+            const auto* action = std::get_if<std::string>(&command.arguments[0].data);
+            const auto* music = std::get_if<std::string>(&command.arguments[1].data);
+            if (action != nullptr && music != nullptr && *action == "start" && *music == "1")
+                made.push_back({tick, "Resume_Mode_Based_Music", {}});
+            continue;
+        }
         if (command.verb != script::foc::verb_presentation_call || command.arguments.empty()) continue;
-        if (const auto* name = call_name(command); name != nullptr && *name == point_camera_call) continue; // a story request
+        if (const auto* name = call_name(command);
+            name != nullptr && (*name == point_camera_call || *name == scroll_camera_call || *name == remove_all_text_call))
+            continue; // a story request, or the story text's (story_battle)
         LivePresentationCall call;
         call.tick = tick;
         bool readable = true;
@@ -109,6 +133,11 @@ std::vector<LiveStoryPresentationRequest> story_battle(std::span<const script::a
     namespace st = sim::galactic::story;
     st::FakePresentationSink sink;
     for (const auto& command : commands) {
+        // OPC-17: Remove_All_Text takes the screen text lines off in command order, between the text rewards around it.
+        if (const auto* name = call_name(command); name != nullptr && *name == remove_all_text_call) {
+            sink.receive({st::Player{}, st::ConsumerRequest{st::Consumer::text, std::string(remove_all_text_call), {}}});
+            continue;
+        }
         if (command.verb != campaign::verb_story_presentation || command.arguments.empty()) continue;
         std::vector<std::string> words;
         for (const auto& argument : command.arguments) {

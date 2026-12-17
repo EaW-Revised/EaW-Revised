@@ -30,6 +30,7 @@ struct Access {
     using TreeNode = detail::CollectionTree::Node;
     using TreeLink = detail::CollectionTree::Link;
     using FogAnchor = FogCells::Anchor;
+    using FogLocalReveal = FogCells::LocalReveal;
     using PublishedVisibility = std::map<EntityId, PublishedVisibilityRow>;
     static PublishedVisibility visibility(const State& state) {
         PublishedVisibility rows;
@@ -101,7 +102,7 @@ struct Access {
         }
     }
     template <class A, class T> static void fog(A& a, T& v) {
-        a(v.anchors_, v.values_, v.holds_, v.full_reveals_);
+        a(v.anchors_, v.values_, v.holds_, v.full_reveals_, v.local_reveals_);
         if constexpr (A::reading) {
             if (!v.anchors_ || v.values_.size() != v.players_.size() || v.holds_.size() != v.players_.size())
                 throw Invalid("fog player count disagrees with content");
@@ -115,6 +116,12 @@ struct Access {
                     || static_cast<std::uint32_t>(anchor.row) >= v.rules_.cells_tall) throw Invalid("invalid fog anchor");
             }
             for (const auto player : v.full_reveals_) if (!declared(player)) throw Invalid("unknown full-reveal player");
+            for (const auto& [handle, reveal] : v.local_reveals_) { // V-25
+                if (handle == 0 || !declared(reveal.player) || reveal.radius < 0 || reveal.dense_radius < 0
+                    || reveal.dense_radius > reveal.radius || reveal.column < 0 || reveal.row < 0
+                    || static_cast<std::uint32_t>(reveal.column) >= v.rules_.cells_wide
+                    || static_cast<std::uint32_t>(reveal.row) >= v.rules_.cells_tall) throw Invalid("invalid script fog reveal");
+            }
             for (std::size_t p = 0; p < v.players_.size(); ++p) {
                 if (v.values_[p].size() != v.rules_.cells_tall || v.holds_[p].size() != v.rules_.cells_tall)
                     throw Invalid("fog row count disagrees with content");
@@ -138,6 +145,10 @@ struct Access {
             v.concentrate_effects, v.concentrate_changed_targets,
             v.concentrate_service_census, v.concentrate_service_last_id,
             v.committed_bonus_profiles, v.named_ability_locks, v.departure_controls, v.basic_ai, v.beacons, v.snapshot_players);
+        if (a.pending_creations) a(v.pending_creations);
+        else if constexpr (A::reading) v.pending_creations.clear();
+        if (a.departures) a(v.departures);
+        else if constexpr (A::reading) v.departures.clear();
         // WBR-01: retain the exact pre-refresh cache too, including a checkpoint
         // between a staged source event and the next fog service. Ordinary stock
         // closures without player reveal profiles gain no checkpoint fields.
@@ -228,6 +239,9 @@ template <> struct Fields<Access::TreeLink> {
 };
 template <> struct Fields<Access::FogAnchor> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.column, v.row, v.radius, v.x, v.y, v.owner, v.dense_radius); }
+};
+template <> struct Fields<Access::FogLocalReveal> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.player, v.column, v.row, v.radius, v.dense_radius); }
 };
 template <> struct Fields<detail::CullBox> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.min, v.max); }

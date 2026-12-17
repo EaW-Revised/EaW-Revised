@@ -128,6 +128,24 @@ void EawrMessageBox::set_scrollable_text(const std::string& text) {
     content->add_theme_color_override("default_color", style.top);
     for (const char* id : {"IDC_USER_TEXT_STRING_1", "IDC_USER_TEXT_STRING_2", "IDC_USER_TEXT_STRING_3"})
         if (const auto* gadget = gadget_named(built_, id); gadget && gadget->control) gadget->control->hide();
+
+    // #8854: a long list grows the box instead of scrolling in a few lines. The frame grows downward by what the text
+    // lacks, up to a share of the 720-pixel canvas, and the controls below the text (the buttons) move down with it;
+    // only a list longer than that maximum scrolls.
+    constexpr float max_frame_height = 640.0F;
+    constexpr float margin = 8.0F;
+    const float room = std::max(0.0F, bottom - position.y);
+    const float needed = static_cast<float>(content->get_content_height()) + margin;
+    const float frame_height = built_.frame->get_size().y;
+    const float extra = std::min(needed - room, std::max(0.0F, max_frame_height - frame_height));
+    if (extra <= 0.0F) return;
+    built_.frame->set_size(Vector2(built_.frame->get_size().x, frame_height + extra));
+    for (const BuiltGadget& gadget : built_.gadgets)
+        if (gadget.control != nullptr && gadget.control != content && gadget.control->get_position().y >= bottom - 0.5F)
+            gadget.control->set_position(gadget.control->get_position() + Vector2(0.0F, extra));
+    content->set_size(Vector2(width, room + extra));
+    // The letterbox hook (front end) centres the frame itself every frame; without it keep the box where it was centred.
+    if (!fit_frame_) built_.frame->set_position(built_.frame->get_position() - Vector2(0.0F, extra * 0.5F));
 }
 
 void EawrMessageBox::choose(const int64_t result) {

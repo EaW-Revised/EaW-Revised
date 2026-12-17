@@ -449,6 +449,7 @@ struct CombatProfile {
     bool redirect_damage_to_teammates{}; // WHE-64
     math::Fixed passive_missile_shield_radius{}; // WPJ-17: always-on source
     math::Fixed ranged_target_z_adjust{}; // WWP-72/WPJ-17: world Z aim and defence offset
+    math::Fixed fire_inaccuracy_fixed_radius{}; // DG-24: as authored; 0 keeps the per-category rows
     bool valid_target{true}; // WCC-25: Is_Valid_Target defaults true
     bool special_weapon{}; // WCC-25: SPECIAL_WEAPON targets require the star-base exception
     std::optional<PlanetaryWeaponProfile> planetary_weapon{};

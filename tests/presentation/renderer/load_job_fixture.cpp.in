@@ -310,7 +310,10 @@ int main() {
             Job gated(std::make_unique<Context>(gated_trace, gated_destroyed), steps());
             bool closed = true;
             int asked = 0;
-            gated.set_gate([&] { ++asked; return closed; });
+            // Simulate an early wake while the gate is still closed. A real 250 us sleep can
+            // exceed this entire 2 ms pump on Windows. The stuck gate below uses the real wait.
+            gated.set_gate([&] { ++asked; return closed; }, std::chrono::seconds(20),
+                           [](std::chrono::microseconds) { std::this_thread::yield(); });
             for (int frame = 0; frame < 5; ++frame) {
                 const auto began = std::chrono::steady_clock::now();
                 require(gated.run_for(std::chrono::milliseconds(2)) == Job::Status::pending && gated_trace.empty(),
@@ -321,6 +324,17 @@ int main() {
             closed = false;
             while (gated.run_for(std::chrono::milliseconds(2)) == Job::Status::pending) {}
             require(gated_trace == synchronous && gated_destroyed == 1, "the gate changed the order or the work");
+
+            std::vector<int> notified_trace;
+            int notified_destroyed = 0;
+            Job notified(std::make_unique<Context>(notified_trace, notified_destroyed), steps());
+            closed = true;
+            notified.set_gate([&] { return closed; }, std::chrono::seconds(20), [&](std::chrono::microseconds slice) {
+                require(slice == std::chrono::microseconds(250) && notified_trace.empty(), "gate wait exceeded its slice");
+                closed = false;
+            });
+            while (notified.run_for(std::chrono::milliseconds(2)) == Job::Status::pending) {}
+            require(!closed && notified_trace == synchronous && notified_destroyed == 1, "gate wakeup lost work");
 
             std::vector<int> stuck_trace;
             int stuck_destroyed = 0;

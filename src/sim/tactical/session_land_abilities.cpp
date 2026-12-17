@@ -158,12 +158,19 @@ void TacticalSession::Impl::land_force_disable_service(const std::vector<LiveUni
     std::erase_if(stamps, [&](const auto& stamp) { return tick > stamp.second && tick - stamp.second > window; });
     const auto& rows = land->content.force_disablers;
     if (rows.empty()) return;
+    // WLAB-16: movement already published the landing body. Sample the member's last
+    // committed flight position before the jump service advances it again.
+    const auto scan_position = [this](const LiveUnit& unit) -> const math::Vec3& {
+        const auto found = land->ability_motion.find(unit.state.entity_id);
+        if (found != land->ability_motion.end() && found->second.jump_phase >= 2) return found->second.jump_position;
+        return unit.state.position;
+    };
     struct Source { math::Vec3 position; math::Fixed range; };
     std::vector<Source> sources;
     for (const auto& unit : live) {
         const auto row = std::lower_bound(rows.begin(), rows.end(), unit.state.type_id,
             [](const auto& entry, const TypeId type) { return entry.type < type; });
-        if (row != rows.end() && row->type == unit.state.type_id) sources.push_back({unit.state.position, row->range});
+        if (row != rows.end() && row->type == unit.state.type_id) sources.push_back({scan_position(unit), row->range});
     }
     if (sources.empty()) return;
     for (const auto& unit : live) {
@@ -171,10 +178,11 @@ void TacticalSession::Impl::land_force_disable_service(const std::vector<LiveUni
         const auto* profile = abilities.find(unit.state.type_id);
         if (profile == nullptr || std::none_of(profile->abilities.begin(), profile->abilities.end(),
                 [](const auto& ability) { return ability_kind_flags(ability.kind).force_cancelled; })) continue;
+        const auto& position = scan_position(unit);
         for (const auto& source : sources) {
             math::Fixed dx, dy, distance;
-            if (!math::try_subtract(unit.state.position.x, source.position.x, dx)
-                || !math::try_subtract(unit.state.position.y, source.position.y, dy)
+            if (!math::try_subtract(position.x, source.position.x, dx)
+                || !math::try_subtract(position.y, source.position.y, dy)
                 || !math::try_length(math::Vec2{dx, dy}, distance)) continue;
             if (distance > source.range) continue;
             stamps[unit.state.entity_id] = tick;
@@ -212,14 +220,14 @@ namespace {
 // remote-bomb cap of zero (so PLACE_REMOTE_BOMB fails the cap test as well as having no handler). Limbo is false: a unit
 // that is not live (inside a garrison host) is not addressable at all.
 [[nodiscard]] AbilityGateInput gate_input(const session_detail::LandSession& land, const bool force_disabled,
-    const UnitAbilityProfile& profile, const AbilityState& state, const AbilitySlot& slot, const EntityId unit,
+    const UnitAbilityProfile& profile, const AbilityState& state, const AbilitySlot& slot, const EntityId entrant,
     const std::uint64_t tick) {
     AbilityGateInput input;
     input.force_disabled = force_disabled;
     input.abilities_cancelled = state.special.service_cancelled; // WLAB-06 (5): the manager's cancel flag
     input.recharging = !slot.active && tick < slot.ready_tick;   // WLAB-06 (7)
     // WLAB-06 (9): a transit state holds the locomotor: an entrant still walking into, or fading into, a garrison host.
-    const auto entry = land.garrison_entries.find(unit);
+    const auto entry = land.garrison_entries.find(entrant);
     input.locomotor_hold = entry != land.garrison_entries.end()
         && (entry->second.phase == session_detail::LandGarrisonPhase::moving
             || entry->second.phase == session_detail::LandGarrisonPhase::fading);
@@ -231,7 +239,7 @@ namespace {
 
 // One ability command to its squads (WLAB-03). A refusal is a diagnostic per squad; the command stays in the replay record.
 void TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, const PlayerCommand& command,
-    std::vector<core::Diagnostic>& diagnostics) {
+    std::vector<core::Diagnostic>& diagnostics, const bool objects_off) {
     // WLAB-77: a barrage order names a point; it routes as a point-targeted switch-on of the kind.
     AbilityPayload converted;
     const auto* payload = std::get_if<AbilityPayload>(&command.payload);
@@ -249,7 +257,8 @@ void TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
     struct World final : LandAbilityWorld {
         Impl& session;
         std::vector<LiveUnit>& units;
-        World(Impl& impl, std::vector<LiveUnit>& live) : session(impl), units(live) {}
+        bool block_damage;
+        World(Impl& impl, std::vector<LiveUnit>& live, bool blocked) : session(impl), units(live), block_damage(blocked) {}
         // WLAB-16: the planar distance from the unit to the point.
         std::optional<math::Fixed> planar_distance(const EntityId id, const math::Vec3 point) const override {
             const auto* unit = session_detail::land_live_unit(units, id);
@@ -314,6 +323,7 @@ void TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
             if (record.idle()) session.land->ability_motion.erase(id);
         }
         void damage_self(const EntityId id, const math::Fixed share) override {
+            if (block_damage) return;
             auto* unit = session_detail::land_live_unit(units, id);
             const auto* health = unit != nullptr ? session.health_profile(*unit) : nullptr;
             if (unit == nullptr || health == nullptr || !unit->durability || unit->durability->hull.raw() <= 0) return;
@@ -324,13 +334,13 @@ void TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
             unit->durability->hull = after;
             session.track_damage(*unit, before, unit->durability->shields);
         }
-    } world{*this, live};
+    } world{*this, live, objects_off};
     const auto kind = payload->ability;
     const auto& flags = ability_kind_flags(kind);
     const bool targeted = payload->target != invalid_entity_id || payload->position.has_value();
 
     // One unit's switch (WLAB-02 .. WLAB-11, WLAB-77). `team_check` makes the gate recurse over the container's members.
-    const auto switch_unit = [&](LiveUnit& unit, const std::vector<EntityId>* team_check) -> Outcome {
+    const auto switch_unit = [&](LiveUnit& unit, const EntityId squad_id, const std::vector<EntityId>* team_check) -> Outcome {
         const auto* profile = unit.abilities ? abilities.find(unit.state.type_id) : nullptr;
         const auto index = profile ? ability_slot(*profile, kind) : std::nullopt;
         // WLAB-02: a kind outside 1 to 75, and a unit without the ability, are refused.
@@ -360,8 +370,9 @@ void TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
         // WLAB-10: a kind with no unit-level branch fails a no-target switch; only a targeted order reaches its handler.
         if (flags.route == AbilityRoute::targeted_only && !targeted) return {Why::no_target_branch, AbilityRefusal::none};
         // WLAB-06, WLAB-07: the enabled gate, with its recursion over a team container's members.
+        // Admission belongs to the commanded squad even when a member performs the switch.
         auto input = gate_input(*land, land_force_disabled(unit.state.entity_id, tick), *profile, *unit.abilities, slot,
-            unit.state.entity_id, tick);
+            squad_id, tick);
         if (team_check != nullptr && flags.team) {
             for (const auto member_id : *team_check) {
                 const auto* member = session_detail::land_live_unit(live, member_id);
@@ -456,7 +467,7 @@ void TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
             continue;
         } else if (flags.team) {
             // WLAB-03: a team ability acts on the container itself, whose gate needs every member to pass.
-            result = switch_unit(*unit, &members);
+            result = switch_unit(*unit, id, &members);
         } else {
             // WLAB-03: any other kind is delegated: each member that holds the ability is commanded, and one failing member
             // fails the command. The container's own switch runs only for SPREAD_OUT; for every other kind the container only
@@ -467,7 +478,7 @@ void TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
                 const auto* target_profile = target.abilities ? abilities.find(target.state.type_id) : nullptr;
                 if (target_profile == nullptr || !ability_slot(*target_profile, kind)) return;
                 any_held = true;
-                const auto outcome = switch_unit(target, nullptr);
+                const auto outcome = switch_unit(target, id, nullptr);
                 if (!outcome.ok() && first_failure.ok()) first_failure = outcome;
             };
             for (const auto member_id : members) try_unit(*session_detail::land_live_unit(live, member_id));
@@ -487,10 +498,10 @@ void TacticalSession::Impl::land_ability_service(std::vector<LiveUnit>& live) {
     const auto tick = completed_tick;
     const auto* effects = land->content.ability_effects.get();
     std::vector<std::uint8_t> was_active;
-    for (auto& unit : live) {
-        if (!unit.abilities) continue;
+    const auto expire = [&](LiveUnit& unit) {
+        if (!unit.abilities) return;
         const auto* profile = abilities.find(unit.state.type_id);
-        if (profile == nullptr) continue;
+        if (profile == nullptr) return;
         auto& state = *unit.abilities;
         was_active.assign(state.slots.size(), 0);
         bool any = false;
@@ -498,16 +509,43 @@ void TacticalSession::Impl::land_ability_service(std::vector<LiveUnit>& live) {
             was_active[index] = state.slots[index].active ? 1 : 0;
             any = any || state.slots[index].active;
         }
-        if (!any) continue;
+        if (!any) return;
         const auto changed = expire_abilities(*profile, state, tick);
-        if (!changed.changed || effects == nullptr) continue;
+        if (!changed.changed || effects == nullptr) return;
         for (std::size_t index = 0; index < state.slots.size() && index < profile->abilities.size(); ++index) {
             if (!was_active[index] || state.slots[index].active) continue;
             if (const auto* effect = effects->find(profile->abilities[index].kind))
                 effect->switched(AbilityUse{unit.state.entity_id, profile->abilities[index].kind, tick, invalid_entity_id,
                     std::nullopt, nullptr, &profile->abilities[index], nullptr}, false);
         }
+    };
+
+    // WLAB-09: retained slots keep their deadlines even when the holder cannot fire. Merge only due
+    // holders by id before combat copies structure shooters (LC-101).
+    std::vector<LiveUnit*> due;
+    for (auto& [id, entry] : land->garrison_entries) {
+        if (!entry.detached) continue;
+        for (auto& unit : entry.hidden) {
+            if (!unit.abilities) continue;
+            const auto& slots = unit.abilities->slots;
+            if (std::any_of(slots.begin(), slots.end(), [tick](const auto& slot) {
+                    return slot.active && slot.expires_tick != 0 && slot.expires_tick <= tick;
+                })) due.push_back(&unit);
+        }
     }
+    if (due.empty()) {
+        for (auto& unit : live) expire(unit);
+        return;
+    }
+    std::sort(due.begin(), due.end(), [](const LiveUnit* a, const LiveUnit* b) {
+        return a->state.entity_id < b->state.entity_id;
+    });
+    auto next = due.begin();
+    for (auto& unit : live) {
+        while (next != due.end() && (*next)->state.entity_id < unit.state.entity_id) expire(**next++);
+        expire(unit);
+    }
+    while (next != due.end()) expire(**next++);
 }
 
 } // namespace eawr::sim::tactical

@@ -7,11 +7,13 @@
 #include "eawr/presentation/ui/settings.hpp"
 #include "eawr/presentation/ui/selection.hpp"
 #include "ui_test_support.hpp"
+#include "../../apps/viewer/src/squadron_pick_index.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -20,6 +22,52 @@ namespace ui = presentation::ui;
 using test::ui::expect;
 
 bool close_to(const float a, const float b) { return std::abs(a - b) <= 1.0e-3F; }
+
+void squadron_pick_order() {
+    presentation::godot_backend::SquadronPickIndex index;
+    constexpr auto sparse = std::numeric_limits<sim::EntityId>::max();
+    std::vector<ui::BattleUnit> rows;
+    const auto add = [&](sim::EntityId squadron, sim::EntityId part) {
+        auto& row = rows.emplace_back();
+        row.entity = squadron;
+        row.part = part;
+    };
+    const auto compare = [&](sim::EntityId squadron) {
+        std::vector<std::size_t> expected;
+        for (std::size_t slot = 0; slot < rows.size(); ++slot) {
+            if (rows[slot].entity == squadron && rows[slot].part != sim::invalid_entity_id) expected.push_back(slot);
+        }
+        const auto actual = index.slots(squadron);
+        expect(std::equal(actual.begin(), actual.end(), expected.begin(), expected.end()),
+            "WU-20: icon picks retain the first craft and all visible slots in original order");
+    };
+    add(20, sim::invalid_entity_id);
+    add(20, 23);
+    add(sparse, 1);
+    add(20, 22);
+    add(20, 23); // a second volume for the same craft
+    for (sim::EntityId id = 100; id < 230; ++id) add(id, id + 500);
+    add(sparse, 2);
+    index.rebuild(rows);
+    compare(20);
+    compare(sparse);
+    compare(42);
+    for (sim::EntityId id = 100; id < 230; ++id) compare(id);
+
+    // Keep the frame size while hiding, replacing and reordering picks.
+    rows[1].part = sim::invalid_entity_id;
+    rows[2].entity = 20;
+    rows.back().entity = 42;
+    std::reverse(rows.begin(), rows.end());
+    index.rebuild(rows);
+    compare(20);
+    compare(sparse);
+    compare(42);
+    rows.clear();
+    index.rebuild(rows);
+    compare(20);
+    compare(42);
+}
 
 void owner_names() {
     sim::tactical::TacticalInstance instance;
@@ -961,6 +1009,7 @@ int main() {
     }
     expect(ui::hero_world_identity(false, true), "WU-47: an explicit head admits an unnamed hero");
     expect(!ui::hero_world_identity(false, false), "WU-47: ordinary ships and generic identity alone get no head");
+    squadron_pick_order();
     owner_names();
     battle_side_rows();
     controller_owner_names();

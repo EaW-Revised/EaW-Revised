@@ -90,6 +90,7 @@ struct LandStaticObject final {
     bool hide_when_fogged{}, dummy_tooltip{};
     bool immune_to_damage{}, valid_target{true};
     bool influences_capture{true};                    // Influences_Capture_Point, default true
+    bool living_projectile_collision{};               // WBP-50: Collidable_By_Projectile_Living (default false) admits it to the capture query
     bool ownership_sticks{};                          // Ownership_Sticks (capture points)
     std::string affiliation;                          // Affiliation as authored (capture eligibility)
     std::optional<Fixed> reinforcement_enabling_radius;   // Reinforcement_Enabling_Radius
@@ -97,6 +98,9 @@ struct LandStaticObject final {
     std::optional<Fixed> capture_radius, capture_seconds; // Capture_Point_Radius, Capture_Point_Transition_Time_Seconds
     std::int64_t additional_population_capacity{};    // Additional_Population_Capacity
     LandGarrisonData garrison;
+    // SOS-01 (#9238): the effective Lua_Script of a placed object (variant chain resolved), blank when none. The land session
+    // uses this name to bind the object script.
+    std::string lua_script;
     bool operator==(const LandStaticObject&) const = default;
 };
 
@@ -161,10 +165,28 @@ struct LandLocomotionData final {
     bool operator==(const LandLocomotionData&) const = default;
 };
 
+// LR5-02/03/05/09/18 (#6219): the transport a company lands in, read from the data. `type` is the Landing_Transport_Variant of
+// the Company_Transport_Unit when it authors one, else the transport itself; nothing here names a stock type.
+struct LandLandingData final {
+    bool present{};                  // the company authors a Company_Transport_Unit that resolved
+    std::string type;                // object id of the landing transport (variant, else the transport)
+    std::string model;               // its Land_Model_Name path (presentation)
+    Fixed hover_offset{};            // Hover_Offset
+    bool use_bounds_z{true};         // Use_Transported_Object_Bounds_For_Landing_Z (retail default true)
+    bool valid_target{true};         // Is_Valid_Target; false = damage-immune (LR5-05); true is read only (LR-TRANSPORT-TARGET, legacy #9332)
+    Fixed half_x{}, half_y{};        // the model's collision half extents: the box the landing-overlap gate tests (LR5-07)
+    // The model's LAND and TAKEOFF clips (`<model>_land_00.ala`, `<model>_takeoff_00.ala`): playable frames and frame rate.
+    // A clip that is absent or unreadable leaves frames 0 (LR5-05 fallback: no landing phase, the deployment starts at once).
+    std::uint32_t landing_clip_frames{}, takeoff_clip_frames{};
+    Fixed landing_clip_fps{}, takeoff_clip_fps{};
+    bool operator==(const LandLandingData&) const = default;
+};
+
 struct LandCompany final {
     std::string id;
     std::string xml_type;
     std::string transport;                  // Company_Transport_Unit
+    LandLandingData landing;                // LR5-02..: that transport's landing data
     std::vector<LandCompanyMember> members; // Company_Units order, repeats kept
     bool direct_object{};                   // no member list: the one member is the company object
     std::optional<std::uint32_t> max_squad_size;

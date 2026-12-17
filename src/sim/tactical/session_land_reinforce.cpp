@@ -1,16 +1,69 @@
 #include "session_impl.hpp"
+#include "session_land_garrison.hpp"
+#include "session_land_direct.hpp"
 #include "session_tick.hpp"
 #include "session_services.hpp"
 #include "tactical_internal.hpp"
 #include "eawr/core/tick_profile.hpp"
+#include "eawr/sim/math/trig.hpp"
 
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <optional>
 
 namespace eawr::sim::tactical {
 namespace {
 using math::Fixed;
+
+// LR5-07: do two landing transports' oriented boxes (half extents from the transports' own collision data) intersect in the plane?
+// Separating-axis test on the four box axes. A transport with no box (no model) never overlaps.
+Fixed fmul(const Fixed a, const Fixed b) noexcept {
+    Fixed result;
+    return math::try_multiply(a, b, result) ? result : Fixed::from_raw(std::numeric_limits<std::int64_t>::max() / 4);
+}
+Fixed fadd(const Fixed a, const Fixed b) noexcept {
+    Fixed result;
+    return math::try_add(a, b, result) ? result : Fixed::from_raw(std::numeric_limits<std::int64_t>::max() / 4);
+}
+Fixed absolute(const Fixed a) noexcept { return a.raw() < 0 ? Fixed::from_raw(-a.raw()) : a; }
+
+bool landing_boxes_overlap(const session_detail::LandLanding& a, const units::LandLandingData& box_a,
+    const session_detail::LandLanding& b, const units::LandLandingData& box_b) noexcept {
+    if (box_a.half_x.raw() <= 0 || box_a.half_y.raw() <= 0 || box_b.half_x.raw() <= 0 || box_b.half_y.raw() <= 0) return false;
+    const auto turn = [](const Fixed yaw) -> std::optional<math::SinCos> {
+        const auto facing = math::divide(yaw, Fixed::from_raw(360 * Fixed::scale));
+        if (!facing) return std::nullopt;
+        return math::sin_cos_turn(facing.value());
+    };
+    const auto angle_a = turn(a.yaw), angle_b = turn(b.yaw);
+    if (!angle_a || !angle_b) return false;
+    struct Axis { Fixed x, y; };
+    const Axis ua{angle_a->cosine, angle_a->sine}, va{Fixed::from_raw(-angle_a->sine.raw()), angle_a->cosine};
+    const Axis ub{angle_b->cosine, angle_b->sine}, vb{Fixed::from_raw(-angle_b->sine.raw()), angle_b->cosine};
+    const auto dot = [](const Axis& p, const Axis& q) { return fadd(fmul(p.x, q.x), fmul(p.y, q.y)); };
+    Axis delta;
+    if (!math::try_subtract(b.position.x, a.position.x, delta.x) || !math::try_subtract(b.position.y, a.position.y, delta.y)) return false;
+    for (const auto& axis : {ua, va, ub, vb}) {
+        const auto radius_a = fadd(fmul(box_a.half_x, absolute(dot(ua, axis))), fmul(box_a.half_y, absolute(dot(va, axis))));
+        const auto radius_b = fadd(fmul(box_b.half_x, absolute(dot(ub, axis))), fmul(box_b.half_y, absolute(dot(vb, axis))));
+        if (absolute(dot(delta, axis)) > fadd(radius_a, radius_b)) return false;
+    }
+    return true;
+}
+
+// Restrict every per-member vector to one unload call. LC-01..03 still group the successful placements.
+LandCompanyBinding group_binding(const LandCompanyBinding& whole, const session_detail::LandUnloadRange group) {
+    LandCompanyBinding part = whole;
+    part.company.members.clear(); part.company.locomotion.clear(); part.company.member_garrisons.clear(); part.members.clear();
+    for (auto index = group.begin; index < group.end; ++index) {
+        part.company.members.push_back(whole.company.members[index]);
+        if (index < whole.company.locomotion.size()) part.company.locomotion.push_back(whole.company.locomotion[index]);
+        if (index < whole.company.member_garrisons.size()) part.company.member_garrisons.push_back(whole.company.member_garrisons[index]);
+        if (index < whole.members.size()) part.members.push_back(whole.members[index]);
+    }
+    return part;
+}
 
 const LandCompanyBinding* company_binding(const LandSessionContent& content, const TypeId type) noexcept {
     const auto found = std::find_if(content.companies.begin(), content.companies.end(),
@@ -22,15 +75,22 @@ const LandCompanyBinding* company_binding(const LandSessionContent& content, con
 // LC-48 (#5894): the Update_Tactical_Population_Cap query. The faction base capacity plus the capacity of every live object
 // the player owns; multiplayer adds the live objects of its allies. The retail refresh cadence is not located, so the value
 // is taken at the moment a reinforcement is asked for.
-std::int64_t TacticalSession::Impl::land_capacity(const PlayerId owner, const UnitStage& staged) const {
+std::int64_t TacticalSession::Impl::land_capacity(const PlayerId owner, const UnitStage* staged) const {
     const auto& rules = land->content.reinforcement;
     std::int64_t total = rules.base_capacity;
-    for (const auto& [id, unit] : staged) {
-        static_cast<void>(id);
-        if (unit.durability && unit.durability->hull.raw() <= 0) continue;
-        const auto capacity = rules.capacity(unit.state.type_id);
-        if (capacity == 0) continue;
-        if (unit.state.owner == owner || (rules.multiplayer && allied(unit.state.owner, owner))) total += capacity;
+    if (rules.capacities.empty()) return total;
+    const auto add = [&](const auto& state, const auto& health) {
+        if (health && health->hull.raw() <= 0) return;
+        const auto capacity = rules.capacity(state.type_id);
+        if (capacity && (state.owner == owner || (rules.multiplayer && allied(state.owner, owner)))) total += capacity;
+    };
+    if (staged) {
+        for (const auto& [id, unit] : *staged) {
+            static_cast<void>(id);
+            add(unit.state, unit.durability);
+        }
+    } else {
+        for (const auto& unit : current_snapshot->instances()) add(unit, unit.durability);
     }
     return total;
 }
@@ -51,16 +111,19 @@ std::int64_t TacticalSession::Impl::land_company_cap(const PlayerId owner, const
 // LC-48/50: Get_Current_Company_Count. Population shares of the owner's objects plus a whole company value for each of its
 // companies still in flight; floor, plus one when the fraction exceeds Allow_Reinforcement_Percentage_Normalized.
 std::int64_t TacticalSession::Impl::land_company_count(const PlayerId owner, const std::map<EntityId, PopulationShare>& owner_shares,
-    const UnitStage& staged) const {
+    const UnitStage* staged) const {
     const auto& rules = land->content.reinforcement;
     std::int64_t total = 0;
     for (const auto& [id, share] : owner_shares) {
         // A member killed earlier in this frame no longer counts, whether or not the economy service purged its share yet.
         // A member inside a garrison host (G-05) keeps counting against the cap.
-        if (share.owner == owner && (staged.find(id) != staged.end() || land->garrison_hiding(id) != nullptr)) total += share.share;
+        if (share.owner != owner) continue;
+        const bool present = staged ? staged->find(id) != staged->end() : handles.contains(id);
+        if (present || land->garrison_hiding(id) != nullptr) total += share.share;
     }
     for (const auto& landing : land->landings) {
-        if (landing.owner != owner) continue;
+        // LR5-16: finalization removes the transport's population registration; a departing transport no longer charges.
+        if (landing.owner != owner || landing.phase_of() == session_detail::LandLandingPhase::departing) continue;
         const auto* binding = company_binding(land->content, landing.company);
         if (binding != nullptr) total += population_share(binding->company.population_value.value_or(0), 1);
     }
@@ -69,6 +132,17 @@ std::int64_t TacticalSession::Impl::land_company_count(const PlayerId owner, con
     const std::int64_t fraction = total % population_share_scale;
     if (fraction * Fixed::scale > rules.allow_fraction.raw() * population_share_scale) ++whole;
     return whole;
+}
+
+std::int64_t TacticalSession::Impl::land_company_room(const PlayerId owner,
+    const std::map<EntityId, PopulationShare>& owner_shares, const UnitStage* staged) const {
+    return land_company_cap(owner, land_capacity(owner, staged)) - land_company_count(owner, owner_shares, staged);
+}
+
+std::optional<std::int64_t> TacticalSession::land_reinforcement_room(const PlayerId player) const {
+    if (!impl_->land || !impl_->land->content.reinforcement.enabled || impl_->setup.campaign) return std::nullopt;
+    // WR-80, WAS-07: no weakened-company bonus. Only the planner clamps a deficit.
+    return std::max<std::int64_t>(0, impl_->land_company_room(player, impl_->shares, nullptr));
 }
 
 // #7190: the verdict of a drop at `point`, asked by the player's preview and drop check. The same two refusals the Reinforce
@@ -83,13 +157,133 @@ core::Result<bool> TacticalSession::Impl::land_reinforcement_point(const PlayerI
     if (!rules.enabled || binding == nullptr || account == nullptr) return Valid::success(false);
     UnitStage staged(sorted_live());
     const std::int64_t population = binding->company.population_value.value_or(0);
-    if (population > land_company_cap(player, land_capacity(player, staged)) - land_company_count(player, shares, staged))
+    if (population > land_company_room(player, shares, &staged))
         return Valid::success(false);
     return land_company_admission(*binding, player, math::Vec3{point.x, point.y, Fixed{}}, account->reinforcement_yaw, staged);
 }
 
-// LC-42..51: Reinforce on land. Refusals mirror the retail order: pool, cap, placement. The company itself exists from the
-// landing's finalize frame (LC-51); until then it is a charge against the cap and a record in the land section.
+// The typed console offers only whole mobile companies with an explicit population charge.
+// Garrison admission checks the instance's console identity. A purchased company of the
+// same type keeps its ordinary ability to enter a host.
+bool land_console_company(const LandSessionContent& land, const LandCompanyBinding& binding, const EconomyRules& economy) {
+    const auto& company = binding.company;
+    if (!land.reinforcement.enabled || !binding.type || company.direct_object || !company.population_value.value_or(0)
+        || binding.members.empty() || binding.members.size() != company.members.size()
+        || binding.members.size() >= script_reference_member_limit) return false;
+    // A direct creation must never bypass a limit or invalidate a queued purchase. There is
+    // no production completion to debit lifetime counts, so leave restricted types to production.
+    const auto& costs = company.production;
+    if (costs.lifetime_player || costs.current_player || costs.lifetime_allies || costs.current_allies
+        || !costs.prerequisites.empty()) return false;
+    const auto restricted = [&](TypeId type) {
+        if (economy.disabled_types.contains(type) || economy.upgrade(type)) return true;
+        for (const auto& menu : economy.menus) {
+            const auto* option = menu.find(type);
+            if (option && (!option->available || option->kind != BuildKind::unit || option->requirements != BuildRequirements{}))
+                return true;
+        }
+        return false;
+    };
+    if (restricted(binding.type)) return false;
+    for (std::size_t i = 0; i < binding.members.size(); ++i) {
+        const auto& member = company.members[i];
+        if (!binding.members[i].type || restricted(binding.members[i].type) || member.named_hero || member.generic_hero
+            || (member.kind != units::LandObjectKind::vehicle && member.kind != units::LandObjectKind::infantry)) return false;
+    }
+    const auto plan = units::plan_land_company(company);
+    return plan && plan->members.size() + (plan->forms_squads ? plan->squads.size() : plan->members.size())
+        <= script_reference_member_limit;
+}
+
+// One typed debug command places one company. The normal landing checks and factory still apply,
+// but there is no purchase, transport, pool token or free-garrison handoff.
+RejectReason TacticalSession::Impl::execute_land_spawn(const PlayerCommand& command, UnitStage& staged,
+    EconomyStage& stage, Event& event) {
+    const auto& create = std::get<ScriptCreateObjectPayload>(command.payload);
+    const auto* binding = company_binding(land->content, create.type);
+    const auto* player = economy.player(create.owner);
+    if (!binding || !player || !land_console_company(land->content, *binding, economy)) return RejectReason::cannot_produce;
+    const auto population = *binding->company.population_value;
+    if (population > land_company_room(create.owner, stage.shares, &staged)) return RejectReason::no_population_room;
+    // Undeployed groups do not yet occupy the map. Do not take their slots or their remaining unit budget.
+    for (const auto& landing : land->landings)
+        if (landing.phase_of() != session_detail::LandLandingPhase::departing) return RejectReason::arriving;
+
+    // References are reserved for the lifetime of the journal, even after death. The land command
+    // pass has recorded the entire tick, so only consider keys before this order.
+    for (const auto& prior : executed) {
+        if (!(prior.key < command.key)) break;
+        const auto* other = std::get_if<ScriptCreateObjectPayload>(&prior.payload);
+        if (other && other->identity == create.identity) return RejectReason::cannot_produce;
+    }
+    for (const auto& [id, unit] : staged) {
+        if (id >= stage.next_id || (unit.script_view && unit.script_view->identity >= create.identity
+            && unit.script_view->identity - create.identity < script_reference_member_limit))
+            return RejectReason::cannot_produce;
+    }
+    const auto rotation = yaw_rotation(player->reinforcement_yaw);
+    if (!rotation) return RejectReason::invalid_position;
+    const auto yaw = yaw_degrees(rotation.value());
+    if (!yaw) return RejectReason::invalid_position;
+    const math::Vec3 point{create.position.x, create.position.y, Fixed{}};
+    const auto admitted = land_company_admission(*binding, create.owner, point, yaw.value(), staged);
+    if (!admitted || !admitted.value()) return RejectReason::invalid_position;
+
+    auto cursor = stage.next_id;
+    if (!cursor || cursor >= script_creation_namespace) return RejectReason::cannot_produce;
+    UnitState entry{cursor++, create.type, create.owner, point, rotation.value(), {}};
+    if (!attribute_output(entry, {}, command.key.sequence)) return RejectReason::unit_not_controlled;
+    auto moving = land->movement.checkpoint();
+    const auto before = moving.members.size();
+    LandSpawnFilter filter;
+    for (const auto& member : moving.members) filter.bodies.push_back({member.position, member.profile.radius});
+    std::vector<LiveUnit> added;
+    std::vector<LandPathRequest> paths;
+    if (!spawn_land_company(land->occupancy.terrain(), entry, *binding, moving, added, filter, cursor, &paths)
+        || moving.members.size() != before + binding->members.size() || paths.empty()
+        || added.size() != binding->members.size() + paths.size() || added.size() > script_reference_member_limit
+        || cursor >= script_creation_namespace) return RejectReason::cannot_produce;
+    auto total = staged.size() + added.size();
+    for (const auto& row : land->garrison_entries) total += row.second.hidden.size();
+    if (total > max_units || land->landed.size() + added.size() > max_units) return RejectReason::no_population_room;
+    std::sort(added.begin(), added.end(), [](const auto& a, const auto& b) { return a.state.entity_id < b.state.entity_id; });
+    std::sort(moving.members.begin(), moving.members.end(), [](const auto& a, const auto& b) { return a.object < b.object; });
+    for (const auto& unit : added) {
+        const auto id = unit.state.entity_id;
+        if (land->bindings.contains(id) || land->requests.contains(id) || land->combat_state.targets.contains(id)
+            || stage.shares.contains(id) || (!land->landed.empty() && id <= land->landed.back())
+            || !math::to_matrix(unit.state.rotation, unit.state.position)) return RejectReason::cannot_produce;
+    }
+    auto movement = LandMovement::from_checkpoint(std::move(moving), land->movement.pads());
+    if (!movement) return RejectReason::cannot_produce;
+
+    // No rejecting operations below. Keep the existing reference order (physical members, then
+    // wrappers) independent of the order in which the factory emits its squads.
+    const auto share = population_share(population, static_cast<std::uint32_t>(binding->members.size()));
+    land->movement = std::move(*movement);
+    for (const auto& path : paths) {
+        land->requests.emplace(path.entity, path);
+        land->combat_state.targets.emplace(path.entity, std::pair{invalid_entity_id, std::uint64_t{0}});
+    }
+    auto member_reference = create.identity;
+    auto squad_reference = create.identity + binding->members.size();
+    for (auto& unit : added) {
+        const auto id = unit.state.entity_id;
+        const bool wrapper = land->requests.contains(id);
+        unit.script_view.emplace().identity = wrapper ? squad_reference++ : member_reference++;
+        if (!wrapper) stage.shares.emplace(id, PopulationShare{create.owner, share});
+        land->bindings.emplace(id, std::pair{unit.state.type_id, create.owner});
+        land->landed.push_back(id);
+        adjust_owned(unit.state, true);
+        staged.emplace(id, std::move(unit));
+    }
+    stage.next_id = cursor;
+    event.unit = entry.entity_id;
+    return RejectReason::none;
+}
+
+// LC-42..51: Reinforce on land. Refusals mirror the retail order: pool, cap, placement. The record charges the whole company
+// until finalization transfers the charge to the surviving members.
 core::Result<void> TacticalSession::Impl::execute_land_reinforcement(const PlayerCommand& command, const std::uint64_t tick,
     UnitStage& staged, EconomyStage& stage, PlayerEconomy& ledger, const EconomyPlayer& player, Event& event,
     std::vector<Event>& events) {
@@ -123,9 +317,7 @@ core::Result<void> TacticalSession::Impl::execute_land_reinforcement(const Playe
     const auto pool_token = pool_index < ledger.pool_tokens.size() ? ledger.pool_tokens[pool_index] : std::uint64_t{0};
     // LC-46..48: Is_Room_For_Reinforcements. The company's population rounds to a whole number.
     const std::int64_t population = binding->company.population_value.value_or(0);
-    const auto maximum = land_company_cap(issuer, land_capacity(issuer, staged));
-    const auto current = land_company_count(issuer, stage.shares, staged);
-    if (population > maximum - current) {
+    if (population > land_company_room(issuer, stage.shares, &staged)) {
         stage.cues.push_back({issuer, reinforce.type, tick, BattleEconomyCue::Kind::unit_cap});
         return finish(RejectReason::no_population_room);
     }
@@ -136,14 +328,11 @@ core::Result<void> TacticalSession::Impl::execute_land_reinforcement(const Playe
     const auto admitted = land_company_admission(*binding, issuer, point, yaw, staged);
     if (!admitted) return Void::failure(admitted.error());
     if (!admitted.value()) return finish(RejectReason::invalid_position);
-    // LC-51: the unload steps are one squad per step for a team company, one member per step otherwise.
-    const auto plan = units::plan_land_company(binding->company);
-    if (!plan) return finish(RejectReason::cannot_produce);
-    const std::uint64_t steps = plan->forms_squads ? plan->squads.size() : plan->members.size();
+    if (!units::plan_land_company(binding->company)) return finish(RejectReason::cannot_produce);
     LandLanding landing;
     landing.sequence = land->next_landing++;
     landing.owner = issuer; landing.company = reinforce.type; landing.position = point; landing.yaw = yaw;
-    landing.created_frame = tick; landing.pool_token = pool_token;
+    landing.created_frame = tick; landing.phase_frame = tick; landing.pool_token = pool_token; // LR5-05: waiting, start recorded
     landing.seat = command.origin == CommandOrigin::seat ? command.issuing_seat : SeatId{};
     // LC-105 (G-14): landing a company of a type the player's free garrison still has pending takes that entry and makes the
     // landed objects part of the free garrison. The pool entry the refill timer added is the one consumed here (LG-FREEREF).
@@ -155,14 +344,22 @@ core::Result<void> TacticalSession::Impl::execute_land_reinforcement(const Playe
         landing.garrison = true;
         break;
     }
-    // Waiting (delay), the landing clip, then one unload step per spawn call and a last one that finalizes.
-    landing.finalize_frame = tick + rules.delay_frames + rules.landing_frames + rules.unload_frames * (steps + 1);
     land->landings.push_back(landing);
     ledger.pool_controllers.erase(pool_token);
     if (pool_index < ledger.pool_tokens.size())
         ledger.pool_tokens.erase(ledger.pool_tokens.begin() + static_cast<std::ptrdiff_t>(pool_index));
     ledger.pool.erase(pooled);
     ++ledger.pool_version;
+    // Project consistency (WPR-33/61): moving a pool entry cannot free its slot or
+    // invalidate a prerequisite. Carry that one contribution until the first group.
+    const LandProductionIndex::Key key{issuer, reinforce.type};
+    ++land->transfers.counts[key];
+    // The staged ledgers are a position-preserving copy. Compare only the public
+    // pool revision on interruption, independent of other transfers in this batch.
+    const auto account = static_cast<std::size_t>(&ledger - stage.ledgers.data());
+    auto& admission = land->admissions[key];
+    admission.pool_version = ledgers[account].pool_version;
+    ++admission.count;
     return finish(RejectReason::none);
 }
 
@@ -185,6 +382,7 @@ core::Result<void> session_detail::Tick::land_capture(std::vector<LiveUnit>& sur
         if (state.under_construction != invalid_entity_id || state.constructed != invalid_entity_id) continue;
         auto* point = find(id);
         if (point == nullptr || (point->durability && point->durability->hull.raw() <= 0)) continue;
+        if (point->script_view && point->script_view->capture_disable_count != 0) continue; // SCP-01
         const auto* profile = impl_->economy.pads.point(point->state.type_id);
         if (profile == nullptr) continue;
         // LC-52: a single land battle opens capture after Land_Capture_Allowed_Countdown_Seconds, except a neutral point.
@@ -224,31 +422,166 @@ core::Result<void> session_detail::Tick::land_capture(std::vector<LiveUnit>& sur
     return core::Result<void>::success();
 }
 
-// LC-51: companies reach the ground. Each landing whose finalize frame has come creates its objects through the same
-// creation path the setup roster uses, registers their population and becomes controllable at once (the retail finalize
-// step unlocks, selects and registers every member).
+// LC-51, LR5-05..18 (#6219): the landing handler of every transport in flight, in landing order (so one transport's phase change is
+// visible to the next one's overlap gate in the same frame). A transport waits for the player's reinforcement delay (equality
+// passes) and for no overlapping landing transport, descends for the length of the model's landing clip (strictly above 98 percent
+// ends it), then holds 2 s x (1 + modifiers) before each group and once more before finalizing; each hold creates the next group
+// (one entry, or a team chunk) locked and unselectable; finalization hands the population over, unlocks the objects and reports
+// them unloaded; the takeoff clip then ends the record. A model without a clip skips that phase (LR5-05 fallback).
 core::Result<void> session_detail::Tick::land_reinforcements(std::vector<LiveUnit>& live, std::vector<Event>& events,
     std::vector<core::Diagnostic>& diagnostics) {
     auto& land = *impl_->land;
-    if (land.landings.empty()) return core::Result<void>::success();
-    // LR-OUTCOME: a decided battle (or one deciding this frame) finalizes nothing; a waiting transport does not keep a side
-    // alive and its company never lands into a decided battle. The records end with the battle.
-    if (impl_->outcome || pending_outcome_) { land.landings.clear(); return core::Result<void>::success(); }
-    if (std::none_of(land.landings.begin(), land.landings.end(), [this](const LandLanding& row) { return row.finalize_frame <= tick; }))
+    if (land.landings.empty() && land_rewards_.empty()) return core::Result<void>::success();
+    land.admissions.clear(); // The ledger now includes every accepted pool debit.
+    const auto& rules = land.content.reinforcement;
+    const auto warn = [&](const std::string& text) {
+        diagnostics.push_back(detail::diagnostic(diagnostic_codes::command_rejected, "land reinforcement " + text, {}, core::Severity::warning));
+    };
+    // LR5-15..17: hands over the objects that were created and still live: population shares, free-garrison registration, the
+    // controller the output would have had, and the unloaded notification. Objects that died meanwhile leave the pending list.
+    const auto finalize_deployed = [&](LandLanding& landing, const LandCompanyBinding& binding) {
+        const auto members = land.movement.members();
+        const auto garrison = std::find_if(impl_->free_garrisons.begin(), impl_->free_garrisons.end(),
+            [&](const auto& row) { return landing.garrison && row.setup.player == landing.owner; });
+        // Population handoff: each created member carries the company population over the company's member count.
+        const auto share = population_share(binding.company.population_value.value_or(0),
+            static_cast<std::uint32_t>(binding.company.members.size()));
+        UnitState controller;
+        for (const auto id : landing.deployed) {
+            // G-05: a squad can finish entering a host during the unload hold. Its wrapper and
+            // members survive in the host's roster and return to movement only on exit.
+            auto* unit = land_live_unit(live, id);
+            const auto* hidden = unit ? nullptr : land.garrison_hiding(id);
+            if (hidden) unit = land_live_unit(land.garrison_entries.at(hidden->entrant).hidden, id);
+            if (!unit) continue;
+            if (controller.entity_id == invalid_entity_id) {
+                controller = UnitState{id, binding.type, landing.owner};
+                if (!impl_->attribute_output(controller, landing.seat, landing.pool_token))
+                    warn("has no eligible controller at its finalize step");
+            }
+            unit->state.control = controller.control; unit->state.controller_seat = controller.controller_seat;
+            // LC-105: wrappers receive control too, but only physical members carry shares and garrison registrations.
+            if (hidden) {
+                if (id == hidden->entrant) continue;
+            } else {
+                const auto member = std::lower_bound(members.begin(), members.end(), id,
+                    [](const auto& row, EntityId key) { return row.object < key; });
+                if (member == members.end() || member->object != id) continue;
+            }
+            if (share > 0) impl_->shares.emplace(id, PopulationShare{landing.owner, share});
+            if (garrison != impl_->free_garrisons.end())
+                garrison->registered.insert(std::upper_bound(garrison->registered.begin(), garrison->registered.end(), id), id);
+        }
+        landing.deployed.clear();
+        if (controller.entity_id != invalid_entity_id)
+            events.push_back(Event{tick, EventKind::reinforcement_unloaded, landing.owner, landing.sequence, controller.entity_id});
+    };
+    // LR-OUTCOME: a decided battle (or one deciding this frame) creates no further group and refunds nothing; a waiting transport
+    // does not keep a side alive and its company never lands into a decided battle. Objects already deployed are finalized
+    // (LR5-17: unlocked, registered, reported) and the records end with the battle.
+    if (impl_->outcome || pending_outcome_) {
+        for (auto& landing : land.landings) {
+            if (landing.next_group == 0)
+                land.transfers.change({landing.owner, landing.company}, false, land.movement.state().tick);
+            if (landing.deployed.empty()) continue;
+            if (const auto* binding = company_binding(land.content, landing.company)) finalize_deployed(landing, *binding);
+        }
+        land.landings.clear();
         return core::Result<void>::success();
+    }
     core::tick_profile::Scope profile("serial.tactical.land-reinforce");
     const auto& terrain = *land.occupancy.terrain_handle();
+    // LR5-11, WLEN-57: a transport creates one locked group. A script releases a whole
+    // company with immediate control. Both use the same occupancy, roster and bonus rules.
+    struct CompanyPlacement {
+        const char* failure;
+        RejectReason reason;
+        EntityId first;
+    };
+    using Placement = core::Result<CompanyPlacement>;
+    std::size_t hidden = 0;
+    for (const auto& row : land.garrison_entries) hidden += row.second.hidden.size();
+    const auto place = [&](const LandCompanyBinding& whole, const LandCompanyBinding& part, PlayerId owner,
+                           math::Vec3 position, Fixed yaw, LandLanding* transport) -> Placement {
+        auto cursor = impl_->next_id;
+        if (!cursor || cursor == std::numeric_limits<EntityId>::max())
+            return Placement::success({"group has no identity left", RejectReason::cannot_produce, {}});
+        const auto rotation = yaw_rotation(yaw);
+        if (!rotation) return Placement::success({"group has an unusable facing", RejectReason::invalid_position, {}});
+        UnitState entry{cursor++, part.type, owner,
+            {position.x, position.y, terrain.height_at(position.x, position.y).value_or(Fixed{})},
+            rotation.value(), {}};
+        if ((!transport || transport->next_group == 0)
+            && !impl_->attribute_output(entry, transport ? transport->seat : SeatId{}, transport ? transport->pool_token : 0))
+            return Placement::success({"has no eligible controller", RejectReason::unit_not_controlled, {}});
+        if (transport) { entry.control = UnitControl::none; entry.controller_seat = {}; }
+        auto moving = land.movement.checkpoint();
+        const auto first_squad = moving.squads.size();
+        const auto first_member = moving.members.size();
+        EntityId direct_member{};
+        std::vector<LiveUnit> added;
+        LandSpawnFilter filter;
+        for (const auto& member : moving.members) filter.bodies.push_back({member.position, member.profile.radius});
+        const char* failure = nullptr;
+        RejectReason why = RejectReason::invalid_position;
+        bool identity_exhausted = false;
+        if (auto created = impl_->spawn_land_company(terrain, entry, part, moving, added, filter, cursor,
+                nullptr, &identity_exhausted); !created) {
+            failure = "group could not be created";
+            // WLEN-57: a release can run out of identities inside the company. Keep the LR-REFUND transport reason.
+            if (!transport && identity_exhausted) why = RejectReason::cannot_produce;
+        } else if (added.empty()) failure = "group created no member";
+        else if (live.size() + hidden + added.size() > max_units || land.landed.size() + added.size() > max_units) {
+            failure = "group exceeds the unit budget";
+            why = RejectReason::no_population_room;
+        } else {
+            // Capture the new link before the member sort. Credit only after the group joins live.
+            if (whole.company.direct_object && moving.squads.size() == first_squad + 1
+                && moving.members.size() == first_member + 1 && moving.members.back().squad == first_squad
+                && moving.squads.back().object == entry.entity_id)
+                direct_member = moving.members.back().object;
+            std::sort(moving.members.begin(), moving.members.end(), [](const auto& a, const auto& b) { return a.object < b.object; });
+            auto movement = LandMovement::from_checkpoint(std::move(moving), land.movement.pads()); // LE-OCCUPY: the pad bodies stay
+            if (!movement) failure = "group produced an invalid roster";
+            else land.movement = std::move(*movement);
+        }
+        if (failure != nullptr) {
+            // Spawn also installs path and targeting rows before the provisional roster passes the budget check.
+            // Discard those rows with the group so a checkpoint cannot retain a squad that never deployed.
+            for (const auto& unit : added) {
+                land.requests.erase(unit.state.entity_id);
+                land.combat_state.targets.erase(unit.state.entity_id);
+            }
+            return Placement::success({failure, why, {}});
+        }
+        impl_->next_id = cursor;
+        for (auto& unit : added) {
+            // WPR-51: use the profile published by this frame's economy, including after restore.
+            if (!impl_->bonus_categories.empty()) {
+                const auto applied = impl_->apply_bonuses(unit, impl_->bonuses_for(unit, true), Impl::BonusAdjustment::gain);
+                if (!applied) return Placement::failure(applied.error());
+            }
+            const auto id = unit.state.entity_id;
+            land.bindings.emplace(id, std::pair{unit.state.type_id, unit.state.owner});
+            land.landed.insert(std::upper_bound(land.landed.begin(), land.landed.end(), id), id);
+            if (transport) transport->deployed.insert(std::upper_bound(transport->deployed.begin(), transport->deployed.end(), id), id);
+            track_victory_change(nullptr, &unit.state, false);
+        }
+        live.insert(live.end(), std::make_move_iterator(added.begin()), std::make_move_iterator(added.end()));
+        std::sort(live.begin(), live.end(), [](const LiveUnit& a, const LiveUnit& b) { return a.state.entity_id < b.state.entity_id; });
+        if (direct_member) land_record_direct(land, *impl_, whole, entry.entity_id, direct_member, live, true);
+        return Placement::success({nullptr, RejectReason::none, entry.entity_id});
+    };
     for (std::size_t index = 0; index < land.landings.size();) {
-        if (land.landings[index].finalize_frame > tick) { ++index; continue; }
-        const auto landing = land.landings[index];
-        land.landings.erase(land.landings.begin() + static_cast<std::ptrdiff_t>(index));
+        auto& landing = land.landings[index];
         const auto* binding = company_binding(land.content, landing.company);
         // LR-REFUND: a landing that cannot finish never aborts the match. The owner gets the bought company back in its pool
         // (new token, same seat), an order_rejected event names the reason, and a warning says why; its population charge
-        // ends with the record.
+        // ends with the record. The record is erased: the caller continues without advancing.
         const auto refuse = [&](const char* reason, const RejectReason why) {
-            diagnostics.push_back(detail::diagnostic(diagnostic_codes::command_rejected,
-                std::string("land reinforcement ") + reason, {}, core::Severity::warning));
+            warn(reason);
+            // Refund writes the published pool directly, without waiting for a roster rebuild.
+            if (landing.next_group == 0) land.transfers.remove({landing.owner, landing.company});
             auto& accounts = impl_->ledgers;
             const auto account = std::find_if(accounts.begin(), accounts.end(),
                 [&](const PlayerEconomy& entry) { return entry.player == landing.owner; });
@@ -267,53 +600,95 @@ core::Result<void> session_detail::Tick::land_reinforcements(std::vector<LiveUni
             Event rejected{tick, EventKind::order_rejected, landing.owner, landing.sequence};
             rejected.reason = why;
             events.push_back(rejected);
+            land.landings.erase(land.landings.begin() + static_cast<std::ptrdiff_t>(index));
         };
         if (binding == nullptr) { refuse("has no company binding", RejectReason::cannot_produce); continue; }
-        if (!impl_->next_id || impl_->next_id == std::numeric_limits<EntityId>::max()) { refuse("has no identity left", RejectReason::cannot_produce); continue; }
-        const auto rotation = yaw_rotation(landing.yaw);
-        if (!rotation) { refuse("has an unusable facing", RejectReason::invalid_position); continue; }
-        UnitState entry{impl_->next_id++, binding->type, landing.owner,
-            {landing.position.x, landing.position.y, terrain.height_at(landing.position.x, landing.position.y).value_or(Fixed{})},
-            rotation.value(), {}};
-        if (auto assigned = impl_->attribute_output(entry, landing.seat, landing.pool_token); !assigned) {
-            refuse("has no eligible controller", RejectReason::unit_not_controlled); continue;
+        const auto& data = binding->company.landing;
+        const auto depart = [&] {
+            finalize_deployed(landing, *binding);
+            landing.phase = static_cast<std::uint8_t>(session_detail::LandLandingPhase::departing);
+            landing.phase_frame = tick;
+            if (session_detail::land_phase_frames(*binding, landing.phase_of()) == 0)
+                land.landings.erase(land.landings.begin() + static_cast<std::ptrdiff_t>(index));
+            else ++index;
+        };
+        // LR5-06/07: waiting. The delay passes at equality; then no overlapping transport that is landing or unloading.
+        if (landing.phase_of() == session_detail::LandLandingPhase::waiting && tick - landing.created_frame >= rules.delay_frames) {
+            const bool blocked = std::any_of(land.landings.begin(), land.landings.end(), [&](const session_detail::LandLanding& other) {
+                if (other.sequence == landing.sequence || other.phase_of() == session_detail::LandLandingPhase::waiting
+                    || other.phase_of() == session_detail::LandLandingPhase::departing) return false;
+                const auto* other_binding = company_binding(land.content, other.company);
+                return other_binding != nullptr && landing_boxes_overlap(landing, data, other, other_binding->company.landing);
+            });
+            if (!blocked) { landing.phase = static_cast<std::uint8_t>(session_detail::LandLandingPhase::landing); landing.phase_frame = tick; }
         }
-        auto moving = land.movement.checkpoint();
-        std::vector<LiveUnit> added;
-        LandSpawnFilter filter;
-        for (const auto& member : moving.members) filter.bodies.push_back({member.position, member.profile.radius});
-        if (auto created = impl_->spawn_land_company(terrain, entry, *binding, moving, added, filter); !created) {
-            refuse("could not create its company", RejectReason::invalid_position); continue;
-        }
-        if (added.empty()) { refuse("created no member", RejectReason::invalid_position); continue; }
-        if (live.size() + added.size() > max_units) { refuse("exceeds the unit budget", RejectReason::no_population_room); continue; }
-        std::sort(moving.members.begin(), moving.members.end(), [](const auto& a, const auto& b) { return a.object < b.object; });
-        auto movement = LandMovement::from_checkpoint(std::move(moving), land.movement.pads()); // LE-OCCUPY: the pad bodies stay
-        if (!movement) { refuse("produced an invalid roster", RejectReason::invalid_position); continue; }
-        land.movement = std::move(*movement);
-        // LC-02/48: each created member carries the company population divided by the company's member count.
-        const auto share = population_share(binding->company.population_value.value_or(0),
-            static_cast<std::uint32_t>(binding->company.members.size()));
-        auto& shares = impl_->shares;
-        const auto first = added.front().state.entity_id;
-        for (auto& unit : added) {
-            const auto id = unit.state.entity_id;
-            land.bindings.emplace(id, std::pair{unit.state.type_id, unit.state.owner});
-            land.landed.insert(std::upper_bound(land.landed.begin(), land.landed.end(), id), id);
-            track_victory_change(nullptr, &unit.state, false);
-        }
-        for (const auto& member : land.movement.members())
-            if (member.object >= first && share > 0) shares.emplace(member.object, PopulationShare{landing.owner, share});
-        // LC-105 (G-11): the objects of a garrison landing register as free garrison, by object, in ascending id.
-        if (landing.garrison) for (auto& garrison : impl_->free_garrisons) if (garrison.setup.player == landing.owner)
-            for (const auto& member : land.movement.members()) {
-                if (member.object < first) continue;
-                garrison.registered.insert(std::upper_bound(garrison.registered.begin(), garrison.registered.end(), member.object),
-                    member.object);
+        // LR5-09: landing ends strictly above 98 percent of the clip; no clip ends it at once.
+        if (landing.phase_of() == session_detail::LandLandingPhase::landing) {
+            const auto length = session_detail::land_phase_frames(*binding, session_detail::LandLandingPhase::landing);
+            if (length == 0 || static_cast<std::int64_t>(tick - landing.phase_frame) * 100 > static_cast<std::int64_t>(length) * landing_end_percent) {
+                landing.phase = static_cast<std::uint8_t>(session_detail::LandLandingPhase::unloading);
+                landing.phase_frame = tick;
+                landing.hold_until = tick + rules.unload_frames;
             }
-        live.insert(live.end(), std::make_move_iterator(added.begin()), std::make_move_iterator(added.end()));
-        std::sort(live.begin(), live.end(), [](const LiveUnit& a, const LiveUnit& b) { return a.state.entity_id < b.state.entity_id; });
-        events.push_back(Event{tick, EventKind::reinforcement_unloaded, landing.owner, landing.sequence, first});
+        }
+        if (landing.phase_of() == session_detail::LandLandingPhase::unloading && tick >= landing.hold_until) {
+            const auto group = session_detail::land_unload_range(binding->company, landing.next_group);
+            if (!group) { refuse("has no expansion plan", RejectReason::cannot_produce); continue; }
+            if (group->begin != group->end) {
+                // LR5-11/13/14: the next entry (or team chunk), created at the transport pose, locked and unselectable.
+                landing.hold_until = tick + rules.unload_frames; // LR5-10: every deployment attempt rearms the hold
+                // A group that cannot be deployed ends the unloading without advancing the cursor: nothing deployed refunds the
+                // company at once (LR-REFUND), a partial company finalizes what exists (LR5-17).
+                const auto fail_group = [&](const char* reason, const RejectReason why) {
+                    if (landing.next_group == 0) { refuse(reason, why); return; }
+                    warn(reason);
+                    depart();
+                };
+                const auto placed = place(*binding, group_binding(*binding, *group), landing.owner, landing.position, landing.yaw, &landing);
+                if (!placed) return core::Result<void>::failure(placed.error());
+                if (placed.value().failure) {
+                    fail_group(placed.value().failure, placed.value().reason);
+                    continue;
+                }
+                if (landing.next_group == 0)
+                    land.transfers.change({landing.owner, landing.company}, false, land.movement.state().tick);
+                ++landing.next_group; // the cursor advances only on a deployed group
+            } else {
+                // LR5-15/16: the call after the last group finalizes. Objects that died meanwhile leave the pending list (LR5-17).
+                if (landing.next_group == 0) { refuse("created no member", RejectReason::invalid_position); continue; }
+                depart();
+                continue;
+            }
+        }
+        // LR5-18: the takeoff clip ends strictly above 98 percent (the dust ends above 50 percent, a presentation matter); no
+        // clip ends it. The frame a transport starts departing is not also its last.
+        if (landing.phase_of() == session_detail::LandLandingPhase::departing) {
+            const auto length = session_detail::land_phase_frames(*binding, session_detail::LandLandingPhase::departing);
+            if (length == 0 || (landing.phase_frame != tick
+                    && static_cast<std::int64_t>(tick - landing.phase_frame) * 100 > static_cast<std::int64_t>(length) * departing_end_percent)) {
+                land.landings.erase(land.landings.begin() + static_cast<std::ptrdiff_t>(index));
+                continue;
+            }
+        }
+        ++index;
+    }
+    // Consume rewards once after all transports. A terminal frame returned above.
+    // No pool entry, pending transport, population share or free-garrison registration.
+    for (const auto& reward : land_rewards_) {
+        const auto sequence = land.next_landing++;
+        const auto* binding = company_binding(land.content, reward.company);
+        const auto placed = binding ? place(*binding, *binding, reward.owner, reward.position, {}, nullptr)
+                                    : Placement::success({"has no company binding", RejectReason::cannot_produce, {}});
+        if (!placed) return core::Result<void>::failure(placed.error());
+        const auto& result = placed.value();
+        if (result.failure) {
+            warn(result.failure);
+            Event rejected{tick, EventKind::order_rejected, reward.owner, sequence};
+            rejected.reason = result.reason;
+            events.push_back(rejected);
+        } else {
+            events.push_back(Event{tick, EventKind::reinforcement_unloaded, reward.owner, sequence, result.first});
+        }
     }
     return core::Result<void>::success();
 }

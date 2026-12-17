@@ -163,6 +163,7 @@ struct StartFaction final {
     CorruptionPair corruption_production_price{Fixed::from_raw(Fixed::scale), Fixed::from_raw(Fixed::scale)};
     CorruptionPair corruption_production_time{Fixed::from_raw(Fixed::scale), Fixed::from_raw(Fixed::scale)};
     CorruptionPair corruption_pad_price{Fixed::from_raw(Fixed::scale), Fixed::from_raw(Fixed::scale)};
+    std::optional<sim::math::Fixed> flight_step{}; // TL-22: Space_Retreat_Flight_Move_Increment
 };
 
 struct FactionForces final {
@@ -206,7 +207,8 @@ struct StartInputs final {
     sim::math::Fixed fog_cell_size{sim::math::Fixed::from_raw(std::int64_t{100} * sim::math::Fixed::scale)};
     sim::math::Fixed fog_regrow_seconds{sim::math::Fixed::from_raw(std::int64_t{6} * sim::math::Fixed::scale)};
     // DesiredLandFOWCellSize and LandFOWRegrowTime from gameconstants.xml: the land fog grid's requested cell size and
-    // regrow time (LC-85). Zero until read: a land start without them is refused by land_fog_rules, never defaulted.
+    // regrow time (LC-85). The XML reader fills an omitted one with the code default; zero (synthetic inputs, or an
+    // authored value that is not a positive number) is refused by land_fog_rules.
     sim::math::Fixed land_fog_cell_size{};
     sim::math::Fixed land_fog_regrow_seconds{};
     sim::tactical::VictoryCondition space_victory_condition{sim::tactical::VictoryCondition::enemy_starbase_destroyed};
@@ -427,8 +429,7 @@ struct AiLandEconomy final {
 // extents centred on the origin (Coruscant: 130 x 130 cells of 100 from (-6500, 6500), as
 // recorded), in cells of DesiredSpaceFOWCellSize, at most 512 a side, serviced every 16 frames
 // with the SpaceFOWRegrowTime ramp. None when the map declares no extents.
-// V-22: skirmish captures establish the active density policy independently of the shared
-// dense-cell kernel. Campaign entry retains its previous policy pending its own observation.
+// V-22: a battle launched from the campaign keeps the dense mask of its hazards; skirmish setup drops it.
 enum class SpaceFogContext { skirmish, campaign };
 [[nodiscard]] core::Result<SpaceFogContext> replay_fog_context(const sim::tactical::TacticalSetup& setup);
 [[nodiscard]] core::Result<std::optional<sim::tactical::FogRules>> fog_rules(const StartInputs& inputs,

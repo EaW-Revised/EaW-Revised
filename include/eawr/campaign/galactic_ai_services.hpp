@@ -15,6 +15,7 @@
 
 namespace eawr::script::foc::ai { class GalacticFunding; }
 
+namespace eawr::script::foc::ai { class GalacticWorld; }
 namespace eawr::campaign {
 class GameSession;
 // WGA-50..56: retained plan listeners observe actual admission/return. They do
@@ -44,7 +45,7 @@ struct OwnedGalacticAiBattleNotice {
     }
 };
 // What the native AI battle listener reads of a notice (async lane inbox, A2.1). Owned plain data, so the AI side can apply it at its
-// next window start and a save can hold it: the conflict keeps its identity, layer, planet and each force's id, owner, parent and
+// next window start and a save can hold it: the conflict keeps its identity, layer, planet, invader, defender and each force's id, owner, parent and
 // carrier; the result keeps its conflict, winner, retreat player and each force's id and disposition; `fleets` lists, ascending, the
 // fleets of the notice's world that a force names as its id, parent or carrier. Observers of the full notice read GalacticAiBattleNotice.
 struct GalacticAiBattleFacts {
@@ -58,6 +59,8 @@ struct GalacticAiBattleFacts {
     friend bool operator==(const GalacticAiBattleFacts&, const GalacticAiBattleFacts&) = default;
 };
 [[nodiscard]] GalacticAiBattleFacts galactic_ai_battle_facts(const GalacticAiBattleNotice&);
+// What the runtime's battle listener records for the AI's "time since" values (WGA-517/518, GGL-02).
+void record_galactic_ai_conflict(script::foc::ai::GalacticWorld&, const GalacticAiBattleFacts&);
 struct GalacticAiServices {
     std::shared_ptr<script::foc::galactic_ai::StateContributor> state;
     std::function<core::Result<void>(const GalacticAiBattleNotice&)> battle;

@@ -22,6 +22,16 @@ namespace {
     return {value.x, value.z, -value.y};
 }
 
+// Grab the packed array's writable storage once, while it is still private. A failed
+// resize must not leave the caller writing through a short buffer.
+template <typename Packed>
+[[nodiscard]] auto resize_stream(Packed& stream, const std::size_t count) -> decltype(stream.ptrw()) {
+    if (count == 0) return nullptr;
+    const auto size = static_cast<int64_t>(count);
+    stream.resize(size);
+    return stream.size() == size ? stream.ptrw() : nullptr;
+}
+
 [[nodiscard]] Image::Format image_format(const assets::PixelFormat format) {
     switch (format) {
     case assets::PixelFormat::rgba8: return Image::FORMAT_RGBA8;
@@ -461,54 +471,52 @@ bool GodotRenderer::Impl::apply_texture_drop(RenderingServer& rendering, const s
             PackedInt32Array bones;
             PackedFloat32Array weights;
             PackedInt32Array indices;
-            vertices.resize(static_cast<int64_t>(submesh.vertices.size()));
-            normals.resize(static_cast<int64_t>(submesh.vertices.size()));
-            uv.resize(static_cast<int64_t>(submesh.vertices.size()));
-            colors.resize(static_cast<int64_t>(submesh.vertices.size()));
-            tangents.resize(static_cast<int64_t>(submesh.vertices.size() * 4));
-            if (custom0) binormals.resize(static_cast<int64_t>(submesh.vertices.size() * 3));
-            if (palette_skinned || rigid_skinned) {
-                bones.resize(static_cast<int64_t>(submesh.vertices.size() * 4));
-                weights.resize(static_cast<int64_t>(submesh.vertices.size() * 4));
-                target.skinned = true;
-            }
+            // No resize or assignment to the engine until every stream has been filled.
+            // Avoid a GDExtension method call per vertex component and triangle index.
+            const auto count = submesh.vertices.size();
+            const bool skinned = palette_skinned || rigid_skinned;
+            auto* const vertex_out = resize_stream(vertices, count);
+            auto* const normal_out = resize_stream(normals, count);
+            auto* const uv_out = resize_stream(uv, count);
+            auto* const color_out = resize_stream(colors, count);
+            auto* const tangent_out = resize_stream(tangents, count * 4);
+            auto* const binormal_out = custom0 ? resize_stream(binormals, count * 3) : nullptr;
+            auto* const bone_out = skinned ? resize_stream(bones, count * 4) : nullptr;
+            auto* const weight_out = skinned ? resize_stream(weights, count * 4) : nullptr;
+            if (count != 0 && (!vertex_out || !normal_out || !uv_out || !color_out || !tangent_out
+                || (custom0 && !binormal_out) || (skinned && (!bone_out || !weight_out)))) return false;
+            if (skinned) target.skinned = true;
             for (std::size_t index = 0; index < submesh.vertices.size(); ++index) {
                 const assets::Vertex vertex = rigid_bind
                     ? animation::Player::rigid_vertex_to_bind(*rigid_bind, submesh.vertices[index])
                     : submesh.vertices[index];
                 // A rigid mesh's stored normal is in its bone's space; a family that reads it there keeps it.
-                const Vector3 authored_normal = axis_convert(submesh.vertices[index].normal);
+                const Vector3 point = axis_convert(vertex.position);
                 const Vector3 normal = axis_convert(legacy::upload_normal(
                     bone_space_normals, submesh.vertices[index].normal, vertex.normal)).normalized();
                 if (render_categories::ablation != "off") {
-                    const auto point = axis_convert(vertex.position);
                     if (!target.diagnostic_bounds) target.diagnostic_bounds = AABB(point, Vector3());
                     else target.diagnostic_bounds->expand_to(point);
                 }
                 const Vector3 tangent = axis_convert(vertex.tangent).normalized();
                 const Vector3 binormal = axis_convert(vertex.binormal).normalized();
-                vertices.set(static_cast<int64_t>(index), axis_convert(vertex.position));
-                {
-                    const auto point = axis_convert(vertex.position);
-                    if (!target.batch_bounds) target.batch_bounds = AABB(point, Vector3());
-                    else target.batch_bounds->expand_to(point);
-                }
-                normals.set(static_cast<int64_t>(index), normal);
-                uv.set(static_cast<int64_t>(index),
-                    Vector2(vertex.texcoord[0].x, vertex.texcoord[0].y));
+                vertex_out[index] = point;
+                if (!target.batch_bounds) target.batch_bounds = AABB(point, Vector3());
+                else target.batch_bounds->expand_to(point);
+                normal_out[index] = normal;
+                uv_out[index] = Vector2(vertex.texcoord[0].x, vertex.texcoord[0].y);
                 // Authored vertex colour; only shaders that read COLOR see it.
-                colors.set(static_cast<int64_t>(index),
-                    Color(vertex.color.x, vertex.color.y, vertex.color.z, vertex.color.w));
-                tangents.set(static_cast<int64_t>(index * 4), tangent.x);
-                tangents.set(static_cast<int64_t>(index * 4 + 1), tangent.y);
-                tangents.set(static_cast<int64_t>(index * 4 + 2), tangent.z);
-                tangents.set(static_cast<int64_t>(index * 4 + 3),
-                    normal.cross(tangent).dot(binormal) < 0.0 ? -1.0F : 1.0F);
+                color_out[index] = Color(vertex.color.x, vertex.color.y, vertex.color.z, vertex.color.w);
+                tangent_out[index * 4] = tangent.x;
+                tangent_out[index * 4 + 1] = tangent.y;
+                tangent_out[index * 4 + 2] = tangent.z;
+                tangent_out[index * 4 + 3] = normal.cross(tangent).dot(binormal) < 0.0 ? -1.0F : 1.0F;
                 if (bone_space_normals) {
+                    const Vector3 authored_normal = axis_convert(submesh.vertices[index].normal);
                     const auto channel = legacy::authored_normal_channel({static_cast<float>(authored_normal.x),
                         static_cast<float>(authored_normal.y), static_cast<float>(authored_normal.z)});
                     for (std::size_t axis = 0; axis < 3; ++axis) {
-                        binormals.set(static_cast<int64_t>(index * 3 + axis), channel[axis]);
+                        binormal_out[index * 3 + axis] = channel[axis];
                     }
                 } else if (authored_binormals) {
                     const Vector3 authored = axis_convert(vertex.binormal);
@@ -518,17 +526,17 @@ bool GodotRenderer::Impl::apply_texture_drop(RenderingServer& rendering, const s
                         {static_cast<float>(authored.x), static_cast<float>(authored.y),
                             static_cast<float>(authored.z)});
                     for (std::size_t axis = 0; axis < 3; ++axis) {
-                        binormals.set(static_cast<int64_t>(index * 3 + axis), coefficients[axis]);
+                        binormal_out[index * 3 + axis] = coefficients[axis];
                     }
                 }
                 if (rigid_skinned) {
                     if (!mark_skin_bone_usage(target.skin_used_bones, static_cast<std::uint32_t>(mesh.bone), 1.0F))
                         return false;
-                    bones.set(static_cast<int64_t>(index * 4), mesh.bone);
-                    weights.set(static_cast<int64_t>(index * 4), 1.0F);
+                    bone_out[index * 4] = mesh.bone;
+                    weight_out[index * 4] = 1.0F;
                     for (std::size_t influence = 1; influence < 4; ++influence) {
-                        bones.set(static_cast<int64_t>(index * 4 + influence), 0);
-                        weights.set(static_cast<int64_t>(index * 4 + influence), 0.0F);
+                        bone_out[index * 4 + influence] = 0;
+                        weight_out[index * 4 + influence] = 0.0F;
                     }
                 } else if (palette_skinned) {
                     for (std::size_t influence = 0; influence < 4; ++influence) {
@@ -540,16 +548,15 @@ bool GodotRenderer::Impl::apply_texture_drop(RenderingServer& rendering, const s
                             ? 0U : submesh.skin_bones[local];
                         if (global >= source.bones.size()) return false;
                         if (!mark_skin_bone_usage(target.skin_used_bones, global, weight)) return false;
-                        bones.set(static_cast<int64_t>(index * 4 + influence),
-                            static_cast<std::int32_t>(global));
-                        weights.set(static_cast<int64_t>(index * 4 + influence), weight);
+                        bone_out[index * 4 + influence] = static_cast<std::int32_t>(global);
+                        weight_out[index * 4 + influence] = weight;
                     }
                 }
             }
-            indices.resize(static_cast<int64_t>(submesh.indices.size()));
+            auto* const index_out = resize_stream(indices, submesh.indices.size());
+            if (!submesh.indices.empty() && !index_out) return false;
             for (std::size_t index = 0; index < submesh.indices.size(); ++index) {
-                indices.set(static_cast<int64_t>(index),
-                    detail::uploaded_triangle_index(submesh.indices, index));
+                index_out[index] = detail::uploaded_triangle_index(submesh.indices, index);
             }
             Array arrays;
             arrays.resize(RenderingServer::ARRAY_MAX);

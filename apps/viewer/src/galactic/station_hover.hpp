@@ -26,8 +26,7 @@ namespace eawr::viewer::galactic {
     if (owner_faction.empty() || level < 1) return {};
     const auto side = presentation::ui::allegiance_emblem_index(owner_faction, sides);
     if (side >= 3) return "Pirate_Asteroid_Base";
-    // Five authored levels per side; a level past them names nothing.
-    if (level > 5) return {};
+    // The level count comes from the mod's station chain (#10319); a level the chain lacks resolves no type.
     const auto& name = side == 0 ? sides.good : side == 1 ? sides.evil : sides.corrupt;
     return name + "_Star_Base_" + std::to_string(level);
 }

@@ -18,6 +18,8 @@ namespace eawr::skirmish {
 namespace {
 void drop_skipped_launch_content(SessionContent& content, const units::UnitTables& tables,
     std::vector<core::Diagnostic>& skipped, core::LoadNoteBuffer& notes);
+void note_ability_losses(std::span<const core::Diagnostic> warnings, core::LoadNoteBuffer& notes);
+void note_dropped_parts(std::span<const core::Diagnostic> warnings, core::LoadNoteBuffer& notes);
 }
 
 core::Result<SessionContent> session_content(
@@ -45,11 +47,39 @@ core::Result<SessionContent> session_content(
     if (!combat) return ContentResult::failure(combat.error());
     content.combat = std::move(combat).value();
     phase.emplace(gc_profile::Phase::sc_abilities);
-    auto abilities = units::ability_table(tables, humans,
-        [](std::string_view unit, std::string_view ability) { return roster_ability_reason(unit, ability).empty(); },
-        true, errors, diagnostics, &load_notes);
+    const auto bind_abilities = [&](const units::ContentErrors policy) {
+        return units::ability_table(tables, humans,
+            [](std::string_view unit, std::string_view ability) { return roster_ability_reason(unit, ability).empty(); },
+            true, policy, diagnostics, &load_notes);
+    };
+    const auto before_abilities = diagnostics->size();
+    auto abilities = bind_abilities(errors);
+    // A campaign must not stop on one ability (WSD-01: the original leaves such a row inert): bind a refused campaign
+    // table again row by row, and say what was refused. Content that binds strictly is untouched.
+    if (!abilities && spawn_policy.mode != units::SpawnPolicy::Mode::skirmish) {
+        core::LoadNote note;
+        note.code = "EAWR-LOAD-0451";
+        note.object = "ability table";
+        note.tag = "Unit_Ability";
+        note.action = core::LoadAction::runtime_degraded;
+        note.effective_value = "refused rows left out";
+        note.diagnostic_code = abilities.error().code;
+        note.message = "campaign content holds an ability this build refuses; that ability is left out: "
+            + abilities.error().message;
+        load_notes.append(std::move(note));
+        diagnostics->resize(before_abilities);
+        abilities = bind_abilities(units::ContentErrors::skip_object);
+    }
     if (!abilities) return ContentResult::failure(abilities.error());
     content.abilities = std::move(abilities).value();
+    // A campaign ledger names every unit that lost an ability row or a spawn, not only the first refusal.
+    if (spawn_policy.mode != units::SpawnPolicy::Mode::skirmish) {
+        note_ability_losses(std::span<const core::Diagnostic>(*diagnostics).subspan(before_abilities), load_notes);
+        // The ability rows above are noted already; note the other warnings.
+        note_dropped_parts(std::span<const core::Diagnostic>(*diagnostics).first(before_abilities), load_notes);
+    } else {
+        note_dropped_parts(*diagnostics, load_notes);
+    }
     phase.emplace(gc_profile::Phase::sc_drop);
     drop_skipped_launch_content(content, tables, *diagnostics, load_notes);
     core::LoadNoteCollector collected;
@@ -72,6 +102,54 @@ std::string skipped_name(const core::Diagnostic& diagnostic) {
     rest.remove_prefix(1);
     const auto end = rest.find('\'');
     return end == std::string_view::npos ? std::string{} : std::string(rest.substr(0, end));
+}
+
+// The ability binder's per-unit warnings ("unit 'ID' ..." and "unit type 'ID' ..."), one note per unit type with all
+// its reasons. A skipped type ("skipped unit type ...") has its own note from drop_skipped_launch_content.
+void note_ability_losses(const std::span<const core::Diagnostic> warnings, core::LoadNoteBuffer& notes) {
+    std::map<std::string, core::LoadNote> units;
+    for (const auto& warning : warnings) {
+        const std::string_view message = warning.message;
+        if (!message.starts_with("unit '") && !message.starts_with("unit type '")) continue;
+        const auto begin = message.find('\'') + 1;
+        const auto end = message.find('\'', begin);
+        if (end == std::string_view::npos) continue;
+        auto [found, added] = units.try_emplace(std::string(message.substr(begin, end - begin)));
+        auto& note = found->second;
+        if (!added) {
+            note.message += "; " + warning.message;
+            continue;
+        }
+        note.code = "EAWR-LOAD-0451";
+        note.object = found->first;
+        note.tag = "Unit_Ability";
+        note.action = core::LoadAction::runtime_degraded;
+        note.effective_value = "ability row or spawn left out";
+        note.diagnostic_code = warning.code;
+        note.message = warning.message;
+    }
+    for (auto& [name, note] : units) notes.append(std::move(note));
+}
+
+// A warning that keeps a type but drops a part of it travels with the skipped types, which only load notes leave for
+// the degradation summary. Every loader binds its content here, so this is the one adapter. A skipped type is an error
+// and has its own note.
+void note_dropped_parts(const std::span<const core::Diagnostic> warnings, core::LoadNoteBuffer& notes) {
+    for (const auto& warning : warnings) {
+        if (warning.severity != core::Severity::warning
+            || (warning.code != units::diagnostic_codes::combat && warning.code != units::diagnostic_codes::abilities)) continue;
+        core::LoadNote note;
+        note.code = warning.code;
+        // The first quoted name is the unit or projectile the message is about.
+        const auto begin = warning.message.find('\'');
+        const auto end = begin == std::string::npos ? begin : warning.message.find('\'', begin + 1);
+        note.object = end == std::string::npos ? warning.message : warning.message.substr(begin + 1, end - begin - 1);
+        note.action = core::LoadAction::runtime_degraded;
+        note.effective_value = "part left out or bounded";
+        note.diagnostic_code = warning.code;
+        note.message = warning.message;
+        notes.append(std::move(note));
+    }
 }
 
 core::LoadNote placement_note(const std::string& what, const std::string& type, const core::Diagnostic& why) {
@@ -479,8 +557,8 @@ core::Result<std::optional<sim::tactical::FogRules>> fog_rules(const StartInputs
     rules.cells_wide = cells(*width);
     rules.cells_tall = cells(*height);
     rules.ramp_down_step = step.value();
-    // V-22: normal skirmish setup retains full sight through asteroid fields and ion nebulas.
-    // Keep campaign's previous WHZ-09 mask until its activation has a runtime control.
+    // V-22: normal skirmish setup retains full sight through asteroid fields and ion nebulas; a battle
+    // launched from the campaign keeps the WHZ-09 mask.
     if (context == SpaceFogContext::campaign && inputs.tables != nullptr) {
         const units::FootprintTypeSelection selection(*inputs.tables);
         for (const auto& placement : inputs.placements) {
@@ -511,6 +589,7 @@ sim::tactical::VictoryRules victory_rules(const sim::tactical::TacticalSetup& se
     sim::tactical::VictoryRules rules;
     rules.condition = condition;
     for (const auto& type : tables.units) {
+        if (type.victory_relevant && type.selectable) rules.story_counted_types.push_back(type_id(type.id));
         if (tables.is_script_named(type.id)) continue; // SSU-09: a lookup-only type is no roster member and decides no victory
         if (type.kind == units::UnitKind::station && type.victory_relevant) rules.starbase_types.push_back(type_id(type.id));
         if (type.victory_relevant) rules.relevant_types.push_back(type_id(type.id));
@@ -520,6 +599,8 @@ sim::tactical::VictoryRules victory_rules(const sim::tactical::TacticalSetup& se
         rules.starbase_types.end());
     std::sort(rules.relevant_types.begin(), rules.relevant_types.end());
     rules.relevant_types.erase(std::unique(rules.relevant_types.begin(), rules.relevant_types.end()), rules.relevant_types.end());
+    std::sort(rules.story_counted_types.begin(), rules.story_counted_types.end());
+    rules.story_counted_types.erase(std::unique(rules.story_counted_types.begin(), rules.story_counted_types.end()), rules.story_counted_types.end());
     for (const auto& player : setup.players) {
         rules.installed_players.push_back(player.player_id); // WBF-08 includes non-playable players.
         if (!player.commandable()) continue;

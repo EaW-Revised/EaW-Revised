@@ -29,6 +29,7 @@
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/presentation/camera/constants_source.hpp"
+#include "eawr/presentation/model_upload.hpp"
 #include "eawr/presentation/space/environment_scene.hpp"
 #include "eawr/presentation/space/space.hpp"
 #include "eawr/scene/scene.hpp"
@@ -47,6 +48,7 @@
 #include <pugixml.hpp>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <numbers>
 #include <span>
 #include <sstream>
@@ -165,8 +167,7 @@ struct SurfaceMaterial final {
         {},
     };
     // PS-09: galaxy nebula surfaces use the same authored material plan as space environments.
-    const bool mounted_planet = surface.route == space::SceneRoute::planet
-        && galactic_view::planet_surface_uses_mounted_effect(!planet_alias.empty(), eawr::viewer::model_preview::mesh_levels(surface.mesh_name).alt);
+    const bool mounted_planet = surface.route == space::SceneRoute::planet && !planet_alias.empty();
     if ((surface.route == space::SceneRoute::planet && !mounted_planet) || surface.route == space::SceneRoute::nebula) {
         const space::EnvironmentEffectPlan plan = space::plan_environment_effect(
             model, surface.mesh_index, surface.submesh_index, surface.route == space::SceneRoute::planet ? "galaxy_scroll" : "t0", inputs);
@@ -256,10 +257,11 @@ struct SurfaceMaterial final {
     return normal_maps;
 }
 
-[[nodiscard]] scene::TextureProcessing family_processing(const SurfaceMaterial& planned, const std::string_view name,
+[[nodiscard]] scene::TextureProcessing family_processing(const SurfaceMaterial& planned, const space::SceneRoute route,
+                                                         const std::string_view name,
                                                          const std::vector<std::string>& normal_maps) {
     return planned.legacy_selector == nullptr ? scene::TextureProcessing::none
-        : galactic_family_processing(*planned.legacy_selector, name, normal_maps);
+        : galactic_family_processing(*planned.legacy_selector, name, normal_maps, route == space::SceneRoute::planet);
 }
 
 // The texture read-ahead's plan: what the upload will ask for, per surface, in the order it asks.
@@ -283,7 +285,7 @@ public:
             const auto normal_maps = normal_map_names(planned);
             static_cast<void>(family_binding_textures(planned.material, [&](const std::string_view name) -> std::optional<assets::Texture> {
                 if (const auto path = probe_texture(*filesystem_, name))
-                    result.push_back({*path, family_processing(planned, name, normal_maps)});
+                    result.push_back({*path, family_processing(planned, surface.route, name, normal_maps)});
                 return std::nullopt;
             }));
         }
@@ -668,7 +670,8 @@ bool GalacticMode::State::upload_models() {
     } read_ahead{asset_ahead};
     if (asset_ahead) asset_ahead->start();
     std::map<std::string, std::size_t> by_path;
-    std::map<std::string, assets::Texture> textures;
+    using SharedTexture = std::shared_ptr<const assets::Texture>;
+    std::map<std::string, SharedTexture> textures;
     sim::AssetId next_asset = 1;
     // Census runs only: every 12th distinct model, sample where the upload phase holds its memory.
     std::size_t marked_bucket = std::numeric_limits<std::size_t>::max();
@@ -676,7 +679,7 @@ bool GalacticMode::State::upload_models() {
         if (!MemoryAttribution::enabled() || models.size() / 12 == marked_bucket) return;
         marked_bucket = models.size() / 12;
         std::uint64_t texture_bytes = 0;
-        for (const auto& entry : textures) texture_bytes += assets::payload_capacity(entry.second).texture_payload_bytes;
+        for (const auto& entry : textures) texture_bytes += assets::payload_capacity(*entry.second).texture_payload_bytes;
         MemoryAttribution::load_detail("gc.upload_models", models.size(), texture_bytes);
     };
     std::size_t chained_by_upload = 0; // legacy #6726: textures this thread gave a chain (none while the read-ahead runs)
@@ -684,34 +687,26 @@ bool GalacticMode::State::upload_models() {
     // legacy #6726: a mod texture that stops above 1x1 gets its chain once per path and policy, at scene load (never per frame; on
     // the read-ahead's threads when they run); a complete chain is untouched. The same file wanted with two policies is two entries.
     const auto load_texture = [&](const std::string_view declared, std::string& logical,
-                                  const scene::TextureProcessing processing) -> std::optional<assets::Texture> {
+                                  const scene::TextureProcessing processing) -> SharedTexture {
         const auto path = probe_texture(*filesystem, declared);
-        if (!path) return std::nullopt;
+        if (!path) return {};
         logical = *path;
         const std::string key = ComposeTextureCache::key(*path, processing);
         if (const auto cached = textures.find(key); cached != textures.end()) return cached->second;
-        return timed(detail.texture_take, [&]() -> std::optional<assets::Texture> {
-            std::optional<assets::Texture> normalized;
-            if (asset_ahead) {
-                auto loaded = asset_ahead->take_texture(*path, processing);
-                if (!loaded) return std::nullopt;
-                auto result = space::normalize_texture(loaded.value());
-                if (!result) return std::nullopt;
-                normalized = std::move(result.value());
-            } else {
-                auto loaded = assets::load_texture(*filesystem, *path);
-                if (!loaded) return std::nullopt;
+        return timed(detail.texture_take, [&]() -> SharedTexture {
+            auto loaded = asset_ahead ? asset_ahead->take_texture(*path, processing) : assets::load_texture(*filesystem, *path);
+            if (!loaded) return {};
+            if (!asset_ahead) {
                 const auto chain_start = std::chrono::steady_clock::now();
                 if (apply_galactic_chain(loaded.value(), processing)) {
                     ++chained_by_upload;
                     chain_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - chain_start).count();
                 }
-                auto result = space::normalize_texture(loaded.value());
-                if (!result) return std::nullopt;
-                normalized = std::move(result.value());
             }
+            auto normalized = space::normalize_texture(std::move(loaded).value());
+            if (!normalized) return {};
             ++detail.textures;
-            return textures.emplace(key, std::move(*normalized)).first->second;
+            return textures.emplace(key, std::make_shared<const assets::Texture>(std::move(normalized).value())).first->second;
         });
     };
     const auto environment = content ? content->lighting : galactic_view::galaxy_lighting({});
@@ -771,7 +766,8 @@ bool GalacticMode::State::upload_models() {
             continue;
         }
         ++detail.models;
-        const assets::Model& model = loaded.value();
+        const auto owner = std::make_shared<const assets::Model>(std::move(loaded).value());
+        const assets::Model& model = *owner;
         const auto levels = eawr::viewer::model_preview::unit_levels(model, std::nullopt, mesh_detail);
         const auto surfaces = eawr::viewer::model_preview::unit_surfaces(model, levels);
         auto bind_player = animation::Player::create(model);
@@ -892,12 +888,10 @@ bool GalacticMode::State::upload_models() {
             // Environment surfaces are a material inspection view: their baked
             // geometry drops the skeleton. Keep the authored mesh/submesh and
             // complete bone palette for the shared animated/billboard renderer.
-            assets::Model geometry = model;
-            geometry.meshes = {model.meshes[surface.mesh_index]};
-            geometry.meshes.front().submeshes = {model.meshes[surface.mesh_index].submeshes[surface.submesh_index]};
+            const eawr::presentation::ModelUpload geometry{owner, ModelSurface{surface.mesh_index, surface.submesh_index, false}};
             MaterialDescription material = planned.material; // `planned` stays whole: the chain policy reads its bindings
             const auto& declared = planned.declared;
-            std::optional<assets::Texture> primary;
+            SharedTexture primary;
             std::vector<GodotRenderer::BindingTexture> extra;
             std::string missing;
             for (const auto& [binding, name] : declared) {
@@ -911,7 +905,7 @@ bool GalacticMode::State::upload_models() {
                     item.texture = logical;
                     primary = std::move(texture);
                 } else {
-                    extra.push_back({binding, std::move(*texture)});
+                    extra.push_back({binding, {}, std::move(texture)});
                 }
             }
             if (!missing.empty() || !primary) {
@@ -922,7 +916,7 @@ bool GalacticMode::State::upload_models() {
                 std::string unused;
                 const auto normal_maps = normal_map_names(planned);
                 for (auto& family : family_binding_textures(material, [&](const std::string_view name) {
-                         return load_texture(name, unused, family_processing(planned, name, normal_maps));
+                         return load_texture(name, unused, family_processing(planned, surface.route, name, normal_maps));
                      })) {
                     extra.push_back(std::move(family));
                 }
@@ -932,7 +926,7 @@ bool GalacticMode::State::upload_models() {
             const bool effect_clock = surface_reads_clock(surface.route, material);
             if (legacy::reads_effect_time(material)) material.bindings.push_back({"eawr_effect_time", 0.0F});
             item.asset = next_asset++;
-            auto uploaded = timed(detail.gpu, [&] { return target.upload(item.asset, geometry, *primary, material, extra); });
+            auto uploaded = timed(detail.gpu, [&] { return target.upload_cached(item.asset, geometry, primary, material, extra); });
             if (!uploaded) {
                 item.asset = 0;
                 skip(core::format_diagnostic(uploaded.error()));
@@ -940,7 +934,7 @@ bool GalacticMode::State::upload_models() {
             }
             if (idle_clip) {
                 // ASD-01: a clip that parses but does not fit this model plays nothing; the surface is still drawn.
-                if (auto player = degraded.bind(*filesystem, geometry, *idle_clip, idle_path)) item.idle.emplace(std::move(*player));
+                if (auto player = degraded.bind(*filesystem, model, *idle_clip, idle_path)) item.idle.emplace(std::move(*player));
             }
             if (effect_clock) {
                 upload.effect_clock_assets.push_back(item.asset);
@@ -977,8 +971,8 @@ bool GalacticMode::State::upload_models() {
 }
 
 void GalacticMode::State::prepare_asset_ahead(const galactic_view::GalaxySnapshotStub& scene) {
-    // A lobby launch and a restore prepare through other owners and keep the plain upload.
-    if (!filesystem || options.lan_start || options.restore_save || options.campaign == galactic_view::synthetic_campaign) return;
+    // Solo restore prepares the same scene before applying the checkpoint.
+    if (!filesystem || options.lan_start || options.campaign == galactic_view::synthetic_campaign) return;
     // The order upload_models asks in: the planets, the authored stations, the fleet model, the selection cursor.
     std::vector<std::string> paths;
     for (const auto& planet : scene.planets) paths.push_back(planet.model);
@@ -1515,7 +1509,7 @@ PreparedPlanetModel prepare_planet_thumbnail_model(const vfs::Vfs& filesystem, c
         if (item.material.route == MaterialRoute::legacy_effect) {
             const auto normal_maps = normal_map_names(planned);
             for (auto& family : family_binding_textures(item.material, [&](const std::string_view name) {
-                     return load_texture(name, family_processing(planned, name, normal_maps));
+                     return load_texture(name, family_processing(planned, surface.route, name, normal_maps));
                  }))
                 item.extra.push_back(std::move(family));
         }

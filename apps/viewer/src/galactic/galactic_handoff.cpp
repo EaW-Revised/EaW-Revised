@@ -1,4 +1,5 @@
 #include "galactic_mode_internal.hpp"
+#include "pause_banner_widget.hpp"
 #include "../root_resize_settle.hpp"
 #include "battle_seat_view.hpp"
 #include "bink_load_notes.hpp"
@@ -134,47 +135,45 @@ void GalacticMode::State::release_battle_presentation() {
     if (mouse_cursor) mouse_cursor->update("POINTER_NORMAL", 0);
 }
 
+// #10375: a seat that stayed out of the running battle watches it from its galaxy ("Watch battle" on the "Battle in
+// progress" banner) and returns with "Galactic map" on the "Spectating" banner of the battle view. The first press makes it a spectator through the session's
+// own join order; the switch between the two views afterwards is this viewer's alone.
 void GalacticMode::State::sync_watch_navigation(const platform::LiveGameFrame& frame) {
     const auto seat = sim::SeatId{galaxy->local.seat};
-    if (!viewer::galactic::battle_can_watch(frame, seat)) {
-        if (watch_nav) watch_nav->hide();
-        return;
-    }
-    const auto size = host->get_viewport()->get_visible_rect().size;
-    if (!watch_layer) {
-        watch_layer = memnew(CanvasLayer); watch_layer->set_layer(26); host->add_child(watch_layer);
-        watch_nav = memnew(EawrUiButton); watch_layer->add_child(watch_nav);
-        watch_nav->set_name("SpectatorNavigation"); watch_nav->set_fit_to_rect(true);
-        auto* relay = memnew(EawrOverlayButton); watch_layer->add_child(relay); relay->hide();
-        relay->set_action([this] {
-            if (!game || !galaxy) return;
-            const auto current = game->frame(sim::SeatId{galaxy->local.seat});
-            if (!viewer::galactic::battle_can_watch(current, sim::SeatId{galaxy->local.seat})) return;
-            if (watch_conflict != current.conflict->id) { watch_conflict = current.conflict->id; spectator_on_map = false; }
-            spectator_on_map = !spectator_on_map;
-        });
-        watch_nav->connect("pressed", callable_mp(relay, &EawrOverlayButton::activate));
-    }
-    if (size != watch_size) {
-        const auto rect = battle_dialog ? battle_dialog->watch_rect() : std::nullopt;
-        watch_size = size;
-        watch_layout_valid = rect.has_value();
-        if (rect) {
-            watch_nav->set_position(Vector2(static_cast<float>(rect->x), static_cast<float>(rect->y)));
-            watch_nav->set_size(Vector2(static_cast<float>(rect->width), static_cast<float>(rect->height)));
-            if (kit_theme_builder) watch_nav->set_theme(kit_theme_builder(size));
-        }
-    }
-    if (!watch_layout_valid) { watch_nav->hide(); return; }
-    const bool watching = !(spectator_on_map && watch_conflict == frame.conflict->id);
-    if (!watch_caption_state || *watch_caption_state != watching) {
-        const auto key = watching ? "TEXT_EAWR_GALACTIC_MAP" : "TEXT_EAWR_WATCH_BATTLE";
-        const auto caption = String::utf8(battle_text ? battle_text(key).c_str() : key);
-        watch_nav->set_text(caption);
-        watch_nav->set_meta("spectator_view", watching);
-        watch_caption_state = watching;
-    }
-    watch_nav->show();
+    watch_offered = viewer::galactic::battle_offers_watch(frame, seat) && !(battle_dialog && battle_dialog->visible());
+    const bool watching = viewer::galactic::battle_can_watch(frame, seat) && !(spectator_on_map && watch_conflict == frame.conflict->id);
+    if (frame.conflict) watched_planet = static_cast<sim::galactic::PlanetId>(frame.conflict->planet);
+    if (watching && !watch_layer) { watch_layer = memnew(CanvasLayer); watch_layer->set_layer(26); host->add_child(watch_layer); }
+    service_watch_banner(*this, watching);
+}
+
+void GalacticMode::State::leave_watched_battle() {
+    if (!game || !galaxy) return;
+    const auto current = game->frame(sim::SeatId{galaxy->local.seat});
+    if (!viewer::galactic::battle_can_watch(current, sim::SeatId{galaxy->local.seat})) return;
+    watch_conflict = current.conflict->id;
+    spectator_on_map = true;
+}
+
+// The planet of the battle this seat stays out of, named as the map labels it (its own display name, else its type's text).
+std::string GalacticMode::State::watched_planet_name() const {
+    const auto facts = hud_facts.find(watched_planet);
+    if (facts != hud_facts.end() && !facts->second.display_name.empty()) return facts->second.display_name;
+    return planet_notice_name(watched_planet);
+}
+
+void GalacticMode::State::watch_running_battle() {
+    if (!game || !galaxy) return;
+    const auto seat = sim::SeatId{galaxy->local.seat};
+    const auto frame = game->frame(seat);
+    if (!viewer::galactic::battle_offers_watch(frame, seat)) return;
+    watch_conflict = frame.conflict->id;
+    spectator_on_map = false;
+    if (viewer::galactic::battle_can_watch(frame, seat)) return; // already a spectator: only the view switches
+    const auto order = platform::battle_join_order(frame, seat, watch_conflict, sim::galactic::BattleJoinSide::spectate);
+    if (order) { game->submit(*order); ++submitted_orders; }
+    UtilityFunctions::print(String::utf8(("EAWR campaign battle: watch pressed conflict=" + std::to_string(watch_conflict)
+        + (order ? "" : " refused")).c_str()));
 }
 
 void GalacticMode::State::keep_battle_tally() {
@@ -595,6 +594,7 @@ bool GalacticMode::State::process_battle_transition(double delta) {
     }
     if (!frame.conflict) {
         if (!frame.pending_conflict && watch_conflict) { watch_conflict = 0; spectator_on_map = false; }
+        if (loading && !conflict) release_battle_presentation(); // #10375: a loading screen of a battle that is gone
         if (returned && frames - returned_frame >= 120
             && std::chrono::steady_clock::now() - returned_at >= std::chrono::seconds(3)) {
             return_memory = OS::get_singleton()->get_static_memory_usage();
@@ -619,7 +619,9 @@ bool GalacticMode::State::process_battle_transition(double delta) {
     const auto seat_view = eawr::viewer::galactic::battle_seat_view(frame, sim::SeatId{galaxy->local.seat},
         spectator_on_map && watch_conflict == frame.conflict->id);
     if (!seat_view.enter) {
-        if (conflict) release_battle_presentation();
+        // #10375: a seat that switched to the galaxy while its battle view was still preparing (the conflict is set only once the
+        // preparation is in) has a loading screen up and no conflict: release it too, or it keeps the galaxy's input.
+        if (conflict || loading) release_battle_presentation();
         return false;
     }
     const bool spectating = !seat_view.commandable;
@@ -652,6 +654,7 @@ bool GalacticMode::State::process_battle_transition(double delta) {
             auto load = campaign_loading_options(preparation, battle_content, content ? &*content : nullptr, [this, id = frame.conflict->id] {
                 return (!conflict || conflict == id) && !retreat_dialog_open && (!save_controls || !save_controls->visible());
             });
+            load.start_when_loaded = campaign::linked_battle_starts_when_loaded(*frame.conflict);
             // WGP-51: clone the actual resident model and transform, independently
             // of the location fallback retained by the platform publication.
             const auto planet = static_cast<galactic_view::ObjectId>(preparation->descriptor.planet);
@@ -733,6 +736,7 @@ bool GalacticMode::State::process_battle_transition(double delta) {
             if (planet != metadata.planets.end()) load.context_name = planet->name;
             load.map_name = frame.conflict->map_identity;
             load.campaign_space = true;
+            load.start_when_loaded = campaign::linked_battle_starts_when_loaded(*frame.conflict);
             load.topmost = [this, id = conflict] {
                 return conflict == id && !retreat_dialog_open && (!save_controls || !save_controls->visible());
             };
@@ -865,8 +869,18 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         }
         tactical_host->set_name("CampaignSpaceBattleReady");
         if (audio) audio->tactical();
+        watch_focus_due = spectating;
         UtilityFunctions::print("EAWR campaign battle: ready conflict=", conflict, " utc=", String(galactic_view::vote_trace_utc().c_str()));
         return true;
+    }
+    // #10375: a watched battle has no arrival shot, so its view starts where the map's default camera looks, which can be
+    // empty space. Aim it at the fight once; the watcher moves the camera from there.
+    if (watch_focus_due && frame.battle && tactical->test_battle_input_live()) {
+        watch_focus_due = false;
+        if (const auto focus = viewer::galactic::battle_watch_focus(frame.battle->instances(), frame.battle->players(), battle_view_player)) {
+            tactical->focus_battle((*focus)[0], (*focus)[1]);
+            UtilityFunctions::print("EAWR campaign battle: watch camera conflict=", conflict, " x=", (*focus)[0], " y=", (*focus)[1]);
+        }
     }
     if (battle_ready_due && std::chrono::steady_clock::now() >= *battle_ready_due) {
         battle_ready_due.reset();

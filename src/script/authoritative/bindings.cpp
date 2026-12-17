@@ -11,6 +11,7 @@
 #include "eawr/script/numeric/decimal.hpp"
 
 #include <algorithm>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -166,6 +167,52 @@ bool read_value(Instance& instance, lua_State* state, int index, int depth, Valu
     return false;
 }
 
+// L-55: GlobalValue.Set keeps a table as its values alone, keys dropped, nested tables likewise; a table met a second time
+// inside one argument (shared or cyclic) comes back empty. Values are taken in canonical key order, which for a list is 1..n.
+bool read_global_table(Instance& instance, lua_State* state, int index, int depth, ::std::set<const void*>& seen, Value& out,
+    ::std::string& error) {
+    if (depth >= max_value_depth) {
+        error = "table nesting too deep";
+        return false;
+    }
+    if (index < 0) index = lua_gettop(state) + index + 1;
+    ValueList values;
+    if (seen.insert(lua_topointer(state, index)).second) {
+        if (!lua_checkstack(state, 4) || !instance.sandbox->push_canonical_keys(state, index)) {
+            error = "a table key has no canonical order";
+            return false;
+        }
+        const int keys = lua_gettop(state);
+        for (int position = 1;; ++position) {
+            lua_rawgeti(state, keys, position);
+            if (lua_isnil(state, -1)) {
+                lua_pop(state, 1);
+                break;
+            }
+            lua_rawget(state, index);
+            Value value;
+            const bool read = lua_istable(state, -1)
+                ? read_global_table(instance, state, -1, depth + 1, seen, value, error)
+                : read_value(instance, state, -1, depth + 1, value, error);
+            lua_pop(state, 1);
+            if (!read) {
+                lua_pop(state, 1);
+                return false;
+            }
+            values.push_back(::std::move(value));
+        }
+        lua_pop(state, 1);
+    }
+    out.data = ::std::move(values);
+    return true;
+}
+
+bool holds_engine_object(const Value& value) noexcept {
+    if (::std::holds_alternative<Handle>(value.data)) return true;
+    const auto* list = ::std::get_if<ValueList>(&value.data);
+    return list != nullptr && ::std::any_of(list->begin(), list->end(), holds_engine_object);
+}
+
 class InstanceContext final : public BindingContext {
 public:
     explicit InstanceContext(Instance& instance, lua_State* state, bool local_handler, bool serial_eligible = false) noexcept
@@ -192,6 +239,17 @@ public:
         instance_.sandbox->charge_host_work(1 + verb.size() + list_units(arguments));
         instance_.staging.commands.push_back(ScriptCommand{
             instance_.tick, instance_.id, instance_.command_sequence++, ::std::move(verb), ::std::move(arguments)});
+    }
+
+    bool extend_command(const ::std::size_t index, Value item) override {
+        auto& staging = instance_.staging;
+        if (index >= staging.commands.size() || staging.commands[index].arguments.empty()) return false;
+        auto* list = ::std::get_if<::std::vector<Value>>(&staging.commands[index].arguments.back().data);
+        if (list == nullptr) return false;
+        instance_.sandbox->charge_host_work(1);
+        list->push_back(::std::move(item));
+        staging.command_extensions.push_back(index);
+        return true;
     }
 
     void issue_presentation(::std::string verb, ValueList arguments) override {
@@ -454,7 +512,10 @@ int generic_body(lua_State* state, bool drop_self, bool bound = false) {
         // reject or traverse an arbitrary Lua graph before the binding sees it.
         if ((entry.name == "GameRandom" || entry.name == "GameRandom.Get_Float" || entry.name == "GameRandom.Free_Random") &&
             lua_type(state, position) != LUA_TNUMBER) continue;
-        if (!read_value(instance, state, position, 0, arguments[position - 1], error)) {
+        ::std::set<const void*> seen_tables;
+        const bool global_table = position == 2 && entry.name == "GlobalValue.Set" && lua_istable(state, position);
+        if (global_table ? !read_global_table(instance, state, position, 0, seen_tables, arguments[position - 1], error)
+                         : !read_value(instance, state, position, 0, arguments[position - 1], error)) {
             // docs/ui/tray-lua-api.md: EawrTray never faults a mod. A value that cannot cross reaches it as an unusable
             // one (a handle of no kind), which it names in a warning and ignores.
             if (entry.name.starts_with(tray_binding_prefix)) {
@@ -1235,7 +1296,9 @@ void push_value(lua_State* state, const Value& value) {
             } else if constexpr (::std::is_same_v<T, ::std::string>) {
                 lua_pushlstring(state, data.data(), data.size());
             } else if constexpr (::std::is_same_v<T, Handle>) {
-                running_instance->sandbox->push_handle(state, sf::HostHandle{data.kind, data.id, data.aux});
+                const auto& canonical = running_instance->shared->canonical_handle;
+                const Handle handle = canonical ? canonical(data) : data;
+                running_instance->sandbox->push_handle(state, sf::HostHandle{handle.kind, handle.id, handle.aux});
             } else {
                 lua_newtable(state);
                 for (::std::size_t index = 0; index < data.size(); ++index) {
@@ -1371,8 +1434,9 @@ core::Result<void> register_shared_global_values(ScriptScheduler& scripts, Globa
             return core::Result<ValueList>::failure(global_value_error("GlobalValue.Set expects a name and a value"));
         if (::std::holds_alternative<Handle>(args[1].data))
             return core::Result<ValueList>::failure(global_value_error("GlobalValue.Set rejects engine objects (L-55)"));
-        if (::std::holds_alternative<::std::vector<Value>>(args[1].data)) {
-            context.report(codes::unsupported_api, "GlobalValue.Set: table identity is unsupported; registry unchanged (L-55)");
+        if (detail::holds_engine_object(args[1])) {
+            context.report(codes::unsupported_api,
+                "GlobalValue.Set: a table holding engine objects is unsupported; registry unchanged (L-55)");
             context.issue_command(::std::string(global_value_command), {args[0]});
         } else context.issue_command(::std::string(global_value_command), args);
         return core::Result<ValueList>::success({});

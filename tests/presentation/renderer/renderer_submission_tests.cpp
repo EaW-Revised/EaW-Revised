@@ -1,7 +1,10 @@
 #include "renderer_test_support.hpp"
+#include "instance_lookup.hpp"
 
+#include <limits>
 #include <map>
 #include <set>
+#include <unordered_map>
 
 namespace eawr_renderer_test {
 
@@ -98,6 +101,84 @@ void submission_plan_contracts() {
     namespace detail = presentation::godot_backend::detail;
     using presentation::RenderPass;
 
+    // A one-slot cache forces every pair to collide. Count real map lookups
+    // so the test also detects a fallback on every retained submission.
+    {
+        struct CountedInstances final : std::unordered_map<sim::EntityId, int> {
+            std::size_t lookups{};
+            iterator find(const sim::EntityId entity) {
+                ++lookups;
+                return std::unordered_map<sim::EntityId, int>::find(entity);
+            }
+        } nodes;
+        detail::InstanceLookup<CountedInstances, 1> lookup;
+        constexpr auto high = std::numeric_limits<sim::EntityId>::max();
+        auto* const first = lookup.remember(nodes.emplace(0, 7).first);
+        nodes.reserve(512);
+        check(lookup.find(nodes, 0) == first && nodes.lookups == 0,
+            "a newly created instance must remain cached across reserve");
+        check(lookup.find(nodes, high) == nullptr && lookup.find(nodes, 0) == first,
+            "a missing colliding ID must never resolve to the cached instance");
+        // Proxies can enter the map outside submit without populating the cache.
+        auto* const proxy = std::addressof(*nodes.emplace(high, 9).first);
+        check(lookup.find(nodes, high) == proxy && lookup.find(nodes, 0) == first,
+            "alternating colliding entities must resolve to their own live nodes");
+        const auto proxy_entry = nodes.find(high);
+        const auto before = nodes.lookups;
+        static_cast<void>(lookup.erase(nodes, proxy_entry));
+        check(lookup.find(nodes, 0) == first && nodes.lookups == before,
+            "retiring a colliding proxy must keep the other cached node");
+        first->second = 11;
+        const auto* const rebound = lookup.find(nodes, 0);
+        check(rebound && rebound->second == 11,
+            "a retained instance must reflect in-place replacement");
+        const auto next = lookup.erase(nodes, nodes.begin());
+        check(next == nodes.end() && lookup.find(nodes, 0) == nullptr,
+            "removing a retained duplicate must invalidate its cached node");
+        auto* const replacement = std::addressof(*nodes.emplace(0, 17).first);
+        check(lookup.find(nodes, 0) == replacement && replacement->second == 17,
+            "a recreated entity must resolve to the new instance");
+    }
+
+    // Prepared skin poses also use stable nodes, in the ordered resource map.
+    {
+        struct CountedResources final : std::map<sim::AssetId, int> {
+            std::size_t lookups{};
+            iterator find(const sim::AssetId asset) {
+                ++lookups;
+                return std::map<sim::AssetId, int>::find(asset);
+            }
+        } resources;
+        detail::InstanceLookup<CountedResources, 1> lookup;
+        resources.emplace(7, 42);
+        auto* const initial = lookup.find(resources, 7);
+        resources.emplace(8, 24);
+        check(initial && lookup.find(resources, 7) == initial && resources.lookups == 1,
+            "repeated prepared binds skip the asset tree descent");
+        check(lookup.find(resources, 8)->second == 24 && lookup.find(resources, 7)->second == 42,
+            "a colliding skin asset still resolves the correct resource");
+        static_cast<void>(lookup.erase(resources, resources.begin()));
+        check(!lookup.find(resources, 7), "a released asset cannot be bound from a cached node");
+        resources.emplace(7, 12);
+        check(lookup.find(resources, 7)->second == 12, "a re-uploaded asset binds its new skeleton");
+    }
+
+    {
+        detail::IdleInstanceMisses<2> misses;
+        constexpr auto high = std::numeric_limits<sim::EntityId>::max();
+        misses.record(0, 4);
+        misses.record(high, 4);
+        misses.record(42, 4);
+        check(!misses.consume(high, 4) && misses.consume(0, 4) && misses.consume(high, 4),
+            "idle misses match only the exact next ID, including zero and the highest entity");
+        check(!misses.consume(42, 4) && !misses.consume(high, 4), "overflow and repeat binds require real lookups");
+        misses.clear();
+        misses.record(7, 4);
+        check(!misses.consume(7, 5), "an insertion invalidates a prior idle miss");
+        misses.clear();
+        check(!misses.consume(7, 4), "no negative lookup survives a batch boundary or instance removal");
+    }
+
     // Pass of an asset: a fixed mix of the four passes; asset 0 is not uploaded.
     const auto pass_of = [](const sim::AssetId asset) -> std::optional<RenderPass> {
         if (asset == 0) return std::nullopt;
@@ -122,8 +203,15 @@ void submission_plan_contracts() {
         instances.push_back({entity, asset, matrix_at(index)});
     }
     detail::SubmitWork work;
-    detail::SubmissionOrder order;
-    check(order.plan(instances, 1, pass_of, work), "the first snapshot must build the order");
+    detail::SubmissionOrder<sim::AssetId> order;
+    std::array<sim::AssetId, 9> uploads{};
+    std::size_t lookups{};
+    const auto resolve = [&](const sim::AssetId asset) -> detail::SubmissionBinding<sim::AssetId> {
+        ++lookups;
+        return {asset == 0 ? nullptr : &uploads.at(asset), pass_of(asset)};
+    };
+    check(order.plan(instances, 1, resolve, work), "the first snapshot must build the order");
+    check(lookups == uploads.size(), "repeated assets, including a missing one, must share one lookup per rebuild");
     std::vector<detail::RoutedTransform> reference;
     for (const sim::RenderInstance& instance : instances) {
         reference.push_back({{.entity_id = instance.entity_id, .asset_id = instance.asset_id},
@@ -136,21 +224,24 @@ void submission_plan_contracts() {
         const sim::RenderInstance& source = instances[pieces[index].source];
         same = source.entity_id == reference[index].transform.entity_id
             && source.asset_id == reference[index].transform.asset_id && pieces[index].pass == reference[index].pass
-            && pieces[index].uploaded == (source.asset_id != 0);
+            && pieces[index].uploaded == (source.asset_id != 0)
+            && order.drawable(pieces[index]) == (source.asset_id == 0 ? nullptr : &uploads.at(source.asset_id));
     }
     check(same, "the linear pass order must equal order_pass_submissions, ties by snapshot order");
 
     // Moving pieces keep the order; a new piece, a different asset or a new upload rebuild it.
     for (sim::RenderInstance& instance : instances) instance.fixed_transform = matrix_at(7);
-    check(!order.plan(instances, 1, pass_of, work), "moved pieces must reuse the order");
-    check(order.plan(instances, 2, pass_of, work), "a changed upload must rebuild the order");
+    check(!order.plan(instances, 1, resolve, work) && lookups == uploads.size(),
+        "moved pieces must reuse the order and resolved resources");
+    check(order.plan(instances, 2, resolve, work) && lookups == 2 * uploads.size(),
+        "a changed upload must rebuild the order and re-resolve resources");
     instances[10].asset_id = instances[10].asset_id == 5 ? 6 : 5;
-    check(order.plan(instances, 2, pass_of, work), "a piece bound to another asset must rebuild the order");
+    check(order.plan(instances, 2, resolve, work), "a piece bound to another asset must rebuild the order");
     instances.push_back({900, 1, matrix_at(0)});
-    check(order.plan(instances, 2, pass_of, work), "an added piece must rebuild the order");
-    check(!order.plan(instances, 2, pass_of, work), "an unchanged snapshot must reuse the order");
+    check(order.plan(instances, 2, resolve, work), "an added piece must rebuild the order");
+    check(!order.plan(instances, 2, resolve, work), "an unchanged snapshot must reuse the order");
     order.invalidate();
-    check(order.plan(instances, 2, pass_of, work), "an invalidated order must be rebuilt");
+    check(order.plan(instances, 2, resolve, work), "an invalidated order must be rebuilt");
     check(work.orders_built == 5, "five of the seven plans must have built the order");
 
     // An entity-sorted snapshot needs no sort in any pass bucket.
@@ -159,9 +250,39 @@ void submission_plan_contracts() {
         sorted.push_back({entity, static_cast<sim::AssetId>(1 + entity % 8), matrix_at(entity)});
     }
     detail::SubmitWork sorted_work;
-    detail::SubmissionOrder sorted_order;
-    static_cast<void>(sorted_order.plan(sorted, 1, pass_of, sorted_work));
+    detail::SubmissionOrder<sim::AssetId> sorted_order;
+    static_cast<void>(sorted_order.plan(sorted, 1, resolve, sorted_work));
     check(sorted_work.order_sorts == 0, "an entity-ordered snapshot must be split without a sort");
+
+    // Three assets alias the same slot. A meshless upload keeps its pass,
+    // a missing asset goes to post and a resident upload must stay drawable.
+    const std::vector<sim::RenderInstance> aliases{
+        {6, 0, {}}, {5, 1024, {}}, {4, 1024, {}}, {3, 2048, {}}, {2, 0, {}}, {1, 2048, {}}};
+    const auto resolve_alias = [&](const sim::AssetId asset) -> detail::SubmissionBinding<sim::AssetId> {
+        if (asset == 0) return {};
+        if (asset == 1024) return {nullptr, RenderPass::opaque};
+        return {&uploads[1], RenderPass::transparent};
+    };
+    check(order.plan(aliases, 3, resolve_alias, work), "colliding IDs must be resolved on rebuild");
+    for (const auto& piece : order.pieces()) {
+        const auto asset = aliases[piece.source].asset_id;
+        const auto expected = asset == 0 ? RenderPass::post
+            : asset == 1024 ? RenderPass::opaque : RenderPass::transparent;
+        check(piece.pass == expected && piece.uploaded == (asset != 0)
+                && order.drawable(piece) == (asset == 2048 ? &uploads[1] : nullptr),
+            "collisions must preserve residency, missing status and pass independently");
+    }
+    const auto replace = [&](const sim::AssetId asset) -> detail::SubmissionBinding<sim::AssetId> {
+        if (asset == 2048) return {};
+        return {&uploads[2], RenderPass::alpha_tested};
+    };
+    check(order.plan(aliases, 4, replace, work), "residency changes must refresh an identical sequence");
+    for (const auto& piece : order.pieces()) {
+        const bool present = aliases[piece.source].asset_id != 2048;
+        check(piece.uploaded == present && order.drawable(piece) == (present ? &uploads[2] : nullptr)
+                && piece.pass == (present ? RenderPass::alpha_tested : RenderPass::post),
+            "a released asset must lose its pointer and restored assets must acquire the new one");
+    }
 
     // A battle frame: 1000 pieces, 40 moving by interpolation, the rest parked.
     std::vector<detail::PlacedPiece> placed(1000);
@@ -198,21 +319,24 @@ void submission_presence_contracts() {
     std::set<std::uint64_t> allocated;
     std::vector<std::uint64_t> freed;
     std::map<sim::AssetId, RenderPass> uploads{{1, RenderPass::opaque}};
-    detail::SubmissionOrder order;
+    detail::SubmissionOrder<RenderPass> order;
     detail::SubmitWork work;
     std::uint64_t serial{};
     std::uint64_t next_rid{};
+    detail::SubmissionPresence presence;
     const auto remove_instance = [&](const auto current) {
         check(allocated.erase(current->second.rid) == 1, "each removed instance resource must be freed once");
         freed.push_back(current->second.rid);
+        presence.erase(current->second.placement);
         return instances.erase(current);
     };
     const auto submit = [&](const std::vector<sim::RenderInstance>& snapshot) {
-        static_cast<void>(order.plan(snapshot, 1, [&](const sim::AssetId asset) -> std::optional<RenderPass> {
+        static_cast<void>(order.plan(snapshot, 1, [&](const sim::AssetId asset) -> detail::SubmissionBinding<RenderPass> {
             const auto found = uploads.find(asset);
-            return found == uploads.end() ? std::nullopt : std::optional{found->second};
+            if (found == uploads.end()) return {};
+            return {&found->second, found->second};
         }, work));
-        detail::SubmissionPresence presence(++serial);
+        presence.begin(++serial);
         for (const detail::PlannedPiece& piece : order.pieces()) {
             const sim::RenderInstance& source = snapshot[piece.source];
             auto instance = instances.find(source.entity_id);
@@ -229,6 +353,7 @@ void submission_presence_contracts() {
             if (transition == detail::InstanceTransition::create) {
                 const std::uint64_t rid = ++next_rid;
                 allocated.insert(rid);
+                presence.invalidate();
                 instance = instances.emplace(source.entity_id, Instance{source.asset_id, rid, {}}).first;
             } else if (transition == detail::InstanceTransition::replace) {
                 instance->second.asset_id = source.asset_id;
@@ -273,6 +398,108 @@ void submission_presence_contracts() {
     submit({});
     check(instances.empty() && allocated.empty() && work.sweeps == 3,
         "an empty snapshot must sweep and free all remaining resources");
+
+    // Compare the indexed path to an ordinary full map scan in the exact
+    // order of the real container. Hidden proxies stay reserved. They must
+    // disappear once, reappear on demand and never hide a second time.
+    struct Proxy final {
+        detail::PlacedPiece placement{};
+        bool visible{};
+    };
+    std::unordered_map<sim::EntityId, Proxy> proxies;
+    detail::SubmissionPresence index;
+    detail::SubmitWork costs;
+    const auto insert = [&](sim::EntityId id) {
+        const auto buckets = proxies.bucket_count();
+        const auto [current, fresh] = proxies.try_emplace(id);
+        check(fresh, "a retired instance ID must be free for reuse");
+        index.inserted(proxies, current, buckets);
+        return current;
+    };
+    constexpr sim::EntityId last_proxy = 130;
+    for (sim::EntityId id = 1; id <= last_proxy; ++id) insert(id);
+    std::vector<sim::EntityId> visits;
+    for (std::uint64_t frame = 1; frame <= 26; ++frame) {
+        if (frame == 4) {
+            proxies.at(12).visible = true;
+            index.activate(proxies.at(12).placement);
+        }
+        if (frame == 8) {
+            index.invalidate();
+            proxies.reserve(2048); // even a rolled-back admission may rehash
+        }
+        if (frame == 11) {
+            index.erase(proxies.at(5).placement);
+            proxies.erase(5); // external retirement
+        }
+        if (frame == 15) insert(5);
+        index.begin(frame);
+        for (auto& [id, proxy] : proxies) {
+            if (id > last_proxy) continue;
+            if (frame < 5 ? (id != 8 && id != 9) : ((frame * 17 + id) % 7 > 2)) continue;
+            proxy.visible = true;
+            index.retain(proxy.placement);
+            index.retain(proxy.placement);
+        }
+        // Alternate two sets of short-lived instances. The previous set must
+        // be erased in the same sweep that parks the absent pooled proxies.
+        if (frame >= 9) {
+            if (frame == 24) proxies.max_load_factor(proxies.load_factor());
+            const auto buckets = proxies.bucket_count();
+            for (sim::EntityId n = 1; n <= 3; ++n) {
+                auto& piece = insert(last_proxy + 3 * (frame % 2) + n)->second;
+                piece.visible = true;
+                index.retain(piece.placement);
+            }
+            if (frame == 24)
+                check(proxies.bucket_count() != buckets && !index.indexed(), "a rehash must fall back to a full sweep");
+            else
+                check(index.indexed(), "incremental insertions must preserve the compact sweep");
+        }
+        std::vector<sim::EntityId> expected;
+        for (const auto& [id, proxy] : proxies) {
+            if (proxy.visible && proxy.placement.seen != frame) expected.push_back(id);
+        }
+        visits.clear();
+        std::size_t lookups = 0;
+        const bool indexed = index.indexed();
+        index.sweep(proxies, [&](const auto current) {
+            ++lookups;
+            if (current->second.visible) visits.push_back(current->first);
+            if (current->first > last_proxy) {
+                index.erase(current->second.placement);
+                return proxies.erase(current);
+            }
+            current->second.visible = false;
+            return std::next(current);
+        }, costs);
+        check(visits == expected, "compact sweep must hide and erase in original map order");
+        check(!indexed || lookups == expected.size(), "previously parked proxies must skip the callback");
+        const auto pooled = frame >= 11 && frame < 15 ? 129U : 130U;
+        check(index.indexed() && proxies.size() == pooled + (frame >= 9 ? 3U : 0U),
+            "sweeps retain reserved proxies and only the current transient instances");
+    }
+
+    // Interrupt first an indexed sweep and then its rebuild. Neither can
+    // leave stale slots available to a later submission.
+    struct Interrupted {};
+    for (std::uint64_t frame = 27; frame <= 28; ++frame) {
+        index.begin(frame);
+        try {
+            index.sweep(proxies, [](auto) -> decltype(proxies.begin()) {
+                throw Interrupted{};
+            }, costs);
+            check(false, "sweep must propagate callback failures");
+        } catch (const Interrupted&) {
+            check(!index.indexed(), "interrupted sweep must invalidate the compact list");
+        }
+    }
+    index.begin(29);
+    index.sweep(proxies, [&](const auto current) {
+        index.erase(current->second.placement);
+        return proxies.erase(current);
+    }, costs);
+    check(index.indexed() && proxies.empty(), "the next sweep must recover every remaining instance");
 }
 
 } // namespace eawr_renderer_test

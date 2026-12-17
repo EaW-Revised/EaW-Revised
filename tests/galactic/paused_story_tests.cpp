@@ -216,6 +216,42 @@ void pause_press_after_skipped_redraws(const World& world) {
     expect(!target && guard.begin(true, target, shown->clock().session_tick), "the next press asks for the resume again");
 }
 
+// #10206, WST-39/73: a START_MOVIE chain as an authored intro writes it. No full-screen movie is shown, so each movie ends
+// at once: STORY_MOVIE_DONE fires the next event, a timer between two movies has fired before the second one ends, and
+// the chain reaches its last reward. A multiplayer game plays no movie and sends no end.
+std::vector<std::string> movie_chain(World world, const std::size_t workers) {
+    const auto event = [](std::string name, std::string type, std::string prereq, std::string reward, std::string param) {
+        st::EventDef def;
+        def.name = std::move(name); def.type = std::move(type);
+        if (!prereq.empty()) def.prereqs = {{std::move(prereq)}};
+        if (def.type == "STORY_ELAPSED") def.params[0] = {"0"};
+        def.reward_type = std::move(reward);
+        if (!param.empty()) def.reward_params[0] = {std::move(param)};
+        return def;
+    };
+    world.subs.front().events = {
+        event("HOLD", "STORY_ELAPSED", "", "PAUSE_GALACTIC", ""),
+        event("FIRST", "STORY_TRIGGER", "HOLD", "START_MOVIE", "Probe_One"),
+        event("SECOND", "STORY_MOVIE_DONE", "FIRST", "START_MOVIE", "Probe_Two"),
+        event("WAIT", "STORY_ELAPSED", "SECOND", "", ""),
+        event("LAST", "STORY_MOVIE_DONE", "WAIT", "CREDITS", "10"),
+        event("GO", "STORY_TRIGGER", "LAST", "UNPAUSE_GALACTIC", ""),
+        event("EXTRA", "STORY_TRIGGER", "GO", "UNPAUSE_GALACTIC", "")};
+    const eawr::platform::ThreadWorkerAdapter executor(workers);
+    const auto link = std::make_shared<cpn::GalacticStoryLink>();
+    auto game = take(cpn::GameSession::create(world.setup));
+    take(install(world, game, link));
+    const auto before = credits(*game.galaxy().snapshot());
+    std::vector<std::string> trail;
+    for (int i = 0; i < 4; ++i) {
+        take(game.step(executor));
+        trail.push_back(game.state_sha256());
+    }
+    expect(credits(*game.galaxy().snapshot()) == before + 10, "the movie chain ends and pays once");
+    expect(game.galaxy().clock().pause_depth == 0, "WST-49: the chain's unpause ends its pause; a second one changes nothing");
+    return trail;
+}
+
 void run(const std::filesystem::path& root) {
     const World world(root / "paying");
     std::vector<std::string> reference;
@@ -226,6 +262,12 @@ void run(const std::filesystem::path& root) {
     }
     live_paused_story(world);
     pause_press_after_skipped_redraws(world);
+    std::vector<std::string> movies;
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        const auto trail = movie_chain(world, workers);
+        if (movies.empty()) movies = trail;
+        else expect(trail == movies, "the movie chain's digests are equal on " + std::to_string(workers) + " workers");
+    }
 }
 } // namespace
 

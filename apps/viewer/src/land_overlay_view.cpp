@@ -1,4 +1,5 @@
 #include "land_overlay_view.hpp"
+#include "live_session_view.hpp"
 
 #include <godot_cpp/classes/mesh.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
@@ -84,12 +85,18 @@ void LandOverlayView::set_shown(bool shown) {
     if (!shown_) release();
 }
 
-void LandOverlayView::frame(const sim::tactical::LandOverlayData* data, const sim::tactical::LandTerrain& terrain) {
+void LandOverlayView::frame(const sim::tactical::LandOverlayData* data, const sim::tactical::LandTerrain& terrain,
+                            const LiveSessionView& live) {
     if (!shown_ || data == nullptr || data->tick == drawn_tick_ || !scenario_.is_valid()) return;
     drawn_tick_ = data->tick;
     Lines lines;
     lines.terrain = &terrain;
     for (const auto& squad : data->squads) {
+        // Seeing a member does not give the observer its orders or path through fog.
+        if (!live.reveal_all()) {
+            const auto* root = live.snapshot_index().instance(squad.object);
+            if (!root || root->owner != live.local_player()) continue;
+        }
         const Color colour = colour_of(squad.state);
         for (std::size_t n = 1; n < squad.path.size(); ++n) {
             // Walked segments dim, the leg being walked and the rest of the path at full colour.

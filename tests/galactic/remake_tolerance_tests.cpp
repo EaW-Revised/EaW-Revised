@@ -40,6 +40,9 @@ void composites_need_their_members() {
     company.company_units = {"Troop"};
     table.types.push_back(company);
     table.types.push_back(type("Hollow", "DUMMY_GROUND_COMPANY"));
+    auto shell = type("Shell", "DUMMY_GROUND_COMPANY");
+    shell.company_transport = "Carrier";
+    table.types.push_back(shell);
     auto orphan = type("Orphan", "DUMMY_GROUND_COMPANY");
     orphan.company_transport = "Missing";
     orphan.company_units = {"Troop"};
@@ -57,6 +60,7 @@ void composites_need_their_members() {
     expect(cp::campaign_type_creatable(table, "Ship") && cp::campaign_type_creatable(table, "Company")
         && cp::campaign_type_creatable(table, "squadron"), "a resolved composite and a plain ship are creatable");
     expect(!cp::campaign_type_creatable(table, "Hollow"), "a company without transport or members is not creatable");
+    expect(cp::campaign_type_creatable(table, "Shell"), "CGS-31: a company with a transport and no members is creatable");
     expect(!cp::campaign_type_creatable(table, "Orphan"), "a company whose transport resolves to no type is not creatable");
     expect(!cp::campaign_type_creatable(table, "Broken"), "a squadron with an unresolved member is not creatable");
     expect(!cp::campaign_type_creatable(table, "Nested"), "a composite is not creatable when a member is itself uncreatable");
@@ -90,14 +94,14 @@ void null_structure_requirements_are_ignored() {
     const auto absent_only = resolve("Factory");
     expect(absent_only && absent_only.value().groups == std::vector<std::vector<gc::TypeId>>{{1}},
         "a defined structure alone is required");
-    const auto absent_or_undefined = resolve("Factory OR Missing");
+    const auto absent_or_undefined = resolve("Factory | Missing");
     expect(absent_or_undefined && absent_or_undefined.value().groups.empty(),
         "a defined structure OR an undefined name passes: the null alternative satisfies the chain");
-    const auto undefined_or_absent = resolve("Missing OR Factory");
+    const auto undefined_or_absent = resolve("Missing | Factory");
     expect(undefined_or_absent && undefined_or_absent.value().groups == std::vector<std::vector<gc::TypeId>>{{1}}
         && undefined_or_absent.value().ignored == std::vector<std::string>{"Missing"},
         "an undefined name OR a defined structure fails to pass: the leading null is skipped and the structure stands");
-    const auto led_chain = resolve("Missing OR Factory OR Research");
+    const auto led_chain = resolve("Missing | Factory | Research");
     expect(led_chain && led_chain.value().groups == std::vector<std::vector<gc::TypeId>>{{1, 2}},
         "the entry after a skipped leading null leads the rest of the chain");
     const auto both = resolve("Factory Research");
@@ -108,13 +112,32 @@ void null_structure_requirements_are_ignored() {
     const auto lone = resolve("Missing Factory");
     expect(lone && lone.value().groups.size() == 1 && lone.value().groups.front() == std::vector<gc::TypeId>{1}
         && lone.value().ignored == std::vector<std::string>{"Missing"}, "a lone null entry is skipped and listed");
-    const auto either = resolve("Factory OR Missing Research");
+    const auto either = resolve("Factory | Missing Research");
     expect(either && either.value().groups == std::vector<std::vector<gc::TypeId>>{{2}},
         "a satisfied chain is dropped; the next entry stays required");
     const auto all_null = resolve("Missing Absent");
     expect(all_null && all_null.value().groups.empty() && all_null.value().ignored.size() == 2, "all-null requirements need nothing");
-    expect(!resolve("Factory OR") && !resolve("OR Factory") && !resolve("Factory OR OR Research") && !resolve("Missing OR"),
-        "a malformed OR chain is still refused");
+    // Retail list reader (RGC-09): delimiters are space, comma, tab, newline and '|'; there is no OR keyword; a leading, trailing
+    // or doubled '|' links nothing and is never refused (the Remake Reforged K-Wing authors a leading '|', #10318).
+    const auto leading = resolve(" | Factory | Research");
+    expect(leading && leading.value().groups == std::vector<std::vector<gc::TypeId>>{{1, 2}} && leading.value().ignored.empty(),
+        "a leading '|' is ignored: the chain after it stands");
+    const auto trailing = resolve("Factory | Research |");
+    expect(trailing && trailing.value().groups == std::vector<std::vector<gc::TypeId>>{{1, 2}}, "a trailing '|' is ignored");
+    const auto doubled = resolve("Factory || Research");
+    expect(doubled && doubled.value().groups == std::vector<std::vector<gc::TypeId>>{{1, 2}}, "a doubled '|' is one link");
+    const auto glued = resolve("Factory|Research");
+    expect(glued && glued.value().groups == std::vector<std::vector<gc::TypeId>>{{1, 2}}, "'|' needs no spaces around it");
+    const auto only_bar = resolve("|");
+    expect(only_bar && only_bar.value().groups.empty() && only_bar.value().ignored.empty(), "a lone '|' needs nothing");
+    const auto empty = resolve("");
+    expect(empty && empty.value().groups.empty(), "an empty list needs nothing");
+    const auto word_or = resolve("Factory OR Research");
+    expect(word_or && word_or.value().groups == std::vector<std::vector<gc::TypeId>>{{1}, {2}}
+        && word_or.value().ignored == std::vector<std::string>{"OR"},
+        "the word OR is no keyword: it is an unresolved name, skipped, and the entries stay separate groups");
+    const auto comma = resolve("Factory,Research");
+    expect(comma && comma.value().groups.size() == 2, "a comma separates AND entries");
 }
 void undefined_spawn_names_stay_null_references() {
     // RGC-21..23: names are kept in authored rows; an undefined one is null (0) and listed, None is null without a line.

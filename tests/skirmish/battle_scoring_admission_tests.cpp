@@ -354,6 +354,38 @@ void halo_shaped_scoring() {
     }
 }
 
+// #8608: a mod's `<Create_Team>Tes</Create_Team>` and odd cost or squad-size text never refuse a battle start.
+void odd_scoring_values_do_not_refuse() {
+    const std::string module =
+        "function Base_Definitions() end\nfunction main() end\nfunction Game_Mode_Starting_Event(mode, map) end\n"
+        "function Get_Game_Stat_For_Control_ID(player, control, for_tactical) return 0 end\n";
+    Tree tree;
+    write(tree.root / "Scripts" / "Miscellaneous" / "TestScoring.lua", module);
+    write(tree.root / "Scripts" / "Library" / "placeholder.lua", "-- the library directory exists in every installation\n");
+    write(tree.root / "XML" / "GameConstants.xml", constants_xml);
+    write(tree.root / "XML" / "GameObjectFiles.xml", "<Game_Object_Files><File>objects.xml</File></Game_Object_Files>");
+    write(tree.root / "XML" / "objects.xml",
+        "<Objects><SpaceUnit Name=\"Craft\"><Create_Team>Tes</Create_Team></SpaceUnit>"
+        "<Squadron Name=\"Team\"><Max_Squad_Size>4.5 men</Max_Squad_Size><Build_Cost_Credits>12 cr</Build_Cost_Credits></Squadron></Objects>");
+    const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+    auto vfs = take(eawr::vfs::Vfs::mount(mounts));
+    auto loaded = take(eawr::data::load_catalog(vfs, eawr::data::Profile::foc));
+    eawr::units::UnitTables tables;
+    eawr::units::UnitType craft;
+    craft.id = "Craft";
+    tables.units.push_back(craft);
+    eawr::units::UnitType team;
+    team.id = "Team";
+    team.kind = eawr::units::UnitKind::squadron;
+    team.members.push_back({});
+    team.members.front().craft = "Craft";
+    team.members.front().craft_index = 0;
+    tables.units.push_back(team);
+    const auto created = eawr::platform::BattleScoring::create(vfs, loaded.catalog, tables, {{1, "Empire"}}, "Test_Map");
+    expect(static_cast<bool>(created), "#8608: Create_Team Tes and odd numbers do not refuse the battle"
+        + (created ? std::string() : ": " + created.error().message));
+}
+
 void absent_module_refuses() {
     auto scoring = create_from({{"Scripts/Miscellaneous/Helper.lua", std::string(helper_module)}});
     // The script cannot start: it is reported and the battle goes on without it (L-60; never stricter than the original).
@@ -995,6 +1027,7 @@ int main() {
         tr_shaped_scoring();
         halo_shaped_scoring();
         absent_module_refuses();
+        odd_scoring_values_do_not_refuse();
         shared_environment_stages_writes();
         battle_shares_one_registry();
         campaign_battle_continues_registry();

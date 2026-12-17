@@ -182,6 +182,18 @@ std::string format_amount(const Fixed value, const std::uint32_t decimals, const
     return sign ? "+" + digits : digits;
 }
 
+std::vector<Row> unpermitted_rows(const Labels& labels, const std::optional<Fixed> corruption_cut, const std::optional<Fixed> piracy) {
+    std::vector<Row> rows;
+    const auto add = [&](const std::string_view key, const std::optional<Fixed> value, const std::string_view suffix) {
+        if (!value || value->raw() <= 0) return;
+        const auto text = labels.text(key);
+        rows.push_back({(text.empty() ? std::string(key) : text) + std::string(suffix), format_amount(*value, 0, true), true});
+    };
+    add("TEXT_ENCYCLOPEDIA_PLANET_CORRUPTION_INCOME", corruption_cut, {});
+    add("TEXT_INCOME_PIRACY", piracy, ":");
+    return rows;
+}
+
 std::optional<Tooltip> build_tooltip(const Definition& definition, const Inputs& inputs) {
     if (!definition.enabled || !inputs.planet || !inputs.planet->breakdown) return std::nullopt;
     const auto& lines = *inputs.planet->breakdown;
@@ -314,11 +326,18 @@ std::optional<Tooltip> build_tooltip(const Definition& definition, const Inputs&
         if (total.raw() != explained.raw() && sim::math::try_subtract(total, explained, rest))
             out.rows.push_back({label(definition.adjustment), format_amount(rest, definition.decimals, true)});
     }
+    if (inputs.siphon_loss) {
+        Fixed rest, loss;
+        if (!sim::math::try_subtract(total, *inputs.siphon_loss, rest) || !sim::math::try_subtract(Fixed{}, *inputs.siphon_loss, loss))
+            return std::nullopt;
+        total = rest;
+        out.rows.push_back({label("TEXT_INCOME_SMUGGLER"), format_amount(loss, definition.decimals, true)});
+    }
     out.total = {label(definition.total), format_amount(total, definition.decimals, !inputs.preserve_row_order || inputs.sum_same_label)};
     // GIB-07: the view player's multiplier applies to the faction's positive net, not to this planet alone.
     if (inputs.credit_multiplier && inputs.credit_multiplier->raw() != Fixed::scale)
         out.footer.push_back({label(definition.multiplier), "x" + format_amount(*inputs.credit_multiplier, 2, false)});
-    if (inputs.planet->siphoned && inputs.planet->siphoned->raw())
+    if (!inputs.siphon_loss && inputs.planet->siphoned && inputs.planet->siphoned->raw())
         out.footer.push_back({label(definition.siphon), format_amount(*inputs.planet->siphoned, definition.decimals, false)});
     return out;
 }

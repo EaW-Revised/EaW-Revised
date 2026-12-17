@@ -376,6 +376,33 @@ void synthetic_roster_gate() {
         "RG-03, WLS-01, WST-01: both implemented optional abilities are available");
 }
 
+// A fleet or default force name no mounted definition answers to (the loader keeps an empty row for it) is reported and
+// left out, never spawned as an empty ship.
+void synthetic_undefined_names() {
+    auto tables = synthetic_tables();
+    auto fixture = synthetic_fixture();
+    for (const std::string name : {"Undefined_Fleet_Ship", "Undefined_Default_Ship"}) {
+        eawr::units::UnitType stub;
+        stub.id = name;
+        tables.units.push_back(stub);
+        tables.unresolved.push_back({name, "type", name, "object not found"});
+    }
+    auto inputs = synthetic_inputs(tables);
+    fixture.slots[0].fleet.push_back("Undefined_Fleet_Ship");
+    inputs.faction_forces[0].space_skirmish_default_forces.push_back("Undefined_Default_Ship");
+    fixture.free_starting_units = true;
+    auto built = skirmish::build_start(fixture, inputs);
+    expect(static_cast<bool>(built), "undefined names never refuse the start");
+    if (!built) return;
+    for (const std::string_view name : {"Undefined_Fleet_Ship", "Undefined_Default_Ship"}) {
+        expect(std::none_of(built.value().units.begin(), built.value().units.end(),
+            [&](const auto& unit) { return unit.type == name; }), "an undefined name is not spawned");
+        expect(std::any_of(built.value().load_notes.begin(), built.value().load_notes.end(),
+            [&](const auto& note) { return note.code == "EAWR-LOAD-0457" && note.authored_value == name; }),
+            "an undefined name is reported");
+    }
+}
+
 // SSU-09: a type only a script names is lookup-only: it decides no victory and is no starbase of the match.
 void synthetic_lookup_only_types() {
     auto tables = synthetic_tables();
@@ -1103,7 +1130,7 @@ void synthetic_start() {
         hazard.ion_storm = flag == 3;
         const auto campaign_fog = skirmish::fog_rules(dense_inputs, skirmish::SpaceFogContext::campaign);
         expect(campaign_fog && campaign_fog.value() && campaign_fog.value()->dense_circles.size() == 1,
-            "V-22/G-V10: campaign retains its previous authored hazard mask");
+            "V-22: campaign entry keeps the authored hazard mask");
         const auto skirmish_fog = skirmish::fog_rules(dense_inputs);
         expect(skirmish_fog && skirmish_fog.value() && skirmish_fog.value()->dense_circles.empty(),
             "V-22: skirmish hazard flags do not activate dense fog");
@@ -1134,6 +1161,75 @@ void synthetic_start() {
         }
     }
     fog_tables.obstacles.back().footprint.hazard = fog_obstacle.footprint.hazard;
+    {
+        // V-22: the same contacts in a battle launched from the campaign. Field centre (400, 200), radius 400; the
+        // scout sees 1000 far, 200 into dense cells. A checkpoint taken in between keeps the mask.
+        const auto scout_type = skirmish::type_id("V22_Scout");
+        const auto contact_type = skirmish::type_id("V22_Contact");
+        const auto mask = skirmish::fog_rules(dense_inputs, skirmish::SpaceFogContext::campaign);
+        const auto open = skirmish::fog_rules(dense_inputs, skirmish::SpaceFogContext::skirmish);
+        expect(mask && mask.value() && open && open.value(), "V-22: both fog policies are built");
+        const auto seen = [&](const tactical::FogRules& rules, const Vec3 scout, const Vec3 contact,
+                              const std::size_t workers, std::vector<std::string>& hashes) {
+            tactical::TacticalSetup setup;
+            setup.seed = 7;
+            setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+            setup.units.resize(2);
+            setup.units[0].entity_id = 1; setup.units[0].type_id = scout_type; setup.units[0].owner = 1; setup.units[0].position = scout;
+            setup.units[1].entity_id = 2; setup.units[1].type_id = contact_type; setup.units[1].owner = 2; setup.units[1].position = contact;
+            for (auto& placed : setup.units) placed.rotation = eawr::sim::math::identity_quat();
+            tactical::TacticalContent content;
+            content.sensors = {{scout_type, whole(1000)}};
+            content.sensors.front().dense_multiplier = Fixed::from_raw(Fixed::scale / 5);
+            content.fog = rules;
+            auto created = tactical::TacticalSession::create(setup, content);
+            expect(static_cast<bool>(created), "V-22: the sight session is created");
+            if (!created) return false;
+            auto session = std::move(created).value();
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            std::array<bool, 2> visible{};
+            for (std::size_t half = 0; half < 2; ++half) {
+                for (int tick = 0; tick < 40; ++tick) {
+                    const auto stepped = session.step(executor);
+                    expect(static_cast<bool>(stepped), "V-22: the sight session steps");
+                    if (!stepped) return false;
+                    hashes.push_back(stepped.value().state_sha256);
+                }
+                const auto instances = session.snapshot()->instances();
+                const auto found = std::find_if(instances.begin(), instances.end(),
+                    [](const auto& instance) { return instance.entity_id == 2; });
+                visible[half] = found != instances.end() && (found->visible_to & 1U) != 0;
+                if (half == 1) break;
+                const auto saved = session.save_checkpoint_state();
+                auto loaded = tactical::TacticalSession::create(setup, content);
+                expect(saved && loaded && loaded.value().load_checkpoint_state(saved.value()).has_value()
+                    && loaded.value().canonical_state_bytes() == session.canonical_state_bytes(),
+                    "V-22: a checkpoint between the two looks restores the fog");
+                if (loaded) session = std::move(loaded).value();
+            }
+            expect(visible[0] == visible[1], "V-22: sight is the same before and after loading");
+            return visible[1];
+        };
+        struct Look { Vec3 scout, contact; bool campaign, skirmish; const char* what; };
+        const Look looks[]{{at(1300, 200), at(400, 200), false, true, "900 into the field"},
+            {at(550, 200), at(400, 200), true, true, "150 inside the field"},
+            {at(400, 200), at(1300, 200), true, true, "900 out of the field"},
+            {at(1300, 200), at(2200, 200), true, true, "900 in open space"},
+            {at(1300, 200), at(2800, 200), false, false, "1500 in open space"}};
+        for (const auto& look : looks) {
+            std::vector<std::string> campaign_reference, skirmish_reference;
+            for (const std::size_t workers : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+                std::vector<std::string> campaign_hashes, skirmish_hashes;
+                if (mask && mask.value()) expect(seen(*mask.value(), look.scout, look.contact, workers, campaign_hashes) == look.campaign,
+                    std::string("V-22: campaign sight ") + look.what);
+                if (open && open.value()) expect(seen(*open.value(), look.scout, look.contact, workers, skirmish_hashes) == look.skirmish,
+                    std::string("V-22: skirmish sight ") + look.what);
+                if (workers == 1) { campaign_reference = campaign_hashes; skirmish_reference = skirmish_hashes; }
+                else expect(campaign_hashes == campaign_reference && skirmish_hashes == skirmish_reference,
+                    "V-22: sight hashes equal across 1/2/4/8 workers");
+            }
+        }
+    }
     auto& collision_unit = fog_tables.units.front();
     collision_unit.id = "SYNTH_QLU1MOI5PTT3";
     collision_unit.table_order = 10;
@@ -1316,6 +1412,34 @@ void synthetic_other_station_markers() {
     expect(missing == std::set<std::string>{"Defence_Static", "Not_Loaded", "Research_A", "Research_B"},
         "SK-20b: the closure names the structure-marker candidates of the slot factions' teams, no other faction's, "
         "no Marker-class object's and no unoccupied team's");
+}
+
+// SK-20 (legacy #10092): a mod map whose script brings its own bases authors base and spawn markers but no station
+// marker. The start goes ahead without a pre-built station for that team and says so in the load summary.
+void synthetic_no_station_markers() {
+    const auto tables = synthetic_tables();
+    const auto fixture = synthetic_fixture();
+    auto inputs = synthetic_inputs(tables);
+    std::erase_if(inputs.placements, [](const auto& placement) { return placement.record == 3U; }); // team 1's only station
+    const auto built = skirmish::build_start(fixture, inputs);
+    expect(static_cast<bool>(built), "SK-20: a team without a station marker does not refuse the start");
+    if (!built) {
+        std::cerr << eawr::core::format_diagnostic(built.error()) << '\n';
+        return;
+    }
+    const auto& start = built.value();
+    expect(std::none_of(start.units.begin(), start.units.end(), [](const auto& unit) {
+        return unit.state.owner == 2 && unit.role == skirmish::UnitRole::station;
+    }), "SK-20: no station is invented for the team without a marker");
+    expect(std::any_of(start.units.begin(), start.units.end(), [](const auto& unit) {
+        return unit.state.owner == 1 && unit.role == skirmish::UnitRole::station;
+    }), "SK-20: the other team keeps its station");
+    expect(std::any_of(start.units.begin(), start.units.end(), [](const auto& unit) { return unit.state.owner == 2; }),
+        "SK-20: the team without a station keeps its starting forces");
+    const auto notes = std::count_if(start.load_notes.begin(), start.load_notes.end(), [](const auto& row) {
+        return row.code == "EAWR-LOAD-0460" && row.object == "Team_01";
+    });
+    expect(notes == 1, "SK-20: the load summary names the team without a station marker once");
 }
 
 } // namespace skirmish_start_test_support

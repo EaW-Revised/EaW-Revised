@@ -53,7 +53,8 @@ bribed raid is still admitted one hop at a time, so no bribe is billed for it; a
 
 Paid production with a staging planet (WGA-160/485): a produced unit that has a fleet or surface place is retained
 for assembly like an assigned free-store unit, so a newly built ground company is launched, moved to the stage and
-formed into a fleet before `Produce_Force` completes. While it is retained it is out of the free store (WGA-163), so the
+formed into a fleet before `Produce_Force` completes. It leaves the free store even when another plan reserved it or it is
+in transit, and while it is retained it stays out (WGA-160), so the
 automatic landing of free-store units (WGA-416) leaves its transport in orbit. Tech, structure and base results finish at
 once.
 
@@ -65,7 +66,9 @@ equality with the authored surface capacity. Inaccessible or full surfaces
 return an admitted empty operation. Nonallied landing does not submit an
 invasion. Ability deployment remains a distinct missing provider. Launch moves
 one existing surface transport through ordinary fleet admission, retains the
-surface link on rejection, and checks blockade before its direct effect.
+surface link on rejection, and checks blockade before its direct effect. The
+blockade check belongs to the AI's launches only; a player's lift-off has none
+(WGM-216).
 TaskForce launch scans the selected members in joining order, skips existing
 orbital/nontransport members, reuses the retained fleet and preserves earlier
 launch effects when a later launch refuses. Formation keeps the first actual

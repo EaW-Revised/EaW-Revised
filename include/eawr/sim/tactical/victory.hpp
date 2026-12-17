@@ -51,6 +51,8 @@ struct VictoryRules {
     std::uint32_t countdown_frames{victory_countdown_frames};
     // WBF-35: every victory-relevant type, including ships and team containers.
     std::vector<TypeId> relevant_types{};
+    // WST-39: what a story's STORY_CHECK_DESTROYED counts: every selectable victory-relevant type, also the ones only a script names.
+    std::vector<TypeId> story_counted_types{};
     // Standalone owners with a human or AI controller. Neutral scenery is excluded.
     std::vector<PlayerId> controlled_players{};
     // WBF-08/37: players with an installed condition. Empty retains the legacy contender list.
@@ -100,6 +102,9 @@ struct OwnerUnitCount {
 [[nodiscard]] std::optional<PlayerId> all_units_destroyed_winner(
     const VictoryRules& rules, std::span<const Player> players, PlayerId owner,
     std::span<const OwnerUnitCount> remaining);
+
+// WST-39: whether `owner` has no unit left that a story's STORY_CHECK_DESTROYED counts.
+[[nodiscard]] bool story_force_gone(const VictoryRules& rules, std::span<const UnitState> units, PlayerId owner);
 
 // The two evidenced space conditions; other shared lobby branches remain unsupported (WBF-36).
 [[nodiscard]] core::Result<VictoryCondition> parse_victory_condition(std::string_view value);

@@ -90,6 +90,7 @@ struct DeathClone final {
     std::string clip;  // empty: no clip of the type; the clone keeps its pose
     bool remove_upon_death{};
     animation::DeathPlayback playback{};
+    bool own_type{}; // UA-13: no Death_Clone entry, a copy of the unit itself
 };
 
 struct ActiveClone final {

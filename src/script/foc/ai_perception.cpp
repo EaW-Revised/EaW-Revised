@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cassert>
 #include <limits>
+#include <span>
 #include <stdexcept>
 
 namespace eawr::script::foc::ai {
@@ -36,8 +37,7 @@ bool fogged_for(const Host& host, const WorldView& view, const ViewUnit& unit, t
     // Land retains its existing policy until its own mode-specific flag is qualified.
     const bool uses_fog = host.setup.domain == tactical::BattleDomain::space && constants.uses_fog_space;
     if (host.ai(player) && !uses_fog) return false;
-    const detail::ViewPlayer* entry = view.player(player);
-    return entry == nullptr || (unit.visible_to & (std::uint64_t{1} << entry->snapshot_index)) == 0;
+    return detail::object_fogged(view, unit, player, never_fogged(host.type(unit.type)));
 }
 
 template <typename Row>
@@ -94,6 +94,21 @@ void Engine::prepare_station_levels(const sim::PartitionExecutor* executor) {
         });
     station_levels_.emplace();
     for (const auto& row : rows) if (row) station_levels_->push_back(*row);
+}
+
+std::int64_t Engine::unit_space_available(const tactical::EconomyView& account) const {
+    if (host_->setup.domain == tactical::BattleDomain::land && host_->world) {
+        // SAE-02: the turn reads one completed world, even while plans reserve pool tokens.
+        // Lua outside a turn and queries of other players use the same read without a shared write.
+        auto* turn = staged();
+        if (turn && turn->owner != account.player) turn = nullptr;
+        if (turn && turn->land_room) return *turn->land_room;
+        if (const auto room = host_->world->land_reinforcement_room(account.player)) {
+            if (turn) turn->land_room = room;
+            return *room;
+        }
+    }
+    return account.population_cap - std::min(account.population, account.population_cap);
 }
 
 Real Engine::station_base_level(tactical::PlayerId id) const {
@@ -285,6 +300,16 @@ const ThreatGrid::Contributions* ThreatGrid::contributions(const std::uint64_t c
     return &contribution_storage_[found->second];
 }
 
+Rect reach_square(const ViewUnit& unit, const AiType* type) {
+    const Real reach = type == nullptr ? Real{} : type->max_attack_distance;
+    Rect rect;
+    rect.width = to_single(reach * real(2));
+    rect.height = rect.width;
+    rect.x = to_single(fixed(unit.position.x) - rect.width / real(2));
+    rect.y = to_single(fixed(unit.position.y) - rect.height / real(2));
+    return rect;
+}
+
 // PG-01: the grid spans the map with a cell per AI_FogCellsPerThreatCell fog cells (rounded up);
 // the smallest zone radius is half the cell diagonal.
 void ThreatGrid::partition(const AiBounds& bounds, std::int32_t x_cells, std::int32_t y_cells, const Constants& constants) {
@@ -388,6 +413,11 @@ void ThreatGrid::remove(sim::EntityId object, Tracked& tracked) {
 
 // PG-03: an object joins the grid at its first service; from then on, whenever its service frame
 // comes (every 300 frames from the first), its zones are rebuilt if it moved. Dead objects leave.
+bool ThreatGrid::excludes_setup_station(const Host& host, const AiType& type, const sim::EntityId object) const noexcept {
+    // Nothing is excluded before the first service: the limit is still 0.
+    return !host.setup.perception.campaign_game && type.star_base && object < setup_limit_;
+}
+
 void ThreatGrid::service(const WorldView& view, const Host& host, std::int64_t frame) {
     clear_queries();
     if (!ready()) return;
@@ -398,11 +428,9 @@ void ThreatGrid::service(const WorldView& view, const Host& host, std::int64_t f
     // PG-03: in a skirmish a station created with the battle never joins the grid; its upgrades do.
     // In a campaign battle the setup station joins like every other UnitAI object, so its power
     // and category answer the force queries (PG-03, #9006).
-    const bool exclude_setup_stations = !host.setup.perception.campaign_game;
     const auto admitted = [&](const ViewUnit& unit) {
         const AiType* type = host.type(unit.type);
-        return !unit.planetary_weapon && type != nullptr && type->unit_ai
-            && !(exclude_setup_stations && type->star_base && unit.id < setup_limit_);
+        return !unit.planetary_weapon && type != nullptr && type->unit_ai && !excludes_setup_station(host, *type, unit.id);
     };
     for (auto iterator = tracked_.begin(); iterator != tracked_.end();) {
         const ViewUnit* current = view.find(iterator->first);
@@ -1022,6 +1050,15 @@ struct TacticalWorld::Evaluator final : LookupResolver {
                 && setup.campaign_retreat_order && host().snapshot && setup.campaign_can_retreat(*host().snapshot, id);
             return real(allowed ? 1 : 0);
         }
+        if (token == "ISRETREATING") {
+            // PE-35: 1 when this player is the one whose retreat is underway (counting down, escaping or escaped), else 0: a
+            // battle without a retreat has none. Every perspective of the battle carries the one retreat state.
+            const auto* snapshot = host().snapshot.get();
+            const auto views = snapshot ? snapshot->retreat_views() : std::span<const tactical::RetreatView>{};
+            const bool underway = !views.empty() && views.front().state.phase != tactical::RetreatPhase::idle
+                && views.front().state.player == id;
+            return real(underway ? 1 : 0);
+        }
         const auto* account = host().economy(id);
         if (token == "HASUNIT") {
             // PE-34: exact original identities, independent of category and fog.
@@ -1076,7 +1113,7 @@ struct TacticalWorld::Evaluator final : LookupResolver {
         // level, the same account value Get_Tech_Level reads (a mod's skirmish equation may use it).
         if (token == "TECHLEVEL") return account != nullptr ? real(static_cast<std::int64_t>(account->tech_level)) : Real{};
         if (token == "UNITSPACEAVAILABLE") {
-            return account != nullptr ? real(account->population_cap - std::min(account->population, account->population_cap)) : Real{};
+            return account != nullptr ? real(engine.unit_space_available(*account)) : Real{};
         }
         if (token == "REINFORCEMENTSUNNORMALIZED") {
             Real total{};
@@ -1162,14 +1199,7 @@ struct TacticalWorld::Evaluator final : LookupResolver {
     // object's Targeting_Max_Attack_Distance around it.
     [[nodiscard]] Rect rect_of(const Subject& subject) const {
         if (subject.kind == Kind::region) return subject.region->region;
-        const AiType* type = host().type(subject.unit->type);
-        const Real reach = type == nullptr ? Real{} : type->max_attack_distance;
-        Rect rect;
-        rect.width = to_single(reach * real(2));
-        rect.height = rect.width;
-        rect.x = to_single(fixed(subject.unit->position.x) - rect.width / real(2));
-        rect.y = to_single(fixed(subject.unit->position.y) - rect.height / real(2));
-        return rect;
+        return reach_square(*subject.unit, host().type(subject.unit->type));
     }
 
     std::optional<Real> location(const Subject& subject, const std::string& token, const Parameters& parameters) {

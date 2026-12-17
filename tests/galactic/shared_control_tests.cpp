@@ -217,7 +217,7 @@ void router_contracts(const Scenario& scenario) {
     expect(!router.route(0, batch), "sealed tick cannot be routed twice");
     expect(static_cast<bool>(router.route(1, {})), "empty sealed batch advances");
     expect(!router.route(3, {}), "cannot skip the complete frontier");
-    for (const auto mode : {0, 1, 2, 3, 4}) {
+    for (const auto mode : {0, 1, 2, 3, 4, 5}) {
         auto fresh = require(tactical::SeatRouter::create(bindings, scenario.setup.players));
         auto invalid = batch;
         if (mode == 0) invalid[0].key.seat.value = 99;
@@ -225,6 +225,7 @@ void router_contracts(const Scenario& scenario) {
         if (mode == 2) invalid.push_back(invalid.front());
         if (mode == 3) invalid[0].key.tick = 1;
         if (mode == 4) invalid[0].payload = tactical::CreditGrantPayload{units(1)};
+        if (mode == 5) invalid[0].payload = tactical::ScriptDebitPayload{units(1)}; // #10169: engine-only, never a seat's wire order
         expect(!fresh.route(0, invalid) && fresh.next_tick() == 0, "bad batch leaves router unchanged");
         expect(require(fresh.route(0, batch))[0].command.key.sequence == 0, "retry consumes no rejected sequence");
     }

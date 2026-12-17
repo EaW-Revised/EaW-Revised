@@ -38,8 +38,8 @@ void done(eawr::core::Result<void> result) {
 
 // Planet 1 (local): own transports 30, 31 and a nontransport company 32 on the surface, own fleet 10 in
 // orbit. Planet 2 (local): own transport 51 and own fleet 13 in orbit. Planet 3 (local): own transport 50
-// under an enemy fleet 12 and no own orbital presence, so it is blockaded. Planet 4 (enemy): enemy
-// company 40.
+// under an enemy fleet 12 and no own orbital presence, so it is blockaded (WGM-216: the seat may still lift
+// off). Planet 4 (enemy): enemy company 40.
 gc::GalacticSetup fixture() {
     gc::GalacticSetup s;
     s.players = {{1, 1, 0}, {2, 2, 0}, {3, 3, 0}};
@@ -210,21 +210,20 @@ void movement_created_fleet_adds_no_shell_record() {
 }
 
 void refusals_leave_the_surface_intact() {
-    struct Case { const char* name; std::vector<gc::GameCommand> commands; gc::GalacticRejectReason reason; std::uint64_t at; bool settle; };
+    struct Case { const char* name; std::vector<gc::GameCommand> commands; gc::GalacticRejectReason reason; std::uint64_t at; };
     using Reason = gc::GalacticRejectReason;
     const std::vector<Case> cases{
-        {"unknown unit", {launch(0, 1, {999})}, Reason::unknown_subject, 1, false},
-        {"enemy-owned unit", {launch(0, 1, {40})}, Reason::not_authorized, 1, false},
-        {"another seat's unit", {launch(0, 1, {30}, 0, 0, 2)}, Reason::not_authorized, 1, false},
-        {"nontransport company", {launch(0, 1, {32})}, Reason::invalid_membership, 1, false},
-        {"blockaded surface", {launch(1, 1, {50})}, Reason::movement_blocked, 1, true},
-        {"enemy target fleet", {launch(0, 1, {30}, 12)}, Reason::not_authorized, 1, false},
-        {"target in another orbit", {launch(0, 1, {30}, 13)}, Reason::incompatible_location, 1, false},
-        {"unknown target fleet", {launch(0, 1, {30}, 999)}, Reason::unknown_subject, 1, false},
-        {"mixed ownership is all-or-nothing", {launch(0, 1, {30, 40})}, Reason::not_authorized, 1, false},
-        {"units on different planets", {launch(0, 1, {30, 51})}, Reason::incompatible_location, 1, false},
-        {"one bad unit refuses the group", {launch(0, 1, {30, 31, 32})}, Reason::invalid_membership, 1, false},
-        {"paused galaxy", {{{0, gc::SeatId{1}, 1}, gc::PauseGalaxy{}}, launch(0, 2, {30})}, Reason::paused, 2, false},
+        {"unknown unit", {launch(0, 1, {999})}, Reason::unknown_subject, 1},
+        {"enemy-owned unit", {launch(0, 1, {40})}, Reason::not_authorized, 1},
+        {"another seat's unit", {launch(0, 1, {30}, 0, 0, 2)}, Reason::not_authorized, 1},
+        {"nontransport company", {launch(0, 1, {32})}, Reason::invalid_membership, 1},
+        {"enemy target fleet", {launch(0, 1, {30}, 12)}, Reason::not_authorized, 1},
+        {"target in another orbit", {launch(0, 1, {30}, 13)}, Reason::incompatible_location, 1},
+        {"unknown target fleet", {launch(0, 1, {30}, 999)}, Reason::unknown_subject, 1},
+        {"mixed ownership is all-or-nothing", {launch(0, 1, {30, 40})}, Reason::not_authorized, 1},
+        {"units on different planets", {launch(0, 1, {30, 51})}, Reason::incompatible_location, 1},
+        {"one bad unit refuses the group", {launch(0, 1, {30, 31, 32})}, Reason::invalid_membership, 1},
+        {"paused galaxy", {{{0, gc::SeatId{1}, 1}, gc::PauseGalaxy{}}, launch(0, 2, {30})}, Reason::paused, 2},
     };
     for (const auto& item : cases) {
         eawr::platform::ThreadWorkerAdapter executor(1);
@@ -233,12 +232,6 @@ void refusals_leave_the_surface_intact() {
         const auto before_fleets = fleets_of(*world.snapshot());
         std::shared_ptr<const gc::GalacticSnapshot> last;
         std::uint64_t completed = 0;
-        if (item.settle) {
-            last = take(world.step(executor)).snapshot; ++completed;
-            const auto& control = *last->control();
-            const auto state = std::find_if(control.state.begin(), control.state.end(), [](const auto& row) { return row.planet == 3; });
-            expect(state != control.state.end() && state->blockaded, "the blockade case starts from a real published blockade");
-        }
         for (const auto& command : item.commands) done(world.submit(command));
         while (completed <= item.commands.back().key.tick) { last = take(world.step(executor)).snapshot; ++completed; }
         const auto* rejected = event_of(*last, gc::GalacticEventKind::command_rejected, item.at);
@@ -429,7 +422,7 @@ void denied_entry_batches_name_only_live_actors() {
             gc::GalacticPlayerEconomy economy; economy.player = player.player_id;
             setup.player_economy->players.push_back(economy);
             setup.fiscal->players.push_back({player.player_id, false, f(1)});
-            setup.production->players.push_back({player.player_id, human, !human, human, {}, {}, {}, {}, {}});
+            setup.production->players.push_back({player.player_id, human, !human, human, {}, {}, {}, {}, {}, {}});
             setup.census->players.push_back({player.player_id, 0, false, {}});
         }
         for (const auto& planet : setup.planets) {
@@ -779,6 +772,111 @@ void surface_transfer_checkpoint_replay_and_workers() {
         else expect(reference == hashes, "surface transfer hashes equal on 1/2/4/8 workers");
     }
 }
+// WGM-216: planet 3's enemy fleet 12 is a potential conflict for player 1 (the campaign's access row); with
+// `own_fleet` player 1 also has fleet 14 in that orbit.
+gc::GalacticSetup blockade_fixture(bool own_fleet) {
+    auto setup = fixture();
+    for (auto& row : setup.movement->access) if (row.player == 1 && row.planet == 3) row.potential_conflict = true;
+    if (own_fleet) setup.fleets.push_back({14, 1, 3, {{26, 1}}});
+    return setup;
+}
+bool published_blockade(const gc::GalacticSnapshot& snapshot) {
+    const auto& state = snapshot.control()->state;
+    const auto row = std::find_if(state.begin(), state.end(), [](const auto& at) { return at.planet == 3; });
+    return row != state.end() && row->blockaded;
+}
+
+// WGM-216: a player's lift-off has no blockade gate. A new fleet enters the enemy orbit like an arrival and
+// starts the space battle; units added to an existing fleet just join it. The AI's launch keeps its refusal.
+void blockaded_lift_off() {
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    for (const bool conflict : {true, false}) {
+        auto world = take(gc::GalacticSession::create(conflict ? blockade_fixture(false) : fixture()));
+        expect(published_blockade(*take(world.step(executor)).snapshot), "the lift-off starts from a real published blockade");
+        done(world.submit(launch(1, 1, {50})));
+        const auto snapshot = take(world.step(executor)).snapshot;
+        const auto* created = fleet_of(*snapshot, 50);
+        const auto* executed = event_of(*snapshot, gc::GalacticEventKind::command_executed, 1);
+        expect(created && created->owner == 1 && created->orbit == 3 && created->members.size() == 1 && !surface_unit(*snapshot, 50)
+            && executed && executed->subject == created->id && !event_of(*snapshot, gc::GalacticEventKind::command_rejected, 1),
+            "a drag to orbit under an enemy fleet lifts the unit into a new fleet");
+        expect(!observed_on_surface(*snapshot, 50) && snapshot->fleet_control()->detached_units.empty(),
+            "the blockaded lift-off retires the surface reference and its temporary link");
+        const auto* battle = event_of(*snapshot, gc::GalacticEventKind::movement_conflict, 0);
+        if (conflict) expect(battle && created && battle->subject == created->id && battle->value == 3,
+            "the new fleet in the enemy orbit starts the space battle there");
+        else expect(!battle, "an orbit without a potential conflict for the player starts no battle");
+    }
+    {
+        auto world = take(gc::GalacticSession::create(blockade_fixture(true)));
+        (void)take(world.step(executor));
+        done(world.submit(launch(1, 1, {50}, 14)));
+        const auto snapshot = take(world.step(executor)).snapshot;
+        const auto* joined = fleet_of(*snapshot, 50);
+        expect(joined && joined->id == 14 && joined->members.size() == 2 && joined->members[1].id == 50 && !surface_unit(*snapshot, 50),
+            "a lift-off into the player's existing fleet over the enemy orbit joins that fleet");
+        expect(!event_of(*snapshot, gc::GalacticEventKind::movement_conflict, 0), "joining an existing fleet starts no new battle");
+    }
+    for (const bool transfer : {false, true}) {
+        auto world = take(gc::GalacticSession::create(blockade_fixture(false)));
+        (void)take(world.step(executor));
+        const std::vector<EntityId> units{50};
+        const std::vector<gc::PlanetId> path{3, 2};
+        if (transfer) done(world.submit({{1, gc::SeatId{1}, 1}, gc::TransferSurface{units, path}}));
+        else done(world.submit({{1, gc::SeatId{1}, 1}, gc::LaunchFleet{units, path, {}}}));
+        const auto snapshot = take(world.step(executor)).snapshot;
+        const auto* fleet = fleet_of(*snapshot, 50);
+        expect(fleet && fleet->orbit == 3 && !fleet->motion.transit && !surface_unit(*snapshot, 50)
+            && event_of(*snapshot, gc::GalacticEventKind::movement_conflict, 0)
+            && !event_of(*snapshot, gc::GalacticEventKind::movement_begin, 1),
+            transfer ? "a land-to-land drag under an enemy fleet lifts off into the battle and does not depart"
+                     : "a map drop under an enemy fleet lifts off into the battle and does not depart");
+        if (transfer) expect(fleet && !fleet->motion.land_on_arrival, "the battle leaves no landing request");
+    }
+    {
+        auto native = take(gc::GalacticSession::create(blockade_fixture(false)));
+        (void)take(native.step(executor));
+        const auto blocked = take(native.launch_native_transport(1, 50, 0));
+        expect(!blocked.admitted && blocked.reason == gc::GalacticRejectReason::movement_blocked && surface_unit(*native.snapshot(), 50),
+            "the AI's launch still refuses a blockaded planet");
+        const auto land_only = take(native.launch_native_transport(1, 32, 0));
+        expect(!land_only.admitted && land_only.reason == gc::GalacticRejectReason::invalid_membership && surface_unit(*native.snapshot(), 32),
+            "the AI's launch refuses a unit without a transport, like the seat's");
+    }
+}
+
+void blockaded_lift_off_checkpoint_replay_and_workers() {
+    const gc::GalacticReplay replay{blockade_fixture(false), 6, {
+        launch(1, 1, {50}),               // blockaded lift-off: new fleet, space battle at planet 3
+        launch(2, 2, {32}),               // refused: nontransport
+    }};
+    const auto parsed = take(gc::parse_replay(take(gc::write_replay(replay))));
+    expect(parsed == replay, "the blockaded lift-off survives a canonical replay");
+    std::vector<std::string> reference;
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        eawr::platform::ThreadWorkerAdapter pool(workers);
+        auto game = take(eawr::campaign::GameSession::from_replay(parsed));
+        const auto identities = cp::game_identities(parsed.setup);
+        std::vector<std::string> hashes;
+        for (std::uint64_t i = 0; i < 2; ++i) hashes.push_back(take(game.step(pool)).state_hash.get());
+        const auto* lifted = fleet_of(*game.galaxy().snapshot(), 50);
+        expect(lifted && lifted->orbit == 3 && !surface_unit(*game.galaxy().snapshot(), 50), "the replayed blockaded lift-off is admitted");
+        const auto saved = take(cp::save_game_checkpoint(game, identities));
+        galactic_test::mark_saved(game);
+        for (std::uint64_t i = 2; i < parsed.final_tick_count; ++i) hashes.push_back(take(game.step(pool)).state_hash.get());
+        auto restored = take(cp::load_game_checkpoint(saved, identities, {}, pool));
+        const auto* revived = fleet_of(*restored.session.galaxy().snapshot(), 50);
+        expect(revived && revived->orbit == 3 && !observed_on_surface(*restored.session.galaxy().snapshot(), 50),
+            "the restored galaxy keeps the lifted fleet in the enemy orbit");
+        for (std::uint64_t i = 2; i < parsed.final_tick_count; ++i)
+            expect(take(restored.session.step(pool)).state_hash.get() == hashes[static_cast<std::size_t>(i)],
+                "blockaded lift-off checkpoint continuation equals the uninterrupted run");
+        expect(take(cp::save_game_checkpoint(restored.session, identities)) == take(cp::save_game_checkpoint(game, identities)),
+            "blockaded lift-off continuation re-saves identical bytes");
+        if (reference.empty()) reference = hashes;
+        else expect(reference == hashes, "blockaded lift-off hashes equal on 1/2/4/8 workers");
+    }
+}
 } // namespace
 
 int case_galactic_surface_launch_tests() {
@@ -797,6 +895,8 @@ int case_galactic_surface_launch_tests() {
         denied_entry_batches_name_only_live_actors();
         nonhuman_unknown_destination_cancels_travel();
         checkpoint_replay_and_workers();
+        blockaded_lift_off();
+        blockaded_lift_off_checkpoint_replay_and_workers();
         combined_checkpoint_replay_and_workers();
         restricted_checkpoint_replay_and_workers();
     } catch (const std::exception& error) {

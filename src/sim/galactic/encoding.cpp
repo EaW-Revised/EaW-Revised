@@ -13,19 +13,22 @@ void encode_planet_access(std::vector<std::uint8_t>& bytes, const PlanetAccessSt
     for (const auto& row : state.planets) {
         put_u64(bytes, row.planet); put_u8(bytes, row.restricted ? 1 : 0);
         put_u8(bytes, row.local_revealed ? (*row.local_revealed ? 2 : 1) : 0);
+        put_u8(bytes, row.invasion_disabled ? 1 : 0);
     }
 }
 std::optional<PlanetAccessState> decode_planet_access(std::span<const std::uint8_t> bytes) {
     sim::detail::Reader in(bytes); PlanetAccessState out; std::uint32_t count{};
     if (!in.read_u64(out.generation) || !out.generation || !in.read_u32(count)
-        || count > galactic_max_objects || std::size_t{count} * 10 != in.remaining()) return {};
+        || count > galactic_max_objects || std::size_t{count} * 11 != in.remaining()) return {};
     PlanetId previous{};
     for (std::uint32_t i = 0; i < count; ++i) {
-        PlanetAccess row; std::uint8_t restricted{}, revealed{};
+        PlanetAccess row; std::uint8_t restricted{}, revealed{}, invasion_disabled{};
         if (!in.read_u64(row.planet) || row.planet <= previous || !in.read_u8(restricted)
-            || restricted > 1 || !in.read_u8(revealed) || revealed > 2) return {};
+            || restricted > 1 || !in.read_u8(revealed) || revealed > 2
+            || !in.read_u8(invasion_disabled) || invasion_disabled > 1) return {};
         previous = row.planet; row.restricted = restricted != 0;
         if (revealed) row.local_revealed = revealed == 2;
+        row.invasion_disabled = invasion_disabled != 0;
         out.planets.push_back(row);
     }
     return out;

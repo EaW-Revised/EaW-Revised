@@ -395,6 +395,42 @@ std::vector<tactical::PlayerCommand> CommandScheduler::take(const std::uint64_t 
     return commands;
 }
 
+std::vector<tactical::PlayerCommand> CommandScheduler::take_reinforcements(const std::uint64_t completed_tick) {
+    std::vector<tactical::PlayerCommand> commands;
+    const std::lock_guard lock(mutex_);
+    if (intent_epoch_) return commands;
+    const auto taken = std::stable_partition(queue_.begin(), queue_.end(), [](const tactical::PlayerCommand& command) {
+        return !(std::holds_alternative<tactical::ReinforcePayload>(command.payload) && !command.debug);
+    });
+    commands.assign(std::make_move_iterator(taken), std::make_move_iterator(queue_.end()));
+    queue_.erase(taken, queue_.end());
+    for (auto& command : commands) {
+        command.key.tick = completed_tick;
+        for (auto& row : reservations_) if (row.sequence == command.key.sequence) {
+            row.tick = completed_tick; row.handed_off = true; row.execution_tick = completed_tick;
+        }
+    }
+    return commands;
+}
+
+void CommandScheduler::settle_reinforcements(const std::span<const tactical::PlayerCommand> ran,
+    std::vector<tactical::PlayerCommand> declined) {
+    const std::lock_guard lock(mutex_);
+    bool changed = false;
+    for (const auto& command : ran) {
+        changed |= std::erase_if(reservations_, [&](const auto& row) { return row.sequence == command.key.sequence; }) != 0;
+    }
+    for (auto& command : declined) {
+        for (auto& row : reservations_) if (row.sequence == command.key.sequence) {
+            row.handed_off = false; row.execution_tick.reset();
+        }
+        const auto at = std::lower_bound(queue_.begin(), queue_.end(), command.key.sequence,
+            [](const tactical::PlayerCommand& queued, const std::uint64_t sequence) { return queued.key.sequence < sequence; });
+        queue_.insert(at, std::move(command));
+    }
+    if (changed) ++reservation_revision_;
+}
+
 std::size_t CommandScheduler::pending() const {
     const std::lock_guard lock(mutex_);
     return queue_.size();

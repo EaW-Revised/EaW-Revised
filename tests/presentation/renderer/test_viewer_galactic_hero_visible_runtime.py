@@ -167,6 +167,49 @@ func _process(delta):
 '''
 
 
+# #7401: empty space clears the selection, then the capital's stack icon is clicked; optionally the planet beside it too.
+ICON_CLICK_DRIVER = r'''extends SceneTree
+var elapsed = 0.0
+var step = 0
+func _initialize(): call_deferred("_start")
+func _start():
+    var instance = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
+    root.add_child(instance)
+    current_scene = instance
+func click_at(point):
+    var motion = InputEventMouseMotion.new()
+    motion.position = point
+    motion.global_position = point
+    Input.parse_input_event(motion)
+    for down in [true, false]:
+        var event = InputEventMouseButton.new()
+        event.button_index = MOUSE_BUTTON_LEFT
+        event.pressed = down
+        event.position = point
+        event.global_position = point
+        Input.parse_input_event(event)
+func _process(delta):
+    elapsed += delta
+    if step == 0 and elapsed > 3.0:
+        click_at(Vector2(480, 290))  # empty space between the planets
+        step = 1
+    elif step == 1 and elapsed > 4.0:
+        var icons = root.find_children("fleet_presence_%(planet)d_*", "TextureButton", true, false)
+        var shown = icons.filter(func(icon): return icon.is_visible_in_tree())
+        assert(not shown.is_empty(), "the capital shows a fleet stack icon")
+        click_at(shown[0].get_global_rect().get_center())
+        step = 2
+    elif step == 2 and elapsed > 5.0:
+        if %(then_planet)s:
+            click_at(root.get_visible_rect().size / 2.0 + Vector2(25, 5))  # the planet, beside the icon
+        step = 3
+    elif step == 3 and elapsed > 6.0:
+        current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+        quit()
+    return false
+'''
+
+
 @unittest.skipUnless(RUNTIME and GAME_ROOT, "requires GPU viewer and installed FoC")
 class GalacticHeroVisibleRuntime(unittest.TestCase):
     campaign = "Sandbox_Equal_Footing_Empire"
@@ -191,6 +234,19 @@ class GalacticHeroVisibleRuntime(unittest.TestCase):
         data = json.loads(report.read_text(encoding="utf-8"))
         self.assertEqual(result.returncode, 0, data.get("failure") or result.stdout + result.stderr)
         return data
+
+    def test_orbit_fleet_icon_click_selects_nothing(self):
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-icon-click-"))
+        # The capture is what ends this first run.
+        planet = self.launch(directory, "initial", ["--eawr-galactic-paused", "yes",
+                                                    "--eawr-capture", str(directory / "00-start.png")])["map_input"]["selected"]
+        selected = {}
+        for name, then_planet in (("icon", "false"), ("planet", "true")):
+            driver = directory / (name + ".gd")
+            driver.write_text(ICON_CLICK_DRIVER % {"planet": planet, "then_planet": then_planet}, encoding="utf-8")
+            report = self.launch(directory, name, ["--eawr-galactic-paused", "yes"], script=driver)
+            selected[name] = report["map_input"]["selected"]
+        self.assertEqual(selected, {"icon": 0, "planet": planet})
 
     def test_probe_droid_hero_buy_and_see(self):
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-hero-visible-"))

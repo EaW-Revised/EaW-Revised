@@ -12,6 +12,7 @@
 #include "motion_internal.hpp"
 #include "orders_internal.hpp"
 #include "staging.hpp"
+#include "session_land_internal.hpp"
 #include "session_tick.hpp"
 #include "session_services.hpp"
 #include "tactical_internal.hpp"
@@ -457,8 +458,12 @@ core::Result<void> session_detail::Tick::economy() {
         return source == nullptr || impl_->economy.stream(source->state.type_id) == nullptr;
     });
     start_event_streams(earners);
-    std::erase_if(shares, [&](const auto& entry) { return survivor(entry.first) == nullptr; });
+    // G-05 / LC-50: a contained land member still counts while off the live roster.
+    std::erase_if(shares, [&](const auto& entry) {
+        return survivor(entry.first) == nullptr && !(impl_->land && impl_->land->garrison_hiding(entry.first));
+    });
     std::erase_if(arrivals, [&](const auto& entry) { return survivor(entry.first) == nullptr; });
+    std::erase_if(staging_->departures, [&](const auto& entry) { return survivor(entry.first) == nullptr; });
     // WPR-33/55: queues reuse flat partition scratch; buys shared one census with ordered deltas.
     const bool queued_production = std::any_of(ledgers.begin(), ledgers.end(), [&](const PlayerEconomy& ledger) {
         return std::any_of(ledger.queues.begin(), ledger.queues.end(), [&](const auto& queue) {

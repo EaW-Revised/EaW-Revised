@@ -138,14 +138,32 @@ guard differ from a move only for craft.
   collides with its intended parent routes damage to the aimed attachment (DG-39), including
   a far-side one. Hazard avoidance remains WHZ-06/07; fields and solid asteroids keep their
   existing path filters and retries.
-- **OR-08** (research E452-11; project) An approach ends when the order is replaced (A-03 extends to
-  attack-move and guard), or when the unit's player-ordered target is dropped (T-01: dead, gone or
-  fogged). A target the unit's owner does not see (fogged, or stealthed and the unit cannot target
-  stealth) is not followed. Instead (WMV-13), the order's point becomes where the owner last
-  saw it: at the order's checks (OR-06), a unit whose movement has ended plans a move there, and
-  within 40 units of it in the plane the order becomes a move to where the unit stands and the
-  unit drops its attack target. A unit whose order names a unit its owner has never seen keeps its
-  current movement.
+- **OR-08** (research E452-11; debug build) An approach ends when the order is replaced (A-03
+  extends to attack-move and guard), or when its target is dead, gone or, for an attack, no longer an
+  enemy. Losing sight of the target drops the ship's lock (T-01), not the order: the order keeps
+  its target and hardpoint, so once the owner sees the target again the checks of OR-06 resume and
+  the ship locks it again (OR-12). A target the unit's owner does not see (fogged, or stealthed and
+  the unit cannot target stealth) is not followed. Instead (WMV-13) the order's point is where the
+  owner last saw it plus the unit's own place from it: the offset of its approach slot from the
+  predicted position it was mapped on (OR-05, OR-28), or of where the unit stood when the order
+  found it in range. Each mapping sets that offset; the target moving in sight does not. Once the
+  unit's movement has ended within 40 units of that point in the plane, the order becomes a move to
+  where the unit stands and the unit drops its attack target. Further away it plans a move there.
+  An order given on a target its owner does not see is mapped on where that target is, and that is
+  also its first last seen position (debug build: the formation's record is empty on its first
+  frame, and the fog test is only made against a filled record). So a ship in range of an unseen
+  target gives the order up on the next frame, a repeated order the same way, and one out of range
+  flies to its slot and gives up there unless it sees the target on the way. Evidence: debug build,
+  the slot mapping, the formation's frame and the targeting service. The player's, the scripts' and
+  the AI's attack orders all take this route, and its fog test does not exempt an AI player.
+  Project choices: the move to the point is planned at the order's checks (OR-06), where the debug
+  build plans it as soon as the movement has ended. The offset is measured from the target's centre;
+  the debug build's last seen position is the aimed hardpoint's once its coordinator has picked
+  one, so against a moving ship its point lies off by that hardpoint's place on the hull. The
+  debug build treats a target that cloaks in plain sight differently (it measures the point from the
+  attacker itself); the remake keeps the last seen position for it.
+  A **squadron's** attack order ends by the same test, but its point is the last seen place itself and
+  the order can outlast many flights there: FO-03 ([space-fighters](space-fighters.md)).
 
 ### Attack-move
 
@@ -168,6 +186,9 @@ guard differ from a move only for craft.
   only as a star base, within the ship's attack reach and outside its minimum distance; the ship
   must also see it (fog and cloak), and until it does it keeps its own choice. A ship
   marked against opportunity fire (POF-02) locks it too, as that mark only stops its own scan.
+  A plain attack locks its target when the order is given. When the ship loses that lock while the
+  order stands (T-01: the target left its sight), the same rule locks the target again, with the
+  hardpoint the order names.
   Until then the ship fires at what its own choice picks. At rest it turns toward that
   destination's centre using WMV-20, even before it locks it. Moving ships retain their path
   heading. Squadrons keep FO-05 (not changed here). Evidence: in the debug build the Lua attack-move
@@ -281,6 +302,7 @@ Evidence tags HO-nn are opaque IDs from the FoC debug build; their map stays pri
 | OP-03 | The checks of OR-06 run in the partitioned `orders` phase: each approaching unit reads the moved units with this tick's targets and writes only its own slot. The new paths plan serially in ascending unit ID after the attack turns and before the tick's commands, because each plan submits a prediction the next one plans against (AV-15). Results are identical for any worker count. |
 | OP-04 | The `APPR` state block holds each unit's last mapping frame only after a mapping planned an approach, so replays whose attack orders never close on a target keep their hashes. |
 | OP-05 | An attack on a hardpoint is replay opcode 12 (an attack, the target and the hardpoint index; [replay-format.md](../replay-format.md#commands)); an attack on the unit stays opcode 3. The ordered hardpoint enters the order's reserved word, the unit's combat record and a squadron's `SQST` record only when set (index plus one), so every session without a hardpoint order hashes as before. |
+| OP-06 | The `SEEN` state block holds, for each unit whose order names a unit, where its owner last saw that unit and the unit's own place from it (OR-08; [replay-format.md](../replay-format.md)). The tactical checkpoint saves both (child-state version 9). A squadron's container has an entry for an attack order only, with a zero place (FO-03). |
 
 ## Cases
 
@@ -340,7 +362,7 @@ Evidence tags HO-nn are opaque IDs from the FoC debug build; their map stays pri
   staggers the new plans by `SpacePathfindFrameDelayDelta`; the remake checks each unit at its
   own order's interval.
 - **OR-U3** Settled by walk 4's WMV-13 (debug build): a ship that loses sight of its order's unit
-  flies to the last observed position and drops the target there (OR-08). A dead target still ends
+  flies to its own place from the last observed position and drops the target there (OR-08). A dead target still ends
   the approach with the unit's current movement.
 - **OR-U4** No rig recording of an attack on a target out of range, an attack-move or a guard
   exists; the rules rest on the debug build. A recording (fog off) of a corvette ordered to attack a

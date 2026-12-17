@@ -425,6 +425,15 @@ void retained(eawr::platform::ThreadWorkerAdapter& executor, std::vector<std::ui
     expect(!take(owner.reserve(1, row.object.id, 8)), "reservation cannot be stolen");
     expect(owner.contains(1, row.object.id), "membership-only move query ignores reservations");
     expect(owner.assign(1, row.object.id, 8) == ga::FreestoreAssignment::failed, "different reservation owner cannot assign");
+    {
+        ga::QualifiedFreestore taker; done(taker.update(row)); done(taker.initialize(1, offers));
+        expect(take(taker.publish(executor))->assigned.empty(), "a retained actor is not published as assigned");
+        expect(take(taker.reserve(1, row.object.id, 7)), "the actor reserves");
+        expect(taker.assign(1, row.object.id, 7) == ga::FreestoreAssignment::assigned, "and is assigned");
+        const auto after = take(taker.publish(executor));
+        expect(after->objects.empty() && after->assigned.size() == 1 && after->assigned.front().id == row.object.id,
+            "an assigned actor leaves the retained rows and keeps its facts for the object callbacks");
+    }
     owner.release(1, 8);
     expect(take(owner.publish(executor))->reservations.contains(row.object.id), "different plan release preserves reservation");
     auto second = row; second.object.id = 21; done(owner.update(second));
@@ -517,7 +526,7 @@ gc::GalacticSetup movement_fixture(bool blockade = false) {
     s.census->types = {{1, {}}, {2, {}}, {101, {}}, {102, {}}};
     for (const auto& p : s.players) {
         s.census->players.push_back({p.player_id, 0, false, {}});
-        s.production->players.push_back({p.player_id, false, true, false, {}, {}, {}, {}, {}});
+        s.production->players.push_back({p.player_id, false, true, false, {}, {}, {}, {}, {}, {}});
         s.fiscal->players.push_back({p.player_id, false, f(1)});
         s.player_economy->players.push_back({p.player_id, {}, {}});
     }
@@ -1345,6 +1354,15 @@ function CorruptNotAPlanet(other) IsCorrupt = other.Is_Corrupted() end
     }
     expect(invoke("IsTransportOnly", {object(999)}).diagnostics.size() == 1,
         "Is_Transport on a never-published object stays unavailable");
+    // A task force's unit left the retained rows; the callbacks still read the object.
+    auto taken = actor(998).object; taken.transport = true; taken.planet = 1;
+    auto with_assigned = std::make_shared<ga::FreestorePool>(*input->pool);
+    with_assigned->assigned = {taken};
+    input->pool = with_assigned;
+    expect(invoke("IsTransportOnly", {object(998)}).diagnostics.empty() && flag("Transport") == 1,
+        "Is_Transport answers for an assigned actor");
+    expect(invoke("Locate", {object(998)}).diagnostics.empty() && flag("HasLocation") == 1,
+        "Get_Planet_Location answers for an assigned actor");
     return trace;
 }
 void fresh_conversion(eawr::platform::ThreadWorkerAdapter& executor) {
@@ -1531,6 +1549,10 @@ void installed() {
     const auto setup = campaign_root.game()->galaxy().setup();
     const auto selection_content = take(cp::prepare_ai_selection_content(files, catalog.catalog, data, types, plan));
     const auto loaded_members = cp::freestore_member_qualifier(selection_content);
+    // #10237/#10238: the galactic AI's Has_Property and property filters need the data's property names and each type's flags.
+    expect(!selection_content->ai.properties.empty()
+            && std::any_of(selection_content->ai.types.begin(), selection_content->ai.types.end(), [](const auto& type) { return type.property_bits != 0; }),
+        "selection content carries the property vocabulary and the types' property flags");
     for (const auto& [id, type] : selection_content->types) {
         expect(type.original && type.original->ground_company_member && type.original->squadron_member,
             "installed loader supplies both completed member flags");

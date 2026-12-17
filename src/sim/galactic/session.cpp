@@ -522,6 +522,7 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
         ++owned_planet_counts[order->owner];
         record_planet_change(order->planet, data.owner, order->owner); // WGP-101
         const auto previous_owner = data.owner;
+        rebind_income_sources(order->planet, previous_owner, order->owner);
         data.owner = order->owner;
         if (control) for (auto& row : control->planets) if (row.planet == order->planet) {
             row.ground_layout.clear(); dirty[static_cast<std::size_t>(StateSection::control)] = true;
@@ -577,6 +578,14 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
     if (std::holds_alternative<SetGroundLayout>(command.payload)) {
         execute_ground_layout(command, tick, events, pending_local_conflict); return;
     }
+    if (std::holds_alternative<LandUnits>(command.payload) || std::holds_alternative<LandFleet>(command.payload)) {
+        const auto* fleet = std::get_if<LandFleet>(&command.payload);
+        const auto planet = fleet ? fleet->planet : std::get<LandUnits>(command.payload).planet;
+        if (human_invasion_refused(issuer, planet)) {
+            event.subject = fleet ? fleet->fleet : planet;
+            return reject(GalacticRejectReason::movement_blocked);
+        }
+    }
     if (std::holds_alternative<LandUnits>(command.payload)) {
         execute_land_units(command, tick, events, pending_local_conflict); return;
     }
@@ -585,7 +594,7 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
     }
     if (std::holds_alternative<LaunchFromSurface>(command.payload)) {
         // WGM-13 (#2880): the seat launch reuses the native launch gates and ordinary fleet admission.
-        execute_launch(command, tick, events, pending_local_conflict); return;
+        execute_launch(command, tick, events, pending_local_conflict, true); return;
     }
     if (std::holds_alternative<LaunchFleet>(command.payload)) {
         execute_launch_fleet(command, tick, events, pending_local_conflict); return;
@@ -871,7 +880,7 @@ core::Result<void> GalacticSession::Impl::service_tick_control(GalacticSession& 
     // GFD-02/05: committed ownership listeners and immediate credit-cap clamp
     // precede fiscal; its consumer must gather fresh post-control inputs.
     // GFD-01 / GFS-U01 retain arrival-to-control admission as a scheduling seam.
-    if (auto completed = impl.service_corruption(executor, events); !completed) {
+    if (auto completed = impl.service_corruption(executor, executing, events); !completed) {
         impl.failed = true; return core::Result<void>::failure(completed.error());
     }
     if (auto controlled = impl.service_control(executor, executing, events, tick.work); !controlled) {
@@ -1768,6 +1777,18 @@ core::Result<void> GalacticSession::story_toggle_pause(const bool pending_local_
     impl_->refresh_snapshot();
     return core::Result<void>::success();
 }
+core::Result<bool> GalacticSession::story_set_pause(const bool pause, const bool pending_local_conflict) {
+    auto& galaxy_clock = impl_->clock;
+    // A pending battle's (or an open summary's) level is never the story's to take.
+    if (!pause && galaxy_clock.pause_depth <= (pending_local_conflict ? 1U : 0U)) return core::Result<bool>::success(false);
+    if (pause && galaxy_clock.pause_depth == std::numeric_limits<std::uint32_t>::max())
+        return fail<bool>(diagnostic_codes::resource_limit, "story pause depth overflow");
+    if (pause) ++galaxy_clock.pause_depth;
+    else --galaxy_clock.pause_depth;
+    impl_->dirty[static_cast<std::size_t>(StateSection::session)] = true;
+    impl_->refresh_snapshot();
+    return core::Result<bool>::success(true);
+}
 core::Result<void> GalacticSession::reserve_conflict_entities(EntityId first_free) {
     if (!first_free || !impl_->next_id || first_free < impl_->next_id)
         return fail<void>(diagnostic_codes::invalid_setup, "conflict reservation rewinds the shared allocator");
@@ -1961,12 +1982,27 @@ core::Result<bool> GalacticSession::set_planet_access(PlanetId planet, bool rest
     const auto& rows = impl_->planet_access->planets;
     const auto at = std::lower_bound(rows.begin(), rows.end(), planet, [](const auto& row, auto id) { return row.planet < id; });
     if (at == rows.end() || at->planet != planet) return fail<bool>(diagnostic_codes::invalid_setup, "unknown planet access identity");
-    const PlanetAccess value{planet, restricted, local_revealed};
+    const PlanetAccess value{planet, restricted, local_revealed, at->invasion_disabled};
     if (*at == value) return core::Result<bool>::success(false);
     if (impl_->planet_access->generation == std::numeric_limits<std::uint64_t>::max())
         return fail<bool>(diagnostic_codes::invalid_setup, "planet access generation exhausted");
     auto next = std::make_shared<PlanetAccessState>(*impl_->planet_access);
     next->planets[static_cast<std::size_t>(at - rows.begin())] = value; ++next->generation;
+    impl_->planet_access = std::move(next);
+    impl_->dirty[static_cast<std::size_t>(StateSection::planet_access)] = true;
+    impl_->invalidate_observer_projection();
+    impl_->refresh_snapshot();
+    return core::Result<bool>::success(true);
+}
+core::Result<bool> GalacticSession::set_planet_invasion(const PlanetId planet, const bool enabled) {
+    if (!impl_->planet_access) return fail<bool>(diagnostic_codes::invalid_setup, "planet access owner is absent");
+    const auto& rows = impl_->planet_access->planets;
+    const auto at = std::lower_bound(rows.begin(), rows.end(), planet, [](const auto& row, auto id) { return row.planet < id; });
+    if (at == rows.end() || at->planet != planet) return fail<bool>(diagnostic_codes::invalid_setup, "unknown planet access identity");
+    if (at->invasion_disabled != enabled) return core::Result<bool>::success(false);
+    // The generation stays: it versions the AI's access inputs, and the AI does not read this flag.
+    auto next = std::make_shared<PlanetAccessState>(*impl_->planet_access);
+    next->planets[static_cast<std::size_t>(at - rows.begin())].invasion_disabled = !enabled;
     impl_->planet_access = std::move(next);
     impl_->dirty[static_cast<std::size_t>(StateSection::planet_access)] = true;
     impl_->invalidate_observer_projection();

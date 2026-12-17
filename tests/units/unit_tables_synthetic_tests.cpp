@@ -283,6 +283,24 @@ void ship_suitability_content() {
 }
 
 
+// DG-24: the authored fixed radius reaches the combat profile.
+void fixed_scatter_radius() {
+    TempTree tree;
+    auto xml = units_xml("3600", "Unit_Select_Test");
+    const std::string opening = "<SpaceUnit Name=\"Test_Frigate\">";
+    xml.insert(xml.find(opening) + opening.size(),
+        "<Targeting_Fire_Inaccuracy_Fixed_Radius> 120 </Targeting_Fire_Inaccuracy_Fixed_Radius>");
+    write_fixture(tree.root, xml);
+    const auto loaded = load(tree.root, models(-40.0F));
+    if (!loaded.tables) return;
+    const auto combat = eawr::units::combat_table(*loaded.tables);
+    expect(static_cast<bool>(combat), "DG-24: the XML binds combat profiles");
+    if (!combat) return;
+    const auto* bound = combat.value().find(eawr::assets::object_type_crc("Test_Frigate"));
+    expect(bound != nullptr && bound->fire_inaccuracy_fixed_radius == Fixed::from_raw(raw(120)),
+        "DG-24: Targeting_Fire_Inaccuracy_Fixed_Radius reaches the combat profile");
+}
+
 // These contracts use XML and existing combat interfaces so the identical tests run on BASE.
 void height_adjusted_aim() {
     namespace t = eawr::sim::tactical;
@@ -313,6 +331,7 @@ void height_adjusted_aim() {
             const auto* bound = combat.value().find(eawr::assets::object_type_crc("Test_Frigate"));
             expect(bound != nullptr, "WWP-72: both space object classes have a combat profile");
             if (!bound) continue;
+            expect(bound->fire_inaccuracy_fixed_radius == Fixed{}, "DG-24: an unauthored fixed radius stays zero");
             auto target_profile = *bound;
             target_profile.hardpoints.clear();
             target_profile.target_bones.clear();
@@ -536,10 +555,16 @@ void retail_value_rules() {
         xml.insert(xml.find(opening) + opening.size(), "<Max_Squad_Size>" + std::string(value) + "</Max_Squad_Size>");
         write_fixture(tree.root, xml);
         const auto loaded = load(tree.root, models(-40.0F));
-        expect(loaded.tables && !loaded.tables->find("Test_Squadron")
-            && loaded.tables->find("Test_Frigate"), "FL-06: invalid maximum skips only its authored type");
-        expect(loaded.tables && has_row(loaded.tables->unresolved, "Test_Squadron", "Max_Squad_Size"),
-            "FL-06: invalid maximum names the type and tag in its diagnostic");
+        // LSA-P1 / #8608: Max_Squad_Size is a signed integer tag, read with the retail integer parse (`2.5` reads 2, an
+        // overflow saturates, text reads 0); only a nonpositive result skips the authored type (FL-06).
+        const bool kept = std::string_view{value} == "2.5" || std::string_view{value} == "2147483648";
+        expect(loaded.tables && (loaded.tables->find("Test_Squadron") != nullptr) == kept
+            && loaded.tables->find("Test_Frigate"), "FL-06: a nonpositive maximum skips only its authored type");
+        expect(loaded.tables && has_row(loaded.tables->unresolved, "Test_Squadron", "Max_Squad_Size") == !kept,
+            "FL-06: a nonpositive maximum names the type and tag in its diagnostic");
+        if (kept && loaded.tables && loaded.tables->find("Test_Squadron"))
+            expect(loaded.tables->find("Test_Squadron")->max_squad_size == (std::string_view{value} == "2.5" ? 2U : 2147483647U),
+                "LSA-P1: the retail integer parse of the maximum");
     }
     for (const std::size_t offset_count : {0U, 176U, 186U}) {
         TempTree tree;

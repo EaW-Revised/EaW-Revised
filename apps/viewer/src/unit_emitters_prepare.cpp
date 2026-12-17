@@ -395,10 +395,16 @@ void UnitEmitters::plan(Ship& ship, const SpacePopulation::LiveShipEmitterView& 
     ship.states.assign(states.begin(), states.end());
     ship.modes = modes;
     ship.wanted.clear();
+    if (view.build_clip) {
+        ship.build_visibility.resize(view.build_bones.size());
+        std::transform(view.build_bones.begin(), view.build_bones.end(), ship.build_visibility.begin(),
+            [](const animation::BonePose& bone) { return static_cast<std::uint8_t>(bone.visible); });
+    }
     ++plans_;
     ship.idle_clip = view.projectile ? projectile_idle_clip(view) : nullptr;
     if (view.idle_playback) ship.idle_playback = *view.idle_playback;
     plan_model(ship, view, *view.placement, sim::math::identity_matrix(), 0, view.hardpoints, states, modes);
+    if (view.land_construction) return; // Land only runs the root model posed by BUILD.
     // BP-67: attached models participate in the same emitter visibility switches as the root.
     // Resolve and bind once per ship; state replans reuse the model-local frames and references.
     if (!ship.attachments_planned) {
@@ -442,12 +448,14 @@ void UnitEmitters::plan_model(Ship& ship, const SpacePopulation::LiveShipEmitter
                               const std::span<const scene::HardpointState> states, const Modes modes) {
     const assets::Model* model = nullptr;
     const ModelFrames* frames = model_frames(placement, model);
+    if (view.build_clip && !model) return; // A BUILD pose only drives authored model proxies.
     // BP-70: root particle projectiles and units have no mesh or proxy bone; their emitter
     // uses the object's model transform, including Scale_Factor.
     if (model == nullptr && (view.projectile || (!view.death_clone && &placement == view.placement)) && cache_.particle_system(placement.model_path)) {
         const EffectSystem& system = effect_system(placement.model_path);
         Wanted wanted{proxy_base, placement.model_declared, placement.model_path,
             attachment, static_cast<std::uint32_t>(plan_seed) + static_cast<std::uint32_t>(view.entity), system.capacity, {}, {}};
+        if (system.system) wanted.definition = &*system.system;
         if (!system.system) {
             wanted.failed = true;
             ++start_failed_[wanted.effect + ": " + system.cause];
@@ -496,9 +504,10 @@ void UnitEmitters::plan_model(Ship& ship, const SpacePopulation::LiveShipEmitter
     local.transform = scene::Transform{};
     local.transform->matrix = attachment;
     local.scale_raw = sim::math::Fixed::scale;
-    const particles::MapEffectPlacementInput input{model, &local, frames->bones, effects,
+    particles::MapEffectPlacementInput input{model, &local, frames->bones, effects,
         frames->bind_pose ? particles::VisibilityEvidence::bind_pose : particles::VisibilityEvidence::unknown,
         std::nullopt, std::nullopt, hidden, shown};
+    if (view.build_clip && &placement == view.placement) input.posed_bone_visibility = ship.build_visibility;
     const particles::MapEffectPlan planned = particles::plan_map_effects({&input, 1}, plan_seed, SIZE_MAX / 2);
     for (const particles::MapEffectRecord& record : planned.records) {
         if (record.status != particles::MapEffectStatus::admitted || !record.emitter_frame) {
@@ -542,6 +551,7 @@ void UnitEmitters::plan_model(Ship& ship, const SpacePopulation::LiveShipEmitter
         const bool rides_idle_clip = ship.idle_clip != nullptr && proxy_base == 0;
         if (rides_idle_clip) wanted.idle_bone = model->proxies[record.proxy_ordinal].bone;
         const EffectSystem& system = effect_system(wanted.effect);
+        if (system.system) wanted.definition = &*system.system;
         if (!system.system) {
             wanted.failed = true;
             ++start_failed_[wanted.effect + ": " + system.cause];
@@ -561,6 +571,7 @@ void UnitEmitters::plan_model(Ship& ship, const SpacePopulation::LiveShipEmitter
             }
             auto binding = *found_binding;
             if (binding && binding.value().owner_bone < frames->bones.size() && frames->bones[binding.value().owner_bone]) {
+                if (view.build_clip && &placement == view.placement) wanted.build_mesh_bone = binding.value().owner_bone;
                 wanted.mesh = std::move(binding.value().binding);
                 const auto frame = sim::math::compose(attachment, *frames->bones[binding.value().owner_bone]);
                 if (frame) wanted.mesh_local = frame.value();
@@ -576,7 +587,7 @@ void UnitEmitters::plan_model(Ship& ship, const SpacePopulation::LiveShipEmitter
     }
 }
 
-void UnitEmitters::plan_clone(Ship& ship, const SpacePopulation::LiveShipEmitterView& view) {
+void UnitEmitters::plan_clone(Ship& ship, const SpacePopulation::LiveShipEmitterView& view, const bool rest) {
     ship.clone_planned = true;
     ++clone_ships_;
     const assets::Model* model = emitter_model(view.placement->model_path);
@@ -584,12 +595,27 @@ void UnitEmitters::plan_clone(Ship& ship, const SpacePopulation::LiveShipEmitter
         ++clone_not_run_[view.placement->model_path + ": model not loaded"];
         return;
     }
+    if (rest && !clone_rest_bones_.contains(view.placement->model_path)) {
+        if (auto player = animation::Player::create(*model)) {
+            if (auto sampled = player.value().sample({})) {
+                clone_rest_bones_.emplace(view.placement->model_path, std::move(sampled.value().bones));
+            }
+        }
+    }
     for (std::size_t ordinal = 0; ordinal < model->proxies.size(); ++ordinal) {
         const assets::Proxy& proxy = model->proxies[ordinal];
         const auto skip = [&](const std::string& cause) { ++clone_not_run_[proxy.name + ": " + cause]; };
         // FoC hides a proxy with its hidden flag set for good (BP-46, the debug build).
         if (const char* cause = clone_proxy_skip(proxy, *model)) {
             skip(cause);
+            continue;
+        }
+        // A copy in its rest pose is a new object: the types hidden at creation stay hidden
+        // (BP-43), and nothing drives engines or stuns it.
+        if (rest && (engine_emitter(proxy.name) || turbo_emitter(proxy.name) || ion_stun_emitter(proxy.name)
+                || power_to_weapons_emitter(proxy.name) || gravity_well_emitter(proxy.name)
+                || missile_shield_emitter(proxy.name))) {
+            skip("hidden on a new object");
             continue;
         }
         const std::string path = ordinal < view.placement->effects.size() ? view.placement->effects[ordinal].resolved

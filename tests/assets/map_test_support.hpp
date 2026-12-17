@@ -79,6 +79,7 @@ struct Fixture final {
     bool new_header{};              // 0x0B before 0x08, then 0x09, 0x10, 0x11, 0x12
     std::vector<Record> records{Record{}};
     std::vector<std::vector<std::byte>> raw_records; // appended pre-built 1100 records
+    std::vector<std::byte> ui_header; // root chunk 2 payload: the marker list's 0xB records
 };
 
 std::vector<std::byte> ted(const Fixture& fixture);

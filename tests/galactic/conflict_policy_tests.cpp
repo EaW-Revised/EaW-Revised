@@ -352,6 +352,18 @@ void party_resolver() {
     parties = campaign::resolve_conflict_parties(snapshot.get(), {.admitted = &record, .current_station_owner = true});
     expect(parties.station_owner == 2 && parties.station_side == 3, "live return retains current third-party starbase owner");
 }
+// WGP-81: a battle queued by a story link (its stored LINK_TACTICAL options) or a corruption mission opens no battle-end screen.
+void battle_end_screen() {
+    campaign::ConflictRecord record;
+    expect(!campaign::battle_end_screen_skipped(record), "WGP-81: an ordinary battle ends on its battle-end screen");
+    record.raid = true; record.tutorial = true;
+    expect(!campaign::battle_end_screen_skipped(record), "WGP-81: a raid or tutorial battle keeps its battle-end screen");
+    record.corruption_mission = true;
+    expect(campaign::battle_end_screen_skipped(record), "WGP-81: a corruption mission returns straight to the galaxy");
+    record.corruption_mission = false; record.linked_mission_options = {1, 0, 1, 0, 0, 0, 0, 1};
+    expect(campaign::battle_end_screen_skipped(record), "WGP-81: a story-linked battle returns straight to the galaxy");
+}
+
 void pending_alert() {
     campaign::ConflictRecord conflict; conflict.invader = 1; conflict.defender = 2;
     campaign::PendingBattleAlertInputs inputs;
@@ -426,4 +438,16 @@ void mixed_defender_selection() {
 }
 
 }
-int main() { party_resolver(); counterattack_space_defender(); mixed_defender_selection(); pending_alert(); admission(); arbitration(); selection(); defended_landing(); return galactic_test::failures ? 1 : 0; }
+// WST-128: the stored link options of a LINK_TACTICAL battle (WST-50, the seventh is option 13, the battle-pending dialog).
+void linked_battle_start() {
+    campaign::ConflictRecord record;
+    expect(!campaign::linked_battle_starts_when_loaded(record), "WST-128: an ordinary conflict keeps the loading screen's Begin");
+    record.linked_mission_options = {1, 0, 0, 1, 0, 1, 0, 0};
+    expect(campaign::linked_battle_starts_when_loaded(record), "WST-128: a link with option 13 off starts once loaded");
+    record.linked_mission_options[6] = 1;
+    expect(!campaign::linked_battle_starts_when_loaded(record), "WST-128: a link with option 13 on keeps the Begin");
+    record.linked_mission_options = {1, 0, 0};
+    expect(!campaign::linked_battle_starts_when_loaded(record), "WST-128: options without option 13 keep the Begin");
+}
+
+int main() { battle_end_screen(); linked_battle_start(); party_resolver(); counterattack_space_defender(); mixed_defender_selection(); pending_alert(); admission(); arbitration(); selection(); defended_landing(); return galactic_test::failures ? 1 : 0; }

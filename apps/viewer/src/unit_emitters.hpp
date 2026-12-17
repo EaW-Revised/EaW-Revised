@@ -16,6 +16,7 @@
 #include "eawr/sim/math/geometry.hpp"
 #include "eawr/vfs/vfs_fwd.hpp"
 #include "particle_adapter.hpp"
+#include "projectile_sample.hpp"
 #include "space_populate.hpp"
 
 #include <godot_cpp/classes/node3d.hpp>
@@ -32,6 +33,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace eawr::presentation::live { struct LiveUnitPose; }
 
 namespace eawr::presentation::godot_backend {
 
@@ -57,7 +60,8 @@ namespace eawr::presentation::godot_backend {
 //   bone visibility); a bone shown again starts a fresh instance. So the corvette's pieces trail
 //   p_rebelsmokedeath until each one vanishes, and each vanishing piece fires its
 //   p_explosion_big00; a station's fire billows and explosion chains emit from the meshes of
-//   its pieces. When the clone leaves, what still runs stops and drains.
+//   its pieces. When the clone leaves, what still runs stops and drains. A clone without a
+//   death clip runs them on its model's rest pose: a destroyed station's hull keeps burning.
 // Admission is the static space map's attached plan (particles::plan_map_effects over
 // scene::hidden_hardpoint_proxies) plus those emitter-type rules, but each emitter moves with
 // the ship: its frame is the ship's drawn model transform composed with the proxy bone's bind
@@ -120,7 +124,8 @@ public:
     // False (failure() set) when the backend failed. A no-op when nothing is pending.
     [[nodiscard]] bool finish_frame(const SpacePopulation& population);
     // #421: a death clone as it is drawn at a presented tick: its model transform and its death
-    // clip's pose (bones in the model's order, with their visibility).
+    // clip's pose (bones in the model's order, with their visibility). No bones for a clone
+    // without a death clip: it stands in its model's rest pose.
     struct ClonePose final {
         sim::math::Mat3x4 model_to_world{};
         std::vector<animation::BonePose> bones;
@@ -131,7 +136,9 @@ public:
     // when its projectile was not in flight then.
     using BirthAt = std::function<std::optional<double>(std::size_t ship)>;
     using ProjectileBirthAt = std::function<std::optional<std::pair<double, std::uint64_t>>(std::size_t ship)>;
-    using ProjectilePoseAt = std::function<std::optional<sim::math::Mat3x4>(std::size_t ship, double presented_tick)>;
+    // Only the read-only sample runs on workers. The report, like the registry, commits in slot order.
+    using ProjectilePoseAt = std::function<std::optional<ProjectileSample>(std::size_t ship, double presented_tick)>;
+    using RecordProjectilePose = std::function<void(ProjectileSample::Stamp)>;
     // #535: a unit's fog fade opacity (space-fog-presentation.md FW-16), 1 when it is not fading.
     using FadeOpacity = std::function<float(sim::EntityId entity)>;
     using ProjectileOpacity = std::function<float(std::size_t ship)>;
@@ -152,7 +159,8 @@ public:
                              const SnapshotAt& snapshot_at, sim::tactical::PlayerId viewer,
                              const sim::tactical::TacticalSnapshot& previous,
                              const sim::tactical::TacticalSnapshot& latest, const ClonePoseAt& clone_pose_at,
-                             const ProjectilePoseAt& projectile_pose_at, const FixedCamera& camera,
+                             const ProjectilePoseAt& projectile_pose_at, const RecordProjectilePose& record_projectile_pose,
+                             const FixedCamera& camera,
                              double presented_tick, bool reveal = false, const FadeOpacity& fade_opacity = {},
                              std::span<const sim::EntityId> unfogged_props = {},
                              const ProjectileOpacity& projectile_opacity = {},
@@ -231,6 +239,9 @@ private:
         bool blast_effect{};
         // A model projectile's own proxy: its bone, which the projectile's idle clip moves.
         std::optional<std::uint32_t> idle_bone{};
+        std::optional<std::size_t> build_mesh_bone{};
+        // systems_ is an insert-only map. Completed definitions remain immutable for this owner's lifetime.
+        const particles::SystemDefinition* definition{};
     };
     struct Running final {
         std::size_t proxy{};
@@ -253,6 +264,8 @@ private:
         float catchup_seconds{};
         bool elapsed_clock{}; // PS-42: projectile proxies share the drawn pose's elapsed clock.
         std::optional<std::uint32_t> idle_bone{};  // as Wanted::idle_bone; `local` then follows the clip
+        std::optional<std::size_t> build_mesh_bone{};
+        std::optional<float> applied_brightness{};  // last successful write to this handle
     };
     // One started emitter: the unit, the proxy, the session tick whose state started it, the
     // clock sample it was born at, its origin then, its age when a frame first drew it, and how
@@ -298,6 +311,9 @@ private:
         std::vector<CloneProxy> clone;
         sim::EntityId entity{};
         std::uint64_t projectile_generation{};
+        // Current binding from this frame's latest snapshot, including a cached missing result.
+        std::uint64_t birth_query_frame{};
+        std::optional<std::pair<double, std::uint64_t>> current_birth;
         // A model projectile's idle clip (null: none, or not a projectile) and how it plays.
         const animation::Player* idle_clip{};
         animation::IdlePlayback idle_playback{};
@@ -322,9 +338,16 @@ private:
         double* brightness_slot{};
         sim::EntityId brightness_entity{};
         std::vector<Wanted> wanted;
+        // BP-77: the last plan's sampled visibility and the pad whose
+        // visibility governs the residual particles after the child leaves.
+        std::vector<std::uint8_t> build_visibility;
+        sim::EntityId build_parent{};
         // True once update() has made `running` match `wanted`; cleared by every change that can break
         // the match (a replan, stop_all, a released emitter), so a quiet ship skips the walk.
         bool reconciled{};
+        // Last ordinary-frame pose successfully applied to these running emitters.
+        // Historical placement, a replan or a stop invalidates it.
+        std::optional<sim::math::Mat3x4> placed_pose;
         bool clone_planned{};
         // D-ss: the last decision (hysteresis state) and this frame's: skip the historical pass.
         bool per_tick_sampling{};
@@ -361,16 +384,17 @@ private:
                     const scene::Placement& placement, const sim::math::Mat3x4& attachment,
                     std::size_t proxy_base, std::span<const scene::HardpointAttachment> hardpoints,
                     std::span<const scene::HardpointState> states, Modes modes);
-    void stop_all(Ship& ship, const char* reason);
+    void stop_all(Ship& ship, const char* reason, bool drain_build = false);
     using Emitting = std::map<sim::EntityId, std::map<std::string, std::uint64_t>>;
     [[nodiscard]] Emitting emitting_units() const;
     // Replans a ship whose hardpoint states or engines changed, stops what the plan no longer
     // admits and starts what it newly admits, born at clock sample `born` for session tick `tick`.
     void update(Ship& ship, const SpacePopulation::LiveShipEmitterView& view,
                 std::span<const scene::HardpointState> states, Modes modes, std::uint64_t tick,
-                std::uint64_t born);
+                std::uint64_t born, std::span<particles::SystemDefinition> starts = {}, bool allow_starts = true);
     // Stands every running emitter of ship `index` at its bone on model transform `pose`.
     void place(std::size_t index, const sim::math::Mat3x4& pose);
+    void pose_on_build_clip(Ship& ship, const SpacePopulation::LiveShipEmitterView& view);
     // The idle clip of a model projectile's model, bound once per (model, clip); null when it has none.
     [[nodiscard]] const animation::Player* projectile_idle_clip(const SpacePopulation::LiveShipEmitterView& view);
     // Moves a model projectile's running emitters to their bones on its idle clip, `age_ticks` session
@@ -398,6 +422,9 @@ private:
         Modes modes;
         std::vector<scene::HardpointState> states;  // historical samples: the states the sample's instance gives
         std::optional<sim::math::Mat3x4> pose;      // historical samples: the sample's model transform
+        std::optional<ProjectileSample::Stamp> projectile;
+        std::vector<particles::SystemDefinition> starts;  // fresh copies for a returning projectile slot
+        float opacity{1.0F};
         bool normal{};            // an ordinary ship the pure stage handled; false: the commit runs the full serial path
         bool noop{};              // update_is_noop for the (states, modes) above
         bool has_brightness{};
@@ -406,15 +433,23 @@ private:
         std::size_t placed_count{};
         bool placed{};
         double compute_ms{};      // measure_preparation_ only: CPU time of compute_placed
+        // Reset all per-pass values while retaining only the vectors' storage. In particular,
+        // destroy copied systems and clear borrowed views before a slot is reused.
+        void reset() {
+            view.reset(); now = nullptr; modes = {};
+            states.clear(); pose.reset(); projectile.reset(); starts.clear();
+            opacity = 1.0F; normal = noop = has_brightness = false; brightness = 0;
+            placed_count = 0; placed = false; compute_ms = 0;
+        }
     };
+    static void prepare_starts(const Ship& ship, ShipPrep& prep);
     // Advances nonprojectile emitters and clones by one 30 Hz sample.
-    [[nodiscard]] bool advance_sample(bool async_final = false);
-    // busy_: the slots (in slot order) that run emitters or clone proxies, which every per-frame pass
-    // visits instead of all the pooled slots; visit_: the slots the frame's own sample handled.
-    void rebuild_busy();
-    [[nodiscard]] bool advance_running(float delta_seconds, bool projectiles);
+    [[nodiscard]] bool advance_sample(bool async_final = false, bool intermediate = false);
+    // Stable slot order within each clock. Only the clone passes visit the clone slots.
+    void collect_slots(bool historical);
+    [[nodiscard]] bool advance_running(float delta_seconds, bool projectiles, bool intermediate = false);
     // advance_running in its parts: the handles and steps of the batch (batch_handles_, batch_deltas_), and
-    // the statistics, drain releases and counters the batch's results give (batch_stats_), in running order.
+    // the statistics, drain releases and counters the batch's results give (batch_stats_ or projectile_stats_), in running order.
     void collect_running(float delta_seconds, bool projectiles);
     void finish_running(bool projectiles);
     // What frame() does after its last batch: the fighter experiment's count and the births' first ages.
@@ -426,14 +461,14 @@ private:
     // (Ship::skip_historical) and updates the census. Presentation data only. Returns whether the historical
     // walk still needs the interpolated unit poses (some ordinary ship keeps its pass).
     [[nodiscard]] bool decide_single_pass(const SpacePopulation& population, const sim::tactical::TacticalSnapshot& previous,
-                            const sim::tactical::TacticalSnapshot& latest, const FixedCamera& camera, std::uint64_t owed);
+                            const sim::tactical::TacticalSnapshot& latest, const FixedCamera& camera, std::uint64_t owed,
+                            const FadeOpacity* fade, std::vector<sim::EntityId>& fading_emitters);
     std::vector<std::size_t> skipped_;  // ships flagged skip_historical this frame (cleared at the next frame)
-    bool historical_pass_{};  // true while the historical samples' registry advance runs
-    [[nodiscard]] bool advance_projectiles(double presented_tick);
+    [[nodiscard]] bool advance_projectiles(double presented_tick, bool intermediate = false);
     // #433: draws every running emitter again at the frame last set, without advancing.
     [[nodiscard]] bool present_running();
     // #421: a death clone's proxies, from the model its placement draws.
-    void plan_clone(Ship& ship, const SpacePopulation::LiveShipEmitterView& view);
+    void plan_clone(Ship& ship, const SpacePopulation::LiveShipEmitterView& view, bool rest);
     // One sample of death clone `index` at `pose` (nullopt: not shown, so what runs leaves),
     // for session tick `tick` at clock sample `born`.
     void step_clone(std::size_t index, const SpacePopulation::LiveShipEmitterView& view,
@@ -463,7 +498,10 @@ private:
     // #638: the handles of one batched advance or present and their statistics, reused.
     std::vector<particles::EffectHandle> batch_handles_;
     std::vector<float> batch_deltas_;
-    std::vector<particles::EffectFrameStats> batch_stats_;
+    std::vector<std::uint8_t> batch_unlogged_;
+    // Keep each clock's result storage. Resizing the ship batch down to the
+    // handful of clone effects used to discard its nested vectors each tick.
+    std::vector<particles::EffectFrameStats> batch_stats_, projectile_stats_, clone_stats_;
     std::map<std::string, ModelFrames> frames_;
     // (Model path, idle clip path) -> the clip's player bound to that model; nullopt when it does not load or bind.
     std::map<std::pair<std::string, std::string>, std::optional<animation::Player>> projectile_idle_clips_;
@@ -486,10 +524,14 @@ private:
     double backend_warm_ms_{};
     GodotParticleBackend::EmitterPrewarmWork backend_warm_work_;
     std::vector<Ship> ships_;
-    std::vector<std::size_t> visit_, busy_;
+    std::vector<std::size_t> visit_, sampled_slots_, projectile_slots_, clone_slots_;
+    bool first_age_pending_{};
     // PF particle spread (E): the pure stage's results per ship of the running per-ship loop, and the placed frames.
     const particles::StepExecutor* workers_{};
     std::vector<ShipPrep> prepared_;
+    // Cleared before each historical snapshot is released; capacity is reused across frames.
+    std::vector<live::LiveUnitPose> historical_units_;
+    std::vector<sim::EntityId> historical_entities_;
     std::vector<PlacedEmitter> placed_;
     // Fewer ships than this per slice are not worth a dispatch to the workers.
     static constexpr std::size_t min_spread_ships = 16;
@@ -515,12 +557,15 @@ private:
     // and the predicted error of the ships that were not culled, in bins of
     // <1/16, <1/8, <1/4, <1/2, <1, <2, <4, <8, >= 8 pixels.
     particles::CatchupCensus ss_;
+    std::uint64_t idle_visits_skipped_{};
     std::uint64_t unknown_samples_{};  // of those, samples whose snapshots had left the history
     std::uint64_t presented_frames_{};   // frames between samples that drew a running emitter (#433)
     std::uint64_t presented_effects_{};  // running emitters drawn on those frames
     std::vector<StartRow> start_log_;
     // #421: the death clones' emitters.
     std::vector<CloneProxy> clone_orphans_;
+    // By model path: the rest pose of the clones that have no death clip.
+    std::map<std::string, std::vector<animation::BonePose>> clone_rest_bones_;
     std::uint64_t clone_ships_{};
     std::map<std::string, std::uint64_t> clone_started_;  // proxy -> instances started
     std::map<std::string, std::uint64_t> clone_hidden_;   // proxy -> hides (stopped, draining)

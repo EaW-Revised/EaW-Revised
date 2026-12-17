@@ -30,11 +30,13 @@ struct SessionStorePads {
 struct SessionStoreEconomy {
     std::vector<PlayerEconomy> ledgers;             // #530: per economy player, ascending ID
     std::map<EntityId, ArrivalState> arrivals;      // #530: arriving units (PU-35)
+    std::map<EntityId, DepartureState> departures;  // TL-22: units flying out of the battle
     std::map<EntityId, PopulationShare> shares;     // #530: reinforced units' population (PU-21)
     std::vector<std::pair<EntityId, PlayerId>> earners; // #530: live income sources, creation order; a triggered event stream appends (WIS-01)
     std::vector<IncomePayment> income_payments; // retained partition outputs, never canonical state
     std::vector<std::pair<PlayerId, TypeId>> income_upgrade_sources; // retained per-frame scratch: held income upgrades
     std::map<EntityId, RespawnBatch> respawns; // due frame -> creation requests, in death order
+    std::vector<PendingCreation> pending_creations; // TL-20: script reinforcements still waiting, creation order
 };
 
 } // namespace eawr::sim::tactical::session_detail

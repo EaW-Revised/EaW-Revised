@@ -65,6 +65,14 @@ target_compile_features(perf_movers_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(perf_movers_tests)
 add_test(NAME perf_movers_contracts COMMAND perf_movers_tests)
 
+# OPC-18 script highlight markers (apps/viewer/src/script_highlights.hpp, header only, engine free).
+add_executable(script_highlights_tests script_highlights_tests.cpp)
+target_include_directories(script_highlights_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/viewer/src")
+target_link_libraries(script_highlights_tests PRIVATE eawr::platform)
+target_compile_features(script_highlights_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(script_highlights_tests)
+add_test(NAME script_highlights_contracts COMMAND script_highlights_tests)
+
 # Shared decoded UI atlas page (#8579, src/presentation/godot/ui/shared_page_cache.hpp, header only, engine free).
 add_executable(shared_page_cache_tests shared_page_cache_tests.cpp)
 target_link_libraries(shared_page_cache_tests PRIVATE eawr::assets)

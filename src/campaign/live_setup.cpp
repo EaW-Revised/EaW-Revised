@@ -48,36 +48,43 @@ std::vector<std::string> words(std::string text) {
 core::Result<StructureRequirements> resolve_structure_requirements(const std::string_view authored,
     const std::function<sim::galactic::TypeId(std::string_view)>& identity) {
     StructureRequirements result;
-    // The OR token links alternatives; an unlinked entry begins the next AND group. Positional (RGC-09): a null entry that
-    // leads a chain is skipped and takes its OR token with it, so the entry after it leads the chain and is tested; a null
+    // Retail (RGC-09, DatabaseMap list reader): the text splits on space, comma, tab, newline and "|"; there is no OR keyword.
+    // A name is linked to
+    // the one before it when a '|' lies between them; a leading, trailing or doubled '|' links nothing and never fails.
+    // Positional: a null entry that leads a chain is skipped, so the entry after it leads the chain and is tested; a null
     // alternative inside a chain that a known type leads satisfies the whole chain.
-    bool join = false, need_entry = false, dropped_lead = false, satisfied = false;
+    struct Token { std::string name; bool linked; };
+    std::vector<Token> tokens;
+    {
+        const std::string text(authored);
+        bool bar = false;
+        for (std::size_t i = 0; i < text.size();) {
+            const char c = text[i];
+            if (c == '|') { bar = true; ++i; continue; }
+            if (c == ' ' || c == ',' || c == '\t' || c == '\n' || c == '\r') { ++i; continue; }
+            std::size_t end = i;
+            while (end < text.size() && std::string_view(" ,\t\n\r|").find(text[end]) == std::string_view::npos) ++end;
+            tokens.push_back({text.substr(i, end - i), bar && !tokens.empty()});
+            bar = false; i = end;
+        }
+    }
+    bool dropped_lead = false, satisfied = false;
     const auto close = [&] {
         if (!result.groups.empty() && satisfied) result.groups.pop_back();
         satisfied = false;
     };
-    for (const auto& name : words(std::string(authored))) {
-        if (key(name) == "OR" || name == "|") {
-            if (need_entry) return refuse<StructureRequirements>("invalid structure OR grammar");
-            need_entry = true;
-            if (dropped_lead) { dropped_lead = false; continue; }
-            if (result.groups.empty()) return refuse<StructureRequirements>("invalid structure OR grammar");
-            join = true;
-            continue;
-        }
-        need_entry = false; dropped_lead = false;
-        const auto id = identity(name);
-        if (!join) {
+    for (const auto& token : tokens) {
+        const auto id = identity(token.name);
+        if (!token.linked || dropped_lead) {
             close();
-            if (!id) { result.ignored.push_back(name); dropped_lead = true; continue; }
+            if (!id) { result.ignored.push_back(token.name); dropped_lead = true; continue; }
+            dropped_lead = false;
             result.groups.emplace_back();
         } else {
-            join = false;
-            if (!id) { result.ignored.push_back(name); satisfied = true; continue; }
+            if (!id) { result.ignored.push_back(token.name); satisfied = true; continue; }
         }
         result.groups.back().push_back(id);
     }
-    if (need_entry) return refuse<StructureRequirements>("incomplete structure OR grammar");
     close();
     return core::Result<StructureRequirements>::success(std::move(result));
 }
@@ -504,10 +511,12 @@ core::Result<CampaignPlacementContext> prepare_context(const vfs::Vfs& filesyste
         context.production.players.push_back(std::move(production));
     }
     std::vector<ControlTypeBinding> control_types;
+    auto identities = census_identities(p.starting.bindings);
+    if (!identities) return core::Result<CampaignPlacementContext>::failure(identities.error());
     for (std::size_t i = 0; i < p.starting.bindings.size(); ++i) {
         const auto& binding = p.starting.bindings[i]; const auto* type = p.starting.types.find(binding.original_type);
         if (!type) return refuse<CampaignPlacementContext>("unbound original type");
-        auto census = prepare_census_type(*type, binding.id, p.starting.bindings, &p.load_buffer);
+        auto census = prepare_bound_census_type(*type, binding.id, identities.value(), &p.load_buffer);
         if (!census) return core::Result<CampaignPlacementContext>::failure(census.error());
         context.census.types.push_back(std::move(census).value());
         control_types.push_back({binding.id, binding.original_type, p.starting.runtime_types[i].skips_combat, false});
@@ -532,7 +541,8 @@ core::Result<CampaignPlacementContext> prepare_context(const vfs::Vfs& filesyste
                 [&](const auto& row) { return row.planet == location.planet->id; });
             const auto* bonus = p.data.constant("MaxInfluenceTransitionAlignmentBonus");
             const auto* penalty = p.data.constant("MaxInfluenceTransitionAlignmentPenalty");
-            if (profile == income.planets.end() || !bonus || !bonus->number || !penalty || !penalty->number)
+            // #10518: an omitted maximum keeps the code default of 0.
+            if (profile == income.planets.end() || (bonus && !bonus->number) || (penalty && !penalty->number))
                 return refuse<CampaignPlacementContext>("missing planet control alignment inputs");
             for (const auto& faction : income.factions) {
                 const auto player = std::find_if(context.control.players.begin(), context.control.players.end(),
@@ -541,7 +551,7 @@ core::Result<CampaignPlacementContext> prepare_context(const vfs::Vfs& filesyste
                 if (player->neutral) continue; // RGC-17: faction identity, not its alignment enum.
                 const bool like = faction.alignment == profile->alignment;
                 auto multiplier = prepare_control_alignment_multiplier(strength.value(), like,
-                    like ? *bonus->number : *penalty->number);
+                    like ? (bonus ? *bonus->number : Fixed{}) : (penalty ? *penalty->number : Fixed{}));
                 if (!multiplier) return core::Result<CampaignPlacementContext>::failure(multiplier.error());
                 if (multiplier.value() == one) continue;
                 context.control.alignment_modifiers.push_back({location.planet->id, faction.player, multiplier.value()});
@@ -711,26 +721,6 @@ core::Result<void> prepare_live_starting_forces(Prepared& p, const data::Catalog
         if (type && ((type->build_cost_credits && type->build_cost_credits->raw() > 0)
                 || type->build_requires_initial_placement.value_or(false))) wanted.insert(binding.id);
     }
-    // RGC-177: a script's Spawn_Unit creates any type the galactic creation dispatch handles, by the type's dummy
-    // behaviour, whether or not the campaign names or sells it (a mod's orbital stand-ins cost nothing and are named
-    // only by the mod's own scripts). Every type that one call creates as a single object (a starship, an orbital or
-    // ground structure, a starbase) is therefore a creation input. A type with malformed authored inputs is left out;
-    // creating it asserts in the debug build as well, and it must not stop a campaign that never spawns it. Squadron and
-    // company composites need their members and carriers resolved and stay inputs only when the campaign names or sells
-    // them (a script-created composite that is neither is not yet covered; see the behaviour note GOL-16).
-    {
-        static constexpr std::array<std::string_view, 4> creatable{"DUMMY_STARSHIP", "DUMMY_GROUND_STRUCTURE",
-            "DUMMY_ORBITAL_STRUCTURE", "DUMMY_STAR_BASE"};
-        std::set<std::string> malformed;
-        for (const auto& issue : types.issues) if (issue.kind == data::galactic::IssueKind::bad_value) malformed.insert(key(issue.owner));
-        for (const auto& binding : plan.type_bindings()) {
-            const auto* type = types.find(binding.original_type);
-            if (!type || wanted.contains(binding.id) || malformed.contains(key(binding.original_type))) continue;
-            if (behaves(*type, "DUMMY_SPACE_FIGHTER_SQUADRON") || behaves(*type, "DUMMY_GROUND_COMPANY")) continue;
-            if (std::none_of(creatable.begin(), creatable.end(), [&](const auto token) { return behaves(*type, token); })) continue;
-            wanted.insert(binding.id);
-        }
-    }
     // Corruption's authored prerequisite alternatives are canonical original
     // types even when their current owned count is zero. Keep the exact plan IDs.
     for (const auto& location : plan.locations()) if (location.planet) {
@@ -755,9 +745,9 @@ core::Result<void> prepare_live_starting_forces(Prepared& p, const data::Catalog
     const auto close = [&](std::set<gc::TypeId>& set) -> core::Result<void> {
         std::vector<gc::TypeId> pending(set.begin(), set.end());
         for (std::size_t i = 0; i < pending.size(); ++i) {
-            const auto binding = std::find_if(plan.type_bindings().begin(), plan.type_bindings().end(),
-                [&](const auto& b) { return b.id == pending[i]; });
-            if (binding == plan.type_bindings().end()) return refuse<void>("unbound reachable original");
+            const auto binding = std::lower_bound(plan.type_bindings().begin(), plan.type_bindings().end(), pending[i],
+                [](const auto& b, gc::TypeId id) { return b.id < id; });
+            if (binding == plan.type_bindings().end() || binding->id != pending[i]) return refuse<void>("unbound reachable original");
             const auto* type = types.find(binding->original_type);
             if (!type) return refuse<void>("missing reachable original");
             auto names = type->company_units;
@@ -799,7 +789,52 @@ core::Result<void> prepare_live_starting_forces(Prepared& p, const data::Catalog
         if (!close(extra)) continue;
         wanted.insert(extra.begin(), extra.end());
     }
+    // GOL-16 (RGC-177): a script's Spawn_Unit creates any loaded type, and its name may only exist at run time (a required
+    // module, a joined string), so no scan of scripts can tell which. Every type the creation dispatch makes something
+    // from (by its dummy behaviour, or its additional creation) is therefore a creation input, with its members,
+    // transport and prerequisites. A type whose authored inputs, or those of a type it needs, are malformed stays out:
+    // it must not stop a campaign that never spawns it. What stays unbound creates nothing (CGS-09).
+    {
+        static constexpr std::array<std::string_view, 6> creatable{"DUMMY_STARSHIP", "DUMMY_GROUND_STRUCTURE",
+            "DUMMY_ORBITAL_STRUCTURE", "DUMMY_STAR_BASE", "DUMMY_GROUND_COMPANY", "DUMMY_SPACE_FIGHTER_SQUADRON"};
+        std::set<std::string> malformed;
+        for (const auto& issue : types.issues) if (issue.kind == data::galactic::IssueKind::bad_value) malformed.insert(key(issue.owner));
+        std::map<gc::TypeId, bool> sound; // one check per type, however many composites share it
+        const auto usable = [&](const gc::TypeId id) {
+            const auto [at, inserted] = sound.try_emplace(id, false);
+            if (!inserted) return at->second;
+            const auto binding = std::lower_bound(plan.type_bindings().begin(), plan.type_bindings().end(), id,
+                [](const auto& b, gc::TypeId wanted_id) { return b.id < wanted_id; });
+            if (binding == plan.type_bindings().end() || binding->id != id || malformed.contains(key(binding->original_type))
+                || !campaign_type_creatable(types, binding->original_type)) // a CGS-08 type is no prerequisite either
+                return false;
+            const auto resolved = units::resolve_initial_galactic_type(types, binding->original_type);
+            if (!resolved) return false;
+            const auto sale = key(resolved.value().sellable);
+            at->second = sale.empty() || sale == key("SELLABLE_DEFAULT") || sale == key("SELLABLE_ALWAYS")
+                || sale == key("SELLABLE_NEVER");
+            return at->second;
+        };
+        for (const auto& binding : plan.type_bindings()) {
+            const auto* type = types.find(binding.original_type);
+            if (!type || wanted.contains(binding.id)) continue;
+            if (type->additional_creation_type.empty()
+                && std::none_of(creatable.begin(), creatable.end(), [&](const auto token) { return behaves(*type, token); })) continue;
+            if (!campaign_type_creatable(types, binding.original_type)) continue;
+            // A company whose transport is no transport is omitted at creation (EAWR-LOAD-1300; stock's unused Luke_Team),
+            // so binding it would only add an input that creates nothing.
+            if (behaves(*type, "DUMMY_GROUND_COMPANY")) {
+                const auto* transport = types.find(type->company_transport);
+                if (!transport || !behaves(*transport, "TRANSPORT")) continue;
+            }
+            std::set<gc::TypeId> extra{binding.id};
+            if (!close(extra) || !std::all_of(extra.begin(), extra.end(),
+                    [&](const gc::TypeId id) { return wanted.contains(id) || usable(id); })) continue;
+            wanted.insert(extra.begin(), extra.end());
+        }
+    }
     std::vector<FleetTypeBinding> live_bindings;
+    std::vector<gc::TypeId> unbound;
     const std::set<std::string> type_inputs{"BUILD_COST_CREDITS", "BUILD_TIME_SECONDS", "TECH_LEVEL",
         "REQUIRED_GROUND_BASE_LEVEL", "REQUIRED_STAR_BASE_LEVEL", "BASE_LEVEL", "POPULATION_VALUE",
         "BUILD_LIMIT_CURRENT_PER_PLAYER", "BUILD_LIMIT_LIFETIME_PER_PLAYER", "BUILD_INITIALLY_LOCKED",
@@ -810,11 +845,14 @@ core::Result<void> prepare_live_starting_forces(Prepared& p, const data::Catalog
                 || key(issue.tag) == "BUILD_COST_CREDITS" || key(issue.tag) == "TECH_LEVEL"
                 || key(issue.tag) == "BUILD_INITIALLY_LOCKED"))
         return refuse<void>("invalid authored " + issue.tag + " on " + issue.owner);
-    for (const auto& binding : plan.type_bindings()) if (wanted.contains(binding.id)) live_bindings.push_back(binding);
+    for (const auto& binding : plan.type_bindings())
+        if (wanted.contains(binding.id)) live_bindings.push_back(binding);
+        else unbound.push_back(binding.id); // the bindings ascend by identity
     auto starting = prepare_initial_starting_force_inputs(types, live_bindings, p.relations.placement,
         p.identity("Galactic_Fleet"), p.identity("Galactic_Squadron"));
     if (!starting) return core::Result<void>::failure(starting.error());
     p.starting = std::move(starting).value();
+    p.starting.creates_nothing = std::move(unbound);
     // GPC-01: original-type control abilities bind above and the canonical
     // placed actors supply their source-keyed presence at root construction.
     return core::Result<void>::success();
@@ -829,19 +867,21 @@ core::Result<void> prepare_live_resources(Prepared& p, const vfs::Vfs& filesyste
             [&](const auto& node) { return key(node.name) == key(name); });
         return at == constants.value().root.children.end() ? nullptr : &*at;
     };
-    auto speed = number(constant("Production_Speed_Factor"));
+    // #10518: an omitted constant keeps the code default: speed and tech factors 1, pay as you go on.
+    const auto unit = Fixed::from_integer(1).value();
+    auto speed = number(constant("Production_Speed_Factor"), unit);
     if (!speed) return refuse<void>("invalid production speed factor");
     p.production_speed = speed.value();
     for (std::size_t i = 0; i < p.base_time.size(); ++i) {
-        auto factor = number(constant("Production_Speed_Mod_Base_Vs_Tech_" + std::to_string(i)));
+        auto factor = number(constant("Production_Speed_Mod_Base_Vs_Tech_" + std::to_string(i)), unit);
         if (!factor) return refuse<void>("invalid base-versus-tech time factor");
         p.base_time[i] = factor.value();
     }
     const auto* pay = constant("Pay_As_You_Go");
-    if (!pay) return refuse<void>("missing Pay_As_You_Go");
-    data::tag_trace::used(pay); const auto pay_flag = data::retail::boolean(pay->raw_text);
-    if (!pay_flag) return refuse<void>("invalid Pay_As_You_Go");
-    p.pay_as_you_go = *pay_flag;
+    bool pay_flag = true;
+    // AU-80..82: an empty or TBD constant keeps the default; any other text is a boolean.
+    if (pay) { data::tag_trace::used(pay); pay_flag = data::retail::boolean(pay->raw_text).value_or(pay_flag); }
+    p.pay_as_you_go = pay_flag;
     {
         // WGEP-27 / PU-14: the human queue cap is the authored Max_Build_Queue of the effective GameConstants (any mod layer);
         // stock omits the tag, and an omitted tag keeps the code default. The galactic data table does not list this tag (it
@@ -946,8 +986,9 @@ void install_live_ability_services(CampaignSetupServices& services,
         gc::GalacticAbilitySetup result;
         const auto at = std::find_if(owned->constants.root.children.begin(), owned->constants.root.children.end(),
             [](const auto& n) { return key(n.name) == "DEFAULT_HERO_RESPAWN_TIME"; });
-        auto seconds = number(at == owned->constants.root.children.end() ? nullptr : &*at);
-        if (!seconds) return refuse<gc::GalacticAbilitySetup>("missing default hero absence"); // CGS-12: any authored sign
+        // #10518: an omitted constant keeps the code default of 10 s (WGC-02).
+        auto seconds = number(at == owned->constants.root.children.end() ? nullptr : &*at, Fixed::from_integer(10).value());
+        if (!seconds) return refuse<gc::GalacticAbilitySetup>("invalid default hero absence"); // CGS-12: any authored sign
         result.default_hero_absence = seconds.value();
         const auto routing = std::find_if(owned->constants.root.children.begin(), owned->constants.root.children.end(),
             [](const auto& n) { return key(n.name) == "ACTIVATED_CORRUPT_PLANET_ABILITY_NAMES"; });
@@ -1212,8 +1253,6 @@ void install_live_ability_services(CampaignSetupServices& services,
                             const auto cycles = parsed.value().trunc_to_integer();
                             if (cycles < 0 || cycles > std::numeric_limits<std::uint32_t>::max()) return refuse<gc::GalacticAbilitySetup>("invalid siphon duration");
                             siphon.cycles = static_cast<std::uint32_t>(cycles);
-                        } else if (parsed.value() < Fixed{} || parsed.value() > Fixed::from_integer(1).value()) {
-                            return refuse<gc::GalacticAbilitySetup>("siphon percentage outside 0..1"); // WGEP-12
                         } else (tag == "MIN_SIPHON_PERCENTAGE" ? siphon.minimum : siphon.maximum) = parsed.value();
                     } else if (tag == "ACTIVATION_STYLE" || tag == "SFXEVENT_ACTIVATE") data::tag_trace::used(&value); // style routes the group above; the cue is presentation
                 }
@@ -1559,8 +1598,8 @@ void install_live_income_service(CampaignSetupServices& services,
             if (!prepared_planet) return core::Result<gc::IncomeSetup>::failure(prepared_planet.error());
             result.planets.push_back(prepared_planet.value());
         }
-        for (const auto& object : setup.census->objects) if (profiles.contains(object.original_type))
-            result.sources.push_back({object.id, object.original_type, object.planet, object.owner, object.id == object.planet, true});
+        for (const auto& object : setup.census->objects) if (profiles.contains(object.current_type))
+            result.sources.push_back({object.id, object.current_type, object.planet, object.owner, object.id == object.planet, true});
         OfferMemo memo;
 #if !defined(EAWR_TEST_LEGACY_OFFER)
         std::map<gc::TypeId, const FleetTypeBinding*> offer_bindings;

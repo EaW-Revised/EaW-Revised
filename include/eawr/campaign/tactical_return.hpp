@@ -39,12 +39,33 @@ using MidBattleReserveGather = std::function<core::Result<std::vector<ConflictFo
     const ConflictRecord&, std::span<const sim::tactical::UnitState>, const MidBattleReserveGather&);
 // WGT-37: find both spatial identities and recursively contained rider identities.
 [[nodiscard]] bool tactical_force_alive(const ConflictForce&, std::span<const sim::tactical::UnitState>);
+// FL-23: one squadron after a space battle: `group` is the same for squadrons of one owner and type, `live` its
+// surviving craft of `total`.
+struct SquadronStrength {
+    sim::EntityId id{};
+    std::uint64_t group{};
+    std::uint32_t live{}, total{};
+};
+// `squadrons` in fleet order. A damaged squadron takes craft from later damaged ones of its group; still short, it is
+// full again at `threshold` of its craft or more, and lost (live zero) below it.
+void refill_squadrons(std::span<SquadronStrength> squadrons, sim::math::Fixed threshold);
 [[nodiscard]] core::Result<TacticalReturnPlan> plan_tactical_return(const ConflictRecord&,
     BattleResult, const sim::galactic::GalacticSnapshot&);
 // The caller applies its political-control result first. This commits ordinary losses,
 // trusted retreat movement and typed ledgers once at that same parent barrier.
 [[nodiscard]] core::Result<void> apply_tactical_return(sim::galactic::GalacticSession&,
     const ConflictRecord&, const TacticalReturnPlan&, TacticalReturnState&, const sim::PartitionExecutor&);
+// WST-134: what a linked mission's post-battle resolution does at its planet. Only a battle a human won applies one.
+enum class LinkedResolution : std::uint8_t { none, retreat_player, retreat_ai, destroy_ai };
+[[nodiscard]] LinkedResolution linked_resolution(const ConflictRecord&, sim::galactic::PlayerId winner,
+    const sim::galactic::GalacticSnapshot&);
+// Schedules one removed hero's return; `removed` lists every identity that leaves with it, ascending. Answers the
+// companions lost with the hero.
+using LinkedHeroLoss = std::function<core::Result<std::vector<sim::EntityId>>(const ConflictForce& hero,
+    std::span<const sim::EntityId> removed)>;
+// Runs after the ordinary return of the same battle.
+[[nodiscard]] core::Result<void> apply_linked_resolution(sim::galactic::GalacticSession&, const ConflictRecord&,
+    sim::galactic::PlayerId winner, const LinkedHeroLoss&, const sim::PartitionExecutor&);
 [[nodiscard]] std::vector<InvasionOffer> tactical_invasion_offers(const ConflictRecord&,
     const BattleResult&, const sim::galactic::GalacticSnapshot&);
 [[nodiscard]] std::vector<std::uint8_t> encode_tactical_return_state(const TacticalReturnState&);

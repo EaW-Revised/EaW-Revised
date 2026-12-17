@@ -394,9 +394,18 @@ private:
         const auto bases = markers_named(inputs_, prefix + "Base_Position_Marker");
         const auto spawns = markers_named(inputs_, prefix + "Spawn_Point_Marker");
         // WSS-54/61: stations belong to the team; a missing player spawn does not reject Start.
-        if (start_.match.pre_built_base && stations.empty()) {
-            return Void::failure(fixture_error(player.start_side + " has too few station markers for slot "
-                + std::to_string(slot.slot)));
+        // SK-20: a team without a station marker starts without a pre-built station (mod wave maps spawn their own).
+        if (start_.match.pre_built_base && stations.empty() && within_team == 0) {
+            core::LoadNote note;
+            note.code = "EAWR-LOAD-0460";
+            note.object = player.start_side;
+            note.tag = "Space_Station";
+            note.action = core::LoadAction::skipped_object;
+            note.effective_value = "no pre-built station";
+            note.diagnostic_code = std::string(diagnostic_codes::input);
+            note.message = "the map has no station marker for " + player.start_side + "; slot "
+                + std::to_string(slot.slot) + " starts without a pre-built station";
+            power_notes_.append(std::move(note));
         }
         const bool has_spawn = within_team < spawns.size();
         const auto add_marker = [&](const MapPlacement& placement, const MarkerUse use, const PlayerId owner) -> Void {
@@ -441,7 +450,7 @@ private:
             // prefix through the candidate list. Unverified: the order across different marker names (this loop walks
             // the placements in reverse record order, which only matches retail within one marker name) and the
             // no-candidate case, which stays unreplaced here. A marker with no candidate for the team's faction stays
-            // unreplaced; the missing-station refusal above is the Space_Station marker's alone. The type-not-loaded
+            // unreplaced; a team without a Space_Station marker only gets the load note above. The type-not-loaded
             // guard is reachable only from a direct build_start call: a real start loads every candidate type of
             // the slot factions first (missing_start_types), so a type this content cannot load refuses the start
             // there, as it does for the Space_Station marker.
@@ -473,7 +482,9 @@ private:
                 if (default_force_resolves(slot.faction, type)) companies.emplace_back(type, UnitRole::free_unit);
             }
         }
-        if (!selected_) for (const auto& type : slot.fleet) companies.emplace_back(type, UnitRole::fleet);
+        if (!selected_) for (const auto& type : slot.fleet) {
+            if (defined_name("LobbySlot::fleet", slot.faction, type)) companies.emplace_back(type, UnitRole::fleet);
+        }
         for (const auto& [type, role] : companies) {
             // RG-05: skip unsupported default and authored fleet ships; keep the station.
             if (roster_disabled_types().contains(type_id(type))) continue;
@@ -540,7 +551,9 @@ private:
                 if (default_force_resolves(slot.faction, type)) companies.emplace_back(type, UnitRole::free_unit);
             }
         }
-        for (const auto& type : slot.fleet) companies.emplace_back(type, UnitRole::fleet);
+        for (const auto& type : slot.fleet) {
+            if (defined_name("LobbySlot::fleet", slot.faction, type)) companies.emplace_back(type, UnitRole::fleet);
+        }
         std::size_t selected_spawn{};
         for (const auto& [type, role] : companies) {
             if (roster_disabled_types().contains(type_id(type)) || invalid_squadron(type)) continue;
@@ -555,18 +568,36 @@ private:
     // stay as authored). Roster-disabled names stay for the existing RG-05 skip; the original's own answer for
     // an unresolved name is unverified (fidelity list).
     bool default_force_resolves(const std::string& faction, const std::string& type_name) {
-        if (roster_disabled_types().contains(type_id(type_name)) || type_selection_->find(type_name) != nullptr) return true;
+        if (roster_disabled_types().contains(type_id(type_name))) return true;
+        if (type_selection_->find(type_name) == nullptr) {
+            skip_name("Space_Skirmish_AI_Default_Forces", faction, type_name);
+            return false;
+        }
+        return defined_name("Space_Skirmish_AI_Default_Forces", faction, type_name);
+    }
+
+    // The loader keeps an empty row for a name no mounted definition answers to; spawning it would put a ship nobody
+    // draws into the battle. A name absent from the tables stays for add_unit to refuse.
+    bool defined_name(const std::string_view tag, const std::string& faction, const std::string& type_name) {
+        if (roster_disabled_types().contains(type_id(type_name))) return true;
+        const auto undefined = std::any_of(inputs_.tables->unresolved.begin(), inputs_.tables->unresolved.end(),
+            [&](const auto& row) { return row.field == "type" && detail::iequals(row.owner, type_name); });
+        if (undefined) skip_name(tag, faction, type_name);
+        return !undefined;
+    }
+
+    void skip_name(const std::string_view tag, const std::string& faction, const std::string& type_name) {
         core::LoadNote note;
         note.code = "EAWR-LOAD-0457";
         note.object = faction;
-        note.tag = "Space_Skirmish_AI_Default_Forces";
+        note.tag = std::string(tag);
         note.authored_value = type_name;
         note.action = core::LoadAction::skipped_object;
         note.effective_value = "omitted";
         note.diagnostic_code = std::string(diagnostic_codes::input);
-        note.message = "faction " + faction + " lists default force '" + type_name + "', which no unit type defines; skipped";
+        note.message = "faction " + faction + (tag == "LobbySlot::fleet" ? " starting fleet" : " default force")
+            + " names '" + type_name + "', which no unit type defines; skipped";
         power_notes_.append(std::move(note));
-        return false;
     }
 
     // `own_record`: the placement is the unit's own map record (an authored force, WSS-50), which already holds its height
@@ -994,6 +1025,7 @@ private:
                     extra.split_tail = true;
                     extra.state.entity_id = static_cast<sim::EntityId>(start_.units.size() + 1U);
                     team.container = extra.state.entity_id;
+                    team.company = company.state.entity_id; // FL-23
                     split_tails_.insert(team.container);
                     extra.craft = static_cast<std::uint32_t>(count);
                     start_.units.push_back(std::move(extra));
@@ -1233,11 +1265,13 @@ std::vector<sim::tactical::SensorProfile> sensor_table(const units::UnitTables& 
     for (const auto& type : tables.units) {
         if (!type_selection.keeps(type)) continue;
         const auto range = units::sensor_range(type);
-        if (!range && !type.multisample_fow) continue;
+        if (!range && !type.multisample_fow && !type.team_of_one_reveal_range) continue;
         sim::tactical::SensorProfile profile;
         profile.type_id = type_id(type.id);
         profile.reveals = range.has_value();
         profile.reveal_range = range.value_or(Fixed{});
+        profile.team_of_one_range = type.team_of_one_reveal_range.value_or(Fixed{});
+        profile.team_of_one_dense_multiplier = type.team_of_one_dense_fow_multiplier;
         profile.dense_multiplier = type.kind == units::UnitKind::squadron
             ? type.team_dense_fow_multiplier : type.dense_fow_multiplier;
         profile.multisample = type.multisample_fow;

@@ -45,9 +45,25 @@ void foc_hint_objects(const eawr::vfs::Vfs& filesystem, const eawr::data::Catalo
         }
         expect(strings == map.strings, "BHR-01 installed: the stored hint strings reach the placement facts");
         expect(hint_types == map.hint_types, "BHR-01 installed: the HINT-behaviour placements are found");
-        const auto setup = skirmish::ai_setup(skirmish::SkirmishStart{}, inputs.value(), tables);
+        // The start the battle would have: a unit of each placement's record that could become one (markers need none).
+        skirmish::SkirmishStart start;
+        std::size_t markers = 0;
+        for (const auto& placement : inputs.value().placements) {
+            if ((placement.hint_behavior || !placement.hint.empty()) && !placement.type.empty() && placement.position
+                && (placement.marker || !skirmish::is_map_object_placement(placement)))
+                ++markers;
+            if (placement.marker) continue;
+            eawr::battle::StartUnit unit;
+            unit.record = placement.record;
+            start.units.push_back(std::move(unit));
+        }
+        const auto setup = skirmish::ai_setup(start, inputs.value(), tables);
         expect(setup.hint_objects_hosted && setup.hint_objects.size() == expected && expected >= map.strings,
             "BHR-01 installed: ai_setup lists every hint-bearing placement as a hint object");
+        // BHR-09: with no unit at the start, every placement that could have become one was left out and is no hint object.
+        const auto left_out = skirmish::ai_setup(skirmish::SkirmishStart{}, inputs.value(), tables);
+        expect(left_out.hint_objects.size() == markers,
+            "BHR-09 installed: a start with no units lists only the hint-bearing markers as hint objects");
         std::set<eawr::sim::EntityId> references;
         std::size_t named = 0;
         for (const auto& object : setup.hint_objects) {
@@ -204,6 +220,79 @@ void foc_player_peacebringer_blast(const eawr::units::LoadInput& input) {
         else expect(hashes == baseline, "WHE-35: installed BLAST equals on 1/2/4/8 workers");
     }
     std::cout << "FoC player Peacebringer BLAST: admitted, 150 charge polls, two SPECIAL budget, 1/2/4/8 PASS\n";
+}
+
+// SSU-13 with the installed placement boxes: Underworld M09's intro creates four Interceptor IVs with Spawn_Unit at the
+// hyper1..4 hints while Tyber's fleet, whose hyperspace arrival the same script step started, still blocks them there. The
+// search tests the frigate's box before Scale_Factor against the fleet's scaled boxes.
+// Retail bench capture 12-11 (mission-m09 mod, stock forces): the fleet as it stands six frames before (Vengeance,
+// Crusader and Interceptor IV frigates heading 133.41 degrees, the Peacebringer and the earlier target Interceptor facing
+// the origin from where Spawn_Unit made them) and the four rest points the created frigates fly in to. Our hint points are
+// the map's, rounded to whole units; the capture rounds positions to whole units too. Our Interceptor IV box is 658.7 long
+// where retail's ring step (803) gives 669, so each ring point lies about 13 nearer its hint, and at hyper2 the bearing that
+// is open in ours (k = 4) is still taken in retail (k = 5): that frigate is checked for its ring only.
+void foc_spawn_search(const eawr::units::LoadInput& input) {
+    auto extended = input;
+    extended.types = {"Interceptor4_Frigate", "Vengeance_Frigate", "Crusader_Gunship", "The_Peacebringer"};
+    const auto tables = eawr::units::load_unit_tables(extended);
+    expect(static_cast<bool>(tables), "SSU-13: installed M09 fleet tables load");
+    if (!tables) return;
+    const auto box_of = [&](const std::string_view name) {
+        const auto* type = tables.value().find(name);
+        return type == nullptr ? std::nullopt : skirmish::placement_box(*type);
+    };
+    const auto fixed = [](const double value) { return Fixed::from_raw(std::llround(value * static_cast<double>(Fixed::scale))); };
+    const auto real = [](const Fixed value) { return static_cast<double>(value.raw()) / static_cast<double>(Fixed::scale); };
+    const auto origin_heading = [](const double x, const double y) {
+        return std::atan2(-y, -x) * 180.0 / 3.14159265358979323846;
+    };
+    struct Standing { std::string_view type; double x, y, yaw; };
+    const std::array<Standing, 11> fleet{{
+        {"Vengeance_Frigate", 1907, -2590, 133.41}, {"Vengeance_Frigate", 2228, -2595, 133.41},
+        {"Vengeance_Frigate", 2548, -2599, 133.41}, {"Crusader_Gunship", 2074, -2432, 133.41},
+        {"Crusader_Gunship", 2394, -2437, 133.41}, {"Crusader_Gunship", 2561, -2279, 133.41},
+        {"Crusader_Gunship", 2215, -2915, 133.41}, {"Interceptor4_Frigate", 2240, -2275, 133.41},
+        {"Interceptor4_Frigate", 2381, -2757, 133.41}, {"Interceptor4_Frigate", 1434, -2734, origin_heading(1434, -2734)},
+        {"The_Peacebringer", 2400, -3166, origin_heading(2400, -3166)}}};
+    std::vector<skirmish::PlacementBox> blockers;
+    for (const auto& unit : fleet) {
+        const auto box = box_of(unit.type);
+        expect(static_cast<bool>(box), "SSU-13: the installed type has a placement box: " + std::string(unit.type));
+        if (!box) return;
+        const auto bounds = skirmish::blocker_bounds(*box, Vec3{fixed(unit.x), fixed(unit.y), Fixed{}}, fixed(unit.yaw));
+        expect(static_cast<bool>(bounds), "SSU-13: a fleet blocker's bounds compute");
+        if (!bounds) return;
+        blockers.push_back(bounds.value());
+    }
+    const auto interceptor = box_of("Interceptor4_Frigate");
+    const auto* interceptor_type = tables.value().find("Interceptor4_Frigate");
+    const auto unscaled = interceptor_type == nullptr ? std::nullopt : skirmish::model_placement_box(*interceptor_type);
+    expect(static_cast<bool>(interceptor) && static_cast<bool>(unscaled), "SSU-13: the Interceptor IV has both boxes");
+    if (!interceptor || !unscaled) return;
+    const double step = 1.2 * std::max(real(unscaled->max_x) - real(unscaled->min_x), real(unscaled->max_y) - real(unscaled->min_y));
+    const std::array<std::array<double, 2>, 4> hints{{{2162, -2849}, {2462, -2837}, {2583, -2617}, {2812, -2574}}};
+    const std::array<std::array<double, 2>, 4> retail{{{1958, -2072}, {1700, -3092}, {2588, -1814}, {3152, -3302}}};
+    for (std::size_t index = 0; index < hints.size(); ++index) {
+        const auto& hint = hints[index];
+        const double yaw = origin_heading(hint[0], hint[1]);
+        const skirmish::FreeSpaceSearch search{Vec3{fixed(hint[0]), fixed(hint[1]), Fixed{}}, *unscaled,
+            fixed(yaw + static_cast<double>(skirmish::start_search_angle_offset_degrees))};
+        const auto found = skirmish::find_free_space(search, blockers);
+        expect(found && found.value().has_value(), "SSU-13: the scripted Interceptor finds an open point");
+        if (!found || !found.value()) return;
+        const auto& spot = *found.value();
+        const double dx = real(spot.x) - retail[index][0];
+        const double dy = real(spot.y) - retail[index][1];
+        std::cout << "M09 hyper" << index + 1 << ": " << real(spot.x) << ", " << real(spot.y) << " (retail " << retail[index][0]
+                  << ", " << retail[index][1] << ")\n";
+        const double ring = std::hypot(real(spot.x) - hint[0], real(spot.y) - hint[1]);
+        expect(std::abs(ring - step) < 1.0, "SSU-13: the scripted Interceptor rests on the first ring: hyper" + std::to_string(index + 1));
+        if (index != 1)
+            expect(std::hypot(dx, dy) < 20.0, "SSU-13: the scripted Interceptor rests on retail's bearing: hyper" + std::to_string(index + 1));
+        const auto bounds = skirmish::blocker_bounds(*interceptor, spot, fixed(yaw));
+        if (!bounds) return;
+        blockers.push_back(bounds.value());
+    }
 }
 
 void foc_player_lure(const eawr::units::LoadInput& input) {
@@ -685,6 +774,11 @@ void foc_victory(const skirmish::SkirmishStart& start, const eawr::units::UnitTa
         && alternate.controlled_players == std::vector<tactical::PlayerId>{1, 2}
         && alternate.installed_players.size() == start.setup.players.size(),
         "WBF-08/35: alternate selection includes relevant ships, explicit controllers and every installed player");
+    const auto counted = [&](const char* name) {
+        return std::binary_search(rules.story_counted_types.begin(), rules.story_counted_types.end(), skirmish::type_id(name));
+    };
+    expect(counted("Corellian_Corvette") && counted("TIE_Fighter") && !counted("TIE_Fighter_Squadron"),
+        "WST-39: a story counts warships and each craft, not the squadron container");
     auto content = skirmish::session_content(tables);
     expect(static_cast<bool>(content), "FoC session content builds");
     if (!content) return;
@@ -909,6 +1003,7 @@ void foc_start(const std::filesystem::path& fixtures) {
     input.model = access.model;
     foc_player_lure(input);
     foc_player_peacebringer_blast(input);
+    foc_spawn_search(input);
     auto tables = eawr::units::load_unit_tables(input);
     expect(static_cast<bool>(tables), "FoC unit tables load");
     if (!tables) return;

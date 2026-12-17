@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <map>
 #include <new>
 #include <set>
 #include <string>
@@ -36,6 +37,50 @@ void expect(const bool condition, const std::string& message) {
 }
 
 [[nodiscard]] Vec3 vec(const double x, const double y, const double z) { return {fixed(x), fixed(y), fixed(z)}; }
+
+void test_retain_flying_projectiles() {
+    std::map<std::uint64_t, int> cache{{1, 10}, {3, 30}, {5, 50}, {8, 80}, {11, 110}};
+    const auto* retained = &cache.at(3);
+    std::array<tactical::Projectile, 4> flights{};
+    flights[0].id = 2;
+    flights[1].id = 3;
+    flights[2].id = 7;
+    flights[3].id = 8;
+    live::retain_flying_projectiles(cache, flights);
+    expect(cache.size() == 2 && cache.contains(3) && &cache.at(3) == retained && cache.at(3) == 30
+               && cache.contains(8) && cache.at(8) == 80,
+           "flight retirement handles gaps and keeps the original visibility and birth records");
+    live::retain_flying_projectiles(cache, {});
+    expect(cache.empty(), "an empty snapshot retires every flight");
+    live::retain_flying_projectiles(cache, flights);
+    expect(cache.empty(), "retirement creates no entries for newly visible flights");
+}
+
+void test_observe_flying_projectiles() {
+    using Flight = tactical::Projectile;
+    const auto flight = [](const std::uint64_t id) { Flight p; p.id = id; return p; };
+    const std::array previous{flight(1), flight(2), flight(4), flight(7), flight(10)};
+    const std::array latest{flight(2), flight(3), flight(4), flight(6), flight(8), flight(12)};
+    std::map<std::uint64_t, unsigned> states{{2, 30}, {5, 50}, {7, 70}};
+    const auto* held = &states.at(2);
+    std::vector<std::uint64_t> visited;
+    const auto observe = [&](const Flight& p, unsigned& state, const bool historical) {
+        visited.push_back(p.id + (historical ? 100U : 0U));
+        state += historical ? 10U : 1U;
+    };
+    live::observe_flying_projectiles(states, previous, latest, observe);
+    expect(visited == std::vector<std::uint64_t>{101, 104, 110, 2, 3, 4, 6, 8, 12},
+           "observe missing terminal flights first and every current flight in snapshot order");
+    expect(held == &states.at(2) && states.at(2) == 31 && states.at(4) == 11 && states.at(5) == 50
+               && states.at(7) == 70 && states.at(10) == 10 && states.at(12) == 1,
+           "continuing, ended and newly observed records keep stable ownership and visibility history");
+    visited.clear();
+    live::observe_flying_projectiles(states, previous, {}, observe);
+    expect(visited.empty(), "an empty current snapshot does not replay known terminal visibility");
+    live::observe_flying_projectiles(states, {}, latest, observe);
+    expect(visited == std::vector<std::uint64_t>{2, 3, 4, 6, 8, 12} && states.at(4) == 12,
+           "a second observation refreshes each current flight");
+}
 
 // #5835 WPJ-31: only a ground-contact expiry takes the ground detonation route.
 void test_terminal_particle() {
@@ -154,6 +199,25 @@ void test_interpolation() {
            "a new projectile stands at its latest pose");
     const auto clamped = live::interpolate_projectile(&before, after, 3.0);
     expect(clamped && near(clamped->position[0], 10.0, 1.0e-4), "alpha is clamped to 1");
+
+    before.homing = after.homing = false;
+    before.step = after.step = vec(1, -1, 0);
+    const auto straight = live::interpolate_projectile(&before, after, 0.25);
+    expect(straight && near(straight->yaw_degrees, 315) && near(straight->pitch_degrees, 0)
+               && near(straight->position[0], 2.5), "an unchanged step still interpolates position");
+    after.step = vec(1, 1, 0);
+    const auto bent = live::interpolate_projectile(&before, after, 0.5);
+    expect(bent && near(bent->yaw_degrees, 0), "different steps interpolate independent facings");
+    before.step = after.step;
+    before.homing = true;
+    before.yaw = fixed(105);
+    const auto changed = live::interpolate_projectile(&before, after, 0.5);
+    expect(changed && near(changed->yaw_degrees, 75), "a homing endpoint supplies its own facing even with equal steps");
+    before.homing = false;
+    after.homing = true;
+    after.yaw = fixed(135);
+    const auto homing = live::interpolate_projectile(&before, after, 0.5);
+    expect(homing && near(homing->yaw_degrees, 90), "a new homing endpoint never overrides the prior step");
 }
 
 void test_hit_projectile() {
@@ -263,6 +327,15 @@ void test_slots_catch_up_history() {
     // The next frame's bind() call moves the history on again.
     bound = slots.bind(std::vector<std::uint64_t>{8});
     expect(!slots.bound_before(0), "a further frame with nothing new in slot 0 clears its remembered history too");
+
+    // The current slot order need not match ID order after reuse. A hole between two
+    // requested IDs must rest even when lower_bound returns the following flight.
+    bound = slots.bind(std::vector<std::uint64_t>{8, 41});
+    expect(bound[0] == 1U && bound[1] == 0U, "a later launch occupies the lower slot");
+    bound = slots.bind(std::vector<std::uint64_t>{3, 41});
+    expect(!bound[0] && bound[1] == 0U && slots.bound_before(0) == 41U && slots.bound_before(1) == 8U
+           && slots.assigned() == 1U && slots.refused() == 1U,
+           "a missing flight keeps only its history and cannot claim its neighbour's current slot");
 }
 
 void test_slot_growth() {
@@ -435,6 +508,8 @@ void test_slot_growth_failures() {
 } // namespace
 
 int main() {
+    test_retain_flying_projectiles();
+    test_observe_flying_projectiles();
     test_terminal_particle();
     test_facing();
     test_perspective_axis();

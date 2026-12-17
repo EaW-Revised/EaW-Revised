@@ -9,6 +9,7 @@
 #include "eawr/sim/math/math.hpp"
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <set>
 
@@ -456,8 +457,15 @@ core::Result<void> admit_mp_extra_seats(GameSession& session, const std::span<co
         else if (extra.rejoin) { if (!has(extra)) back.push_back(extra.seat); }
         else { players.push_back(extra.player); joins_missing = joins_missing || !has(extra); }
     }
-    if (auto left = session.depart_human_seats(gone); !left) return left;
-    if (auto reseated = session.reseat_human_seats(back); !reseated) return reseated;
+    // One pass in seat order: each may queue a boundary in a running battle (#10670), and those run in key order.
+    std::vector<std::pair<sim::SeatId, bool>> changes;
+    for (const auto seat : gone) changes.emplace_back(seat, true);
+    for (const auto seat : back) changes.emplace_back(seat, false);
+    std::sort(changes.begin(), changes.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (const auto& [seat, leaves] : changes) {
+        const std::array one{seat};
+        if (auto changed = leaves ? session.depart_human_seats(one) : session.reseat_human_seats(one); !changed) return changed;
+    }
     if (joins_missing)
         if (auto admitted = session.admit_human_seats(players); !admitted) return admitted;
     if (!std::all_of(extras.begin(), extras.end(), has)) return refuse<void>("extra_seat_mismatch");

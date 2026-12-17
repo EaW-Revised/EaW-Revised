@@ -1,4 +1,5 @@
 #include "particle_reuse.hpp"
+#include "particle_emitter_store.hpp"
 #include "particle_submission_cache.hpp"
 
 #include <array>
@@ -7,7 +8,9 @@
 #include <vector>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
+#include <random>
 
 namespace {
 using namespace eawr::presentation::godot_backend::detail;
@@ -15,6 +18,201 @@ using Cache = ParticleReuseCache<std::unique_ptr<int>>;
 
 void check(const bool condition, const char* message) {
     if (!condition) { std::cerr << message << '\n'; std::exit(EXIT_FAILURE); }
+}
+
+void instanced_emitter_keys() {
+    std::string scratch;
+    std::string program(4096, 'p');
+    program.append("\nfragment");
+    std::string texture = "particle colour";
+    const auto canonical = program + '\n' + texture + "\n-8";
+    const InstancedEmitterKeys group{program, texture, -8};
+    check(InstancedEmitterKeys::compose(scratch, program, texture, -8) == canonical && group.same_split(program),
+        "instanced lookup matches the original priority and grouping bytes");
+    const auto capacity = scratch.capacity();
+    check(InstancedEmitterKeys::compose(scratch, program, texture, 7) != canonical && scratch.capacity() == capacity,
+        "distinct priorities stay separate while reusing the lookup buffer");
+    // Make the same joined key from a different pair. Group membership is
+    // unchanged, but releasing this member must use its own asset names.
+    program.resize(4096);
+    texture.insert(0, "fragment\n");
+    check(InstancedEmitterKeys::compose(scratch, program, texture, -8) == canonical && !group.same_split(program),
+        "a grouping collision cannot release another emitter's shader or texture");
+    check(group.compose(scratch) == canonical && group.texture == "particle colour",
+        "the group retains its exact release and teardown keys after the original plan changes");
+}
+
+void instanced_group_order() {
+    InstancedEmitterList<int> members;
+    std::map<std::uint64_t, int*> oracle;
+    std::array<int, 513> owners{};
+    const auto join = [&](const std::uint64_t id, int& owner) {
+        members.join(id, owner);
+        oracle.emplace(id, &owner);
+    };
+    const auto leave = [&](const std::uint64_t id) {
+        members.erase(id);
+        oracle.erase(id);
+    };
+    const auto flush = [&] {
+        check(members.size() == oracle.size(), "instanced count includes pending arrivals and excludes holes");
+        const auto ordered = members.ordered();
+        check(ordered.size() == oracle.size() && members.size() == ordered.size(), "instanced flush size");
+        std::size_t index = 0;
+        for (const auto& [id, emitter] : oracle) {
+            check(ordered[index].first == id && ordered[index].second == emitter,
+                "instanced flush preserves full ID order and current owner identity");
+            ++index;
+        }
+    };
+
+    // Remove the newest owner while an older arrival is waiting for its first flush.
+    // A duplicate must keep the original owner even after the vector compacts.
+    constexpr auto high = std::numeric_limits<std::uint64_t>::max();
+    join(0, owners[0]);
+    join(high, owners[1]);
+    join(high - 1, owners[2]);
+    leave(high);
+    join(high - 1, owners[3]);
+    flush();
+    leave(0);
+    leave(high - 1);
+    flush();
+
+    // Rejoin a hole with a different owner before flushing. Remove a queued
+    // out-of-order entry before it can enter the packed list.
+    join(1, owners[1]);
+    join(3, owners[3]);
+    join(5, owners[5]);
+    leave(3);
+    join(3, owners[4]);
+    join(2, owners[2]);
+    leave(2);
+    flush();
+    leave(1);
+    leave(3);
+    leave(5);
+
+    // Hide half the group at once, then re-enter in reverse order. Include
+    // an empty flush and a complete re-entry with recycled owner storage.
+    for (std::size_t i = 0; i < owners.size(); ++i) join(i, owners[i]);
+    flush();
+    for (std::size_t i = 0; i < owners.size(); i += 2) leave(i);
+    flush();
+    for (std::size_t i = owners.size(); i-- > 0;) join(i, owners[owners.size() - 1 - i]);
+    flush();
+    for (std::size_t i = 0; i < owners.size(); ++i) leave(i);
+    flush();
+    for (std::size_t i = owners.size(); i-- > 0;) join(i, owners[i]);
+    flush();
+
+    std::mt19937_64 generator(0x5badbeefULL);
+    for (std::size_t step = 0; step < 20000; ++step) {
+        const auto id = (generator() % owners.size()) | ((generator() % 3) << 40);
+        if (generator() % 2 == 0) leave(id);
+        else join(id, owners[generator() % owners.size()]);
+        if (step % 79 == 0) flush();
+    }
+    flush();
+    flush();
+}
+
+void instanced_emitter_store() {
+    struct Direct final {
+        Direct() = default;
+        Direct(const Direct&) = delete;
+        Direct& operator=(const Direct&) = delete;
+        unsigned value{};
+    };
+    using Store = ParticleEmitterStore<Direct>;
+    Store store;
+    constexpr std::uint64_t first = 41;
+    auto* const initial = &store.emplace_default(first);
+    initial->value = 7;
+    auto* const wrapped = &store.emplace_default(first + Store::slots);
+    check(wrapped->value == 0 && store.lookup_indexed(first) == initial
+            && store.lookup_indexed(first + Store::slots) == wrapped,
+        "default construction indexes each stable owner across an ID wrap");
+    check(&store.emplace_default(first) == initial && initial->value == 7 && store.size() == 2,
+        "duplicate insertion preserves the original state");
+    store.erase(store.find(first + Store::slots));
+    check(store.lookup_indexed(first) == initial && store.lookup(first + Store::slots) == nullptr,
+        "retiring a default-constructed emitter promotes the matching old owner");
+    store.erase(store.find(first));
+    check(store.empty() && store.lookup(first) == nullptr, "no default-constructed node remains after retirement");
+}
+
+void emitter_store_lifetimes() {
+    using Store = ParticleEmitterStore<std::unique_ptr<int>>;
+    Store store;
+    constexpr std::uint64_t first = 17;
+    constexpr std::uint64_t other = first + Store::slots;
+    constexpr std::uint64_t high = first + (std::uint64_t{1} << 40);
+    check(store.lookup(first) == nullptr, "a missing ID does not create an emitter");
+    auto* const original = &store.insert(first, std::make_unique<int>(1));
+    auto* const newer = &store.insert(other, std::make_unique<int>(2));
+    check(store.lookup(first) == original && store.lookup(other) == newer && !store.lookup(high),
+        "collision preserves both emitters and checks every ID bit");
+    store.erase(store.find(first));
+    check(!store.lookup(first) && store.lookup(other) == newer,
+        "retiring the older emitter leaves the newer occupant live");
+    auto* const latest = &store.insert(high, std::make_unique<int>(3));
+    store.at(other) = std::make_unique<int>(4);
+    check(store.lookup(other) == newer && **newer == 4 && store.lookup(high) == latest,
+        "an in-place surface restore preserves the emitter node");
+    store.erase(store.find(high));
+    check(!store.lookup(high) && store.lookup(other) == newer,
+        "discarding the indexed prewarm emitter leaves a colliding owner reachable");
+    auto* const replacement = &store.insert(first, std::make_unique<int>(5));
+    check(store.size() == 2 && store.begin()->first == first && store.lookup(first) == replacement && **replacement == 5,
+        "ID reuse and ordered enumeration see only current owners");
+    store.erase(store.find(first));
+    store.erase(store.find(other));
+    check(store.empty() && !store.lookup(first) && !store.lookup(other), "teardown releases all indexed emitters");
+}
+
+void emitter_store_wrapped_owners() {
+    using Store = ParticleEmitterStore<int>;
+    Store store;
+    constexpr std::uint64_t first = 17;
+    constexpr auto second = first + Store::slots;
+    constexpr auto third = second + Store::slots;
+    constexpr auto alias = first + Store::older_slots; // Different primary, same secondary.
+    auto* const engine = &store.insert(first, 1);
+    auto* const neighbor = &store.insert(alias, 2);
+    auto* const middle = &store.insert(second, 3);
+    check(store.lookup_indexed(first) == engine && store.lookup_indexed(second) == middle,
+        "both live generations stay indexed after wrapping the resource slots");
+    auto* const projectile = &store.insert(third, 4);
+    check(store.lookup_indexed(first) == engine && store.lookup_indexed(third) == projectile
+        && !store.lookup_indexed(second) && store.lookup(second) == middle,
+        "the oldest and latest IDs stay indexed and the middle owner falls back to the map");
+    check(&store.insert(first, 5) == engine && *engine == 1 && store.lookup_indexed(third) == projectile,
+        "reinserting the old ID cannot alias it across slots or displace the newest owner");
+    store.erase(store.find(second));
+    check(!store.lookup(second) && store.lookup_indexed(first) == engine && store.lookup_indexed(third) == projectile,
+        "removing the fallback owner preserves both indexed generations");
+
+    const auto wrapped_alias = alias + Store::slots;
+    auto* const other = &store.insert(wrapped_alias, 6);
+    check(store.lookup_indexed(wrapped_alias) == other && !store.lookup_indexed(alias)
+        && store.lookup(alias) == neighbor && store.lookup_indexed(first) == engine,
+        "a shared secondary slot cannot evict or impersonate an unrelated live ID");
+    store.erase(store.find(wrapped_alias));
+    check(!store.lookup(wrapped_alias) && store.lookup_indexed(first) == engine && store.lookup(alias) == neighbor,
+        "erasing the other primary never moves the engine into the wrong slot");
+    store.erase(store.find(third));
+    auto* const next = &store.insert(wrapped_alias, 7);
+    auto* const latest = &store.insert(wrapped_alias + Store::slots, 8);
+    check(!store.lookup(third) && store.lookup_indexed(first) == engine && store.lookup_indexed(wrapped_alias) == next
+        && store.lookup_indexed(wrapped_alias + Store::slots) == latest,
+        "retiring a projectile promotes its engine and frees the secondary slot for a different pair");
+    store.erase(store.find(wrapped_alias));
+    check(!store.lookup(wrapped_alias) && store.lookup_indexed(wrapped_alias + Store::slots) == latest,
+        "retiring a secondary owner invalidates only its full ID");
+    store.erase(store.find(first));
+    check(!store.lookup(first) && !store.lookup(first + (std::uint64_t{1} << 40)),
+        "neither an erased ID nor a high-bit alias can resolve stale storage");
 }
 
 void matching_and_ownership() {
@@ -228,6 +426,11 @@ void exact_submission_and_lifetimes() {
 } // namespace
 
 int main() {
+    instanced_emitter_keys();
+    instanced_group_order();
+    instanced_emitter_store();
+    emitter_store_lifetimes();
+    emitter_store_wrapped_owners();
     matching_and_ownership();
     bounds_and_teardown();
     charge_contracts();

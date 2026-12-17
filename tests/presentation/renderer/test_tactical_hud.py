@@ -143,7 +143,7 @@ class TacticalHudStructure(unittest.TestCase):
         self.assertIn('state.command_texture(rollover.front(), "Resume rollover")', rollover)
         self.assertNotIn("true", rollover)  # Do not silence a named missing asset.
         overlay = (UI / "battle_overlay.cpp").read_text(encoding="utf-8")
-        self.assertIn("if (style_.pause_rollover.is_valid()) resume_->set_rollover(style_.pause_rollover);", overlay)
+        self.assertIn("if (style_.pause_rollover.is_valid()) resume_->set_rollover(style_.pause_rollover, style_.pause_rollover_swap);", overlay)
 
     def test_the_hud_is_wired_into_the_map_mode_the_gallery_and_the_build(self):
         build = source_text("apps/viewer/CMakeLists.txt")
@@ -181,8 +181,8 @@ class TacticalHudStructure(unittest.TestCase):
         # the button spans its art quad, but only its component rect (the hit
         # mask's rect) is interactive.
         hud = source_text("src/presentation/godot/ui/tactical_hud.cpp")
-        self.assertIn("bool _has_point(const Vector2& point) const override { return hit_rect_.has_point(point); }",
-                      hud)
+        self.assertIn("bool _has_point(const Vector2& point) const override {", hud)
+        self.assertIn("return hit_rect_.has_point(point)", hud)
         self.assertIn("setup.options_hit = look.rect;", hud)
         self.assertIn("button->set_hit_rect(", hud)
         for probe in ("options_inside_left", "options_inside_right", "options_overhang_left", "options_overhang_right"):

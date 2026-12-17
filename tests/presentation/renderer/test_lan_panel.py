@@ -38,6 +38,9 @@ class LanPanelGpu(unittest.TestCase):
             panel = data["hud"]["battle_overlay"]["end_panel"]
             self.assertTrue(panel["authored_dialog"])
             self.assertEqual(panel["status"], "Victory - opponent left.")
+            # MNU-45: the Save Replay button carries the game's text, not its TEXT_ key.
+            self.assertTrue(panel["save_replay_text"], panel)
+            self.assertFalse(panel["save_replay_text"].startswith("TEXT_"), panel)
             x, y, width, height = panel["status_rect"]
             self.assertGreater(width, 0)
             self.assertGreater(height, 0)

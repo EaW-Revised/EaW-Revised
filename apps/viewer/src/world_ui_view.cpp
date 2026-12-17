@@ -41,6 +41,7 @@ using namespace world_ui_detail;
 
 
 WorldUiView::WorldUiView(Node3D& host) : host_(&host) {
+    highlights_ = std::make_unique<ScriptHighlightView>(host);
     if (host.get_world_3d().is_valid()) scenario_ = host.get_world_3d()->get_scenario();
     if (auto* os = OS::get_singleton()) {
         const auto arguments = os->get_cmdline_user_args();
@@ -77,6 +78,8 @@ void WorldUiView::draw(const Frame& frame, const RID canvas_item) {
     identity_quads_.clear();
     area_preview_side_drawn_.reset();
     draw_owner_name(frame);
+    // OPC-18: script highlight markers are objects of the battle, not world UI: a cinematic shows them too.
+    if (frame.live) highlights_->draw(*frame.live, frame.camera);
     draw_waypoints(frame, canvas_item);
     if (path_lines_) draw_path_lines(frame);
     const bool stalks_wanted = height_stalks_ && frame.visible && frame.units && frame.project;
@@ -247,6 +250,7 @@ void WorldUiView::draw_height_stalks(const Frame& frame, const RID canvas_item) 
 
 void WorldUiView::follow_waypoint_lighting(const GodotRenderer& renderer) {
     if (waypoint_renderer_ && renderer.lighting()) waypoint_renderer_->set_lighting(*renderer.lighting());
+    highlights_->follow_lighting(renderer);
 }
 
 void WorldUiView::draw_waypoints(const Frame& frame, const RID canvas_item) {

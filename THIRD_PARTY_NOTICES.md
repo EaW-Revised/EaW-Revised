@@ -90,10 +90,12 @@ URLs and the licence files a viewer package bundles are pinned in
 `apps/viewer/dependencies.json`. Godot's own `COPYRIGHT.txt` lists the third-party
 code the engine includes (FreeType, mbedTLS and others) and ships in each package.
 
-The player and debug archives bundle the patched Godot 4.7.2 fork eawr/4.7.2-stable 5b733a90f (B1: re-spirv off), built from our public fork
-https://github.com/Thom-Ernst/godot (branch `eawr/4.7.2-stable`, commit
-`5b733a90f6516916dc19d530ecdd433fdd0bc4ee`): upstream 4.7.2-stable plus three small changes (two fixes for the
-Separate render thread, and re-spirv switched off to drop retained shader copies) (see `third_party/godot/README.md`). Godot is MIT-licensed
+The player and debug archives bundle the patched Godot 4.7.2 fork, built from our public fork
+https://github.com/Thom-Ernst/godot (branch `eawr/4.7.2-stable`; Windows: commit
+`25ce7fc62d2b4b3518bf9e21dbb653f7ae2da6b8`, Linux and macOS: commit `5b733a90f6516916dc19d530ecdd433fdd0bc4ee`):
+upstream 4.7.2-stable plus small changes (two fixes for the Separate render thread, re-spirv switched off to drop
+retained shader copies and, in the Windows build, a Vulkan barrier that works around an AMD driver hang) (see
+`third_party/godot/README.md`). Godot is MIT-licensed
 (Copyright (c) 2014-present Godot Engine contributors, 2007-2014 Juan Linietsky, Ariel Manzur);
 the fork keeps the upstream licence files and every package bundles them.
 

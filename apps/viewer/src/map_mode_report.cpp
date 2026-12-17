@@ -10,6 +10,9 @@
 #include "render_profile_viewport.hpp"
 #include "shader_activation_owner.hpp"
 
+#include <algorithm>
+#include <set>
+
 namespace eawr::presentation::godot_backend {
 namespace map_mode_detail {
 
@@ -132,7 +135,12 @@ bool MapMode::State::write_report() const {
     if (land_population && live_session) {
         output << "  \"land_live\": {\"locomotion\":\"authored\",\"external_inputs\":\"unverified\",\"pose_trace\":[";
         for (std::size_t i = 0; i < land_pose_trace.size(); ++i) { if (i) output << ","; output << land_pose_trace[i]; }
-        output << "],\"pad_trace\":[";
+        output << "],\"landing_trace\":[";
+        for (std::size_t i = 0; i < land_landing_trace.size(); ++i) { if (i) output << ","; output << land_landing_trace[i]; }
+        output << "],\"transport_last_submitted_tick\":";
+        if (land_transport_last_submitted_tick) output << *land_transport_last_submitted_tick;
+        else output << "null";
+        output << ",\"pad_trace\":[";
         for (std::size_t i = 0; i < land_pad_trace.size(); ++i) { if (i) output << ","; output << land_pad_trace[i]; }
         output << "],\"deploy_zone_frames\":" << land_deploy_zone_frames << ",\"deploy_zone_rings\":" << land_deploy_zone_rings
                << ",\"deploy_rings\":[";
@@ -148,11 +156,35 @@ bool MapMode::State::write_report() const {
             output << "{\"reason\":" << static_cast<int>(refusal->reason) << ",\"tick\":" << refusal->tick << ",\"label\":"
                    << json(std::string(presentation::ui::reinforcement_refusal_label(refusal->reason))) << "}";
         else output << "null";
+        // Check the final submitted model pieces independently of the pick list and pose trace.
+        if (snapshot) {
+            std::set<sim::EntityId> submitted;
+            for (const auto& piece : snapshot->instances()) submitted.insert(piece.entity_id);
+            output << ",\"submitted_start_members\":[";
+            bool first = true;
+            const auto& ships = live_session->placed_ships();
+            for (std::size_t ship = 0; ship < ships.size(); ++ship) {
+                if (!ships[ship].land_motion || ships[ship].launch_slot) continue;
+                const auto pieces = land_population->live_ship_entities(ship);
+                if (std::none_of(pieces.begin(), pieces.end(), [&](auto id) { return submitted.contains(id); })) continue;
+                output << (first ? "" : ",") << ships[ship].live_entity;
+                first = false;
+            }
+            output << "]";
+        }
+        if (land_fog && land_fog->source && renderer) {
+            const auto bound = renderer->fog_status();
+            output << ",\"fog_player\":" << land_fog->source->player
+                   << ",\"fog_tick\":" << land_fog->source->tick
+                   << ",\"fog_bound\":" << (bound.ready() ? "true" : "false")
+                   << ",\"fog_consumers\":" << bound.attached_consumers;
+        }
         output << ",\"attack_clip_samples\":" << land_attack_samples
                << ",\"attack_idle_clip_samples\":" << land_attack_idle_samples << "},\n";
         live_session->write_report(output);
         land_population->write_report(output, "land_population");
         if (battle_effects) battle_effects->write_report(output);
+        if (unit_emitters) unit_emitters->write_report(output);
         if (battle) { LandBattleCamera view(camera, map_camera.get()); battle->write_report(output, view); }
     }
     startup_trace.write(output);

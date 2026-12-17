@@ -141,6 +141,15 @@ void test_the_two_rows() {
     expect(tray::pack_collapsed({}, metrics).packed.rows.empty(), "no choices, no rows");
 }
 
+// GBT-27 (legacy #10577): the empty tray keeps the normal width whatever the bar's, and the height of two headed rows.
+void test_the_empty_tray() {
+    const auto metrics = measured(50, 12, 990);
+    expect(near(tray::content_width({}, metrics, 990, 1470), 990), "no choices: the normal width");
+    const auto two = tray::pack_collapsed(groups_of({{3, 20}, {3, 20}}), metrics);
+    expect(two.packed.rows.size() == 2 && near(tray::empty_collapsed_height(metrics), two.packed.height),
+        "as tall as a unit row and a buildings row");
+}
+
 void test_the_width_beside_the_card() {
     // A bar drawn out past the card's middle ends before the card; the tray never gains width from the card.
     expect(near(tray::width_beside_card(440, 1470, 1276, 1607, 6), 830), "drawn out: beside the card");
@@ -495,10 +504,26 @@ void test_art_cuts() {
 
 } // namespace
 
+void test_handle_count() {
+    expect(tray::handle_count(false, 63) == "+63", "a collapsed tray shows the number it leaves out");
+    expect(tray::handle_count(false, 128) == "+128", "three digits are written in full");
+    expect(tray::handle_count(false, 0).empty(), "nothing left out: the arrow");
+    expect(tray::handle_count(true, 63).empty(), "an open tray shows the arrow");
+
+    // The number is what the two rows leave out, and follows the list shown: a narrowed list counts anew.
+    const auto metrics = measured(40, 10, 6 * 2 + 5 * 40 + 4 * 4); // five entries per line
+    expect(tray::handle_count(false, tray::pack_collapsed(groups_of({{4, 20}, {3, 20}, {5, 20}}), metrics).hidden) == "+3",
+        "three choices stand behind the handle");
+    expect(tray::handle_count(false, tray::pack_collapsed(groups_of({{4, 20}, {5, 20}}), metrics).hidden).empty(),
+        "the narrowed list fits: the arrow again");
+}
+
 int main() {
     test_the_measured_mods();
     test_the_width_follows_the_content();
     test_the_two_rows();
+    test_handle_count();
+    test_the_empty_tray();
     test_the_width_beside_the_card();
     test_narrow_headings_break_out_while_there_is_room();
     test_other_keeps_the_fine_headings_first();

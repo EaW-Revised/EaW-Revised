@@ -123,9 +123,11 @@ void shell_pose() {
 }
 
 void unusable_clips() {
-    auto unbound = ui::ShellAnimation::bind(shell_model(),clip("another_bone"),"data/art/models/shell_idle_00.ala");
+    auto misfit = clip("b_Help_Droid_Empire_ALT0");
+    misfit.tracks.push_back(misfit.tracks.front()); // UA-14: two tracks need a three-bone shell
+    auto unbound = ui::ShellAnimation::bind(shell_model(),misfit,"data/art/models/shell_idle_00.ala");
     expect(!unbound.animation && unbound.notice && unbound.notice->code == "EAWR-UI-0324",
-        "a clip whose bones are not the shell's leaves the shell static with one notice");
+        "a clip that does not fit the shell's skeleton leaves the shell static with one notice");
     auto empty_clip = clip("b_Help_Droid_Empire_ALT0");
     empty_clip.playable_frame_count = 0;
     auto empty = ui::ShellAnimation::bind(shell_model(),empty_clip,"data/art/models/shell_idle_00.ala");

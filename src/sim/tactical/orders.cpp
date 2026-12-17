@@ -93,6 +93,20 @@ core::Result<math::Vec3> approach_slot(const math::Vec3& unit, const math::Vec3&
     return core::Result<math::Vec3>::success(slot);
 }
 
+core::Result<math::Vec3> place_offset(const math::Vec3& place, const math::Vec3& target) {
+    motion_detail::Calc calc;
+    const math::Vec3 offset{calc.sub(place.x, target.x), calc.sub(place.y, target.y), calc.sub(place.z, target.z)};
+    if (!calc.ok()) return core::Result<math::Vec3>::failure(calc.error("approach place"));
+    return core::Result<math::Vec3>::success(offset);
+}
+
+core::Result<math::Vec3> offset_place(const math::Vec3& target, const math::Vec3& offset) {
+    motion_detail::Calc calc;
+    const math::Vec3 place{calc.add(target.x, offset.x), calc.add(target.y, offset.y), calc.add(target.z, offset.z)};
+    if (!calc.ok()) return core::Result<math::Vec3>::failure(calc.error("approach place"));
+    return core::Result<math::Vec3>::success(place);
+}
+
 core::Result<std::optional<math::Vec3>> open_approach_slot(const math::Vec3& slot, const math::Vec3& centre,
     const math::Vec3& position, const AvoidanceRules& rules, const Footprint& footprint,
     const CollisionWorld& world, const EntityId entity, const std::uint64_t frame, const bool through_hazards,

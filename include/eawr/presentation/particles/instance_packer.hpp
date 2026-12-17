@@ -6,10 +6,9 @@
 // (below) and the backend uploads each batch's rows once a frame.
 //
 // One frame:
-//   1. count  (parallel over emitters): how many rows each emitter writes;
-//   2. place  (serial, O(emitters)):    each emitter's first row in its batch, by a running sum in emitter order;
-//   3. write  (parallel over emitters): every emitter writes its rows straight into its batch's buffer;
-//   4. bounds (serial, O(emitters)):    per-emitter boxes merged into each batch's box.
+//   1. place  (serial, O(emitters)):    count each emitter's rows and assign its first row in emitter order;
+//   2. write  (parallel over emitters): every emitter writes its rows straight into its batch's buffer;
+//   3. bounds (serial, O(emitters)):    per-emitter boxes merged into each batch's box.
 // The output is the same bytes with or without an executor and for any number of its threads: offsets come from
 // emitter order. Rows are not sorted: the batches are for order-independent (additive) blending.
 
@@ -86,8 +85,8 @@ protected:
     RowTarget& operator=(const RowTarget&) = default;
 };
 
-// What the caller provides. count() and write() may run on any executor thread at once for different emitters, so each
-// reads only its own emitter's state.
+// The caller supplies a cheap count() on the packing thread. Workers can call write() and batch_of()
+// concurrently for different emitters, each reading only its own emitter's state.
 //
 //   std::size_t   emitter_count() const;
 //   std::uint32_t batch_of(std::size_t emitter) const;   // < the batch count passed to pack()
@@ -159,16 +158,14 @@ void Packer::pack(const Source& source, const std::size_t batch_count, const Ste
     emitter_bounds_.resize(emitters);
     constexpr std::size_t grain = 32;
 
-    // 1. count
-    detail::parallel_for(executor, emitters, grain, [&](const std::size_t begin, const std::size_t end) {
-        for (std::size_t emitter = begin; emitter < end; ++emitter) counts_[emitter] = source.count(emitter);
-    });
-
-    // 2. place: emitter order fixes every offset, so the layout never depends on the thread count
+    // 1. The backend already has each row vector's size. Read it while assigning the
+    // ordered offsets so the workers need to start and join only for the row writes.
     for (std::size_t emitter = 0; emitter < emitters; ++emitter) {
+        const auto count = source.count(emitter);
         Batch& batch = batches_[source.batch_of(emitter)];
+        counts_[emitter] = count;
         offsets_[emitter] = batch.count;
-        batch.count += counts_[emitter];
+        batch.count += count;
     }
     write_.assign(batch_count, nullptr);
     for (std::size_t index = 0; index < batch_count; ++index) {
@@ -182,7 +179,7 @@ void Packer::pack(const Source& source, const std::size_t batch_count, const Ste
         batch.data = write_[index];
     }
 
-    // 3. write, straight into the batch buffers
+    // 2. write, straight into the batch buffers
     detail::parallel_for(executor, emitters, grain, [&](const std::size_t begin, const std::size_t end) {
         for (std::size_t emitter = begin; emitter < end; ++emitter) {
             emitter_bounds_[emitter] = Bounds{};
@@ -191,7 +188,7 @@ void Packer::pack(const Source& source, const std::size_t batch_count, const Ste
         }
     });
 
-    // 4. bounds
+    // 3. bounds
     for (std::size_t emitter = 0; emitter < emitters; ++emitter)
         if (counts_[emitter] != 0) batches_[source.batch_of(emitter)].bounds.merge(emitter_bounds_[emitter]);
 }

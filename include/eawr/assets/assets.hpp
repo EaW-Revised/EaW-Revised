@@ -152,6 +152,11 @@ struct Animation final {
     std::vector<AnimationTrack> tracks;
     std::vector<Notice> notices;
 };
+// UA-14, the original's binding rule: a clip is kept only when the skeleton has one bone more than the clip has
+// tracks, and then track i drives bone i + 1. Track names and stored indices are not compared.
+[[nodiscard]] inline bool clip_fits_skeleton(const Model& model, const Animation& clip) noexcept {
+    return model.bones.size() == clip.tracks.size() + 1U;
+}
 
 enum class PixelFormat : std::uint8_t {
     rgba8,

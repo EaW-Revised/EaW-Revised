@@ -110,6 +110,24 @@ void retried_every_frame_and_per_tick() {
     expect(preview.cursor() == denied, "the new facing's answer draws");
 }
 
+void cancelled_or_replaced_company_is_absent_before_composition() {
+    Preview preview;
+    const auto before_draw = [&](std::optional<int> placing) {
+        ui::discard_stale_placement(preview.type, placing, [&] {
+            preview.frame(placing, std::nullopt, 10, std::nullopt);
+        });
+    };
+    preview.frame(7, 100, 10, true);
+    before_draw(7);
+    expect(preview.type == 7 && preview.point == 100 && preview.verdict.valid(), "an uninterrupted drag keeps its pose");
+    before_draw(std::nullopt);
+    expect(!preview.type && !preview.point && !preview.verdict.verdict(), "cancel clears the pose before drawing");
+    preview.frame(7, 100, 10, true);
+    before_draw(8);
+    expect(preview.type == 8 && !preview.point && !preview.verdict.verdict(), "a switch keeps only the new type");
+    expect(preview.asks == 2, "discarding stale poses never queries placement");
+}
+
 void unallowed_asks_nothing() {
     ui::PlacementVerdict verdict;
     std::optional<std::uint64_t> checked;
@@ -182,6 +200,7 @@ void hud_pointer_during_and_after_the_drag() {
 int main() {
     busy_frames_keep_the_last_verdict(); real_invalid_answer_is_denied(); no_verdict_yet_is_not_allowed();
     off_plane_pointer_drops_the_verdict();
+    cancelled_or_replaced_company_is_absent_before_composition();
     retried_every_frame_and_per_tick(); unallowed_asks_nothing(); drop_is_decided_by_the_waiting_query();
     release_over_the_hud_deploys_nothing(); right_click_during_the_drag(); hud_pointer_during_and_after_the_drag();
     return test::ui::failures() ? 1 : 0;

@@ -467,13 +467,17 @@ bool MapMode::State::configure_ready_options(std::string& lighting_argument, std
         state.live_options.texture_prefetch = prefetch.enabled;
         state.live_options.texture_prefetch_readers = prefetch.readers;
     }
+    if (state.options.attract || state.options.setup) {
+        // The slowest volume sets the read-ahead policy. Include parent mods on other drives.
+        state.live_options.model_volumes = {state.options.game_root};
+        for (const auto& layer : vfs::mod_chain_folders(state.options.mod_root))
+            state.live_options.model_volumes.push_back(layer);
+    }
     if (state.options.attract) {
         // MAT-08, MAT-09: a demo map starts at once, spectated, with every unit drawn.
         state.live_options.fixture = "attract";
         state.live_options.attract_ai = state.options.attract->ai;
         state.live_options.load_offload = separate;
-        state.live_options.model_volumes = {state.options.game_root};
-        if (!state.options.mod_root.empty()) state.live_options.model_volumes.push_back(state.options.mod_root);
         state.live_options.begin_barrier = false;
         state.live_options.reveal = true;
         state.live_options.verify = false;
@@ -486,8 +490,6 @@ bool MapMode::State::configure_ready_options(std::string& lighting_argument, std
         // The asynchronous loader owns its preparation until the worker joins.
         // Saved preparations and LAN have separately shared state and stay on their existing route.
         state.live_options.load_offload = separate && !state.options.lan && !state.options.saved_preparation;
-        state.live_options.model_volumes = {state.options.game_root};
-        if (!state.options.mod_root.empty()) state.live_options.model_volumes.push_back(state.options.mod_root);
         // #9181: a LAN or online battle gets the match chat window; it is started once the content is mounted (mount_ready_content).
         state.live_options.player = state.options.lan ? state.options.lan->local_player() : 1U;
         if (state.options.lan) { state.live_options.begin_barrier = false; state.live_options.reveal = false; }
@@ -1338,6 +1340,15 @@ struct MapMode::State::ReadyLoad final {
             // composition branches on the validated kind instead: only the land path
             // below builds terrain, and a land map without terrain still fails there.
             if (map.kind == assets::MapKind::space) {
+                if (state.options.attract) {
+                    // Same first CRC candidate as read_start_inputs. Keep only the names, never a
+                    // reference into the ready context, when the session moves to the load worker.
+                    auto& names = state.live_options.attract_placement_names;
+                    names.clear();
+                    for (const auto& placement : map.placements) {
+                        if (!placement.type_candidates.empty()) names.push_back(placement.type_candidates.front().logical_name);
+                    }
+                }
                 const bool ready = state.ready_space(host, map, catalog, catalog_failure,
                     state.options.attract || context.incremental ? context.enqueue : EnqueueLoadStep{});
                 return ready;
@@ -1351,6 +1362,10 @@ struct MapMode::State::ReadyLoad final {
             if (state.idle_offset && !state.populate) return state.fail_ready("--eawr-map-idle-offset requires --eawr-populate");
             if (!state.space_fog_admit.empty()) {
                 return state.fail_ready("--eawr-space-fog-admit applies only to a kind-2 (space) map");
+            }
+            if (!state.live_options.fixture.empty() && !state.live_options.reveal) {
+                if (state.fog) return state.fail_ready("live land fog cannot use a synthetic map grid");
+                state.land_fog.emplace();
             }
             if (state.map_camera_terminal_release_test) {
                 return state.fail_ready("--eawr-map-camera-terminal-release-test applies only to a space map");
@@ -1506,7 +1521,7 @@ struct MapMode::State::ReadyLoad final {
             // Approximate water: the header's plane and every authored river.
             if (auto water = land_look::compose_water(*state.renderer, map, mesh, water_lookup_texture,
                     next_asset, next_entity, instances, state.water_capture_time, state.options.interactive,
-                    state.fog.has_value())) {
+                    state.fog.has_value() || state.land_fog.has_value())) {
                 state.water = std::move(water.value());
                 state.water_status = state.water.status;
                 state.water_cause = state.water.cause;
@@ -1547,6 +1562,11 @@ struct MapMode::State::ReadyLoad final {
 
             // #6144: the land session first, so the static composition sees the start's removed records.
             if (!state.live_options.fixture.empty() && !state.ready_land_session(host, map)) return false;
+            if (state.land_fog) {
+                const auto enabled = state.renderer->enable_fog({
+                    .selection = {0, state.live_session->local_player()}, .derive_legacy_stages = true});
+                if (!enabled) return state.fail_ready(core::format_diagnostic(enabled.error()));
+            }
             if (!state.ready_land_population(map, instances, next_asset, next_entity)) return false;
             if (context.incremental && state.live_session && !state.options.attract && !state.menu_handler) {
                 state.menu_host = &host;
@@ -1683,7 +1703,8 @@ void MapMode::begin_ready(Node3D& node) {
     state.ready_load = std::make_shared<State::ReadyLoad>(*this, node, state, true);
     // Identity hashing and verification of the uploads run on a worker pool; while it is backed up the next step waits
     // (inside the pump's budget) instead of the upload waiting for the pool on the main thread.
-    state.ready_load->job.set_gate([] { return GodotRenderer::upload_backlogged(); });
+    state.ready_load->job.set_gate(GodotRenderer::upload_backlogged, std::chrono::seconds(20),
+                                   GodotRenderer::wait_for_upload_space);
     if (MenuTimeline::enabled()) {
         state.ready_load->job.observe_steps([](const std::size_t ordinal, const std::chrono::steady_clock::duration took) {
             MenuTimeline::step(ordinal, std::chrono::duration<double, std::milli>(took).count());

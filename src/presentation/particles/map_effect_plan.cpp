@@ -182,9 +182,15 @@ MapEffectPlan plan_map_effects(const std::span<const MapEffectPlacementInput> pl
                 finish(MapEffectStatus::unsupported, MapEffectCause::missing_bone,
                        "proxy bone " + std::to_string(proxy.bone) + " is absent from parsed model"); continue;
             }
-            if (!input.model->bones[proxy.bone].visible) {
+            const auto visibility = input.posed_bone_visibility;
+            if (!visibility.empty() && proxy.bone >= visibility.size()) {
+                finish(MapEffectStatus::unsupported, MapEffectCause::unknown_visibility,
+                       "proxy bone is absent from sampled pose"); continue;
+            }
+            if (visibility.empty() ? !input.model->bones[proxy.bone].visible : !visibility[proxy.bone]) {
                 finish(MapEffectStatus::hidden, MapEffectCause::hidden_bone,
-                       "parsed proxy bone is hidden in bind pose"); continue;
+                       visibility.empty() ? "parsed proxy bone is hidden in bind pose"
+                                          : "proxy bone is hidden in sampled pose"); continue;
             }
             if (reference.resolved.empty()) {
                 finish(MapEffectStatus::unresolved, MapEffectCause::unresolved_reference,
@@ -223,7 +229,8 @@ MapEffectPlan plan_map_effects(const std::span<const MapEffectPlacementInput> pl
             }
             record.capacity = evidence.requested_capacity;
             plan.allocated_capacity += record.capacity;
-            finish(MapEffectStatus::admitted, MapEffectCause::none, "initial bind-pose proxy admitted");
+            finish(MapEffectStatus::admitted, MapEffectCause::none,
+                   visibility.empty() ? "initial bind-pose proxy admitted" : "sampled proxy admitted");
         }
     }
     return plan;

@@ -3,6 +3,7 @@
 #include "eawr/core/json_text.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <new>
 #include <set>
@@ -94,12 +95,14 @@ GodotRenderer::ProxyResult GodotRenderer::reserve_proxy_instances(
     };
     try {
         // Grow geometrically: an exact reserve rehashes every existing entry on each growth.
-        const auto grow = [&](auto& table) {
+        const auto grow = [&](auto& table, detail::SubmissionPresence* presence = nullptr) {
             const auto wanted = table.size() + requested.size();
-            if (static_cast<double>(wanted) > static_cast<double>(table.bucket_count()) * table.max_load_factor())
+            if (static_cast<double>(wanted) > static_cast<double>(table.bucket_count()) * table.max_load_factor()) {
+                if (presence) presence->invalidate(); // reserve can reorder even on a later rollback
                 table.reserve(std::max(wanted, table.size() * 2));
+            }
         };
-        grow(impl_->instances_);
+        grow(impl_->instances_, &impl_->presence_);
         grow(impl_->proxy_.charges);
         for (std::size_t index = 0; index < requested.size(); ++index) {
             if (allocation_gate && !allocation_gate()) {
@@ -109,7 +112,10 @@ GodotRenderer::ProxyResult GodotRenderer::reserve_proxy_instances(
             const auto& proxy = requested[index];
             // Publish an empty owner first: every later failing allocation has
             // an RAII-visible RID slot for rollback.
-            auto& instance = impl_->instances_.try_emplace(proxy.entity).first->second;
+            const auto buckets = impl_->instances_.bucket_count();
+            const auto current = impl_->instances_.try_emplace(proxy.entity).first;
+            impl_->presence_.inserted(impl_->instances_, current, buckets);
+            auto& instance = current->second;
             ++created;
             instance.asset_id = proxy.asset;
             instance.reserved_proxy = true;
@@ -136,9 +142,20 @@ GodotRenderer::ProxyResult GodotRenderer::reserve_proxy_instances(
                 instance.category_casts = !impl_->non_casting_.contains(proxy.asset);
             }
             const auto pending = impl_->skin_poses_.find(proxy.entity);
-            impl_->bind_instance_skin(*rendering, instance, resource,
-                pending == impl_->skin_poses_.end() ? nullptr : &pending->second);
-            if (resource.skinned && resource.bone_count && !instance.skeleton.is_valid()) {
+            // A rigid projectile copy uses the same object x bone transform as
+            // its source. Keep charging full skeleton storage above so admission
+            // and growth decisions stay identical even at the budget boundary.
+            const auto* pose = pending == impl_->skin_poses_.end() ? nullptr : &pending->second;
+            // Keep skinned bounds and face culling for animated, mirrored, collapsed
+            // and otherwise posed geometry. Allow bind/inverse-bind roundoff without
+            // snapping it away: bind_instance_skin still consumes the original palette.
+            const bool rigid = proxy.fixed_projectile_pose && impl_->skeleton_free_piece(proxy.asset, resource)
+                && (!pose || (pose->asset_id == proxy.asset && pose->active_palette().size() == resource.bone_count
+                    && transform_from(pose->active_palette()[static_cast<std::size_t>(resource.rigid_bone)])
+                        .is_equal_approx(Transform3D())));
+            impl_->bind_instance_skin(*rendering, instance, resource, pose, nullptr, rigid);
+            if (resource.skinned && resource.bone_count && !instance.skeleton.is_valid()
+                && !(rigid && instance.rigid_bone == resource.rigid_bone)) {
                 rollback();
                 return {ProxyOutcome::allocation_failed, bytes, "proxy_skeleton_allocation"};
             }
@@ -158,9 +175,13 @@ GodotRenderer::Impl::SharedIdleSkeleton::~SharedIdleSkeleton() {
 void GodotRenderer::Impl::prepare_shared_idle_surface(const std::uint64_t group,
     const sim::EntityId entity, const sim::AssetId asset) {
     const auto instance = instances_.find(entity);
+    if (instance == instances_.end()) {
+        if (skin_batch_active_ && group) idle_misses_.record(entity, instances_.size());
+        return;
+    }
+    if (instance->second.asset_id != asset || !instance->second.skeleton.is_valid()) return;
     const auto resource = resources_.find(asset);
-    if (instance == instances_.end() || instance->second.asset_id != asset || !instance->second.skeleton.is_valid()
-        || resource == resources_.end() || !resource->second.billboard_modes.empty()) return;
+    if (resource == resources_.end() || !resource->second.billboard_modes.empty()) return;
     // Preparation can include a later failed bind; that only enlarges the union.
     auto& plan = shared_idle_plans_[group];
     const auto& used = resource->second.skin_used_bones;
@@ -466,8 +487,12 @@ core::Result<void> GodotRenderer::Impl::bind_skin_pose(const sim::EntityId entit
     // No instance (culled or batched hull: nearly all of them in a big battle): the pose is only retained, for the
     // instance a later submit builds from it. Nothing is diffed or applied, so skip the rest of the bind.
     // A billboard surface never takes it: its refresh rewrites the skeleton, so it is bound (and reported) the long way.
-    if (prepared && !render_categories::fighter_experiment() && resource.billboard_modes.empty()
-        && !instances_.contains(entity_id)) {
+    const bool simple = prepared && !render_categories::fighter_experiment() && resource.billboard_modes.empty();
+    const bool live_rigid = simple && !shared_idle_group && !skin_batch_active_ && !skin_profile_
+        && !render_categories::enabled && resource.rigid_bone >= 0;
+    auto* const entry = live_rigid ? instance_lookup_.find(instances_, entity_id) : nullptr;
+    if (simple && ((shared_idle_group && skin_batch_active_ && idle_misses_.consume(entity_id, instances_.size()))
+            || (live_rigid ? !entry : !instances_.contains(entity_id)))) {
         if (skin_profile_) ++skin_work_.bindings;
         if (render_categories::enabled) ++skin_census_.no_instance_binds;
         auto& pending = skin_poses_[entity_id];
@@ -478,6 +503,31 @@ core::Result<void> GodotRenderer::Impl::bind_skin_pose(const sim::EntityId entit
             pending.idle_group = shared_idle_group;
         }
         return core::Result<void>::success();
+    }
+    // upload_mesh assigns rigid_bone only when every surface uses that one bone.
+    // Keep the full prepared pose for copies, attachments and replacement, but compare
+    // just the matrix that survives filter_skin_palette_changes for this instance.
+    if (entry && entry->second.asset_id == asset_id && entry->second.rigid_bone == resource.rigid_bone
+        && !entry->second.skeleton.is_valid() && !entry->second.shared_idle_skeleton) {
+        const auto bone = static_cast<std::size_t>(resource.rigid_bone);
+        auto* const rendering = RenderingServer::get_singleton();
+        if (rendering && resource.skin_used_bones.size() == prepared->palette.size()
+            && bone < resource.skin_used_bones.size() && resource.skin_used_bones[bone]) {
+            auto& instance = entry->second;
+            auto& pending = skin_poses_[entity_id];
+            const auto& previous = pending.active_palette();
+            using Bits = std::array<std::uint32_t, 16>;
+            const bool changed = pending.asset_id != asset_id || previous.size() != prepared->palette.size()
+                || std::bit_cast<Bits>(previous[bone]) != std::bit_cast<Bits>(prepared->palette[bone]);
+            pending.asset_id = asset_id;
+            pending.prepared = std::move(prepared);
+            const bool applied = !changed || apply_skin_pose(*rendering, instance, pending);
+            if (applied && changed && hull_batching::enabled) batch_mark(entity_id);
+            note_idle_unbound(instance, IdleDisturbance::other_bind);
+            note_idle_unposed(pending, IdleDisturbance::other_bind);
+            if (!applied) return failure(diagnostic_codes::invalid_skin_pose, "Godot skeleton palette binding failed");
+            return core::Result<void>::success();
+        }
     }
     auto result = bind_skin_pose_body(entity_id, asset_id, resource, std::move(prepared), shared_idle_group);
     track_idle_binding(entity_id, asset_id, resource, shared_idle_group, static_cast<bool>(result));
@@ -1144,6 +1194,7 @@ void GodotRenderer::Impl::set_instance_visible(const sim::EntityId entity, const
     RenderingServer* rendering = RenderingServer::get_singleton();
     const auto instance = instances_.find(entity);
     if (!rendering || instance == instances_.end() || instance->second.visible == visible) return;
+    if (visible && instance->second.reserved_proxy) presence_.activate(instance->second.placement);
     apply_visibility(*rendering, instance->second, visible);
     batch_mark(entity);
 }
@@ -1479,6 +1530,11 @@ void GodotRenderer::Impl::update_diagnostic_instances(RenderingServer& rendering
 }
 
 void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snapshot) {
+    using SubmitClock = std::chrono::steady_clock;
+    submit_timings_ = {};
+    const auto elapsed = [](const SubmitClock::time_point start) {
+        return std::chrono::duration<double, std::milli>(SubmitClock::now() - start).count();
+    };
     if (!snapshot) {
         submission_evidence_.clear();
         order_.invalidate();
@@ -1505,21 +1561,23 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
     // This is the project-owned submission dependency. It combines with
     // material priority below; Godot remains responsible for the final
     // depth and blend ordering within each class.
-    const bool reordered = order_.plan(instances, upload_generation_, [this](const sim::AssetId asset) {
-        const auto resource = resources_.find(asset);
-        return resource == resources_.end() ? std::nullopt : std::optional<RenderPass>(resource->second.pass);
-    }, work_);
+    const auto planning_start = measure_submit_ ? SubmitClock::now() : SubmitClock::time_point{};
+    const bool reordered = order_.plan(instances, upload_generation_,
+        [this](const sim::AssetId asset) -> detail::SubmissionBinding<Resource> {
+            const auto found = resources_.find(asset);
+            if (found == resources_.end()) return {};
+            Resource& resource = found->second;
+            return {resource.mesh.is_valid() ? &resource : nullptr, resource.pass};
+        }, work_);
+    if (measure_submit_) submit_timings_.planning_ms = elapsed(planning_start);
     const std::span<const detail::PlannedPiece> pieces = order_.pieces();
     if (reordered) {
         submission_evidence_.clear();
         submission_evidence_.reserve(pieces.size());
-        order_resources_.assign(pieces.size(), nullptr);
         for (std::size_t index = 0; index < pieces.size(); ++index) {
             if (!pieces[index].uploaded) continue;
+            if (!order_.drawable(pieces[index])) continue;
             const sim::RenderInstance& source = instances[pieces[index].source];
-            auto& resource = resources_.at(source.asset_id);
-            if (!resource.mesh.is_valid()) continue;
-            order_resources_[index] = &resource;
             submission_evidence_.push_back({source.entity_id, source.asset_id, pieces[index].pass});
         }
     }
@@ -1528,15 +1586,16 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
     // piece and a new light.
     const bool billboard_light_changed = billboard_generation_ != billboard_applied_generation_;
     billboard_applied_generation_ = billboard_generation_;
-    detail::SubmissionPresence presence(++submit_serial_);
+    presence_.begin(++submit_serial_);
     missing_waits_.begin();
     const auto category_frame = render_categories::enabled
         ? static_cast<std::uint64_t>(Engine::get_singleton()->get_process_frames()) : 0;
+    const auto instances_start = measure_submit_ ? SubmitClock::now() : SubmitClock::time_point{};
     for (std::size_t index = 0; index < pieces.size(); ++index) {
         const sim::RenderInstance& source = instances[pieces[index].source];
-        Resource* const resource = order_resources_[index];
-        auto instance = instances_.find(source.entity_id);
-        const std::optional<sim::AssetId> current_asset = instance == instances_.end()
+        Resource* const resource = order_.drawable(pieces[index]);
+        auto* instance = instance_lookup_.find(instances_, source.entity_id);
+        const std::optional<sim::AssetId> current_asset = instance == nullptr
             ? std::nullopt
             : std::optional<sim::AssetId>(instance->second.asset_id);
         const std::optional<sim::AssetId> requested_asset = resource == nullptr
@@ -1551,8 +1610,8 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
                         + std::to_string(source.asset_id));
             }
             if (transition == detail::InstanceTransition::remove) {
-                presence.remove(instance->second.placement);
-                static_cast<void>(remove_instance(rendering, instance));
+                presence_.remove(instance->second.placement);
+                static_cast<void>(remove_instance(rendering, instances_.find(source.entity_id)));
             }
             continue;
         }
@@ -1564,9 +1623,12 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
                 rendering->instance_geometry_set_cast_shadows_setting(
                     rid, RenderingServer::SHADOW_CASTING_SETTING_OFF);
             }
-            instance = instances_.emplace(
+            const auto buckets = instances_.bucket_count();
+            const auto created = instances_.emplace(
                 source.entity_id, Instance{.asset_id = source.asset_id, .rid = rid,
                     .skeleton = {}, .shared_idle_skeleton = {}, .object_transform = {}, .placement = {}, .diagnostic_cast_rid = {}}).first;
+            presence_.inserted(instances_, created, buckets);
+            instance = instance_lookup_.remember(created);
             instance->second.created_casts = !non_casting_.contains(source.asset_id);
             if (render_categories::enabled) {
                 const auto role = category_roles_.find(source.entity_id);
@@ -1599,12 +1661,13 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
             instance->second.rigid_bone = -1;
             instance->second.bone_transform = Transform3D();
             const auto pending = skin_poses_.find(source.entity_id);
+            // A replacement no longer has the reservation's projectile recipe.
             bind_instance_skin(*rendering, instance->second, *resource,
                 pending == skin_poses_.end() ? nullptr : &pending->second, render_categories::enabled ? &skin_census_ : nullptr,
-                skeleton_free_piece(source.asset_id, *resource));
+                !instance->second.reserved_proxy && skeleton_free_piece(source.asset_id, *resource));
             batch_mark(source.entity_id);
         }
-        presence.retain(instance->second.placement);
+        presence_.retain(instance->second.placement);
         if (instance->second.reserved_proxy && !instance->second.visible) {
             apply_visibility(*rendering, instance->second, true);
             batch_mark(source.entity_id);
@@ -1620,7 +1683,12 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
             instance->second.object_transform = transform_from(adapt_instance(source).column_major);
             // A batched piece's hidden instance is resynced when it leaves its group.
             if (instance->second.batch_group) batch_write_transform(source.entity_id, instance->second);
-            else rendering->instance_set_transform(instance->second.rid, world_transform(instance->second));
+            else if (fine_submit_) {
+                const auto transform = world_transform(instance->second);
+                const auto transform_start = SubmitClock::now();
+                rendering->instance_set_transform(instance->second.rid, transform);
+                submit_timings_.transform_calls_ms += elapsed(transform_start);
+            } else rendering->instance_set_transform(instance->second.rid, world_transform(instance->second));
             ++work_.transforms_sent;
         }
         if (!resource->billboard_modes.empty() && (moved || billboard_light_changed)) {
@@ -1642,10 +1710,13 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
         }
         if (translation_) update_translation(*rendering, source.entity_id, instance->second, *resource);
     }
+    if (measure_submit_) submit_timings_.instances_ms = elapsed(instances_start);
+    const auto tail_start = measure_submit_ ? SubmitClock::now() : SubmitClock::time_point{};
     missing_waits_.end();
     // Every live instance this snapshot carried is stamped; only when some
     // were not does the scan for the ones that left run.
-    presence.sweep(instances_, [&](const InstanceMap::iterator current) {
+    const bool indexed = presence_.indexed();
+    presence_.sweep(instances_, [&](const InstanceMap::iterator current) {
         if (current->second.reserved_proxy) {
             if (current->second.visible) {
                 apply_visibility(*rendering, current->second, false);
@@ -1656,8 +1727,15 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
         }
         return remove_instance(rendering, current);
     }, work_);
+    if (measure_submit_) {
+        submit_timings_.sweep_ms = elapsed(tail_start);
+        submit_timings_.index_rebuilt = !indexed && presence_.indexed();
+    }
+    const auto batch_start = measure_submit_ ? SubmitClock::now() : SubmitClock::time_point{};
     if (hull_batching::enabled) batch_update(*rendering);
+    if (measure_submit_) submit_timings_.batch_ms = elapsed(batch_start);
     if (render_categories::ablation != "off") update_diagnostic_instances(*rendering);
+    const auto fog_start = measure_submit_ ? SubmitClock::now() : SubmitClock::time_point{};
     if (fog_) {
         // Only the immutable grid set is kept (for a team switch without a
         // new snapshot); camera, transform and tick changes with identical
@@ -1665,6 +1743,10 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
         fog_->grids = snapshot->fog_grids();
         fog_->submitted_tick = snapshot->completed_tick();
         apply_fog();
+    }
+    if (measure_submit_) {
+        submit_timings_.fog_ms = elapsed(fog_start);
+        submit_timings_.tail_ms = elapsed(tail_start);
     }
     // The shared_ptr dies here. The backend never stores a mutable simulation
     // object or a snapshot beyond this submission boundary.
@@ -1694,7 +1776,10 @@ GodotRenderer::Impl::InstanceMap::iterator GodotRenderer::Impl::remove_instance(
         render_churn::record(render_churn::owner(instance->second.category_role, true), render_churn::Event::freed);
         release_instance_skeleton(rendering, instance->second);
     }
-    return instances_.erase(instance);
+    // An erase followed by an insertion could preserve size while replacing a missed ID.
+    idle_misses_.clear();
+    presence_.erase(instance->second.placement);
+    return instance_lookup_.erase(instances_, instance);
 }
 
 [[nodiscard]] bool GodotRenderer::Impl::apply_skin_pose(
@@ -1825,7 +1910,7 @@ void GodotRenderer::Impl::bind_instance_skin(
     SkinWriteCensus* census,
     const bool without_skeleton) {
     if (!resource.skinned || resource.bone_count == 0) return;
-    if (without_skeleton && resource.rigid_bone >= 0 && !instance.reserved_proxy) {
+    if (without_skeleton && resource.rigid_bone >= 0) {
         // No engine skeleton: the one bone folds into the instance transform. Unposed, the bone is at rest.
         instance.rigid_bone = resource.rigid_bone;
         instance.bone_transform = Transform3D();

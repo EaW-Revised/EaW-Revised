@@ -294,8 +294,16 @@ struct EconomyRules {
     std::vector<IncomeProfile> income;         // strictly increasing source type
     std::vector<PreventionProfile> prevention; // strictly increasing type
     std::vector<FootprintProfile> footprints;  // strictly increasing type: every unit and map object type
+    // SSU-13: a unit type's placement box before Scale_Factor, what a Spawn_Unit search tests for the object it places
+    // (a type without one searches with its footprint box). Strictly increasing type.
+    std::vector<std::pair<TypeId, PlacementBox>> model_boxes;
     std::vector<HeroDeployment> heroes; // WHE-49: strictly increasing purchase type
     std::vector<std::pair<TypeId, std::uint32_t>> campaign_population; // WGT-19/28; no ship menu needed
+    // TL-20: each faction's Space_Tactical_Unit_Cap, sorted by faction: the cap an obeying script reinforcement of a side
+    // without an account waits on. Bound from the faction data like campaign_population, never recorded.
+    std::vector<std::pair<FactionId, std::uint32_t>> faction_space_caps;
+    // TL-22: each faction's Space_Retreat_Flight_Move_Increment, sorted by faction: how far its departing unit flies a frame.
+    std::vector<std::pair<FactionId, math::Fixed>> faction_flight_steps;
     std::vector<FactionId> campaign_playable_factions; // WGT-116: includes background allies without a command seat
     TypeFlags disabled_types;                 // RG-04: indexed flags, sorted IDs for validation
     std::uint32_t max_queue{5};                // PU-14: human queue limit; 0 denies human purchases
@@ -325,6 +333,7 @@ struct EconomyRules {
     [[nodiscard]] const PadSaleProfile* pad_sale(TypeId type) const noexcept;
     [[nodiscard]] const PreventionProfile* prevention_of(TypeId type) const noexcept;
     [[nodiscard]] const FootprintProfile* footprint_of(TypeId type) const noexcept;
+    [[nodiscard]] const PlacementBox* model_box_of(TypeId type) const noexcept;
     [[nodiscard]] const HeroDeployment* hero(TypeId purchase) const noexcept {
         const auto found = std::lower_bound(heroes.begin(), heroes.end(), purchase,
             [](const HeroDeployment& entry, const TypeId type) { return entry.purchase < type; });
@@ -445,6 +454,34 @@ template <typename Counts>
     return true;
 }
 
+// WPR-22 removes the previous object, reopening its current-count limit.
+// Check the held replacement itself in either staged ledgers or published
+// economy views. A WPR-63 menu link alone does not replace an object.
+[[nodiscard]] bool redundant_land_research(const EconomyRules& economy, const auto& ledgers,
+    const TypeId type, const PlayerId issuer, const PlayerId producer, const auto& allied) {
+    const auto* profile = economy.upgrade(type);
+    if (!profile) return false;
+    const auto* wanted = profile->income_modifiers.size() == 1 ? &profile->income_modifiers.front() : nullptr;
+    if (wanted && !wanted->all_allies && producer != issuer) return true;
+    for (const auto& account : ledgers) {
+        if (!allied(issuer, account.player)) continue;
+        for (const auto& held : account.completed) {
+            const auto* active = economy.upgrade(held.type);
+            if (!active) continue;
+            if (active->removes_previous == type) return true;
+            if (!wanted) continue;
+            // WBP-44 also covers an equivalent yield under a different name.
+            for (const auto& effect : active->income_modifiers) {
+                if (!effect.all_allies && (wanted->all_allies || issuer != account.player)) continue;
+                if (effect.target_source == wanted->target_source && !effect.reverse
+                    && effect.stacking_category == wanted->stacking_category
+                    && effect.percentage >= wanted->percentage) return true;
+            }
+        }
+    }
+    return false;
+}
+
 // PU-15: queues `option` at `station` for `player` at `frame` and pays its price. Returns the
 // reason it was refused (queue full for a human, too few credits), or none.
 [[nodiscard]] RejectReason queue_build(PlayerEconomy& state, const EconomyPlayer& player, const EconomyRules& rules,
@@ -531,9 +568,26 @@ struct ArrivalState {
     friend constexpr bool operator==(const ArrivalState&, const ArrivalState&) noexcept = default;
 };
 
+// TL-22: a unit a script sent away flies straight on for this many frames, then leaves the battle.
+inline constexpr std::uint32_t departure_frames = 90;
+// The flight step of a faction that does not author one (WR-62).
+inline constexpr math::Fixed default_flight_step = math::Fixed::from_raw(250 * math::Fixed::scale);
+
+struct DepartureState {
+    std::uint32_t frames_left{};
+    bool keep_link{};
+    friend constexpr bool operator==(const DepartureState&, const DepartureState&) noexcept = default;
+};
+
 // The arrival frame from which the arriving unit's model shows and it can be seen (WR-37, OA-06).
 [[nodiscard]] constexpr std::uint32_t arrival_shown_frame(const ArrivalState& state) noexcept {
     return state.opening ? opening_arrival_visible_frame : arrival_visible_frame;
+}
+
+// PU-37, OA-06: a hit is dropped while the arriving unit is still hidden, i.e. before its shown frame
+// (35 for a reinforcement, 30 for the battle-opening arrival), so a unit that can be targeted can be hurt.
+[[nodiscard]] constexpr bool arrival_hides_hits(const ArrivalState& state) noexcept {
+    return state.frame < arrival_shown_frame(state);
 }
 
 // PU-35: the distance an arriving unit still flies after arrival frame `frame` (0 to 149); the

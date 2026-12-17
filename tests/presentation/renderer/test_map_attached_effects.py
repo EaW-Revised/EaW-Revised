@@ -1,5 +1,6 @@
 """Synthetic CPU and optional graphical contracts for land MapMode attachments."""
 
+import hashlib
 import json
 import os
 import pathlib
@@ -374,7 +375,7 @@ class IdleOwnerGraphicalContract(unittest.TestCase):
             plan = first["map_attached_effects"]
             self.assertEqual(plan["effect_animation"], "idle")
             self.assertEqual(plan["mesh_pose"], "bind")
-            self.assertEqual(plan["policy"], "respawn")
+            self.assertEqual(plan["policy"], "reset")
             self.assertEqual(plan["max_draining"], 1)
             self.assertEqual(plan["animation_failure"], "")
             # Two admitted records of 128 plus one drain each fill 512 exactly.
@@ -389,6 +390,7 @@ class IdleOwnerGraphicalContract(unittest.TestCase):
                              ["idle_clip", "none", "none", "none", "none", "idle_clip"])
             for index in (0, 5):
                 owner = records[index]["owner"]
+                self.assertEqual(owner["policy"], plan["policy"])
                 self.assertEqual(owner["clip_status"], "bound")
                 self.assertEqual(owner["idle_animation"],
                                  "data/art/models/eawr_attached_host_idle_00.ala")
@@ -403,8 +405,8 @@ class IdleOwnerGraphicalContract(unittest.TestCase):
                 self.assertEqual(len(releases), 1)
                 self.assertTrue(18 < releases[0] < 60, releases)
                 self.assertEqual((owner["generations"], owner["detaches"], owner["drains_released"],
-                                  owner["drains_cut_short"]), (2, 1, 1, 0))
-                self.assertLessEqual(owner["peak_live_instances"], 2)
+                                  owner["drains_cut_short"], owner["drains_reset"]), (2, 1, 1, 0, 0))
+                self.assertEqual(owner["peak_live_instances"], 1)
                 self.assertTrue(owner["released"])
                 self.assertEqual(records[index]["runtime_status"], "drawn")
                 self.assertGreater(records[index]["changed_pixels"], 0)
@@ -419,6 +421,97 @@ class IdleOwnerGraphicalContract(unittest.TestCase):
             self.assertEqual(particles["live_rids_after_release"], 0)
             self.assertEqual(particles["live_resources_after_release"], 0)
             self.assertEqual(first["evidence"]["capture_sha256"], repeat["evidence"]["capture_sha256"])
+
+    def test_idle_owner_resets_pending_drain_on_return(self):
+        # Frame 6 hides samples 18-20. Capture at 29, after the new generation
+        # emits but before the old 0.5 s particles would all have expired.
+        with tempfile.TemporaryDirectory(prefix="eawr-map-idle-reset-") as temporary:
+            directory = pathlib.Path(temporary)
+            root = fixture.write_fixture_root(directory, idle=True, idle_hidden_frames=(6,))
+            capture = directory / "reset.png"
+            result = self.run_passing(root, directory / "reset.json", *IDLE,
+                                      "--eawr-map-effect-animation", "idle",
+                                      "--eawr-map-particle-frames", "30", "--eawr-capture", str(capture))
+            plan = result["map_attached_effects"]
+            self.assertEqual(plan["policy"], "reset")
+            for index in (0, 5):
+                record = plan["records"][index]
+                owner = record["owner"]
+                self.assertEqual(owner["policy"], plan["policy"])
+                self.assertEqual(owner["samples"], 30)
+                self.assertEqual((owner["generations"], owner["detaches"], owner["drains_released"],
+                                  owner["drains_cut_short"], owner["drains_reset"]), (2, 1, 0, 0, 1))
+                self.assertEqual(owner["events"], [
+                    {"sample": 0, "visible": True, "spawned_generation": 0, "detached": None,
+                     "drains_released": 0, "drains_cut_short": 0, "drains_reset": 0, "live_instances": 1},
+                    {"sample": 18, "visible": False, "spawned_generation": None, "detached": "draining",
+                     "drains_released": 0, "drains_cut_short": 0, "drains_reset": 0, "live_instances": 1},
+                    {"sample": 21, "visible": True, "spawned_generation": 1, "detached": None,
+                     "drains_released": 0, "drains_cut_short": 0, "drains_reset": 1, "live_instances": 1},
+                ])
+                self.assertEqual(owner["peak_live_instances"], 1)
+                self.assertTrue(owner["released"])
+                self.assertEqual(record["runtime_status"], "drawn")
+                self.assertGreater(record["changed_pixels"], 0)
+            particles = result["map_particles"]
+            self.assertEqual(particles["advanced_frames"], 30)
+            self.assertTrue(particles["evidence_verified"])
+            self.assertEqual(particles["changed_pixels_outside_bounds"], 0)
+            self.assertGreater(particles["live_resources_at_capture"], 0)
+            self.assertEqual(particles["live_rids_after_release"], 0)
+            self.assertEqual(particles["live_resources_after_release"], 0)
+            self.assertEqual(hashlib.sha256(capture.read_bytes()).hexdigest(), result["evidence"]["capture_sha256"])
+
+    def test_idle_owner_drains_on_hide_with_leave_particles_clear(self):
+        # BP-48. Frame 6 tests reset on return. Hide again on frame 9 so the
+        # same launch captures only residual particles at sample 29.
+        with tempfile.TemporaryDirectory(prefix="eawr-map-idle-hide-") as temporary:
+            directory = pathlib.Path(temporary)
+            root = fixture.write_fixture_root(directory, idle=True, idle_hidden_frames=(6, 9),
+                                              leave_particles=False)
+            # A missing system flag defaults to true and would mask the bug.
+            for index in (0, 5):
+                model = root / "GameData/Data/Art/Models" / f"{fixture.PROXIES[index][0]}.alo"
+                system = dict(fixture._top_chunks(model.read_bytes()))[0x900]
+                self.assertEqual([raw[8:] for kind, raw in fixture._top_chunks(system[8:]) if kind == 2],
+                                 [b"\x00"])
+            capture = directory / "hide.png"
+            result = self.run_passing(root, directory / "hide.json", *IDLE,
+                                      "--eawr-map-effect-animation", "idle",
+                                      "--eawr-map-particle-frames", "30", "--eawr-capture", str(capture))
+            plan = result["map_attached_effects"]
+            self.assertEqual(plan["policy"], "reset")
+            for index in (0, 5):
+                record = plan["records"][index]
+                owner = record["owner"]
+                self.assertEqual(owner["policy"], plan["policy"])
+                self.assertEqual(owner["samples"], 30)
+                self.assertEqual(self.owner_summary(owner),
+                                 ([0, 21], [(18, "draining"), (27, "draining")], []))
+                self.assertEqual([(event["sample"], event["visible"], event["spawned_generation"],
+                                   event["drains_reset"], event["live_instances"]) for event in owner["events"]],
+                                 [(0, True, 0, 0, 1), (18, False, None, 0, 1),
+                                  (21, True, 1, 1, 1), (27, False, None, 0, 1)])
+                self.assertEqual((owner["generations"], owner["detaches"], owner["drains_released"],
+                                  owner["drains_cut_short"], owner["drains_reset"]), (2, 2, 0, 0, 1))
+                self.assertEqual(owner["peak_live_instances"], 1)
+                self.assertTrue(owner["released"])
+                self.assertEqual(record["runtime_status"], "drawn")
+                self.assertGreater(record["changed_pixels"], 0)
+            particles = result["map_particles"]
+            self.assertEqual(particles["advanced_frames"], 30)
+            self.assertEqual(len(particles["placements"]), 2)
+            for placement in particles["placements"]:
+                # Spawn at 21, then five visible steps at 40/s before hide:
+                # 1 + floor(5 * 40 / 30). None expire in 8/30 s (life 0.5 s).
+                self.assertEqual(placement["particles"], 7)
+                self.assertGreater(placement["emitters"][0]["maximum_alpha"], 0)
+            self.assertTrue(particles["evidence_verified"])
+            self.assertEqual(particles["changed_pixels_outside_bounds"], 0)
+            self.assertGreater(particles["live_resources_at_capture"], 0)
+            self.assertEqual(particles["live_rids_after_release"], 0)
+            self.assertEqual(particles["live_resources_after_release"], 0)
+            self.assertEqual(hashlib.sha256(capture.read_bytes()).hexdigest(), result["evidence"]["capture_sha256"])
 
     def test_owner_hidden_at_first_sample_still_advances(self):
         # Clip frames 0-2 hidden: samples 0-8 have nothing live, so only the
@@ -436,7 +529,7 @@ class IdleOwnerGraphicalContract(unittest.TestCase):
                 self.assertEqual(record["owner"]["events"][0],
                                  {"sample": 0, "visible": False, "spawned_generation": None,
                                   "detached": None, "drains_released": 0, "drains_cut_short": 0,
-                                  "live_instances": 0})
+                                  "drains_reset": 0, "live_instances": 0})
                 self.assertEqual(record["runtime_status"], "drawn")
             self.assertEqual(result["map_particles"]["live_resources_after_release"], 0)
 

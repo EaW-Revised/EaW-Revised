@@ -398,6 +398,27 @@ void installed(bool domains_only = false, bool slots_only = false, std::string_v
                 if (!plan) throw std::runtime_error(name + ": " + eawr::core::format_diagnostic(plan.error()));
                 auto services = cp::prepare_live_campaign_services(filesystem, catalog.catalog, data, types, plan.value(), "Normal_Default");
                 if (!services) throw std::runtime_error(name + ": " + eawr::core::format_diagnostic(services.error()));
+                {
+                    // GOL-16: a script can ask for a team by a name that only a required module writes, or that it builds at
+                    // run time, so every team that can be created is a creation input, named by the campaign or not.
+                    std::set<std::string> bound, malformed;
+                    for (const auto& row : services.value().stock_starting_forces->bindings) bound.insert(row.original_type);
+                    for (const auto& issue : types.issues)
+                        if (issue.kind == eawr::data::galactic::IssueKind::bad_value) malformed.insert(issue.owner);
+                    std::string missing;
+                    for (const auto& option : options.types) {
+                        const auto* type = types.find(option.original_type);
+                        if (!type || !std::any_of(type->behavior.begin(), type->behavior.end(), [](const auto& token) {
+                                return token == "DUMMY_GROUND_COMPANY" || token == "DUMMY_SPACE_FIGHTER_SQUADRON"; })) continue;
+                        // A company whose transport is no transport is never built (stock's Luke_Team).
+                        if (const auto* transport = types.find(type->company_transport); !type->company_transport.empty()
+                            && (!transport || std::find(transport->behavior.begin(), transport->behavior.end(), "TRANSPORT")
+                                == transport->behavior.end())) continue;
+                        if (cp::campaign_type_creatable(types, type->name) && !malformed.contains(type->name)
+                            && !bound.contains(option.original_type)) missing += ' ' + option.original_type;
+                    }
+                    expect(missing.empty(), "every creatable team is a creation input:" + missing);
+                }
                 auto created = cp::CampaignRoot::create(plan.value(), services.value());
                 if (!created) throw std::runtime_error(name + ": " + eawr::core::format_diagnostic(created.error()));
                 const auto stock_notes = created.value().load_notes();
@@ -3231,10 +3252,14 @@ end
         "older no-AI save restores through its original empty-story path");
     std::cerr << "story-only fixture: legacy restored; checking optional factory fallback\n";
     {
-        auto without_fog = data;
-        std::erase_if(without_fog.constants, [](const auto& row) { return row.tag == "AIUsesFogOfWarGalactic"; });
-        expect(!without_fog.constant("AIUsesFogOfWarGalactic"), "the legacy fallback fixture removes the optional runtime input");
-        auto old_without_factory = eawr::platform::PreparedLiveCampaign::from_plan(fs, catalog.catalog, without_fog, types,
+        // An omitted constant keeps the code default (WGC-02), so the factory is made to fail with a value the policy
+        // reader cannot read. The XML loader skips such placeholders; only data built here carries one.
+        auto bad_fog = data;
+        for (auto& row : bad_fog.constants)
+            if (row.tag == "AIUsesFogOfWarGalactic") row.text = "TBD";
+        expect(bad_fog.constant("AIUsesFogOfWarGalactic") && bad_fog.constant("AIUsesFogOfWarGalactic")->text == "TBD",
+            "the legacy fallback fixture breaks the optional runtime input");
+        auto old_without_factory = eawr::platform::PreparedLiveCampaign::from_plan(fs, catalog.catalog, bad_fog, types,
             plan.value(), "Normal_Default", true, {300, 1, 3, 3, 300, 1}, false, old_save);
         if (!old_without_factory) throw std::runtime_error(eawr::core::format_diagnostic(old_without_factory.error()));
         expect(eawr::platform::AgreedCampaignAccess::session(*old_without_factory.value()).state_sha256() == old_game.state_sha256(),
@@ -3244,7 +3269,7 @@ end
                 return note.find("story-only future restore unavailable") != std::string::npos;
             }), "legacy fallback reports the unavailable future story factory");
         old_without_factory.value().reset();
-        auto fresh_without_factory = eawr::platform::PreparedLiveCampaign::from_plan(fs, catalog.catalog, without_fog, types,
+        auto fresh_without_factory = eawr::platform::PreparedLiveCampaign::from_plan(fs, catalog.catalog, bad_fog, types,
             plan.value(), "Normal_Default", true, {300, 1, 3, 3, 300, 1}, false);
         // The no-AI campaign started before story scripts were hosted for it: AI-only data it never needed must not refuse
         // it now. It starts as before (no story owner, no AI) and says that its story scripts are not started.

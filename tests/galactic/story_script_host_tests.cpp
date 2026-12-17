@@ -13,6 +13,7 @@
 #include "../../src/script/foc/galactic_ai_world.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <filesystem>
 #include <fstream>
@@ -20,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1136,6 +1138,20 @@ void random_streams(const std::filesystem::path& root) {
     expect(probe("free", "GameRandom.Free_Random(500, 750)").first == base.first,
         "RGC-195 the free stream is separate: a free draw leaves the game stream where it was");
     expect(probe("free_none", "GameRandom.Free_Random()").first != base.first, "RGC-195 the no-argument form draws from the game stream");
+    expect(probe("float", "GameRandom.Get_Float()").first != base.first, "L-54 Get_Float takes a draw of the game stream");
+    expect(probe("float_equal", "GameRandom.Get_Float(2, 2)").first == base.first, "L-54 Get_Float with equal bounds draws nothing");
+    auto floats = run_scripted(root, "floats", R"LUA(
+function main()
+    Inside = true
+    for i = 1, 60 do
+        local unit, one, two = GameRandom.Get_Float(), GameRandom.Get_Float(4), GameRandom.Get_Float(3, 2)
+        if unit < 0 or unit > 1 or one < 0 or one > 4 or two < 2 or two > 3 then Inside = false end
+    end
+    Equal = GameRandom.Get_Float(5, 5) == 5
+end
+)LUA");
+    expect(count_code(floats.first, auth::codes::script_error) == 0 && flag_global(floats, "Inside") && flag_global(floats, "Equal"),
+        "L-54 Get_Float answers inside [0, 1], [0, n] and [a, b]");
 
     auto range = run_scripted(root, "range", R"LUA(
 function main()
@@ -1539,6 +1555,7 @@ function SameList(a, b)
 end
 function main()
     local copper = Find_Player("Copper")
+    TypeValid = Find_Object_Type("Hero_Probe").Is_Valid()
     local by_type = Find_All_Objects_Of_Type("hero_probe")
     local mask = Find_All_Objects_Of_Type(Find_Player("Indigo"), "Structure | Frigate")
     ByType = Owners(by_type)
@@ -1557,6 +1574,7 @@ function main()
     LoadedByType = Owners(again)
 end
 )LUA", false, 4242, executor, players, [&] { return published; });
+    expect(flag_global(run, "TypeValid"), "an object type wrapper answers Is_Valid, so the stock SpawnList spawns it");
     expect(run.first.diagnostics.empty(), "Find_All_Objects_Of_Type runs in a story script without a fault");
     expect(owners(run, "ByType") == "IC" && owners(run, "ByHandle") == "IC",
         "by original type, by name or handle: the live actors (identities 40 and 42; the dead and removal-pending ones left out)");
@@ -1644,7 +1662,7 @@ end
             && integer_global(run, "OtherCredits") == 900 && integer_global(run, "OtherTech") == 4,
             "Get_Credits and Get_Tech_Level answer the published economy of each player, case " + std::to_string(workers));
         const auto first = effect_lines(run.first);
-        expect(first == (std::vector<std::string>{"SET_TECH_LEVEL|1|Copper|3|", "LOCK_UNIT|1|Hero_Probe||", "BUILDABLE_UNIT|1|Hero_Probe||"}),
+        expect(first == (std::vector<std::string>{"SET_TECH_LEVEL|1|Copper|3|", "LOCK_TECH|1|Hero_Probe||", "UNLOCK_TECH|1|Hero_Probe||"}),
             "the three effects stage the story reward of their name, in script order, for the calling player");
         const auto saved = take(run.scripts.save());
         auto restored = take(cpn::create_galactic_story_scheduler(*run.content, story_config(4242), false, players, reader));
@@ -1696,6 +1714,55 @@ function main() Credits = Find_Player("Copper").Get_Credits() end
 }
 // WST-125..127: Type.Is_Build_Locked / Is_Obsolete / Is_Affiliated_With answer the published production setup (the player's build lists and the
 // type's authored initial lock and affiliation) and agree on every worker count.
+// GA-23: the next star base a planet can build, as a type object.
+void next_starbase_type(const std::filesystem::path& root) {
+    namespace gc = eawr::sim::galactic;
+    gc::SyntheticGalaxyOptions shape; shape.players = 2; shape.planets = 4;
+    auto world = take(gc::GalacticSession::create(gc::synthetic_galaxy(shape)));
+    const auto base = world.snapshot();
+    gc::ProductionSetup production;
+    const auto planet = [&](std::size_t index, gc::PlayerId owner, gc::TypeId starbase, std::int64_t level, std::int64_t maximum) {
+        gc::PlanetProduction row;
+        row.planet = base->planets()[index].id;
+        row.target_owner = owner;
+        row.starbase_owner = starbase ? owner : 0;
+        row.starbase_type = starbase;
+        row.space_level = level;
+        row.maximum_space_level = maximum;
+        production.planets.push_back(std::move(row));
+    };
+    planet(0, 1, 0, 0, 3);   // no star base: the faction's first one
+    planet(1, 2, 80, 1, 3);  // level 1: the next of its chain
+    planet(2, 2, 80, 1, 1);  // at the planet's maximum
+    planet(3, 2, 80, 1, 3);  // a star base is being built
+    gc::ProductionEntry queued{};
+    queued.type = 81;
+    production.planets.back().queues[0].push_back(queued);
+    gc::NativeSnapshotChanges changes;
+    changes.production = production;
+    const auto published = gc::GalacticSnapshot::native_view(base, std::move(changes));
+    cpn::GalacticStoryPlayers players{};
+    players.factions = {"Rebel", "Empire"};
+    players.players = {{1, "Rebel", "Normal"}, {2, "Empire", "Normal"}};
+    players.types = {{"Rebel_Star_Base_1", 70}, {"Empire_Star_Base_1", 80}, {"Empire_Star_Base_2", 81}};
+    players.starbases = {{70, {0, 1}}, {80, {81, 1}}, {81, {0, 2}}};
+    players.first_starbases = {{"REBEL", 70}, {"EMPIRE", 80}};
+    const char* names[] = {"First", "Upgrade", "Full", "Busy"};
+    for (std::size_t index = 0; index < 4; ++index) players.planets.emplace_back(names[index], base->planets()[index].id);
+    auto run = run_scripted(root, "next_base", R"LUA(
+function main()
+    local first = FindPlanet("First").Get_Next_Starbase_Type()
+    local upgrade = FindPlanet("Upgrade").Get_Next_Starbase_Type()
+    First = first.Get_Name() == "REBEL_STAR_BASE_1" -- RGC-30: type names read in upper case
+    Upgrade = upgrade.Get_Name() == "EMPIRE_STAR_BASE_2"
+    Full = FindPlanet("Full").Get_Next_Starbase_Type() == nil
+    Busy = FindPlanet("Busy").Get_Next_Starbase_Type() == nil
+end
+)LUA", false, 4242, eawr::sim::InlineExecutor{}, players, [&] { return published; });
+    expect(run.first.diagnostics.empty() && flag_global(run, "First") && flag_global(run, "Upgrade") && flag_global(run, "Full")
+        && flag_global(run, "Busy"), "GA-23 Get_Next_Starbase_Type answers the next buildable star base or nothing");
+}
+
 void type_lock_and_affiliation_reads(const std::filesystem::path& root) {
     namespace gc = eawr::sim::galactic;
     gc::SyntheticGalaxyOptions shape; shape.players = 2; shape.planets = 3;
@@ -1763,6 +1830,34 @@ end
     }
 }
 
+// WST-130: the two tutorial flags are accepted (the stock Underworld tutorial sets one in its first state) and reported as not
+// held; a missing or non-boolean flag is a script error naming the call.
+void tutorial_flags(const std::filesystem::path& root) {
+    cpn::GalacticStoryPlayers players{}; players.factions = {"Copper"}; players.players = {{1, "Copper", "Normal"}};
+    std::string reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto run = run_scripted(root, "tutorial_flags_" + std::to_string(workers), R"LUA(
+function main()
+    local player = Find_Player("Copper")
+    player.Set_Black_Market_Tutorial(true)
+    player.Set_Sabotage_Tutorial(false)
+    Missing = not pcall(function() player.Set_Black_Market_Tutorial() end)
+    NotBoolean = not pcall(function() player.Set_Sabotage_Tutorial("yes") end)
+    Continued = true
+    coroutine.yield(true)
+end
+)LUA", true, 4242, executor, players);
+        expect(flag_global(run, "Continued") && run.scripts.retired_instances().empty()
+            && count_code(run.first, auth::codes::unsupported_api) == 2 && run.first.load_notes.empty(),
+            "WST-130: Set_Black_Market_Tutorial and Set_Sabotage_Tutorial are accepted and the story script goes on");
+        expect(flag_global(run, "Missing") && flag_global(run, "NotBoolean"),
+            "WST-130: a missing or non-boolean tutorial flag is a script error");
+        const auto hash = take(run.scripts.state_hash());
+        if (workers == 1) reference = hash; else expect(hash == reference, "tutorial flag calls are equal on 1/2/4/8");
+    }
+}
+
 void planet_lookup(const std::filesystem::path& root) {
     cpn::GalacticStoryPlayers input{};
     input.planets = {{"Azure", 9}, {"aZure", 7}, {"Amber", 2}};
@@ -1794,6 +1889,9 @@ struct SpawnLog {
     bool null_creation{};
     bool ai_owner{true};
     bool missing_actor{};
+    unsigned move_polls{};     // polls a story movement block answers unfinished before it finishes
+    bool move_no_path{};       // Move_To answers a block finished at set-up with the no-path warning
+    bool invade_warning{};     // Invade answers the warning text
 };
 struct SpawnState final : auth::ImmediateEffectState {
     std::shared_ptr<SpawnLog> log;
@@ -1801,12 +1899,34 @@ struct SpawnState final : auth::ImmediateEffectState {
     std::unique_ptr<auth::ImmediateEffectState> clone() const override { return std::make_unique<SpawnState>(log); }
     eawr::core::Result<auth::ValueList> apply(std::string_view action, const auth::ValueList& args) override {
         std::string row(action);
-        for (const auto& value : args)
+        for (const auto& value : args) {
             if (const auto* handle = std::get_if<auth::Handle>(&value.data)) row += ":" + std::to_string(handle->kind) + "/" + std::to_string(handle->id);
+            if (const auto* table = std::get_if<std::vector<auth::Value>>(&value.data)) {
+                row += ":[";
+                for (const auto& item : *table)
+                    if (const auto* handle = std::get_if<auth::Handle>(&item.data)) row += std::to_string(handle->kind) + "/" + std::to_string(handle->id) + ",";
+                row += "]";
+            }
+        }
         log->actions.push_back(row);
         if (action == "galactic.spawn_unit") {
             if (log->null_creation) return eawr::core::Result<auth::ValueList>::success({});
             return eawr::core::Result<auth::ValueList>::success({auth::Value{std::vector<auth::Value>{auth::Value{auth::Handle{1, log->next++}}}}});
+        }
+        if (action == "galactic.story_move") {
+            const auto fleet = std::get<auth::Handle>(args.at(0).data).id;
+            if (log->move_no_path)
+                return eawr::core::Result<auth::ValueList>::success({auth::Value{auth::Handle{cpn::handle_story_movement, fleet, 0}},
+                    auth::Value::text("no_path"), auth::Value{auth::Handle{1, 9}}, auth::Value{auth::Handle{1, 9}}});
+            return eawr::core::Result<auth::ValueList>::success({auth::Value{auth::Handle{cpn::handle_story_movement, fleet, 9}}});
+        }
+        if (action == "galactic.story_move_poll") {
+            if (log->move_polls) { --log->move_polls; return eawr::core::Result<auth::ValueList>::success({auth::Value{false}}); }
+            return eawr::core::Result<auth::ValueList>::success({auth::Value{true}});
+        }
+        if (action == "galactic.story_invade") {
+            if (log->invade_warning) return eawr::core::Result<auth::ValueList>::success({auth::Value::text("Invade -- this fleet is not at a planet.")});
+            return eawr::core::Result<auth::ValueList>::success({});
         }
         if (action == "galactic.story_prevent_ai_usage") {
             if (log->missing_actor) return eawr::core::Result<auth::ValueList>::success({auth::Value{false}, auth::Value{std::string("actor")}});
@@ -1815,7 +1935,14 @@ struct SpawnState final : auth::ImmediateEffectState {
         }
         return eawr::core::Result<auth::ValueList>::success({});
     }
-    eawr::core::Result<auth::ValueList> query(std::string_view name, const auth::ValueList&) const override {
+    eawr::core::Result<auth::ValueList> query(std::string_view name, const auth::ValueList& args) const override {
+        if (name == "galactic.story_object_valid")
+            return eawr::core::Result<auth::ValueList>::success({auth::Value{std::get<auth::Handle>(args.at(0).data).id >= 500}});
+        if (name == "galactic.story_move_fleet")
+            return eawr::core::Result<auth::ValueList>::success({auth::Value{auth::Handle{1, std::get<auth::Handle>(args.at(0).data).id}}});
+        if (name == "galactic.story_object_planet")
+            return std::get<auth::Handle>(args.at(0).data).id < 500 ? eawr::core::Result<auth::ValueList>::success({})
+                : eawr::core::Result<auth::ValueList>::success({auth::Value{true}, auth::Value{auth::Handle{1, 9}}});
         if (name == "galactic.object_find_all")
             return eawr::core::Result<auth::ValueList>::success({auth::Value{std::vector<auth::Value>{auth::Value{auth::Handle{1, 42}}}}});
         if (name == "galactic.object_valid") return eawr::core::Result<auth::ValueList>::success({auth::Value{true}});
@@ -1953,6 +2080,50 @@ end
         "the object script ran to its end (diagnostics:" + seen + ")");
     expect(named == 1 && report.diagnostics.size() == 1,
         "an object script gets text from DumpCallStack and its ScriptError message is reported once (diagnostics:" + seen + ")");
+}
+
+// #10278: Attach_Particle_Effect takes a type name (or a type) and an optional bone; a bad call is reported and the script goes on.
+void object_particle_attach(const std::filesystem::path& root) {
+    const auto data = root / "particle_attach" / "loose";
+    std::filesystem::remove_all(root / "particle_attach");
+    write(data / "scripts" / "gameobject" / "marker.lua", R"LUA(
+function Base_Definitions() ServiceRate = 0 end
+function main()
+    Object.Attach_Particle_Effect("Display_Marker_1")
+    Object.Attach_Particle_Effect("DISPLAY_MARKER_1", "Root")
+    Object.Attach_Particle_Effect("Display_Marker_9")
+    Object.Attach_Particle_Effect()
+    Done = true
+    coroutine.yield(true)
+end
+)LUA");
+    eawr::vfs::MountSpec mount; mount.layer_id = "object-particle-attach"; mount.data_root = data;
+    const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+    const std::vector<std::pair<eawr::sim::galactic::TypeId, std::string>> types{{7, "Marker"}};
+    const auto content = take(cpn::GalacticObjectScripts::load(files, types));
+    auth::SessionConfig config; config.galactic_clock = true;
+    auto scripts = take(content->create_scheduler(config));
+    cpn::GalacticStoryPlayers players{};
+    players.unplaced_types = {{"DISPLAY_MARKER_1", 71}};
+    take(cpn::register_galactic_object_bindings(scripts, players));
+    eawr::sim::galactic::CensusObject object{}; object.id = 40; object.original_type = object.current_type = 7;
+    const eawr::sim::InlineExecutor executor;
+    take(content->reconcile(scripts, std::vector{object}, executor));
+    auto report = take(content->service(scripts, 1, executor));
+    const auto later = take(content->service(scripts, 2, executor));
+    report.diagnostics.insert(report.diagnostics.end(), later.diagnostics.begin(), later.diagnostics.end());
+    std::string seen;
+    int drawn = 0, refused = 0;
+    for (const auto& diagnostic : report.diagnostics) {
+        seen += " [" + diagnostic.code + ": " + diagnostic.message + "]";
+        if (diagnostic.code == std::string(auth::codes::unsupported_api)) ++drawn;
+        if (diagnostic.code == std::string(auth::codes::script_error)) ++refused;
+    }
+    const auto done = take(scripts.read_global((std::uint64_t{1} << 40) + 40, "Done"));
+    expect(done && std::get_if<bool>(&done->data) && *std::get_if<bool>(&done->data),
+        "the object script runs past Attach_Particle_Effect (diagnostics:" + seen + ")");
+    expect(drawn >= 1 && refused >= 1 && seen.find("unknown game object type Display_Marker_9") != std::string::npos,
+        "a known type is accepted; an unknown type and a missing parameter are reported (diagnostics:" + seen + ")");
 }
 
 void unplaced_type_identities() {
@@ -2140,7 +2311,7 @@ function main()
     Count = 0
     for _, object in pairs(Find_All_Objects_Of_Type(t)) do
         if TestValid(object) and object.Get_Planet_Location() == Planet()
-            and object.Get_Type() == t and object.Get_Owner() == Player() then Count = Count + 1 end
+            and object.Get_Type() == t and object.Get_Game_Scoring_Type() == t and object.Get_Owner() == Player() then Count = Count + 1 end
     end
     local result = Spawn_Unit(t, Planet(), Player())
     result[1].Prevent_AI_Usage(true)
@@ -2207,6 +2378,7 @@ void object_sale_bindings() {
     take(modules.add("Sale.lua", R"LUA(
 function main()
     local cost = Find_Object_Type('Hero_Probe').Get_Build_Cost()
+    Level = Find_Object_Type('Hero_Probe').Get_Tech_Level()
     Refund = cost / 3 + 1
     Player().Give_Money(Refund)
 end
@@ -2215,6 +2387,7 @@ Create_Thread('main')
     auto scripts = take(auth::ScriptScheduler::create(config, std::move(modules)));
     cpn::GalacticStoryPlayers players{}; players.types = {{"Hero_Probe", 70}};
     players.type_build_costs.emplace(70, take(eawr::sim::math::Fixed::from_integer(900)));
+    players.type_tech_levels.emplace(70, 3);
     take(cpn::register_galactic_object_bindings(scripts, players, std::make_shared<cpn::GalacticStoryLink>()));
     take(scripts.register_binding("Player", [](auth::BindingContext&, const auth::ValueList&) {
         return eawr::core::Result<auth::ValueList>::success({auth::Value{auth::Handle{2, 1}}});
@@ -2225,6 +2398,9 @@ Create_Thread('main')
     auth::ServiceOptions options; options.time_tick = 1;
     const auto report = take(scripts.service(eawr::sim::InlineExecutor{}, options));
     const auto refund = take(scripts.read_global(41, "Refund"));
+    const auto level = take(scripts.read_global(41, "Level"));
+    expect(level && std::get<eawr::script::numeric::LuaNumber>(level->data) == eawr::script::numeric::LuaNumber(3),
+        "Type.Get_Tech_Level answers the type's Tech_Level in an object script (GA-20)");
     expect(report.diagnostics.empty() && refund
         && std::get<eawr::script::numeric::LuaNumber>(refund->data) == eawr::script::numeric::LuaNumber(301)
         && log->actions.size() == 1 && log->actions.front().starts_with("galactic.give_money"),
@@ -2314,7 +2490,8 @@ cpn::GalacticStoryPlayers spawn_roster() {
 }
 
 Scripted run_spawn(const std::filesystem::path& root, const std::string& name, const std::string& body,
-    const std::shared_ptr<SpawnLog>& log, const eawr::sim::PartitionExecutor& executor = eawr::sim::InlineExecutor{}) {
+    const std::shared_ptr<SpawnLog>& log, const eawr::sim::PartitionExecutor& executor = eawr::sim::InlineExecutor{},
+    std::shared_ptr<const eawr::sim::galactic::GalacticSnapshot> world = {}) {
     const auto data = root / name / "loose";
     std::filesystem::remove_all(root / name);
     write(data / "scripts" / "story" / "Rand_Script.lua", body);
@@ -2322,7 +2499,8 @@ Scripted run_spawn(const std::filesystem::path& root, const std::string& name, c
     const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
     auto subs = std::vector<st::SubPlotDef>{sub("R.xml", "Rand_Script", {})};
     auto content = take(cpn::GalacticStoryScripts::load(files, subs));
-    auto scripts = take(cpn::create_galactic_story_scheduler(*content, story_config(4242), true, spawn_roster()));
+    auto scripts = take(cpn::create_galactic_story_scheduler(*content, story_config(4242), true, spawn_roster(),
+        world ? auth::GalacticSnapshotReader([world] { return world; }) : auth::GalacticSnapshotReader{}));
     if (log) take(scripts.set_immediate_effect_host(std::make_shared<SpawnHost>(log), 16));
     std::vector<std::string> notes;
     take(cpn::start_galactic_story_scripts(scripts, *content, notes));
@@ -2355,6 +2533,26 @@ end
     auto bad_name = run_spawn(root, "find_type_bad", "function main() Find_Object_Type(false) end", nullptr);
     expect(count_code(bad_name.first, auth::codes::invalid_request) == 1 && bad_name.scripts.instances().empty(),
         "Find_Object_Type with a non-string diagnoses and ends the script");
+
+    // GA-15: an object created earlier in the same step is valid at once; one nothing knows is not, with or without a batch.
+    {
+        namespace gc = eawr::sim::galactic;
+        gc::SyntheticGalaxyOptions shape; shape.players = 2; shape.planets = 2;
+        const auto galaxy = take(gc::GalacticSession::create(gc::synthetic_galaxy(shape))).snapshot();
+        auto valid_log = std::make_shared<SpawnLog>();
+        auto spawned = run_spawn(root, "valid_step", R"LUA(
+function main()
+    local unit = Spawn_Unit(Find_Object_Type("Hero_Probe"), FindPlanet("Planet_Probe"), Find_Player("Copper"))[1]
+    NewValid = unit.Is_Valid()
+    UnknownInvalid = not FindPlanet("Planet_Probe").Is_Valid()
+end
+)LUA", valid_log, eawr::sim::InlineExecutor{}, galaxy);
+        expect(spawned.first.diagnostics.empty() && flag_global(spawned, "NewValid") && flag_global(spawned, "UnknownInvalid"),
+            "GA-15 an object spawned earlier in the same step is valid, one the batch does not know is not");
+        auto bare = run_spawn(root, "valid_bare", "function main() Invalid = FindPlanet(\"Planet_Probe\").Is_Valid() == false end", nullptr,
+            eawr::sim::InlineExecutor{}, galaxy);
+        expect(bare.first.diagnostics.empty() && flag_global(bare, "Invalid"), "GA-15 a host without a story batch answers from the completed world alone");
+    }
 
     // Spawn_Unit + Prevent_AI_Usage: the native action sees (player, planet, type); the script gets a one-element table.
     const std::string good = R"LUA(
@@ -2568,8 +2766,9 @@ void story_world_reads(const std::filesystem::path& root) {
         return gc::PlayerId{};
     };
     gc::CensusObject unit{}; unit.id = 40; unit.original_type = 70; unit.current_type = 70; unit.owner = 2; unit.planet = ids.front();
+    gc::CensusObject passenger = unit; passenger.id = 41; passenger.original_type = passenger.current_type = 71; passenger.container = 40;
     gc::NativeSnapshotChanges changes;
-    changes.actors = std::make_shared<const std::vector<gc::CensusObject>>(std::vector<gc::CensusObject>{unit});
+    changes.actors = std::make_shared<const std::vector<gc::CensusObject>>(std::vector<gc::CensusObject>{unit, passenger});
     const std::shared_ptr<const gc::GalacticSnapshot> published = gc::GalacticSnapshot::native_view(base, std::move(changes));
 
     const auto data = root / "equations" / "loose";
@@ -2591,7 +2790,11 @@ void story_world_reads(const std::filesystem::path& root) {
         "\t<Probe_Human_Yards>\n\t\tVariable_Human.StructureCount {Parameter_Type = \"Probe_Yard\"}\n\t</Probe_Human_Yards>\n"
         "\t<Probe_Controlled>\n\t\tVariable_Self.PlanetsControlledUnnormalized\n\t</Probe_Controlled>\n"
         "\t<Probe_Slots>\n\t\tVariable_Target.MaxStructureSlotsUnnormalized\n\t</Probe_Slots>\n"
-        "\t<Probe_Converted>\n\t\tVariable_Target.TimeSinceConversion\n\t</Probe_Converted>\n</Equations>\n");
+        "\t<Probe_Converted>\n\t\tVariable_Target.TimeSinceConversion\n\t</Probe_Converted>\n"
+        // WGA-428: a planet hint the player's markup authors, one only its hint set defaults, and one neither names.
+        "\t<Probe_Hint>\n\t\tVariable_Target.Hints.PriorityTarget\n\t</Probe_Hint>\n"
+        "\t<Probe_Hint_Default>\n\t\tVariable_Target.Hints.Chokepoint\n\t</Probe_Hint_Default>\n"
+        "\t<Probe_Hint_Unknown>\n\t\tVariable_Target.Hints.NoSuchHint\n\t</Probe_Hint_Unknown>\n</Equations>\n");
     eawr::vfs::MountSpec mount; mount.layer_id = "story-world-equations"; mount.data_root = data;
     const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
 
@@ -2599,9 +2802,11 @@ void story_world_reads(const std::filesystem::path& root) {
     players.factions = {"Copper", "Indigo"};
     players.players = {{1, "Copper", "Normal"}, {2, "Indigo", "Normal"}};
     players.players[1].neutral = true;
-    players.types = {{"Probe_Ship", 70}};
+    players.types = {{"Probe_Ship", 70}, {"Probe_Passenger", 71}};
     players.planets = {{"Probe_Planet", ids[0]}, {"Other_Planet", ids[1]}};
     players.type_combat_ratings.emplace(70, Number(125));
+    players.type_tech_levels.emplace(70, 2);
+    players.type_build_costs.emplace(70, take(eawr::sim::math::Fixed::from_decimal("600")));
     players.type_reach.emplace(70, cpn::GalacticStoryPlayers::TypeReach{Number(400), Number(25)});
     // Planet type identities: two planets of one authored type, the third of another (the identities Find_Object_Type answers).
     players.planet_types.emplace(ids[0], std::pair<std::string, gc::TypeId>{"Probe_Planet", 91});
@@ -2612,10 +2817,11 @@ void story_world_reads(const std::filesystem::path& root) {
     players.perception = take(cpn::GalacticObjectPerception::load(files));
     {
         cpn::GalacticObjectQueryCatalog vocabulary;
-        vocabulary.types.emplace(70, cpn::GalacticObjectQueryType{70, "PROBE_SHIP", 4, 0});
+        vocabulary.types.emplace(70, cpn::GalacticObjectQueryType{70, "PROBE_SHIP", 4, 2, true, true});
         vocabulary.types.emplace(91, cpn::GalacticObjectQueryType{91, "PROBE_PLANET", 8, 0, true});
         vocabulary.names = {{"PROBE_SHIP", 70}};
         vocabulary.categories = {{"CORVETTE", 4}, {"FRIGATE", 8}};
+        vocabulary.properties = {{"PROBEIMMUNE", 2}, {"PROBEOTHER", 16}};
         players.object_query_catalog = std::make_shared<const cpn::GalacticObjectQueryCatalog>(std::move(vocabulary));
     }
     const std::string body = R"LUA(
@@ -2638,19 +2844,32 @@ function main()
     ShipTypeName = ship.Get_Type().Get_Name()
     OwnerId = owner.Get_ID()
     Game_Message("TEXT_STORY_PROBE")
+    ParticleAttached = pcall(planets[1].Attach_Particle_Effect, "Probe_Ship")
     BadMessageFails = not pcall(Game_Message)
     PlanetFrigate = planets[1].Is_Category("Frigate") and not planets[1].Is_Category("Corvette")
     ShipCorvette = ship.Is_Category("Corvette")
     ShipUnion = ship.Is_Category("Frigate | corvette")
     ShipNotFrigate = not ship.Is_Category("Frigate")
     UnknownCategoryFails = not pcall(ship.Is_Category, "No_Such_Category")
+    ShipProperty = ship.Has_Property("ProbeImmune") and ship.Has_Property("ProbeOther | probeimmune") and not ship.Has_Property("ProbeOther")
+    UnknownPropertyFails = not pcall(ship.Has_Property, "No_Such_Property")
+    ShipHero = ship.Get_Type().Is_Hero()
+    PlanetHero = planets[1].Get_Type().Is_Hero()
+    BuildCost = Find_Object_Type("Probe_Ship").Get_Build_Cost()
+    ScoringType = ship.Get_Game_Scoring_Type() == ship.Get_Type() and planets[1].Get_Game_Scoring_Type() == planets[1].Get_Type()
+    EventAlert = Script.Debug_Should_Issue_Event_Alert()
     ShipLocationIsFirst = ship.Get_Planet_Location() == planets[1]
     PlanetLocationNone = planets[1].Get_Planet_Location() == nil
     ShipOwnerIndigo = ship.Get_Owner() == Find_Player("Indigo")
+    local passenger = Find_First_Object("Probe_Passenger")
+    ObjectsValid = ship.Is_Valid() and passenger.Is_Valid() and planets[1].Is_Valid() and planets[2].Is_Valid()
+    ParentChain = passenger.Get_Parent_Object() == ship and ship.Get_Parent_Object() == planets[1] and planets[1].Get_Parent_Object() == nil
     Rating = Find_Object_Type("Probe_Ship").Get_Combat_Rating()
     MaxRange = Find_Object_Type("Probe_Ship").Get_Max_Range()
     MinRange = Find_Object_Type("Probe_Ship").Get_Min_Range()
     ReachUnheld = Find_Object_Type("Probe_Planet").Get_Max_Range()
+    Level = Find_Object_Type("Probe_Ship").Get_Tech_Level()
+    LevelUnheld = Find_Object_Type("Probe_Planet").Get_Tech_Level()
     Wealthy = EvaluatePerception("Probe_Wealthy", owner, planets[1])
     Poor = EvaluatePerception("Probe_Wealthy", owner, planets[2])
     ViaShip = EvaluatePerception("Probe_Wealthy", owner, ship)
@@ -2694,6 +2913,7 @@ end
         expect(flag_global(run, "IndigoNeutral") && !flag_global(run, "CopperNeutral"), "Is_Neutral follows the faction flag (GA-10)");
         expect(text_of(run, "PlanetTypeName") == "PROBE_PLANET" && flag_global(run, "PlanetTypeIsLookup") && text_of(run, "ShipTypeName") == "PROBE_SHIP",
             "Get_Type answers a planet's original type and a unit's, the wrapper Find_Object_Type returns, and its Get_Name the stored upper-case type name (WGA-312, RGC-30)");
+        expect(flag_global(run, "ParticleAttached"), "the story host binds Attach_Particle_Effect on a planet (GOL-21)");
         expect(flag_global(run, "PlanetFrigate"), "planet Is_Category uses its authored type mask");
         expect(flag_global(run, "ShipCorvette") && flag_global(run, "ShipUnion") && flag_global(run, "ShipNotFrigate")
                 && flag_global(run, "UnknownCategoryFails"),
@@ -2703,9 +2923,20 @@ end
         expect(flag_global(run, "ShipLocationIsFirst") && flag_global(run, "PlanetLocationNone"),
             "Get_Planet_Location answers the planet a unit is at and nothing for a planet (GA-06)");
         expect(flag_global(run, "ShipOwnerIndigo"), "a unit's Get_Owner is the unit's owner (GA-09)");
+        expect(flag_global(run, "ShipProperty") && flag_global(run, "UnknownPropertyFails"),
+            "Has_Property tests the named property union against the unit's type and refuses an unknown name (EX-56)");
+        expect(flag_global(run, "ShipHero") && !flag_global(run, "PlanetHero"), "Type.Is_Hero answers the type's hero fact (WTA-36)");
+        expect(integer_global(run, "BuildCost") == 600, "Type.Get_Build_Cost answers the authored credit cost (RGC-125)");
+        expect(flag_global(run, "ScoringType"), "Get_Game_Scoring_Type answers a galactic object's original type (WGP-117)");
+        expect(!flag_global(run, "EventAlert"), "the event pump's debug question answers false");
+        expect(flag_global(run, "ObjectsValid"), "a live unit, a passenger and a planet are valid objects (GA-15)");
+        expect(flag_global(run, "ParentChain"),
+            "a passenger's parent is its carrier, a unit nothing holds is parented to its planet, a planet has no parent (GA-16)");
         expect(integer_global(run, "Rating") == 125, "Get_Combat_Rating answers the type's combat power metric (GA-12)");
         expect(integer_global(run, "MaxRange") == 400 && integer_global(run, "MinRange") == 25 && integer_global(run, "ReachUnheld") == 0,
             "Get_Max_Range and Get_Min_Range answer the type's authored targeting reach, and a type without the facts answers 0 (GA-14)");
+        expect(integer_global(run, "Level") == 2 && integer_global(run, "LevelUnheld") == 0,
+            "Type.Get_Tech_Level answers the type's Tech_Level, and 0 for a type without one (GA-20)");
         expect(integer_global(run, "Wealthy") == 1 && integer_global(run, "Poor") == 0 && integer_global(run, "ViaShip") == 1,
             "EvaluatePerception reads the campaign's base income for a planet, and for a unit its planet (GA-13)");
         expect(integer_global(run, "TypeMatch") == 1 && integer_global(run, "TypeMiss") == 0,
@@ -2766,6 +2997,11 @@ end
         gc::ObserverPlanet seen; seen.planet = id; seen.allegiance = seen.target_owner = holder;
         observer.planets.push_back(seen);
     }
+    general.markup_hints[1].set = "PROBE_HINTS";
+    general.markup_hints[1].defaults = {{"CHOKEPOINT", ai::real(2)}, {"PRIORITYTARGET", ai::real(0)}};
+    // Every planet: the script asks about the first planet of its own list, whichever that is.
+    for (std::size_t index = 0; index < ids.size(); ++index)
+        general.markup_hints[1].planets["PROBE_PLANET_" + std::to_string(index)] = {{"PRIORITYTARGET", ai::real(5)}};
     eawr::script::foc::AiType yard; yard.type_id = 500; yard.name = "PROBE_YARD";
     general.types.push_back(yard);
     const auto furnished = std::make_shared<gc::GalacticSnapshot>(90, clock,
@@ -2790,6 +3026,10 @@ function main()
     Controlled = ask("Probe_Controlled", copper)
     Slots = ask("Probe_Slots", copper, planet)
     Converted = ask("Probe_Converted", copper, planet)
+    Hint = ask("Probe_Hint", copper, planet)
+    HintDefault = ask("Probe_Hint_Default", copper, planet)
+    HintUnknown = ask("Probe_Hint_Unknown", copper, planet)
+    HintNoMarkup = ask("Probe_Hint", indigo, planet)
 end
 )LUA";
     auto hosted = players;
@@ -2804,18 +3044,185 @@ end
         expect(integer_global(run, "Controlled") == 2 && integer_global(run, "Slots") == 5,
             "story perception reads planets controlled and a planet's structure slots from the AI's code (GOL-17)");
         expect(integer_global(run, "Converted") == -1, "a value that depends on a campaign's history stays a script error (GOL-17)");
+        expect(integer_global(run, "Hint") == 5 && integer_global(run, "HintDefault") == 2,
+            "story perception reads a planet's authored hint, else the hint set's default (WGA-428)");
+        expect(integer_global(run, "HintUnknown") == -1 && integer_global(run, "HintNoMarkup") == -1,
+            "a hint nothing names, or a player without markup, stays a script error (WGA-428)");
         auto bare = run_scripted(root, "structures_bare_" + std::to_string(workers), structures, false, 4242, executor, players, [&] { return furnished; });
         expect(integer_global(bare, "Own") == -1, "without the script world the lookup is refused, not invented");
     }
 }
 
-// #7132 (legacy #6825, #7066, #6826): Create_Thread.Is_Thread_Active (L-50) and Assemble_Fleet (WST-98).
-std::string text_global(Scripted& run, std::string_view name) {
-    const auto value = take(run.scripts.read_global(run.instance, name));
-    const auto* text = value ? std::get_if<std::string>(&value->data) : nullptr;
-    return text ? *text : std::string{};
+// GOL-22: a story script's EvaluatePerception on equations with Script_<Module>.Evaluate lookups. Synthetic evaluators: one
+// reads the player's objects and their combat ratings, one counts its own calls, one reads a GlobalValue the script just set,
+// one asks a perception back, and the others fail.
+void story_script_evaluators(const std::filesystem::path& root) {
+    namespace gc = eawr::sim::galactic;
+    namespace ai = eawr::script::foc::ai;
+    gc::SyntheticGalaxyOptions shape; shape.players = 2; shape.planets = 4; shape.fleets_per_player = 2; shape.members_per_fleet = 3;
+    auto world = take(gc::GalacticSession::create(gc::synthetic_galaxy(shape)));
+    const auto base = world.snapshot();
+    std::int64_t members = 0;
+    std::set<gc::TypeId> member_types;
+    // The perception code reads each fleet's presence from its members' actor records.
+    std::vector<gc::CensusObject> actors;
+    for (const auto& fleet : base->fleets())
+        for (const auto& member : fleet.members) {
+            member_types.insert(member.type);
+            if (fleet.owner == 1) ++members;
+            gc::CensusObject row{}; row.id = member.id; row.original_type = row.current_type = member.type; row.owner = fleet.owner;
+            row.planet = fleet.orbit; row.container = fleet.id; row.combat_role = gc::ActorCombatRole::ordinary;
+            actors.push_back(row);
+        }
+    std::sort(actors.begin(), actors.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    gc::NativeSnapshotChanges changes;
+    changes.actors = std::make_shared<const std::vector<gc::CensusObject>>(std::move(actors));
+    const std::shared_ptr<const gc::GalacticSnapshot> published = gc::GalacticSnapshot::native_view(base, std::move(changes));
+    expect(members > 0, "the fixture gives the asking player units");
+
+    const auto data = root / "equations" / "loose";
+    std::filesystem::remove_all(root / "equations");
+    write(data / "xml" / "ai" / "perceptualequations" / "probe.xml", "<?xml version=\"1.0\" ?>\n<Equations>\n"
+        "\t<Probe_Power>\n\t\tScript_ProbePower.Evaluate {Parameter_Script_String = \"Corvette\"}\n\t</Probe_Power>\n"
+        "\t<Probe_Frigates>\n\t\tScript_ProbePower.Evaluate {Parameter_Script_String = \"Frigate\"}\n\t</Probe_Frigates>\n"
+        "\t<Probe_Twice>\n\t\tFunction_Probe_Power.Evaluate * 2\n\t</Probe_Twice>\n"
+        "\t<Probe_Calls>\n\t\tScript_ProbeCalls.Evaluate\n\t</Probe_Calls>\n"
+        "\t<Probe_Stored>\n\t\tScript_ProbeStored.Evaluate\n\t</Probe_Stored>\n"
+        "\t<Probe_Back>\n\t\tScript_ProbeBack.Evaluate\n\t</Probe_Back>\n"
+        "\t<Probe_Faction>\n\t\tVariable_Self.IsFaction {Parameter_Faction = \"Copper\"}\n\t</Probe_Faction>\n"
+        "\t<Probe_Boom>\n\t\tScript_ProbeBoom.Evaluate\n\t</Probe_Boom>\n"
+        "\t<Probe_Spin>\n\t\tScript_ProbeSpin.Evaluate\n\t</Probe_Spin>\n"
+        "\t<Probe_Text>\n\t\tScript_ProbeText.Evaluate\n\t</Probe_Text>\n"
+        "\t<Probe_Absent>\n\t\tScript_NoSuchModule.Evaluate\n\t</Probe_Absent>\n</Equations>\n");
+    eawr::vfs::MountSpec mount; mount.layer_id = "story-evaluator-equations"; mount.data_root = data;
+    const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+
+    cpn::GalacticStoryPlayers players{};
+    players.factions = {"Copper", "Indigo"};
+    players.players = {{1, "Copper", "Normal"}, {2, "Indigo", "Normal"}};
+    players.perception = take(cpn::GalacticObjectPerception::load(files));
+    ai::GalacticPerceptionSetup general;
+    std::vector<gc::PlanetId> ids;
+    for (const auto& row : published->planets()) ids.push_back(row.id);
+    general.players = {{1, 1, "COPPER", "NORMAL", false, false, true, ids.front()}, {2, 2, "INDIGO", "NORMAL", false, true, false, ids.back()}};
+    for (std::size_t index = 0; index < ids.size(); ++index)
+        general.planets.push_back({ids[index], "PROBE_PLANET_" + std::to_string(index), 0, {}, {}, {}, {}, {}});
+    eawr::script::foc::AiContent content;
+    content.categories = {{"CORVETTE", 4}, {"FRIGATE", 8}};
+    for (const auto type : member_types) {
+        eawr::script::foc::AiType ship;
+        ship.type_id = type; ship.name = "PROBE_SHIP_" + std::to_string(type); ship.category_bits = 4; ship.combat_power = ai::real(10);
+        content.types.push_back(ship);
+    }
+    std::map<std::string, std::string> modules;
+    const auto module = [&](const std::string& name, const std::string& text) {
+        modules.emplace("data/scripts/evaluators/" + name + ".lua", text);
+    };
+    module("probepower",
+        "function Evaluator_Clean_Up() end\n"
+        "function Evaluate(categories)\n"
+        "  local sum = 0\n"
+        "  for _, unit in pairs(Find_All_Objects_Of_Type(PlayerObject, categories)) do sum = sum + unit.Get_Type().Get_Combat_Rating() end\n"
+        "  return sum\n"
+        "end\n");
+    module("probecalls", "function Evaluate() Calls = (Calls or 0) + 1 return Calls end\n");
+    module("probestored", "function Evaluate() return GlobalValue.Get(\"PROBE_KEY\") or -5 end\n");
+    module("probeback", "function Evaluate() return EvaluatePerception(\"Probe_Faction\", PlayerObject) * 10 end\n");
+    module("probeboom", "function Evaluate() error(\"probe failure\") end\n");
+    module("probespin", "function Evaluate() while true do end end\n");
+    module("probetext", "function Evaluate() return \"none\" end\n");
+    const std::string body = R"LUA(
+function main()
+    local owner = Find_Player("Copper")
+    Why = ""
+    local function ask(name)
+        local ok, value = pcall(EvaluatePerception, name, owner)
+        if ok then return value end
+        Why = Why .. tostring(value) .. ";"
+        return -1
+    end
+    Round = 0
+    while true do
+        Round = Round + 1
+        Why = ""
+        Power = ask("Probe_Power")
+        Frigates = ask("Probe_Frigates")
+        Twice = ask("Probe_Twice")
+        Calls = ask("Probe_Calls")
+        GlobalValue.Set("PROBE_KEY", 40 + Round)
+        Stored = ask("Probe_Stored")
+        Back = ask("Probe_Back")
+        Boom = ask("Probe_Boom")
+        Spin = ask("Probe_Spin")
+        Text = ask("Probe_Text")
+        Absent = ask("Probe_Absent")
+        Again = ask("Probe_Power")
+        coroutine.yield(true)
+    end
+end
+)LUA";
+    const auto why_of = [](Scripted& run) {
+        const auto value = take(run.scripts.read_global(run.instance, "Why"));
+        const auto* text = value ? std::get_if<std::string>(&value->data) : nullptr;
+        return text ? *text : std::string{};
+    };
+    const auto host = [&](bool with_evaluators) {
+        auto hosted = players;
+        auto script_world = std::make_shared<const cpn::GalacticScriptWorld>(general);
+        if (with_evaluators) script_world->use_evaluators(content, modules);
+        hosted.script_world = std::move(script_world);
+        return hosted;
+    };
+    {
+        auto run = run_scripted(root, "evaluators_unmounted", body, false, 4242, eawr::sim::InlineExecutor{}, host(false),
+            [&] { return published; });
+        expect(integer_global(run, "Power") == -1
+                && why_of(run).find("lookup SCRIPT_PROBEPOWER.EVALUATE is not available to scripts") != std::string::npos,
+            "without the mounted evaluator scripts the lookup is refused, not invented (said: " + why_of(run) + ")");
+    }
+    std::string reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        const auto running = host(true);
+        auto run = run_scripted(root, "evaluators_" + std::to_string(workers), body, false, 4242, executor, running,
+            [&] { return published; });
+        const auto check = [&](Scripted& at, std::int64_t round, const std::string& when) {
+            const auto said = why_of(at);
+            expect(integer_global(at, "Power") == members * 10 && integer_global(at, "Frigates") == 0
+                    && integer_global(at, "Twice") == members * 20 && integer_global(at, "Again") == members * 10,
+                when + ": a story script's perception runs the mounted evaluator over the player's objects (GOL-22; said: " + said + ")");
+            expect(integer_global(at, "Calls") == 1, when + ": every call starts from freshly loaded evaluator scripts (GOL-22)");
+            expect(integer_global(at, "Stored") == 40 + round,
+                when + ": an evaluator reads the GlobalValue the calling script just set (GOL-22, L-55)");
+            expect(integer_global(at, "Back") == 10, when + ": an evaluator asks a perception back (GOL-22; said: " + said + ")");
+            expect(integer_global(at, "Boom") == -1 && integer_global(at, "Spin") == -1 && integer_global(at, "Text") == -1
+                    && integer_global(at, "Absent") == -1 && said.find("probe failure") != std::string::npos
+                    && said.find("no evaluator module NOSUCHMODULE") != std::string::npos,
+                when + ": a failing, endless, non-numeric or missing evaluator is the calling script's error (GOL-22; said: " + said + ")");
+        };
+        check(run, 1, "first service");
+        auth::ServiceOptions options; options.time_tick = 2;
+        take(run.scripts.service(executor, options));
+        const auto saved = take(run.scripts.save());
+        // The loaded campaign has a script world of its own: nothing of an evaluator is carried over, and nothing is missed.
+        const auto loaded = host(true);
+        auto restored = Scripted{run.content, run.subs,
+            take(cpn::create_galactic_story_scheduler(*run.content, story_config(4242), false, loaded, [&] { return published; })),
+            {}, run.instance};
+        take(restored.scripts.load(saved));
+        options.time_tick = 3;
+        take(run.scripts.service(executor, options));
+        take(restored.scripts.service(executor, options));
+        check(run, 3, "without a reload");
+        check(restored, 3, "after save and reload");
+        const auto hash = take(run.scripts.state_hash());
+        expect(take(restored.scripts.state_hash()) == hash, "the reloaded story scripts continue identically");
+        if (reference.empty()) reference = hash;
+        expect(hash == reference, "evaluator answers agree across worker counts");
+    }
 }
 
+// #7132 (legacy #6825, #7066, #6826): Create_Thread.Is_Thread_Active (L-50) and Assemble_Fleet (WST-98).
 void thread_and_fleet_assembly(const std::filesystem::path& root) {
     namespace gc = eawr::sim::galactic;
     // One player, two planets, three fleets of two members: fleets 0 and 2 orbit one planet, fleet 1 the other.
@@ -2854,22 +3261,6 @@ function main()
     BadCountFails = not pcall(Create_Thread.Is_Thread_Active, 1, 2)
     local a1 = Find_First_Object("Unit_A1")
     local a2 = Find_First_Object("Unit_A2")
-    local b1 = Find_First_Object("Unit_B1")
-    local c1 = Find_First_Object("Unit_C1")
-    local landed = Find_First_Object("Unit_L")
-    Single = Assemble_Fleet({a1})
-    Pair = Assemble_Fleet({a2, a1})
-    WithPlanet = Assemble_Fleet({FindPlanet("Planet_Probe"), a1})
-    OnlyPlanet = Assemble_Fleet({FindPlanet("Planet_Probe")})
-    local ok, err = pcall(Assemble_Fleet, {a1, b1})
-    ApartFails = not ok
-    ApartMessage = err
-    ok, err = pcall(Assemble_Fleet, {a1, c1})
-    MergeFails = not ok
-    MergeMessage = err
-    ok, err = pcall(Assemble_Fleet, {landed})
-    LandedFails = not ok
-    LandedMessage = err
     NotTableFails = not pcall(Assemble_Fleet, a1)
     EmptyFails = not pcall(Assemble_Fleet, {})
     CountFails = not pcall(Assemble_Fleet, {a1}, {a2})
@@ -2884,27 +3275,35 @@ end
         expect(flag_global(run, "IsActive") && !flag_global(run, "BeyondActive") && !flag_global(run, "NegativeActive")
             && flag_global(run, "EndedActive") && flag_global(run, "BadTypeFails") && flag_global(run, "BadCountFails"),
             "Is_Thread_Active is false below zero and at or beyond the slots ever created, true in range even after the thread ended (L-50)");
-        const auto fleet_id = [&](std::string_view name) -> std::uint64_t {
-            const auto value = take(run.scripts.read_global(run.instance, name));
-            const auto* handle = value ? std::get_if<auth::Handle>(&value->data) : nullptr;
-            return handle ? handle->id : 0;
-        };
-        expect(fleet_id("Single") == fleets[0].id && fleet_id("Pair") == fleets[0].id,
-            "Assemble_Fleet of one unit, or of units of one fleet, answers that fleet (WST-98)");
-        expect(fleet_id("WithPlanet") == fleets[0].id && fleet_id("OnlyPlanet") == 0 && !flag_global(run, "OnlyPlanet"),
-            "a planet takes no part in the assembly: beside a unit it is skipped, alone the call answers nothing");
-        expect(flag_global(run, "ApartFails") && text_global(run, "ApartMessage").find("same planet") != std::string::npos,
-            "units at different planets are refused with the debug build's reason");
-        expect(flag_global(run, "MergeFails") && text_global(run, "MergeMessage").find("merging fleets is not hosted") != std::string::npos,
-            "units of two fleets at one planet are a named unsupported fault, never a half assembly");
-        expect(flag_global(run, "LandedFails") && text_global(run, "LandedMessage").find("landed unit") != std::string::npos,
-            "a unit outside every fleet is a named unsupported fault");
         expect(flag_global(run, "NotTableFails") && flag_global(run, "EmptyFails") && flag_global(run, "CountFails"),
             "a non-table, an empty table and a wrong parameter count are script errors");
         const auto hash = take(run.scripts.state_hash());
         if (reference.empty()) reference = hash;
         expect(hash == reference, "thread and fleet answers agree across worker counts");
     }
+    // The assembly itself is the story batch's (galactic.assemble_fleet), so units spawned earlier in the step take part.
+    auto log = std::make_shared<SpawnLog>();
+    auto spawned = run_spawn(root, "assemble_batch", R"LUA(
+function main()
+    local player = Find_Player("Copper")
+    local first = Spawn_Unit(Find_Object_Type("Hero_Probe"), FindPlanet("Planet_Probe"), player)
+    local second = Spawn_Unit(Find_Object_Type("Hero_Probe"), FindPlanet("Planet_Probe"), player)
+    Answer = Assemble_Fleet({first[1], second[1]})
+    Done = true
+end
+)LUA", log);
+    expect(spawned.first.diagnostics.empty() && flag_global(spawned, "Done")
+        && log->actions.size() == 3 && log->actions.back() == "galactic.assemble_fleet:[1/500,1/501,]",
+        "Assemble_Fleet hands its list, same-step spawns included, to the story batch");
+    // A story naming Assemble_Fleet asks for the ordered native service.
+    const auto data = root / "assemble_scope" / "loose";
+    std::filesystem::remove_all(root / "assemble_scope");
+    write(data / "scripts" / "story" / "Assemble_Script.lua", "function main() Assemble_Fleet({}) end");
+    eawr::vfs::MountSpec mount; mount.layer_id = "story-assemble-scope"; mount.data_root = data;
+    const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+    const std::vector<st::SubPlotDef> plots{sub("A.xml", "Assemble_Script", {})};
+    expect(take(cpn::GalacticStoryScripts::load(files, plots))->uses_immediate_effects(),
+        "a story naming Assemble_Fleet asks for the ordered native service");
 }
 
 // #7132: Player.Give_Money and a game object's Despawn reach the ordered immediate effects, like Spawn_Unit and Prevent_AI_Usage.
@@ -2988,6 +3387,309 @@ end
     expect(take(cpn::GalacticStoryScripts::load(files, plots))->uses_immediate_effects(),
         "a story naming Give_Money asks for the ordered native service");
 }
+// WST-57: a story script's fleet Move_To answers a block whose IsFinished is serviced by the world on every call and whose Result
+// is the fleet; the block's warnings and Invade's are the script's warnings, with planet names; Invade takes no argument.
+void story_fleet_moves(const std::filesystem::path& root) {
+    const std::string body = R"LUA(
+function main()
+    local fleet = Spawn_Unit(Find_Object_Type("Hero_Probe"), FindPlanet("Planet_Probe"), Find_Player("Copper"))[1]
+    local block = fleet.Move_To(FindPlanet("Planet_Probe"))
+    Polls = 0
+    while not block.IsFinished() do Polls = Polls + 1 end
+    SameFleet = block.Result() == fleet
+    fleet.Invade()
+    InvadeCountFails = not pcall(fleet.Invade, 1)
+    Done = true
+end
+)LUA";
+    auto log = std::make_shared<SpawnLog>(); log->move_polls = 3;
+    auto run = run_spawn(root, "moves", body, log);
+    expect(run.first.diagnostics.empty() && flag_global(run, "Done") && integer_global(run, "Polls") == 3 && flag_global(run, "SameFleet")
+        && flag_global(run, "InvadeCountFails"), "Move_To's block polls the world until it finishes and answers the fleet");
+    expect(log->actions == (std::vector<std::string>{"galactic.spawn_unit:2/1:1/9:3/70", "galactic.story_move:1/500:1/9",
+        "galactic.story_move_poll:22/500", "galactic.story_move_poll:22/500", "galactic.story_move_poll:22/500",
+        "galactic.story_move_poll:22/500", "galactic.story_invade:1/500"}),
+        "Move_To names the fleet and the planet, each IsFinished services the block, Invade names the fleet");
+    auto warned_log = std::make_shared<SpawnLog>(); warned_log->move_no_path = true; warned_log->invade_warning = true;
+    auto warned = run_spawn(root, "moves_warned", body, warned_log);
+    std::size_t path_warning{}, invade_warning{};
+    for (const auto& row : warned.first.diagnostics) {
+        if (row.code != auth::codes::script_warning) continue;
+        if (row.message.find("Move_To -- Unable to find a path from Planet_Probe to Planet_Probe.") != std::string::npos) ++path_warning;
+        if (row.message.find("Invade -- this fleet is not at a planet.") != std::string::npos) ++invade_warning;
+    }
+    expect(flag_global(warned, "Done") && path_warning == 1 && invade_warning == 1 && count_code(warned.first, auth::codes::script_error) == 0,
+        "a block's warning names its planets, Invade's warning is the script's, and neither stops the script");
+}
+// WST-133: FindTarget.Reachable_Target for a story script, over a hand-built galaxy of nine planets: 1 is the searcher's, 2, 3
+// and 6..9 the enemy's, 4 a neutral's and 5 an ally's. 6 is restricted for the AI, 7 not revealed, 8 hidden but revealing itself,
+// 9 out of reach of every other planet. Routes join neighbours: 1-2, 2-3 and 1-8; planet 2 has an enemy starbase.
+struct TargetGalaxy {
+    std::shared_ptr<const eawr::sim::galactic::GalacticSnapshot> snapshot;
+    cpn::GalacticStoryPlayers players;
+};
+TargetGalaxy target_galaxy(const std::filesystem::path& root) {
+    namespace gc = eawr::sim::galactic;
+    namespace ai = eawr::script::foc::ai;
+    using Number = eawr::script::numeric::LuaNumber;
+    const auto f = [](std::int64_t value) { return take(eawr::sim::math::Fixed::from_integer(value)); };
+    std::vector<gc::Planet> planets;
+    const std::array<std::pair<std::int64_t, std::int64_t>, 9> at{{{0, 0}, {100, 0}, {200, 0}, {-100, 0}, {0, 100}, {0, 200}, {0, 300}, {0, -100}, {5000, 0}}};
+    const std::array<gc::PlayerId, 9> owners{1, 2, 2, 3, 4, 2, 2, 2, 2};
+    const std::array<double, 9> values{0.5, 0.25, 0.75, 0.5, 1.0, 0.9375, 0.875, 0.125, 0.0625};
+    TargetGalaxy out;
+    auto& players = out.players;
+    players.factions = {"Copper", "Indigo", "Slate", "Amber"};
+    players.players = {{1, "Copper", "Normal"}, {2, "Indigo", "Normal"}, {3, "Slate", "Normal"}, {4, "Amber", "Normal"}};
+    players.players[0].ai = players.players[2].ai = players.players[3].ai = true;
+    players.players[1].human = true;
+    players.players[2].neutral = true;
+    ai::GalacticPerceptionSetup general;
+    general.players = {{1, 1, "Copper", "Normal", false, true, false, 1}, {2, 2, "Indigo", "Normal", false, false, true, 2},
+        {3, 3, "Slate", "Normal", true, true, false, 4}, {4, 4, "Amber", "Normal", false, true, false, 5}};
+    general.enemy_relations.emplace();
+    for (gc::PlayerId player = 1; player <= 4; ++player) for (gc::PlayerId other = 1; other <= 4; ++other)
+        general.enemy_relations->push_back({player, other, (player == 2) != (other == 2) && player != 3 && other != 3});
+    ai::GalacticForceType station; station.type = 80; station.power = Number(125); general.force_types.push_back(station);
+    gc::ProductionSetup production;
+    gc::ObserverSetup observer;
+    observer.solo_reference_human = 2;
+    observer.players = {{1, true, false, 0, 0, {4}, false}, {2, false, false, 0, 0, {}, false}, {3, true, false, 0, 0, {}, false}, {4, true, false, 0, 0, {1}, false}};
+    gc::PoliticalControlSetup control;
+    for (gc::PlayerId player = 1; player <= 4; ++player) for (gc::PlayerId other = 1; other <= 4; ++other)
+        control.relations.push_back({player, other, player == other || (player + other == 5U && (player == 1 || player == 4))});
+    auto access = std::make_shared<gc::PlanetAccessState>();
+    for (std::size_t index = 0; index < at.size(); ++index) {
+        const gc::PlanetId id = index + 1;
+        planets.push_back({id, {f(at[index].first), f(at[index].second), f(0)}, owners[index]});
+        players.planets.push_back({"Planet_" + std::to_string(id), id});
+        players.planet_types.emplace(id, std::pair<std::string, gc::TypeId>{"Planet_" + std::to_string(id), 90 + id});
+        players.planet_base_income.emplace(id, Number::from_repr(std::bit_cast<std::uint64_t>(values[index])));
+        players.route_z_adjust.emplace(id, Number(0));
+        general.planets.push_back({id, "PLANET_" + std::to_string(id), 0, {}, {}, {}, {}, {}});
+        gc::PlanetProduction row; row.planet = id; row.target_owner = owners[index];
+        if (id == 2) { row.starbase_type = 80; row.starbase_owner = 2; }
+        production.planets.push_back(row);
+        gc::ObserverPlanet seen; seen.planet = id; seen.allegiance = seen.target_owner = owners[index];
+        seen.automatic_reveal = id == 8;
+        observer.planets.push_back(seen);
+        for (gc::PlayerId player = 1; player <= 4; ++player) {
+            gc::ObserverRecord record; record.player = player; record.planet = id; record.discovered = player != 2 || (id != 7 && id != 8);
+            observer.records.push_back(record);
+        }
+        access->planets.push_back({id, id == 6, std::nullopt});
+    }
+    std::sort(observer.records.begin(), observer.records.end(), [](const auto& a, const auto& b) { return std::pair{a.player, a.planet} < std::pair{b.player, b.planet}; });
+    players.types = {{"Probe_Ship", 70}, {"Drifting_Ship", 71}, {"Lost_Ship", 72}};
+    players.type_combat_ratings = {{70, Number(10)}, {80, Number(125)}};
+    players.maximum_fleet_distance = Number(110);
+    players.threat_tolerances = {Number(0), Number(50000), Number(7000000)};
+    const auto data = root / "target_equations" / "loose";
+    std::filesystem::remove_all(root / "target_equations");
+    write(data / "xml" / "ai" / "perceptualequations" / "targets.xml", "<?xml version=\"1.0\" ?>\n<Equations>\n"
+        "\t<Worth>\n\t\tVariable_Target.BaseIncome\n\t</Worth>\n"
+        "\t<Worthless>\n\t\tVariable_Target.BaseIncome * 0\n\t</Worthless>\n</Equations>\n");
+    eawr::vfs::MountSpec mount; mount.layer_id = "story-target-equations"; mount.data_root = data;
+    const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+    players.perception = take(cpn::GalacticObjectPerception::load(files));
+    players.script_world = std::make_shared<const cpn::GalacticScriptWorld>(general);
+    const std::vector<gc::GalacticPlayer> roster{{1, 1}, {2, 2}, {3, 3}, {4, 4}};
+    const auto base = std::make_shared<const gc::GalacticSnapshot>(0, gc::GalacticClock{}, roster, planets, std::vector<gc::Route>{},
+        std::vector<gc::Fleet>{}, std::vector<gc::GalacticEvent>{}, std::nullopt, std::nullopt, nullptr, std::nullopt, std::vector<gc::Seat>{},
+        std::nullopt, production, control, std::vector<gc::PoliticalControlEffect>{}, std::vector<gc::PopulationTotal>{}, observer, std::nullopt,
+        std::nullopt, std::vector<gc::ObservedProductionOffer>{}, std::shared_ptr<const std::vector<gc::ObservedPlanet>>{}, std::nullopt,
+        std::shared_ptr<const std::vector<gc::CensusObject>>{}, std::nullopt, std::nullopt, std::nullopt, access);
+    const auto actor = [](std::uint64_t id, gc::TypeId type, gc::PlanetId planet) {
+        gc::CensusObject row{}; row.id = id; row.original_type = row.current_type = type; row.owner = 2; row.planet = planet; return row;
+    };
+    gc::NativeSnapshotChanges changes;
+    changes.actors = std::make_shared<const std::vector<gc::CensusObject>>(std::vector<gc::CensusObject>{actor(40, 70, 2), actor(41, 71, 0)});
+    out.snapshot = gc::GalacticSnapshot::native_view(base, std::move(changes));
+    return out;
+}
+constexpr std::string_view target_helpers = R"LUA(
+function Best(...)
+    local target = FindTarget.Reachable_Target(unpack(arg))
+    if not target then return 0 end
+    -- Planet_1 is the oldest planet, and the list answers the newest first (GA-08).
+    local planets = FindPlanet.Get_All_Planets()
+    for i, planet in pairs(planets) do if target.Get_Game_Object() == planet then return table.getn(planets) + 1 - i end end
+    return -1
+end
+)LUA";
+void story_find_target(const std::filesystem::path& root) {
+    const auto galaxy = target_galaxy(root);
+    const std::string body = std::string(target_helpers) + R"LUA(
+function main()
+    local copper, all = Find_Player("Copper"), "Enemy | Friendly | Neutral"
+    local home, second = FindPlanet("Planet_1"), FindPlanet("Planet_2")
+    local ship, drifting = Find_First_Object("Probe_Ship"), Find_First_Object("Drifting_Ship")
+    local target = FindTarget.Reachable_Target(copper, "Worth", "Enemy", "Any", 1.0, home)
+    Kept = target
+    Valid = target.Is_Valid()
+    NotPlanet = target ~= FindPlanet("Planet_3") and target.Get_Game_Object() == FindPlanet("Planet_3")
+    SameTarget = target == FindTarget.Reachable_Target(copper, "worth", " enemy ", " any ")
+    Enemy = Best(copper, "Worth", "Enemy", "Any")
+    Friendly = Best(copper, "Worth", "Friendly", "Any")
+    Neutral = Best(copper, "Worth", "Neutral", "Any")
+    All = Best(copper, "Worth", all, "Any", 1)
+    AllyFriendly = Best(Find_Player("Amber"), "Worth", "Friendly", "Any")
+    BattleFlag = Best(copper, "Worth", "Enemy_Unit", "Any")
+    Zero = Best(copper, "Worthless", "Enemy", "Any")
+    Undefended = Best(copper, "Worth", "Enemy", "Enemy_Undefended", 1, home)
+    Destination = Best(copper, "Worth", "Enemy", "Enemy_Destination", 1, home)
+    NoThreat = Best(copper, "Worth", "Enemy", "No_Threat", 1, home)
+    OwnPlanet = Best(copper, "Worth", "Friendly", "Friendly_Only", 1, home)
+    SingleHop = Best(copper, "Worth", "Enemy", "Single_Hop_Disconnected", 1, home)
+    Low = Best(copper, "Worth", "Enemy", "Low_Threat", 1, home)
+    Medium = Best(copper, "Worth", "Enemy", "Medium_Threat", 1, home)
+    ViaShip = Best(copper, "Worth", "Enemy", "Enemy_Undefended", 1, ship)
+    ViaTarget = Best(copper, "Worth", "Enemy", "Enemy_Undefended", 1, Kept)
+    Adrift = Best(copper, "Worth", "Enemy", "Enemy_Undefended", 1, drifting)
+    NoSource = Best(copper, "Worth", "Enemy", "Enemy_Undefended")
+    Near = Best(copper, "Worth", "Enemy", "Any", 1, home, 100)
+    Nearer = Best(copper, "Worth", "Enemy", "Any", 1, home, 99)
+    Unlimited = Best(copper, "Worth", "Enemy", "Any", 1, home, 0)
+    Done = true
+    while true do
+        coroutine.yield(true)
+        Later = Kept.Is_Valid() and Kept.Get_Game_Object() == FindPlanet("Planet_3")
+    end
+end
+)LUA";
+    std::string reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto run = run_scripted(root, "targets_" + std::to_string(workers), body, false, 4242, executor, galaxy.players, [&] { return galaxy.snapshot; });
+        for (const auto& row : run.first.diagnostics) expect(false, "WST-133 unexpected diagnostic: " + row.message);
+        expect(flag_global(run, "Done") && flag_global(run, "Valid") && flag_global(run, "NotPlanet") && flag_global(run, "SameTarget"),
+            "WST-133 the answer is a valid AI target, not the planet; Get_Game_Object is the planet; names match without case or spaces");
+        const auto is = [&](std::string_view name, std::int64_t wanted, const std::string& text) {
+            const auto got = integer_global(run, name);
+            expect(got == wanted, "WST-133 " + text + " (" + std::string(name) + " is " + std::to_string(got) + ")");
+        };
+        is("Enemy", 3, "an enemy search skips the restricted and the unrevealed planet");
+        is("Friendly", 1, "a planet of the player itself is Friendly");
+        is("Neutral", 4, "a planet of a neutral faction is Neutral");
+        is("All", 3, "an ally's planet is offered under no application");
+        is("AllyFriendly", 5, "the ally finds its own planet");
+        is("BattleFlag", 0, "a battle-map application matches no planet");
+        is("Zero", 0, "scores of zero find nothing");
+        is("Undefended", 8, "Enemy_Undefended takes the only enemy planet whose route has no threat, one that reveals itself");
+        is("Destination", 8, "Enemy_Destination has the same threat limit");
+        is("NoThreat", 8, "No_Threat has the same threat limit");
+        is("OwnPlanet", 1, "the source planet itself is always reachable");
+        is("SingleHop", 2, "Single_Hop_Disconnected leaves the last hop's threat out");
+        is("Low", 8, "Low_Threat uses its authored tolerance");
+        is("Medium", 3, "Medium_Threat passes the starbase and rejects a planet without a route");
+        is("ViaShip", 3, "an object stands for the planet it is at");
+        is("ViaTarget", 3, "an AI target is a source");
+        is("Adrift", 3, "a live object at no planet leaves the search without a source");
+        is("NoSource", 3, "without a source no route is asked");
+        is("Near", 2, "the distance is inclusive and measured from the source");
+        is("Nearer", 0, "a planet beyond the distance is rejected");
+        is("Unlimited", 3, "a distance of zero is no limit");
+        const auto hash = take(run.scripts.state_hash());
+        if (reference.empty()) reference = hash;
+        expect(hash == reference, "WST-133 the search agrees across worker counts");
+
+        // An AI target in a script's variable is saved like any other handle.
+        const auto saved = take(run.scripts.save());
+        auto restored = take(cpn::create_galactic_story_scheduler(*run.content, story_config(4242), false, galaxy.players, [&] { return galaxy.snapshot; }));
+        take(restored.load(saved));
+        auth::ServiceOptions options; options.time_tick = 2;
+        take(run.scripts.service(executor, options));
+        take(restored.service(executor, options));
+        const auto kept = take(restored.read_global(run.instance, "Kept"));
+        const auto* handle = kept ? std::get_if<auth::Handle>(&kept->data) : nullptr;
+        const auto later = take(restored.read_global(run.instance, "Later"));
+        expect(handle && handle->kind == cpn::handle_story_ai_target && handle->id == 3 && later && std::get_if<bool>(&later->data) && std::get<bool>(later->data)
+            && take(restored.state_hash()) == take(run.scripts.state_hash()), "WST-133 a save that holds an AI target loads and runs on the same");
+    }
+
+    // RGC-198: one 15-bit step of the game stream when a draw is made, none when the best is certain.
+    const auto rolls = [&](const std::string& name, const std::string& call) {
+        auto run = run_scripted(root, name, "function main() local copper = Find_Player(\"Copper\") " + call
+            + " First = GameRandom(0, 32766) Second = GameRandom(0, 32766) end", false, 4242, eawr::sim::InlineExecutor{}, galaxy.players, [&] { return galaxy.snapshot; });
+        return std::pair{integer_global(run, "First"), integer_global(run, "Second")};
+    };
+    const auto plain = rolls("rolls_plain", "");
+    expect(rolls("rolls_certain", "FindTarget.Reachable_Target(copper, \"Worth\", \"Enemy\", \"Any\", 1)") == plain
+        && rolls("rolls_single", "FindTarget.Reachable_Target(copper, \"Worth\", \"Friendly\", \"Any\", 0.5)") == plain,
+        "WST-133 probability 1 and a single candidate draw nothing");
+    expect(rolls("rolls_drawn", "FindTarget.Reachable_Target(copper, \"Worth\", \"Enemy\", \"Any\", 0.5)").first == plain.second,
+        "WST-133 a draw is one step of the story script's game stream");
+    auto spread = run_scripted(root, "spread", std::string(target_helpers) + R"LUA(
+function main()
+    BestCount, Other, Bad = 0, 0, 0
+    for i = 1, 400 do
+        local found = Best(Find_Player("Copper"), "Worth", "Enemy", "Any", 0.5)
+        if found == 3 then BestCount = BestCount + 1 elseif found == 2 or found == 8 or found == 9 then Other = Other + 1 else Bad = Bad + 1 end
+    end
+end
+)LUA", false, 4242, eawr::sim::InlineExecutor{}, galaxy.players, [&] { return galaxy.snapshot; });
+    const auto best = integer_global(spread, "BestCount");
+    expect(integer_global(spread, "Bad") == 0 && best + integer_global(spread, "Other") == 400 && best > 140 && best < 260,
+        "WST-133 with probability 0.5 the best target wins about half the draws (" + std::to_string(best) + " of 400)");
+
+    // A bad argument warns with the debug build's text and answers nothing; the script runs on.
+    const std::vector<std::pair<std::string, std::string>> bad{
+        {"copper, \"Worth\", \"Enemy\"", "Invalid number of parameters: expected between 4 and 7, got 3."},
+        {"copper, \"Worth\", \"Enemy\", \"Any\", 1, home, 1, 1", "Invalid number of parameters: expected between 4 and 7, got 8."},
+        {"1, \"Worth\", \"Enemy\", \"Any\"", "Parameter 1 is not a valid AI player."},
+        {"Find_Player(\"Indigo\"), \"Worth\", \"Enemy\", \"Any\"", "Parameter 1 is not a valid AI player."},
+        {"copper, home, \"Enemy\", \"Any\"", "Parameter 2 is not a valid string"},
+        {"copper, \"No_Such\", \"Enemy\", \"Any\"", "unrecognized perception function No_Such."},
+        {"copper, \"Worth\", home, \"Any\"", "Parameter 3 is not a valid string."},
+        {"copper, \"Worth\", \"Enemy | Foe\", \"Any\"", "unrecognized goal application Enemy | Foe."},
+        {"copper, \"Worth\", \"Enemy | Global\", \"Any\"", "can't find a target for a global goal!"},
+        {"copper, \"Worth\", \"Enemy\", home", "Parameter 4 is not a valid string."},
+        {"copper, \"Worth\", \"Enemy\", \"Anywhere\"", "unrecognized goal reachability Anywhere."},
+        {"copper, \"Worth\", \"Enemy\", \"Any\", \"x\"", "fifth parameter is not a valid number."},
+        {"copper, \"Worth\", \"Enemy\", \"Any\", 0", "Probability of selecting best target is not in (0,1]."},
+        {"copper, \"Worth\", \"Enemy\", \"Any\", 1.5", "Probability of selecting best target is not in (0,1]."},
+        {"copper, \"Worth\", \"Enemy\", \"Any\", 1, \"home\"", "Parameter 6 is not a valid AI target or game object."},
+        {"copper, \"Worth\", \"Enemy\", \"Any\", 1, home, \"x\"", "Seventh parameter is not a valid number."},
+        {"copper, \"Worth\", \"Enemy\", \"Any\", 1, drifting, 5", "a distance needs a source that is at a planet."}};
+    std::string calls = "function main() local copper, home = Find_Player(\"Copper\"), FindPlanet(\"Planet_1\") local drifting = Find_First_Object(\"Drifting_Ship\") Nothing = 0\n";
+    for (const auto& [arguments, text] : bad) { static_cast<void>(text); calls += "if FindTarget.Reachable_Target(" + arguments + ") == nil then Nothing = Nothing + 1 end\n"; }
+    auto refused = run_scripted(root, "refused", calls + "Done = true end", false, 4242, eawr::sim::InlineExecutor{}, galaxy.players, [&] { return galaxy.snapshot; });
+    expect(flag_global(refused, "Done") && integer_global(refused, "Nothing") == static_cast<std::int64_t>(bad.size())
+        && refused.first.diagnostics.size() == bad.size() && count_code(refused.first, auth::codes::script_warning) == bad.size(),
+        "WST-133 every bad argument answers nothing, warns once and lets the script run on");
+    for (std::size_t index = 0; index < std::min(bad.size(), refused.first.diagnostics.size()); ++index)
+        expect(refused.first.diagnostics[index].message.find("FindTarget -- " + bad[index].second) != std::string::npos,
+            "WST-133 the warning reads: " + bad[index].second + " (got: " + refused.first.diagnostics[index].message + ")");
+
+    // An equation that does not evaluate for a planet skips the planet; our report names it.
+    auto poorer = galaxy.players; poorer.planet_base_income.erase(3);
+    auto skipped = run_scripted(root, "skipped", std::string(target_helpers) + "function main() Found = Best(Find_Player(\"Copper\"), \"Worth\", \"Enemy\", \"Any\") end",
+        false, 4242, eawr::sim::InlineExecutor{}, poorer, [&] { return galaxy.snapshot; });
+    expect(integer_global(skipped, "Found") == 2 && skipped.first.diagnostics.size() == 1
+        && skipped.first.diagnostics.front().message.find("skipped 1 candidates") != std::string::npos,
+        "WST-133 a planet the equation cannot be evaluated for is skipped");
+
+    // Objects of the same step, through the story batch: the planet they are at, also as a search's source.
+    auto log = std::make_shared<SpawnLog>();
+    auto spawned = run_spawn(root, "target_step", R"LUA(
+function main()
+    local fleet = Spawn_Unit(Find_Object_Type("Hero_Probe"), FindPlanet("Planet_Probe"), Find_Player("Copper"))[1]
+    AtPlanet = fleet.Get_Planet_Location() == FindPlanet("Planet_Probe")
+    Done = true
+end
+)LUA", log, eawr::sim::InlineExecutor{}, galaxy.snapshot);
+    expect(flag_global(spawned, "Done") && flag_global(spawned, "AtPlanet"),
+        "GA-06 Get_Planet_Location answers for an object spawned earlier in the same step");
+
+    // A story naming the search gets the perception equations.
+    const auto data = root / "target_scope" / "loose";
+    std::filesystem::remove_all(root / "target_scope");
+    write(data / "scripts" / "story" / "Target_Script.lua", "function main() FindTarget.Reachable_Target() end");
+    eawr::vfs::MountSpec mount; mount.layer_id = "story-target-scope"; mount.data_root = data;
+    const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+    const std::vector<st::SubPlotDef> plots{sub("T.xml", "Target_Script", {})};
+    expect(take(cpn::GalacticStoryScripts::load(files, plots))->uses_perception(), "WST-133 a story naming Reachable_Target asks for the perception equations");
+}
 void story_long_finite_pump(const std::filesystem::path& root) {
     const std::string body = R"LUA(
 function main()
@@ -3031,10 +3733,13 @@ int case_galactic_story_script_host_tests(int argc, char** argv) {
         live_object_and_difficulty(root / "objects");
         story_find_all_objects(root / "find_all");
         player_economy_and_effects(root / "effects");
+        next_starbase_type(root / "next-base");
         type_lock_and_affiliation_reads(root / "type-lock");
         advisor_hints_stub(root / "hints");
+        tutorial_flags(root / "tutorial-flags");
         spawn_bindings(root / "spawn");
         story_world_reads(root / "world-reads");
+        story_script_evaluators(root / "evaluators");
         scoring_planet_type(root / "scoring-planet");
         thread_and_fleet_assembly(root / "assemble");
         story_money_and_despawn(root / "money");
@@ -3046,10 +3751,13 @@ int case_galactic_story_script_host_tests(int argc, char** argv) {
         object_registration_order(root);
         object_script_error_message(root);
         object_start_time_bindings(root);
+        object_particle_attach(root);
         unplaced_type_identities();
         unplaced_type_reach(root);
         attached_object_calls_native(root / "attached-object");
         story_long_finite_pump(root / "long-finite");
+        story_fleet_moves(root / "fleet-moves");
+        story_find_target(root / "find-target");
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

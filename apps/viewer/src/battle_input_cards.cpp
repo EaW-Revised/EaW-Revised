@@ -126,7 +126,7 @@ void BattleInput::refresh_cards(const LiveSessionView& live) {
             ui::update_build_buttons(build_buttons_, *menu, economy != nullptr ? economy->credits : sim::math::Fixed{},
                 sizes, live.economy().max_queue, card_slots_,
                 [&](const auto& option) {
-                    const auto state = live.build_menu_state(option);
+                    const auto state = live.build_menu_state(option, entity);
                     const auto limit = [](const std::optional<std::uint32_t>& value) {
                         return value ? static_cast<std::int64_t>(*value) : std::int64_t{-1};
                     };
@@ -267,13 +267,18 @@ void BattleInput::refresh_cards(const LiveSessionView& live) {
                         : ui::ability_index(squadron_type->team_abilities[1].type);
                 }
             } else if (container_instance != nullptr) {
-                // #5162: a land squad root is an authored company, which the land tables keep apart from
-                // the unit types. Its card is the team type the company authors (Create_Team_Type, the
-                // squad's own container, as a space squadron's is), else the company itself.
+                // #5162: an authored Create_Team_Type takes precedence. For a direct release
+                // the member keeps the XML identity and the command root can have an internal key.
                 const auto company = std::find_if(tables->land_companies.begin(), tables->land_companies.end(),
                     [&](const units::LandCompany& row) { return battle::type_id(row.id) == container_instance->type_id; });
-                if (company != tables->land_companies.end())
-                    team_name = company->team_type_authored && !company->team_type.empty() ? company->team_type : company->id;
+                if (company != tables->land_companies.end()) {
+                    if (company->team_type_authored && !company->team_type.empty())
+                        team_name = company->team_type;
+                    else if (company->direct_object && !company->members.empty())
+                        team_name = company->members.front().type;
+                    else
+                        team_name = company->id;
+                }
             }
             if (team_ability == ui::ability_none) {
                 team_ability = unit.ability;

@@ -44,7 +44,7 @@ core::Result<GalacticSession::NativeFleetReceipt> GalacticSession::admit_native_
         pending_local_conflict, &payload, receipt); !journaled) return Result::failure(journaled.error());
     // A launch owns the temporary detached row and publishes its final surface
     // removal itself. Do not deliver against that nested admission's view.
-    if (!impl.native_applying) if (auto delivered = impl.deliver_actor_changes(); !delivered)
+    if (!impl.native_applying && !impl.hold_script_delivery) if (auto delivered = impl.deliver_actor_changes(); !delivered)
         return Result::failure(delivered.error());
     return Result::success(receipt);
 }

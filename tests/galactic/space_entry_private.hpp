@@ -36,6 +36,7 @@ void script_manifest_contracts();
 void ai_module_refusal_contracts();
 void nonparticipant_team_contracts();
 void reserve_order_contract();
+void population_bucket_order_contract();
 void ground_passenger_contracts();
 void admitted_cycle();
 void preparation_contracts();
@@ -68,5 +69,6 @@ void installed_layer_services(const vfs::Vfs& files, const data::Catalog& catalo
     data::galactic::GalacticData authored, const units::GalacticTypeTable& types,
     campaign::CampaignSetupOptions options, bool multiplayer_difficulty = false);
 void installed(bool garrison_only = false, bool population_only = false, bool commander_only = false, bool superweapon_only = false,
-    bool layers_only = false, bool multiplayer_difficulty = false, bool orphan_only = false, bool facts_only = false);
+    bool layers_only = false, bool multiplayer_difficulty = false, bool orphan_only = false, bool facts_only = false,
+    int departed_only = 0);
 } // namespace space_entry_test

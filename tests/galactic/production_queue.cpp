@@ -66,7 +66,7 @@ galactic::GalacticSetup setup() {
     config.fleet_control = galactic::FleetControlSetup{{}, {{1000, false, true, false}}, {}};
     config.player_economy = galactic::PlayerEconomySetup{{{1, f(250), f(10000), 2, 5}}};
     config.fiscal = galactic::FiscalSetup{f(2500), {{1, true, f(1)}}, {}};
-    config.production = galactic::ProductionSetup{5, {{1, true, false, true, f(50), f(0), {}, {}, {}}}, {}};
+    config.production = galactic::ProductionSetup{5, {{1, true, false, true, f(50), f(0), {}, {}, {}, {}}}, {}};
     for (const auto& planet : config.planets) {
         config.fiscal->planets.push_back({planet.id, f(10)});
         galactic::PlanetProduction production;
@@ -259,7 +259,7 @@ void offer_projection() {
     config.players.push_back({2, 2, 0});
     config.player_economy->players.push_back({2, f(250), f(10000), 2, 5});
     config.fiscal->players.push_back({2, true, f(1)});
-    config.production->players.push_back({2, false, true, false, f(50), f(0), {}, {}, {}});
+    config.production->players.push_back({2, false, true, false, f(50), f(0), {}, {}, {}, {}});
     galactic::ObserverSetup observer;
     observer.human_observers = {1}; observer.solo_reference_human = 1; observer.reveal_delay_seconds = f(1);
     observer.players = {{1, false, false, 0, 1, {}}, {2, true, false, 0, 1, {}}};
@@ -389,6 +389,33 @@ void offer_projection() {
             && found->admission == galactic::ProductionAdmission::credits
             && found->capability == galactic::ProductionAdmission::locked,
             "queued type exposes the story lock separately from the purchase credits denial");
+    }
+    {
+        // WST-40 DISABLE_BUILDABLE: the type stays listed (greyed), a new order is refused, the queued entry runs on, and
+        // enabling it again restores the order. The disabled list is in the state and in a re-encoded session's setup.
+        auto input = config;
+        input.production->planets[0].offers[0].seconds = f(60);
+        eawr::sim::InlineExecutor executor;
+        auto game = take(galactic::GalacticSession::create(input));
+        submit(game, buy(0, 1));
+        (void)take(game.step(executor));
+        const auto plain = game.state_sha256();
+        expect(take(game.set_production_disabled(1, 1000, true)) && !take(game.set_production_disabled(1, 1000, true)),
+            "a type is disabled once");
+        const auto rows = game.snapshot()->production_offers();
+        const auto found = std::ranges::find_if(rows, [](const auto& row) { return row.planet == 1 && row.type == 1000; });
+        expect(found != rows.end() && found->current && found->capability == galactic::ProductionAdmission::allowed
+            && found->admission == galactic::ProductionAdmission::disabled, "a disabled type is listed and cannot be ordered");
+        expect(game.state_sha256() != plain, "the disabled list joins the session digest");
+        submit(game, buy(1, 2));
+        const auto refused = take(game.step(executor));
+        expect(refused.snapshot->events().back().value == static_cast<std::uint64_t>(galactic::ProductionAdmission::disabled),
+            "a new order of a disabled type is rejected");
+        expect(refused.snapshot->production()->planets[0].queues[0].size() == 1, "the queued entry stays");
+        expect(take(game.set_production_disabled(1, 1000, false)), "enabling takes it off");
+        submit(game, buy(2, 3));
+        (void)take(game.step(executor));
+        expect(game.snapshot()->production()->planets[0].queues[0].size() == 2, "the enabled type can be ordered again");
     }
     {
         auto multiplayer = config;
@@ -853,7 +880,7 @@ galactic::GalacticSetup scale_setup(const std::uint32_t planets, const std::uint
     config.fleet_control = galactic::FleetControlSetup{{}, {{1000, false, true, false}}, {}};
     config.player_economy = galactic::PlayerEconomySetup{{{1, f(1000000), f(10000000), 2, 5}}};
     config.fiscal = galactic::FiscalSetup{f(2500), {{1, true, f(1)}}, {}};
-    config.production = galactic::ProductionSetup{5, {{1, true, pay_as_you_go, true, f(1000000), f(0), {}, {}, {}}}, {}};
+    config.production = galactic::ProductionSetup{5, {{1, true, pay_as_you_go, true, f(1000000), f(0), {}, {}, {}, {}}}, {}};
     galactic::ObserverSetup observer;
     observer.human_observers = {1}; observer.solo_reference_human = 1; observer.reveal_delay_seconds = f(1);
     observer.players = {{1, false, false, 0, 1, {}}};
@@ -1145,7 +1172,7 @@ void refund_recipient() {
     config.seats.push_back({{2}, 2, galactic::SeatKind::human, 1, true, 2});
     config.player_economy->players.push_back({2, f(25), f(10000), 2, 5});
     config.fiscal->players.push_back({2, true, f(1)});
-    config.production->players.push_back({2, true, false, true, f(50), f(0), {}, {}, {}});
+    config.production->players.push_back({2, true, false, true, f(50), f(0), {}, {}, {}, {}});
     eawr::sim::InlineExecutor serial; auto game = take(galactic::GalacticSession::create(config));
     submit(game, buy(0, 1)); (void)take(game.step(serial));
     submit(game, owner(1, {1}, 2, 1, 2));
@@ -1312,7 +1339,7 @@ galactic::GalacticSetup blocker_setup() {
     config.seats.push_back({{2}, 2, galactic::SeatKind::human, 1, true, 2});
     config.player_economy->players.push_back({2, f(250), f(10000), 2, 5});
     config.fiscal->players.push_back({2, true, f(1)});
-    config.production->players.push_back({2, true, false, true, f(50), f(0), {}, {}, {}});
+    config.production->players.push_back({2, true, false, true, f(50), f(0), {}, {}, {}, {}});
     auto& station = config.production->planets[0].offers[0];
     station.domain = galactic::ProductionDomain::space;
     station.kind = galactic::ProductionKind::starbase; station.base_level = 2;
@@ -1363,6 +1390,36 @@ void live_starbase_blockers() {
     submit(transit_game, buy(1, 1, 1, 1000, galactic::ProductionDomain::space));
     (void)take(transit_game.step(serial));
     expect(transit_game.snapshot()->production()->planets[0].queues[1].size() == 1, "in-transit fleet does not block its retained source orbit");
+    // #10297: the hostile fleet's ARRIVAL tick raises movement_conflict; the conflict tail queues the battle only after
+    // production ran, so the queued starbase must already see that conflict (WGEP-38: pending conflict skips the check).
+    {
+        auto arriving = travelling; arriving.fleets[0].orbit = 2;
+        arriving.production->planets[0].offers[0].seconds = f(100000);
+        for (auto& row : arriving.movement->access) if (row.player == 2 && row.planet == 1) row.potential_conflict = true;
+        auto game = take(galactic::GalacticSession::create(arriving));
+        submit(game, buy(0, 1, 1, 1000, galactic::ProductionDomain::space));
+        (void)take(game.step(serial));
+        submit(game, {{1, {2}, 1}, galactic::MoveFleet{arriving.fleets[0].id, {2, 1}, {}}});
+        bool arrived = false;
+        std::string trail;
+        for (int i = 0; i < 3000 && !arrived; ++i) {
+            const auto result = take(game.step(serial));
+            const auto& events = result.snapshot->events();
+            for (const auto& e : events) if (e.kind == galactic::GalacticEventKind::command_rejected) trail += " rejected:" + std::to_string(static_cast<int>(e.reason));
+            if (i % 500 == 0 || (!result.snapshot->fleets().empty() && !result.snapshot->fleets()[0].motion.transit && result.snapshot->fleets()[0].orbit == 1 && trail.find(" at1") == std::string::npos)) {
+                const auto& fleet = result.snapshot->fleets()[0];
+                trail += " i" + std::to_string(i) + (fleet.motion.transit ? "T" : "o") + std::to_string(fleet.orbit);
+                if (!fleet.motion.transit && fleet.orbit == 1) trail += " at1";
+            }
+            arrived = std::any_of(events.begin(), events.end(), [](const auto& e) { return e.kind == galactic::GalacticEventKind::movement_conflict; });
+            if (arrived) {
+                expect(std::none_of(events.begin(), events.end(), [](const auto& e) { return e.kind == galactic::GalacticEventKind::production_cancelled; }),
+                    "#10297 arrival tick with a conflict does not cancel the queued starbase");
+                expect(result.snapshot->production()->planets[0].queues[1].size() == 1, "#10297 queued starbase survives the arrival tick");
+            }
+        }
+        expect(arrived, "#10297 hostile fleet arrives with a conflict:" + trail);
+    }
     auto successor = blocker_setup(); successor.fleets[0].orbit = 2;
     successor.production->planets[0].offers[1].domain = galactic::ProductionDomain::space;
     auto promoted = take(galactic::GalacticSession::create(successor));

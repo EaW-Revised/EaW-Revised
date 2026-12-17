@@ -30,6 +30,8 @@ public:
         return Cue::none;
     }
     [[nodiscard]] bool enemy_seen() const noexcept { return enemy_seen_; }
+    // OPC-24: the script's Allow_Enemy_Sighted_VO: off counts an enemy as already sighted, on arms the next sighting.
+    void set_enemy_seen(const bool seen) noexcept { enemy_seen_ = seen; }
 private:
     bool enemy_seen_{};
 };

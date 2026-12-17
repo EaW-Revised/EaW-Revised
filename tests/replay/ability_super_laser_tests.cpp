@@ -268,6 +268,241 @@ void workers() {
     }
 }
 
+// WSPL-10/11: an immobile super laser ship (unit 1) with the enemy frigates 2 (100 away) and 3 (200 away).
+struct HoldCase {
+    std::vector<tactical::PlayerCommand> commands;
+    std::uint32_t delay{10}, expiration{4};
+    std::int64_t target_hull{3600}, sight{1000};
+    std::optional<std::int64_t> reach{50}; // the ship's attack distance; the laser itself reaches 300
+    bool profiled{}; // a motion profile without a space locomotor, as the Eclipse's data gives
+    bool locomotor{}; // a motion profile and a space locomotor
+    bool cloaks{}, autofire{};
+    unsigned ticks{60};
+    std::optional<unsigned> save_at; // save after this many ticks and go on in a session made from the save
+};
+
+struct HoldTrace {
+    std::vector<eawr::sim::EntityId> target; // the ship's attack target after each tick
+    std::vector<bool> ordered, active;
+    std::vector<std::uint64_t> ready;
+    std::vector<Fixed> hull;
+    std::vector<std::string> hashes;
+    [[nodiscard]] std::optional<std::uint64_t> released() const {
+        for (std::size_t tick = 1; tick < active.size(); ++tick) if (active[tick - 1] && !active[tick]) return tick;
+        return std::nullopt;
+    }
+    [[nodiscard]] bool holds(const std::size_t from, const std::size_t to, const eawr::sim::EntityId id) const {
+        if (to >= target.size()) return false;
+        for (auto tick = from; tick <= to; ++tick) if (target[tick] != id || !ordered[tick]) return false;
+        return true;
+    }
+};
+
+[[nodiscard]] tactical::PlayerCommand laser_at(const std::uint64_t tick, const std::uint64_t sequence, const eawr::sim::EntityId target) {
+    return command(tick, 1, sequence, 1, tactical::AbilityPayload{tactical::AbilityKind::super_laser, tactical::AbilityAction::activate, target});
+}
+
+[[nodiscard]] tactical::PlayerCommand force_at(const std::uint64_t tick) {
+    return command(tick, 1, 50, 1, tactical::ScriptRechargePayload{tactical::AbilityKind::super_laser, false, 300000});
+}
+
+HoldTrace run_hold(const HoldCase& scenario, const unsigned workers = 1) {
+    HoldTrace trace;
+    auto initial = setup();
+    initial.units = {{1, corvette_type, 1, at(0, 0), math::identity_quat(), {}},
+        {2, frigate_type, 2, at(100, 0), math::identity_quat(), {}}, {3, frigate_type, 2, at(0, 200), math::identity_quat(), {}}};
+    auto health = durability();
+    for (auto& row : health.profiles) {
+        row.max_shields = {}; row.shield_refresh = {};
+        if (row.type_id == frigate_type) row.max_hull = units(scenario.target_hull);
+    }
+    auto movement = motion();
+    if (!scenario.profiled && !scenario.locomotor) std::erase_if(movement.profiles, [](const auto& row) { return row.type_id == corvette_type; });
+    if (scenario.locomotor) movement.hyperspace_cancel_types = {corvette_type};
+    tactical::AbilityProfile ordinary;
+    ordinary.kind = tactical::AbilityKind::super_laser; ordinary.recharge_frames = 20; ordinary.expiration_frames = scenario.expiration;
+    ordinary.gui_activated_ability_name = "spha"; ordinary.supports_autofire = scenario.autofire;
+    auto holder = unit_of(corvette_type, ordinary);
+    tactical::SpecialAbilityProfile nested;
+    nested.name = "spha"; nested.style = tactical::SpecialActivationStyle::user_input;
+    nested.kind = tactical::SpecialAbilityKind::super_laser;
+    nested.service_interval = 1; nested.beam_max_range = units(300); nested.damage_per_frame = units(50);
+    nested.fire_delay_frames = scenario.delay; nested.filter.applicable_categories = 2;
+    holder.special = {nested};
+    tactical::AbilityTable table; table.profiles = {holder}; table.beam_damage_type = 0; table.humans = {1, 2};
+    if (scenario.cloaks) {
+        tactical::AbilityProfile cloak;
+        cloak.kind = tactical::AbilityKind::stealth; cloak.expiration_frames = 200; cloak.recharge_frames = 90;
+        cloak.gui_activated_ability_name = "cloak";
+        tactical::SpecialAbilityProfile handler;
+        handler.name = "cloak"; handler.kind = tactical::SpecialAbilityKind::stealth;
+        handler.style = tactical::SpecialActivationStyle::user_input;
+        handler.service_interval = tactical::special_service_interval(handler.kind);
+        auto hidden = unit_of(frigate_type, cloak);
+        hidden.special = {handler};
+        table.profiles.push_back(hidden);
+    }
+    tactical::CombatProfile source; source.type_id = corvette_type; source.category_bits = 1;
+    if (scenario.reach) source.max_attack_distance = units(*scenario.reach);
+    if (scenario.autofire) { // a ship without a weapon picks no target of its own
+        tactical::WeaponProfile weapon;
+        weapon.range = units(300); weapon.min_recharge_hundredths = 10; weapon.max_recharge_hundredths = 10;
+        weapon.cone_width = units(360); weapon.cone_height = units(180);
+        weapon.shot = tactical::ShotProfile{units(10), 0, units(1000), units(1000), true, true, {}};
+        source.weapons = {weapon};
+    }
+    tactical::CombatProfile target; target.type_id = frigate_type; target.category_bits = 2;
+    target.collision = tactical::CollisionBox{at(-5, -5, -5), at(5, 5, 5)};
+    tactical::CombatTable combat; combat.profiles = {source, target};
+    const std::vector<tactical::SensorProfile> sensors{{corvette_type, units(scenario.sight)}, {frigate_type, units(1000)}};
+    auto created = tactical::TacticalSession::create(initial, sensors, health, movement, std::nullopt, combat, {}, table);
+    expect(static_cast<bool>(created), "WSPL-10: the immobile laser fixture binds");
+    if (!created) { std::cerr << created.error().message << '\n'; return trace; }
+    std::optional<tactical::TacticalSession> world(std::move(created).value());
+    const eawr::platform::ThreadWorkerAdapter executor(workers);
+    for (unsigned tick = 0; tick < scenario.ticks; ++tick) {
+        if (scenario.save_at == tick) {
+            const auto saved = world->save_checkpoint_state();
+            auto fresh = tactical::TacticalSession::from_replay(world->record(), sensors, health, movement, std::nullopt, combat, {}, table);
+            expect(saved && fresh && fresh.value().load_checkpoint_state(saved.value()), "WSPL-10: the battle saves and loads");
+            if (!saved || !fresh) return trace;
+            const auto again = fresh.value().save_checkpoint_state();
+            expect(again && again.value() == saved.value(), "WSPL-10: the loaded battle saves the same bytes");
+            world.emplace(std::move(fresh).value());
+        }
+        for (const auto& entry : scenario.commands)
+            if (entry.key.tick == tick) expect(static_cast<bool>(world->submit(entry)), "WSPL-10: a command submits");
+        const auto stepped = world->step(executor);
+        expect(static_cast<bool>(stepped), "WSPL-10: the tick succeeds");
+        if (!stepped) break;
+        trace.hashes.push_back(stepped.value().state_sha256);
+        const auto combat_state = world->combat_state(1);
+        const auto ability = world->ability_state(1);
+        const auto hurt = world->durability_state(2);
+        trace.target.push_back(combat_state ? combat_state->attack_target : eawr::sim::EntityId{});
+        trace.ordered.push_back(combat_state && combat_state->direct);
+        trace.active.push_back(ability && ability->slots.front().active);
+        trace.ready.push_back(ability ? ability->slots.front().ready_tick : 0);
+        trace.hull.push_back(hurt ? hurt->hull : Fixed{});
+    }
+    return trace;
+}
+
+void target_is_held() {
+    HoldCase plain; plain.commands = {laser_at(0, 0, 2)};
+    const auto shot = run_hold(plain);
+    const auto off = shot.released();
+    expect(off.has_value() && shot.hull.back() < units(3600) && shot.hull.back() > Fixed{}, "WSPL-10 control: the shot lands and the target lives");
+    expect(shot.holds(0, 0, 2), "WSPL-10: the order makes the target the ship's attack target before the charge");
+    expect(shot.holds(0, plain.ticks - 1, 2), "WSPL-10: the target outlives the burn, out of the ship's own reach");
+    auto profiled = plain; profiled.profiled = true;
+    const auto speed_only = run_hold(profiled);
+    expect(speed_only.released().has_value() && speed_only.holds(0, plain.ticks - 1, 2),
+        "WSPL-10: a ship with a speed but no space locomotor holds the target too");
+    auto mobile = plain; mobile.locomotor = true;
+    const auto moving = run_hold(mobile);
+    expect(moving.released().has_value() && moving.target[0] == 0, "WSPL-10: a ship with a space locomotor takes no attack target from the laser order");
+    // Own choice: with the enemies in reach the autofire pass fires at the target the ship picked, without an order's hold.
+    HoldCase own; own.reach = 300; own.autofire = true;
+    own.commands = {command(0, 1, 0, 1, tactical::AbilityPayload{tactical::AbilityKind::super_laser, tactical::AbilityAction::autofire_on})};
+    const auto picked = run_hold(own);
+    expect(picked.released().has_value(), "WSPL-10 control: autofire fires the laser");
+    expect(std::none_of(picked.ordered.begin(), picked.ordered.end(), [](const bool ordered) { return ordered; }),
+        "WSPL-10: autofire doesn't make its target an ordered one");
+}
+
+void target_is_dropped() {
+    const auto dropped = [](HoldCase scenario, const std::string& what, const std::size_t before, const std::size_t after) {
+        const auto run = run_hold(scenario);
+        const bool held = run.holds(0, before, 2), gone = after < run.target.size() && run.target[after] == 0 && !run.ordered[after];
+        expect(held, "WSPL-10: the target is held until " + what);
+        expect(gone, "WSPL-10: the target is dropped by " + what);
+        if (held && gone) return;
+        std::cerr << what << ':';
+        for (std::size_t tick = 0; tick < run.target.size(); ++tick) std::cerr << ' ' << run.target[tick] << (run.ordered[tick] ? "o" : "-");
+        std::cerr << '\n';
+    };
+    HoldCase base; base.commands = {laser_at(0, 0, 2)};
+    auto death = base; death.target_hull = 100;
+    const auto kill = run_hold(death);
+    const auto died = std::find(kill.hull.begin(), kill.hull.end(), Fixed{});
+    expect(died != kill.hull.end(), "WSPL-10 control: the beam kills the target");
+    if (died != kill.hull.end()) {
+        const auto tick = static_cast<std::size_t>(died - kill.hull.begin());
+        dropped(death, "its death", tick - 1, tick);
+    }
+    auto cloak = base; cloak.cloaks = true;
+    cloak.commands.push_back(command(30, 2, 0, 2, tactical::AbilityPayload{tactical::AbilityKind::stealth, tactical::AbilityAction::activate}));
+    dropped(cloak, "its cloak", 29, 59);
+    auto fog = base; fog.sight = 130; fog.ticks = 150;
+    fog.commands.push_back(command(20, 2, 0, 2, tactical::MovePayload{at(1000, 0)}));
+    dropped(fog, "fog", 20, 149);
+    auto friendly = base; friendly.commands.push_back(command(30, 2, 0, 2, tactical::ScriptChangeOwnerPayload{1}));
+    dropped(friendly, "its change to a friendly owner", 29, 32);
+    auto taken = base; taken.commands.push_back(command(30, 1, 1, 1, tactical::ScriptChangeOwnerPayload{2}));
+    dropped(taken, "the ship's change of owner", 29, 30);
+    auto replaced = base; replaced.commands.push_back(laser_at(45, 1, 3));
+    const auto second = run_hold(replaced);
+    expect(second.holds(0, 44, 2) && second.holds(45, 59, 3), "WSPL-10: a new laser order replaces the target");
+}
+
+void forced_recharge() {
+    HoldCase base; base.commands = {laser_at(0, 0, 2)};
+    const auto plain = run_hold(base);
+    const auto end = plain.released();
+    expect(end.has_value(), "WSPL-11 control: the undisturbed use ends");
+    if (!end) return;
+    auto charging = base; charging.commands.push_back(force_at(3));
+    const auto shot = run_hold(charging);
+    expect(shot.ready[3] == 3 + 300000, "WSPL-11 control: the forced time is set during the charge");
+    expect(shot.hull == plain.hull && shot.released() == end && shot.ready.back() == plain.ready.back(),
+        "WSPL-11: a time forced during the charge leaves the shot alone and the normal recharge replaces it");
+    auto burning = base; burning.expiration = 30;
+    const auto full = run_hold(burning);
+    burning.commands.push_back(force_at(15));
+    const auto cut = run_hold(burning);
+    expect(full.released() && *full.released() > 30 && full.hull[15] < units(3600), "WSPL-11 control: the undisturbed burn is under way at tick 15");
+    expect(cut.released() == std::optional<std::uint64_t>{16}, "WSPL-11: a time forced during the burn ends it at the next service");
+    expect(cut.ready.back() == 16 + 20 && cut.hull.back() > full.hull.back(), "WSPL-11: the cut burn is followed by the normal recharge");
+    expect(cut.holds(0, 59, 2), "WSPL-11: the cut burn leaves the attack target");
+    auto broken = base; broken.commands.push_back(force_at(3));
+    broken.commands.push_back(command(6, 2, 0, 2, tactical::DamagePayload{units(10000), tactical::hull_target}));
+    const auto lost = run_hold(broken);
+    expect(lost.released() && *lost.released() <= 7 && lost.ready.back() == 3 + 300000,
+        "WSPL-11: a charge that ends without a beam leaves the forced time");
+    auto unforced = base; unforced.commands.push_back(broken.commands.back());
+    const auto free = run_hold(unforced);
+    expect(free.released() && free.ready.back() == *free.released(), "WSPL-05: a charge that ends without a beam costs no recharge");
+    // The target dies around the tick the burn ends: the use ends once, the target is gone and the time forced next holds.
+    for (const auto tick : {*end - 1, *end, *end + 1}) {
+        auto both = base;
+        both.commands.push_back(command(tick, 2, 0, 2, tactical::DamagePayload{units(10000), tactical::hull_target}));
+        const auto natural = run_hold(both);
+        expect(natural.released() && *natural.released() >= *end - 1 && *natural.released() <= *end
+            && natural.ready.back() == *natural.released() + 20 && natural.target[tick] == 0,
+            "WSPL-11: a target that dies as the burn ends leaves one recharge and no attack target");
+        both.commands.push_back(force_at(tick + 1));
+        const auto locked = run_hold(both);
+        expect(!locked.active.back() && locked.ready.back() == tick + 1 + 300000,
+            "WSPL-11: a time forced the tick after the target is gone holds");
+    }
+}
+
+void held_target_is_canonical() {
+    HoldCase base; base.commands = {laser_at(0, 0, 2), force_at(13)};
+    base.expiration = 8;
+    const auto reference = run_hold(base);
+    for (const auto count : {2U, 4U, 8U})
+        expect(run_hold(base, count).hashes == reference.hashes, "WSPL-10: the held target hashes equal on 1/2/4/8 workers");
+    // While charging, while burning with the time forced, and after the burn with the target still held.
+    for (const auto tick : {5U, 14U, 30U}) {
+        auto saved = base; saved.save_at = tick;
+        const auto loaded = run_hold(saved);
+        expect(loaded.hashes == reference.hashes && loaded.target == reference.target && loaded.ready == reference.ready,
+            "WSPL-10: a save and load in the middle changes nothing");
+    }
+}
+
 } // namespace
 
 void test_super_laser_controls() {
@@ -277,6 +512,10 @@ void test_super_laser_controls() {
     continuation_outlives_expiry();
     published_phases();
     workers();
+    target_is_held();
+    target_is_dropped();
+    forced_recharge();
+    held_target_is_canonical();
 }
 
 } // namespace ability_tests

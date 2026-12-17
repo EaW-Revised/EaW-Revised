@@ -44,15 +44,17 @@ private:
     const EawrTacticalHud& bar_;
 };
 
-// GBT-26: how far above its slot box the bar's plate ends (pixels), where that is a thin border: the middle of seven
-// columns across the box. 0 for a bar that paints on past kBorderReach (queue lights, a status row) or not at all.
-float border_height(const EawrTacticalHud& bar, const Rect2& grid, const float ui) {
+// GBT-26: how far above its slot box (`step` -1) or below it (+1) the bar's plate ends (pixels), where that is a thin
+// border: the middle of seven columns across the box. 0 for a bar that paints on past kBorderReach (queue lights, a
+// status row, a bar body) or not at all.
+float border_height(const EawrTacticalHud& bar, const Rect2& grid, const float ui, const float step = -1.0F) {
     const float reach = kBorderReach * ui;
     std::array<float, 7> heights{};
     for (std::size_t column = 0; column < heights.size(); ++column) {
         const float x = grid.position.x + grid.size.x * static_cast<float>(column + 1) / 8.0F;
         float height = 0.0F;
-        while (height <= reach && bar.authored_art_solid(x, grid.position.y - height - 0.5F)) height += 1.0F;
+        const float edge = step < 0.0F ? grid.position.y : grid.get_end().y;
+        while (height <= reach && bar.authored_art_solid(x, edge + step * (height + 0.5F))) height += 1.0F;
         heights[column] = height;
     }
     std::sort(heights.begin(), heights.end());
@@ -125,7 +127,9 @@ bool GalacticBuildTray::layout_replaced(GalacticMode::State& state) {
     const auto card = state.planet_info_card_across();
     const LayoutKey key{state.selected_planet, state.selected_hud.space_tab, ui, state.hud->get_size(), *grid,
         card ? Rect2(card->first, card->second, 0.0F, 0.0F) : Rect2(), true, open_};
-    if (replacing_ && shown_key_ && *shown_key_ == key && shown_choices_ == choices && panel_->is_visible()) return true;
+    if (shown_key_ && *shown_key_ == key && shown_choices_ == choices && (replacing_ ? panel_->is_visible() : bar_kept_))
+        return true;
+    bar_kept_ = false;
     auto grouping = group_choices(state, tray::replace_header_gap_share);
     if (!grouping) return false;
     shown_key_ = key;
@@ -142,9 +146,22 @@ bool GalacticBuildTray::layout_replaced(GalacticMode::State& state) {
     max_width_ = card ? tray::width_beside_card(grid->position.x, full_width_, card->first, card->second, kRidingMargin * ui)
                       : full_width_;
     normal_width_ = units ? std::min(static_cast<float>(*units) * ui, max_width_) : max_width_;
+    // GBT-27: with no choices the tray stands empty at the normal width. A tray as wide as the bar has nothing to keep:
+    // the original bar shows.
+    const bool empty = !state.selected_hud.has_choices;
+    if (empty && normal_width_ >= full_width_ - 0.5F) {
+        restore_bar();
+        if (panel_) panel_->hide();
+        if (handle_) handle_->hide();
+        handle_docked_ = false;
+        bar_kept_ = true;
+        return true;
+    }
+    const bool expanded = open_ && !empty;
 
     const float bottom = grid->get_end().y;
     border_ = border_height(*state.command_bar, *grid, ui);
+    foot_ = border_height(*state.command_bar, *grid, ui, 1.0F);
     const float handle_height = static_cast<float>(layout.handle.height) * ui;
     const float available = std::max(0.0F, free_height(state, bottom) - std::max(strip_height_, handle_height));
     // The class split or the broad rows (GBT-05) is the add-on tray's own choice for this planet (its header gap, width
@@ -159,7 +176,7 @@ bool GalacticBuildTray::layout_replaced(GalacticMode::State& state) {
     float width = tray::content_width(fallback, grouping->full, normal_width_, max_width_);
     grouping->full.panel_width = grouping->compact.panel_width = width;
     // Every choice stays reachable: an expanded tray that would lose some beside the card takes the bar's width.
-    if (open_ && width < full_width_
+    if (expanded && width < full_width_
         && tray::fit_to_height(fallback, grouping->full, grouping->compact, grouping->options, available).packed.omitted != 0) {
         width = full_width_;
         grouping->full.panel_width = grouping->compact.panel_width = width;
@@ -167,7 +184,7 @@ bool GalacticBuildTray::layout_replaced(GalacticMode::State& state) {
     broad_rows_ = broad;
     // GBT-25: on the broad headings, break out the narrow groups this tray still has room for.
     auto groups = !broad ? grouping->fine
-        : open_ ? tray::break_out_expanded(grouping->broad, grouping->narrow, grouping->full, grouping->compact,
+        : expanded ? tray::break_out_expanded(grouping->broad, grouping->narrow, grouping->full, grouping->compact,
                       grouping->options, available)
                 : tray::break_out_collapsed(grouping->broad, grouping->narrow, grouping->full);
     // Legacy #10296: on the fine headings, what the fold would put in Other keeps its broad heading when that fits (both states).
@@ -183,7 +200,7 @@ bool GalacticBuildTray::layout_replaced(GalacticMode::State& state) {
 
     tray::TrayGeometry geometry;
     std::vector<tray::Group> shown_groups;
-    if (open_) {
+    if (expanded) {
         auto fit = tray::fit_to_height(groups, grouping->full, grouping->compact, grouping->options, available);
         compact_ = fit.compact;
         const auto& metrics = fit.compact ? grouping->compact : grouping->full;
@@ -200,7 +217,9 @@ bool GalacticBuildTray::layout_replaced(GalacticMode::State& state) {
         auto collapsed = tray::pack_collapsed(groups, grouping->full);
         compact_ = false;
         geometry = tray::place(collapsed.packed, grouping->full, grid->position.x, bottom);
-        const float height = std::max(collapsed.packed.height, grid->size.y + border_);
+        // GBT-27: the empty tray is as tall as two headed rows, so what rides on it does not jump between planets.
+        const float blank = empty ? tray::empty_collapsed_height(grouping->full) : 0.0F;
+        const float height = std::max({collapsed.packed.height, blank, grid->size.y + border_});
         geometry.panel = {grid->position.x, bottom - height, width, height};
         hidden_ = collapsed.hidden;
         omitted_by_layout_ = 0;
@@ -215,11 +234,17 @@ bool GalacticBuildTray::layout_replaced(GalacticMode::State& state) {
     show_choices(state, *grouping, geometry, shown_groups, entry_scale);
 
     place_replaced_handle(state);
+    // GBT-27: nothing to open. The handle keeps its place in the layout (the queue strip's gap) but is not there.
+    if (empty) {
+        handle_->hide();
+        handle_docked_ = false;
+    }
     return true;
 }
 
 void GalacticBuildTray::place_replaced_handle(GalacticMode::State& state) {
-    // A tab in the middle of the tray's top edge, between the two queues, with an arrow for what a press does.
+    // A tab in the middle of the tray's top edge, between the two queues, with an arrow for what a press does, or in
+    // its place the number of choices the collapsed rows leave out (legacy #10575).
     const auto& definition = layout_->handle;
     const float ui = static_cast<float>(state.command_bar->placement().scale);
     const Vector2 size(static_cast<float>(definition.width) * ui * kHandleWidthShare,
@@ -238,6 +263,23 @@ void GalacticBuildTray::place_replaced_handle(GalacticMode::State& state) {
     }
     rendering->canvas_item_clear(arrow_item_);
     const Vector2 centre = size * 0.5F;
+    const Color face(0.84F, 0.9F, 1.0F, 1.0F);
+    const Color dark(0.04F, 0.08F, 0.2F, 1.0F); // the rim keeps the face readable on a mod's bright button
+    shown_count_ = tray::handle_count(open_, hidden_);
+    const Ref<Font> font = handle_text_->font();
+    if (!shown_count_.empty() && font.is_valid()) {
+        // The text gets smaller, never the button wider.
+        const String text = String::utf8(shown_count_.c_str());
+        int pixels = std::max(6, static_cast<int>(std::lround(size.y * 0.65F)));
+        const auto width = [&] { return font->get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, pixels).x; };
+        while (pixels > 6 && width() > size.x * 0.66F) --pixels;
+        const Vector2 at(std::round(centre.x - width() * 0.5F),
+            std::round(centre.y + static_cast<float>(pixels) * 0.39F)); // half the height of the digits
+        font->draw_string_outline(arrow_item_, at, text, HORIZONTAL_ALIGNMENT_LEFT, -1, pixels,
+            std::max(2, pixels / 4), dark);
+        font->draw_string(arrow_item_, at, text, HORIZONTAL_ALIGNMENT_LEFT, -1, pixels, face);
+        return;
+    }
     const float half = size.y * 0.3F, rise = size.y * 0.18F;
     const float tip = open_ ? rise : -rise;
     PackedVector2Array points;
@@ -245,12 +287,11 @@ void GalacticBuildTray::place_replaced_handle(GalacticMode::State& state) {
     points.push_back(centre + Vector2(half, -tip));
     points.push_back(centre + Vector2(0.0F, tip));
     PackedColorArray colour;
-    colour.push_back(Color(0.84F, 0.9F, 1.0F, 1.0F));
+    colour.push_back(face);
     rendering->canvas_item_add_polygon(arrow_item_, points, colour);
-    // A dark rim keeps the arrow readable on a mod's bright button.
     points.push_back(points[0]);
     PackedColorArray rim;
-    rim.push_back(Color(0.04F, 0.08F, 0.2F, 1.0F));
+    rim.push_back(dark);
     rendering->canvas_item_add_polyline(arrow_item_, points, rim, std::max(1.0F, 1.5F * ui), true);
 }
 
@@ -529,6 +570,7 @@ void GalacticBuildTray::restore_bar() {
     if (state_ && state_->command_bar) state_->command_bar->set_art_holes({});
     planet_info_lift_ = 0.0F;
     hidden_ = 0;
+    shown_count_.clear();
     grid_.reset();
     if (arrow_item_.is_valid()) RenderingServer::get_singleton()->canvas_item_clear(arrow_item_);
     if (handle_text_) handle_text_->show();

@@ -420,12 +420,11 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_BATTLE_JOIN", u"Join"},
     // #9966 (owner 12-08): the notice of a join prompt whose side choice timed out; the two join buttons are disabled.
     {"TEXT_EAWR_BATTLE_JOIN_TIME_UP", u"Time is up: you can no longer join a side"},
-    // #9635: the third button of the join prompt names the seat's current state (owner 12-05: "Don't get involved" while it stays
-    // out, the default); pressing it switches to the other state until the battle starts. The tooltip says what a press does.
-    {"TEXT_EAWR_STAY_OUT", u"Don't get involved"},
-    {"TEXT_EAWR_SPECTATING", u"Spectating"},
-    {"TEXT_EAWR_STAY_OUT_TIP", u"You stay out of this battle and keep playing on the galaxy. Click to watch the battle as a spectator."},
-    {"TEXT_EAWR_SPECTATING_TIP", u"You will watch this battle as a spectator. Click to stay out of it and keep playing on the galaxy."},
+    // #9635, #10375: the third button under the join pair keeps the seat on the galaxy. While the battle runs that seat's
+    // galaxy shows "Battle in progress: <planet>" with "Watch battle" (and this tooltip), which makes it a spectator of the battle (DEV-42).
+    {"TEXT_EAWR_STAY_OUT", u"Stay out"},
+    {"TEXT_EAWR_STAY_OUT_TIP", u"You stay out of this battle and keep playing on the galaxy."},
+    {"TEXT_EAWR_WATCH_BATTLE_TIP", u"Watch this battle as a spectator. You command nothing in it."},
     // #9634 (DEV-43): the retreat button of the pending-battle prompt and the reason its tooltip gives while it is disabled.
     {"TEXT_EAWR_PENDING_RETREAT", u"Retreat"},
     {"TEXT_EAWR_SET_BY_MOD", u"Set by the mod."},
@@ -446,6 +445,8 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_PENDING_RETREAT_NOT_SIDE", u"You are not a side in this battle."},
     {"TEXT_EAWR_PENDING_RETREAT_UNAVAILABLE", u"Retreat is unavailable."},
     {"TEXT_EAWR_WATCH_BATTLE", u"Watch battle"},
+    {"TEXT_EAWR_SPECTATING", u"Spectating"},
+    {"TEXT_EAWR_BATTLE_IN_PROGRESS", u"Battle in progress: %s"}, // %s is the planet's displayed name
     {"TEXT_EAWR_GALACTIC_MAP", u"Galactic map"},
     // #8823 (owner rule 1): the tooltip of the disabled retreat button of a joiner who may not retreat the side it joined.
     {"TEXT_EAWR_RETREAT_JOINER_BARRED", u"Only the players of this side's own faction can order its retreat."},

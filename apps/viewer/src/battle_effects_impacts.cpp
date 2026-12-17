@@ -351,11 +351,17 @@ bool BattleEffects::advance_until(const std::uint64_t target) {
             return false;
         }
         std::size_t next = 0;
-        for (auto effect = effects_.begin(); effect != effects_.end();) {
+        // Preserve the order of after_step and all survivors. Move the tail only once
+        // when a burst of particles drains together, just as on the folded path above.
+        auto kept = effects_.begin();
+        for (auto effect = effects_.begin(); effect != effects_.end(); ++effect) {
             bool gone = false;
             if (effect->born <= samples_) after_step(*effect, batch_stats_[next++], gone);
-            effect = gone ? effects_.erase(effect) : effect + 1;
+            if (gone) continue;
+            if (kept != effect) *kept = std::move(*effect);
+            ++kept;
         }
+        effects_.erase(kept, effects_.end());
     }
     return true;
 }
@@ -365,10 +371,9 @@ bool BattleEffects::update_corrupt_effects(const sim::tactical::TacticalSnapshot
     // WHE-33/34: one following recipient effect, refreshed in place and removed with its status.
     for (auto effect = effects_.begin(); effect != effects_.end();) {
         if (effect->corrupt_target == sim::invalid_entity_id || effect->detached) { ++effect; continue; }
-        const auto instance = std::find_if(latest.instances().begin(), latest.instances().end(),
-            [&](const auto& row) { return row.entity_id == effect->corrupt_target; });
+        const auto* instance = space::find_instance(latest, effect->corrupt_target);
         const auto shown = units(effect->corrupt_target);
-        if (instance == latest.instances().end() || !instance->corrupt || !shown) {
+        if (!instance || !instance->corrupt || !shown) {
             const auto detached = registry_->detach(effect->handle);
             effect->detached = true;
             effect->drain_from = effect->age;
@@ -432,14 +437,19 @@ template <typename SampleOf>
 bool BattleEffects::update_lure_effects(const sim::tactical::TacticalSnapshot& latest, const UnitLookup& units, const double presented_tick, SampleOf& sample_of) {
     // WLU-09: one effect per luring team at its formation centre (the mean of its shown craft),
     // while a craft's LURE is on; it follows the team and drains when the ability ends.
+    // Still retire previously active team effects on the first frame with no lures.
+    const bool any_lure = std::any_of(latest.instances().begin(), latest.instances().end(), [](const auto& instance) {
+        return std::any_of(instance.abilities.begin(), instance.abilities.end(), [](const auto& ability) {
+            return ability.kind == tactical::AbilityKind::lure && ability.active;
+        });
+    });
     const auto lure_of = [&](const tactical::Squadron& team) -> std::optional<std::pair<std::array<double, 3>, const std::string*>> {
         std::array<double, 3> sum{};
         std::size_t shown_count = 0;
         const std::string* particle = nullptr;
         for (const auto member : team.members) {
-            const auto instance = std::find_if(latest.instances().begin(), latest.instances().end(),
-                [&](const auto& row) { return row.entity_id == member; });
-            if (instance == latest.instances().end()) continue;
+            const auto* instance = space::find_instance(latest, member);
+            if (!instance) continue;
             const bool luring = std::any_of(instance->abilities.begin(), instance->abilities.end(), [](const auto& ability) {
                 return ability.kind == tactical::AbilityKind::lure && ability.active;
             });
@@ -459,7 +469,7 @@ bool BattleEffects::update_lure_effects(const sim::tactical::TacticalSnapshot& l
         if (effect->lure_team == sim::invalid_entity_id || effect->detached) { ++effect; continue; }
         const auto team = std::find_if(latest.squadrons().begin(), latest.squadrons().end(),
             [&](const auto& row) { return row.container == effect->lure_team; });
-        const auto centre = team != latest.squadrons().end() ? lure_of(*team) : std::nullopt;
+        const auto centre = any_lure && team != latest.squadrons().end() ? lure_of(*team) : std::nullopt;
         if (!centre) {
             const auto detached = registry_->detach(effect->handle);
             effect->detached = true;
@@ -475,6 +485,7 @@ bool BattleEffects::update_lure_effects(const sim::tactical::TacticalSnapshot& l
         }
         ++effect;
     }
+    if (!any_lure) return true;
     for (const auto& team : latest.squadrons()) {
         if (std::any_of(effects_.begin(), effects_.end(), [&](const auto& effect) {
                 return effect.lure_team == team.container && !effect.detached;
@@ -524,11 +535,13 @@ bool BattleEffects::update_charged_effects(const sim::tactical::TacticalSnapshot
         }
         ++effect;
     }
+    if (blast_phases.empty()) return true;
     for (const auto& instance : latest.instances()) {
         const auto phase = blast_phase(instance.entity_id);
+        if (!phase) continue;
         const auto shown = units(instance.entity_id);
         const auto type = types_.find(instance.type_id);
-        if (!phase || !shown || type == types_.end()) continue;
+        if (!shown || type == types_.end()) continue;
         const auto& particle = *phase ? type->second.blast_charged_particle : type->second.blast_charging_particle;
         if (particle.empty() || std::any_of(effects_.begin(), effects_.end(), [&](const auto& effect) {
             return effect.blast_owner == instance.entity_id && !effect.detached;
@@ -548,7 +561,6 @@ void BattleEffects::remember_effect_units(const sim::tactical::TacticalSnapshot&
     // Where each unit stood the last frame the local player saw it; one that is in the session
     // but hidden now is forgotten, so what stays for a unit that left is its last visible frame.
     for (const tactical::TacticalInstance& instance : latest.instances()) {
-        entity_types_[instance.entity_id] = instance.type_id;
         if (const auto unit = units(instance.entity_id)) last_seen_[instance.entity_id] = *unit;
         else last_seen_.erase(instance.entity_id);
     }
@@ -691,7 +703,8 @@ bool BattleEffects::present_combat_effects(const platform::LiveTickEvents& recor
         if ((event.outcome & tactical::hit_outcome_redirected) != 0U) continue;
         // Shown when the local player sees the target: a lethal hit's target has left the
         // session by that tick, and its last visible frame stands for it (#370 review 1).
-        if (!last_seen_.contains(event.target)) continue;
+        const auto* seen_target = last_seen_.find(event.target);
+        if (!seen_target) continue;
         ++hit_events_[record.tick];
         const auto shooter = entity_types_.find(event.shooter);
         const ProjectileLook* found = nullptr;
@@ -739,7 +752,7 @@ bool BattleEffects::present_combat_effects(const platform::LiveTickEvents& recor
             const V flight = sub(contact, vec(event.origin));
             std::array<double, 3> place = at;
             std::optional<space::Vec3d> normal;
-            const UnitFrame& target = last_seen_.at(event.target);
+            const UnitFrame& target = seen_target->second;
             const auto target_looks = types_.find(target.type);
             std::optional<space::ShieldSegmentHit> shield_hit;
             if (target_looks != types_.end() && !target_looks->second.collision.triangles.empty()) {
@@ -790,7 +803,7 @@ bool BattleEffects::present_combat_effects(const platform::LiveTickEvents& recor
             return false;
         }
         // BP-63: then one of the target type's Damage_Hit_Particles at the contact.
-        if (const auto target_looks = types_.find(last_seen_.at(event.target).type); target_looks != types_.end()) {
+        if (const auto target_looks = types_.find(seen_target->second.type); target_looks != types_.end()) {
             if (const std::string* pick = hit_pick(target_looks->second.damage_hits, live::HitParticleList::damage,
                                                    event, hit);
                 pick != nullptr && !process_spawn(*pick, at, {}, "damage_hit", record.tick, event.target,
@@ -814,14 +827,16 @@ bool BattleEffects::present_reached_effects(const std::span<const platform::Live
         // A full-team no-op leaves started_tick/recharge unchanged and emits nothing.
         const auto* after_refill = snapshot_for(record.tick);
         if (after_refill) for (const auto& instance : after_refill->instances()) {
-            if (!units(instance.entity_id)) continue;
-            const auto type = types_.find(instance.type_id);
-            if (type == types_.end()) continue;
             for (const auto& ability : instance.abilities) {
+                if (ability.started_tick + 1 != record.tick) continue;
+                const bool concentrate = ability.kind == tactical::AbilityKind::concentrate_fire && ability.active;
+                const bool corrupt = ability.kind == tactical::AbilityKind::corrupt_systems && ability.position;
+                if ((!concentrate && !corrupt) || !units(instance.entity_id)) continue;
+                const auto type = types_.find(instance.type_id);
+                if (type == types_.end()) continue;
                 // WHE-78: an activation flash at the chosen target, once per start. The
                 // authored emitters drain normally; the ability's duration does not retrigger it.
-                if (ability.kind == tactical::AbilityKind::concentrate_fire && ability.active
-                    && ability.started_tick + 1 == record.tick) {
+                if (concentrate) {
                     const auto target = units(ability.target);
                     const auto before = effects_.size();
                     const auto authored_scale = type->second.concentrate_scale;
@@ -835,8 +850,7 @@ bool BattleEffects::present_reached_effects(const std::span<const platform::Live
                         if (effect.lifetime == 0) effect.lifetime = std::numeric_limits<std::uint32_t>::max();
                     }
                 }
-                if (ability.kind != tactical::AbilityKind::corrupt_systems || !ability.position
-                    || ability.started_tick + 1 != record.tick) continue;
+                if (!corrupt) continue;
                 const auto convert = [](const sim::math::Fixed value) {
                     return static_cast<double>(value.raw()) / static_cast<double>(sim::math::Fixed::scale);
                 };
@@ -989,7 +1003,7 @@ bool BattleEffects::present_reached_effects(const std::span<const platform::Live
             if (event.kind == tactical::EventKind::unit_destroyed || event.kind == tactical::EventKind::spin_away_ended) {
                 if (!process_spawn(type->second.death_explosion, unit.position, basis, "death", record.tick)) return false;
                 if (event.kind == tactical::EventKind::unit_destroyed) seen_deaths_[event.unit] = record.tick;
-                last_seen_.erase(seen);
+                last_seen_.erase_slot(seen);
                 continue;
             }
             if (!hardpoint_explosion(event.hardpoint, "hardpoint")) return false;
@@ -1080,12 +1094,7 @@ bool BattleEffects::frame(const std::span<const platform::LiveTickEvents> reache
         effect.drawn = true;
         if (effect.log < spawn_log_.size()) spawn_log_[effect.log].first_age = effect.age;
     }
-    std::erase_if(projectile_visibility_, [&](const auto& entry) {
-        const auto shots = latest.projectiles();
-        const auto found = std::lower_bound(shots.begin(), shots.end(), entry.first,
-            [](const auto& shot, const auto id) { return shot.id < id; });
-        return found == shots.end() || found->id != entry.first;
-    });
+    live::retain_flying_projectiles(projectile_visibility_, latest.projectiles());
     return true;
 }
 

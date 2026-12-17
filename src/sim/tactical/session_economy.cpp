@@ -425,7 +425,29 @@ bool TacticalSession::Impl::prune_upgrade_holders(std::vector<PlayerEconomy>& ac
                 if (held.script_identity != 0) return false; // SSU-03: no station owns a direct-created object.
                 const auto current = std::lower_bound(live.begin(), live.end(), held.station,
                     [](const LiveUnit& unit, const EntityId id) { return unit.state.entity_id < id; });
-                if (current != live.end() && current->state.entity_id == held.station) return false;
+                const bool standalone_land = !setup.campaign && setup.domain == BattleDomain::land;
+                // U-R4-06: provisionally treat a holder becoming hostile like a lost holder.
+                if (current != live.end() && current->state.entity_id == held.station
+                    && (!standalone_land || allied(account.player, current->state.owner))) return false;
+                // LR4-24 / WPR-57: only a completed object may move. Search on holder loss,
+                // using the research owner's faction, in stable entity order (retail ties unknown).
+                if (standalone_land) {
+                    const auto* owner = player_of(account.player);
+                    if (owner != nullptr) for (const auto& candidate : live) {
+                        if (candidate.state.entity_id == held.station || !allied(account.player, candidate.state.owner)
+                            || !economy.player(candidate.state.owner) || economy.pads.child(candidate.state.type_id)) continue;
+                        const auto* pad = economy.pads.point(candidate.state.type_id);
+                        if (pad && pad->build_pad) continue;
+                        const auto* menu = economy.menu(candidate.state.type_id, owner->faction_id);
+                        const auto* option = menu && menu->station_producer ? menu->find(held.type) : nullptr;
+                        if (!option || option->kind != BuildKind::upgrade) continue;
+                        held.station = candidate.state.entity_id;
+                        changed = true;
+                        return false;
+                    }
+                    changed = true;
+                    return true;
+                }
                 if (setup.campaign) {
                     const auto owner = std::find_if(setup.players.begin(), setup.players.end(), [&](const auto& p) { return p.player_id == account.player; });
                     if (owner != setup.players.end()) for (const auto& player : setup.players) {
@@ -612,7 +634,15 @@ ProductionCounts TacticalSession::Impl::production_counts(const PlayerId buyer, 
         for (const auto& player : setup.players) {
             if (!allied(player.player_id, buyer)) continue;
             const auto slot = ownership_slot(player.player_id, type);
-            auto current = slot != ownership_keys.size() ? (committed ? committed_ownership_counts[slot] : ownership_counts[slot]) : 0;
+            std::uint64_t current = 0;
+            if (slot != ownership_keys.size()) {
+                current = committed ? committed_ownership_counts[slot] : ownership_counts[slot];
+                if (land) {
+                    current += land->resident_count({player.player_id, type}, committed, completed_tick);
+                    // Unrestricted options can query cold ownership scratch without a recount.
+                    current -= std::min(current, land->direct_counts[slot].count(committed, completed_tick));
+                }
+            }
             auto has = current;
             std::uint64_t lifetime = 0;
             const auto account = std::find_if(accounts.begin(), accounts.end(),
@@ -621,6 +651,7 @@ ProductionCounts TacticalSession::Impl::production_counts(const PlayerId buyer, 
                 has += static_cast<std::uint64_t>(std::count_if(account->completed.begin(), account->completed.end(),
                     [type](const CompletedBuild& entry) { return entry.type == type; }));
                 current = has + static_cast<std::uint64_t>(std::count(account->pool.begin(), account->pool.end(), type));
+                if (land) current += land->transfer_count(*account, type, committed, completed_tick);
                 for (const auto& queue : account->queues) {
                     const auto queued = static_cast<std::uint64_t>(std::count_if(queue.begin(), queue.end(),
                         [type](const QueueEntry& entry) { return entry.type == type; }));
@@ -830,6 +861,7 @@ core::Result<bool> TacticalSession::Impl::replenish_wingmen(const EntityId leade
     Squadron next;
     if (parent) {
         next.container = parent->container;
+        next.company = parent->company; // FL-23
         for (const auto id : parent->members) if (units.find(id) != units.end()) next.members.push_back(id);
         if (next.members.empty() || next.members.size() >= profile->members.size()) return Result::success(false);
     } else next.members = {leader};
@@ -937,6 +969,56 @@ std::uint32_t TacticalSession::Impl::population_of(const TypeId type) const noex
         return 0;
     }
 
+core::Result<std::optional<math::Vec3>> TacticalSession::Impl::obey_rules_point(const PlayerId owner, const TypeId type,
+    const math::Vec3& requested, const UnitStage& staged, const std::uint64_t tick, std::uint32_t& attempt,
+    const std::uint32_t rings) const {
+        using Point = core::Result<std::optional<math::Vec3>>;
+        if (attempt == 0) {
+            // SAE-10 / debug build: a requested point inside a non-allied prevention circle starts at radius 1000.
+            for (const auto& [id, unit] : staged) {
+                static_cast<void>(id);
+                const auto* prevention = economy.prevention_of(unit.state.type_id);
+                if (prevention != nullptr && !allied(unit.state.owner, owner)
+                    && reinforcement_prevention_blocks(unit.state.position, prevention->radius, requested)) {
+                    attempt = 11;
+                    break;
+                }
+            }
+        }
+        // The debug build turns its ring from the owner's arrival facing; a side without an economy account faces 0.
+        const auto* account = economy.player(owner);
+        const auto yaw = account != nullptr ? account->reinforcement_yaw : math::Fixed{};
+        for (std::uint32_t ring = 0; ring < rings; ++ring) {
+            const auto count = attempt == 0 ? 1U : 10U;
+            for (std::uint32_t angle = 0; angle < count; ++angle) {
+                const auto candidate = reinforcement_search_candidate(requested, attempt + angle, yaw, economy.bounds);
+                if (!candidate) return Point::success(std::nullopt);
+                const auto valid = placement_valid(owner, type, *candidate, staged, tick + 1, nullptr, nullptr, nullptr, yaw);
+                if (!valid) return Point::failure(valid.error());
+                if (valid.value()) return Point::success(*candidate);
+            }
+            attempt = attempt == 0 ? 1U : attempt + 10U;
+        }
+        return Point::success(std::nullopt);
+    }
+
+core::Result<math::Vec3> TacticalSession::Impl::departure_step(const UnitState& unit) const {
+        const auto direction = facing_direction(unit.rotation);
+        if (!direction) return core::Result<math::Vec3>::failure(direction.error());
+        auto step = default_flight_step;
+        if (const auto* owner = player_of(unit.owner); owner != nullptr) {
+            const auto row = std::lower_bound(economy.faction_flight_steps.begin(), economy.faction_flight_steps.end(),
+                owner->faction_id, [](const auto& entry, const FactionId id) { return entry.first < id; });
+            if (row != economy.faction_flight_steps.end() && row->first == owner->faction_id) step = row->second;
+        }
+        auto position = unit.position;
+        math::Fixed x, y;
+        if (!math::try_multiply(direction.value().x, step, x) || !math::try_multiply(direction.value().y, step, y)
+            || !math::try_add(position.x, x, position.x) || !math::try_add(position.y, y, position.y))
+            return core::Result<math::Vec3>::failure(detail::diagnostic(diagnostic_codes::worker_failure, "departure flight is out of range"));
+        return core::Result<math::Vec3>::success(position);
+}
+
 core::Result<bool> TacticalSession::Impl::placement_valid(const PlayerId player, const TypeId type, const math::Vec3& point,
     const UnitStage& staged, const std::uint64_t tick,
     const CollisionWorld* collisions, TacticalSession::PlacementWork* work,
@@ -1032,9 +1114,11 @@ core::Result<bool> TacticalSession::Impl::placement_valid(const PlayerId player,
             collisions = &private_world;
         }
         if (collisions->layers[*selected] == nullptr) return Valid::success(true); // WR-24
+        // The sweep runs back along the arrival facing: the one given (an obeying script creation passes its owner's, 0 for a
+        // side without an economy account, TL-20), else the owner's account's; with neither there is no arrival.
         const auto* player_rules = economy.player(player);
-        if (player_rules == nullptr) return Valid::success(false);
-        auto direction = planar_direction(facing_yaw.value_or(player_rules->reinforcement_yaw));
+        if (player_rules == nullptr && !facing_yaw) return Valid::success(false);
+        auto direction = planar_direction(facing_yaw ? *facing_yaw : player_rules->reinforcement_yaw);
         if (!direction) return Valid::failure(direction.error());
         auto dx = math::multiply(direction.value().x, economy.collision_distance);
         auto dy = math::multiply(direction.value().y, economy.collision_distance);
@@ -1205,6 +1289,16 @@ std::optional<core::Result<void>> execute_economy_transfers(auto& impl, const Pl
         if (!balance) return Void::failure(balance.error());
         return finish(RejectReason::none);
     }
+    if (const auto* debit = std::get_if<ScriptDebitPayload>(&command.payload)) {
+        // WGA-100 (#10169): a script debits any player at once and the balance stops at zero.
+        if (debit->amount.raw() <= 0) return finish(RejectReason::cannot_produce);
+        const auto taken = std::min(ledger->credits.raw(), debit->amount.raw());
+        if (taken > 0) {
+            const auto balance = change_credits(*ledger, *player, math::Fixed::from_raw(-taken));
+            if (!balance) return Void::failure(balance.error());
+        }
+        return finish(RejectReason::none);
+    }
     if (const auto* grant = std::get_if<CreditGrantPayload>(&command.payload)) {
         if (grant->amount.raw() <= 0) return finish(RejectReason::cannot_produce);
         const auto balance = change_credits(*ledger, *player, grant->amount);
@@ -1285,6 +1379,10 @@ std::optional<core::Result<void>> execute_economy_production(auto& impl, const P
             [&](const TypeId type) { return impl.production_counts(issuer, type, stage.ledgers); })) {
             return finish(RejectReason::cannot_produce);
         }
+        if (impl.setup.domain == BattleDomain::land && !impl.setup.campaign && option->kind == BuildKind::upgrade
+            && redundant_land_research(impl.economy, stage.ledgers, option->type, issuer, station->second.state.owner,
+                [&](const PlayerId left, const PlayerId right) { return impl.allied(left, right); }))
+            return finish(RejectReason::cannot_produce);
         const auto entry_id = ledger->next_queue_entry_id;
         const auto preferred = command.origin == CommandOrigin::seat ? command.issuing_seat
             : station->second.state.controller_seat;
@@ -1447,6 +1545,27 @@ core::Result<void> execute_economy_reinforcement(auto& impl, const PlayerCommand
 
 } // namespace
 
+// #9996: only make the paid queue fronts and existing pad sites due. The normal services still
+// check production rules, start the next timer, publish the finished child or add a unit to the pool.
+void TacticalSession::Impl::complete_builds(const PlayerId player, const std::uint64_t tick, UnitStage& staged,
+    std::vector<PlayerEconomy>& accounts) {
+    if (auto* ledger = ledger_of(accounts, player)) {
+        for (auto& queue : ledger->queues)
+            if (!queue.empty() && queue.front().complete_frame > tick) queue.front().complete_frame = tick;
+    }
+    for (auto& [id, building] : construction_stage.values) {
+        if (building.builder != player || building.finish_frame <= tick) continue;
+        // The finished object inherits the unfinished one's hull fraction.
+        const auto found = staged.find(id);
+        if (found == staged.end() || !found->second.durability) continue;
+        const auto* profile = base_profile(found->second.state.owner, found->second.state.type_id);
+        if (profile == nullptr) continue;
+        construction_stage.touch(id);
+        building.finish_frame = tick;
+        found->second.durability->hull = profile->max_hull;
+    }
+}
+
 core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& command, const std::uint64_t tick,
     UnitStage& staged, EconomyStage& stage, std::vector<Event>& events,
     const CollisionWorld* collisions, const bool executing_pad) {
@@ -1491,11 +1610,13 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
                     || motion.squadrons.find_craft(body) != nullptr || economy.footprint_of(body) != nullptr;
                 // A campaign battle keeps no tactical credit ledger (its reinforcements are the campaign's), so a debug creation needs the
                 // owner to be a player of the battle, not a ledger; the factory path takes no purchase, queue or population transaction.
-                // A script's creation needs the issuing player's account only (its owner needs none, see above). DC-6: a typed
-                // console line must not end the battle; a debug creation that cannot be made is a rejection.
-                const bool owner_admitted = command.debug
-                    ? std::any_of(setup.players.begin(), setup.players.end(), [&](const auto& row) { return row.player_id == created->owner; })
-                    : ledger != nullptr && player;
+                // A script's creation needs its issuer to be a player of the battle, with or without an account (SSU-08: it goes out
+                // in the name its same-step orders use, so they run after it). DC-6: a typed console line must not end the battle; a
+                // debug creation that cannot be made is a rejection.
+                const auto battle_player = [&](const PlayerId id) {
+                    return std::any_of(setup.players.begin(), setup.players.end(), [&](const auto& row) { return row.player_id == id; });
+                };
+                const bool owner_admitted = command.debug ? battle_player(created->owner) : battle_player(issuer);
                 if (!owner_admitted || setup.domain != BattleDomain::space || !spawnable
                     || economy.disabled_types.contains(created->type)) {
                     if (command.debug) return finish(RejectReason::cannot_produce);
@@ -1518,13 +1639,33 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
                         || stage.next_id == invalid_entity_id)
                         return finish(RejectReason::cannot_produce);
                 }
+                // TL-20: a Reinforce_Unit only enters the battle's waiting creations here, as the debug build's call only makes its
+                // block; each poll of the block then tries once.
+                const bool polled = script_creation_polled(created->reinforcement) && !command.debug && stage.pending_creations != nullptr;
+                std::size_t waiting_at = 0;
+                if (polled) {
+                    auto& waiting = *stage.pending_creations;
+                    const auto held = std::find_if(waiting.begin(), waiting.end(),
+                        [&](const PendingCreation& entry) { return entry.payload.identity == created->identity; });
+                    if (stage.polled_creation != created->identity) {
+                        if (held != waiting.end())
+                            return Void::failure(detail::diagnostic(diagnostic_codes::invalid_command,
+                                "script object factory creation reference is already waiting"));
+                        waiting.push_back(PendingCreation{issuer, command.key.sequence, *created, 0, std::nullopt});
+                        return finish(RejectReason::none);
+                    }
+                    if (held == waiting.end())
+                        return Void::failure(detail::diagnostic(diagnostic_codes::worker_failure, "the polled script creation is not waiting"));
+                    waiting_at = static_cast<std::size_t>(held - waiting.begin());
+                }
                 CompanySpawn request;
                 request.prototype = UnitState{0, body, created->owner};
                 request.prototype.position = created->position;
                 request.prototype.rotation = math::identity_quat();
                 // SSU-06: a Spawn_Unit creation faces the map origin (the planar direction from its position to (0, 0); a
-                // creation on the origin keeps the zero heading, FM-27). Every other creation keeps the zero facing.
-                if (created->reinforcement == script_creation_faces_origin) {
+                // creation on the origin keeps the zero heading, FM-27). A Reinforce_Unit creation faces its owner's reinforcement
+                // facing (TL-20). Every other creation keeps the zero facing.
+                if ((created->reinforcement & script_creation_faces_origin) != 0) {
                     const auto toward = math::atan2_turn(math::Fixed::from_raw(-created->position.y.raw()),
                         math::Fixed::from_raw(-created->position.x.raw()));
                     math::Fixed degrees{};
@@ -1535,15 +1676,110 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
                     if (!facing) return Void::failure(facing.error());
                     request.prototype.rotation = facing.value();
                     request.yaw = degrees; // a squadron's craft launch on the same heading
+                    // SSU-13: each object it makes takes the open-position search from the facing less 45 degrees; a hero
+                    // company's transport is created on the point.
+                    math::Fixed start{};
+                    if (!math::try_add(degrees, math::Fixed::from_raw(start_search_angle_offset_degrees * math::Fixed::scale), start))
+                        return Void::failure(detail::diagnostic(diagnostic_codes::invalid_command,
+                            "script creation search bearing is out of range"));
+                    if (hero == nullptr) request.open_search_start = start;
+                } else if (script_creation_polled(created->reinforcement)) {
+                    // TL-20/PU-34: the debug build brings a space Reinforce_Unit in through its space reinforcement, which
+                    // creates the unit with its owner's arrival facing; a side without an economy account has the zero facing.
+                    const auto* account = economy.player(created->owner);
+                    const auto degrees = account != nullptr ? account->reinforcement_yaw : math::Fixed{};
+                    auto facing = yaw_rotation(degrees);
+                    if (!facing) return Void::failure(facing.error());
+                    request.prototype.rotation = facing.value();
+                    request.yaw = degrees; // a squadron's craft launch on the same heading
                 }
                 // #9969: a console creation in a controllers battle belongs to the typing seat (else to a seat of its owner's faction), so
-                // the player can select and order it; a script's creation keeps its existing, uncontrolled shape.
+                // the player can select and order it.
                 if (command.debug) {
                     if (auto assigned = attribute_output(request.prototype,
                             command.origin == CommandOrigin::seat ? command.issuing_seat : SeatId{}); !assigned)
                         return finish(RejectReason::cannot_produce);
+                } else {
+                    // WGS-P11 (legacy #10527): so does a script's creation: the seat of the object whose script made it, when
+                    // that seat plays the new units' side, else a seat of that side. A side with no eligible seat keeps
+                    // the creation uncontrolled. A polled creation lists poll references, not a source.
+                    SeatId preferred{};
+                    if (!polled && command.units.size() == 1) {
+                        const auto source = staged.find(command.units.front());
+                        if (source != staged.end() && source->second.state.owner == created->owner)
+                            preferred = source->second.state.controller_seat;
+                    }
+                    if (!attribute_output(request.prototype, preferred, stage.next_id)) {
+                        request.prototype.control = UnitControl::none;
+                        request.prototype.controller_seat = {};
+                    }
                 }
                 request.placement = CompanyPlacement::reinforcement;
+                // TL-20 / SSU-06: a Reinforce_Unit or Spawn_Unit creation takes population shares, as a reinforcement does.
+                if ((created->reinforcement & script_creation_population) != 0) request.population = population_of(created->type);
+                // TL-20: a Reinforce_Unit that obeys the reinforcement rules arrives only where its owner may bring a unit in,
+                // as the debug build's reinforcement block steps it: a step waits while the owner has no room under its unit
+                // cap (its faction's Space_Tactical_Unit_Cap, its account's when it has one, against its population),
+                // else tests the requested point, then one ring further out each step (the first at 1000 inside a non-allied
+                // prevention circle), and the unit arrives at the first point the placement verdict accepts. Each poll of its
+                // block is one step. Once the rings lie wholly outside the playable bounds (every candidate then clamps onto
+                // the edge) the unit arrives at the requested point.
+                std::optional<bool> held_exclusion;
+                if ((created->reinforcement & script_creation_obey_rules) != 0 && !command.debug) {
+                    std::uint32_t last_ring = 0;
+                    if (economy.bounds) {
+                        const auto span = [](const math::Fixed low, const math::Fixed high, const math::Fixed at) {
+                            return std::max(std::abs(at.raw() - low.raw()), std::abs(high.raw() - at.raw())) / math::Fixed::scale;
+                        };
+                        const auto wide = span((*economy.bounds)[0], (*economy.bounds)[2], created->position.x);
+                        const auto tall = span((*economy.bounds)[1], (*economy.bounds)[3], created->position.y);
+                        last_ring = static_cast<std::uint32_t>(std::min<std::int64_t>((wide + tall) / 500 + 2, 4096));
+                    }
+                    std::uint32_t attempt = polled ? (*stage.pending_creations)[waiting_at].attempt : 0U;
+                    // A side without an account waits on its faction's Space_Tactical_Unit_Cap (none: it does not wait).
+                    std::optional<std::uint32_t> unit_cap;
+                    if (const auto* account = economy.player(created->owner); account != nullptr) unit_cap = account->population_cap;
+                    else if (const auto row = std::find_if(setup.players.begin(), setup.players.end(),
+                                 [&](const auto& player) { return player.player_id == created->owner; }); row != setup.players.end()) {
+                        const auto cap = std::lower_bound(economy.faction_space_caps.begin(), economy.faction_space_caps.end(),
+                            row->faction_id, [](const auto& entry, const FactionId id) { return entry.first < id; });
+                        if (cap != economy.faction_space_caps.end() && cap->first == row->faction_id) unit_cap = cap->second;
+                    }
+                    bool room = true;
+                    if (unit_cap) {
+                        std::int64_t owned = 0;
+                        for (const auto& [id, share] : stage.shares) {
+                            static_cast<void>(id);
+                            if (share.owner == created->owner) owned += share.share;
+                        }
+                        const auto count = population_count(owned);
+                        const auto population = population_of(created->type);
+                        room = count <= *unit_cap && population <= *unit_cap - count;
+                    }
+                    // Without a staged list (a creation outside the frame's commands) the search runs to its end at once.
+                    std::optional<math::Vec3> point;
+                    bool exhausted = !polled;
+                    if (room || !polled) {
+                        auto found = obey_rules_point(created->owner, body, created->position, staged, tick, attempt,
+                            polled ? 1U : last_ring + 1U);
+                        if (!found) return Void::failure(found.error());
+                        point = found.value();
+                        exhausted = exhausted || (attempt == 0 ? 0U : 1U + (attempt - 1U) / 10U) > last_ring;
+                    }
+                    if (!point && !exhausted) {
+                        (*stage.pending_creations)[waiting_at].attempt = attempt;
+                        return finish(RejectReason::none);
+                    }
+                    if (point) {
+                        request.prototype.position.x = point->x;
+                        request.prototype.position.y = point->y;
+                    }
+                }
+                if (polled) {
+                    auto& waiting = *stage.pending_creations;
+                    held_exclusion = waiting[waiting_at].ai_excluded;
+                    waiting.erase(waiting.begin() + static_cast<std::ptrdiff_t>(waiting_at));
+                }
                 // SSU-07: a special weapon (Spawn_Special_Weapon) stands at its source, raised only by its own height (LZ-01),
                 // not on its flight layer: M09's Hypervelocity Gun stands inside Carida, as the original's shot shows.
                 if (const auto* profile = combat.find(body); profile != nullptr && profile->planetary_weapon) {
@@ -1581,6 +1817,8 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
                 for (const auto& group : {&made.members, &made.teams}) for (const auto id : *group) {
                     auto& view = staged.at(id).script_view.emplace();
                     view.identity = reference++;
+                    // TL-20: a Prevent_AI_Usage aimed at the creation while it waited.
+                    if (held_exclusion) view.ai_excluded = *held_exclusion;
                 }
                 event.unit = made.root;
                 return finish(RejectReason::none);
@@ -1613,6 +1851,11 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
             return finish(RejectReason::none);
         }
         if (const auto* cheat = std::get_if<BattleCheatPayload>(&command.payload)) {
+            if (cheat->kind == BattleCheatKind::complete) {
+                complete_builds(static_cast<PlayerId>(cheat->value), tick, staged, stage.ledgers);
+                return finish(RejectReason::none);
+            }
+            if (cheat->kind != BattleCheatKind::grant_credits) return finish(RejectReason::cannot_produce);
             // The console's credit grant (BattleCheatKind::grant_credits): the NAMED player's ledger changes, whoever typed it,
             // so any slot can be credited or debited from the typist's own key. The amount is exact: an AI's income multiplier
             // (WPR-12, a rule for earned credits) does not scale a grant. A balance never goes below zero (change_credits).
@@ -1691,9 +1934,18 @@ core::Result<void> TacticalSession::Impl::service_income_modifiers(std::vector<P
                 auto& state = *reference.state;
                 const auto& modifier = *reference.profile;
                 if (initialization_only && state.initialized) continue;
+                const auto eligible = [&](const LiveUnit& unit) {
+                    return unit.state.type_id == modifier.target_source
+                        && (modifier.all_allies ? allied(reference.owner, unit.state.owner)
+                                                : reference.owner == unit.state.owner);
+                };
                 std::erase_if(state.attached, [&](const EntityId id) {
                     const auto* current = source(id);
-                    return current == nullptr || economy.stream(current->state.type_id) == nullptr;
+                    if (!current || economy.stream(current->state.type_id) == nullptr) return true;
+                    // FD-42, WBP-25/26: an occupied stock mine locks its pad.
+                    // If ownership does change, drop stale land contributions
+                    // before payment. New attachments still wait for discovery.
+                    return setup.domain == BattleDomain::land && !setup.campaign && !eligible(*current);
                 });
                 const bool initial = !state.initialized;
                 const bool due = initial || (!reference.residual && !modifier.reverse && frame >= state.next_scan_frame);
@@ -1703,10 +1955,7 @@ core::Result<void> TacticalSession::Impl::service_income_modifiers(std::vector<P
                     for (const auto& [id, owner] : streams) {
                         static_cast<void>(owner); // eligibility reads live ownership, not cached placement identity
                         const auto* current = source(id);
-                        if (current == nullptr || current->state.type_id != modifier.target_source) continue;
-                        const bool eligible = modifier.all_allies ? allied(reference.owner, current->state.owner)
-                                                                  : reference.owner == current->state.owner;
-                        if (!eligible) continue;
+                        if (!current || !eligible(*current)) continue;
                         const auto found = std::lower_bound(state.attached.begin(), state.attached.end(), id);
                         if (found == state.attached.end() || *found != id) state.attached.insert(found, id);
                     }

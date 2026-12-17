@@ -371,6 +371,213 @@ void reveal_all_contracts() {
 }
 
 
+// V-25: FogOfWar.Reveal holds a circle of cells in one player's grid until Undo_Reveal releases them; they then regrow. The
+// fog cells first (the open/dense selection, holds through a service, the undo, the hash block, the whole-map interplay),
+// then the script calls through the production router, the checkpoint, the replay and 1/2/4/8 workers.
+void local_reveal_contracts() {
+    namespace t = eawr::sim::tactical;
+    namespace m = eawr::sim::math;
+    const auto fixed = [](std::int64_t value) { return m::Fixed::from_integer(value).value(); };
+    const eawr::sim::InlineExecutor inline_executor;
+    {
+        t::FogRules rules{{}, {}, fixed(100), 10, 10};
+        rules.dense_circles = {{{fixed(550), fixed(-550), {}}, fixed(150)}}; // dense cells: radius 2 around cell (5, 5)
+        const std::vector<t::Player> players{{1, 1, 100, 1}, {2, 2, 200, 1}};
+        t::FogCells fog(rules, players);
+        const auto cell = [&](std::size_t player, int column, int row) {
+            return fog.values(player)[static_cast<std::size_t>(row) * 10U + static_cast<std::size_t>(column)];
+        };
+        const auto state = [&] { std::vector<std::uint8_t> bytes; fog.append_state(bytes); return bytes; };
+        const auto has_block = [](const std::vector<std::uint8_t>& bytes) {
+            const std::uint8_t tag[] = {'S', 'R', 'E', 'V'};
+            return std::search(bytes.begin(), bytes.end(), std::begin(tag), std::end(tag)) != bytes.end();
+        };
+        const auto empty = state();
+        expect(!has_block(empty), "V-25: no script reveal, no SREV block");
+        // Radius 400 for open cells, 100 for dense cells, centred on cell (5, 5).
+        t::FogRevealChange wide{1, false, 7, false, fixed(550), fixed(-550), fixed(400), fixed(100)};
+        expect(fog.apply_reveal(wide, inline_executor).has_value(), "V-25: a local reveal applies");
+        expect(cell(0, 5, 5) == 255 && cell(0, 5, 6) == 255, "V-25: dense cells within the outer radius show");
+        expect(cell(0, 5, 7) == 0 && cell(0, 7, 5) == 0, "V-25: dense cells beyond the outer radius stay fogged");
+        expect(cell(0, 5, 9) == 255 && cell(0, 9, 5) == 255 && cell(0, 1, 5) == 255, "V-25: open cells within the larger radius show");
+        expect(cell(0, 9, 9) == 0, "V-25: cells beyond the circle stay fogged");
+        expect(cell(1, 5, 5) == 0, "V-25: the reveal is for that player alone");
+        expect(fog.local_reveal_count() == 1 && has_block(state()), "V-25: the reveal is kept and hashed");
+        expect(!fog.apply_reveal(wide, inline_executor), "V-25: a handle in use is refused");
+        // A whole-map reveal and its restore keep the script's holds.
+        expect(fog.reveal_all(1, inline_executor).has_value() && fog.restore_fog(1, inline_executor).has_value(),
+            "V-25: a whole-map reveal and restore apply over a local reveal");
+        expect(cell(0, 5, 9) == 255 && cell(0, 5, 7) == 0 && cell(0, 9, 9) == 0, "V-25: the restore keeps exactly the script's cells");
+        // A service leaves held cells shown (player 1 is serviced on ticks 1 mod 16).
+        expect(fog.advance(1, true, {}, inline_executor).has_value(), "V-25: a service runs");
+        expect(cell(0, 5, 5) == 255 && cell(0, 5, 9) == 255, "V-25: held cells survive a service");
+        // Radius 100 for open cells, 400 for dense ones: every cell within 400.
+        t::FogRevealChange dense{2, false, 8, false, fixed(550), fixed(-550), fixed(100), fixed(400)};
+        expect(fog.apply_reveal(dense, inline_executor).has_value(), "V-25: a second reveal applies for another player");
+        expect(cell(1, 5, 7) == 255 && cell(1, 7, 5) == 255 && cell(1, 5, 9) == 255, "V-25: an outer radius at least the radius covers dense cells");
+        fog.undo_reveal(8);
+        fog.undo_reveal(7);
+        expect(fog.local_reveal_count() == 0, "V-25: undo forgets the reveals");
+        const auto released = state();
+        fog.undo_reveal(7);
+        expect(state() == released, "V-25: a second undo changes nothing");
+        expect(cell(0, 5, 5) == 255, "V-25: released cells keep their value until a service");
+        expect(fog.advance(17, true, {}, inline_executor).has_value(), "V-25: the next service runs");
+        expect(cell(0, 5, 5) == 238 && cell(0, 5, 9) == 238, "V-25: released cells regrow");
+        expect(!has_block(state()), "V-25: no reveal left, no SREV block");
+    }
+
+    t::TacticalSetup setup;
+    setup.players = {{1, 1, 100, 1}, {2, 2, 200, 1}, {3, 1, 300, 1}};
+    setup.units = {{10, 100, 1, {fixed(50), fixed(-50), {}}}, {20, 200, 2, {fixed(450), fixed(-450), {}}}};
+    const t::FogRules rules{{}, {}, fixed(100), 6, 6};
+    // The cells radius 100 (one cell) holds around unit 20's cell (4, 4).
+    const std::vector<std::pair<int, int>> circle{{4, 3}, {3, 4}, {4, 4}, {5, 4}, {4, 5}};
+    std::vector<std::string> baseline;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto made = t::TacticalSession::create(setup, {}, {}, {}, rules);
+        expect(made.has_value(), "V-25: fog world starts");
+        if (!made) return;
+        auto host = ai::make_tactical_host();
+        host->world = &made.value();
+        host->view = foc::detail::build_view(made.value(), *made.value().snapshot());
+        auth::ModuleManifest manifest;
+        expect(manifest.add("STORY.LUA", "function Reveal(player, object)\n"
+            " reveal = FogOfWar.Reveal(player, object, 100, 100)\n"
+            "end\n"
+            "function Undo()\n"
+            " reveal.Undo_Reveal()\n"
+            " reveal.Undo_Reveal()\n"
+            "end\n").has_value(), "V-25: reveal module loads");
+        auth::SessionConfig config;
+        config.tick_duration = {1, 30};
+        auto scripts = auth::ScriptScheduler::create(config, std::move(manifest));
+        if (!scripts) { expect(false, "V-25: scheduler starts"); return; }
+        std::vector<eawr::core::Diagnostic> errors;
+        foc::tactical_ai_detail::register_globals(scripts.value(), host, errors);
+        expect(errors.empty() && scripts.value().create_instance(1, "STORY.LUA").has_value(), "V-25: binding registers");
+        auth::ScriptEvent reveal;
+        reveal.key = {1, auth::first_simulation_producer, 1, 1};
+        reveal.target = 1; reveal.kind = auth::ScriptEvent::Kind::call; reveal.name = "Reveal";
+        reveal.arguments = {auth::Value{auth::Handle{foc::handle_player, 1}}, auth::Value{auth::Handle{foc::handle_game_object, 20}}};
+        expect(scripts.value().submit_event(std::move(reveal)).has_value(), "V-25: reveal event queues");
+        auth::ScriptEvent undo;
+        undo.key = {40, auth::first_simulation_producer, 1, 2};
+        undo.target = 1; undo.kind = auth::ScriptEvent::Kind::call; undo.name = "Undo";
+        expect(scripts.value().submit_event(std::move(undo)).has_value(), "V-25: undo event queues");
+        auto linked = auth::ScriptedTacticalSession::create(std::move(made).value(), std::move(scripts).value());
+        if (!linked) { expect(false, "V-25: scripted world links"); return; }
+        auto& session = linked.value();
+        for (const auto verb : {foc::verb_fog_reveal, foc::verb_fog_undo_reveal})
+            expect(session.register_verb(verb, foc::tactical_ai_detail::translate_order).has_value(), "V-25: production command router");
+        std::vector<std::string> hashes;
+        bool restored = workers != 1;
+        for (std::uint64_t tick = 0; tick < 280; ++tick) {
+            host->world = &session.world();
+            host->view = foc::detail::build_view(session.world(), *session.world().snapshot());
+            const auto stepped = session.step(executor);
+            expect(stepped.has_value(), "V-25: the world steps");
+            if (!stepped) return;
+            expect(stepped.value().scripts.diagnostics.empty(), "V-25: the calls do not abort their thread (the undo runs on the answered object)");
+            for (const auto& input : stepped.value().script_input) expect(input.submitted, "V-25: script fog commands reach the replay queue");
+            hashes.push_back(stepped.value().world.state_sha256);
+            const auto* fog = session.world().fog_cells();
+            const auto value = [&](std::size_t player, int column, int row) {
+                return fog->values(player)[static_cast<std::size_t>(row) * 6U + static_cast<std::size_t>(column)];
+            };
+            const auto shown = [&](std::size_t player) {
+                std::size_t count = 0;
+                for (const auto cell : fog->values(player)) count += cell != 0 ? 1U : 0U;
+                return count;
+            };
+            if (tick == 0) expect(shown(0) == 0, "V-25: the call changes only the next tick");
+            if (tick >= 1 && tick < 40) {
+                bool held = shown(0) == circle.size();
+                for (const auto& [column, row] : circle) held = held && value(0, column, row) == 255;
+                expect(held, "V-25: the circle around the object shows for the player");
+                expect(shown(1) == 0 && shown(2) == 0, "V-25: no other player, ally or not, sees it");
+                expect(fog->local_reveal_count() == 1, "V-25: one reveal is held");
+            }
+            if (tick == 20 && workers == 1) {
+                const auto saved = session.world().save_checkpoint_state();
+                auto fresh = t::TacticalSession::create(setup, {}, {}, {}, rules);
+                restored = saved && fresh && fresh.value().load_checkpoint_state(saved.value()).has_value()
+                    && fresh.value().canonical_state_bytes() == session.world().canonical_state_bytes()
+                    && fresh.value().fog_cells()->local_reveal_count() == 1;
+            }
+            if (tick >= 40) expect(fog->local_reveal_count() == 0, "V-25: the undo releases the reveal");
+            if (tick == 279) expect(shown(0) == 0, "V-25: released cells regrow to fog");
+        }
+        expect(restored, "V-25: a held reveal checkpoints and restores");
+        const auto recorded = session.record();
+        expect(recorded.commands.size() == 3, "V-25: the reveal and both undos each record one command");
+        const auto encoded = t::write_replay(recorded);
+        expect(encoded.has_value(), "V-25: the replay encodes");
+        if (!encoded) return;
+        const auto parsed = t::parse_replay(encoded.value());
+        expect(parsed.has_value() && parsed.value().commands == recorded.commands, "V-25: the replay keeps every word");
+        if (!parsed) return;
+        auto replayed = t::TacticalSession::from_replay(parsed.value(), {}, {}, {}, rules);
+        expect(replayed.has_value(), "V-25: recorded reveals replay without Lua");
+        if (!replayed) return;
+        for (std::size_t tick = 0; tick < hashes.size(); ++tick) {
+            auto stepped = replayed.value().step(executor);
+            expect(stepped && stepped.value().state_sha256 == hashes[tick], "V-25: the replay reproduces every world hash");
+        }
+        const auto* first = recorded.commands.empty() ? nullptr : std::get_if<t::ScriptFogRevealPayload>(&recorded.commands[0].payload);
+        expect(first != nullptr && !first->undo && first->player == 1 && first->handle != 0 && first->x == fixed(450)
+            && first->y == fixed(-450) && first->inner == fixed(100) && first->outer == fixed(100), "V-25: the reveal records its words");
+        const auto reject = [&](auto change, const char* what) {
+            auto invalid = recorded;
+            change(std::get<t::ScriptFogRevealPayload>(invalid.commands[0].payload), invalid.commands[0]);
+            expect(!t::write_replay(invalid), what);
+        };
+        reject([](auto& payload, auto&) { payload.player = 99; }, "V-25: an undeclared player is refused");
+        reject([](auto& payload, auto&) { payload.handle = 0; }, "V-25: a zero handle is refused");
+        reject([&](auto& payload, auto&) { payload.inner = fixed(-1); }, "V-25: a negative radius is refused");
+        reject([](auto&, auto& command) { command.units = {10}; }, "V-25: a unit list is refused");
+        auto bad_undo = recorded;
+        std::get<t::ScriptFogRevealPayload>(bad_undo.commands[1].payload).player = 1;
+        expect(!t::write_replay(bad_undo), "V-25: an undo with more than its handle is refused");
+        if (workers == 1) baseline = hashes;
+        else expect(hashes == baseline, "V-25: 1/2/4/8 workers agree");
+    }
+    // Argument checks (script errors), and the object form, which is noted and answers an object whose undo does nothing.
+    for (const auto& [call, error] : std::vector<std::pair<std::string, std::string>>{
+            {"FogOfWar.Reveal()", "at least 2 parameters"}, {"FogOfWar.Reveal(1, {1, 2, 3}, 5)", "expected a player"},
+            {"FogOfWar.Reveal(player, {1, 2, 3})", "3rd parameter"}, {"FogOfWar.Reveal(player, {1, 2, 3}, 'far')", "must be numbers"},
+            {"FogOfWar.Reveal(player, {1, 2, 3}, 5, 'far')", "must be numbers"}, {"FogOfWar.Reveal(player, 'nowhere', 5)", "valid position"},
+            {"FogOfWar.Reveal(player, object).Undo_Reveal()", ""}}) {
+        auto made = t::TacticalSession::create(setup, {}, {}, {}, rules);
+        if (!made) return;
+        auto host = ai::make_tactical_host();
+        host->world = &made.value();
+        host->view = foc::detail::build_view(made.value(), *made.value().snapshot());
+        auth::ModuleManifest manifest;
+        expect(manifest.add("BAD.LUA", "function Check(player, object) " + call + " end\n").has_value(), "V-25: check module loads");
+        auth::SessionConfig config; config.tick_duration = {1, 30};
+        auto scripts = auth::ScriptScheduler::create(config, std::move(manifest));
+        if (!scripts) return;
+        std::vector<eawr::core::Diagnostic> errors;
+        foc::tactical_ai_detail::register_globals(scripts.value(), host, errors);
+        expect(errors.empty() && scripts.value().create_instance(1, "BAD.LUA").has_value(), "V-25: check binding registers");
+        auth::ScriptEvent event;
+        event.key = {1, auth::first_simulation_producer, 1, 0}; event.target = 1;
+        event.kind = auth::ScriptEvent::Kind::call; event.name = "Check";
+        event.arguments = {auth::Value{auth::Handle{foc::handle_player, 1}}, auth::Value{auth::Handle{foc::handle_game_object, 20}}};
+        expect(scripts.value().submit_event(std::move(event)).has_value(), "V-25: check call queues");
+        const auto report = scripts.value().service(inline_executor);
+        expect(report && report.value().commands.empty() && report.value().diagnostics.size() == 1, "V-25: " + call + " issues nothing and reports once");
+        if (report && report.value().diagnostics.size() == 1) {
+            const auto& diagnostic = report.value().diagnostics[0];
+            if (error.empty()) expect(diagnostic.code == auth::codes::unsupported_api, "V-25: the object form is a note, not an error");
+            else expect(diagnostic.code != auth::codes::missing_api && diagnostic.message.find(error) != std::string::npos,
+                "V-25: " + call + " names its fault");
+        }
+    }
+}
+
 // legacy #6634 (HCB-75): Letter_Box_In / Letter_Box_Out of a tactical script are presentation requests. They reach the tick's
 // presentation list in script order, never the world's input or the replay, and move no world hash (the run is compared with
 // one whose scripts make no call). A call without one finite, non-negative number is a named script fault. A valid call returns:
@@ -1886,7 +2093,7 @@ void object_turn_cadence_pins() {
                 return result;
             }();
             expect(bool(session),"SOS cadence session creates");if (!session) return;
-            std::vector<std::uint64_t> actual;
+            std::vector<std::uint64_t> actual, new_orders;
             std::optional<auth::ScriptedTacticalSession> uninterrupted;
             for (std::uint64_t frame=0;frame<220;++frame) {
                 auto tick=session.value().step(uninterrupted
@@ -1934,15 +2141,219 @@ void object_turn_cadence_pins() {
                             "SOS-42: host phase and VM draw use independent per-instance keys");
                     }
                 }
-                for (const auto& command : tick.value().scripts.commands)
-                    if (command.issuer==foc::first_object_instance+pin.object) actual.push_back(frame);
+                for (const auto& command : tick.value().scripts.commands) {
+                    if (command.issuer!=foc::first_object_instance+pin.object) continue;
+                    // EX-31: each pumped Move_To also gives the object new orders, an AI engine operation.
+                    const auto* operation=command.verb==foc::ai::verb_ai && command.arguments.size()==2
+                        ? std::get_if<std::string>(&command.arguments[0].data) : nullptr;
+                    if (operation==nullptr || *operation!="new_orders") { actual.push_back(frame); continue; }
+                    const auto* unit=std::get_if<auth::Handle>(&command.arguments[1].data);
+                    if (unit!=nullptr && unit->kind==foc::handle_game_object && unit->id==pin.object) new_orders.push_back(frame);
+                }
             }
             expect(actual==(legacy?pin.before:pin.after),std::string(pin.rule)+": literal old/new phased pump ticks");
+            expect(new_orders==actual,std::string(pin.rule)+": EX-31: each pumped Move_To gives the object new orders");
             std::cout<<"SOS-CADENCE,"<<pin.rule<<','<<(legacy?"before":"after");
             for (const auto frame : actual) std::cout<<','<<frame;
             std::cout<<'\n';
         }
     }
+}
+
+
+// TL-28: every way the block of an object's order ends, against hand-made views of the completed ticks.
+void order_block_ends() {
+    namespace detail = foc::detail;
+    constexpr std::uint64_t ordered = 10, stamp = 11;
+    struct Frame {
+        std::uint64_t tick{};
+        std::function<void(detail::WorldView&)> change;
+    };
+    bool locked = false;
+    foc::AiType station;
+    station.type_id = 500;
+    tactical::TypeId ordered_type = 0;
+    const auto ends = [&](const std::string_view verb, const bool aimed, const std::vector<Frame>& frames) -> std::optional<std::uint64_t> {
+        detail::Host host;
+        host.types.emplace(station.type_id, &station);
+        const auto view = [&](const std::uint64_t tick) {
+            auto out = std::make_shared<detail::WorldView>();
+            out->tick = tick;
+            out->players = {{1, 1, 0, {}, {}}, {2, 2, 1, {}, {}}};
+            detail::ViewUnit unit;
+            unit.id = 20; unit.owner = 1; unit.order_issued = tick > ordered ? stamp : 3; unit.moving = true;
+            unit.order_locked = locked; unit.type = ordered_type;
+            out->units.push_back(unit);
+            unit = {};
+            unit.id = 30; unit.owner = 2; unit.visible_to = 3;
+            out->units.push_back(unit);
+            return out;
+        };
+        host.view = view(ordered);
+        auth::ServiceReport report;
+        report.tick = ordered;
+        auth::ScriptCommand command;
+        command.issuer = 4; command.sequence = 7; command.verb = std::string(verb);
+        command.arguments = {auth::Value::number(Real(1)), auth::Value{auth::Handle{foc::handle_game_object, 20}}};
+        if (aimed) command.arguments.push_back(auth::Value{auth::Handle{foc::handle_game_object, 30}});
+        else for (int axis = 0; axis < 3; ++axis) command.arguments.push_back(auth::Value::number(Real(0)));
+        report.commands.push_back(command);
+        foc::tactical_ai_detail::take_order_blocks(host, report);
+        const auto& block = host.order_blocks.at(ai::block_id(4, 7));
+        for (const auto& frame : frames) {
+            auto next = view(frame.tick);
+            if (frame.change) frame.change(*next);
+            host.view = next;
+            foc::tactical_ai_detail::service_order_blocks(host);
+            if (block.ended != 0) return block.ended;
+        }
+        return std::nullopt;
+    };
+    const auto unit = [](auto change) { return [change](detail::WorldView& view) { change(view.units[0]); }; };
+    const auto target = [](auto change) { return [change](detail::WorldView& view) { change(view.units[1]); }; };
+    const auto stopped = unit([](auto& row) { row.moving = false; });
+    struct Case { const char* name; std::string_view verb; bool aimed; std::vector<Frame> frames; std::optional<std::uint64_t> end; };
+    const std::vector<Case> cases{
+        {"a move ends where the ship stops", foc::verb_move, false, {{11, {}}, {12, {}}, {50, {}}, {51, stopped}}, 51},
+        {"a ship that has not set off in the order's first tick has not arrived", foc::verb_move, false, {{11, stopped}, {12, {}}, {13, {}}}, {}},
+        {"a squadron's formation travel counts as moving", foc::verb_move, false,
+            {{20, unit([](auto& row) { row.moving = false; row.formation_moving = true; })}, {21, stopped}}, 21},
+        {"a turn ends with the turn", foc::verb_face, false, {{12, {}}, {20, stopped}}, 20},
+        {"an attack-move of a point ends like a move", foc::verb_attack_move, false, {{12, {}}, {30, stopped}}, 30},
+        {"new orders end it", foc::verb_move, false, {{12, {}}, {15, unit([](auto& row) { row.order_issued = 15; })}}, 15},
+        {"a dropped order ends it", foc::verb_attack, true, {{12, {}}, {15, unit([](auto& row) { row.order_issued = 0; })}}, 15},
+        {"an order the battle refused ends it", foc::verb_move, false, {{11, unit([](auto& row) { row.order_issued = 3; })}}, 11},
+        {"the ship's death ends it", foc::verb_move, false, {{12, {}}, {16, [](detail::WorldView& view) { view.units.erase(view.units.begin()); }}}, 16},
+        {"the ship's new owner ends it", foc::verb_move, false, {{12, {}}, {17, unit([](auto& row) { row.owner = 2; })}}, 17},
+        {"the target's death ends it", foc::verb_guard, true, {{12, {}}, {18, [](detail::WorldView& view) { view.units.pop_back(); }}}, 18},
+        {"the target's new owner ends it", foc::verb_attack, true, {{12, {}}, {19, target([](auto& row) { row.owner = 1; })}}, 19},
+        {"a ship that stopped by a target it sees is not finished", foc::verb_attack, true, {{12, {}}, {40, stopped}, {900, stopped}}, {}},
+        {"a ship that stopped with its target in the fog is", foc::verb_attack_move, true,
+            {{12, {}}, {40, [](detail::WorldView& view) { view.units[0].moving = false; view.units[1].visible_to = 2; }}}, 40},
+        {"an object held in place by an ability refuses the order", foc::verb_attack, true, {{11, {}}}, ordered},
+        {"a target in the fog does not end it while the ship moves", foc::verb_attack, true, {{12, {}}, {40, target([](auto& row) { row.visible_to = 2; })}}, {}},
+    };
+    for (const auto& test : cases) {
+        locked = test.end == ordered;
+        expect(ends(test.verb, test.aimed, test.frames) == test.end, std::string("TL-28: ") + test.name);
+    }
+    locked = false;
+    ordered_type = station.type_id;
+    expect(ends(foc::verb_attack, true, {{11, {}}}) == ordered, "TL-28: an object that cannot move at all is not waited for");
+
+    for (const bool accepted : {false, true}) {
+        detail::Host host;
+        const auto at = [&](const std::uint64_t tick, const std::uint64_t issued) {
+            auto out = std::make_shared<detail::WorldView>();
+            out->tick = tick;
+            detail::ViewUnit unit;
+            unit.id = 20; unit.owner = 1; unit.order_issued = issued; unit.moving = true;
+            out->units.push_back(unit);
+            unit.id = 30; unit.owner = 1;
+            out->units.push_back(unit);
+            host.view = out;
+        };
+        const auto give = [&](const std::uint64_t tick, const std::uint64_t sequence, const std::string_view verb) {
+            auth::ServiceReport report;
+            report.tick = tick;
+            auth::ScriptCommand command;
+            command.issuer = 4; command.sequence = sequence; command.verb = std::string(verb);
+            command.arguments = {auth::Value::number(Real(1)), auth::Value{auth::Handle{foc::handle_game_object, 20}},
+                auth::Value{auth::Handle{foc::handle_game_object, 30}}};
+            report.commands.push_back(command);
+            foc::tactical_ai_detail::take_order_blocks(host, report);
+        };
+        at(10, 3);
+        give(10, 1, foc::verb_guard);
+        at(12, 11);
+        foc::tactical_ai_detail::service_order_blocks(host);
+        give(12, 2, foc::verb_attack);
+        at(13, accepted ? 13 : 11);
+        foc::tactical_ai_detail::service_order_blocks(host);
+        const auto& first = host.order_blocks.at(ai::block_id(4, 1));
+        const auto& second = host.order_blocks.at(ai::block_id(4, 2));
+        expect((first.ended != 0) == accepted && (second.ended != 0) != accepted,
+            accepted ? "TL-28: an accepted attack ends the older order's block" : "TL-28: a refused attack leaves the older order's block alone");
+    }
+}
+
+// TL-28: a script waits on its object's Move_To in a real battle, is saved while it waits and goes on at the same tick.
+void order_block_wait() {
+    namespace m = eawr::sim::math;
+    const auto fixed = [](const std::int64_t value) { return m::Fixed::from_integer(value).value(); };
+    const std::map<std::string, std::string> modules{
+        {"Data/Scripts/GameObject/WAITER.lua", R"lua(
+function Base_Definitions() ServiceRate = 0; LastService = 0 end
+function main()
+    local block = Object.Move_To({400, 0, 0})
+    early = block.IsFinished()
+    waited = 0
+    while not block.IsFinished() do waited = waited + 1; coroutine.yield(true) end
+    same = block.Result() == Object
+    Object.Set_Selectable(false)
+    while true do coroutine.yield(true) end
+end
+)lua"},
+        {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"}};
+    tactical::TacticalSetup initial;
+    initial.seed = 23;
+    initial.players = {{1, 1, 1, tactical::player_flag_commandable}};
+    initial.units = {{10, 100, 1}};
+    tactical::MotionTable motion;
+    motion.profiles = {{100, fixed(2), fixed(1), fixed(1), fixed(5), fixed(1)}};
+    foc::AiSetup config;
+    config.seed = initial.seed;
+    config.players = {{1, "REBEL", false, false, ""}};
+    foc::AiType type; type.type_id = 100; type.lua_script = "WAITER"; type.locomotor = true; type.moves = true; type.selectable = true;
+    config.content.types = {type};
+    auto world = tactical::TacticalSession::create(initial, {}, {}, motion);
+    expect(world.has_value(), "TL-28: the battle creates"); if (!world) return;
+    auto session = foc::create_session(std::move(world).value(), config, modules);
+    expect(session.has_value(), "TL-28: the scripted battle creates"); if (!session) return;
+    const sim::InlineExecutor executor;
+    std::optional<auth::ScriptedTacticalSession> control;
+    std::optional<std::uint64_t> stopped, released;
+    bool travelled = false;
+    for (std::uint64_t frame = 1; frame <= 600 && !released; ++frame) {
+        auto tick = session.value().step(executor);
+        expect(tick && tick.value().scripts.diagnostics.empty(), "TL-28: the battle steps without a script fault"); if (!tick) return;
+        if (control) {
+            const auto other = control->step(executor);
+            expect(other && other.value().state_sha256 == tick.value().state_sha256, "TL-28: the loaded battle keeps every hash");
+        }
+        const auto moving = session.value().world().motion_state(10);
+        const bool travels = moving && moving->kind != tactical::MotionKind::none;
+        travelled = travelled || travels;
+        if (travelled && !travels && !stopped) stopped = frame;
+        for (const auto& command : tick.value().scripts.commands) if (command.verb == foc::verb_selectable) released = frame;
+        if (frame != 60) continue;
+        expect(travelled && !stopped, "TL-28: the ship is under way at the save");
+        const auto saved = session.value().save_scripts();
+        const auto checkpoint = session.value().world().save_checkpoint_state();
+        auto prepared = foc::prepare_session(config, modules);
+        auto rebuilt = tactical::TacticalSession::from_replay(session.value().record(), {}, {}, motion);
+        expect(saved && checkpoint && prepared && rebuilt && rebuilt.value().load_checkpoint_state(checkpoint.value()),
+            "TL-28: the waiting battle saves"); if (!saved || !checkpoint || !prepared || !rebuilt) return;
+        auto loaded = auth::ScriptedTacticalSession::restore(std::move(rebuilt).value(), std::move(prepared.value().scripts), saved.value());
+        expect(loaded && prepared.value().bind(loaded.value()), "TL-28: the waiting battle loads"); if (!loaded) return;
+        control.emplace(std::move(session).value());
+        session = std::move(loaded);
+        auto older = saved.value();
+        if (older.native) {
+            std::string text(older.native->begin(), older.native->end());
+            text.replace(text.find("-v4"), 3, "-v3");
+            older.native->assign(text.begin(), text.end());
+        }
+        auto spare = foc::prepare_session(config, modules);
+        auto spare_world = tactical::TacticalSession::from_replay(control->record(), {}, {}, motion);
+        if (spare && spare_world && spare_world.value().load_checkpoint_state(checkpoint.value())) {
+            auto refused = auth::ScriptedTacticalSession::restore(std::move(spare_world).value(), std::move(spare.value().scripts), older);
+            expect(older.native && (!refused || !spare.value().bind(refused.value())), "TL-28: an older battle save is refused");
+        }
+    }
+    expect(stopped && released && *released == *stopped + 1, "TL-28: the script goes on when the ship has arrived");
+    if (!stopped || !released || *released != *stopped + 1)
+        std::cerr << "TL-28: stopped " << stopped.value_or(0) << " released " << released.value_or(0) << '\n';
 }
 
 
@@ -2087,7 +2498,8 @@ end
             if (frame == 1) {
                 expect(tick.value().world.object_turn.size() == 1 && tick.value().world.object_turn[0].reason == tactical::RejectReason::none,
                     "SOS-15: first activation lands at tick 1, one tick before the previous bridge route");
-                expect(tick.value().script_input.empty() && session.value().pending_script_commands() == 1,
+                // EX-31: the waiting Move_To comes with its new_orders operation for the object.
+                expect(tick.value().script_input.empty() && session.value().pending_script_commands() == 2,
                     "SOS-42: ability uses commit now while Move_To waits for the next tick");
             }
             if (frame == 4) {
@@ -2113,14 +2525,13 @@ end
                             <<':'<<static_cast<unsigned>(static_cast<unsigned char>(after[index]));
                     std::cout<<'\n';
                 };
-                expect(before_bind.has_value(),"SOS-43: restored scheduler saves before bind");
-                if (!before_bind) return;
-                compare_restore("load",saved.value().scheduler,before_bind.value().scheduler);
+                expect(!before_bind && before_bind.error().code==auth::codes::load_rejected,
+                    "SOS-43: a battle whose script waits on a move (TL-28) saves again only once its host is bound");
                 expect(bool(prepared.value().bind(rebuilt.value())), "SOS-43: fresh host derives due set from restored Lua");
                 const auto after_bind=rebuilt.value().save_scripts();
                 expect(after_bind.has_value(),"SOS-43: rebound scheduler saves");
                 if (!after_bind) return;
-                compare_restore("bind",before_bind.value().scheduler,after_bind.value().scheduler);
+                compare_restore("bind",saved.value().scheduler,after_bind.value().scheduler);
                 expect(after_bind.value().scheduler == saved.value().scheduler, "SOS-43: rebuild never initializes twice");
                 uninterrupted.emplace(std::move(session).value());
                 session = std::move(rebuilt);

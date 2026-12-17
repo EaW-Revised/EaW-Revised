@@ -410,7 +410,7 @@ void test_neutral_relationships() {
     held.next_scan_frame = 100;
     auto mover = world.units.front();
     mover.combat = &held;
-    mover.attack_move_target = 3;
+    mover.order_target = 3;
     const auto fogged = tactical::detail::target_combat(world, mover, {}, eawr::sim::invalid_entity_id, at(0, 0));
     expect(fogged.attack_target == 2 && !fogged.direct, "OR-12: a fogged destination leaves the held target alone");
     world.units[2].visible_to = 1;
@@ -1530,6 +1530,42 @@ void test_membership_index() {
     }
 }
 
+void test_space_team_index() {
+    using eawr::sim::EntityId;
+    using eawr::sim::invalid_entity_id;
+    tactical::detail::CombatWorld world;
+    for (const EntityId id : {10U, 11U, 12U, 20U, 21U, 30U}) {
+        world.units.emplace_back().id = id;
+    }
+    const std::vector<tactical::Squadron> squadrons{{10, {11, 12, 19}}, {20, {12, 21}}, {30, {31}}};
+    world.rebuild_teams(squadrons, tactical::BattleDomain::space);
+    tactical::detail::CombatWorld reference;
+    reference.teams = {{10, {11, 12}}, {20, {12, 21}}, {30, {}}};
+    expect(world.teams == reference.teams && world.unit_team_slots.size() == world.units.size(),
+        "WSQ-47: indexed space rosters retain live craft in team order, including empty teams");
+    const auto compare = [&] {
+        for (const EntityId id : {0U, 10U, 11U, 12U, 19U, 20U, 21U, 30U, 31U, 99U}) {
+            expect(world.container_of(id) == reference.container_of(id),
+                "WSQ-47: indexed and scanned membership agree on first match, missing craft and nonmembers");
+        }
+    };
+    compare();
+    const std::map<EntityId, EntityId> partial{{12, 20}, {19, 10}};
+    world.craft_containers = reference.craft_containers = &partial;
+    compare();
+    world.craft_containers = nullptr;
+    world.units[2].id = 19;
+    const std::vector<tactical::Squadron> refreshed{{10, {21}}, {20, {19}}};
+    world.rebuild_teams(refreshed, tactical::BattleDomain::space);
+    expect(world.container_of(11) == invalid_entity_id && world.container_of(12) == invalid_entity_id
+        && world.container_of(19) == 20 && world.container_of(21) == 10,
+        "WSQ-47: rebuilding at the same size drops departed members and reassigns live slots");
+    world.rebuild_teams(refreshed, tactical::BattleDomain::land);
+    world.teams.emplace_back(30, std::vector<EntityId>{11, 31});
+    expect(world.unit_team_slots.empty() && world.container_of(11) == 30 && world.container_of(31) == 30,
+        "WSQ-47: land membership includes teams added after world construction");
+}
+
 void test_squadron_object_weapon_reference() {
     tactical::detail::CombatWorld world;
     const std::vector<tactical::Player> owners{{1, 1, 1, tactical::player_flag_commandable},
@@ -1746,9 +1782,10 @@ void test_squadron_adoption_and_retention() {
     held.attack_hardpoint = 1;
     d::FormationAttackContext formation{true, true, false, &self};
     const auto retained = [&](const eawr::sim::EntityId formation_target, const bool same_cell) {
-        auto result = d::finish_squadron_target(world, self, held, formation, formation_target, same_cell);
+        auto state = held;
+        auto result = d::finish_squadron_target(world, self, state, formation, formation_target, same_cell);
         expect(static_cast<bool>(result), "WDF-02: retention arithmetic succeeds");
-        return result ? result.value().attack_target : eawr::sim::invalid_entity_id;
+        return result ? state.attack_target : eawr::sim::invalid_entity_id;
     };
     auto admitted = d::formation_can_attack(world, world.units.back(), units(200), at(0, 0), formation);
     expect(admitted && !admitted.value(),
@@ -1756,15 +1793,31 @@ void test_squadron_adoption_and_retention() {
     expect(retained(0, false) == 20, "WDF-02: a refused find in firing reach remains held by the member");
     world.units.back().position = at(1100, 0);
     expect(retained(0, false) == 0, "WDF-02: an unadopted out-of-reach target is cleared this frame");
-    auto cleared = d::finish_squadron_target(world, self, held, formation, 0, false);
-    expect(cleared && cleared.value().attack_hardpoint == tactical::no_hardpoint,
+    auto state = held;
+    state.next_scan_frame = 41;
+    state.weapons.resize(2);
+    state.weapons[1].countdown = 7;
+    const auto* storage = state.weapons.data();
+    const auto initial = state;
+    auto cleared = d::finish_squadron_target(world, self, state, formation, 0, false);
+    expect(cleared && state.attack_target == 0 && state.attack_hardpoint == tactical::no_hardpoint && !state.direct,
         "WDF-02: clearing also discards the old hardpoint");
+    expect(state.next_scan_frame == initial.next_scan_frame && state.weapons == initial.weapons
+        && state.weapons.data() == storage, "WDF-02: clearing leaves the weapon clocks and storage intact");
+    // Make the final reach addition overflow. A failed tail leaves its input exactly as published.
+    state = initial;
+    self.ability_attack_range = math::Fixed::from_raw(std::numeric_limits<std::int64_t>::max());
+    world.units.back().formation_footprint = tactical::TargetFootprint{0, {}, units(1), units(1)};
+    const auto failed = d::finish_squadron_target(world, self, state, formation, 0, false);
+    expect(!failed && state == initial, "WDF-14: invalid reach leaves the full post-share state untouched");
+    self.ability_attack_range.reset();
+    world.units.back().formation_footprint.reset();
     expect(retained(20, false) == 20, "WDF-02: the formation's target remains held outside firing reach");
     expect(retained(0, true) == 20, "WDF-02: the same recorded combat cell keeps a target outside firing reach");
     formation.present = false;
-    const auto without_formation = d::finish_squadron_target(world, self, held, formation, 0, false);
-    expect(without_formation && without_formation.value().attack_target == 20
-        && without_formation.value().attack_hardpoint == 1,
+    state = held;
+    const auto without_formation = d::finish_squadron_target(world, self, state, formation, 0, false);
+    expect(without_formation && state.attack_target == 20 && state.attack_hardpoint == 1,
         "WDF-02: an absent formation retains an out-of-reach target and hardpoint");
     formation.present = true;
     held.direct = true;
@@ -1779,6 +1832,126 @@ void test_squadron_adoption_and_retention() {
     formation.allows_divert = false;
     admitted = d::formation_can_attack(world, world.units.back(), units(200), at(500, 0), formation);
     expect(admitted && !admitted.value(), "WDF-03: a formation that cannot divert refuses even a close target");
+}
+
+// BP-01, legacy #10534: an orbital cannon (Requires_Base_Power) fires only while a living allied object bears the
+// automatic base-power ability (the mod's command relay), and it does not keep its side in the battle.
+void test_base_power() {
+    const auto health = [] {
+        tactical::DurabilityTable result;
+        for (const auto type : {fighter_type, transport_type, gunship_type}) {
+            tactical::DurabilityProfile profile;
+            profile.type_id = type;
+            profile.max_hull = units(100);
+            profile.requires_base_power = type == gunship_type;
+            profile.provides_base_power = type == transport_type;
+            result.profiles.push_back(profile);
+        }
+        return result;
+    }();
+    tactical::VictoryRules victory;
+    victory.condition = tactical::VictoryCondition::all_enemy_units_destroyed;
+    victory.contenders = {1, 2};
+    victory.controlled_players = {1, 2};
+    victory.humans = {2};
+    victory.relevant_types = {fighter_type, transport_type}; // the cannon is Victory_Relevant No
+    const auto shots = [](const std::vector<Shot>& rows) {
+        return std::count_if(rows.begin(), rows.end(), [](const Shot& row) {
+            return row.kind == tactical::CombatEventKind::weapon_fired && row.shooter == 1;
+        });
+    };
+    const auto create = [&](const std::vector<tactical::UnitState>& units_in, const tactical::VictoryRules& rules) {
+        auto created = tactical::TacticalSession::create(
+            setup(units_in), sensors(2000), health, {}, std::nullopt, table(), rules);
+        expect(static_cast<bool>(created), "BP-01: the session is created");
+        return std::move(created).value();
+    };
+    const auto cannon = unit(1, gunship_type, 1, at(0, 0));
+    const auto target = unit(2, fighter_type, 2, at(300, 0), true);
+    auto alone = create({cannon, target}, {});
+    expect(shots(run(alone, 120)) == 0, "BP-01: without a base-power bearer the cannon never fires");
+    auto enemy = create({cannon, target, unit(3, transport_type, 2, at(-500, 0))}, {});
+    expect(shots(run(enemy, 120)) == 0, "BP-01: an enemy's bearer powers nothing");
+
+    std::vector<std::string> hashes;
+    for (const unsigned workers : {1U, 4U}) {
+        const eawr::platform::ThreadWorkerAdapter pool(workers);
+        auto value = create({cannon, target, unit(3, transport_type, 1, at(-500, 0))}, victory);
+        std::int64_t before{};
+        std::int64_t after{};
+        expect(static_cast<bool>(value.submit({{120, 2, 0}, {3}, tactical::DamagePayload{units(500), tactical::hull_target}})),
+            "BP-01: the relay damage is submitted");
+        bool decided = false;
+        for (std::uint64_t tick = 0; tick < 240; ++tick) {
+            auto stepped = value.step(pool);
+            expect(static_cast<bool>(stepped), "BP-01: step succeeds");
+            if (!stepped) return;
+            for (const auto& event : stepped.value().snapshot->combat_events()) {
+                if (event.kind != tactical::CombatEventKind::weapon_fired || event.shooter != 1) continue;
+                (tick <= 120 ? before : after) += 1;
+            }
+            for (const auto& event : stepped.value().snapshot->events())
+                decided = decided || (event.kind == tactical::EventKind::victory && event.player == 2);
+            if (tick == 239) hashes.push_back(stepped.value().state_sha256);
+        }
+        expect(before > 0, "BP-01: the cannon fires while its relay lives");
+        expect(after == 0, "BP-01: the cannon stops once the relay is destroyed");
+        expect(decided, "BP-01: the living cannon does not keep its side in the battle");
+    }
+    expect(hashes.size() == 2 && hashes[0] == hashes[1], "BP-01: equal on 1 and 4 workers");
+}
+
+// WSD-13, legacy #10534: a mod's death leftover (default-on SELF_DESTRUCT, no commands) counts for its side until its
+// countdown ends it, and the battle is then decided. Left running it would hold the battle open for good.
+void test_default_self_destruct() {
+    const auto health = [] {
+        tactical::DurabilityTable result;
+        for (const auto type : {fighter_type, transport_type}) {
+            tactical::DurabilityProfile profile;
+            profile.type_id = type;
+            profile.max_hull = units(1000000);
+            result.profiles.push_back(profile);
+        }
+        return result;
+    }();
+    tactical::VictoryRules victory;
+    victory.condition = tactical::VictoryCondition::all_enemy_units_destroyed;
+    victory.contenders = {1, 2};
+    victory.controlled_players = {1, 2};
+    victory.humans = {1};
+    victory.relevant_types = {fighter_type, transport_type};
+    tactical::AbilityProfile countdown;
+    countdown.kind = tactical::AbilityKind::self_destruct;
+    countdown.expiration_frames = 30;
+    countdown.unresolved_spawn = "Proj_None"; // WHE-61: no blast object, the owner still dies
+    for (const bool by_default : {false, true}) {
+        countdown.active_by_default = by_default;
+        tactical::AbilityTable abilities;
+        abilities.profiles = {tactical::UnitAbilityProfile{transport_type, {countdown}, false}};
+        const std::vector<tactical::UnitState> units_in{
+            unit(1, fighter_type, 1, at(0, 0), true), unit(2, transport_type, 2, at(5000, 0), true)};
+        std::vector<std::string> hashes;
+        for (const unsigned workers : {1U, 4U}) {
+            const eawr::platform::ThreadWorkerAdapter pool(workers);
+            auto created = tactical::TacticalSession::create(
+                setup(units_in), sensors(2000), health, {}, std::nullopt, table(), victory, abilities);
+            expect(static_cast<bool>(created), "WSD-13: the session is created");
+            if (!created) return;
+            auto value = std::move(created).value();
+            bool decided = false;
+            for (std::uint64_t tick = 0; tick < 90; ++tick) {
+                auto stepped = value.step(pool);
+                expect(static_cast<bool>(stepped), "WSD-13: step succeeds");
+                if (!stepped) return;
+                for (const auto& event : stepped.value().snapshot->events())
+                    decided = decided || (event.kind == tactical::EventKind::victory && event.player == 1);
+                if (tick == 89) hashes.push_back(stepped.value().state_sha256);
+            }
+            expect(value.units().size() == (by_default ? 1U : 2U), "WSD-13: only a default-on countdown ends its owner");
+            expect(decided == by_default, "WSD-13: the battle is decided once the leftover is gone");
+        }
+        expect(hashes.size() == 2 && hashes[0] == hashes[1], "WSD-13: equal on 1 and 4 workers");
+    }
 }
 
 int main(int argc, char** argv) {
@@ -1806,6 +1979,7 @@ int main(int argc, char** argv) {
     test_validation();
     test_range_query_endpoints();
     test_membership_index();
+    test_space_team_index();
     test_member_held_identity();
     test_squadron_adoption_and_retention();
     test_squadron_object_weapon_reference();
@@ -1818,6 +1992,7 @@ int main(int argc, char** argv) {
     test_neutral_relationships();
     test_ship_level_choice();
     test_ship_level_suitability();
+    test_immobile_target_reach();
         test_displayed_health_damaged();
     test_target_stickiness();
     test_target_stickiness_session();
@@ -1826,6 +2001,8 @@ int main(int argc, char** argv) {
     test_restrictions_and_fog();
     test_noncollidable_opportunity_target();
     test_special_weapon_service();
+    test_base_power();
+    test_default_self_destruct();
     test_charged_blast_budget();
     test_ai_opportunity_cutoff();
     test_zero_cone();
@@ -1838,6 +2015,7 @@ int main(int argc, char** argv) {
     test_fire_bone_pole();
     test_object_weapon_cone();
     test_fires_forward();
+    test_fixed_scatter_radius();
     test_unit_weapon_targeting_and_muzzles();
     test_deploy_pose_weapon_bones();
     test_deploy_pose_checkpoint();
@@ -1855,6 +2033,8 @@ int main(int argc, char** argv) {
     test_orders_workers_and_replay();
     test_orders_phase();
     test_orders_lost_target();
+    test_orders_unseen_target();
+    test_orders_regained_target();
     test_hardpoint_orders();
     test_hardpoint_orders_replay();
     test_battle(argv[1], update);

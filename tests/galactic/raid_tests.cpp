@@ -64,8 +64,19 @@ void authored_policy() {
         expect(bool(any_owner) && any_owner.value() && any_owner.value()->rules.required_faction == 0
             && any_owner.value()->types[0].categories == any_owner.value()->rules.limited_categories,
             "a blank required faction beside a limited mask admits any owner");
-        blank.constants.pop_back(); // a missing cap is still an incomplete policy
-        expect(!campaign::build_raid_inputs(types, blank, bindings, factions), "a missing cap still refuses");
+        auto no_heroes = blank;
+        no_heroes.constants.erase(no_heroes.constants.begin() + 3); // an omitted cap keeps the code default of 0
+        const auto heroless = campaign::build_raid_inputs(types, no_heroes, bindings, factions);
+        expect(bool(heroless) && heroless.value() && heroless.value()->rules.max_heroes == 0
+            && heroless.value()->rules.max_limited == 1 && heroless.value()->rules.required_faction == 0
+            && heroless.value()->types[0].categories == heroless.value()->rules.limited_categories,
+            "an omitted hero cap is 0 and keeps the other authored values");
+        blank.constants.pop_back();
+        const auto limitless = campaign::build_raid_inputs(types, blank, bindings, factions);
+        expect(bool(limitless) && limitless.value() && limitless.value()->rules.max_limited == 0
+            && limitless.value()->rules.max_heroes == 1 && limitless.value()->rules.required_faction == 0
+            && limitless.value()->types[0].categories == limitless.value()->rules.limited_categories,
+            "an omitted limited-object cap is 0 and keeps the other authored values");
     }
     {
         // The loader publishes a blank (or omitted) required faction and blank masks as empty constants; with no caps authored
@@ -75,9 +86,13 @@ void authored_policy() {
             {"Raid_Force_Limited_Object_Category_Mask", "", {}}};
         const auto none = campaign::build_raid_inputs(types, blank_without_caps, bindings, factions);
         expect(bool(none) && !none.value(), "blank faction and blank masks without caps produce an empty RaidSetup, not 'incomplete'");
-        // A named faction with nothing else authored stays an incomplete policy.
+        // A named faction with nothing else authored is a policy of its own: the omitted caps are 0.
         blank_without_caps.constants[0].text = "ModSide";
-        expect(!campaign::build_raid_inputs(types, blank_without_caps, bindings, factions), "a named faction without caps is incomplete");
+        const auto named = campaign::build_raid_inputs(types, blank_without_caps, bindings, factions);
+        expect(bool(named) && named.value() && named.value()->rules.required_faction == 44
+            && named.value()->rules.max_heroes == 0 && named.value()->rules.max_limited == 0
+            && named.value()->types[0].categories == 0 && named.value()->types[1].categories == 0,
+            "a named faction without caps gives its faction, zero caps and no categories");
     }
     for (const auto& [text, expected] : std::array<std::pair<std::string_view, std::int32_t>, 4>{{
             {"-1.9", -1}, {"2.9", 2}, {"text", 0}, {"9999999999999999999", INT32_MAX}}}) {

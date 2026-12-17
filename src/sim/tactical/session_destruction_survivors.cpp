@@ -215,6 +215,30 @@ core::Result<void> session_detail::Tick::create_destruction_survivors(const Unit
     return Void::success();
 }
 
+// WSD-14: born in the same tick-local rows as destruction survivors, so it joins after the periodic services and
+// counts for victory before its creator leaves. A creation on the point: no free-space search, no fly-out.
+core::Result<void> session_detail::Tick::create_ability_object(const UnitState& source, const TypeId type) {
+    if (!destruction_births_) destruction_births_.emplace();
+    auto& born = *destruction_births_;
+    Impl::EconomyStage stage{staging_->ledgers.value(), born.arrivals, born.shares, born.crafts, born.minds,
+        born.squadrons, born.spawners, born.earners, staging_->next_id.value(), impl_->pad_stage.values,
+        impl_->construction_stage.values, staging_->pad_requests.value(), impl_->pad_stage,
+        impl_->construction_stage, pending_economy_cues_};
+    auto yaw = yaw_degrees(source.rotation);
+    if (!yaw) return Void::failure(yaw.error());
+    Impl::CompanySpawn request;
+    request.prototype = UnitState{0, type, source.owner, source.position, source.rotation, {}};
+    if (auto attributed = impl_->attribute_output(request.prototype, source.controller_seat); !attributed) return attributed;
+    request.yaw = yaw.value();
+    request.scan_delay = 1;
+    auto created = impl_->spawn_company(request, born.units, stage, tick);
+    if (!created) return Void::failure(created.error());
+    for (const auto id : created.value().created) track_victory_change(nullptr, &born.units.at(id).state, false);
+    if (born.units.size() > max_units) return Void::failure(detail::diagnostic(
+        diagnostic_codes::resource_limit, "ability spawn births exceed the session resource limit"));
+    return Void::success();
+}
+
 void session_detail::Tick::count_destruction_birth_ownership() {
     // Existing censuses read the periodic-service vector, before DS-T1 joins it.
     // Reapply only the isolated newborn delta, never another live-world census.

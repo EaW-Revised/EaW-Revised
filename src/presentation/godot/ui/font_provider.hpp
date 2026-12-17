@@ -48,6 +48,9 @@ public:
     // GHUD-S66: opt-in command text, with integer glyph advances and a bold
     // request. Other screens keep font() and their existing raster settings.
     [[nodiscard]] godot::Ref<godot::Font> command_font(const presentation::ui::ResolvedFont& resolved, int pixels);
+    // GPI-11: command_font as the original rasterises it: a system face also has no smoothing and hinted whole-pixel
+    // advances up to 17 pixels (Arial's own smoothing table starts at 18). Cached faces are command_font's.
+    [[nodiscard]] godot::Ref<godot::Font> gdi_font(const presentation::ui::ResolvedFont& resolved, int pixels);
     // GHUD-S66: the face of a text button line that is drawn with draw_retail_text.
     [[nodiscard]] RetailText retail_text(const presentation::ui::ResolvedFont& resolved, int pixels);
     // The FontFile of a cached face, or null.
@@ -59,6 +62,7 @@ private:
     std::vector<std::string> system_families_;
     std::map<std::string, godot::Ref<godot::SystemFont>> system_fonts_;
     std::map<std::string, godot::Ref<godot::Font>> command_fonts_;
+    std::map<std::string, godot::Ref<godot::Font>> gdi_fonts_;
     std::map<std::string, RetailText> retail_texts_;
     [[nodiscard]] godot::Ref<godot::FontFile> command_file(const presentation::ui::CachedFace& cached) const;
 };

@@ -199,6 +199,9 @@ public:
     [[nodiscard]] std::vector<const Definition*> find_all(std::string_view object_id) const;
     [[nodiscard]] core::Result<EffectiveObject> resolve(std::string_view object_id) const;
     [[nodiscard]] core::Result<EffectiveObject> resolve(std::string_view object_id, Category category) const;
+    // Drop memoized resolve() results shared by this catalog's copies. Neither
+    // definitions nor already returned values depend on this storage.
+    void release_resolved_objects() const;
     [[nodiscard]] core::Result<TypeMemberFlags> member_flags(std::string_view object_id) const;
     // Roster slots the member-marking pass skipped because their name resolves to no object, in discovery order.
     [[nodiscard]] const std::vector<MemberRosterNote>& member_roster_notes() const noexcept;

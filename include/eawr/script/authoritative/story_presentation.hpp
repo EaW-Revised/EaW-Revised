@@ -35,6 +35,7 @@ enum class StoryRequestKind : std::uint8_t {
     environment_index, // Set_New_Environment(index)
     environment_cinematic, // Set_Cinematic_Environment(on)
     point_camera,      // Point_Camera_At (OPC-13): made from its presentation call so it keeps its place among the camera calls
+    scroll_camera,     // Scroll_Camera_To (OPC-20): made from its presentation call, for the same reason
 };
 
 // What the shared bindings need from the host that registers them: the position of a position or object argument, including

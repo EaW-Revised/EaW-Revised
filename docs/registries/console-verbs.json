@@ -32,7 +32,7 @@
       "block": "battle",
       "name": "spawn",
       "class": "S",
-      "note": "tactical debug command wrapping the direct creation (inner opcode 39): one command per object, at most 50; space battles only"
+      "note": "Tactical debug wrapper around creation opcode 39. In space each object gets a command, up to 50. A local land order creates one whole eligible company."
     },
     {
       "id": 102,
@@ -53,14 +53,14 @@
       "block": "battle",
       "name": "damage",
       "class": "S",
-      "note": "tactical debug command wrapping the battle console command (inner opcode 57, kind 0): value 1 objects take damage, 0 nothing does; read off the executed commands in order; space battles only"
+      "note": "tactical debug command wrapping the battle console command (inner opcode 57, kind 0): value 1 objects take damage, 0 nothing does; read off the executed commands in order in space battles and single-player land skirmishes"
     },
     {
       "id": 105,
       "block": "battle",
       "name": "ceasefire",
       "class": "S",
-      "note": "tactical debug command wrapping the battle console command (inner opcode 57, kind 1): value 1 holds every weapon, 0 releases them; space battles only"
+      "note": "tactical debug command wrapping the battle console command (inner opcode 57, kind 1): value 1 holds every weapon, 0 releases them in space battles and single-player land skirmishes"
     },
     {
       "id": 106,
@@ -74,7 +74,7 @@
       "block": "battle",
       "name": "endbattle",
       "class": "S",
-      "note": "tactical debug command wrapping the battle console command (inner opcode 57, kind 3): value = the winning player; the session decides the battle at once; space battles only"
+      "note": "In space battles and single-player land skirmishes, inner opcode 57 kind 3 names a commandable winning player without removing units."
     },
     {
       "id": 108,
@@ -88,7 +88,7 @@
       "block": "battle",
       "name": "complete",
       "class": "S",
-      "note": "tactical debug command wrapping the battle console command (inner opcode 57, kind 5): value = the player; the first entry of each of its build queues and each structure it is building on a pad is made due now and finished by the tick's own services (RCC-101); space battles only"
+      "note": "In space battles and single-player land skirmishes, inner opcode 57 kind 5 names the player whose queue fronts and pad structures become due this tick (RCC-101)."
     },
     {
       "id": 200,
@@ -495,7 +495,7 @@
       "summary": "Adds credits to any player's ledger for the rest of the battle; a negative amount takes them away.",
       "example": "money 5000 p2",
       "record": "Journaled as a cheat command under your own key, naming the player; replays repeat it exactly.",
-      "limits": "At most 1,000,000,000 credits either way per command; zero is refused and a balance stops at zero. A slot that takes no orders is refused. A land battle takes no credit order, so `money` does nothing there."
+      "limits": "At most 1,000,000,000 credits either way per command; zero is refused and a balance stops at zero. A slot that takes no orders is refused. Includes single-player land skirmishes."
     },
     {
       "scope": "battle",
@@ -515,7 +515,7 @@
           "name": "count",
           "optional": true,
           "default": "1",
-          "text": "How many, 1 to 50."
+          "text": "One on land, 1 to 50 in space."
         },
         {
           "name": "faction",
@@ -530,10 +530,10 @@
           "text": "Where: two numbers `x y`, `cursor` or `camera`."
         }
       ],
-      "summary": "Creates units at a point; they stand in a centred grid 250 world units apart.",
+      "summary": "Places one eligible company in a single-player land skirmish. In space, places units on a grid 250 world units apart.",
       "example": "spawn X-wing 4 p2 cursor",
       "record": "Journaled as a cheat command; replays repeat it exactly.",
-      "limits": "Space battles only. At most 50 per command. Any faction's unit type can be spawned for any faction, and it is drawn."
+      "limits": "In space, up to 50 units of any faction for any faction. On land, use Tab to find a company. The owner needs population room and legal, revealed reinforcement ground for every member. Wait for pending landings to finish. No pool entry is spent. Console-created units cannot enter garrisons."
     },
     {
       "scope": "battle",
@@ -559,7 +559,7 @@
       "summary": "Destroys a unit so that it dies as in combat; `-silent` removes it with no death.",
       "example": "kill sel -silent",
       "record": "Journaled as a cheat command; replays repeat it exactly.",
-      "limits": "Only units you can see. The echo names each unit it took."
+      "limits": "Space battles only. Only units you can see. The echo names each unit it took."
     },
     {
       "scope": "battle",
@@ -605,8 +605,8 @@
       ],
       "summary": "Switches damage to every object on or off for the whole battle; the echo names the new state, or `toggled` when no word was given.",
       "example": "damage off",
-      "record": "Journaled as a cheat command; replays repeat it exactly. Saves and multiplayer read the same switch off the recorded commands.",
-      "limits": "Space battles only. Takes effect from the tick after the command's own tick for fire and impacts already resolved in that tick. While damage is off nothing takes damage, scripted damage and `kill` included (`kill -silent` still removes)."
+      "record": "Journaled as a cheat command; replays repeat it exactly. The switch is read from executed orders.",
+      "limits": "In space battles and single-player land skirmishes, impacts use the setting at the start of their tick. A blocked hit is spent. On land the switch also covers ability self-damage. In space it blocks scripted damage and `kill` (`kill -silent` still removes)."
     },
     {
       "scope": "battle",
@@ -624,7 +624,7 @@
       "summary": "Stops all weapons firing for the whole battle until switched off again.",
       "example": "ceasefire on",
       "record": "Journaled as a cheat command; replays repeat it exactly.",
-      "limits": "Space battles only. Takes effect from the tick after the command's own tick for fire and impacts already resolved in that tick; shots already in flight still land."
+      "limits": "In space battles and single-player land skirmishes, fire stops or resumes on the next tick. Shots already in flight continue."
     },
     {
       "scope": "battle",
@@ -662,7 +662,7 @@
       "summary": "Ends the battle at once in favour of a faction; nothing is removed.",
       "example": "endbattle p2",
       "record": "Journaled as a cheat command; replays repeat it exactly.",
-      "limits": "Space battles only. Retail reads a number as the winning side and defaults to side 0; this takes the faction you name and defaults to you."
+      "limits": "Space battles and single-player land skirmishes. Choose a player who can take orders. A running countdown is replaced. The original campaign command takes a numeric result slot and defaults to 0."
     },
     {
       "scope": "battle",
@@ -697,10 +697,10 @@
           "text": "Faction: `me`, `p<N>` or the faction's own name."
         }
       ],
-      "summary": "Finishes the first build in each of a faction's queues (units and upgrades) and each structure it is building on a pad, through the normal production rules.",
+      "summary": "Makes the first paid build in each queue and each pad under construction due for normal completion.",
       "example": "complete p2",
       "record": "Journaled as a cheat command; replays repeat it exactly.",
-      "limits": "Space battles only. Each press finishes the first entry of each queue, as the galactic command does; the next entry then starts its own normal build time, and an entry the normal rules would drop (its station is gone, a limit is reached) is still dropped. A finished unit joins the reinforcement pool: it still has to be called in, and reinforcement arrival, ability cooldowns and capture timers are not touched. A structure being built on a pad comes out whole. The faction must be a playing one."
+      "limits": "Choose a playing faction. The command can finish paid research in space battles and single-player land skirmishes. Normal limits and station requirements apply. The next entry takes its usual time. Call finished units from the reinforcement pool. Arrival, cooldown and capture timers stay unchanged."
     },
     {
       "scope": "battle",

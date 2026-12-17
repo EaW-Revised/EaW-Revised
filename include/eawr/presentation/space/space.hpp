@@ -473,6 +473,8 @@ struct SkyPlan final {
 // bottom-left rows flipped per mip, L8 expanded). Block formats pass through
 // only when already top-left. Anything else is EAWR-SPACE-0001.
 [[nodiscard]] core::Result<assets::Texture> normalize_texture(const assets::Texture& texture);
+// A caller that owns the decoded image can hand off renderer-ready mips after the same validation.
+[[nodiscard]] core::Result<assets::Texture> normalize_texture(assets::Texture&& texture);
 
 // -- fixed camera ---------------------------------------------------------------
 

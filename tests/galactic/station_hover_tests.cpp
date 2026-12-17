@@ -17,8 +17,9 @@ void card_names() {
     expect(view::station_card_type("Underworld", sides, 5) == "Underworld_Star_Base_5", "the corrupt side");
     expect(view::station_card_type("Pirates", sides, 1) == "Pirate_Asteroid_Base"
         && view::station_card_type("Hutts", sides, 2) == "Pirate_Asteroid_Base", "every other owner shows the pirate base");
-    expect(view::station_card_type("Empire", sides, 0).empty() && view::station_card_type("Empire", sides, 6).empty()
-        && view::station_card_type("", sides, 1).empty(), "no station, no level past the five, no owner: no card");
+    expect(view::station_card_type("Empire", sides, 0).empty()
+        && view::station_card_type("", sides, 1).empty(), "no station, no owner: no card");
+    expect(view::station_card_type("Empire", sides, 7) == "Empire_Star_Base_7", "a mod chain longer than five names its level (#10319)");
 }
 
 // A unit square in the model's XZ plane (facing -Y), on one bone that lifts it by 2 along Z.

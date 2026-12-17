@@ -389,9 +389,13 @@ int main() {
         const auto defaults = view::detail_defaults(detail, {{11, 1}, {21, 4}});
         galactic_test::expect(defaults.size() == 2 && defaults[0].object == 10 && defaults[1].object == 20,
             "default write-back includes only unassigned movable objects");
+        structures[2].shield_radius = 5.0F;
+        const auto matched = view::planet_detail_layout(markers, structures, {});
         structures[2].name = "Source"; structures[2].every_marker_type = "Tower";
         const auto every = view::planet_detail_layout(markers, structures, {});
         galactic_test::expect(every.builds[2].specific_type == "Tower", "every-marker target uses specific pad");
+        galactic_test::expect(matched.builds[2].shield_radius == 5.0F && every.builds[2].shield_radius == 0.0F,
+            "only a matching marker shows the shield range");
     }
     // GPD-22/23: a tray drop is checked as a whole before anything is submitted. The plan is the exact command
     // list the viewer submits, so an empty plan means nothing was submitted.

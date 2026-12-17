@@ -6,6 +6,7 @@
 #include "eawr/vfs/vfs.hpp"
 
 #include <algorithm>
+#include <unordered_set>
 
 namespace eawr::units::unit_tables_detail {
 
@@ -89,6 +90,35 @@ void Loader::load_land_body(Object& object, UnitType& unit) {
     core::load_profile::Scope unit_body_scope(core::load_profile::Phase::unit_body);
     // Shared combat profile classification; the land session supplies its own locomotion.
     unit.kind = UnitKind::ship;
+    // WLEN-57: a scripted secondary structure need not have a build menu. Its capture
+    // profile comes from the static row. A starting entry names a company or a body.
+    if (std::any_of(obstacle_ids_.begin(), obstacle_ids_.end(), [&](const auto& id) { return iequals(id, unit.id); }))
+        unit.lua_script = trim(object.text("Lua_Script"));
+    if (!unit.lua_script.empty()) {
+        unit.capture_point = land_behavior(object, "CAPTURE_POINT");
+        if (land_behavior(object, "SPAWN_SQUADRON")) {
+            Spawner spawner;
+            spawner.starting = spawn_list(object, "Starting_Spawned_Units_Tech_0", false);
+            for (const auto& entry : spawner.starting) {
+                if (entry.count <= 0) continue;
+                auto spawn = resolve(*input_.catalog, entry.squadron, data::Category::game_object, unit.id,
+                    "Starting_Spawned_Units_Tech_0", report_);
+                if (!spawn) continue;
+                const auto& type = spawn->effective.type_name;
+                const bool company = lower(type).ends_with("company");
+                if (!company && (iequals(type, "UpgradeObject") || structure_class(type) || !land_ground_object(*spawn)
+                        || land_pad_object(*spawn) || land_behavior(*spawn, "LAND_OBSTACLE")
+                        || land_behavior(*spawn, "CAPTURE_POINT") || land_behavior(*spawn, "REINFORCEMENT_POINT")
+                        || locomotor_behavior(*spawn).empty())) continue;
+                // LC-01: the queue decodes a real company or the physical body.
+                // A body may already be queued as a member and still need its own binding.
+                enqueue(spawn->effective.object_id, UnitKind::ship);
+                if (!company && !land_release_roots_.contains(lower(spawn->effective.object_id)))
+                    load_land_company(*spawn, true);
+            }
+            unit.spawner = std::move(spawner);
+        }
+    }
     // WSU-10/13/21: the land body also publishes the authored selection and pick flags.
     load_selection(object, unit);
     unit.locomotion = !locomotor_behavior(object).empty();
@@ -275,6 +305,7 @@ void Loader::load_land_static(Object& object) {
     LandStaticObject row;
     row.garrison = land_garrison(object);
     row.id = object.effective.object_id; row.xml_type = object.effective.type_name;
+    row.lua_script = trim(object.text("Lua_Script")); // SOS-01 (#9238)
     row.hide_when_fogged = land_behavior(object, "HIDE_WHEN_FOGGED");
     row.dummy_tooltip = land_behavior(object, "DUMMY_TOOLTIP");
     row.immune_to_damage = flag(object, "Immune_To_Damage", false).value_or(false);
@@ -292,6 +323,7 @@ void Loader::load_land_static(Object& object) {
         }
     // LC-44/45/48/49/52: the reinforcement, capacity and capture rows of any placed type.
     row.influences_capture = flag(object, "Influences_Capture_Point", false).value_or(true);
+    row.living_projectile_collision = flag(object, "Collidable_By_Projectile_Living", false).value_or(false); // WBP-50
     row.affiliation = trim(object.text("Affiliation"));
     row.reinforcement_enabling_radius = object.fixed("Reinforcement_Enabling_Radius", report_, false);
     row.reinforcement_prevention_radius = object.fixed("Reinforcement_Prevention_Radius", report_, false);
@@ -364,9 +396,9 @@ void Loader::load_land_static(Object& object) {
 }
 
 namespace {
-// LR13-17: the first MOVESTART variant of a model, `<directory>/<model stem or anim override stem>_movestart_00.ala` (the naming
+// LR13-17, LR5-09: the first variant of a model's clip of one type (MOVESTART, LAND, TAKEOFF), `<directory>/<model stem or anim override stem>_movestart_00.ala` (the naming
 // rule of every clip, docs/behaviour/unit-animation.md).
-std::string movestart_clip_path(const std::string& model, std::string_view anim_override) {
+std::string clip_path(const std::string& model, std::string_view anim_override, const std::string_view type) {
     if (!model.ends_with(".alo")) return {};
     const auto slash = model.rfind('/');
     const auto directory = slash == std::string::npos ? std::string{} : model.substr(0, slash + 1);
@@ -378,7 +410,10 @@ std::string movestart_clip_path(const std::string& model, std::string_view anim_
         if (name.ends_with(".alo")) name.resize(name.size() - 4);
         if (!name.empty()) base = std::move(name);
     }
-    return directory + base + "_movestart_00.ala";
+    return directory + base + "_" + std::string(type) + "_00.ala";
+}
+std::string movestart_clip_path(const std::string& model, const std::string_view anim_override) {
+    return clip_path(model, anim_override, "movestart");
 }
 } // namespace
 
@@ -473,7 +508,7 @@ void Loader::load_land_movement_classes() {
 // production row (load_production), without its menu, successor chain or income, which a company does not use on land.
 void Loader::load_land_company_production(Object& object, Production& production) {
     production.build_cost_multiplayer = object.fixed("Tactical_Build_Cost_Multiplayer", report_, false);
-    production.build_time_seconds = object.fixed("Tactical_Build_Time_Seconds", report_, false);
+    production.build_time_seconds = object.whole("Tactical_Build_Time_Seconds", report_, false);
     production.production_queue = object.text("Tactical_Production_Queue");
     production.lifetime_player = count(object, "Build_Limit_Lifetime_Per_Player", false, true);
     production.current_player = count(object, "Build_Limit_Current_Per_Player", false, true);
@@ -482,30 +517,93 @@ void Loader::load_land_company_production(Object& object, Production& production
     production.prerequisites = tokens(object.text("Tactical_Build_Prerequisites"));
 }
 
+// LR5-02/03/05/09/18 (#6219): the landing transport of a company. Company_Transport_Unit names the transport; its
+// Landing_Transport_Variant, when it authors one, is the type that lands. A transport that does not resolve leaves the company
+// without landing data (the sim then lands it without a transport object, as before).
+LandLandingData Loader::land_landing(Object& company_object, const std::string& company_id) {
+    LandLandingData landing;
+    const auto name = trim(company_object.text("Company_Transport_Unit"));
+    if (name.empty()) return landing;
+    auto transport = resolve(*input_.catalog, name, data::Category::game_object, company_id, "Company_Transport_Unit", report_);
+    if (!transport) return landing;
+    record_layers(*transport);
+    std::optional<Object> variant;
+    if (const auto variant_name = trim(transport->text("Landing_Transport_Variant")); !variant_name.empty()) {
+        if (auto resolved = resolve(*input_.catalog, variant_name, data::Category::game_object, company_id,
+                "Landing_Transport_Variant", report_)) {
+            record_layers(*resolved);
+            variant = std::move(*resolved);
+        }
+    }
+    Object& lander = variant ? *variant : *transport;
+    landing.present = true;
+    landing.type = lander.effective.object_id;
+    landing.hover_offset = lander.retail_float("Hover_Offset", report_).value_or(Fixed{});
+    landing.use_bounds_z = flag(lander, "Use_Transported_Object_Bounds_For_Landing_Z", false).value_or(true);
+    landing.valid_target = flag(lander, "Is_Valid_Target", false).value_or(true);
+    const auto model_name = trim(lander.text("Land_Model_Name"));
+    if (!model_name.empty()) {
+        landing.model = model_path(model_name);
+        if (const auto* model = frames(landing.model, lander.effective.object_id)) {
+            if (const auto extents = collision_half_extents(*model->model, model->frames)) {
+                landing.half_x = extents->first;
+                landing.half_y = extents->second;
+            }
+        }
+        if (input_.filesystem) {
+            const auto read_clip = [&](const std::string_view type, std::uint32_t& count, Fixed& fps) {
+                const auto path = clip_path(landing.model, lander.text("Land_Model_Anim_Override_Name"), type);
+                if (path.empty()) return;
+                const auto clip = assets::load_animation(*input_.filesystem, path);
+                if (!clip) {
+                    report_.note(lander.effective.object_id, "Land_Model_Name", landing.model,
+                        "no readable " + std::string(type) + " clip (LR5-05 fallback: no " + std::string(type) + " phase)");
+                    return;
+                }
+                const auto rate = clip_frames_per_second(clip.value());
+                const auto frames_in_clip = clip.value().playable_frame_count != 0 ? clip.value().playable_frame_count
+                                                                                 : clip.value().stored_frame_count;
+                if (!rate || rate->raw() <= 0) return;
+                count = frames_in_clip; fps = *rate;
+            };
+            read_clip("land", landing.landing_clip_frames, landing.landing_clip_fps);
+            read_clip("takeoff", landing.takeoff_clip_frames, landing.takeoff_clip_fps);
+        }
+    }
+    lander.note_duplicates(report_);
+    if (variant) transport->note_duplicates(report_);
+    return landing;
+}
+
 // LC-01..LC-06: the ordered member list, the squad size, the team type and its speed source. Any
 // member or reference that does not resolve leaves an unresolved row and the company out of the table.
-void Loader::load_land_company(Object& object) {
+void Loader::load_land_company(Object& object, const bool starting_unit) {
     LandCompany company;
     company.id = object.effective.object_id;
     company.xml_type = object.effective.type_name;
-    company.transport = trim(object.text("Company_Transport_Unit"));
-    if (const auto* node = object.single("Population_Value")) {
-        if (const auto value = data::retail::integer_value(node->raw_text); value && value->value >= 0)
-            company.population_value = static_cast<std::uint32_t>(value->value);
-    }
-    load_land_company_production(object, company.production);
     bool complete = true;
     std::string first_member_team;
     std::vector<std::string> ids;
-    for (const auto* node : object.list("Company_Units", report_)) {
-        if (data::retail::is_placeholder(node->raw_text)) continue; // AU-80/81: an empty or TBD value is no value
-        for (auto& id : tokens(node->raw_text)) ids.push_back(std::move(id));
+    // A direct script release needs placement only. Its body supplies its own
+    // combat and ability profiles. Only the body keeps the XML type key.
+    if (!starting_unit) {
+        company.transport = trim(object.text("Company_Transport_Unit"));
+        company.landing = land_landing(object, company.id);
+        if (const auto* node = object.single("Population_Value")) {
+            if (const auto value = data::retail::integer_value(node->raw_text); value && value->value >= 0)
+                company.population_value = static_cast<std::uint32_t>(value->value);
+        }
+        load_land_company_production(object, company.production);
+        for (const auto* node : object.list("Company_Units", report_)) {
+            if (data::retail::is_placeholder(node->raw_text)) continue; // AU-80/81: an empty or TBD value is no value
+            for (auto& id : tokens(node->raw_text)) ids.push_back(std::move(id));
+        }
     }
     // LSL-05: an empty or placeholder list leaves the member list at its empty default, exactly as when the tag
     // is absent, so the company takes the LC-01 direct-object path.
     if (ids.empty()) {
         // The direct object is itself a capture candidate, even without a separate body row.
-        if (!flag(object, "Influences_Capture_Point", false).value_or(true)) load_land_static(object);
+        if (!starting_unit && !flag(object, "Influences_Capture_Point", false).value_or(true)) load_land_static(object);
         company.direct_object = true; // LC-01: no member list, the one object is attempted
         company.members.push_back(land_member(object));
         company.member_garrisons.push_back(land_garrison(object));
@@ -560,7 +658,7 @@ void Loader::load_land_company(Object& object) {
                 if (const auto parsed = parse_land_collision_class(name)) company.team_collision_class = *parsed;
                 else report_.note(selected_team, "UnitCollisionClass", name, "not a collision class name; None stays (LSL-06)");
             }
-            {
+            if (!starting_unit) {
                 UnitType team_scratch;
                 team_scratch.id = company.team_type;
                 load_unit_abilities(*team, team_scratch); // WLAB-03: the container's own rows
@@ -573,7 +671,7 @@ void Loader::load_land_company(Object& object) {
     }
     // WLAB-01, WLAB-03 (#3238): the company object's and its container's own Unit_Abilities_Data. The loader fills a type
     // row, so each object reads into a scratch row that carries only the identity its diagnostics name.
-    {
+    if (!starting_unit) {
         UnitType scratch;
         scratch.id = company.id;
         load_unit_abilities(object, scratch);
@@ -582,7 +680,28 @@ void Loader::load_land_company(Object& object) {
     if (!company.formation_spacing && !company.locomotion.empty())
         company.formation_spacing = company.locomotion.front().formation_spacing;
     company.formation_spacing = company.formation_spacing.value_or(Fixed{});
-    if (complete) tables_.land_companies.push_back(std::move(company));
+    if (!complete) return;
+    if (starting_unit) land_release_roots_.emplace(lower(company.id), tables_.land_companies.size());
+    tables_.land_companies.push_back(std::move(company));
+}
+
+// WLEN-57: a scripted body has no authored company. Give its command root a
+// company-only key, so lookups by type (including model slots) see just one body.
+// Reserve the whole mounted object namespace: the faction and pad loads merge
+// later. Allocate in folded name order without reordering companies or releases.
+void Loader::name_land_release_roots() {
+    std::unordered_set<std::uint32_t> used{0};
+    used.reserve(input_.catalog->definitions().size() + tables_.units.size() + land_release_roots_.size() + 1);
+    for (const auto& definition : input_.catalog->definitions())
+        if (definition.category == data::Category::game_object) used.insert(assets::object_type_crc(definition.id));
+    for (const auto& unit : tables_.units) used.insert(assets::object_type_crc(unit.id));
+    for (const auto& [name, index] : land_release_roots_) {
+        const auto base = "EAWR_LAND_ROOT_" + name;
+        auto candidate = base;
+        for (std::size_t suffix = 1; !used.insert(assets::object_type_crc(candidate)).second; ++suffix)
+            candidate = base + "_" + std::to_string(suffix);
+        tables_.land_companies[index].id = std::move(candidate);
+    }
 }
 
 } // namespace eawr::units::unit_tables_detail

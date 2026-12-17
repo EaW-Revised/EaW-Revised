@@ -222,6 +222,65 @@ void test_upgrade_income() {
     }
 }
 
+// WPR-22 step 4 and WPR-33 (legacy #10523): a mod's faction choice replaces a hidden token that every choice
+// requires. Buying one removes the token, so the others are refused.
+void test_upgrade_replacement() {
+    constexpr tactical::TypeId join_type = 91;
+    constexpr tactical::TypeId other_type = 92;
+    auto economy = rules();
+    for (auto& menu : economy.menus) {
+        const auto add = [&](const tactical::TypeId type) {
+            tactical::BuildOption option{type, tactical::BuildKind::upgrade, tactical::BuildQueue::upgrades,
+                units(100), 20, 20, 0, true};
+            option.requirements.prerequisites = {upgrade_type};
+            menu.options.push_back(option);
+        };
+        std::erase_if(menu.options, [](const auto& option) { return option.type == upgrade_type; });
+        menu.options.push_back({upgrade_type, tactical::BuildKind::upgrade, tactical::BuildQueue::upgrades,
+            units(100), 20, 20, 0, true});
+        add(join_type);
+        add(other_type);
+    }
+    tactical::UpgradeProfile token;
+    token.type = upgrade_type;
+    tactical::UpgradeProfile join;
+    join.type = join_type;
+    join.removes_previous = upgrade_type;
+    auto other = join;
+    other.type = other_type;
+    economy.upgrades = {token, join, other};
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        auto created = tactical::TacticalSession::create(setup(), sensors, {}, motion(), std::nullopt, {}, {}, {}, economy);
+        expect(static_cast<bool>(created), "WPR-22: the replacement session is created");
+        if (!created) continue;
+        auto& world = created.value();
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        const auto advance = [&](const unsigned frames) {
+            for (unsigned frame = 0; frame < frames; ++frame) {
+                const auto stepped = world.step(executor);
+                expect(static_cast<bool>(stepped), "WPR-22: a replacement step succeeds");
+                if (!stepped) return;
+                hashes.push_back(stepped.value().state_sha256);
+            }
+        };
+        expect(!world.build_allowed(human, human_station, join_type), "WPR-33: a choice needs the token");
+        expect(static_cast<bool>(world.submit(buy(0, human, 0, human_station, upgrade_type))), "WPR-22: token buy");
+        advance(25);
+        expect(world.build_allowed(human, human_station, join_type) && world.build_allowed(human, human_station, other_type),
+            "WPR-33: the held token admits every choice");
+        expect(static_cast<bool>(world.submit(buy(world.completed_tick() + 1, human, 1, human_station, join_type))),
+            "WPR-22: choice buy");
+        advance(30);
+        const auto& completed = ledger(world, human)->completed;
+        expect(completed.size() == 1 && completed.front().type == join_type, "WPR-22: the choice replaces the token");
+        expect(!world.build_allowed(human, human_station, other_type), "WPR-33: the other choices are closed");
+        if (reference.empty()) reference = hashes;
+        expect(hashes == reference, "WPR-22: replacement hashes equal at 1/2/4/8 workers");
+    }
+}
+
 // PC-01, PU-02 to PU-04: 5 credits a second each.
 void test_income() {
     auto world = session();

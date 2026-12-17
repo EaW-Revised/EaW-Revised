@@ -180,6 +180,10 @@ void family_textures() {
     expect(gb::galactic_family_processing(*opaque, "w_ship_mask.tga", normal_maps) == TextureProcessing::none,
         "another family texture is unchanged");
     expect(gb::galactic_family_processing(*opaque, "w_ship_bump.tga", {}) == TextureProcessing::none, "no declared normal map, no chain");
+    expect(gb::galactic_family_processing(*opaque, "w_planet_clouds.dds", normal_maps, true) == TextureProcessing::colour_mip_chain,
+           "a planet's cloud map takes the plain chain");
+    expect(gb::galactic_family_processing(*opaque, "w_ship_bump.tga", normal_maps, true) == TextureProcessing::normal_mip_chain,
+           "a planet's normal map keeps the normal chain");
     for (const auto& selector : eawr::scene::legacy_selectors())
         if (gb::texture_processing_for(selector) == TextureProcessing::none)
             expect(gb::galactic_family_processing(selector, "w_ship_bump.tga", normal_maps) == TextureProcessing::none,

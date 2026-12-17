@@ -84,7 +84,8 @@ inline constexpr std::string_view authoritative_state_identity = "eawr-authorita
 struct Handle {
     std::uint32_t kind{};
     std::uint64_t id{}; // full-width host identity; object attachment registries impose their own limits
-    std::uint32_t aux{}; // third word: a position wrapper keeps its z here as binary32 bits (0 for every other kind)
+    std::uint32_t aux{}; // third word: a position wrapper keeps its z here as binary32 bits, a story movement block its
+                         // destination planet (0 for every other kind)
     friend bool operator==(const Handle&, const Handle&) = default;
 };
 
@@ -97,6 +98,17 @@ struct Value {
     [[nodiscard]] static Value text(std::string value) { return Value{std::move(value)}; }
 };
 using ValueList = std::vector<Value>;
+
+// L-55: a table as the game's GlobalValue registry keeps it, a values-only copy (the keys are not stored), held as the
+// canonical bytes of a list value so registries, saves and hashes treat it like a string. Each read decodes a new list.
+struct GlobalTable {
+    std::string encoded;
+    friend bool operator==(const GlobalTable&, const GlobalTable&) = default;
+};
+// Nothing for a list nested deeper than max_value_list_depth.
+[[nodiscard]] std::optional<GlobalTable> encode_global_table(const ValueList& items);
+// Nothing for bytes encode_global_table did not write.
+[[nodiscard]] std::optional<Value> decode_global_table(const GlobalTable& table);
 
 // WGA-471/472: opt-in semantic release, through the atomic native-effect host.
 struct ManagedHandlePolicy {
@@ -326,6 +338,14 @@ public:
         (void)key;
         issue_presentation(std::move(verb), std::move(arguments));
     }
+    // Appends `item` to the list that ends the arguments of the calling instance's staged command `index` (staged_commands'
+    // numbering), so requests that repeat within a service share one command and one sequence. A rollback undoes it. False
+    // when there is no such command or its last argument is no list.
+    virtual bool extend_command(std::size_t index, Value item) {
+        (void)index;
+        (void)item;
+        return false;
+    }
     // Read-only, calling-instance transaction only; invalidated by issue_command.
     [[nodiscard]] virtual std::span<const ScriptCommand> staged_commands() const noexcept { return {}; }
     // The calling instance's own newest staged GlobalValue.Set of `name` in its current transaction: outer empty when it has
@@ -526,6 +546,10 @@ public:
     // wrapper objects are called with '.', not ':'). Reading a name no
     // method has gives nil. Before the first instance, like bindings.
     [[nodiscard]] core::Result<void> register_method(std::uint32_t handle_kind, std::string_view method, Binding binding);
+    // Registered before the first instance, like the bindings. A host whose objects can be named by more than one handle
+    // (a script creation's reference and the object it became) maps every handle it hands to a script to the one handle
+    // the script knows the object by, so one object is one Lua value and compares equal to itself (SSU-12).
+    [[nodiscard]] core::Result<void> set_handle_canonicalizer(std::function<Handle(const Handle&)> canonical);
 
     // Opt in at a barrier, before root chunks that use immediate bindings.
     // Services native script instances in ascending ID order on the owner
@@ -577,8 +601,13 @@ public:
     // posts continue the instance's sequences. Fails with EAWR-SCRIPT-0210,
     // before any state changes, for an unknown or non-object instance, a
     // duplicate ID, the GC or query clock profile, or an immediate-effect host.
+    // `options` may carry only serial_continuation and serial_scope (any other member is refused with the same code, before
+    // anything changes): the object-turn instances it names may suspend a thread at a binding that calls request_serial, and
+    // after the partitioned phase the turn runs those calls serially in ascending instance ID, exactly as service() does
+    // (#9731). Nothing is pending when the turn returns.
     [[nodiscard]] core::Result<ServiceReport> service_turn(
-        const sim::PartitionExecutor& executor, const std::vector<std::uint64_t>& instances);
+        const sim::PartitionExecutor& executor, const std::vector<std::uint64_t>& instances,
+        const ServiceOptions& options = {});
 
     // The engine reads a global of an instance at the tick barrier (#79):
     // its value when it is nil, a boolean, a number, a string or a handle;

@@ -4,6 +4,7 @@
 #include "eawr/diagnostics/owner_census.hpp"
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -18,6 +19,16 @@ Catalog::Catalog(Catalog&&) noexcept = default;
 Catalog& Catalog::operator=(Catalog&&) noexcept = default;
 Catalog::Catalog(const Catalog&) = default;
 Catalog& Catalog::operator=(const Catalog&) = default;
+
+void Catalog::release_resolved_objects() const {
+    if (!impl_) return;
+    // As in resolve_in, an override has a separate cache. Destroy the (often
+    // very large) merged XML copies outside the lock. A concurrent resolve
+    // can safely retain its value or populate the new cache.
+    std::unordered_map<std::string, EffectiveObject> retired;
+    const std::scoped_lock lock(overlay_ ? overlay_->cache_mutex : impl_->cache_mutex);
+    retired.swap(overlay_ ? overlay_->resolve_cache : impl_->resolve_cache);
+}
 
 namespace {
 using Census = diagnostics::OwnerCensus;

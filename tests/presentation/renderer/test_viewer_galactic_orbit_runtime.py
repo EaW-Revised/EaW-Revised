@@ -32,8 +32,6 @@ class GalacticOrbitRuntime(unittest.TestCase):
                     mod = pathlib.Path(temporary)
                     xml = mod / "Data" / "XML"
                     xml.mkdir(parents=True)
-                    (xml.parent / "MegaFiles.xml").write_text(
-                        "<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
                     constants = ET.fromstring(source)
                     constants.find("Galactic_Zoom_In_Station_Rotation").text = str(rate)
                     (xml / "GameConstants.xml").write_bytes(ET.tostring(constants))

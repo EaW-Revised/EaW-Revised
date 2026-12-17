@@ -24,6 +24,12 @@
 // ordered `Triggered` request for the owning service (part 2 of #683). Land and tactical events and
 // rewards are refused with `land_battle_refusal` until land battles exist.
 namespace eawr::sim::galactic::story {
+// #10359: the GuiClick component that stands for the story summary closing (WST-84 STORY_GENERIC CLOSE_STORY_DIALOG). No HUD
+// control can carry the name; click_listeners() lists it when a plot has a STORY_GENERIC event naming CLOSE_STORY_DIALOG.
+inline constexpr std::string_view close_story_dialog_click = "STORY_GENERIC:CLOSE_STORY_DIALOG";
+// WST-38: a seat selecting a planet, sent as this prefix and the planet's id in decimal. No authored control carries it;
+// click_listeners() lists the bare prefix when a plot has a STORY_SELECT_PLANET event.
+inline constexpr std::string_view select_planet_click = "STORY_SELECT_PLANET:";
 
 // WST-99..101 (settles WST-U01): every ordered walk of this engine (same-type events of a sub-plot,
 // dependants, sub-plots of a story, branch members, the sub-plots a TRIGGER_EVENT reaches) follows the
@@ -207,6 +213,15 @@ struct ScriptCall {
     friend bool operator==(const ScriptCall&, const ScriptCall&) = default;
 };
 
+// WST-39: what STORY_CHECK_DESTROYED tests (Event_Param2; absent reads as `all`).
+enum class Destruction : std::uint8_t { all, all_units, all_structures, all_spawners };
+// The battle's answer: whether the player has nothing left of that kind (`spawner_type` only for `all_spawners`).
+class ForceQuery {
+public:
+    virtual ~ForceQuery() = default;
+    [[nodiscard]] virtual bool gone(Player player, Destruction what, std::string_view spawner_type) const = 0;
+};
+
 struct Config {
     // WST-14: outside solo and skirmish games only `Multiplayer` events are evaluated.
     bool solo{true};
@@ -246,6 +261,9 @@ public:
     // WST-11: one story service. Sends the elapsed notice with the mode time, then polls the flag
     // events of every active sub-plot in table order.
     [[nodiscard]] core::Result<void> service(math::Fixed time_seconds, bool paused);
+    // WST-39: asks every STORY_CHECK_DESTROYED event of a battle's own plot that can fire whether its faction's force is gone.
+    // The battle is asked only for such an event. An unknown faction or keyword never fires.
+    [[nodiscard]] core::Result<void> service_destroyed(const ForceQuery& battle);
     // #5857: the upper-cased component names STORY_CLICK_GUI events list (any sub-plot, owner or state, sorted). A HUD
     // raises a click only for a listed component, so campaigns whose plots never name a control add no commands.
     // The revision changes when a Lua edit of Event_Param1 can have changed the list.
@@ -261,6 +279,8 @@ public:
     [[nodiscard]] const SpeechQueue& speech() const noexcept;
     // The triggers since the last call, in order.
     [[nodiscard]] std::vector<Triggered> take_triggered();
+    // The `sequence` of the newest trigger so far: a caller brackets a notice with it to know which triggers it caused.
+    [[nodiscard]] std::uint64_t triggered_sequence() const noexcept;
     // The Lua callbacks the triggers since the last call asked for, in trigger order (WST-20 (3)).
     [[nodiscard]] std::vector<ScriptCall> take_script_calls();
 

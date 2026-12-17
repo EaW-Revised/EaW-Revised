@@ -168,11 +168,49 @@ Fixed land_corner_fraction(Vec2 heading, Vec2 segment, const LandTurnLimits& lim
     return std::clamp(fraction, zero, one);
 }
 
+bool LandMovingMember::bind_speed_bonus(Fixed bonus, LandMovingSquad* parent, Fixed team_bonus) noexcept {
+    // LC-14 / WLPA-46: the ledger already reduced categories and applied the WHE-55 floor.
+    const auto scaled = [](Fixed base, Fixed delta, std::optional<Fixed>& limit) {
+        if (delta == zero) { limit.reset(); return true; }
+        Fixed factor, result;
+        if (!math::try_add(one, delta, factor) || factor <= zero || !math::try_multiply(base, factor, result)) return false;
+        limit = result;
+        return true;
+    };
+    std::optional<Fixed> next;
+    if (!scaled(profile.maximum_speed, bonus, next)) return false;
+    if (parent) {
+        // LC-82/83: a formation has its own modifier on the spawn cap. Generic members walk independently.
+        // A direct object's command wrapper tracks the same physical member, even if both share a type.
+        if (parent->generic_team) parent->research_maximum.reset();
+        else if (!parent->has_formation) parent->research_maximum = next;
+        else if (!scaled(parent->maximum_speed, team_bonus, parent->research_maximum)) return false;
+    }
+    research_maximum = next;
+    return true;
+}
+
+bool LandMovement::set_speed_bonus(std::size_t index, Fixed bonus, Fixed team_bonus) noexcept {
+    if (index >= state_.members.size()) return false;
+    auto& member = state_.members[index];
+    auto* parent = squad_members_[member.squad].front() == index ? &state_.squads[member.squad] : nullptr;
+    const auto previous = member.speed_limit();
+    const auto previous_parent = parent ? parent->speed_limit() : zero;
+    if (!member.bind_speed_bonus(bonus, parent, team_bonus)) return false;
+    // A withdrawn cap can leave an over-limit velocity at the save boundary. Keep the tracker and transition clocks.
+    if (member.speed_limit() < previous) {
+        member.speed = std::min(member.speed, member.speed_limit());
+        if (parent && parent->generic_team) parent->speed = member.speed;
+    }
+    if (parent && parent->speed_limit() < previous_parent) parent->speed = std::min(parent->speed, parent->speed_limit());
+    return true;
+}
+
 LandTurnLimits LandMovement::turn_limits(std::size_t index) const {
     const auto& s = state_.squads[index];
     LandTurnLimits limits;
-    limits.maximum_speed = s.maximum_speed;
-    limits.turns = !s.generic_team && s.maximum_speed > zero && !squad_members_[index].empty();
+    limits.maximum_speed = s.speed_limit();
+    limits.turns = !s.generic_team && limits.maximum_speed > zero && !squad_members_[index].empty();
     bool first = true;
     for (const auto member : squad_members_[index]) {
         const auto& profile = state_.members[member].profile;
@@ -187,7 +225,7 @@ LandTurnLimits LandMovement::turn_limits(std::size_t index) const {
     if (limits.deceleration == zero) {
         // Retail: a team container with no authored deceleration brakes with its maximum speed per frame (a one-frame stop).
         Arithmetic a;
-        limits.deceleration = a.mul(s.maximum_speed, Fixed::from_raw(static_cast<std::int64_t>(logical_frames_per_second) * Fixed::scale));
+        limits.deceleration = a.mul(limits.maximum_speed, Fixed::from_raw(static_cast<std::int64_t>(logical_frames_per_second) * Fixed::scale));
         if (!a.valid) limits.turns = false;
     }
     return limits;
@@ -282,7 +320,7 @@ std::optional<LandMovement> LandMovement::from_checkpoint(Checkpoint saved, cons
             || m.profile.acceleration < zero || m.profile.deceleration < zero || m.profile.turn_rate < zero
             || m.profile.min_speed_fraction_for_turn < zero || m.profile.min_speed_fraction_for_turn > one
             || m.profile.close_enough_angle < zero
-            || m.profile.radius < zero || m.speed < zero || m.speed > m.profile.maximum_speed
+            || m.profile.radius < zero || m.speed < zero || m.speed > m.speed_limit()
             || m.transition_frame < zero || m.deployment_frame < zero || m.straggler_best_lag < Fixed::from_raw(-1)
             || m.assigned_speed < zero || m.collision_speed < zero
             || m.hard_x < zero || m.hard_y < zero || m.gap < zero
@@ -481,7 +519,7 @@ void LandMovement::refresh_bodies() {
         if (!body.container) {
             const auto& m = state_.members[body.member];
             body.position = m.position; body.facing = m.facing; body.speed = m.speed;
-            body.maximum_speed = m.profile.maximum_speed; body.acceleration = m.profile.acceleration;
+            body.maximum_speed = m.speed_limit(); body.acceleration = m.profile.acceleration;
             body.assigned_speed = m.assigned_speed; body.collision_speed = m.collision_speed;
             body.group = m.profile.collision_class; body.rank = static_cast<std::uint32_t>(body.group); body.progress = m.progress;
             body.radius = m.profile.radius;
@@ -490,7 +528,7 @@ void LandMovement::refresh_bodies() {
             continue;
         }
         body.position = s.position; body.facing = s.facing; body.speed = s.speed;
-        body.maximum_speed = s.maximum_speed; body.assigned_speed = s.assigned_speed; body.collision_speed = s.collision_speed;
+        body.maximum_speed = s.speed_limit(); body.assigned_speed = s.assigned_speed; body.collision_speed = s.collision_speed;
         body.group = body.single ? state_.members[body.holder].profile.collision_class : s.collision_class;
         body.rank = static_cast<std::uint32_t>(body.group); // WLPA-73: the class order is the ordering rank (every body)
         body.progress = s.progress;
@@ -606,6 +644,7 @@ bool LandMovement::restore_squad(DetachedSquad detached, const math::Vec2 positi
     if (!math::try_subtract(position.x, squad.position.x, dx)
         || !math::try_subtract(position.y, squad.position.y, dy)) return false;
     squad.position = position;
+    squad.research_maximum.reset(); // the live roster rebinds any research held at exit
     squad.path = {}; squad.next_node = 0; squad.order = LandMoveOrder::idle;
     squad.speed = {}; squad.assigned_speed = {}; squad.collision_speed = {};
     squad.temporary_path = {}; squad.temporary_next = 0; squad.temporary_first = 0; squad.temporary_second = 0;
@@ -617,6 +656,7 @@ bool LandMovement::restore_squad(DetachedSquad detached, const math::Vec2 positi
         if (!math::try_add(member.position.x, dx, member.position.x)
             || !math::try_add(member.position.y, dy, member.position.y)) return false;
         member.squad = index; member.speed = {}; member.stop_velocity = {};
+        member.research_maximum.reset();
         member.assigned_speed = {}; member.collision_speed = {}; member.collision_lock = 0;
         member.state = LandWalkState::stopped; member.next_node = 0; member.temporary_next = 0;
         member.terrain_blocked = false; member.terrain_target = {};
@@ -1001,8 +1041,9 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
                 continue;
             }
             // LMF-09: the staged cap is computed from the previous committed formation state.
+            const auto maximum = s.speed_limit();
             auto speed = context.formation_speeds.empty() || !context.formation_speeds[i]
-                ? s.maximum_speed : *context.formation_speeds[i];
+                ? maximum : *context.formation_speeds[i];
             // WLPA-38: the contact rows belong to the container body; a soldier's own position holds none.
             if (const auto body = body_of_squad_[i]; body != no_body) {
                 const auto id = bodies_[body].object;
@@ -1018,8 +1059,8 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
                 }
             }
             const auto axis = forward(s.facing);
-            auto lag_speed = s.maximum_speed;
-            const auto near_hold_speed = a.div(s.maximum_speed, Fixed::from_raw(land_straggler_near_hold_divisor * Fixed::scale));
+            auto lag_speed = maximum;
+            const auto near_hold_speed = a.div(maximum, Fixed::from_raw(land_straggler_near_hold_divisor * Fixed::scale));
             bool straggler_progress = false;
             bool member_gate = false;
             // WLPA-30: slow for the largest excess lag beyond rear extent + code 2.
@@ -1028,7 +1069,7 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
                 const auto lag = a.sub(zero, dot(a, a.sub(m.position, s.position), axis));
                 const auto excess = a.sub(lag, a.add(s.rear_extent, Fixed::from_raw(2 * Fixed::scale)));
                 const auto factor = a.sub(one, std::clamp(a.div(excess, ten), zero, one));
-                const auto member_lag_speed = a.mul(s.maximum_speed, factor);
+                const auto member_lag_speed = a.mul(maximum, factor);
                 if (member_lag_speed < near_hold_speed) {
                     auto& best = staged_straggler_lag_[member];
                     if (best < zero) best = excess;
@@ -1199,6 +1240,7 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
             const auto& m = state_.members[i];
             const auto& s = state_.squads[m.squad];
             if (s.generic_team != context.generic_pass) continue;
+            const auto maximum = m.speed_limit();
             const auto& parent = squad_proposals_[m.squad];
             auto& p = proposals_[i];
             p = {true, false, m.position, m.facing, m.speed, m.stop_velocity, m.state};
@@ -1242,11 +1284,11 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
             if (!repulsion_peers.empty()) {
                 const auto length = a.length(direction);
                 if (length > zero) direction = a.mul(direction, a.div(one, length));
-                const auto requested = parent.speed == zero ? std::min(m.profile.maximum_speed, a.div(distance, context.seconds))
-                    : land_member_desired_speed(parent.speed, m.profile.maximum_speed, dot(a, error, axis), false);
+                const auto requested = parent.speed == zero ? std::min(maximum, a.div(distance, context.seconds))
+                    : land_member_desired_speed(parent.speed, maximum, dot(a, error, axis), false);
                 const auto speed = approach(a, m.speed, requested, m.profile, context.seconds);
                 const auto avoidance = [&](std::size_t peer) -> Vec2 {
-                    if (m.profile.maximum_speed <= zero) return {};
+                    if (maximum <= zero) return {};
                     const auto& other = state_.members[peer];
                     if (other.squad == m.squad) return {};
                     const auto reach = a.mul(a.add(m.profile.radius, other.profile.radius), Fixed::from_ratio(13, 10).value());
@@ -1265,7 +1307,7 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
                         if (!valid_side(!positive)) return {};
                         chosen = a.mul(chosen, Fixed::from_raw(-Fixed::scale));
                     }
-                    return a.mul(chosen, std::clamp(a.div(speed, m.profile.maximum_speed), zero, one));
+                    return a.mul(chosen, std::clamp(a.div(speed, maximum), zero, one));
                 };
                 Vec2 best{};
                 Fixed best_length;
@@ -1325,8 +1367,8 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
             if (p.state == LandWalkState::turning && !m.gates.turn_almost_finished) allowed = false;
             Fixed desired;
             if (allowed && distance > zero) {
-                desired = (s.generic_team || parent.speed == zero) ? std::min(m.profile.maximum_speed, a.div(distance, context.seconds))
-                    : land_member_desired_speed(parent.speed, m.profile.maximum_speed, dot(a, error, axis), turning);
+                desired = (s.generic_team || parent.speed == zero) ? std::min(maximum, a.div(distance, context.seconds))
+                    : land_member_desired_speed(parent.speed, maximum, dot(a, error, axis), turning);
                 if (turning) desired = zero;
             }
             if (s.generic_team) {
@@ -1582,12 +1624,22 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
         if (active(s.order) && s.next_node == s.path.nodes.size() && !s.generic_team && s.temporary_first == 0) {
             s.order = LandMoveOrder::reached; // WLPA-85: the container's move completes on arrival
         } else if (active(s.order) && s.next_node == s.path.nodes.size()) {
-            bool settled = true;
+            bool all_stopped = true;
+            // LC-83: without a stop signal a walk transition can stay stopping at rest.
+            // Only release the ordinary path when every member really finished it. An
+            // exhausted tracker targets the member's current position, even off the end.
+            bool finished_base = s.generic_team && s.formation == 0 && !s.temporary_first && !s.path.nodes.empty();
             for (const auto member : squad_members_[i]) {
                 const auto& m = state_.members[member];
-                settled &= proposals_[member].at_slot && m.speed == zero && m.state == LandWalkState::stopped;
+                const bool at_rest = proposals_[member].at_slot && m.speed == zero;
+                const bool stopped = m.state == LandWalkState::stopped;
+                all_stopped &= at_rest && stopped;
+                finished_base = finished_base && at_rest && m.next_node == s.path.nodes.size()
+                    && m.position == s.path.nodes.back()
+                    && (stopped || (m.profile.walk_transition && m.state == LandWalkState::stopping
+                        && !m.gates.stop_point && !m.gates.stop_almost_finished));
             }
-            if (settled) {
+            if (all_stopped || finished_base) {
                 s.order = LandMoveOrder::reached;
                 if (s.generic_team) {
                     // LC-83: release the wrapper path once all propagated trackers end.

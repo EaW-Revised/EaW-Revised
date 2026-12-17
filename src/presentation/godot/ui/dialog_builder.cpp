@@ -1,6 +1,7 @@
 #include "ui/dialog_builder.hpp"
 #include "ui/battle_overlay.hpp"
 
+#include <godot_cpp/classes/color_rect.hpp>
 #include <godot_cpp/variant/callable_method_pointer.hpp>
 
 #include <algorithm>
@@ -86,6 +87,15 @@ BuiltDialog build_dialog(const data::Dialog& dialog, const model::ThemeModel& th
     built.frame->set_theme_type_variation(godot_text(frame_style));
     built.frame->set_position(Vector2(static_cast<float>(frame_rect.x), static_cast<float>(frame_rect.y)));
     built.frame->set_size(Vector2(static_cast<float>(frame_rect.width), static_cast<float>(frame_rect.height)));
+    // UI-L7: wider than 16:9 the stretched screen keeps to the safe area, black beside it.
+    if (placement == model::Placement::full_screen_stretched && frame_rect.x > 0.0) {
+        auto* sides = memnew(ColorRect);
+        sides->set_color(Color(0.0F, 0.0F, 0.0F, 1.0F));
+        sides->set_draw_behind_parent(true);
+        sides->set_position(Vector2(static_cast<float>(-frame_rect.x), 0.0F));
+        sides->set_size(Vector2(static_cast<float>(theme.space.viewport.width), static_cast<float>(theme.space.viewport.height)));
+        built.frame->add_child(sides);
+    }
 
     for (const data::DialogControl& control : dialog.controls) {
         BuiltGadget gadget;

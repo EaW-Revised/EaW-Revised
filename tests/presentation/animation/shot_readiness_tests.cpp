@@ -101,7 +101,7 @@ assets::Animation clip() {
 void census_controls() {
     const auto model = fixture();
     const auto animation = clip();
-    const auto census = playback::tracked_bind_census(model, &animation);
+    const auto census = playback::tracked_bind_census(model, &animation, playback::Binding::track_names);
     expect(census.has_value(), "census accepts the fixture");
     if (!census) return;
     const auto& c = census.value();
@@ -126,7 +126,7 @@ void census_controls() {
     // A tracked bone that draws nothing is reported separately.
     auto unbound = fixture();
     unbound.meshes.erase(unbound.meshes.begin() + 1);  // drop the Root rigid mesh
-    const auto unbound_census = playback::tracked_bind_census(unbound, &animation);
+    const auto unbound_census = playback::tracked_bind_census(unbound, &animation, playback::Binding::track_names);
     expect(unbound_census.has_value() && unbound_census.value().tracked_not_draw_bound == 1
         && unbound_census.value().draw_bound_tracked == 0, "tracked but not draw-bound is counted");
 }
@@ -134,7 +134,7 @@ void census_controls() {
 void census_refusals() {
     const auto animation = clip();
     const auto refused = [&](assets::Model model, const std::string_view why, const std::string_view code) {
-        const auto result = playback::tracked_bind_census(model, &animation);
+        const auto result = playback::tracked_bind_census(model, &animation, playback::Binding::track_names);
         expect(!result.has_value() && result.error().code == code, why);
     };
     { auto m = fixture(); m.meshes[0].submeshes[0].vertices[0].bone_indices[0] = 3; refused(m, "active index outside the palette", playback::diagnostic_codes::invalid_model); }
@@ -155,22 +155,22 @@ void census_refusals() {
     }
     {
         auto wrong = clip(); wrong.tracks[0].bone_name = "root";
-        const auto result = playback::tracked_bind_census(fixture(), &wrong);
+        const auto result = playback::tracked_bind_census(fixture(), &wrong, playback::Binding::track_names);
         expect(!result.has_value() && result.error().code == playback::diagnostic_codes::invalid_animation,
             "a pair the player refuses is refused with the player's diagnostic");
     }
     {
         // An inactive index outside the palette is accepted (weight 0 and -0.0).
         auto m = fixture(); m.meshes[0].submeshes[0].vertices[2].bone_indices[3] = 200;
-        expect(playback::tracked_bind_census(m, &animation).has_value(), "inactive out-of-range index is ignored");
+        expect(playback::tracked_bind_census(m, &animation, playback::Binding::track_names).has_value(), "inactive out-of-range index is ignored");
     }
 }
 
 void palette_controls() {
     const auto model = fixture();
     const auto animation = clip();
-    const auto census = playback::tracked_bind_census(model, &animation).value();
-    const auto player = playback::Player::create(model, &animation).value();
+    const auto census = playback::tracked_bind_census(model, &animation, playback::Binding::track_names).value();
+    const auto player = playback::Player::create(model, &animation, playback::Binding::track_names).value();
     const auto pose = player.sample_tick(15, 30).value();  // 0.5 s: Root at x = 5
     const auto palette = playback::submesh_palette(player, pose, model, census, "Skin", 0);
     expect(palette.has_value(), "palette for Skin/0");
@@ -201,12 +201,12 @@ void palette_controls() {
     refused(playback::submesh_palette(player, pose, model, census, "skin", 0), "case-mismatched mesh refused");
     refused(playback::submesh_palette(player, pose, model, census, "Skin", 1), "submesh out of range refused");
     refused(playback::submesh_palette(player, playback::Pose{}, model, census, "Skin", 0), "default pose refused");
-    const auto other = playback::Player::create(model, &animation).value();
+    const auto other = playback::Player::create(model, &animation, playback::Binding::track_names).value();
     refused(playback::submesh_palette(player, other.sample_tick(15, 30).value(), model, census, "Skin", 0),
         "a pose from an independently created player is refused");
     auto duplicate = model; duplicate.meshes.push_back(duplicate.meshes[0]);
-    const auto duplicate_census = playback::tracked_bind_census(duplicate, &animation).value();
-    const auto duplicate_player = playback::Player::create(duplicate, &animation).value();
+    const auto duplicate_census = playback::tracked_bind_census(duplicate, &animation, playback::Binding::track_names).value();
+    const auto duplicate_player = playback::Player::create(duplicate, &animation, playback::Binding::track_names).value();
     refused(playback::submesh_palette(duplicate_player, duplicate_player.sample_tick(0, 30).value(), duplicate, duplicate_census, "Skin", 0),
         "ambiguous mesh refused");
     auto renamed = census; renamed.bones[2].name = "Other";
@@ -218,8 +218,8 @@ void palette_controls() {
 void attachment_controls() {
     const auto model = fixture();
     const auto animation = clip();
-    const auto census = playback::tracked_bind_census(model, &animation).value();
-    const auto player = playback::Player::create(model, &animation).value();
+    const auto census = playback::tracked_bind_census(model, &animation, playback::Binding::track_names).value();
+    const auto player = playback::Player::create(model, &animation, playback::Binding::track_names).value();
     const auto bind = player.sample({0.0F, playback::PlaybackMode::loop, 1.0F}).value();
     const auto half = player.sample_tick(15, 30).value();
     const auto child = playback::attachment_probe(player, bind, half, census, "Child");
@@ -238,7 +238,7 @@ void attachment_controls() {
         && close(fixed.value().sampled.column_major[12], 5.0), "Static attachment does not move");
     const auto missing = playback::attachment_probe(player, bind, half, census, "Muzzle");
     expect(!missing.has_value() && missing.error().code == playback::diagnostic_codes::missing_attachment, "absent bone is missing_attachment");
-    const auto other = playback::Player::create(model, &animation).value();
+    const auto other = playback::Player::create(model, &animation, playback::Binding::track_names).value();
     const auto foreign = playback::attachment_probe(player, bind, other.sample_tick(15, 30).value(), census, "Child");
     expect(!foreign.has_value() && foreign.error().code == playback::diagnostic_codes::invalid_request, "foreign pose refused");
 
@@ -280,10 +280,10 @@ void digest_controls() {
 
     const auto model = fixture();
     const auto animation = clip();
-    const auto player = playback::Player::create(model, &animation).value();
+    const auto player = playback::Player::create(model, &animation, playback::Binding::track_names).value();
     const auto a = player.sample_tick(9, 30).value();
     const auto b = player.sample_tick(9, 30).value();
-    const auto again = playback::Player::create(model, &animation).value().sample_tick(9, 30).value();
+    const auto again = playback::Player::create(model, &animation, playback::Binding::track_names).value().sample_tick(9, 30).value();
     expect(playback::pose_digest(a) == playback::pose_digest(b) && playback::pose_digest(a) == playback::pose_digest(again),
         "fixed-tick digests repeat within and across players");
     expect(playback::pose_digest(a) != playback::pose_digest(player.sample_tick(10, 30).value()), "a different tick changes the digest");
@@ -292,11 +292,11 @@ void digest_controls() {
 void player_origin_controls() {
     const auto model = fixture();
     const auto animation = clip();
-    auto player = playback::Player::create(model, &animation).value();
+    auto player = playback::Player::create(model, &animation, playback::Binding::track_names).value();
     const auto pose = player.sample_tick(3, 30).value();
     expect(player.sampled(pose) && player.bone_count() == 4, "sampled() accepts the player's own pose");
     expect(!player.sampled(playback::Pose{}), "sampled() rejects a default pose");
-    const auto other = playback::Player::create(model, &animation).value();
+    const auto other = playback::Player::create(model, &animation, playback::Binding::track_names).value();
     expect(!other.sampled(pose), "sampled() rejects another player's pose");
     auto moved = std::move(player);
     expect(moved.sampled(pose), "a moved player keeps its origin");

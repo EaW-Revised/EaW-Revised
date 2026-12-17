@@ -436,6 +436,30 @@ void GalacticMode::State::write_report_production(std::ostringstream& output) co
                << "], \"rect\": [" << rect.position.x << ", " << rect.position.y << ", " << rect.size.x << ", " << rect.size.y << "]}";
     }
     output << "]}";
+    // #10319: the galaxy label's level pip rows, per planet: shown positions and the lit ones (full intensity).
+    output << ",\n  \"planet_label_pips\": [";
+    {
+        bool first = true;
+        for (const auto& [planet, levels] : planet_levels) {
+            const auto row = [&](const auto& images) {
+                std::size_t shown{}, lit{};
+                float top = 0.0F;
+                for (const auto* image : images) if (image && image->is_visible()) top = std::max(top, image->get_modulate().r + image->get_modulate().g + image->get_modulate().b);
+                for (const auto* image : images) if (image && image->is_visible()) {
+                    ++shown;
+                    const auto tint = image->get_modulate();
+                    if (top > 0.0F && tint.r + tint.g + tint.b > top * 0.99F) ++lit;
+                }
+                return std::pair{shown, lit};
+            };
+            const auto ground = row(levels.ground), space = row(levels.space);
+            output << (first ? "" : ", ") << "{\"planet\": " << planet << ", \"ground_shown\": " << ground.first
+                   << ", \"ground_lit\": " << ground.second << ", \"space_shown\": " << space.first
+                   << ", \"space_lit\": " << space.second << "}";
+            first = false;
+        }
+    }
+    output << "]";
     // #7177: the hero status icons' tooltip (WGSI-8).
     output << ",\n  \"hero_tooltip\": {\"planet\": " << hero_hover_planet << ", \"kind\": " << static_cast<int>(hero_hover_kind)
            << ", \"visible\": " << (hero_tooltip && hero_tooltip->is_visible_in_tree() ? "true" : "false") << ", \"cells\": [";
@@ -444,7 +468,14 @@ void GalacticMode::State::write_report_production(std::ostringstream& output) co
         if (!cell.type || !cell.icon->is_visible_in_tree()) continue;
         const auto rect = cell.icon->get_global_rect();
         output << (hero_written++ ? ", " : "") << "{\"type\": " << cell.type << ", \"rect\": [" << rect.position.x << ", "
-               << rect.position.y << ", " << rect.size.x << ", " << rect.size.y << "]}";
+               << rect.position.y << ", " << rect.size.x << ", " << rect.size.y << "], \"stealth\": " << (cell.stealth ? "true" : "false")
+               << ", \"mark_rect\": ";
+        const auto* mark = godot::Object::cast_to<godot::TextureRect>(cell.icon->get_node_or_null(godot::NodePath("unit_stealth_mark")));
+        if (mark && mark->is_visible_in_tree()) {
+            const auto box = mark->get_global_rect();
+            output << "[" << box.position.x << ", " << box.position.y << ", " << box.size.x << ", " << box.size.y << "]";
+        } else output << "null";
+        output << "}";
     }
     output << "]}";
 }

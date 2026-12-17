@@ -22,6 +22,13 @@ const FreestoreObject* object_of(const FreestorePool& pool, const auth::Value& v
         [](const auto& row, auto id) { return row.id < id; });
     return it != pool.objects.end() && it->id == handle->id ? &*it : nullptr;
 }
+const FreestoreObject* assigned_object_of(const FreestorePool& pool, const auth::Value& value) {
+    const auto* handle = detail::as_handle(value, handle_game_object);
+    if (!handle) return nullptr;
+    const auto it = std::lower_bound(pool.assigned.begin(), pool.assigned.end(), handle->id,
+        [](const auto& row, auto id) { return row.id < id; });
+    return it != pool.assigned.end() && it->id == handle->id ? &*it : nullptr;
+}
 // WGA-436: a handle to a lost, dead or deleting actor is a null wrapper.
 bool is_removed(const FreestorePool& pool, const auth::Value& value) {
     const auto* handle = detail::as_handle(value, handle_game_object);
@@ -162,6 +169,7 @@ core::Result<void> register_freestore_object_methods(auth::ScriptScheduler& scri
         if (args.empty() || !detail::as_handle(args[0], handle_game_object))
             return Out::failure(error(auth::codes::invalid_request, std::string(name) + " requires a game object"));
         const auto* row = object_of(*pool, args[0]);
+        if (!row) row = assigned_object_of(*pool, args[0]);
         if (!row && null_answer && is_removed(*pool, args[0])) return Out::success({pool, nullptr});
         if (!row) return Out::failure(error(auth::codes::missing_api,
             std::string(name) + ": actor facts are not published for this object"));
@@ -927,6 +935,16 @@ core::Result<std::shared_ptr<const FreestorePool>> QualifiedFreestore::publish(c
     std::set<sim::EntityId> removed = lost_;
     for (const auto& [id, row] : facts_) if (row.dead || row.deleting) removed.insert(id);
     pool->removed.assign(removed.begin(), removed.end());
+    // WGA-436..439 read the object itself, so a task force's units answer too although assignment left the retained rows.
+    for (const auto& [id, row] : facts_) {
+        if (row.dead || row.deleting || !row.qualified) continue;
+        const auto store = stores_.find(row.object.owner);
+        if (store != stores_.end() && store->second->members.contains(id)) continue;
+        auto object = row.object;
+        object.id = id;
+        if (object.kind == FreestoreKind::member) object.kind = FreestoreKind::unit; // as the retained rows (WGA-301)
+        pool->assigned.push_back(object);
+    }
     pool->work.objects = pool->objects.size(); published_ = std::move(pool); return Result::success(published_);
 }
 std::span<const sim::EntityId> QualifiedFreestore::additions(gc::PlayerId player) const noexcept {

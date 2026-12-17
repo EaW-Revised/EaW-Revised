@@ -16,6 +16,7 @@ set(EAWR_MODS_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/fingerprint.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/file_index.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/file_index_build.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/game_layout.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/profile.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/record.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/save_description.cpp"

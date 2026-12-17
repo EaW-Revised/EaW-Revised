@@ -902,7 +902,6 @@ class LanLobbyGraphical(unittest.TestCase):
                     constants.find(".//MP_Default_Credits").text = str(default)
                     data = self.directory / name / "Data"
                     (data / "XML").mkdir(parents=True)
-                    (data / "MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
                     ET.ElementTree(constants).write(data / "XML/GameConstants.xml", encoding="utf-8")
                     extra = ["--eawr-mod-root", str(data.parent)]
                 chosen = low + 1000

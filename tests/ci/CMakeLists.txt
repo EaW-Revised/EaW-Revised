@@ -47,6 +47,10 @@ add_test(
 set_tests_properties(ci_xml_literal_gate PROPERTIES LABELS "ci-tools")
 add_test(NAME ci_xml_literal_check COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_xml_literal_check.py")
 set_tests_properties(ci_xml_literal_check PROPERTIES LABELS "ci-tools")
+add_test(NAME ci_value_leniency_scan COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_value_leniency_scan.py")
+set_tests_properties(ci_value_leniency_scan PROPERTIES LABELS "ci-tools")
+add_test(NAME ci_game_constant_kinds COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_game_constant_kinds.py")
+set_tests_properties(ci_game_constant_kinds PROPERTIES LABELS "ci-tools")
 
 # The MSVC shift-guard probe (cmake/EawrMsvcGuard.cmake, legacy #3930).
 add_test(
@@ -96,6 +100,14 @@ add_test(
 
 
 add_test(
+    NAME ci_release_builds
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_release_builds.py"
+)
+add_test(
+    NAME ci_upload_release
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_upload_release.py"
+)
+add_test(
     NAME ci_linux_appimage_recovery
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_linux_appimage_recovery.py"
 )
@@ -119,6 +131,7 @@ eawr_add_python_contract(python_performance_melee_staging tests.performance.test
 eawr_add_python_contract(python_presentation_renderer_menu_mod_layouts tests.presentation.renderer.test_menu_mod_layouts)
 
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_fleet_stack_popup_runtime tests.presentation.renderer.test_viewer_galactic_fleet_stack_popup_runtime)
+eawr_add_python_contract(python_presentation_renderer_viewer_galactic_transit_fleet_card_runtime tests.presentation.renderer.test_viewer_galactic_transit_fleet_card_runtime)
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_planet_tooltips_runtime tests.presentation.renderer.test_viewer_galactic_planet_tooltips_runtime)
 
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_orbit_runtime tests.presentation.renderer.test_viewer_galactic_orbit_runtime)
@@ -142,6 +155,7 @@ eawr_add_python_contract(python_presentation_renderer_viewer_galactic_ground_sta
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_ground_slots_eye tests.presentation.renderer.test_viewer_galactic_ground_slots_eye)
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_pause_runtime tests.presentation.renderer.test_viewer_galactic_pause_runtime)
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_pause_banner_runtime tests.presentation.renderer.test_viewer_galactic_pause_banner_runtime)
+eawr_add_python_contract(python_presentation_renderer_viewer_galactic_paused_reveal_runtime tests.presentation.renderer.test_viewer_galactic_paused_reveal_runtime)
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_pan_runtime tests.presentation.renderer.test_viewer_galactic_pan_runtime)
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_right_click_order_runtime tests.presentation.renderer.test_viewer_galactic_right_click_order_runtime)
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_lan_roster_runtime tests.presentation.renderer.test_viewer_galactic_lan_roster_runtime)
@@ -164,6 +178,8 @@ add_test(NAME ci_engine_signature_pins COMMAND "${Python3_EXECUTABLE}"
 
 
 
+add_test(NAME ci_viewer_float_contraction COMMAND "${Python3_EXECUTABLE}"
+         "${CMAKE_CURRENT_SOURCE_DIR}/test_viewer_float_contraction.py")
 
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_surface_pickup_live_runtime tests.presentation.renderer.test_viewer_galactic_surface_pickup_live_runtime)
 eawr_add_python_contract(python_presentation_renderer_viewer_stealth_move_runtime tests.presentation.renderer.test_viewer_stealth_move_runtime)
@@ -172,6 +188,7 @@ eawr_add_python_contract(python_presentation_renderer_viewer_stealth_move_runtim
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_probe_live_runtime tests.presentation.renderer.test_viewer_galactic_probe_live_runtime)
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_wheel_zoom_runtime tests.presentation.renderer.test_viewer_galactic_wheel_zoom_runtime)
 eawr_add_python_contract(python_presentation_renderer_viewer_story_summary_runtime tests.presentation.renderer.test_viewer_story_summary_runtime)
+eawr_add_python_contract(python_presentation_renderer_viewer_story_summary_remake_runtime tests.presentation.renderer.test_viewer_story_summary_remake_runtime)
 eawr_add_python_contract(python_presentation_renderer_viewer_story_letterbox_runtime tests.presentation.renderer.test_viewer_story_letterbox_runtime)
 
 eawr_label_tests(DEFAULT ci-tools)

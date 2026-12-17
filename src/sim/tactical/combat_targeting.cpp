@@ -267,12 +267,41 @@ const CombatUnit* CombatWorld::find(const EntityId id) const noexcept {
     return found != units.end() && found->id == id ? &*found : nullptr;
 }
 
+void CombatWorld::rebuild_teams(const std::span<const Squadron> squadrons, const BattleDomain domain) {
+    teams.clear();
+    teams.reserve(squadrons.size());
+    unit_team_slots.clear();
+    // Space has its complete roster here. Land appends and sorts its teams later.
+    if (domain == BattleDomain::space && !squadrons.empty()) unit_team_slots.assign(units.size(), squadrons.size());
+    for (const auto& squadron : squadrons) {
+        std::vector<EntityId> members;
+        members.reserve(squadron.members.size());
+        for (const auto member : squadron.members) {
+            const auto* craft = find(member);
+            if (craft == nullptr) continue;
+            members.push_back(member);
+            if (!unit_team_slots.empty()) {
+                auto& slot = unit_team_slots[static_cast<std::size_t>(craft - units.data())];
+                if (slot == squadrons.size()) slot = teams.size(); // first match in team order
+            }
+        }
+        teams.emplace_back(squadron.container, std::move(members));
+    }
+}
+
 EntityId CombatWorld::container_of(const EntityId unit) const noexcept {
     if (craft_containers != nullptr) {
         const auto found = craft_containers->find(unit);
         if (found != craft_containers->end()) return found->second;
     }
-    // Worlds without flight profiles can still contain teams; retain their legacy lookup.
+    // A profile miss can mean either an unprofiled craft or a nonmember.
+    if (!unit_team_slots.empty()) {
+        const auto* craft = find(unit);
+        if (craft == nullptr) return invalid_entity_id;
+        const auto slot = unit_team_slots[static_cast<std::size_t>(craft - units.data())];
+        return slot == teams.size() ? invalid_entity_id : teams[slot].first;
+    }
+    // Hand-built worlds and land teams may have rosters independent of units.
     for (const auto& [container, members] : teams) {
         if (std::find(members.begin(), members.end(), unit) != members.end()) return container;
     }
@@ -384,16 +413,16 @@ core::Result<bool> formation_can_attack(const CombatWorld& world, const CombatUn
     return core::Result<bool>::success(within_range(edge, target.position, reach.value(), RangeMetric::planar));
 }
 
-core::Result<CombatState> finish_squadron_target(const CombatWorld& world, const CombatUnit& unit,
-    CombatState state, const FormationAttackContext& formation, const EntityId formation_target, const bool same_cell) {
+core::Result<void> finish_squadron_target(const CombatWorld& world, const CombatUnit& unit,
+    CombatState& state, const FormationAttackContext& formation, const EntityId formation_target, const bool same_cell) {
     if (!formation.present || state.attack_target == invalid_entity_id || state.direct || same_cell
-        || state.attack_target == formation_target) return core::Result<CombatState>::success(std::move(state));
+        || state.attack_target == formation_target) return core::Result<void>::success();
     const auto* target = world.find(state.attack_target);
     bool in_reach = false;
     if (target != nullptr && unit.profile != nullptr && unit.attack_distance()) {
         // WDF-14: reach reads the held container's position and extent, not an aimed member.
         auto reach = target_attack_distance(world.motion, *target, unit.position, *unit.attack_distance(), false);
-        if (!reach) return core::Result<CombatState>::failure(reach.error());
+        if (!reach) return core::Result<void>::failure(reach.error());
         in_reach = within_range(unit.position, target->position, reach.value(), RangeMetric::planar);
     }
     if (!in_reach) {
@@ -401,7 +430,7 @@ core::Result<CombatState> finish_squadron_target(const CombatWorld& world, const
         state.attack_hardpoint = no_hardpoint;
         state.direct = false;
     }
-    return core::Result<CombatState>::success(std::move(state));
+    return core::Result<void>::success();
 }
 
 namespace combat_detail {
@@ -461,6 +490,12 @@ void UnitCombat::point_object_turret_target() {
         return within_range(unit_.position, target.position, member_attack_reach(target, unit_.position), RangeMetric::planar);
     }
 
+[[nodiscard]] bool UnitCombat::in_immobile_reach(const CombatUnit& target) {
+        if (profile_.min_attack_distance.raw() > 0 && within_range(unit_.position, target.position,
+                math::Fixed::from_raw(profile_.min_attack_distance.raw() - 1), RangeMetric::planar)) return false;
+        return in_attack_range(target);
+    }
+
 [[nodiscard]] UnitCombat::Suitability UnitCombat::ship_suitable(const CombatUnit& target) {
         Suitability result;
         if (target.profile == nullptr || !hostile(target) || !visible_to_me(target)) return result;
@@ -478,6 +513,11 @@ void UnitCombat::point_object_turret_target() {
         if (!armed) return result;
         result.priority = priority(target);
         if (!result.priority) return result;
+        // T-08: an object that cannot move has no formation, so nothing but its own reach admits a target.
+        if (unit_.immobile) {
+            result.suitable = in_immobile_reach(target);
+            return result;
+        }
         // WSQ-42/45: the member-centred collection box only supplies candidates. A held
         // formation target, own attack reach, or diversion from the formation's destination
         // admits a candidate; guard's destination is the guarded unit, not the scanning craft.
@@ -669,15 +709,15 @@ bool UnitCombat::adopt_attack_target(const EntityId target, const std::uint32_t 
 }
 
 void UnitCombat::ship_target() {
-        // OR-12 (debug build): before its own choice, an unlocked ship locks the unit its attack-move goes toward as soon
+        // OR-12 (debug build): before its own choice, an unlocked ship locks the unit its order names as soon
         // as it can fire at it, as a squadron does its formation's (WSQ-41), even when it is marked against opportunity
         // fire (POF-02). The held-target checks below then apply to it. A failed range sum ends the step (run()).
         // A destination the ship cannot see is not one it can fire at: locking it would only have the held-target check
         // drop it again, ending every targeting turn before the ship's own choice.
-        const auto* destination = !state_.direct && unit_.attack_move_target != invalid_entity_id
-            ? world_.find(unit_.attack_move_target) : nullptr;
+        const auto* destination = !state_.direct && unit_.order_target != invalid_entity_id
+            ? world_.find(unit_.order_target) : nullptr;
         if (destination != nullptr && visible_to_me(*destination) && unit_.attack_distance()
-            && !adopt_attack_target(destination->id, no_hardpoint)) return;
+            && !adopt_attack_target(destination->id, unit_.order_hardpoint)) return;
         const CombatUnit* current = nullptr;
         if (state_.attack_target != invalid_entity_id) {
             // WSQ-45: suitability and replacement read the held object. FO-04's nearest
@@ -730,7 +770,14 @@ void UnitCombat::ship_target() {
         if (current_state.suitable && current_state.priority && (current_state.priority->raw() == one_raw
             || (world_.frame >= state_.next_scan_frame && sticky(*current)))) return;
         const auto [found, found_priority] = scan();
-        if (found == nullptr || found->id == current->id) return;
+        if (found == nullptr || found->id == current->id) {
+            // T-08: only reach ends the hold here; a target in reach that no weapon can hit is kept.
+            if (unit_.immobile && !in_immobile_reach(*current)) {
+                state_.attack_target = invalid_entity_id;
+                state_.attack_hardpoint = no_hardpoint;
+            }
+            return;
+        }
         if (current_state.suitable && !better(*found, found_priority, current, current_state.priority)) return;
         state_.attack_target = found->id;
     }

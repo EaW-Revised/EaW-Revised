@@ -98,7 +98,7 @@ void EawrFleetDrag::cancel() {
     active_ = false; set_process(false);
 }
 bool EawrFleetDrag::_has_point(const Vector2& point) const {
-    if (!receiver_) return Rect2({}, get_size()).has_point(point);
+    if (!receiver_) return Rect2({}, get_size()).has_point(point) && !under_occluder(*this, point);
     return active_ && get_viewport()->gui_is_dragging();
 }
 Variant EawrFleetDrag::_get_drag_data(const Vector2& point) {

@@ -1,5 +1,6 @@
 #include "../support/result.hpp"
 #include "galactic_support.hpp"
+#include "galactic/command_press.hpp"
 #include "galactic/tray_script_state.hpp"
 #include "eawr/campaign/galactic_story_scripts.hpp"
 #include "eawr/campaign/game_session.hpp"
@@ -145,11 +146,20 @@ st::EventDef click_event(const std::string& name, const std::string& control) {
     return e;
 }
 
+// As a mod's filter plot does: a filter click also presses a tab (FORCE_CLICK_GUI).
+st::EventDef tab_after_filter() {
+    st::EventDef e;
+    e.name = "FORCE_TAB"; e.type = "STORY_TRIGGER"; e.perpetual = true;
+    e.prereqs = {{"CLICK_CAP"}, {"CLICK_FRI"}};
+    e.reward_type = "FORCE_CLICK_GUI"; e.reward_params[0] = {"b_my_tab"};
+    return e;
+}
+
 std::vector<st::SubPlotDef> plots() {
     st::SubPlotDef own;
     own.name = "Tray.xml"; own.script = "Tray_Script"; own.owner = 1;
     own.events = {click_event("CLICK_CAP", "b_my_capitals"), click_event("CLICK_FRI", "b_my_frigates"),
-        click_event("CLICK_NONE", "b_none"), click_event("CLICK_CONTRACT", "b_contract")};
+        click_event("CLICK_NONE", "b_none"), click_event("CLICK_CONTRACT", "b_contract"), tab_after_filter()};
     st::SubPlotDef theirs;
     theirs.name = "Theirs.xml"; theirs.script = "Other_Script"; theirs.owner = 2;
     theirs.events = {click_event("CLICK_THEIRS", "b_theirs")};
@@ -462,12 +472,9 @@ private:
     std::map<std::uint32_t, std::uint64_t> sequence_;
 };
 
-// The HUD sends one TrayRefresh per value of tray_refresh_epoch(). A live session that adopts a recovered game offers a
-// new value, and the refresh sent then brings the filter back from the script's saved choice.
-void rejoin(const std::filesystem::path& root) {
-    World world(root / "rejoin", "rejoin");
-    // The live session hands a seat the story requests of its view player, so this galaxy has observers, as a campaign's
-    // does. Its fleets go: they would each need observer facts of their own.
+// The live session hands a seat the story requests of its view player, so this galaxy has observers, as a campaign's
+// does. Its fleets go: they would each need observer facts of their own.
+void observe(World& world) {
     world.setup.fleets.clear();
     auto& seen = world.setup.observer.emplace();
     seen.human_observers = {1};
@@ -480,7 +487,11 @@ void rejoin(const std::filesystem::path& root) {
     }
     for (const auto& player : world.setup.players)
         for (const auto& planet : world.setup.planets) seen.records.push_back({player.player_id, planet.id});
-    const auto link = std::make_shared<cpn::GalacticStoryLink>();
+}
+
+// A live session's story and script services for the tray scripts.
+std::shared_ptr<eawr::platform::CampaignServiceConfiguration> tray_services(
+    const World& world, const std::shared_ptr<cpn::GalacticStoryLink>& link) {
     const auto services = std::make_shared<eawr::platform::CampaignServiceConfiguration>();
     services->configure_native_ai = [&world, link](cpn::GameSession& game) {
         auto ai = take(auth::ScriptScheduler::create(world.scheduler, {}));
@@ -492,6 +503,16 @@ void rejoin(const std::filesystem::path& root) {
         game.bind_story_scripts(world.content);
         return game.connect_story_link(link);
     };
+    return services;
+}
+
+// The HUD sends one TrayRefresh per value of tray_refresh_epoch(). A live session that adopts a recovered game offers a
+// new value, and the refresh sent then brings the filter back from the script's saved choice.
+void rejoin(const std::filesystem::path& root) {
+    World world(root / "rejoin", "rejoin");
+    observe(world);
+    const auto link = std::make_shared<cpn::GalacticStoryLink>();
+    const auto services = tray_services(world, link);
     const auto driver = std::make_shared<Rejoin>();
     driver->recovery = [&world, services](cpn::GameSession& running, const eawr::sim::PartitionExecutor& executor) {
         using Result = eawr::core::Result<eawr::platform::RecoveredGameOwner>;
@@ -535,10 +556,73 @@ void rejoin(const std::filesystem::path& root) {
     live->stop();
 }
 
+// Co-op (#10521) through the live session's own per-seat feed, as each HUD reads it: seats 1 and 3 play player 1, each
+// filters for itself, also while the galaxy is paused. Returns every tick's state digest.
+std::vector<std::string> live_coop(const std::size_t workers, const std::filesystem::path& root) {
+    const auto name = "coop-" + std::to_string(workers);
+    World world(root / name, name);
+    observe(world);
+    const auto link = std::make_shared<cpn::GalacticStoryLink>();
+    eawr::platform::LiveGameSession::Options options;
+    options.workers = workers;
+    options.pacing = eawr::platform::LiveGameSession::Pacing::driven;
+    options.services = tray_services(world, link);
+    const auto live = take(eawr::platform::LiveGameSession::start(world.setup, std::move(options)));
+    const auto order = [&](const std::uint32_t seat, gc::CommandPayload payload) {
+        const auto tick = live->completed_tick();
+        live->submit(eawr::platform::LiveGameOrder{{seat}, std::move(payload), {}});
+        live->advance_to(tick + 1);
+        expect(live->wait_for(tick + 1, std::chrono::seconds(30)), "co-op: the order's tick is reached");
+    };
+    // What the seat's HUD holds after reading its feed from the start.
+    const auto screen = [&](const std::uint32_t seat) {
+        vg::TrayScriptState state;
+        for (const auto& row : live->story_presentation_after(0, {seat}).events)
+            if (const auto* request = std::get_if<st::ConsumerRequest>(&row.event.payload)) state.apply(*request, seat);
+        return state;
+    };
+    // The forced presses the seat's HUD would make.
+    const auto presses = [&](const std::uint32_t seat) {
+        std::size_t count{};
+        for (const auto& row : live->story_presentation_after(0, {seat}).events)
+            if (const auto* request = std::get_if<st::ConsumerRequest>(&row.event.payload);
+                    request && request->reward_name == "FORCE_CLICK_GUI" && vg::forced_press_is_for(request->parameters, seat))
+                ++count;
+        return count;
+    };
+    const Names capitals{"UNIT_FIG", "UNIT_FRI"}, frigates{"UNIT_CAP", "UNIT_FIG"};
+    live->advance_to(4);
+    expect(live->wait_for(4, std::chrono::seconds(30)), "co-op: the live game starts");
+
+    order(1, gc::GuiClick{"b_my_capitals"});
+    expect(screen(1).hidden() == capitals, "co-op live: seat 1 sees only capitals");
+    expect(screen(3).hidden().empty() && screen(3).selected().empty(), "co-op live: seat 3 is untouched");
+    expect(presses(1) == 1 && presses(3) == 0, "co-op live: the press seat 1's click causes is seat 1's alone");
+    order(3, gc::GuiClick{"b_my_frigates"});
+    expect(screen(3).hidden() == frigates, "co-op live: seat 3 sees only frigates");
+    expect(screen(1).hidden() == capitals, "co-op live: seat 1 keeps its own filter");
+    expect(presses(1) == 1 && presses(3) == 1, "co-op live: seat 3's click presses seat 3's tab only");
+
+    order(1, gc::PauseGalaxy{});
+    const auto frame = live->frame({1}).latest->clock().galactic_frame;
+    order(3, gc::GuiClick{"b_my_capitals"});
+    expect(screen(3).hidden() == capitals, "co-op live: seat 3 filters while paused");
+    expect(screen(1).hidden() == capitals, "co-op live: seat 1 is unchanged by it");
+    order(1, gc::GuiClick{"b_my_capitals"});
+    expect(screen(1).hidden().empty(), "co-op live: seat 1 clears its filter while paused");
+    expect(screen(3).hidden() == capitals, "co-op live: seat 3 is unchanged by it");
+    expect(live->frame({1}).latest->clock().galactic_frame == frame && live->frame({3}).latest->clock().pause_depth != 0,
+        "co-op live: the galaxy stayed paused");
+    const auto hashes = live->tick_hashes();
+    live->stop();
+    return hashes;
+}
+
 void tray(const std::filesystem::path& root) {
     other_hosts();
     unaffected(root);
     rejoin(root);
+    expect(live_coop(1, root) == live_coop(4, root), "co-op live: every tick's digest is equal on 1 and 4 workers");
     Outcome reference;
     bool first = true;
     for (const auto workers : eawr::platform::determinism_worker_counts()) {

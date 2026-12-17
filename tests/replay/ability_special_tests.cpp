@@ -1166,8 +1166,8 @@ void test_script_despawn_cleanup() {
 void test_script_despawn_whole() {
     // TL-04: Despawn removes what the original removes. Listing a squadron container takes it and every craft; listing one
     // craft takes that craft alone, and the squadron goes with its last craft; a carrier takes its passengers with it. No
-    // case raises a destruction event, and every case agrees at 1/2/4/8 workers. TL-22: a squadron that hyperspaces away
-    // keeping its galactic link leaves the same way, and the container and every craft are reported departed; so are a
+    // case raises a destruction event, and every case agrees at 1/2/4/8 workers. TL-22: a squadron whose craft hyperspace
+    // away keeping their galactic link leaves after their flight, and the container and every craft are reported departed; so are a
     // departing carrier's passengers.
     enum class Case { container, one_craft, every_craft, carrier, departed, departed_carrier };
     for (const Case scenario : {Case::container, Case::one_craft, Case::every_craft, Case::carrier, Case::departed,
@@ -1199,7 +1199,7 @@ void test_script_despawn_whole() {
                 movement.squadrons.squadrons.front().offsets = {at(0, 0), at(10, 0), at(20, 0)};
                 health.profiles = {{plain_type, units(1000), {}, false, {}}, {xwing_type, units(1000), {}, false, {}}};
                 if (scenario == Case::departed) initial.first_free_entity_id = 1000; // the return record needs the shared allocator
-                if (scenario == Case::container || scenario == Case::departed) listed = {10};
+                if (scenario == Case::container) listed = {10};
                 else if (scenario == Case::one_craft) listed = {12};
                 else listed = {11, 12, 13};
             }
@@ -1212,12 +1212,12 @@ void test_script_despawn_whole() {
             const bool keeps_link = scenario == Case::departed || scenario == Case::departed_carrier;
             for (const auto id : listed)
                 expect(static_cast<bool>(session.submit(command(1, issuer, sequence++, id,
-                    tactical::ScriptDespawnPayload{keeps_link}))), "TL-04: the despawn command submits");
+                    tactical::ScriptDespawnPayload{keeps_link, keeps_link}))), "TL-04: the despawn command submits");
             const eawr::platform::ThreadWorkerAdapter executor(workers);
             std::vector<std::string> hashes;
             std::vector<std::pair<eawr::sim::EntityId, tactical::PlayerId>> deaths;
             bool destroyed = false;
-            for (unsigned frame = 0; frame < 6; ++frame) {
+            for (unsigned frame = 0; frame < (keeps_link ? tactical::departure_frames : 0U) + 6U; ++frame) {
                 const auto step = session.step(executor);
                 expect(static_cast<bool>(step), "TL-04: the despawn step succeeds");
                 if (!step) break;
@@ -1250,7 +1250,7 @@ void test_script_despawn_whole() {
             case Case::departed: {
                 using Death = std::pair<eawr::sim::EntityId, tactical::PlayerId>;
                 const auto departed = tactical::departed_marker;
-                expect(alive == std::vector<eawr::sim::EntityId>{1}, "TL-22: a departing container leaves with every craft");
+                expect(alive == std::vector<eawr::sim::EntityId>{1}, "TL-22: the container leaves with its departing craft");
                 expect(deaths == std::vector<Death>{{10, departed}, {11, departed}, {12, departed}, {13, departed}},
                     "TL-22: the container and every craft are reported departed");
                 break;
@@ -1368,22 +1368,80 @@ void test_script_despawn_return_record() {
     expect(static_cast<bool>(created), "TL-22: the session creates");
     if (!created) return;
     auto session = std::move(created).value();
-    expect(static_cast<bool>(session.submit(command(2, 2, 0, 3, tactical::ScriptDespawnPayload{true}))), "TL-22: the departure submits");
+    expect(static_cast<bool>(session.submit(command(2, 2, 0, 3, tactical::ScriptDespawnPayload{true, true}))), "TL-22: the departure submits");
     const eawr::platform::ThreadWorkerAdapter executor(1);
     std::vector<std::pair<eawr::sim::EntityId, tactical::PlayerId>> deaths;
-    for (unsigned frame = 0; frame < 10; ++frame) {
+    for (unsigned frame = 0; frame < 100; ++frame) {
         const auto step = session.step(executor);
         if (!step) break;
         deaths.insert(deaths.end(), step.value().deaths.begin(), step.value().deaths.end());
     }
     expect(deaths == std::vector<std::pair<eawr::sim::EntityId, tactical::PlayerId>>{{3, tactical::departed_marker}},
         "TL-22: the departed unit is reported once, with the departed marker");
+    auto cut = tactical::TacticalSession::create(initial, {}, durability());
+    expect(static_cast<bool>(cut), "TL-22: the second session creates");
+    if (!cut) return;
+    expect(static_cast<bool>(cut.value().submit(command(0, 2, 0, 3, tactical::ScriptDespawnPayload{false, true}))), "TL-22: the cut departure submits");
+    deaths.clear();
+    for (unsigned frame = 0; frame < 100; ++frame) {
+        const auto step = cut.value().step(executor);
+        if (!step) break;
+        deaths.insert(deaths.end(), step.value().deaths.begin(), step.value().deaths.end());
+    }
+    expect(deaths == std::vector<std::pair<eawr::sim::EntityId, tactical::PlayerId>>{{3, tactical::unlinked_marker}},
+        "TL-22: a unit whose link was cut is reported with its own marker");
     const auto bytes = tactical::write_replay(session.record());
     const auto parsed = bytes ? tactical::parse_replay(bytes.value()) : eawr::core::Result<tactical::TacticalReplay>::failure(eawr::core::Diagnostic{});
     bool kept = false;
     if (parsed) for (const auto& recorded : parsed.value().commands)
-        if (const auto* despawn = std::get_if<tactical::ScriptDespawnPayload>(&recorded.payload)) kept = kept || despawn->keep_link;
-    expect(kept, "TL-22: the keep-link flag round-trips through the replay writer and parser");
+        if (const auto* despawn = std::get_if<tactical::ScriptDespawnPayload>(&recorded.payload)) kept = kept || (despawn->keep_link && despawn->flight);
+    expect(kept, "TL-22: the keep-link and flight flags round-trip through the replay writer and parser");
+}
+
+void test_script_departure_squadron() {
+    // TL-22: a squadron container's locomotor does nothing with the call, so listing it alone changes nothing; each craft
+    // flies out by itself, and the container leaves with the last one. The result agrees at 1/2/4/8 workers.
+    for (const bool container : {true, false}) {
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            auto initial = setup();
+            initial.units = {{1, plain_type, 2, at(1000, 0), math::identity_quat(), {}},
+                {10, xwing_squadron, 1, at(0, 0), math::identity_quat(), {}},
+                {11, xwing_type, 1, at(0, 0), math::identity_quat(), {}},
+                {12, xwing_type, 1, at(10, 0), math::identity_quat(), {}},
+                {13, xwing_type, 1, at(20, 0), math::identity_quat(), {}}};
+            initial.squadrons = {{10, {11, 12, 13}}};
+            auto movement = hangar_motion();
+            movement.squadrons.spawners.clear();
+            movement.squadrons.squadrons.front().members = {xwing_type, xwing_type, xwing_type};
+            movement.squadrons.squadrons.front().offsets = {at(0, 0), at(10, 0), at(20, 0)};
+            auto health = durability();
+            health.profiles = {{plain_type, units(1000), {}, false, {}}, {xwing_type, units(1000), {}, false, {}}};
+            auto created = tactical::TacticalSession::create(initial, {}, health, movement);
+            expect(static_cast<bool>(created), "TL-22: the squadron fixture creates");
+            if (!created) return;
+            auto session = std::move(created).value();
+            std::uint64_t sequence = 0;
+            for (const eawr::sim::EntityId id : container ? std::vector<eawr::sim::EntityId>{10} : std::vector<eawr::sim::EntityId>{11, 12, 13})
+                expect(static_cast<bool>(session.submit(command(1, 1, sequence++, id, tactical::ScriptDespawnPayload{true, true}))),
+                    "TL-22: the squadron departure submits");
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            std::vector<std::string> hashes;
+            std::size_t during = 0;
+            for (unsigned frame = 0; frame < 95; ++frame) {
+                const auto step = session.step(executor);
+                expect(static_cast<bool>(step), "TL-22: the squadron departure steps");
+                if (!step) { std::cerr << step.error().message << '\n'; return; }
+                hashes.push_back(step.value().state_sha256);
+                if (frame == 60) during = session.units().size();
+            }
+            expect(during == 5, "TL-22: the squadron is in the battle during the flight");
+            expect(session.units().size() == (container ? 5U : 1U),
+                container ? "TL-22: a call on the container alone sends nothing away" : "TL-22: the craft leave and the container with the last");
+            if (reference.empty()) reference = hashes;
+            else expect(reference == hashes, "TL-22: the departure hashes agree at 1/2/4/8 workers");
+        }
+    }
 }
 
 void test_script_hold_fire_beam() {
@@ -1495,6 +1553,60 @@ void test_script_teleport() {
         }
         if (reference.empty()) reference = hashes;
         else expect(reference == hashes, "Teleport_And_Face: hashes agree at 1/2/4/8 workers");
+    }
+}
+
+void test_script_teleport_marker_facing() {
+    // TL-10, BHR-01: Teleport_And_Face onto a map marker is a point teleport that carries the marker's facing. The unit lands
+    // on the point with that facing and stops; the command writes opcode 68 and parses back with its facing, while a point
+    // teleport without one keeps opcode 44; a zero facing is refused; the outcome agrees at 1/2/4/8 workers.
+    std::vector<std::string> reference;
+    const auto turned = tactical::yaw_rotation(Fixed::from_integer(135).value());
+    expect(static_cast<bool>(turned), "marker facing: the fixture facing converts");
+    if (!turned) return;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        auto initial = setup();
+        initial.units = {{1, corvette_type, 1, at(0, 0), math::identity_quat(), {}},
+            {2, frigate_type, 1, at(2400, 1200), math::identity_quat(), {}}};
+        auto created = tactical::TacticalSession::create(initial);
+        expect(static_cast<bool>(created), "marker facing: fixture creates");
+        if (!created) continue;
+        auto world = std::move(created).value();
+        expect(static_cast<bool>(world.submit(command(0, 1, 0, 1, tactical::MovePayload{at(-3000, 0)}))), "marker facing: move submits");
+        expect(static_cast<bool>(world.submit(command(4, 1, 1, 1, tactical::ScriptTeleportPositionPayload{at(500, -600, 0), turned.value()}))),
+            "marker facing: the teleport with a facing submits");
+        expect(static_cast<bool>(world.submit(command(4, 1, 2, 2, tactical::ScriptTeleportPositionPayload{at(-700, 800, 0)}))),
+            "marker facing: a teleport without a facing submits");
+        expect(!world.submit(command(5, 1, 3, 2, tactical::ScriptTeleportPositionPayload{at(1, 2, 0), math::Quat{}})),
+            "marker facing: a zero facing is refused");
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        for (unsigned frame = 0; frame < 12; ++frame) {
+            const auto step = world.step(executor);
+            expect(static_cast<bool>(step), "marker facing: step succeeds");
+            if (!step) break;
+            hashes.push_back(step.value().state_sha256);
+        }
+        const auto moved = world.unit_state(1);
+        expect(moved && moved->position == at(500, -600, 0) && moved->rotation == turned.value(),
+            "marker facing: the unit lands on the marker's point with the marker's facing and stays there");
+        const auto kept = world.unit_state(2);
+        expect(kept && kept->position == at(-700, 800, 0) && kept->rotation == math::identity_quat(),
+            "marker facing: a point teleport without a facing keeps the unit's own facing");
+        const auto bytes = tactical::write_replay(world.record());
+        expect(static_cast<bool>(bytes), "marker facing: the replay writes");
+        if (bytes) {
+            const auto parsed = tactical::parse_replay(bytes.value());
+            bool with_facing = false, without_facing = false;
+            if (parsed) for (const auto& recorded : parsed.value().commands)
+                if (const auto* payload = std::get_if<tactical::ScriptTeleportPositionPayload>(&recorded.payload)) {
+                    with_facing = with_facing || (recorded.units == std::vector<eawr::sim::EntityId>{1} && payload->facing == turned.value());
+                    without_facing = without_facing || (recorded.units == std::vector<eawr::sim::EntityId>{2} && !payload->facing);
+                }
+            expect(with_facing && without_facing, "marker facing: opcode 68 and opcode 44 round-trip through the replay writer and parser");
+        }
+        if (reference.empty()) reference = hashes;
+        else expect(reference == hashes, "marker facing: hashes agree at 1/2/4/8 workers");
     }
 }
 
@@ -1642,7 +1754,8 @@ void test_script_creation_reference() {
     make.key = {0, 1, 0};
     make.payload = tactical::ScriptCreateObjectPayload{made_type, 1, at(900, 900), reference,
         tactical::script_creation_reinforcement | tactical::script_creation_kept};
-    expect(marked.value().submit(make) && marked.value().step(eawr::platform::ThreadWorkerAdapter(1)),
+    const tactical::PlayerCommand poll{{0, 1, 1}, {reference}, tactical::ScriptPollCreationsPayload{}};
+    expect(marked.value().submit(make) && marked.value().submit(poll) && marked.value().step(eawr::platform::ThreadWorkerAdapter(1)),
         "TL-20: a marked creation submits and steps");
     expect(marked.value().script_references().size() == 1, "TL-20: the marked creation makes its unit like any other");
     const auto bytes = tactical::write_replay(marked.value().record());
@@ -1706,6 +1819,197 @@ void test_script_creation_reference() {
         if (const auto* payload = std::get_if<tactical::ScriptCreateObjectPayload>(&recorded.payload))
             faced += payload->reinforcement == tactical::script_creation_faces_origin ? 1U : 0U;
     expect(faced == 3, "SSU-06: the facing flag round-trips through the replay writer and parser");
+
+    // TL-20/PU-34: a Reinforce_Unit creation arrives facing its owner's reinforcement facing (player 1 here faces 90
+    // degrees, along +y); an owner without an economy account keeps the zero facing.
+    tactical::EconomyRules turned_economy = economy;
+    turned_economy.players = {{1, {}, 20, true, Fixed::from_integer(90).value()}, {2, {}, 0, true}};
+    auto turned = tactical::TacticalSession::create(setup(), {}, durability(), motion(), std::nullopt, {}, {}, {}, turned_economy);
+    expect(static_cast<bool>(turned), "TL-20: the reinforcement facing fixture creates");
+    if (!turned) return;
+    const std::array<tactical::ScriptCreateObjectPayload, 3> reinforced{{
+        {made_type, 1, at(900, 900), at_reference(21), tactical::script_creation_reinforcement},
+        {made_type, 1, at(-900, 900), at_reference(22), tactical::script_creation_reinforcement | tactical::script_creation_obey_rules},
+        {made_type, 1, at(900, -900), at_reference(23)}}};
+    for (std::uint32_t index = 0; index < reinforced.size(); ++index) {
+        tactical::PlayerCommand create;
+        create.key = {0, 1, index};
+        create.payload = reinforced[index];
+        expect(static_cast<bool>(turned.value().submit(create)), "TL-20: the facing creation submits");
+    }
+    const tactical::PlayerCommand poll_both{{0, 1, 3}, {at_reference(21), at_reference(22)}, tactical::ScriptPollCreationsPayload{}};
+    expect(turned.value().submit(poll_both) && turned.value().step(eawr::platform::ThreadWorkerAdapter(1)),
+        "TL-20: the facing creations poll and step");
+    const auto turned_forward = [&](std::uint64_t reference) -> std::optional<std::array<double, 2>> {
+        for (const auto& [held, unit] : turned.value().script_references()) {
+            if (held != reference) continue;
+            const auto state = turned.value().unit_state(unit);
+            if (!state) return std::nullopt;
+            const auto matrix = eawr::sim::math::to_matrix(state->rotation, {});
+            if (!matrix) return std::nullopt;
+            const auto real = [](Fixed value) { return static_cast<double>(value.raw()) / static_cast<double>(Fixed::scale); };
+            return std::array<double, 2>{real(matrix.value().rows[0][0]), real(matrix.value().rows[1][0])};
+        }
+        return std::nullopt;
+    };
+    for (const auto reference : {at_reference(21), at_reference(22)}) {
+        const auto along = turned_forward(reference);
+        expect(along && std::abs((*along)[0]) < 1e-3 && std::abs((*along)[1] - 1.0) < 1e-3,
+            "TL-20: a Reinforce_Unit creation faces its owner's reinforcement facing, along +y");
+    }
+    const auto unmarked = turned_forward(at_reference(23));
+    expect(unmarked && std::abs((*unmarked)[0] - 1.0) < 1e-6 && std::abs((*unmarked)[1]) < 1e-6,
+        "TL-20: a creation that is not a Reinforce_Unit's keeps the zero facing");
+}
+
+void test_spawn_unit_open_position() {
+    // SSU-13: a Spawn_Unit creation (script_creation_faces_origin) searches for an open point for each object it makes, a
+    // single ship too: the point itself first, then rings 1.2 times the larger side of its placement box apart, each tried
+    // from its facing less 45 degrees in 22.5-degree steps, while the radius is below 2500; nothing free puts it on the world
+    // origin. A unit whose hyperspace arrival the same tick started still blocks where it stood. A Reinforce_Unit creation
+    // keeps PL-08 (a single ship on the point). The search tests the object's box before Scale_Factor (here twice the
+    // scaled one); every blocker, a ship the call made included, blocks with its scaled box. The expected points are worked
+    // out here in floating point.
+    constexpr tactical::TypeId made_type = corvette_type;
+    using Box = std::array<double, 4>; // min x, min y, max x, max y
+    const Box made_box{-100, -50, 100, 50};
+    const Box made_model_box{-200, -100, 200, 100};
+    const auto box = [](const Box& b) {
+        const auto fixed = [](double value) { return Fixed::from_raw(static_cast<std::int64_t>(value) * Fixed::scale); };
+        return tactical::PlacementBox{fixed(b[0]), fixed(b[1]), fixed(b[2]), fixed(b[3])};
+    };
+    const auto real = [](Fixed value) { return static_cast<double>(value.raw()) / static_cast<double>(Fixed::scale); };
+    const auto first_free = [&](double x, double y, const Box& own, const std::vector<Box>& blockers) -> std::array<double, 2> {
+        const double pi = 3.14159265358979323846;
+        const double step = 1.2 * std::max(own[2] - own[0], own[3] - own[1]);
+        const double start = (x == 0 && y == 0 ? 0.0 : std::atan2(-y, -x) * 180.0 / pi) - 45.0;
+        for (double radius = 0; radius < 2500; radius += step) {
+            for (int index = 0; index <= 16; ++index) {
+                const double bearing = (start + 22.5 * index) * pi / 180.0;
+                const double cx = x + radius * std::cos(bearing);
+                const double cy = y + radius * std::sin(bearing);
+                const bool open = std::none_of(blockers.begin(), blockers.end(), [&](const Box& other) {
+                    return cx + own[0] < other[2] && other[0] < cx + own[2] && cy + own[1] < other[3] && other[1] < cy + own[3];
+                });
+                if (open) return {cx, cy};
+                if (radius == 0) break;
+            }
+        }
+        return {0, 0};
+    };
+    const auto reference_of = [](std::uint64_t index) {
+        return tactical::script_creation_namespace | (index << tactical::script_reference_member_bits);
+    };
+    struct Case {
+        std::string_view label;
+        math::Vec3 point;
+        Box frigate_box;
+        std::vector<Box> blockers; // world boxes the expected point is worked out against
+        std::uint32_t flags{tactical::script_creation_faces_origin};
+        bool hyperspace{};
+        std::optional<std::array<double, 2>> expected{};
+    };
+    // Unit 2 (a frigate facing +x) stands at (0, 2000), unit 3 (a plain object) at (4000, 4000); unit 1 is far from both.
+    const Box plain_world{3850, 3850, 4150, 4150};
+    std::vector<Case> cases{
+        {"a free point keeps the ship on it", at(-3000, 3000), {-150, -150, 150, 150}, {}},
+        {"a blocked point moves the ship to the first open ring point", at(4000, 4000), {-150, -150, 150, 150}, {plain_world}},
+        {"no open point within 2500 puts the ship on the origin", at(0, 2000), {-3000, -3000, 3000, 3000},
+            {{-3000, -1000, 3000, 5000}}},
+        {"a unit sent into hyperspace in the same tick still blocks where it stood", at(0, 2000), {-150, -150, 150, 150},
+            {{-150, 1850, 150, 2150}}, tactical::script_creation_faces_origin, true},
+        {"a Reinforce_Unit single ship stays on the blocked point (PL-08)", at(4000, 4000), {-150, -150, 150, 150}, {},
+            tactical::script_creation_reinforcement, false, std::array<double, 2>{4000, 4000}},
+    };
+    for (auto& row : cases) {
+        if (!row.expected) row.expected = first_free(real(row.point.x), real(row.point.y), made_model_box, row.blockers);
+        std::vector<std::string> hashes;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            tactical::EconomyRules economy;
+            economy.players = {{1, {}, 0, true}, {2, {}, 0, true}};
+            economy.model_boxes = {{made_type, box(made_model_box)}};
+            economy.footprints = {tactical::FootprintProfile{made_type, box(made_box), Fixed{}},
+                tactical::FootprintProfile{frigate_type, box(row.frigate_box), Fixed{}},
+                tactical::FootprintProfile{plain_type, box({-150, -150, 150, 150}), Fixed{}}};
+            auto initial = setup();
+            initial.units = {{1, corvette_type, 1, at(-6000, -6000), math::identity_quat(), {}},
+                {2, frigate_type, 1, at(0, 2000), math::identity_quat(), {}},
+                {3, plain_type, 2, at(4000, 4000), math::identity_quat(), {}}};
+            auto created = tactical::TacticalSession::create(initial, {}, durability(), motion(), std::nullopt, {}, {}, {}, economy);
+            expect(static_cast<bool>(created), "SSU-13: the fixture creates");
+            if (!created) return;
+            auto world = std::move(created).value();
+            std::uint64_t sequence = 0;
+            if (row.hyperspace)
+                expect(static_cast<bool>(world.submit(command(0, 1, sequence++, 2, tactical::ScriptHyperspaceInPayload{1}))),
+                    "SSU-13: the hyperspace command submits");
+            tactical::PlayerCommand make;
+            make.key = {0, 1, sequence++};
+            make.payload = tactical::ScriptCreateObjectPayload{made_type, 1, row.point, reference_of(21), row.flags};
+            expect(static_cast<bool>(world.submit(make)), "SSU-13: the creation submits");
+            // TL-20: a Reinforce_Unit creation waits for its block's poll; every other creation is made when its command runs.
+            if (tactical::script_creation_polled(row.flags))
+                expect(static_cast<bool>(world.submit(tactical::PlayerCommand{{0, 1, sequence++}, {reference_of(21)},
+                           tactical::ScriptPollCreationsPayload{}})),
+                    "SSU-13: the poll submits");
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            const auto stepped = world.step(executor);
+            expect(static_cast<bool>(stepped), "SSU-13: the creation tick steps");
+            if (!stepped) return;
+            const auto references = world.script_references();
+            expect(references.size() == 1, "SSU-13: the creation makes one ship");
+            if (references.size() != 1) return;
+            const auto born = world.unit_state(references.front().second);
+            expect(born.has_value(), "SSU-13: the created ship stands in the world");
+            if (!born) return;
+            const double dx = real(born->position.x) - (*row.expected)[0];
+            const double dy = real(born->position.y) - (*row.expected)[1];
+            if (std::hypot(dx, dy) >= 0.01)
+                std::cerr << "SSU-13 " << row.label << ": at " << real(born->position.x) << ", " << real(born->position.y)
+                          << ", expected " << (*row.expected)[0] << ", " << (*row.expected)[1] << '\n';
+            expect(std::hypot(dx, dy) < 0.01, std::string("SSU-13: ") + std::string(row.label));
+            auto replay = tactical::TacticalSession::from_replay(world.record(), {}, durability(), motion(), std::nullopt, {}, {}, {}, economy);
+            expect(replay && replay.value().step(executor) && replay.value().state_sha256() == world.state_sha256(),
+                "SSU-13: the recording replays to the same state: " + std::string(row.label));
+            hashes.push_back(world.state_sha256());
+        }
+        expect(std::all_of(hashes.begin(), hashes.end(), [&](const auto& hash) { return hash == hashes.front(); }),
+            "SSU-13: hashes agree at 1/2/4/8 workers: " + std::string(row.label));
+    }
+    // A squadron's craft take the same search one by one: the first stands on the free point and the second, blocked by it,
+    // starts at the creation's facing less 45 degrees (PL-08's reinforcement start is 0 degrees).
+    auto squadrons = motion();
+    const auto hangar = hangar_motion();
+    squadrons.squadrons = hangar.squadrons;
+    squadrons.squadrons.spawners.clear();
+    const Box craft_box{-20, -10, 20, 10};
+    tactical::EconomyRules economy;
+    economy.players = {{1, {}, 0, true}, {2, {}, 0, true}};
+    economy.footprints = {tactical::FootprintProfile{xwing_type, box(craft_box), Fixed{}}};
+    auto created = tactical::TacticalSession::create(setup(), {}, durability(), squadrons, std::nullopt, {}, {}, {}, economy);
+    expect(static_cast<bool>(created), "SSU-13: the squadron fixture creates");
+    if (!created) return;
+    auto world = std::move(created).value();
+    tactical::PlayerCommand make;
+    make.key = {0, 1, 0};
+    make.payload = tactical::ScriptCreateObjectPayload{xwing_squadron, 1, at(-3000, 3000), reference_of(22),
+        tactical::script_creation_faces_origin};
+    expect(static_cast<bool>(world.submit(make)) && static_cast<bool>(world.step(eawr::platform::ThreadWorkerAdapter(1))),
+        "SSU-13: the squadron creation steps");
+    std::map<std::uint64_t, eawr::sim::EntityId> held;
+    for (const auto& [reference, unit] : world.script_references()) held[reference] = unit;
+    const auto lead = held.find(reference_of(22));
+    const auto wing = held.find(reference_of(22) + 1);
+    expect(lead != held.end() && wing != held.end(), "SSU-13: both craft are created");
+    if (lead == held.end() || wing == held.end()) return;
+    const auto first = world.unit_state(lead->second);
+    const auto second = world.unit_state(wing->second);
+    expect(first && real(first->position.x) == -3000 && real(first->position.y) == 3000, "SSU-13: the first craft stands on the free point");
+    // The first craft faces the origin (315 degrees): its world box is its turned box's hull.
+    const double half = (20 + 10) * std::sqrt(0.5);
+    const auto expected = first_free(-3000, 3000, craft_box, {{-3000 - half, 3000 - half, -3000 + half, 3000 + half}});
+    expect(second && std::hypot(real(second->position.x) - expected[0], real(second->position.y) - expected[1]) < 0.01,
+        "SSU-13: the second craft takes the first open ring point from the facing less 45 degrees");
 }
 
 void test_console_spawn_identity() {
@@ -2767,6 +3071,103 @@ void test_barrage_proxy_and_override() {
     }
 }
 
+
+// WFP-02 (#10210): a ping naming a game-object type (a mod's deployable pad) creates one owned object at the point.
+// It is no projectile: it is a live unit that outlives the ping's first flight service. The stock ping keeps its
+// projectile path (test_squadron_reveal_ping, test_cluster_bomb_and_reveal_ping).
+void test_ping_creates_game_object() {
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        tactical::TacticalSetup initial;
+        initial.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+        initial.units = {{2, xwing_type, 1, at(0, 0), math::identity_quat(), {}}};
+        tactical::AbilityProfile ability;
+        ability.kind = tactical::AbilityKind::fow_reveal_ping;
+        ability.recharge_frames = 900;
+        ability.spawned_object_type = station_type;
+        tactical::AbilityTable table; table.profiles = {unit_of(xwing_type, ability)};
+        expect(static_cast<bool>(tactical::validate_abilities(table)), "WFP-02: a game-object ping validates");
+        auto health = hangar_durability(); health.damage = durability().damage;
+        auto created = tactical::TacticalSession::create(initial, {}, health, hangar_motion(), std::nullopt, {}, {}, table);
+        expect(static_cast<bool>(created), "WFP-02: game-object ping session creates");
+        if (!created) { std::cerr << created.error().message << '\n'; continue; }
+        auto world = std::move(created).value();
+        const tactical::AbilityPayload ping{tactical::AbilityKind::fow_reveal_ping,
+            tactical::AbilityAction::activate, 0, tactical::no_hardpoint, at(300, 0)};
+        expect(static_cast<bool>(world.submit(command(0, 1, 0, 2, ping))), "WFP-02: ping queues");
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        for (unsigned frame = 0; frame < 60; ++frame) {
+            const auto step = world.step(executor);
+            expect(static_cast<bool>(step), "WFP-02: game-object ping steps");
+            if (!step) { std::cerr << "frame " << frame << ": " << step.error().message << '\n'; break; }
+            hashes.push_back(step.value().state_sha256);
+            expect(world.projectiles().empty(), "WFP-02: a game-object ping launches no projectile");
+            if (frame == 0) expect(world.ability_state(2)->slots[0].ready_tick == 900, "WFP-02: the ping starts its recharge");
+        }
+        const auto live = world.units();
+        const auto object = std::find_if(live.begin(), live.end(), [](const tactical::UnitState& unit) {
+            return unit.type_id == station_type; });
+        expect(live.size() == 2 && object != live.end() && object->owner == 1 && object->position == at(300, 0),
+            "WFP-02: one owned object of the named type lives at the clicked point after its first flight service");
+        if (reference.empty()) reference = hashes;
+        else expect(hashes == reference, "WFP-02: game-object ping hashes equal on 1/2/4/8 workers");
+    }
+}
+
+// WSD-14: a SELF_DESTRUCT naming a unit creates it for the dying unit's owner on its point (a mod's build-pad dummy),
+// and the created object, which has no health, launches its squadrons and ends by its own countdown; they stay.
+void test_self_destruct_creates_unit() {
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        tactical::TacticalSetup initial;
+        initial.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+        initial.units = {{2, plain_type, 1, at(40, 50), math::identity_quat(), {}}};
+        tactical::AbilityProfile ability;
+        ability.kind = tactical::AbilityKind::self_destruct;
+        ability.active_by_default = true;
+        ability.expiration_frames = 1;
+        ability.spawned_object_type = station_type;
+        auto ending = ability;
+        ending.expiration_frames = 300;
+        ending.spawned_object_type = 0;
+        ending.unresolved_spawn = std::string{};
+        tactical::AbilityTable table; table.profiles = {unit_of(plain_type, ability), unit_of(station_type, ending)};
+        std::sort(table.profiles.begin(), table.profiles.end(),
+            [](const auto& a, const auto& b) { return a.type_id < b.type_id; });
+        expect(static_cast<bool>(tactical::validate_abilities(table)), "WSD-14: a self destruct naming a unit validates");
+        auto health = hangar_durability(); health.damage = durability().damage;
+        std::erase_if(health.profiles, [](const auto& profile) { return profile.type_id == station_type; });
+        health.profiles.push_back({plain_type, units(1), std::nullopt, false, {}});
+        std::sort(health.profiles.begin(), health.profiles.end(),
+            [](const auto& a, const auto& b) { return a.type_id < b.type_id; });
+        auto created = tactical::TacticalSession::create(initial, {}, health, hangar_motion(), std::nullopt, {}, {}, table);
+        expect(static_cast<bool>(created), "WSD-14: session creates");
+        if (!created) { std::cerr << created.error().message << '\n'; continue; }
+        auto world = std::move(created).value();
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        const auto count = [&](const tactical::TypeId type) {
+            const auto live = world.units();
+            return std::count_if(live.begin(), live.end(), [&](const tactical::UnitState& unit) {
+                return unit.type_id == type && unit.owner == 1; });
+        };
+        for (unsigned frame = 0; frame < 450; ++frame) {
+            const auto step = world.step(executor);
+            expect(static_cast<bool>(step), "WSD-14: the session steps");
+            if (!step) { std::cerr << "frame " << frame << ": " << step.error().message << '\n'; break; }
+            hashes.push_back(step.value().state_sha256);
+            if (frame != 10) continue;
+            const auto live = world.units();
+            expect(live.size() == 1 && live.front().type_id == station_type && live.front().owner == 1
+                && live.front().position == at(40, 50), "WSD-14: the named unit replaces its creator");
+        }
+        expect(count(station_type) == 0, "WSD-14: the created object without health ends by its own countdown");
+        expect(count(xwing_type) == 2, "WSD-14: the squadron it launched stays");
+        if (reference.empty()) reference = hashes;
+        else expect(hashes == reference, "WSD-14: hashes equal on 1/2/4/8 workers");
+    }
+}
 
 void test_squadron_reveal_ping() {
     for (const bool blocked : {false, true}) {

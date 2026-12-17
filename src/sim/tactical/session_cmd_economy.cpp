@@ -122,7 +122,8 @@ core::Result<void> session_detail::Tick::CommandHandlers::economy(const PlayerCo
     }
     Impl::EconomyStage stage{ledgers, arrivals, shares, crafts, minds, arrived_squadrons,
         phase.staging_.value().born_spawners, earners, next_id,
-        pads, construction, pad_requests, phase.impl_->pad_stage, phase.impl_->construction_stage, phase.pending_economy_cues_, &reinforcement_work};
+        pads, construction, pad_requests, phase.impl_->pad_stage, phase.impl_->construction_stage, phase.pending_economy_cues_, &reinforcement_work,
+        phase.staging_.value().pending_creations ? &*phase.staging_.value().pending_creations : nullptr, phase.polled_creation_};
     CollisionWorld collisions;
     const CollisionWorld* placement_world = nullptr;
     if (tracking && std::holds_alternative<ReinforcePayload>(command.payload)) {

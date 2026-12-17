@@ -177,6 +177,24 @@ void scene_contracts() {
     {
         // The read-ahead hint names the file the build gives every placement that has a model, and none where it has none.
         const auto built = eawr::scene::build(input);
+        auto reconstructed = built;
+        reconstructed.placements = eawr::scene::build_placements(input);
+        expect(eawr::scene::canonical_text(reconstructed) == eawr::scene::canonical_text(built),
+               "placement-only build preserves all authored placement evidence and stable asset IDs");
+        auto synthetic = map.value();
+        synthetic.placements.resize(1);
+        synthetic.placements.front().fields.clear();
+        auto live = input;
+        live.map = &synthetic;
+        live.live_objects = true;
+        const auto one = eawr::scene::build(live);
+        auto rebuilt = one;
+        rebuilt.placements = eawr::scene::build_placements(live);
+        expect(rebuilt.placements.size() == 1 && !rebuilt.placements.front().owner_player
+               && rebuilt.placements.front().team_colour_status == "owner_absent"
+               && eawr::scene::canonical_text(rebuilt) == eawr::scene::canonical_text(one),
+               "a live ship without a TED owner retains its pose, surfaces and absent colour");
+        expect(eawr::scene::build_placements({}).empty(), "a missing map has no transient placements");
         std::size_t named = 0;
         for (const auto& placement : built.placements) {
             const std::string hint = eawr::scene::placement_model_path(catalog, input.access, placement.object_id,

@@ -154,11 +154,12 @@ class SkirmishSaveMenuGpu(unittest.TestCase):
             self.assertIn("EAWR skirmish battle restored from ", log, log[-6000:])
 
     def test_menu_save_replaces_a_listed_save_with_this_battle(self):
-        # Begin, open the menu with the HUD button, Save, pick the listed save, Save, Yes; later quit to the menu.
+        # Begin, open the menu with the HUD button, Save, pick the listed save, Save, Yes; later quit the battle.
         gestures = (
             "f5:click:hud=begin", "f40:click:hud=options", "f60:click:hud=menu_save", "f80:click:hud=menu_save_first",
             "f100:click:hud=menu_save_button", "f120:click:hud=menu_yes",
-            "f300:click:hud=options", "f320:click:hud=menu_quit", "f340:click:hud=menu_yes")
+            "f300:click:hud=options", "f320:click:hud=menu_quit", "f340:click:hud=menu_yes",
+            "f620:click:hud=quit")  # the results screen's Exit
         with tempfile.TemporaryDirectory(prefix="skirmish-save-menu-") as temporary:
             output = pathlib.Path(temporary).resolve()
             saves = output / "saves"

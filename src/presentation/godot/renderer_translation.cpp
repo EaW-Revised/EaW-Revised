@@ -346,15 +346,16 @@ core::Result<bool> GodotRenderer::Impl::upload_translation(const sim::AssetId as
 }
 core::Result<void> GodotRenderer::Impl::upload(const sim::AssetId asset, const ModelView& model,
     const assets::Texture& texture, const MaterialDescription& description,
-    std::span<const GodotRenderer::BindingTexture> binding_textures, ModelUpload retained_model) {
-    if (!translation_) return upload_resource(asset, model, texture, description, binding_textures, std::move(retained_model));
+    std::span<const GodotRenderer::BindingTexture> binding_textures, ModelUpload retained_model,
+    const std::shared_ptr<const assets::Texture>& cached) {
+    if (!translation_) return upload_resource(asset, model, texture, description, binding_textures, std::move(retained_model), cached);
     auto native = upload_translation(asset, model, texture, retained_model, &description);
     if (!native) return core::Result<void>::failure(native.error());
     if (native.value()) return core::Result<void>::success();
     // The caller's existing adapter is the only possible fallback. An empty
     // unknown-effect description fails ordinary validation; no generic shader
     // is selected here, and no compiler/cache is reachable from this module.
-    auto fallback = upload_resource(asset, model, texture, description, binding_textures, std::move(retained_model));
+    auto fallback = upload_resource(asset, model, texture, description, binding_textures, std::move(retained_model), cached);
     if (!fallback) ++translation_->work.refused;
     else if (description.program == "eawr_missing_effect") ++translation_->work.missing_green;
     else ++translation_->work.approximated;

@@ -66,5 +66,6 @@ struct GroundHudState {
     bool last_launch_land{};
     viewer::galactic::ObjectId last_launch_target{};
     std::uint8_t last_launch_slot{};
+    std::optional<std::uint8_t> last_launch_arrival{};
 };
 } // namespace eawr::presentation::godot_backend

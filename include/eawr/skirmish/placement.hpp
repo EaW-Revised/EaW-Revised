@@ -25,6 +25,8 @@ using sim::tactical::start_search_angle_offset_degrees;
 // PL-02: a type's placement box is its model's collision bounds times Scale_Factor, unturned. None
 // when the type has no collision bounds (it is then placed on the point, PL-01).
 [[nodiscard]] std::optional<PlacementBox> placement_box(const units::UnitType& type);
+// SSU-13: the same box before Scale_Factor, the box the original's search tests for the object it places.
+[[nodiscard]] std::optional<PlacementBox> model_placement_box(const units::UnitType& type);
 // The same for a map object type the tables load only for its footprint: its collision half
 // extents about its position, times Scale_Factor.
 [[nodiscard]] std::optional<PlacementBox> placement_box(const units::ObstacleType& type);

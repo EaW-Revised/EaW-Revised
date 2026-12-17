@@ -83,6 +83,90 @@ constexpr std::uint32_t natural_end_frames = 2;
 }
 } // namespace
 
+void BattleAudio::script_audio(const platform::LivePresentationCall& call) {
+    if (released_) return;
+    if (script_audio_log_.size() < log_limit) {
+        std::string row = std::to_string(call.tick) + " " + call.name;
+        for (const auto& word : call.arguments) row += " " + word;
+        script_audio_log_.push_back(std::move(row));
+    }
+    if (call.name == "Play_SFX_Event") { script_sound(call); return; }
+    const auto parsed = audio::parse_script_audio_call(call.name, call.arguments);
+    if (!parsed || script_switches_.apply(*parsed)) return;
+    using Kind = audio::ScriptAudioCall::Kind;
+    switch (parsed->kind) {
+    case Kind::stop_sfx: stop_script_sfx(*parsed); break;
+    case Kind::play_music:
+    case Kind::stop_all_music:
+    case Kind::resume_music: script_music(*parsed); break;
+    case Kind::stop_all_speech:
+        // The stream playing is cut; speech queued behind it still follows.
+        speech_player_->stop();
+        speech_stream_.finished(false);
+        break;
+    case Kind::allow_enemy_sighted: sightings_.set_enemy_seen(!parsed->flag); break;
+    // OPC-25: no script dims the master volume here and no weather audio plays, so there is nothing to restore or pause.
+    case Kind::master_volume_restore:
+    case Kind::weather_audio_pause:
+    default: break;
+    }
+}
+
+void BattleAudio::script_music(const audio::ScriptAudioCall& call) {
+    // The demo battle has no music, and the result summary's track (WBF-47) stays once it started.
+    if (!music_ || !admits_battle_audio() || summary_event_) return;
+    // The battle's opening music is the load's (BA-43): a script that picks the music first replaces it. A call that
+    // changes nothing (an unknown event, or one without files) leaves the opening to start (OPC-21).
+    const auto take_over = [this] {
+        music_begun_ = true;
+        music_tick_ = fired_through_;
+    };
+    using Kind = audio::ScriptAudioCall::Kind;
+    if (call.kind == Kind::play_music) {
+        const auto event = std::find_if(music_events_.begin(), music_events_.end(),
+            [&](const auto& entry) { return same(entry.name, call.event); });
+        if (event == music_events_.end()) {
+            missing_events_.insert("music: " + call.event);
+            return;
+        }
+        if (const auto cue = music_->script(&*event)) {
+            take_over();
+            cue_music(*cue);
+        }
+        return;
+    }
+    take_over();
+    if (call.kind == Kind::stop_all_music) {
+        music_->stop();
+        stop_music_streams();
+    } else if (const auto cue = music_->resume(random_)) {
+        cue_music(*cue);
+    }
+}
+
+void BattleAudio::stop_music_streams() {
+    pending_music_.reset();
+    for (MusicTrack& track : music_tracks_) {
+        if (track.player->get_stream().is_valid() && music_stream_log_.size() < log_limit) {
+            music_stream_log_.push_back(std::to_string(clock_) + " close " + track.file);
+        }
+        track.player->stop();
+        track.player->set_stream({});
+        track.playing = false;
+    }
+}
+
+void BattleAudio::stop_script_sfx(const audio::ScriptAudioCall& call) {
+    const audio::SfxEvent* sfx = registry_.find(call.event);
+    if (!sfx) return;
+    std::vector<audio::EventQueue::Handle> handles;
+    for (const auto& [handle, state] : event_states_) {
+        if (state.event == sfx && state.attached == call.object) handles.push_back(handle);
+    }
+    const auto backend = event_backend();
+    for (const auto handle : handles) events_.stop(handle, backend, call.fade_seconds);
+}
+
 void BattleAudio::script_sound(const platform::LivePresentationCall& call) {
     if (call.arguments.size() < 5 || call.arguments.size() > 6) return;
     const auto parse = [](const std::string& text, auto& value) {
@@ -122,6 +206,8 @@ std::optional<audio::EventQueue::Handle> BattleAudio::play(const audio::SfxEvent
         if (!sfx->is_3d && reason == "death") ++attract_2d_deaths_refused_;
         return std::nullopt;
     }
+    // OPC-24: a class a script switched off takes no new sound.
+    if (!script_switches_.allows(*sfx)) { ++script_refused_; return std::nullopt; }
     ++requested_[reason + ":" + sfx->name];
     auto& allocation = allocations_[reason];
     ++allocation.requested;
@@ -919,6 +1005,7 @@ void BattleAudio::cue_music(const audio::MusicDirector::Cue& cue) {
         : cue.mode == audio::MusicDirector::Mode::victory ? "victory"
         : cue.mode == audio::MusicDirector::Mode::defeat ? "defeat"
         : cue.mode == audio::MusicDirector::Mode::superweapon ? "superweapon"
+        : cue.mode == audio::MusicDirector::Mode::script ? "script"
         : cue.mode == audio::MusicDirector::Mode::none && summary_event_ ? "summary" : "ambient";
     if (music_log_.size() < log_limit) {
         music_log_.push_back(std::to_string(music_tick_) + " " + mode + " " + cue.event->name + " " + cue.file);
@@ -1317,6 +1404,8 @@ void BattleAudio::toggle_abilities(const tactical::TacticalSnapshot& snapshot, c
 
 void BattleAudio::target_ability(const LiveSessionView::AbilityClick& click, const LiveSessionView& live) {
     // BA-53: source-object attachment; confirming a target is separate from arming the button.
+    // The owner test is enough here and in voice_ability: a click lists only units this seat controls, whose owner is the
+    // battle player it plays for. Speech that starts from the snapshot asks hears_unit_feedback instead.
     if (!click.activate || !click.targeted || click.units.empty()) return;
     const sim::EntityId source = click.units.front();
     const auto seen = last_seen_.find(source);
@@ -1820,9 +1909,7 @@ void BattleAudio::present_reached_audio(const LiveSessionView& live, const LiveS
             }
             lap(audio_trace::Lap::t_econ);
             for (const tactical::Projectile& projectile : snapshot->projectiles()) {
-                if (!projectiles_seen_.insert(projectile.id).second) continue;
-                const auto* shooter = space::find_instance(*snapshot, projectile.shooter);
-                const auto target_owner = owners_.find(projectile.target);
+                if (!projectiles_seen_.first_seen(projectile.id)) continue;
                 const auto involved = [&](const tactical::PlayerId owner, const sim::EntityId entity) {
                     if (owner == local) return true;
                     if (!live.is_ally_of_local(owner)) return false;
@@ -1831,8 +1918,12 @@ void BattleAudio::present_reached_audio(const LiveSessionView& live, const LiveS
                     return type != types_.end() && type->second.community_property;
                 };
                 // SND-51: either local-owned side or allied community property; no fog/camera test.
-                if (involved(projectile.owner, projectile.shooter)
-                    || (target_owner != owners_.end() && involved(target_owner->second, projectile.target))) attack = true;
+                // Only the first involved shot changes this tick's music. Fire cues still run for every new shot.
+                if (!attack) {
+                    const auto target_owner = owners_.find(projectile.target);
+                    attack = involved(projectile.owner, projectile.shooter)
+                        || (target_owner != owners_.end() && involved(target_owner->second, projectile.target));
+                }
                 // BA-86: a Harmonic Bomb payload is not a weapon shot. Its own
                 // activation/target cues are delivered through the ability route.
                 // Other ability payloads keep their fire cue until sourced.
@@ -1841,20 +1932,21 @@ void BattleAudio::present_reached_audio(const LiveSessionView& live, const LiveS
                     [](const auto& entry, const std::uint64_t id) { return entry.id < id; });
                 if (spawn != spawns.end() && spawn->id == projectile.id
                     && spawn->kind == tactical::AbilityKind::harmonic_bomb) continue;
+                const auto* shooter = space::find_instance(*snapshot, projectile.shooter);
                 if (shooter == nullptr) continue;
                 // WSW-22/33: planetary wrappers have their own pulse receipts, even without a projectile.
                 if (shooter->planetary_weapon) continue;
-                const auto type = types_.find(shooter->type_id);
-                if (type == types_.end()) continue;
-                const auto fire = type->second.fire.find(projectile.weapon);
-                if (fire == type->second.fire.end()) continue;
+                const auto* type = type_of(shooter->type_id);
+                if (type == nullptr) continue;
+                const auto fire = type->fire.find(projectile.weapon);
+                if (fire == type->fire.end()) continue;
                 const bool hidden = !std::binary_search(visible.begin(), visible.end(), projectile.shooter);
                 play(fire->second, vec(projectile.position), hidden, "fire");
             }
             // Projectiles leave the snapshots when they land; IDs below the oldest in flight are done.
             if (!snapshot->projectiles().empty()) {
                 const std::uint64_t oldest = snapshot->projectiles().front().id;
-                projectiles_seen_.erase(projectiles_seen_.begin(), projectiles_seen_.lower_bound(oldest));
+                projectiles_seen_.retire_before(oldest);
             }
             lap(audio_trace::Lap::t_proj);
         }

@@ -164,6 +164,11 @@ int main() {
     test_empty_table();
     test_staged_flight_rollback();
     test_attract_pool_return();
+    test_lost_target_order_ends();
+    test_lost_target_flights_repeat();
+    test_lost_target_seen_again();
+    test_lost_target_in_combat();
+    test_own_target_lost_from_sight();
     if (failures != 0) {
         std::cerr << failures << " fighter contract failure(s)\n";
         return 1;

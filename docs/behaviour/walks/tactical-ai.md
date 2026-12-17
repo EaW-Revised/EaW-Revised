@@ -230,7 +230,8 @@
      or its type sets `Keep_Moving_In_Battle`;
   3. the fog state (WTA-07).
 - **WTA-27** (debug build ETA-04) **Attack positioning** runs only for a unit in a formation that
-  has an attack target, and not for a team attacking a team. It runs every 150 frames; a
+  has an attack target, and not for a team attacking a team (both with the team behaviour; a lone
+  fighter-locomotor ship is not a team, WHE-SQ-02). It runs every 150 frames; a
   `Keep_Moving_In_Battle` type also runs it when its path ends within its stopping distance.
   - The attack distance is `Targeting_Max_Attack_Distance` (a team uses a random member's).
   - Each due check first clears the unit's "heading for its attack position" mark and picks the

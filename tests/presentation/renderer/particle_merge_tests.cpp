@@ -65,6 +65,42 @@ void packed_bytes_compare_exactly() {
     check(!same_bytes(nullptr, 4, current.data(), 4), "a missing buffer is never the same");
 }
 
+void merged_planes_compare_against_the_last_commit() {
+    MergedEmitterBytes bytes;
+    const std::array<std::uint8_t, 8> payload{1, 2, 3, 4, 5, 6, 7, 8};
+    const auto pack = [&](const std::size_t vertex_size, const std::size_t attribute_size) {
+        bytes.prepare(vertex_size, attribute_size);
+        std::memcpy(bytes.vertices(), payload.data(), vertex_size);
+        std::memcpy(bytes.attributes(), payload.data() + vertex_size, attribute_size);
+    };
+    pack(4, 4);
+    auto* const first = bytes.vertices();
+    check(!bytes.unchanged() && bytes.attributes() == first + 4, "the initial two planes are contiguous and dirty");
+    bytes.commit();
+    pack(4, 4);
+    auto* const second = bytes.vertices();
+    check(second != first && bytes.unchanged(), "a fresh pack compares both planes to the last commit");
+    bytes.vertices()[1] ^= 1;
+    check(!bytes.unchanged(), "a changed vertex dirties the group");
+    bytes.vertices()[1] ^= 1;
+    bytes.attributes()[3] ^= 1;
+    check(!bytes.unchanged(), "the final attribute byte participates in the comparison");
+    pack(4, 4);
+    check(bytes.vertices() == second && !bytes.unchanged(), "a repeated pack stays dirty even when it restores the bytes");
+    bytes.commit();
+    pack(4, 4);
+    check(bytes.vertices() == first && bytes.unchanged(), "a committed repack becomes the baseline and storage is reused");
+    bytes.commit();
+    pack(3, 5);
+    check(!bytes.unchanged(), "equal bytes with a different plane split are a changed layout");
+    bytes.commit();
+    pack(3, 4);
+    check(!bytes.unchanged(), "a shorter attribute plane changes the stream even with an identical prefix");
+    bytes.commit();
+    pack(3, 4);
+    check(bytes.unchanged(), "a smaller stable stream ignores any retained capacity");
+}
+
 void the_flag_turns_the_merge_off_only_with_off() {
     check(!merge_additive_from_argument("off"), "off turns the merge off");
     check(merge_additive_from_argument("on"), "on keeps the merge on");
@@ -78,6 +114,7 @@ int main() {
     streams_are_laid_end_to_end();
     index_bytes_pad_with_degenerate_slots();
     packed_bytes_compare_exactly();
+    merged_planes_compare_against_the_last_commit();
     the_flag_turns_the_merge_off_only_with_off();
     return EXIT_SUCCESS;
 }

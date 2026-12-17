@@ -8,11 +8,13 @@
 #include "eawr/sim/tactical/damage.hpp"
 #include "eawr/sim/tactical/pathfind.hpp"
 #include "eawr/units/content_selection.hpp"
+#include "eawr/units/placement_index.hpp"
 #include "eawr/units/script_type_names.hpp"
 #include "unit_tables_synthetic_fixtures.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -27,6 +29,40 @@
 
 namespace unit_tables_test_support {
 namespace {
+
+void check_placement_index(eawr::units::LoadInput input, const eawr::units::UnitTables& full) {
+    bool touched_models = false;
+    input.model = [&](std::string_view) -> const eawr::assets::Model* { touched_models = true; return nullptr; };
+    input.model_hint = [&](const std::string&) { touched_models = true; };
+    input.model_taken = input.model_hint;
+    input.model_skipped = input.model_hint;
+    const auto index = eawr::units::load_space_placement_index(input);
+    expect(index && !touched_models, "demo planning does not fetch models or issue prefetch hints");
+    if (!index) return;
+    const auto& planned = index.value();
+    expect(planned.units.size() == full.units.size() && planned.obstacles.size() == full.obstacles.size(),
+        "demo planning preserves default unit and obstacle membership");
+    expect(planned.projectiles.empty() && planned.priority_sets.empty(), "planning leaves profile work to the final pass");
+    for (const auto& unit : full.units) {
+        const auto* name = planned.find(unit.id);
+        expect(name && name->table_order == unit.table_order && name->hardpoints.empty(),
+            "mobile, squadron, production and script dependencies keep their table order without geometry");
+    }
+    const eawr::units::FootprintTypeSelection winners(planned);
+    for (const auto& obstacle : full.obstacles) {
+        const auto* entry = winners.find(obstacle.id);
+        expect(entry && entry->obstacle && entry->obstacle->space_layer == obstacle.space_layer
+            && entry->obstacle->footprint.space_obstacle == obstacle.footprint.space_obstacle
+            && entry->obstacle->footprint.hazard.impassable_asteroid == obstacle.footprint.hazard.impassable_asteroid,
+            "an authored map hazard stays an obstacle when planning the demo");
+    }
+    const std::atomic<bool> stop{true};
+    input.cancel = &stop;
+    expect(!eawr::units::load_space_placement_index(input), "cancelled discovery never exposes a partial index");
+    input.cancel = nullptr;
+    input.space_map = "data/art/maps/absent.ted";
+    expect(!eawr::units::load_space_placement_index(input), "an unreadable map does not produce a placement index");
+}
 
 void dummy_freestore_metadata() {
     for (const bool team_dummy : {false, true}) {
@@ -412,11 +448,11 @@ void class_agnostic_reveal_targeting_weapon_tables() {
     }
 }
 
-// WRB-01 (debug build: the redirect apply effect tests no object class): SpaceUnit and UniqueUnit carriers keep the
-// nested handler; the land hero and structure classes that author it in the stock data stay out of the space content.
+// WRB-01 (debug build: no object class is tested): a space object with its own body keeps the nested handler whatever
+// its element. The stock land heroes and structures that author it have no space body and stay out of the space content.
 void redirect_carrier_class_tables() {
     const std::array<std::pair<std::string_view, bool>, 4> carriers{{
-        {"SpaceUnit", true}, {"UniqueUnit", true}, {"HeroUnit", false}, {"SpecialStructure", false}}};
+        {"SpaceUnit", true}, {"UniqueUnit", true}, {"HeroUnit", true}, {"SpecialStructure", true}}};
     for (const auto& [xml_class, admitted] : carriers) {
         TempTree tree;
         auto xml = units_xml("3600", "Unit_Select_Test");
@@ -1070,6 +1106,16 @@ void synthetic_tables() {
         const auto loaded = eawr::units::load_unit_tables(input);
         expect(static_cast<bool>(loaded), "FD-10/WHZ-08: solid map props load through the obstacle path");
         if (loaded) {
+            check_placement_index(input, loaded.value());
+            const std::vector<std::string> covered{"Test_Frigate", "Test_Solid_Asteroid", "Test_Frigate"};
+            const std::vector<std::string> unknown{"Test_Frigate", "Unknown_Missing_Placement"};
+            const std::vector<std::string> squadron{"Test_Squadron"};
+            expect(eawr::units::default_map_roots_cover(*input.catalog, {})
+                && eawr::units::default_map_roots_cover(*input.catalog, covered),
+                "empty maps and damageable hulls with hazard props can use the default tables");
+            expect(!eawr::units::default_map_roots_cover(*input.catalog, unknown)
+                && !eawr::units::default_map_roots_cover(*input.catalog, squadron),
+                "unresolved names and squadron validity still require discovery");
             std::vector<eawr::core::Diagnostic> diagnostics;
             const auto combat = eawr::units::combat_table(loaded.value(), eawr::units::ContentErrors::strict, &diagnostics);
             const auto solid_id = eawr::assets::object_type_crc("Test_Solid_Asteroid");
@@ -1225,6 +1271,26 @@ void synthetic_tables() {
                 && profile->meshes[0].source_hardpoint == 0,
                 "DG-41: the combat profile collides: a box for the projectile query and the attached mesh to hit");
         }
+        auto xml = units_xml("3600", "Unit_Select_Test");
+        xml.insert(xml.find("HP_Test_Laser,"), "HP_Test_Laser, ");
+        write_fixture(tree.root, xml);
+        std::string attachments(hardpoints_xml);
+        attachments.insert(attachments.find("<Attachment_Bone>hp_e_bone"),
+            "<Model_To_Attach>Test_Turret.alo</Model_To_Attach>");
+        write(tree.root / "XML" / "eawr_hardpoints.xml", attachments);
+        const auto repeated = load(tree.root, assets);
+        const auto* ship = repeated.tables ? repeated.tables->find("Test_Frigate") : nullptr;
+        expect(ship && ship->collision_meshes.size() == 3, "all repeated attachments are retained");
+        if (ship && ship->collision_meshes.size() == 3) {
+            const auto& meshes = ship->collision_meshes;
+            expect(meshes[0].hardpoint == 0 && meshes[1].hardpoint == 1 && meshes[2].hardpoint == 2
+                && meshes[0].triangles.shares_storage_with(meshes[1].triangles)
+                && meshes[0].triangles[0] != meshes[2].triangles[0],
+                "equal placements share triangles, distinct transforms and slot indices survive");
+            expect(loaded.tables && repeated.tables->unresolved == loaded.tables->unresolved
+                && repeated.tables->notes == loaded.tables->notes,
+                "a repeated hardpoint preserves ordered, deduplicated diagnostics");
+        }
     }
     // #5704 / FD-10: oversized named boxes must not drop a type during a lenient load,
     // including a box-only model with no collidable mesh.
@@ -1279,7 +1345,8 @@ void synthetic_tables() {
         const auto bound = eawr::units::durability_table(*loaded.tables, nullptr, &notes);
         expect(bound && bound.value().damage, "WCC-41: construction damage rules bind");
         if (!bound || !bound.value().damage) continue;
-        if (authored.empty() || authored == "invalid" || authored == "-1" || authored == "300") {
+        // #8608 / LSL-P1: text reads 0 like the original (no degradation); a negative or oversized value still degrades.
+        if (authored.empty() || authored == "-1" || authored == "300") {
             eawr::core::LoadNoteCollector collector;
             collector.merge(notes);
             const auto reported = collector.snapshot();
@@ -1295,8 +1362,8 @@ void synthetic_tables() {
         auto profile = *source;
         profile.max_shields = {};
         profile.destroyed_with_hardpoints = false;
-        const auto multiplier = Fixed::from_decimal(authored.empty() || authored == "invalid" ? "1"
-            : authored == "-1" ? "0" : authored == "300" ? "256" : authored).value();
+        const auto multiplier = Fixed::from_decimal(authored.empty() ? "1"
+            : authored == "invalid" || authored == "-1" ? "0" : authored == "300" ? "256" : authored).value();
         auto state = eawr::sim::tactical::full_durability(profile);
         eawr::sim::tactical::Hit hit;
         hit.amount = Fixed::from_raw(raw(10));
@@ -2179,8 +2246,10 @@ void synthetic_tables() {
         expect(loaded.tables.has_value(), "WST-09: optional detection constant fixture loads");
         if (!loaded.tables) continue;
         const bool valid = value.empty() || value == "2.25" || value == "0";
-        expect(has_row(loaded.tables->unresolved, "GameConstants", "Stealth_Detection_Time") == !valid,
-            "WST-09: invalid detection seconds are reported");
+        expect(!has_row(loaded.tables->unresolved, "GameConstants", "Stealth_Detection_Time"),
+            "WST-09 / #8608: a detection value is never refused");
+        expect(has_row(loaded.tables->notes, "GameConstants", "Stealth_Detection_Time") == !valid,
+            "WST-09: a detection value read other than as written (text, out of window) leaves a note");
         auto tables = *loaded.tables;
         auto& owner = tables.units.front();
         eawr::units::Ability cloak;
@@ -2197,8 +2266,10 @@ void synthetic_tables() {
         const auto bound = eawr::units::ability_table(tables);
         expect(static_cast<bool>(bound), "WST-09: detection constant binds through ability table");
         const auto* profile = bound ? bound.value().find(eawr::assets::object_type_crc(owner.id)) : nullptr;
-        expect(profile && profile->stealth_detection_frames == (value == "2.25" ? 67U : value == "0" ? 0U : 30U),
-            "WST-09: authored 2.25 seconds truncate to 67 frames; absent defaults to 30");
+        const std::uint32_t frames = value.empty() ? 30U : value == "2.25" ? 67U : value == "3601" ? 108000U : 0U;
+        expect(profile && profile->stealth_detection_frames == frames,
+            "WST-09: authored 2.25 seconds truncate to 67 frames; absent defaults to 30; text and negatives read 0, "
+            "a window overrun keeps 3600 s (LSL-P1)");
         if (value == "2.25") {
             auto absent = tables;
             std::erase_if(absent.constants.scalars, [](const auto& constant) { return constant.tag == "Stealth_Detection_Time"; });
@@ -2706,6 +2777,69 @@ void synthetic_tables() {
         const auto* original = motion.value().squadrons.find_craft(eawr::assets::object_type_crc("Test_Fighter"));
         expect(craft && original && craft->thrust == original->thrust,
             "WMV-42: deceleration overrides do not replace craft flight thrust");
+    }
+    // FA-01: a craft type without Strafe_Distance makes attack runs from 300 units; an authored 0 stays 0.
+    for (const auto& [authored, expected] : {std::pair<std::optional<int>, int>{std::nullopt, 300},
+             std::pair<std::optional<int>, int>{0, 0}, std::pair<std::optional<int>, int>{450, 450}}) {
+        auto changed = tables;
+        for (auto& unit : changed.units) if (unit.id == "Test_Fighter") {
+            unit.strafe_distance.reset();
+            if (authored) unit.strafe_distance = Fixed::from_raw(raw(*authored));
+        }
+        const auto rebound = eawr::units::motion_table(changed);
+        const auto* craft = rebound ? rebound.value().squadrons.find_craft(eawr::assets::object_type_crc("Test_Fighter")) : nullptr;
+        expect(craft && craft->strafe_distance == Fixed::from_raw(raw(expected)),
+            "FA-01: Strafe_Distance " + (authored ? std::to_string(*authored) : std::string{"absent"}) + " binds as "
+                + std::to_string(expected));
+    }
+    {
+        // FA-01 to FA-03: a lone craft that omits the tag keeps making runs at a stationary target it starts on top of,
+        // its nose on the target for part of every pass, instead of circling it inside its own turning circle.
+        namespace tactical = eawr::sim::tactical;
+        auto changed = tables;
+        for (auto& unit : changed.units) if (unit.id == "Test_Fighter") {
+            unit.strafe_distance.reset();
+            unit.movement.max_speed = Fixed::from_decimal("5.5").value();
+            unit.movement.min_speed = Fixed::from_decimal("3.5").value();
+            unit.movement.max_rate_of_turn = Fixed::from_raw(raw(2));
+            unit.movement.max_lift = Fixed::from_decimal("4.5").value();
+            unit.movement.max_thrust = Fixed::from_decimal("0.2").value();
+            unit.movement.max_rate_of_roll = Fixed::from_raw(raw(4));
+            unit.movement.bank_turn_angle = Fixed::from_raw(raw(45));
+        }
+        const auto rebound = eawr::units::motion_table(changed);
+        const auto* craft = rebound ? rebound.value().squadrons.find_craft(eawr::assets::object_type_crc("Test_Fighter")) : nullptr;
+        expect(craft != nullptr, "FA-03: the lone craft binds its flight");
+        if (craft != nullptr) {
+            tactical::CraftView self{1, point(raw(60), raw(70), raw(40)), {}, craft};
+            self.state.velocity = {craft->max_speed, {}, {}};
+            const Fixed half_cone = Fixed::from_raw(raw(30));
+            int runs = 0;
+            int longest_wait = 0;
+            int wait = 0;
+            bool pointed = false;
+            for (int frame_number = 0; frame_number < 3000; ++frame_number) {
+                tactical::CraftFrame frame;
+                frame.self = &self; frame.leader = &self; frame.attacking = true; frame.teamless = true;
+                frame.target_position = point(0, 0, 0);
+                frame.target_radius = Fixed::from_raw(raw(100));
+                const auto step = tactical::step_craft(frame);
+                expect(static_cast<bool>(step), "FA-03: the attack run steps");
+                if (!step) break;
+                self.position = step.value().position;
+                self.state = step.value().state;
+                Fixed yaw, pitch;
+                const auto ahead = tactical::in_follow_cone(self, {}, yaw, pitch);
+                const bool points = ahead && yaw >= Fixed::from_raw(-half_cone.raw()) && yaw <= half_cone
+                    && pitch >= Fixed::from_raw(-half_cone.raw()) && pitch <= half_cone;
+                if (points && !pointed) ++runs;
+                pointed = points;
+                wait = points ? 0 : wait + 1;
+                longest_wait = std::max(longest_wait, wait);
+            }
+            expect(runs >= 5 && longest_wait < 600, "FA-03: a lone craft without Strafe_Distance keeps coming round: "
+                + std::to_string(runs) + " runs, longest wait " + std::to_string(longest_wait) + " frames");
+        }
     }
     for (const auto& [general, space, station_role] : {
             std::tuple{"DUMMY_STAR_BASE", "SPAWN_SQUADRON", true},
@@ -3558,6 +3692,7 @@ end
         input.script_named_types = scan;
         auto tables = eawr::units::load_unit_tables(input);
         expect(static_cast<bool>(tables), "SSU-09 fixture tables load");
+        if (tables) check_placement_index(input, tables.value());
         if (tables) result.tables = std::move(tables).value();
         return result;
     };

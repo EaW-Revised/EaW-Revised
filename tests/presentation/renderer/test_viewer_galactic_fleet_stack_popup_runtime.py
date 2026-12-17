@@ -301,8 +301,37 @@ func _process(delta):
                     self.assertGreater(height, 0, cell)
                     self.assertGreaterEqual(x, 0, cell)
                     self.assertGreaterEqual(y, 0, cell)
-                    self.assertLessEqual(x + width, 1280, cell)
+                    self.assertLessEqual(x + width, 1280.01, cell)  # float rounding of the centred cell (1280.005 seen at the right edge)
                     self.assertLessEqual(y + height, 720, cell)
+
+    def test_hero_tooltip_cells_carry_the_stealth_mark(self):
+        # GHUD-S102 / #10262: the hero tooltip's cells use the same button setup as the planet-view cells, so a hero that
+        # skips space combat carries i_icon_stealth.tga over its picture, centred on the cell; the others carry none.
+        seen = {}
+        for campaign in ("Sandbox_Equal_Footing_Rebel", "Sandbox_Equal_Footing_Empire"):
+            icons = [row for row in self.hover(None, None, campaign=campaign)["hud"]["status_icons"]
+                     if row["kind"] in ("effect_6", "effect_8", "effect_9") and row["visible"]
+                     and 0 <= row["rect"][0] and row["rect"][0] + row["rect"][2] <= 1280
+                     and 0 <= row["rect"][1] and row["rect"][1] + row["rect"][3] <= 720]
+            for icon in icons:
+                data = self.hover(None, f"planet_status_{icon['planet']}_{icon['kind'].split('_')[1]}", campaign=campaign)
+                tip = data["hero_tooltip"]
+                if not tip["visible"]:
+                    continue
+                seen[(campaign, icon["planet"], icon["kind"])] = [(cell["type"], cell["stealth"]) for cell in tip["cells"]]
+                for cell in tip["cells"]:
+                    x, y, width, height = cell["rect"]
+                    if not cell["stealth"]:
+                        self.assertIsNone(cell["mark_rect"], cell)
+                        continue
+                    mx, my, mw, mh = cell["mark_rect"]
+                    self.assertAlmostEqual(mx + mw / 2, x + width / 2, delta=1.0, msg=cell)
+                    self.assertAlmostEqual(my + mh / 2, y + height / 2, delta=1.0, msg=cell)
+                    self.assertAlmostEqual(mw, width, delta=0.5, msg=cell)  # same scale as the cell icon (art canvases differ in height)
+                    print("HERO STEALTH CELL", campaign, icon["planet"], icon["kind"], cell, self.last_native, flush=True)
+                    shutil.copyfile(self.last_native, self.last_native.with_name("hero-tooltip-stealth.png"))
+                    return
+        self.fail(f"no stealth hero tooltip cell found: {seen}")
 
 
 if __name__ == "__main__":

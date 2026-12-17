@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include "ui/movie_player.hpp"
 #include "tactical_hud.hpp"
 #include "tactical_texture_lookup.hpp"
@@ -133,6 +134,23 @@ struct HudButtonArt final {
     std::optional<Overlays> overlays;
 };
 
+// #9090: canvas-pixel discs (xy centre, z radius) set as meta on an ancestor cover the controls below it: the covered
+// part of a control takes no pointer, the part still drawn does.
+inline constexpr const char* occluder_discs_meta = "eawr_occluder_discs";
+
+[[nodiscard]] inline bool under_occluder(const Control& control, const Vector2& local) {
+    const StringName key(occluder_discs_meta);
+    for (const Node* node = control.get_parent(); node != nullptr; node = node->get_parent()) {
+        if (!node->has_meta(key)) continue;
+        const PackedVector4Array discs = node->get_meta(key);
+        const Vector2 point = control.get_global_transform().xform(local);
+        for (const Vector4& disc : discs)
+            if (point.distance_squared_to(Vector2(disc.x, disc.y)) < disc.z * disc.z) return true;
+        return false;
+    }
+    return false;
+}
+
 // The options button: the component's four state textures. P2-20a only counts
 // presses and runs its action, the in-game menu. The control spans the drawn art
 // quad, but only its component's mesh rect takes the pointer (hover and click),
@@ -253,6 +271,20 @@ public:
         connect("button_down", callable_mp(this, &EawrHudButton::refresh_special_overlay));
         connect("button_up", callable_mp(this, &EawrHudButton::refresh_special_overlay));
         refresh_special_overlay();
+    }
+    // #10333: a button whose art authors no state pictures (the planet finder copies the zoom button, which has none) still shows
+    // its state: the icon is tinted by the pointer over it, the press and the disabled look. Opt-in; a redraw follows each change.
+    void set_icon_feedback(const Color& hover, const Color& pressed, const Color& disabled) {
+        if (!icon_feedback_) connect("draw", callable_mp(this, &EawrHudButton::refresh_icon_feedback));
+        icon_feedback_ = std::array<Color, 3>{hover, pressed, disabled};
+        refresh_icon_feedback();
+    }
+    void refresh_icon_feedback() {
+        if (!icon_feedback_ || !order_icon_) return;
+        const auto& tint = *icon_feedback_;
+        const auto mode = get_draw_mode(); // a press in progress is a draw mode: is_pressed() is for toggles
+        const bool down = order_selected_ || is_pressed() || mode == DRAW_PRESSED || mode == DRAW_HOVER_PRESSED;
+        order_icon_->set_self_modulate(looks_disabled() ? tint[2] : down ? tint[1] : hovered() ? tint[0] : Color(1, 1, 1, 1));
     }
     void set_cooldown(double seconds) {
         if (!cooldown_label_) {
@@ -445,7 +477,7 @@ public:
     // The interactive rect in the button's local coordinates.
     void set_hit_rect(const Rect2& rect) { hit_rect_ = rect; }
     [[nodiscard]] const Rect2& hit_rect() const { return hit_rect_; }
-    bool _has_point(const Vector2& point) const override { return hit_rect_.has_point(point); }
+    bool _has_point(const Vector2& point) const override { return hit_rect_.has_point(point) && !under_occluder(*this, point); }
 
 protected:
     static void _bind_methods() {
@@ -512,6 +544,7 @@ private:
             : !looks_disabled() && hovered() ? special_hover_additive_ : Ref<CanvasItemMaterial>());
     }
     std::optional<float> special_overlay_scale_;
+    std::optional<std::array<Color, 3>> icon_feedback_;
     TextureRect* special_overlay_{};
     Label* cooldown_label_{};
     Ref<CanvasItemMaterial> special_additive_;

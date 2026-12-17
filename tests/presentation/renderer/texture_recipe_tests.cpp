@@ -22,6 +22,25 @@ int main() {
         if (!available) return std::nullopt;
         return disk;
     };
+    {
+        auto cached = std::make_shared<const assets::Texture>(original);
+        std::weak_ptr<const assets::Texture> pixels = cached;
+        TextureRecipe shared(*cached, load, texture_item(*cached), cached);
+        check(shared.retained() == cached.get(), "an immutable cache upload must reuse its exact owner");
+        TextureRecipe other(original, {}, texture_item(original), cached);
+        check(other.retained() != cached.get() && other.retained() != &original,
+            "a different owner must leave value uploads with a private snapshot");
+        cached.reset();
+        auto job = shared.snapshot_or_copy(original);
+        check(!pixels.expired() && job.get() == shared.retained(), "eviction must leave the identity input alive");
+        shared.uploaded();
+        check(!shared.retained() && !pixels.expired(), "verification must drop only the recipe's reference");
+        job.reset();
+        check(pixels.expired(), "the last finished job must release the pixels");
+        auto reload = shared.read();
+        check(reload && reload->mips.front().bytes == original.mips.front().bytes, "released pixels must still restore");
+        reads = 0;
+    }
     TextureRecipe recipe(original, load, texture_item(original));
     check(recipe.retained() && reads == 0, "before successful upload the original snapshot must remain");
     recipe.uploaded();

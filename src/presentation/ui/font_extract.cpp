@@ -304,7 +304,11 @@ bool publish(const fs::path& target, const std::string_view data) {
         fs::rename(temporary, target, error);
         if (!error) return true;
         std::string existing;
-        if (read_file(target, existing) && existing == data) break;
+        if (read_file(target, existing) && existing == data) {
+            // Seen once is enough: reading it again can fail while another instance is replacing the target.
+            fs::remove(temporary, error);
+            return true;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
     std::string existing;

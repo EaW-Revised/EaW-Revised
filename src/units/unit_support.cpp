@@ -123,15 +123,6 @@ namespace {
     return std::nullopt;
 }
 
-[[nodiscard]] const data::XmlNode* last_child(const data::XmlNode& node, const std::string_view name) {
-    const data::XmlNode* result = nullptr;
-    for (const auto& child : node.children) {
-        if (iequals(child.name, name)) result = &child;
-    }
-    data::tag_trace::used(result);
-    return result;
-}
-
 [[nodiscard]] std::vector<std::string> child_tokens(const data::XmlNode& node, const std::string_view name) {
     std::vector<std::string> result;
     for (const auto& child : node.children) {
@@ -243,13 +234,92 @@ constexpr std::string_view land_garrison_scalars[] = {"Garrisoned_Max_Attack_Dis
 // leaves the spacing as it is.
 constexpr std::string_view land_ability_scalars[] = {"Force_Ability_Disable_Time", "Spread_Out_Spacing_Coefficient"};
 
-// The scalar constants FoC's database map reads as integers (engine-tags game-constants rows typed signed or
-// unsigned integer): the C `atoi` of the text with no range or sign check (#4992).
-constexpr std::string_view integer_constants[] = {
-    "SpacePathfindMaxExpansions", "SpacePathingTries", "SpaceObjectTrackingInterval", "SpaceObjectTrackingTreeCount",
-    "MovementReevaluationFrameCount", "MaxWaypointsPerPath", "MP_Default_Credits", "MP_Default_Start_Tech_Level",
-    "MP_Default_Max_Tech_Level", "SpacePathfindFrameDelayDelta",
+// #8608 P3: how FoC's database map reads each GameConstants scalar, by the engine tag table's value type
+// (docs/tag-coverage/engine-tags.json, table kind game-constants). A tag not listed is a float, the common
+// type; tests/ci/test_game_constant_kinds.py checks this table against the engine table.
+enum class ConstantKind : std::uint8_t { real, integer, boolean, list };
+struct ConstantKindRow { std::string_view tag; ConstantKind kind; };
+constexpr ConstantKindRow constant_kinds[] = {
+    {"Diminishing_Firepower", ConstantKind::list},
+    {"Auto_Rotate_For_Space_Targeting", ConstantKind::boolean},
+    {"Space_Station_Destruction_Forces_Retreat", ConstantKind::boolean},
+    {"SpacePathfindMaxExpansions", ConstantKind::integer}, {"SpacePathingTries", ConstantKind::integer},
+    {"SpaceObjectTrackingInterval", ConstantKind::integer}, {"SpaceObjectTrackingTreeCount", ConstantKind::integer},
+    {"MovementReevaluationFrameCount", ConstantKind::integer}, {"MaxWaypointsPerPath", ConstantKind::integer},
+    {"MP_Default_Credits", ConstantKind::integer}, {"MP_Default_Start_Tech_Level", ConstantKind::integer},
+    {"MP_Default_Max_Tech_Level", ConstantKind::integer}, {"Max_Build_Queue", ConstantKind::integer},
+    {"SpacePathfindFrameDelayDelta", ConstantKind::integer},
 };
+
+[[nodiscard]] ConstantKind constant_kind(const std::string_view tag) {
+    for (const auto& row : constant_kinds) {
+        if (iequals(row.tag, tag)) return row.kind;
+    }
+    return ConstantKind::real;
+}
+
+// AU-80/81 for a GameConstants scalar: the last occurrence that is not an empty or `TBD` placeholder; a tag authored
+// only as placeholders leaves `placeholder_only` set and no node (the built-in default stays).
+[[nodiscard]] const data::XmlNode* constant_node(const data::XmlNode& root, const std::string_view name,
+                                                 bool& placeholder_only) {
+    const data::XmlNode* result = nullptr;
+    placeholder_only = false;
+    for (const auto& child : root.children) {
+        if (!iequals(child.name, name)) continue;
+        if (data::retail::is_placeholder(child.raw_text)) placeholder_only = true;
+        else result = &child;
+    }
+    placeholder_only = placeholder_only && result == nullptr;
+    data::tag_trace::used(result);
+    return result;
+}
+
+// One authored scalar read as FoC reads its type: a float takes the leading number (text reads 0, a huge value
+// saturates, LSL-P1), an integer the C integer parse (LSL-P2, #4992), a boolean the first-letter rule (AU-82).
+// A value read other than as written leaves a note, never an unresolved row. A list keeps only its text.
+[[nodiscard]] std::optional<Fixed> read_constant(const std::string_view tag, const std::string_view text,
+                                                 const ConstantKind kind, Report& report) {
+    switch (kind) {
+    case ConstantKind::boolean: {
+        const auto flag = data::retail::boolean(text);
+        return flag ? std::optional<Fixed>{Fixed::from_raw(*flag ? Fixed::scale : 0)} : std::nullopt;
+    }
+    case ConstantKind::integer: {
+        const auto integer = data::retail::integer_value(text);
+        if (!integer) return std::nullopt;
+        if (!integer->exact) report.note("GameConstants", std::string(tag), std::string(text),
+            "LSL-P2: read as the retail integer parse does (text becomes zero; overflow saturates)");
+        return Fixed::from_raw(static_cast<std::int64_t>(integer->value) * Fixed::scale);
+    }
+    case ConstantKind::list:
+        return std::nullopt;
+    case ConstantKind::real:
+        break;
+    }
+    auto value = data::retail::float_value(text);
+    if (value && !value->exact && text.size() > 1 && (text.back() == 'f' || text.back() == 'F')) {
+        // One C float suffix (`0.5f`) is ordinary authoring, not trailing text.
+        if (const auto bare = data::retail::float_value(text.substr(0, text.size() - 1)); bare && bare->exact) value = bare;
+    }
+    if (!value) return std::nullopt;
+    if (!value->exact) report.note("GameConstants", std::string(tag), std::string(text), "LSL-P1: read as the retail float parse does");
+    return value->value;
+}
+
+// An optional scalar the land and space tables read only when authored: nothing for an absent or placeholder-only
+// tag (a placeholder leaves a note); otherwise the constant read per its registry type.
+[[nodiscard]] std::optional<NamedConstant> optional_constant(const data::XmlNode& root, const std::string_view tag,
+                                                             Report& report) {
+    bool placeholder_only = false;
+    const auto* node = constant_node(root, tag, placeholder_only);
+    if (node == nullptr) {
+        if (placeholder_only) report.note("GameConstants", std::string(tag), {}, "AU-80: empty or TBD constant; the built-in default stays");
+        return std::nullopt;
+    }
+    NamedConstant constant{std::string(tag), std::nullopt, trim(node->raw_text)};
+    constant.value = read_constant(tag, constant.text, constant_kind(tag), report);
+    return constant;
+}
 
 constexpr std::string_view constants_path = "data/xml/gameconstants.xml";
 constexpr std::string_view priority_registry = "data/xml/targetingprioritysetfiles.xml";
@@ -395,13 +465,6 @@ std::optional<bool> boolean(const std::string_view text) {
     return data::retail::boolean(text); // AU-82
 }
 
-std::optional<bool> canonical_boolean(const std::string_view text) {
-    const std::string value = lower(trim(text));
-    if (value == "yes" || value == "true" || value == "1") return true;
-    if (value == "no" || value == "false" || value == "0") return false;
-    return std::nullopt;
-}
-
 std::string model_path(const std::string_view name) {
     std::string value = lower(trim(name));
     std::replace(value.begin(), value.end(), '\\', '/');
@@ -421,15 +484,81 @@ std::string Object::text(const std::string_view tag) {
     return node == nullptr ? std::string{} : trim(node->raw_text);
 }
 
+std::optional<Fixed> Object::absent_value(const std::string_view tag, Report& report, const bool required) const {
+    if (!required) return std::nullopt;
+    // AU-80/81: an authored empty or TBD value changes nothing, so the type default stays (no refusal row).
+    if (authored_placeholder(tag)) {
+        report.note(effective.object_id, std::string(tag), {},
+                    "AU-80: empty or TBD value; the earlier or default value stays");
+    } else {
+        report.missing(effective.object_id, std::string(tag), {}, "required tag is absent");
+    }
+    return std::nullopt;
+}
+
+std::optional<Fixed> Object::whole(const std::string_view tag, Report& report, const bool required) {
+    const auto* node = single(tag);
+    if (node == nullptr) return absent_value(tag, report, required);
+    // LSA-P1: an integer-typed tag keeps the whole part (`12.5` reads 12, text reads 0, overflow saturates).
+    const auto value = read_integer(node->raw_text, report, effective.object_id, tag);
+    if (!value) return std::nullopt;
+    return Fixed::from_raw(static_cast<std::int64_t>(*value) * Fixed::scale);
+}
+
+bool Object::authored_placeholder(const std::string_view tag) const {
+    for (const auto* layer : layers) {
+        if (layer == nullptr) continue;
+        for (const auto& child : layer->root.children) {
+            if (data::retail::object_tag_matches(child.name, tag) && child.children.empty()
+                && data::retail::is_placeholder(child.raw_text)) return true;
+        }
+    }
+    return false;
+}
+
 std::optional<Fixed> Object::fixed(const std::string_view tag, Report& report, const bool required) {
     const auto* node = single(tag);
-    if (node == nullptr) {
-        if (required) report.missing(effective.object_id, std::string(tag), {}, "required tag is absent");
-        return std::nullopt;
+    if (node == nullptr) return absent_value(tag, report, required);
+    return real(report, effective.object_id, tag, node->raw_text);
+}
+
+std::optional<Fixed> real(Report& report, const std::string_view owner, const std::string_view tag, const std::string_view raw) {
+    // LSL-P1 / AU-82: the leading number counts, text reads 0, a huge value saturates (never an unresolved row).
+    const std::string text = trim(raw);
+    auto value = data::retail::float_value(text);
+    if (value && !value->exact && text.size() > 1 && (text.back() == 'f' || text.back() == 'F')) {
+        // One C float suffix (`1.0f`) is ordinary authoring, not trailing text.
+        if (const auto bare = data::retail::float_value(std::string_view(text).substr(0, text.size() - 1));
+            bare && bare->exact) value = bare;
     }
-    auto value = number(node->raw_text);
-    if (!value) report.missing(effective.object_id, std::string(tag), trim(node->raw_text), "not a decimal in Q24 range");
-    return value;
+    if (!value) return std::nullopt; // an empty or TBD value changes nothing (AU-80/81)
+    if (!value->exact) report.note(std::string(owner), std::string(tag), text, "read as the retail float parse does (LSL-P1)");
+    return value->value;
+}
+
+Vec3 retail_vec3(Report& report, const std::string_view owner, const std::string_view tag, const std::string_view text) {
+    const auto entries = tokens(text);
+    Vec3 result{};
+    Fixed* const parts[3] = {&result.x, &result.y, &result.z};
+    for (std::size_t index = 0; index < 3 && index < entries.size(); ++index)
+        if (const auto value = real(report, owner, tag, entries[index])) *parts[index] = *value;
+    if (!entries.empty() && entries.size() != 3)
+        report.note(std::string(owner), std::string(tag), trim(text),
+                    "LSL-12: expected three entries; the first three are read and a missing one stays zero");
+    return result;
+}
+
+Fixed ability_distance(Report& report, const std::string_view owner, const std::string_view tag, const std::string_view text,
+                       const Fixed value, const bool positive) {
+    const auto edge = sim::tactical::max_combat_distance * Fixed::scale;
+    const auto low = positive ? std::int64_t{1} : std::int64_t{0};
+    if (value.raw() >= low && value.raw() <= edge) return value;
+    const auto effective = value.raw() < low ? low : edge;
+    report.note(std::string(owner), std::string(tag), trim(text),
+        std::string("the ability table holds a ") + (positive ? "positive radius" : "reach") + " up to " +
+            std::to_string(sim::tactical::max_combat_distance) + " units: kept at the nearest edge (" +
+            std::to_string(effective) + " raw) so the type still loads (LSL-P1)");
+    return Fixed::from_raw(effective);
 }
 
 std::optional<Fixed> Object::retail_float(const std::string_view tag, Report& report) {
@@ -681,19 +810,17 @@ Vec3 translation(const sim::math::Mat3x4& frame) noexcept {
     return Vec3{frame.rows[0][3], frame.rows[1][3], frame.rows[2][3]};
 }
 
-// WDP-01: where the wanted bones stand at each shown frame of a clip, in model space. A bone with a track takes the
-// track's sample (translation, rotation, scale) as its local frame, any other keeps its bind frame; frames compose root
+// WDP-01: where the wanted bones stand at each shown frame of a clip, in model space. A bone with a track (UA-14:
+// track i drives bone i + 1) takes the track's sample (translation, rotation, scale) as its local frame, any other keeps its bind frame; frames compose root
 // to bone in Q24 like the bind frames do. The binary32 samples go straight into the converter (the simulation boundary
-// rule). Empty where a track names the wrong bone, or a sample or composition is not representable.
+// rule). Empty where the clip does not fit the skeleton (UA-14), or a sample or composition is not representable.
 std::optional<std::vector<std::vector<Vec3>>> clip_pose_points(const assets::Model& model, const assets::Animation& clip,
     const std::vector<std::uint32_t>& wanted) {
     using sim::math::Mat3x4;
     const std::size_t count = model.bones.size();
+    if (!assets::clip_fits_skeleton(model, clip)) return std::nullopt;
     std::vector<const assets::AnimationTrack*> track_of_bone(count, nullptr);
-    for (const auto& track : clip.tracks) {
-        if (track.bone_index < count && track.bone_name == model.bones[track.bone_index].name)
-            track_of_bone[track.bone_index] = &track;
-    }
+    for (std::size_t index = 1; index < count; ++index) track_of_bone[index] = &clip.tracks[index - 1U];
     for (const auto bone : wanted) {
         if (bone >= count) return std::nullopt;
     }
@@ -865,9 +992,11 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
     data::tag_trace::document(root);
     const auto& constants_document = document.value().source; // the document names the file (no line)
     tables.constants_file = {constants_document.logical_path, constants_document.layer_id, 0};
-    if (const auto* node = last_child(root, "ShouldDisplayPredictionPaths")) {
-        const auto text = lower(trim(node->raw_text));
-        tables.constants.prediction_paths = text == "yes" || text == "true" || text == "1";
+    {
+        bool placeholder_only = false;
+        if (const auto* node = constant_node(root, "ShouldDisplayPredictionPaths", placeholder_only)) {
+            tables.constants.prediction_paths = data::retail::boolean(node->raw_text).value_or(false); // AU-82
+        }
     }
     for (const auto space_tag : combat_scalars) {
         if (space_tag == "Under_Construction_Damage_Multiplier"
@@ -880,57 +1009,52 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
             && tables.domain != sim::tactical::BattleDomain::space) continue;
         const auto tag = domain_variant(tables.domain, space_tag); // BF-2: land reads its own multipliers
         NamedConstant constant{std::string(tag), std::nullopt, {}};
-        const auto* node = last_child(root, tag);
+        bool placeholder_only = false;
+        const auto* node = constant_node(root, tag, placeholder_only);
         // WCC-41: the durability adapter reports an omitted construction scalar.
         if (tag == "Under_Construction_Damage_Multiplier" && node == nullptr) continue;
         if (tag == "Max_Build_Queue") {
             // PU-14 / AU-82: keep an omitted or placeholder default out of stock content identity.
-            if (node == nullptr || data::retail::is_placeholder(node->raw_text)) continue;
+            if (node == nullptr) continue;
             constant.text = trim(node->raw_text);
-            constant.value = Fixed::from_raw(static_cast<std::int64_t>(data::retail::integer_constant(constant.text)) * Fixed::scale);
+            constant.value = read_constant(tag, constant.text, ConstantKind::integer, report);
             tables.constants.scalars.push_back(std::move(constant));
             continue;
         }
         if (tag == "Stealth_Detection_Time") {
             // Keep an absent optional constant out of content identity (stock data authors none).
-            if (node == nullptr) continue;
-            constant.text = trim(node->raw_text);
-            constant.value = number(constant.text);
-            if (!constant.value || constant.value->raw() < 0
-                || constant.value->raw() > 3600 * Fixed::scale) {
-                report.missing("GameConstants", constant.tag, constant.text, "not a decimal in [0, 3600] seconds");
+            if (node == nullptr) {
+                if (placeholder_only) report.note("GameConstants", constant.tag, {}, "AU-80: empty or TBD constant; the built-in default stays");
                 continue;
+            }
+            constant.text = trim(node->raw_text);
+            constant.value = read_constant(tag, constant.text, ConstantKind::real, report);
+            // DEV-46: the debug build applies no range check; a value outside [0, 3600] s is kept to the supported window.
+            if (constant.value && (constant.value->raw() < 0 || constant.value->raw() > 3600 * Fixed::scale)) {
+                const auto clamped = std::clamp<std::int64_t>(constant.value->raw(), 0, 3600 * Fixed::scale);
+                report.note("GameConstants", constant.tag, constant.text,
+                            "outside [0, 3600] seconds: kept to the supported window");
+                constant.value = Fixed::from_raw(clamped);
             }
             tables.constants.scalars.push_back(std::move(constant));
             continue;
         }
-        if (node == nullptr && (tag == "MP_Default_Start_Tech_Level" || tag == "MP_Default_Max_Tech_Level"
+        const bool optional_tag = tag == "MP_Default_Start_Tech_Level" || tag == "MP_Default_Max_Tech_Level"
             || tag == "Credit_Cap_Per_Planet" || tag == "Space_Station_Destruction_Forces_Retreat"
             || tag == "SpaceIdleMovementSpeed" || tag == "SpacePathfindFrameDelayDelta"
-            || tag == "SpaceStaticObstacleAvoidanceBonusDistance")) continue; // WSQ-05: optional; the debug build's initializer is 1
+            || tag == "SpaceStaticObstacleAvoidanceBonusDistance"; // WSQ-05: the debug build's initializer is 1
+        if (node == nullptr && placeholder_only) {
+            // AU-80/81: an empty or TBD constant changes nothing, so the built-in default stays (a note, no refusal row).
+            report.note("GameConstants", constant.tag, {}, "AU-80: empty or TBD constant; the built-in default stays");
+            if (!optional_tag) tables.constants.scalars.push_back(std::move(constant));
+            continue;
+        }
+        if (node == nullptr && optional_tag) continue;
         if (node == nullptr) {
             report.missing("GameConstants", constant.tag, {}, "required constant is absent");
         } else {
             constant.text = trim(node->raw_text);
-            if (const auto flag = canonical_boolean(constant.text)) {
-                constant.value = Fixed::from_raw(*flag ? Fixed::scale : 0);
-            } else if (constant.text.find(',') != std::string::npos) {
-                // A list constant keeps only its text; each value must be a decimal.
-                const auto values = tokens(constant.text);
-                if (values.empty() || !std::all_of(values.begin(), values.end(),
-                        [](const std::string& value) { return number(value).has_value(); })) {
-                    report.missing("GameConstants", constant.tag, constant.text, "not a list of decimals");
-                }
-            } else if (std::find(std::begin(integer_constants), std::end(integer_constants), tag) != std::end(integer_constants)
-                       && !data::retail::is_placeholder(constant.text)) {
-                const auto integer = data::retail::integer_constant(constant.text);
-                constant.value = Fixed::from_raw(static_cast<std::int64_t>(integer) * Fixed::scale);
-            } else {
-                constant.value = number(constant.text);
-            }
-            if (!constant.value && constant.text.find(',') == std::string::npos) {
-                report.missing("GameConstants", constant.tag, constant.text, "not a decimal or boolean");
-            }
+            constant.value = read_constant(tag, constant.text, constant_kind(tag), report);
         }
         tables.constants.scalars.push_back(std::move(constant));
     }
@@ -939,50 +1063,34 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
         for (const auto tag : {"WalkAnimationCutoff", "MoveBlendTime", "CrouchMoveBlendTime",
                  "TeamMoveBlendTime", "TeamCrouchMoveBlendTime", "InfantryTurnBlendTime",
                  "IdleWalkBlendTime", "CrouchIdleWalkBlendTime"}) {
-            const auto* node = last_child(root, tag);
-            if (node == nullptr) continue;
-            NamedConstant constant{std::string(tag), std::nullopt, trim(node->raw_text)};
-            constant.value = number(constant.text);
-            if (!constant.value) {
-                report.missing("GameConstants", constant.tag, constant.text, "not a decimal");
-                continue;
-            }
-            tables.land_animation_constants.push_back(std::move(constant));
+            if (auto constant = optional_constant(root, tag, report)) tables.land_animation_constants.push_back(std::move(*constant));
         }
         for (const auto tag : land_formation_scalars) {
-            const auto* node = last_child(root, tag);
-            if (node == nullptr) continue;
-            NamedConstant constant{std::string(tag), std::nullopt, trim(node->raw_text)};
-            if (const auto flag = canonical_boolean(constant.text)) constant.value = Fixed::from_raw(*flag ? Fixed::scale : 0);
-            else constant.value = number(constant.text);
-            if (!constant.value) { report.missing("GameConstants", constant.tag, constant.text, "not a decimal or boolean"); continue; }
-            tables.constants.scalars.push_back(std::move(constant));
+            if (auto constant = optional_constant(root, tag, report)) tables.constants.scalars.push_back(std::move(*constant));
         }
         for (const auto tag : land_garrison_scalars) {
-            const auto* node = last_child(root, tag);
-            if (node == nullptr) continue;
-            NamedConstant constant{std::string(tag), std::nullopt, trim(node->raw_text)};
-            constant.value = number(constant.text);
-            if (!constant.value || constant.value->raw() < 0) {
-                report.missing("GameConstants", constant.tag, constant.text, "not a non-negative decimal");
-                continue;
-            }
-            tables.constants.scalars.push_back(std::move(constant));
+            // The debug build applies no sign check: a negative multiplier is kept as authored for the land consumer.
+            if (auto constant = optional_constant(root, tag, report)) tables.constants.scalars.push_back(std::move(*constant));
         }
         for (const auto tag : land_ability_scalars) {
-            const auto* node = last_child(root, tag);
-            if (node == nullptr) continue;
-            NamedConstant constant{std::string(tag), std::nullopt, trim(node->raw_text)};
-            constant.value = number(constant.text);
-            if (!constant.value) { report.missing("GameConstants", constant.tag, constant.text, "not a decimal"); continue; }
-            tables.constants.scalars.push_back(std::move(constant));
+            if (auto constant = optional_constant(root, tag, report)) tables.constants.scalars.push_back(std::move(*constant));
         }
     }
     // #9052: each read scalar's authored node, for the motion notes (diagnostic provenance only).
-    for (const auto& constant : tables.constants.scalars)
-        if (const auto* node = last_child(root, constant.tag))
+    for (const auto& constant : tables.constants.scalars) {
+        bool placeholder_only = false;
+        if (const auto* node = constant_node(root, constant.tag, placeholder_only))
             tables.constant_sources.push_back({constant.tag, authored_source(node->source)});
+    }
     std::set<std::pair<std::string, std::string>> present;
+    // A value token inside a row is not a whole-tag placeholder: `TBD` there is text and reads 0 (LSL-P1), with a note.
+    const auto row_value = [&](const std::string_view tag, const std::string_view token) {
+        if (data::retail::is_placeholder(token)) {
+            report.note("GameConstants", std::string(tag), std::string(token), "LSL-P1: a placeholder token inside a row reads 0");
+            return Fixed{};
+        }
+        return read_constant(tag, token, ConstantKind::real, report).value_or(Fixed{});
+    };
     for (const auto& child : root.children) {
         // WGCH-65: preserve category mappings separately for each tactical mode.
         if (tables.campaign_scene && (iequals(child.name, "Default_Bounty_By_Category_SP") || iequals(child.name, "Default_Bounty_By_Category_MP"))) {
@@ -990,11 +1098,11 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
             const auto row = tokens(child.raw_text);
             if (row.size() != 2) { report.missing("GameConstants", child.name, child.raw_text, "expected category and value"); continue; }
             const auto category = enum_value(tables.categories, row[0]);
-            const auto value = number(row[1]);
-            if (!category || !value) { report.missing("GameConstants", child.name, child.raw_text, "invalid category or decimal"); continue; }
+            const auto value = row_value(child.name, row[1]);
+            if (!category) { report.missing("GameConstants", child.name, child.raw_text, "unknown category"); continue; }
             auto& list = iequals(child.name, "Default_Bounty_By_Category_MP") ? tables.constants.bounty_mp : tables.constants.bounty_sp;
             const auto prior = std::find_if(list.begin(), list.end(), [&](const auto& entry) { return entry.category == *category; });
-            if (prior == list.end()) list.push_back({*category, *value}); else prior->value = *value;
+            if (prior == list.end()) list.push_back({*category, value}); else prior->value = value;
             continue;
         }
         if (!iequals(child.name, "Damage_To_Armor_Mod")) continue;
@@ -1004,16 +1112,12 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
         const auto damage = lower(row[0]);
         const auto armor = lower(row[1]);
         if (!damage_types.contains(damage) || !armor_types.contains(armor)) continue;
-        const auto value = number(row[2]);
-        if (!value) {
-            report.missing("GameConstants", "Damage_To_Armor_Mod", row[0] + ", " + row[1], "multiplier is not a decimal");
-            continue;
-        }
+        const auto value = row_value("Damage_To_Armor_Mod", row[2]);
         if (!present.insert({damage, armor}).second) {
             report.note("GameConstants", "Damage_To_Armor_Mod", row[0] + ", " + row[1],
                         "row authored again; both rows are kept in file order");
         }
-        tables.constants.damage_to_armor.push_back({row[0], row[1], *value});
+        tables.constants.damage_to_armor.push_back({row[0], row[1], value});
     }
     for (const auto& damage : damage_types) {
         for (const auto& armor : armor_types) {

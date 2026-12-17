@@ -38,6 +38,19 @@ EXCLUDED = {
         "controller_seat": "serialized and validated by the tagged controller tail in session_state.cpp save_checkpoint_state/load_checkpoint_state; disabled policy requires the default value",
         "garrison_unit": "setup-only birth mark of an initial escort object (WU-37); the live mark is the session's garrison state block, so the checkpoint restores it there",
     },
+    "eawr::sim::tactical::LandMovingMember": {
+        "research_maximum": (
+            "restore_land derives profile.maximum_speed * (1 + the member's saved upgrade_bonuses[5]) "
+            "before LandMovement::from_checkpoint checks velocity. Zero bonus leaves the override unset."
+        ),
+    },
+    "eawr::sim::tactical::LandMovingSquad": {
+        "research_maximum": (
+            "Before LandMovement::from_checkpoint, restore_land scales formation maximum_speed by "
+            "1 + the root's saved upgrade_bonuses[5]. Zero bonus leaves it unset. Direct wrappers copy "
+            "the member override and generic teams leave it unset."
+        ),
+    },
     "eawr::units::LandCompanyMember": {
         "stay_in_transport": "immutable unit-table creation admission; transport members are refused before runtime land state exists",
     },
@@ -84,6 +97,7 @@ OWNER_EXCLUSIONS = {
         "admitted History service owner rebound by the scripted adapter": "history_service_deferred",
         "unhealthy or in-flight state cannot reach a save barrier": "failed native_applying",
         "transient nested surface-launch admission guard, active only while native_applying forbids saves": "launch_leg",
+        "set only around one world launch or fleet admission inside the ordered script commit; false at every save barrier (WST-98)": "hold_script_delivery",
         "system pause hold derived from conflict, summary and child ownership and rebound on load": "system_hold",
         "applied native journal history is carried by the recording section; the owner keeps only its length (#4058)": "native_effects",
         "prebattle autosave admission window derived by the conflict owner each step, never saved (#2524)": "prebattle_autosave_window",
@@ -96,7 +110,8 @@ OWNER_EXCLUSIONS = {
         "immutable content lookup tables rebound on load": "story_config story_destroy_noticed story_factions story_heroes story_market_items story_missions story_planets story_scripts story_types",
         "WAR-74 / WAR-08 content constants (AutoResolveVoteDefaultToTactical, AlwaysBypassAutoResolve) reapplied from the mounted data by install_live_conflict_adapters on every start and restore, never saved (#9083)": "vote_default_tactical bypass_auto_resolve",
         "transient story-script failure set: filled by a tick's story service with the plots whose script had a thread fail, consumed and cleared by that tick's control-lock release, never saved": "failed_story_plots",
-        "transient outcome and publication history": "latest_auto_outcome latest_context latest_result outcome_history outcome_record_index entry_notes return_notes entry_infos hero_notes entry_fallback story_notes story_notices story_reported story_locks story_triggers story_presentation gui_click_tick gui_clicks_this_tick",
+        "a START_MOVIE end waiting inside one story reward drain, consumed or dropped before the drain returns, never saved (WST-73)": "pending_story_movie_end",
+        "transient outcome and publication history": "latest_auto_outcome latest_context latest_result outcome_history outcome_record_index entry_notes return_notes load_diagnostics entry_infos hero_notes entry_fallback story_notes story_notices story_reported story_locks story_triggers story_presentation gui_click_tick gui_clicks_this_tick",
         "liveness token whose weak_ptr appliers hold so they fail cleanly once the session is gone; process-local, never saved": "story_plot_alive",
         "host-side diagnostic oracle trace session id": "native_oracle_session",
         "LOAD_CAMPAIGN request and its refusal warnings (WST-95): host state for the next frame, never saved or hashed; a save refuses while the request is pending": "campaign_switch campaign_switch_fresh script_warnings",
@@ -107,6 +122,7 @@ OWNER_EXCLUSIONS = {
         "battle notices queued for the AI side; the service step drains them, so the inbox is empty at every save barrier": "battle_inbox",
         "the story battle child's plot runtime, rebuilt with the child (fresh or restored); its state is saved by the child's script engine": "child_story",
         "the conflict the viewer reported its zoom-in done for (ConflictZoomDone, a recorded command): not saved, a restored waiting conflict is zoomed and reported again (#9377)": "zoom_released",
+        "local presentation routing of a click's forced presses to the clicking seat, drained with the story rewards; a press still queued at a save barrier reaches every seat of the plot owner after a load, never saved or hashed (#10521)": "clicked_triggers",
     },
     "eawr::campaign::GameSession::Impl::TimelinePublication": {
         "process-local publication slots rebuilt from saved timelines": "child_slot historical_slot",

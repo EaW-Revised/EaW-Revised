@@ -1450,7 +1450,8 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
         return none();
     });
     if (auto added = authoritative::register_shared_global_values(scripts, [host](const std::string& name) {
-            return host->engine ? host->engine->global_value(name) : std::nullopt;
+            if (host->engine) return host->engine->global_value(name);
+            return host->world_reads ? host->world_reads->global_value(name) : std::nullopt; // GOL-22
         }); !added) errors.push_back(added.error());
 }
 

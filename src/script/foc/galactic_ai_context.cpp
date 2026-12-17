@@ -14,11 +14,13 @@ std::optional<Real> GalacticWorld::script_lookup(tactical::PlayerId owner, std::
     const Lookup& wanted, const std::vector<Binding>& bindings) const {
     const auto reads = sequential_reads();
     if (wanted.tokens.size() < 2 || !bound().snapshot_ || !player(owner) || !refresh_economy_runtime()) return {};
-    // Owner-change and conflict stamps, story flags, hints and markup are written into a campaign's own store as it plays.
+    // Owner-change and conflict stamps, story flags and markup values are written into a campaign's own store as it plays.
     // A store bound only for scripts holds none of them, so these stay unavailable rather than reading as "never happened".
     const auto& head = wanted.tokens[1];
-    if (head == "TIMESINCESPACECONFLICT" || head == "TIMESINCECONVERSION" || head == "STORYTRIGGER"
-        || head == "HINTS" || head == "MARKUP") return {};
+    if (head == "TIMESINCESPACECONFLICT" || head == "TIMESINCEGROUNDCONFLICT" || head == "TIMESINCECONVERSION"
+        || head == "TIMESINCESPACEDEFENDER" || head == "TIMESINCESPACEATTACKER" || head == "TIMESINCEGROUNDDEFENDER"
+        || head == "TIMESINCEGROUNDATTACKER" || head == "STORYTRIGGER"
+        || head == "MARKUP") return {}; // Hints are authored markup (WGA-428) and every store of the campaign holds them.
     PlayerAi selected; selected.player = owner;
     const auto context = goal_context(selected, nullptr);
     auto& mine = shard(owner);

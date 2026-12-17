@@ -43,9 +43,9 @@ namespace skirmish_start_test_support {
 
 
 // The tick-zero state hash of the committed m2-start replay (FoC data, fixture seed 67).
-constexpr std::string_view m2_tick_zero_state = "609c4b1fe81fb26e586ae19949669aa68a9178b0c6317598fcee9b65b3712b69";
+constexpr std::string_view m2_tick_zero_state = "5819ef0fb0e55a34f26af28b742acea32a4fe446cd922134169ee8e579626cf8";
 // docs/unit-data.md: the FoC fleet's unit-table identity, the replay's content identity.
-constexpr std::string_view m2_content_identity = "18cbf09dd41eb1bef0cf275b7f180785e0ffaa11476802e5a83d8063d744d605";
+constexpr std::string_view m2_content_identity = "c00baa23d4fa3fdf1608915075b31136ed5fe1dc38f952de20b6922ce33d20b2";
 
 eawr::testing::Checker local_checker;
 int& failures = local_checker.failures;
@@ -344,11 +344,13 @@ int main(const int argc, char** argv) {
     setup_contract(fixtures);
     synthetic_start();
     synthetic_other_station_markers();
+    synthetic_no_station_markers();
     minimap_default_evidence();
     synthetic_special_sources();
     synthetic_tactical_super_weapon();
     synthetic_placed_start();
     synthetic_roster_gate();
+    synthetic_undefined_names();
     synthetic_lookup_only_types();
     synthetic_placement();
     synthetic_failures();

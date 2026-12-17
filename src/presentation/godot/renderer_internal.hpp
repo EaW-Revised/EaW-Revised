@@ -17,6 +17,7 @@
 #include "shader_adapter.hpp"
 #include "stored_output.hpp"
 #include "submission_plan.hpp"
+#include "instance_lookup.hpp"
 #include "upload_identity.hpp"
 #include "upload_identity_pool.hpp"
 #include "texture_budget.hpp"
@@ -317,8 +318,8 @@ public:
         std::shared_ptr<const SkinPosePalette<Transform3D>> prepared, std::uint64_t shared_idle_group) {
         if (!prepared) return failure(diagnostic_codes::invalid_skin_pose,
             "skin pose contains a non-finite palette matrix");
-        const auto resource = resources_.find(asset_id);
-        if (resource == resources_.end()) return failure(diagnostic_codes::missing_asset,
+        const auto* resource = skin_resource_lookup_.find(resources_, asset_id);
+        if (!resource) return failure(diagnostic_codes::missing_asset,
             "cannot bind a skin pose to missing renderer asset " + std::to_string(asset_id));
         if (!resource->second.skinned || prepared->palette.size() != resource->second.bone_count)
             return failure(diagnostic_codes::invalid_skin_pose,
@@ -466,10 +467,11 @@ public:
         const assets::Texture& texture,
         const MaterialDescription& description,
         const std::span<const GodotRenderer::BindingTexture> binding_textures = {},
-        ModelUpload retained_model = {});
+        ModelUpload retained_model = {}, const std::shared_ptr<const assets::Texture>& cached = {});
     [[nodiscard]] core::Result<void> upload_resource(sim::AssetId asset_id, const ModelView& model,
         const assets::Texture& texture, const MaterialDescription& description,
-        std::span<const GodotRenderer::BindingTexture> binding_textures, ModelUpload retained_model);
+        std::span<const GodotRenderer::BindingTexture> binding_textures, ModelUpload retained_model,
+        const std::shared_ptr<const assets::Texture>& cached = {});
     [[nodiscard]] bool batch_translated_asset(sim::AssetId asset) const;
     [[nodiscard]] bool translated_colorizes(sim::AssetId asset) const;
     struct TranslationState;
@@ -506,6 +508,7 @@ public:
         skin_work_ = {};
         skin_profile_ = enabled;
         skin_batch_active_ = true;
+        idle_misses_.clear();
         skin_batch_.clear();
         shared_idle_batch_.clear();
         shared_idle_plans_.clear();
@@ -513,6 +516,7 @@ public:
     [[nodiscard]] SkinPoseWork end_skin_batch() {
         skin_profile_ = false;
         skin_batch_active_ = false;
+        idle_misses_.clear();
         skin_batch_.clear();
         shared_idle_batch_.clear();
         shared_idle_plans_.clear();
@@ -703,7 +707,7 @@ private:
     // True when a piece of this resource draws without an engine skeleton: its whole model is rigid on one bone, so
     // the instance transform is object x palette[bone], rewritten when the object or that bone moves. Always on
     // (presentation only: the pixels are the skinned ones up to float rounding). Never billboards, translated programs
-    // that read skeleton data or reserved proxies, which keep theirs. Per-instance translated parameters are deliberately
+    // that read skeleton data or non-projectile proxy copies. Per-instance translated parameters are deliberately
     // not a gate: they are numeric shader uniforms (they never read the skeleton) and arrive after the instance is
     // bound, so a bind-time check could not cover them.
     [[nodiscard]] bool skeleton_free_piece(sim::AssetId asset, const Resource& resource) const;
@@ -780,7 +784,8 @@ private:
     [[nodiscard]] bool admit_resource(RenderingServer& rendering, sim::AssetId asset, Resource& resource);
     void evict_resource(RenderingServer& rendering, sim::AssetId asset, Resource& resource);
     void reconcile_residency(RenderingServer& rendering, std::span<const sim::RenderInstance> instances);
-    std::shared_ptr<detail::TextureRecipe> keep_texture(const assets::Texture& texture, const detail::GpuItem& item);
+    std::shared_ptr<detail::TextureRecipe> keep_texture(const assets::Texture& texture, const detail::GpuItem& item,
+        const std::shared_ptr<const assets::Texture>& cached);
 
     [[nodiscard]] static bool shared_name(const std::string& value) {
         return value.starts_with("shared:");
@@ -816,6 +821,9 @@ private:
     }
     bool external_upload_backpressure_{};
     std::map<sim::AssetId, Resource> resources_;
+    // Repeated bindings of the same skinned assets. Release invalidates the
+    // slot before removing its resource, including when its ID will be reused.
+    detail::InstanceLookup<decltype(resources_), 4096> skin_resource_lookup_;
     std::map<std::string, RID> shared_textures_;
     std::vector<detail::GpuItem> shared_gpu_items_;
     // Texture census only (switch on): owner class and name of each shared registration.
@@ -851,7 +859,10 @@ private:
     std::size_t shadow_receiving_{};
     std::size_t shadow_variant_failures_{};
     detail::ResourceLeaseLedger leases_;
-    std::unordered_map<sim::EntityId, Instance> instances_;
+    InstanceMap instances_;
+    detail::InstanceLookup<InstanceMap> instance_lookup_;
+    detail::IdleInstanceMisses<4096> idle_misses_;
+    detail::SubmissionPresence presence_;
     struct ProxyReservations {
         PayloadBudget fallback;
         PresentationBudget* budget{&fallback};
@@ -906,9 +917,10 @@ private:
     // #888: the submission state kept between frames. The order's resource
     // pointers stay valid while upload_generation_ is unchanged (every upload
     // and release of resources_ advances it).
-    detail::SubmissionOrder order_;
-    std::vector<Resource*> order_resources_;
+    detail::SubmissionOrder<Resource> order_;
     detail::SubmitWork work_;
+    bool measure_submit_{}, fine_submit_{};
+    GodotRenderer::SubmitTimings submit_timings_{};
     std::uint64_t upload_generation_{};
     std::uint64_t submit_serial_{};
     std::uint64_t billboard_generation_{};

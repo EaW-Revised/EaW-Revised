@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/platform/tactical_feed.hpp"
+#include "eawr/presentation/camera/script_scroll.hpp"
 #include "eawr/presentation/camera/arrival_camera.hpp"
 #include "eawr/presentation/camera/retreat_camera.hpp"
 #include "eawr/presentation/camera/story_cinematic.hpp"
@@ -23,9 +24,11 @@
 #include "battlecam_tec.hpp"
 #include "interface_switch.hpp"
 #include "land_battle_scene.hpp"
+#include "land_fog_grid.hpp"
 #include "land_overlay_view.hpp"
 #include "land_deploy_zone_view.hpp"
 #include "map_mode_assets.hpp"
+#include "minimap_squadrons.hpp"
 #include "options_screen.hpp"
 #include "load_job.hpp"
 #include "diag_hub_host.hpp"
@@ -81,16 +84,19 @@ struct MapMode::State final {
     std::optional<std::uint64_t> followed_projectile;
     std::unique_ptr<SpacePopulation> space_population;
     std::unique_ptr<LandBattleScene> land_population;
+    std::optional<LandFogGrid> land_fog;
     // Land movement debug overlay (F4; default off): order targets, paths, slot targets by squad state.
     std::unique_ptr<LandOverlayView> land_overlay;
     std::unique_ptr<LandDeployZoneView> land_deploy_zones; // #7190: the legal ground while a company is dragged
     std::vector<sim::RenderInstance> land_static_instances;
     std::vector<std::string> land_pose_trace;
+    std::vector<std::string> land_landing_trace;
+    std::optional<std::uint64_t> land_transport_last_submitted_tick;
     std::vector<std::string> land_pad_trace; // #7192: structure and capture-point owner/drawn rows
     std::uint64_t land_deploy_zone_frames{}; // #7190: frames a company drag drew the legal ground, and the most rings drawn
     std::size_t land_deploy_zone_rings{};
     std::vector<LandDeployZoneView::Ring> land_deploy_cache; // the rings of the drag in progress, rebuilt at its start and once a second
-    bool land_deploy_dragging{};
+    std::optional<sim::tactical::TypeId> land_preview_type;
     std::uint64_t land_deploy_cache_tick{};
     std::optional<std::uint64_t> land_trace_tick;
     std::optional<std::uint64_t> land_pad_trace_tick;
@@ -174,6 +180,7 @@ struct MapMode::State final {
     double effects_frame_ms{};
     double debris_frame_ms{};
     double hud_ms{};
+    double minimap_prepare_ms{}, minimap_sync_ms{};
     double audio_ms{};
     double fog_ms{};
     std::uint64_t perf_trace_tick{};  // the newest tick whose cost the perf trace wrote
@@ -353,6 +360,7 @@ struct MapMode::State final {
     void begin_battle();
     // #455: hands the live battle to the HUD's minimap (what the local player sees, the fog
     // revealers of the local team, the camera's outline). Called right after each live frame.
+    void prepare_minimap_squadrons();
     void sync_minimap();
     // #425, #454, #530: the command bar's card slots (the selection's unit cards, or the station's
     // build buttons while it is the production object, PU-60) and the ability bar.
@@ -496,6 +504,8 @@ struct MapMode::State final {
         bool environment_cinematic{};
     } story_cinematic;
     void apply_story_requests();
+    presentation::camera::ScriptScroll script_scroll; // OPC-20: the script scroll of the tactical camera
+    bool step_script_scroll();
     bool apply_story_pose();
     void end_story_cinematic();
     void update_tsw_cinematic();
@@ -536,6 +546,7 @@ struct MapMode::State final {
     std::optional<double> minimap_height;
     // The units that set minimap_height (type name, Z), for the report's "minimap_outline".
     std::vector<std::pair<std::string, double>> minimap_height_units;
+    MinimapSquadrons<sim::EntityId, sim::tactical::TypeId> minimap_squadrons;
     std::map<sim::tactical::TypeId, std::string> minimap_type_names;
     std::map<sim::tactical::TypeId, std::array<double, 3>> minimap_hazard_sizes;
     std::vector<presentation::ui::MinimapBackground> minimap_backgrounds;

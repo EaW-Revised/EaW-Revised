@@ -7,8 +7,11 @@
 #include "eawr/sim/tactical/pads.hpp"
 #include "eawr/sim/world.hpp"
 
+#include <algorithm>
 #include <array>
+#include <limits>
 #include <map>
+#include <optional>
 #include <variant>
 #include <vector>
 
@@ -104,8 +107,14 @@ struct LandAbilityMotion {
     friend bool operator==(const LandAbilityMotion&, const LandAbilityMotion&) = default;
 };
 
-// LC-51 (#5894): a bought company on its way down. Its whole timeline derives from these two frames and the content
-// rules (waiting, landing clip, unload steps); the company's objects exist from `finalize_frame` on.
+// LR5-05..18 (#6219): where a landing transport is in its handler. Waiting is the hidden, damage-immune proxy before the delay and
+// the overlap gate pass; landing is the descent clip; unloading holds and creates one group per hold; departing is the takeoff.
+enum class LandLandingPhase : std::uint8_t { waiting = 0, landing = 1, unloading = 2, departing = 3 };
+
+// LC-51 (#5894), LR5-19 (#6219): a bought company's landing transport. The transport has no roster entry: it is damage-immune and
+// untargetable (LR5-05; an authored targetable variant is LR-TRANSPORT-TARGET, #9332), so its state is this record. `phase_frame` is the frame the current phase began (waiting: the creation
+// frame, the retained waiting start). The unload timer expires at `hold_until`. The `next_group` cursor counts successful
+// deployments. The `deployed` list holds the objects still locked pending completion, in ascending order.
 struct LandLanding {
     std::uint64_t sequence{};      // per-session landing number, strictly increasing
     PlayerId owner{};
@@ -113,11 +122,111 @@ struct LandLanding {
     math::Vec3 position{};         // the landing point, on the plane
     math::Fixed yaw{};             // degrees: the owner's reinforcement facing
     std::uint64_t created_frame{};
-    std::uint64_t finalize_frame{};
     std::uint64_t pool_token{};    // the pool entry the company was bought as
     SeatId seat{};                 // the issuing seat, preferred controller of the landed objects
     bool garrison{};               // LC-105 (G-14): a pending free-garrison entry was used; the landed objects join the free garrison
+    std::uint8_t phase{};          // LandLandingPhase
+    std::uint64_t phase_frame{};
+    std::uint64_t hold_until{};
+    std::uint32_t next_group{};
+    std::vector<EntityId> deployed;
+    [[nodiscard]] LandLandingPhase phase_of() const noexcept { return static_cast<LandLandingPhase>(phase); }
     friend bool operator==(const LandLanding&, const LandLanding&) = default;
+};
+
+// LR5-11/15: each call starts at the next authored entry. The range begins just past the consumed
+// prefix even if placement or casualties left gaps. An empty range means the next call finalizes the landing.
+struct LandUnloadRange { std::size_t begin, end; };
+
+[[nodiscard]] inline std::optional<LandUnloadRange> land_unload_range(const units::LandCompany& company,
+                                                                     std::uint32_t completed) noexcept {
+    const auto count = company.members.size();
+    if (count > std::numeric_limits<std::uint32_t>::max() || company.max_squad_size == 0U) return std::nullopt;
+    const std::size_t capacity = company.max_squad_size.value_or(static_cast<std::uint32_t>(count));
+    std::size_t begin = 0;
+    while (begin < count) {
+        const auto width = company.members[begin].create_team ? std::min(count - begin, capacity) : 1U;
+        if (completed == 0) return LandUnloadRange{begin, begin + width};
+        begin += width;
+        --completed;
+    }
+    if (completed != 0) return std::nullopt;
+    return LandUnloadRange{count, count};
+}
+
+// LR5-09/18: an animation clip's length in logical frames, ceil(frames x 30 / fps); 0 when the clip is absent (the phase is skipped).
+[[nodiscard]] inline std::uint32_t land_clip_frames(const std::uint32_t frames, const math::Fixed rate) noexcept {
+    if (frames == 0 || rate.raw() <= 0) return 0;
+    const std::int64_t clamped = std::min<std::uint32_t>(frames, 1U << 20);
+    const std::int64_t numerator = clamped * logical_frames_per_second * math::Fixed::scale;
+    const std::int64_t value = (numerator + rate.raw() - 1) / rate.raw();
+    return static_cast<std::uint32_t>(std::min<std::int64_t>(value, 1 << 24));
+}
+// The clip length of the phase that plays one: landing and departing; 0 for the others.
+[[nodiscard]] inline std::uint32_t land_phase_frames(const LandCompanyBinding& binding, const LandLandingPhase phase) noexcept {
+    const auto& data = binding.company.landing;
+    if (!data.present) return 0;
+    if (phase == LandLandingPhase::landing) return land_clip_frames(data.landing_clip_frames, data.landing_clip_fps);
+    if (phase == LandLandingPhase::departing) return land_clip_frames(data.takeoff_clip_frames, data.takeoff_clip_fps);
+    return 0;
+}
+
+// Derived, never archived. Movement advances before the roster changes. Until publication
+// (including a failed step), public queries still use the old live census.
+struct LandProductionIndex {
+    using Key = std::pair<PlayerId, TypeId>;
+    std::map<Key, std::int64_t> counts;
+    std::uint64_t change_tick{};
+    std::map<Key, std::int64_t> changes;
+
+    void remove(const Key key) {
+        if (--counts.at(key) == 0) counts.erase(key);
+    }
+    void change(const Key key, const bool add, const std::uint64_t tick) {
+        if (change_tick != tick) {
+            changes.clear();
+            change_tick = tick;
+        }
+        if (add) ++counts[key];
+        else remove(key);
+        auto& delta = changes[key];
+        delta += add ? 1 : -1;
+        if (delta == 0) changes.erase(key);
+    }
+    [[nodiscard]] std::uint64_t count(const Key key, const bool committed, const std::uint64_t completed) const {
+        const auto found = counts.find(key);
+        auto total = found == counts.end() ? 0 : found->second;
+        if (committed && completed < change_tick) {
+            const auto delta = changes.find(key);
+            if (delta != changes.end()) total -= delta->second;
+        }
+        return static_cast<std::uint64_t>(total);
+    }
+};
+
+// One correction per ownership slot, shared by live and resident pairs. Keep the
+// published value until the live census commits, even across a failed step.
+struct LandDirectCount {
+    std::uint64_t current{}, prior{}, publish_tick{};
+    void stage(const std::uint64_t completed) {
+        if (publish_tick <= completed) {
+            prior = current;
+            publish_tick = completed + 1;
+        }
+    }
+    [[nodiscard]] std::uint64_t count(bool committed, std::uint64_t completed) const {
+        return committed && completed < publish_tick ? prior : current;
+    }
+};
+
+// Keep the type/owner pair interface for movement and combat. Only a verified
+// command object carries a slot, so losing its last member can retire it once.
+struct LandObjectBinding {
+    TypeId first;
+    PlayerId second;
+    static constexpr auto no_slot = std::numeric_limits<std::size_t>::max();
+    std::size_t direct_slot{no_slot};
+    explicit LandObjectBinding(std::pair<TypeId, PlayerId> key) : first(key.first), second(key.second) {}
 };
 
 // Stable allocation: searches retain references to this occupancy and arena.
@@ -143,6 +252,31 @@ struct LandSession final {
     // Q1/Q2: retained shared target and next opportunity scan frame for each living squad.
     LandCombatState combat_state;
     std::map<EntityId, LandGarrisonEntry> garrison_entries; // ascending entrant id
+    // G-05, WPR-61..63: the rows removed from the live ownership census. Derived, never archived.
+    LandProductionIndex residents;
+    void change_resident(const UnitState& unit, const bool entering) {
+        residents.change({unit.owner, purchase_identity(unit)}, entering, movement.state().tick);
+    }
+    [[nodiscard]] std::uint64_t resident_count(const LandProductionIndex::Key key, const bool committed,
+        const std::uint64_t completed) const {
+        return residents.count(key, committed, completed);
+    }
+    // Pool debits publish with the ledger, before the live roster. If a step stops during
+    // economy, exclude only admissions whose debit is still absent from the public ledger.
+    LandProductionIndex transfers;
+    struct Admission { std::uint64_t pool_version{}, count{}; };
+    std::map<LandProductionIndex::Key, Admission> admissions;
+    [[nodiscard]] std::uint64_t transfer_count(const PlayerEconomy& account, const TypeId type,
+        const bool committed, const std::uint64_t completed) const {
+        const LandProductionIndex::Key key{account.player, type};
+        auto total = transfers.count(key, committed, completed);
+        if (committed && !admissions.empty()) {
+            const auto found = admissions.find(key);
+            if (found != admissions.end() && found->second.pool_version == account.pool_version)
+                total -= found->second.count;
+        }
+        return total;
+    }
     // WLAB-08 (#3238): the tick a Force-disabling carrier's scan last reached each unit that holds a Force-cancelled kind,
     // ascending unit id. Saved state (section 18). An entry older than the window is dropped when the scan runs, so the map
     // holds only units that are Force disabled now or were on the previous tick.
@@ -159,7 +293,16 @@ struct LandSession final {
         }
         return nullptr;
     }
-    std::map<EntityId, std::pair<TypeId, PlayerId>> bindings; // derived from setup expansion and dynamic_children, never archived
+    std::map<EntityId, LandObjectBinding> bindings; // derived, never archived
+    std::vector<LandDirectCount> direct_counts;
+    void lose_direct_wrapper(EntityId id, std::uint64_t completed) {
+        const auto found = bindings.find(id);
+        if (found == bindings.end() || found->second.direct_slot == LandObjectBinding::no_slot) return;
+        auto& total = direct_counts[found->second.direct_slot];
+        total.stage(completed);
+        --total.current;
+        found->second.direct_slot = LandObjectBinding::no_slot;
+    }
     std::map<EntityId, UnitState> static_roots; // setup poses, rederived on restore, plus the dynamic children
     // LE-OCCUPY: the pad bodies derived from the static roots and the content, refilled each tick; never archived.
     std::vector<LandPadBody> pad_scratch;
@@ -197,10 +340,24 @@ struct LandSession final {
 } // namespace eawr::sim::tactical::session_detail
 
 namespace eawr::sim::tactical::session_detail {
-// The routes the land step hands to the shared economy (same command path as space).
+// WBF-43/48: a local land quit needs a human lobby issuer and an opposing lobby player.
+[[nodiscard]] const Player* land_quit_enemy(const TacticalSetup& setup, const VictoryRules& victory,
+    const EconomyRules& economy, PlayerId issuer);
+
+// Object commands act on live identities, including members and static roots, without squad order expansion.
+[[nodiscard]] inline bool land_object_route(const CommandPayload& payload) {
+    return std::holds_alternative<DamagePayload>(payload) || std::holds_alternative<ScriptCaptureDisablePayload>(payload)
+        || std::holds_alternative<ScriptGarrisonSpawnPayload>(payload) || std::holds_alternative<ScriptChangeOwnerPayload>(payload);
+}
+
+// Orders processed together in the land economy phase, in command order.
 [[nodiscard]] inline bool land_economy_route(const CommandPayload& payload) {
+    if (const auto* cheat = std::get_if<BattleCheatPayload>(&payload))
+        return cheat->kind == BattleCheatKind::grant_credits || cheat->kind == BattleCheatKind::complete
+            || cheat->kind == BattleCheatKind::end_battle;
     return std::holds_alternative<BuyPayload>(payload) || std::holds_alternative<CancelPayload>(payload)
         || std::holds_alternative<PadBuildPayload>(payload) || std::holds_alternative<PadSellPayload>(payload)
-        || std::holds_alternative<ReinforcePayload>(payload);
+        || std::holds_alternative<ReinforcePayload>(payload) || std::holds_alternative<CreditGrantPayload>(payload)
+        || std::holds_alternative<ScriptCreateObjectPayload>(payload);
 }
 } // namespace eawr::sim::tactical::session_detail

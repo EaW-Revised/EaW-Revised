@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <memory>
+#include <optional>
 #include <span>
 #include <set>
 #include <utility>
@@ -67,11 +68,14 @@ struct ViewUnit {
     std::optional<math::Fixed> time_till_dead;
     sim::EntityId squadron{};            // a craft's team container
     std::vector<sim::EntityId> members;  // a container's live craft
+    // WHE-SQ-02: a team holds other objects; a lone flyer is its own flight group's only member, so it is not one.
+    [[nodiscard]] bool is_team() const { return container && std::find(members.begin(), members.end(), id) == members.end(); }
     std::optional<std::array<math::Vec3, 2>> proximity_bounds; // post-movement collection box in an object turn
     std::vector<tactical::AbilityStatus> abilities; // #76: the snapshot's (none on a container)
     tactical::TypeId purchase_type{}; // SAE-11/WHE-49: logical identity; combat still reads type
     std::uint64_t purchase_token{}; // SAE-11: distinguish concurrent arrivals of the same type
     std::optional<tactical::TacticalInstance::PlanetaryWeaponView> planetary_weapon;
+    bool order_locked{}; // an active ability holds the unit in place: it refuses script orders (TL-28)
     bool can_move{}; // completed SPACE formation eligibility, including active movement locks
     sim::EntityId script_object_id{}; // SSU-05: hidden object's physical allocation, separate from its Lua reference
     std::optional<TswView> tsw; // TSW-02: only on an object whose type has the tactical super weapon behaviour
@@ -99,6 +103,8 @@ struct WorldView {
     // The script references of units a direct creation made, ascending, with the unit's physical ID. Rebuilt with the
     // completed view: a creation lands in the ordered commit, not before.
     std::vector<std::pair<std::uint64_t, sim::EntityId>> script_references;
+    // The same pairs keyed by the physical ID, ascending: the reference a script knows a created unit by.
+    std::vector<std::pair<sim::EntityId, std::uint64_t>> physical_references;
     // BHR-01: the map's hint objects as hidden rows, ascending by ID inside the hint-object namespace. They are not in
     // `units` (no scan, selection or enemy query sees them); only a lookup by reference reaches them. Shared across
     // views, immutable.
@@ -129,6 +135,12 @@ struct WorldView {
             [](const ViewUnit& unit, sim::EntityId key) { return unit.id < key; });
         return physical != units.end() && physical->id == reference->second ? &*physical : nullptr;
     }
+    [[nodiscard]] std::optional<std::uint64_t> reference_of(sim::EntityId id) const {
+        const auto found = std::lower_bound(physical_references.begin(), physical_references.end(), id,
+            [](const auto& row, sim::EntityId key) { return row.first < key; });
+        if (found == physical_references.end() || found->first != id) return std::nullopt;
+        return found->second;
+    }
     [[nodiscard]] const ViewPlayer* player(tactical::PlayerId id) const {
         for (const ViewPlayer& entry : players) {
             if (entry.id == id) return &entry;
@@ -138,7 +150,9 @@ struct WorldView {
 };
 
 // WNO-11/13: forced object queries consume requester-specific raw fog, including AI.
-inline bool object_fogged(const WorldView& view, const ViewUnit& unit, tactical::PlayerId player) {
+// WNO-45: an object whose type fog never hides is never fogged.
+inline bool object_fogged(const WorldView& view, const ViewUnit& unit, tactical::PlayerId player, bool never_fogged) {
+    if (never_fogged) return false;
     const ViewPlayer* viewer = view.player(player);
     return viewer == nullptr || viewer->snapshot_index >= 64 ||
         (unit.visible_to & (std::uint64_t{1} << viewer->snapshot_index)) == 0;

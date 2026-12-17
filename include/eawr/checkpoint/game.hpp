@@ -28,6 +28,8 @@ namespace eawr::checkpoint {
 // Campaign owner format 8 (story intake, 2026-12-01): the story state saves its Lua edits, TRIGGER_AI flags, event counters and
 // speech queue as ordinary fields (no optional tails), and the owner scalars end with the pending story battle, the skipped
 // battle-end flag and the pending land mission (WST-50/114/123).
+// Campaign owner format 9 (WST-45): no new field. A plot's VICTORY and ENABLE_VICTORY act on the saved victory monitor; an older
+// save lost them when they fired, so its campaign could never end and is refused.
 // v49: agreed resume metadata, producer continuation and complete policy site archives.
 // v53: authored corruption-removal profiles, planet costs and live enabled/cancelled service state.
 // v54: ordered market-item ability identities.
@@ -40,7 +42,12 @@ namespace eawr::checkpoint {
 // v63: the seat-control section carries the child-battle readiness gate rows (#8449).
 // v64: each economic type stores its income block positions and further income blocks (WGEP-168).
 // v65: the AI perception component (version 5) stores each player's per-planet owner-change stamps (WGA-513).
-inline constexpr std::uint16_t galaxy_section_version = 65;
+// v66: each planet access row stores whether the story disabled invasion of the planet (WST-42).
+// v68: the income state stores the sources an ownership change withdrew (WGEP-10).
+// v69: a campaign squadron's further battle teams name their squadron (FL-23).
+// v70: each production player row stores the types a story disabled (WST-40 DISABLE_BUILDABLE).
+// v73: the AI perception component (version 6) stores ground-conflict stamps and each player's last defence and attack frames (WGA-517/518).
+inline constexpr std::uint16_t galaxy_section_version = 73;
 inline constexpr std::uint16_t mod_list_section_version = 1;
 
 // Transport starts a fresh epoch at completed_tick. Both cursors denote the first

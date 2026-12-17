@@ -1193,6 +1193,71 @@ void test_fires_forward() {
 // WWP-47/49/50 (#710): the unit's own weapon aims at the hardpoint attached to its attack target
 // (ordered, else the nearest standing one, G-W3), else a keyed draw over the target's Target_Bones,
 // else the height-adjusted centre; and it leaves its muzzle bones in turn.
+// DG-24: a type's fixed scatter radius (the Broadside's missiles) replaces the category rows, doubled in space.
+void test_fixed_scatter_radius() {
+    tactical::detail::CombatWorld world;
+    const std::vector<tactical::Player> owners{{1, 1, 1, tactical::player_flag_commandable},
+        {2, 2, 2, tactical::player_flag_commandable}};
+    const std::vector<tactical::SnapshotPlayer> relationships{{1, 1, false}, {2, 2, false}};
+    world.players = owners;
+    world.relationships = relationships;
+    world.seed = 10501;
+    tactical::CombatProfile shooter_profile;
+    auto weapon = ion();
+    weapon.hardpoint = tactical::object_weapon;
+    weapon.cone_width = weapon.cone_height = units(360);
+    weapon.has_fire_b = false;
+    weapon.fire_a = {};
+    weapon.pulse_count = 1;
+    weapon.shot.emplace();
+    weapon.shot->speed = units(10);
+    weapon.shot->max_travel = units(4000);
+    shooter_profile.weapons = {weapon};
+    tactical::CombatProfile target_profile;
+    tactical::CombatState state;
+    state.attack_target = 2;
+    state.direct = true;
+    state.weapons.resize(1);
+    tactical::detail::CombatUnit self;
+    self.id = 1;
+    self.owner = self.team = 1;
+    self.profile = &shooter_profile;
+    self.combat = &state;
+    self.transform = math::identity_matrix();
+    tactical::detail::CombatUnit target;
+    target.id = 2;
+    target.owner = target.team = 2;
+    target.visible_to = 1;
+    target.position = target.previous_position = at(600, 0);
+    target.transform = math::to_matrix(math::identity_quat(), target.position).value();
+    target.profile = &target_profile;
+    world.units = {self, target};
+    const auto shoot = [&](const std::uint64_t frame) -> std::optional<math::Vec3> {
+        state.weapons[0].countdown = 0;
+        state.weapons[0].pulses_left = 1;
+        world.frame = frame;
+        const auto step = tactical::detail::step_combat(world, world.units.front());
+        if (!step || step.value().events.empty()) return std::nullopt;
+        state = step.value().state;
+        return step.value().events.front().aim;
+    };
+    const auto exact = shoot(100);
+    expect(exact && *exact == at(600, 0), "DG-24: without a radius or a row the shot goes to the aim point");
+    shooter_profile.fire_inaccuracy_fixed_radius = units(120);
+    std::array<std::int64_t, 3> widest{};
+    for (std::uint64_t frame = 101; frame < 165; ++frame) {
+        const auto aim = shoot(frame);
+        expect(aim.has_value(), "DG-24: the scattered shot still fires");
+        if (!aim) continue;
+        const std::array<std::int64_t, 3> off{aim->x.raw() - units(600).raw(), aim->y.raw(), aim->z.raw()};
+        for (std::size_t axis = 0; axis < 3; ++axis) widest[axis] = std::max<std::int64_t>(widest[axis], std::llabs(off[axis]));
+    }
+    for (const auto value : widest) {
+        expect(value > units(120).raw() && value <= units(240).raw(),
+            "DG-24: the draw covers up to twice the authored radius on each of the three axes");
+    }
+}
+
 void test_unit_weapon_targeting_and_muzzles() {
     tactical::detail::CombatWorld world;
     const std::vector<tactical::Player> owners{{1, 1, 1, tactical::player_flag_commandable},

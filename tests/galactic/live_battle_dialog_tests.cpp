@@ -902,6 +902,28 @@ void uninvolved_conflict_lifecycle() {
     frame.pending_conflict.reset(); frame.auto_resolve_progress.reset(); frame.auto_resolve_outcome = outcome;
     expect(sample(2) == view::BattleDialogPhase::summary && changes == 3, "a party seat still gets one summary");
 }
+// WST-128: a linked battle that starts once loaded opens no battle-pending prompt, even for its own side; a link with the
+// battle-pending dialog (option 13, the seventh stored option) on still opens it.
+void linked_start_opens_no_prompt() {
+    auto session = checked(gc::GalacticSession::create(gc::synthetic_galaxy()));
+    eawr::platform::LiveGameFrame frame; frame.latest = session.snapshot();
+    auto pending = std::make_shared<cp::PendingConflictView>();
+    pending->conflict.id = 91; pending->conflict.planet = 2;
+    pending->conflict.defender = 2; pending->conflict.invader = 1;
+    pending->conflict.forces = {{40, 1000, 1, 10}, {41, 1001, 2, 11}};
+    pending->conflict.linked_mission_options = {1, 0, 0, 1, 0, 1, 0, 0};
+    pending->arbitration.route = cp::ConflictRoute::tactical;
+    frame.pending_conflict = pending;
+    view::LiveBattleDialogNames names;
+    names.planet = [](auto) { return std::string("Carida"); };
+    names.side = [](auto owner) { view::BattleDialogSide side; side.name = std::to_string(owner); return side; };
+    names.force = [](auto type) { return std::to_string(type); };
+    expect(view::live_battle_dialog_view(frame, {1}, 1, {}, names, true).phase == view::BattleDialogPhase::hidden,
+        "WST-128: a link that starts once loaded opens no battle-pending prompt");
+    pending->conflict.linked_mission_options[6] = 1;
+    expect(view::live_battle_dialog_view(frame, {1}, 1, {}, names, true).phase == view::BattleDialogPhase::choice,
+        "WST-128: a link with the battle-pending dialog on opens it");
+}
 }
 // #8353: the vote trace reports the prompt opening, each vote, the session's route and the close, once each.
 void vote_trace() {
@@ -1202,7 +1224,7 @@ void join_prompt_times_out() {
     expect(!waiting.join_closed && view::battle_prompt_notice_key(waiting).empty(), "join timeout: a waiting fighter's panel is unchanged");
 }
 int case_galactic_live_battle_dialog_tests() {
-    try { retained_results_drain(); joiner_reads_side_summary(); saved_auto_summary_roundtrip(); live_retained_results_drain(); campaign_seats(); bounty_mapping(); publication(); vote_trace(); prompt_refusals(); battle_roles_trace(); join_prompt_times_out(); uninvolved_conflict_lifecycle(); }
+    try { retained_results_drain(); joiner_reads_side_summary(); saved_auto_summary_roundtrip(); live_retained_results_drain(); campaign_seats(); bounty_mapping(); publication(); vote_trace(); prompt_refusals(); battle_roles_trace(); join_prompt_times_out(); uninvolved_conflict_lifecycle(); linked_start_opens_no_prompt(); }
     catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

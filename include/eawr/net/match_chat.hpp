@@ -80,6 +80,14 @@ public:
     void set_alliance(const ChatAllianceSource* allied) noexcept { allied_ = allied; }
     void set_roles(std::vector<ChatRole> roles) { roles_ = std::move(roles); }
 
+    // #10655: who orders the chat now: the match's host, and while that peer is gone or its link is not open, the lowest seat
+    // that can still reach the others. `departed` marks the seats that left. A peer that takes over numbers on from the last
+    // line it saw; the others take the new numbering from its first line, also when that is behind the old one.
+    void elect(const std::vector<bool>& departed);
+    [[nodiscard]] PeerIndex host() const noexcept { return host_; }
+    // The transport's diagnostic code of the last send that failed ("" before any).
+    [[nodiscard]] const std::string& last_send_error() const noexcept { return send_error_; }
+
     // Local send. Over-limit is dropped with the returned notice reason and never disconnects anyone.
     ChatPostResult post(std::string_view text, ChatChannel channel, std::uint64_t now_ms);
 
@@ -116,7 +124,7 @@ private:
     void remember(ChatMessage message);
 
     MessageTransport* transport_{};
-    PeerIndex self_{}, host_{};
+    PeerIndex self_{}, host_{}, home_{}; // host_: who orders now; home_: the match's host
     std::vector<ChatRole> roles_;
     const ChatAllianceSource* allied_{};
     std::deque<ChatMessage> log_;      // lines this peer saw; on the host also the retained history
@@ -124,6 +132,14 @@ private:
     std::uint64_t next_{1};            // guest: next sequence to accept
     std::uint64_t fetch_trigger_{};    // guest: highest live sequence that already caused a fetch
     std::uint64_t lost_{}, refused_{};
+    bool new_numbering_{}; // guest: the host changed and its first line has not arrived
+    std::string send_error_;
+    // #10655: peers notice a lost host at different moments. A guest keeps the lines it asked for until it sees them, and asks
+    // the next orderer again; a peer that is asked before it has taken over keeps the request until it does.
+    struct Request { PeerIndex sender{}; ChatChannel channel{}; std::string text; };
+    std::deque<Request> unconfirmed_, early_;
+    void confirm(const ChatMessage& message);
+    [[nodiscard]] core::Result<void> send_request(ChatChannel channel, std::string_view text);
     std::vector<std::deque<std::uint64_t>> times_, fetch_times_; // per peer, recent accepted times (ms)
 };
 

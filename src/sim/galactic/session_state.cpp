@@ -639,7 +639,7 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::Impl::make_snapshot(std
             bool complete = true;
             for (std::size_t i = 0; complete && i < fiscal.planets.size(); ++i) {
                 const auto& row = contributions.value()[i];
-                value.planets.push_back({fiscal.planets[i].planet, planet_base_credits(i), row.total, {}, {}, {}, {}});
+                value.planets.push_back({fiscal.planets[i].planet, planet_base_credits(i), row.total, {}, {}, {}, {}, {}});
                 value.planets.back().trade = fiscal.contributions ? std::optional(row.trade) : std::nullopt;
                 // WGSI-11: the view player's own siphon on this planet, by the same WGEP-12 rule the payment applies.
                 if (economy_corruption && i < economy_corruption->planets.size()) {
@@ -648,6 +648,17 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::Impl::make_snapshot(std
                         auto taken = corruption_fixture::income({siphoned.corruption, current_planets[i].owner, row.total,
                             siphoned.piracy, siphoned.siphon, clock.galactic_frame, economy_corruption->income_factors}, {}, false);
                         if (taken && taken.value().siphon_active) value.planets.back().siphoned = taken.value().siphon_accrual;
+                    }
+                }
+                // WGUI-192: the view player's corruption share of another owner's planet, by the payment's WGEP-13 rule.
+                if (economy_corruption && i < economy_corruption->planets.size() && current_planets[i].owner != player->player) {
+                    const auto seen = std::find_if(observer->players.begin(), observer->players.end(),
+                        [&](const auto& other) { return other.player == player->player; });
+                    if (seen != observer->players.end() && seen->benefits_from_corruption) {
+                        const corruption_fixture::IncomePlayer beneficiary{player->player, true, true};
+                        auto cut = corruption_fixture::income({economy_corruption->planets[i].corruption, current_planets[i].owner,
+                            row.total, {}, {}, clock.galactic_frame, economy_corruption->income_factors}, {&beneficiary, 1}, false);
+                        if (cut && cut.value().payments.front().raw() > 0) value.planets.back().corruption_cut = cut.value().payments.front();
                     }
                 }
                 if (!player->earns_planet_income || current_planets[i].owner != player->player) continue;
@@ -879,7 +890,7 @@ core::Result<GalacticSession> GalacticSession::create(const GalacticSetup& setup
         for (const auto& planet : setup.planets) access->planets.push_back({planet.id, false, {}});
         impl->planet_access = std::move(access);
     }
-    if (setup.income) impl->income = IncomeState{*setup.income, {}, 0, {}};
+    if (setup.income) impl->income = IncomeState{*setup.income, {}, 0, {}, {}};
     impl->economy_corruption = setup.economy_corruption;
     if (setup.ability_host) {
         impl->ability_host.emplace();
@@ -1029,6 +1040,12 @@ core::Result<GalacticSession> GalacticSession::create(const GalacticSetup& setup
         return world.set_story_ai_usage(actor, prevent ? std::optional<bool>(prevent == 2) : std::nullopt,
             prefer ? std::optional<bool>(prefer == 2) : std::nullopt);
     });
+    impl->native_replayers.emplace(NativeEffectKind::player_stance, [](GalacticSession& world, const NativeEffect& effect, const PartitionExecutor&) {
+        sim::detail::Reader in(effect.payload); PlayerId player{}, other{}; std::uint8_t stance{};
+        if (!in.read_u32(player) || !in.read_u32(other) || !in.read_u8(stance) || stance > 2 || in.remaining())
+            return fail<void>(diagnostic_codes::invalid_setup, "invalid player stance journal");
+        return world.set_player_stance(player, other, static_cast<GalacticSession::PlayerStance>(stance));
+    });
     impl->native_replayers.emplace(NativeEffectKind::object_despawn, [](GalacticSession& world, const NativeEffect& effect, const PartitionExecutor&) {
         sim::detail::Reader in(effect.payload); EntityId actor{};
         std::uint8_t flags{};
@@ -1108,14 +1125,15 @@ core::Result<GalacticSession> GalacticSession::create(const GalacticSetup& setup
     });
     impl->native_replayers.emplace(NativeEffectKind::production_lock, [](GalacticSession& world, const NativeEffect& effect, const PartitionExecutor&) {
         sim::detail::Reader in(effect.payload); ProductionLockWrite write; std::uint8_t check{}; std::int64_t previous{};
-        if (!in.read_u32(write.player) || !in.read_u64(write.unlock) || !in.read_u64(write.lock) || !in.read_u8(check) || check > 1
+        if (!in.read_u32(write.player) || !in.read_u64(write.unlock) || !in.read_u64(write.lock) || !in.read_u8(check) || check > 3
             || !in.read_i64(previous) || in.remaining() || !world.impl_->economy)
             return fail<void>(diagnostic_codes::invalid_setup, "invalid production lock journal");
         const auto& accounts = world.impl_->economy->players;
         const auto account = std::find_if(accounts.begin(), accounts.end(), [&](const auto& row) { return row.player == write.player; });
         if (account == accounts.end() || account->current_tech != previous)
             return fail<void>(diagnostic_codes::invalid_setup, "production lock reconstruction differs from retained account");
-        write.slicer_check = check != 0;
+        write.slicer_check = (check & 1U) != 0;
+        write.move_to_locked = (check & 2U) != 0;
         auto applied = world.apply_production_lock(write);
         return applied ? core::Result<void>::success() : core::Result<void>::failure(applied.error());
     });

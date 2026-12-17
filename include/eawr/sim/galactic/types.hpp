@@ -146,6 +146,7 @@ struct PlanetAccess {
     PlanetId planet{};
     bool restricted{};
     std::optional<bool> local_revealed;
+    bool invasion_disabled{}; // WST-42 ENABLE_INVASION: a human's own landing order on another player's planet is refused
     friend bool operator==(const PlanetAccess&, const PlanetAccess&) = default;
 };
 struct PlanetAccessState {
@@ -626,6 +627,9 @@ struct ProductionPlayer {
     // Census seam: supplied owned/history counts exclude this setup's queues.
     std::vector<ProductionCount> counts;
     std::vector<TypeId> locked, unlocked;
+    // WST-40 DISABLE_BUILDABLE: a list of its own. A listed type shows greyed for a human, the AI never picks it, and entries
+    // already queued run on; ENABLE_BUILDABLE takes it off again. A lock or unlock does not touch it.
+    std::vector<TypeId> disabled;
     friend bool operator==(const ProductionPlayer&, const ProductionPlayer&) = default;
 };
 // WGEP-24/38: explicit owning-service declarations, not inferred from diplomacy
@@ -949,11 +953,19 @@ struct IncomeBlocker {
     std::uint64_t first_expired_frame{}; // first GC frame at which it no longer holds
     friend bool operator==(const IncomeBlocker&, const IncomeBlocker&) = default;
 };
+// WGEP-10: an income source starts on whatever planet its object is at; an ownership
+// change there ends it for the old owner's objects. The row lasts while the object stays.
+struct IncomeWithdrawal {
+    PlanetId planet{};
+    EntityId source{};
+    friend bool operator==(const IncomeWithdrawal&, const IncomeWithdrawal&) = default;
+};
 struct IncomeState {
     IncomeSetup inputs;
     std::vector<GamblingIncomeState> gambling; // stable source order
     std::uint64_t random_draws{};
     std::vector<IncomeBlocker> blockers; // ascending (planet, source); only unexpired rows
+    std::vector<IncomeWithdrawal> withdrawn; // ascending (planet, source); WGEP-10
     friend bool operator==(const IncomeState&, const IncomeState&) = default;
 };
 

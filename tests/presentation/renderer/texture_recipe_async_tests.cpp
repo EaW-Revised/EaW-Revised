@@ -302,7 +302,14 @@ int main() {
         const bool returned = third_submitted.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready;
         check(returned, "a submit over the budget does not wait in external-backpressure mode");
         check(UploadIdentityPool::any_saturated(), "the pool reports its held budget");
+        check(!UploadIdentityPool::wait_for_space(std::chrono::microseconds(250)),
+            "a full pool must allow the loader to return to the frame loop on timeout");
+        auto waiter = std::async(std::launch::async, [] {
+            return UploadIdentityPool::wait_for_space(std::chrono::seconds(5));
+        });
         release.set_value();
+        check(waiter.wait_for(std::chrono::seconds(3)) == std::future_status::ready && waiter.get(),
+            "a worker draining the last saturated pool must wake the loader");
         submitter.join();
         first.wait();
         second.wait();

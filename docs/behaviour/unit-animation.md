@@ -115,6 +115,21 @@ headless replay hashes do not change.
   from those tags in the ordinary death path. Spin-away instead follows its inherited-speed
   spline for `Spin_Away_On_Death_Time`, turns using the type's turn limit and rolls 20 degrees
   per logical frame (SP-05 to SP-08). Clip speed, piece visibility and lifetime remain UA-08/UA-11.
+- **UA-13 No `Death_Clone` entry.** Every destroyed object is copied, whether or not its type
+  lists a `Death_Clone`: without a matching or `Damage_Misc` entry the copy is of the unit's own
+  type. `Remove_Upon_Death` defaults to false, so such a copy stays (in the pose it has, or after
+  its `DIE` clip) until its `Death_Persistence_Duration` ends. The copy of an object built on a
+  build pad is destroyed at once; the viewer also leaves none for one shot down while still being
+  built (the debug-build notes set the pad as parent at completion and say nothing for the
+  unfinished object, so nothing stays, unverified). Neither does a pad that was built on and then dies with its structure
+  (`Destroy_When_Child_Dies`): a recording of the original shows the pad gone too. (Debug build: death-clone creation, `Remove_Upon_Death`
+  default.) The remake 4.0 galactic stations rely on this: no clone entry, `Remove_Upon_Death`
+  false, persistence 99999, so the destroyed station stays on the map. The viewer makes no copy of
+  its own type for a type without a model (a squadron container), for a type with the
+  `TACTICAL_SUPER_WEAPON` behaviour, or with `Remove_Upon_Death`
+  (infantry excepted), so such a type's own `DIE` clip is not played. A super weapon is not
+  brought down by the ordinary death path in the original (WGS-28: a `Is_Super_Weapon_Killer`
+  survivor destroys it at the battle's return), so an intact copy would be wrong.
 - **UA-08 Death clip.** The clone plays `Specific_Death_Anim_Type` (default `DIE`) variant
   `Specific_Death_Anim_Index` (default: drawn) once, blended in over 0.5 s at speed 1 from frame 0,
   and holds its last frame. If the clip cannot start and the type has `Remove_Upon_Death`, the
@@ -180,6 +195,10 @@ headless replay hashes do not change.
   `Specific_Death_Anim_Index` past the model's last variant as a clip that cannot start
   (both unverified). A clone kept in its pose because its clip cannot start plays the clone
   model's idle clip if it has one (unverified; no M2 clone lacks its death clip).
+- **UA-14 Binding a clip to a skeleton.** A loaded clip is kept only when the skeleton has exactly one bone more
+  than the clip has tracks; otherwise it is cleared and the model stays in its base pose. While posing, skeleton
+  bone i (from 1) takes clip track i-1, by position. Neither step compares bone names, and bone 0 takes no
+  track. (debug build, set-animation and posing steps, read 2026-12-10)
 
 ## The M2 roster
 

@@ -5,6 +5,7 @@
 #include "ui/kit.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/data/tag_trace.hpp"
+#include "eawr/sim/galactic/story_engine.hpp"
 #include <godot_cpp/classes/base_button.hpp>
 #include <godot_cpp/classes/font.hpp>
 #include <godot_cpp/classes/input.hpp>
@@ -178,6 +179,11 @@ void StorySummaryWidget::announce_transmission(GalacticMode::State& state, const
 }
 
 void StorySummaryWidget::close() {
+    // #10359 / WST-84: closing the open summary raises STORY_GENERIC CLOSE_STORY_DIALOG when a plot listens (Remake's intro
+    // goals complete on it); the sim completes the goal at the agreed tick, so it moves to the Completed tab on every peer.
+    if (model_.visible() && state_ && state_->game && state_->galaxy
+        && state_->game->story_listens_for_click(sim::galactic::story::close_story_dialog_click))
+        state_->submit_gui_click(std::string(sim::galactic::story::close_story_dialog_click));
     model_.close(); // WST-68: goals read and marked remove-after-viewed go with it
 }
 
@@ -318,6 +324,7 @@ void StorySummaryWidget::open(GalacticMode::State& state) {
 
 void StorySummaryWidget::service(GalacticMode::State& state) {
     if (!state.hud || !state.galaxy || !state.game || !state.filesystem) return;
+    state_ = &state;
     feed(state);
     if (state.options.dismiss_story) close(); // capture only: keep the intro summary off the frame
     if (!root_) {

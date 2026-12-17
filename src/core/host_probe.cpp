@@ -1,4 +1,5 @@
 #include "eawr/core/host_probe.hpp"
+#include "volume_extents.hpp"
 
 #include <chrono>
 #include <string>
@@ -70,30 +71,54 @@ ProcessMemory process_memory_bytes() noexcept {
     return memory;
 }
 
+#ifdef _WIN32
+namespace {
+// Query metadata only. All handles are closed before any further probe.
+DWORD storage_query(const std::wstring& device, const DWORD code, void* input, const DWORD input_size,
+                    void* output, const DWORD output_size) noexcept {
+    const HANDLE handle = CreateFileW(device.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                      OPEN_EXISTING, 0, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return 0;
+    DWORD returned = 0;
+    const BOOL ok = DeviceIoControl(handle, code, input, input_size, output, output_size, &returned, nullptr);
+    CloseHandle(handle);
+    return ok ? returned : 0;
+}
+
+std::optional<bool> device_seek_penalty(const std::wstring& device) noexcept {
+    STORAGE_PROPERTY_QUERY query{};
+    query.PropertyId = StorageDeviceSeekPenaltyProperty;
+    query.QueryType = PropertyStandardQuery;
+    DEVICE_SEEK_PENALTY_DESCRIPTOR descriptor{};
+    if (storage_query(device, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query), &descriptor, sizeof(descriptor))
+        < sizeof(descriptor) || descriptor.Size < sizeof(descriptor)) return std::nullopt;
+    return descriptor.IncursSeekPenalty != FALSE;
+}
+} // namespace
+#endif
+
 std::optional<bool> volume_seek_penalty(const wchar_t drive_letter) noexcept {
-    std::optional<bool> answer; // empty unless the query answered
 #ifdef _WIN32
     try {
+        if (drive_letter < L'A' || drive_letter > L'Z') return std::nullopt;
         const std::wstring device = std::wstring(L"\\\\.\\") + drive_letter + L':';
-        const HANDLE handle = CreateFileW(device.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (handle != INVALID_HANDLE_VALUE) {
-            STORAGE_PROPERTY_QUERY query{};
-            query.PropertyId = StorageDeviceSeekPenaltyProperty;
-            query.QueryType = PropertyStandardQuery;
-            DEVICE_SEEK_PENALTY_DESCRIPTOR descriptor{};
-            DWORD returned = 0;
-            const BOOL ok = DeviceIoControl(handle, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query), &descriptor,
-                sizeof(descriptor), &returned, nullptr);
-            CloseHandle(handle);
-            if (ok && returned >= sizeof(descriptor)) answer = descriptor.IncursSeekPenalty != FALSE;
-        }
+        if (const auto direct = device_seek_penalty(device)) return direct;
+        // A multi-disk volume can reject the property even when its disks support it.
+        // Only a complete set of negative answers permits parallel read-ahead.
+        using Reply = detail::VolumeExtents<DISK_EXTENT>;
+        static_assert(offsetof(Reply, extents) == offsetof(VOLUME_DISK_EXTENTS, Extents));
+        Reply reply{};
+        const auto bytes = storage_query(device, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0, &reply, sizeof(reply));
+        return detail::backing_seek_penalty(reply, bytes, [](const DWORD disk) {
+            return device_seek_penalty(L"\\\\.\\PhysicalDrive" + std::to_wstring(disk));
+        });
     } catch (...) {
-        answer.reset(); // the device name allocation failed: unknown
+        return std::nullopt;
     }
 #else
     (void)drive_letter;
+    return std::nullopt;
 #endif
-    return answer;
 }
 
 } // namespace eawr::core::host

@@ -33,7 +33,7 @@ bool allowed(const GalacticMode::State& state) {
     return state.game && state.galaxy && state.published_snapshot && !state.tactical && !state.loading
         && gates.galactic && gates.hud_enabled && gates.world_allowed() && !gates.tutorial_locked
         && !gates.action_menu && !gates.selection_locked && !state.retreat_dialog_open
-        && (!state.battle_dialog || !state.battle_dialog->visible())
+        && !state.battle_prompt_holds_orders()
         && (state.pause_allows(presentation::GalacticPausedAction::fleet_management)
             || state.pause_allows(presentation::GalacticPausedAction::fleet_move)
             || state.pause_allows(presentation::GalacticPausedAction::surface_deploy)
@@ -190,18 +190,19 @@ bool GalacticMode::State::ground_stack_drop(const Vector2 point, const bool subm
         destination = key.first; hit = true;
         const auto slot = badge.owner == galaxy->local.player ? stack_icon_slot(destination, key.second) : std::nullopt;
         if (destination == origin) {
-            if (badge.owner != galaxy->local.player || !slot) return false;
+            if (!slot) return false;
             target = badge.fleet.value_or(0); source_slot = target ? 0 : *slot;
-        } else arrival_slot = slot;
+        } else arrival_slot = slot; // GGS-04: as for a fleet, only a local icon names a slot.
         break;
     }
     for (std::size_t icon = 0; !hit && icon < fleet_empty_slots.size(); ++icon) {
         if (!fleet_empty_shown[icon] || !fleet_empty_slots[icon]->is_visible_in_tree()
             || !fleet_empty_slots[icon]->get_global_rect().has_point(point)) continue;
-        const auto slot = stack_icon_slot(fleet_drag_planet, static_cast<std::uint8_t>(icon));
-        if (!slot) return false;
         destination = fleet_drag_planet; hit = true;
-        if (destination == origin) source_slot = *slot; else arrival_slot = slot;
+        const auto slot = stack_icon_slot(destination, static_cast<std::uint8_t>(icon));
+        if (destination != origin) { arrival_slot = slot; continue; }
+        if (!slot) return false;
+        source_slot = *slot;
     }
     if (!hit && selected_planet == origin && fleet_organize && fleet_organize->is_visible_in_tree()) {
         for (std::size_t panel = 0; panel < fleet_drop_rects.size(); ++panel) {
@@ -240,7 +241,7 @@ bool GalacticMode::State::ground_stack_drop(const Vector2 point, const bool subm
     ++submitted_orders; ++ground_hud.launch_orders; ground_stack_accepted = true;
     ground_hud.last_launch_units = dragged_ground_units; ground_hud.last_launch_target = target;
     ground_hud.last_launch_slot = source_slot; ground_hud.last_launch_path = intent->path;
-    ground_hud.last_launch_land = land_on_arrival;
+    ground_hud.last_launch_land = land_on_arrival; ground_hud.last_launch_arrival = intent->destination_slot;
     if (audio) audio->ui_sound("GUI_Drop_Fleet");
     return true;
 }
@@ -531,9 +532,10 @@ void GalacticMode::State::show_fleet_drag_highlight(const Vector2 point, const g
             if (target) break;
             if (key.first == planet && !badge.ground_planet && badge.shown && under(badge.button)) target = badge.button;
         }
-        // A held ground stack admits only its source planet; a held fleet any planet it can reach.
+        // GFDH-01: a held fleet admits any planet it can reach. A held ground stack lights exactly what its release
+        // takes, by the release's own decision; a pressed company its own planet only.
         if (!target || (dragged_fleet ? !std::binary_search(fleet_reach_planets.begin(), fleet_reach_planets.end(), planet)
-                                      : planet != fleet_reach_origin)) return;
+                        : dragged_ground_planet ? !ground_stack_drop(point, false) : planet != fleet_reach_origin)) return;
         texture_index = empty_target ? 2 : 0;
     }
     const auto* style = command_catalog.find(component);
@@ -592,7 +594,7 @@ bool GalacticMode::State::request_pathfinder(const sim::galactic::FleetId fleet,
     const auto frame = game->frame(sim::SeatId{galaxy->local.seat});
     if (!frame.latest) return false;
     const bool pending = frame.pending_conflict != nullptr;
-    const bool hold = pending || frame.summary_hold != 0 || frame.conflict != nullptr || frame.auto_resolve_progress != nullptr;
+    const bool hold = galactic_view::fleet_orders_held(frame, sim::SeatId{galaxy->local.seat}, galaxy->local.player);
     const auto order = presentation::ui::fleet_pathfinder_order(*frame.latest, sim::SeatId{galaxy->local.seat}, fleet, member, hold, pending);
     if (!order) return false;
     if (submit) {

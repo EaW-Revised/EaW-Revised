@@ -193,6 +193,8 @@ void MapMode::State::record_frame_trace(double delta, const core::tick_profile::
         // Space and land share one writer: where a column has no land source it stays 0, like any off feature.
         if (state.space) {
             trace_frame.submit_ms = state.space->live_submit_ms();
+            trace_frame.submit_stages = state.space->live_submit_stages();
+            trace_frame.submit_counts = state.space->live_submit_counts();
             trace_frame.pieces = state.space->live_submit_pieces();
             trace_frame.sent = state.space->live_submit_sent();
         } else {
@@ -201,6 +203,7 @@ void MapMode::State::record_frame_trace(double delta, const core::tick_profile::
             trace_frame.sent = state.land_submit_sent;
         }
         trace_frame.bookkeeping_ms = state.live_session->bookkeeping_ms();
+        trace_frame.bookkeeping_laps = state.live_session->bookkeeping_laps();
         trace_frame.slots_grown = state.live_session->frame_slots_grown();
         trace_frame.slot_growth_ms = state.live_session->slot_growth_ms();
         trace_frame.launch_preload_fallbacks = state.live_session->preload_fallbacks();
@@ -212,6 +215,8 @@ void MapMode::State::record_frame_trace(double delta, const core::tick_profile::
         trace_frame.hangar_warm_ms = state.live_session->hangar_warm_ms();
         trace_frame.hangar_warm_slots = state.live_session->hangar_warm_slots();
         trace_frame.hud_ms = state.hud_ms;
+        trace_frame.minimap_prepare_ms = state.minimap_prepare_ms;
+        trace_frame.minimap_sync_ms = state.minimap_sync_ms;
         trace_frame.audio_ms = state.audio_ms;
         if (state.battle_audio) {
             trace_frame.audio_laps = state.battle_audio->trace_laps();
@@ -547,6 +552,8 @@ bool MapMode::State::update_follow_camera(const std::optional<int>& finished) {
     bool moved = false;
     // TT-7 (#9832): the tether camera looks at the first selected unit where this frame drew it.
     if (!finished && !state.story_controls_locked && state.battle && state.live_session && state.space) moved = state.battle->update_tether(*state.live_session, *state.space);
+    // OPC-20: a script's camera scroll takes its step, after the tether so that it starts from where the camera stands.
+    if (!finished && state.step_script_scroll()) moved = true;
     // #447 --eawr-live-follow: the next frame looks at the unit where this one drew it.
     if (!finished && state.live_session && state.live_session->options().follow
         && !state.followed_projectile) {
@@ -756,7 +763,7 @@ std::optional<int> MapMode::State::draw_map_frame(double delta) {
         state.renderer->submit(state.snapshot);
     }
     state.ensure_sky_cube();
-    if (state.fog && !state.renderer->fog_status().ready()) {
+    if ((state.fog || state.land_fog) && !state.renderer->fog_status().ready()) {
         state.completed = true;
         const auto fog_status = state.renderer->fog_status();
         state.failure = fog_status.last_rejection
@@ -1078,6 +1085,8 @@ std::optional<int> MapMode::process(const double delta) {
     frame_diag.begin_frame();
     state.write_perf_screenshot();
     state.hud_ms = 0.0;
+    state.minimap_prepare_ms = state.minimap_sync_ms = 0.0;
+    state.minimap_squadrons.invalidate();
     core::load_profile::Scope first_frame_scope(core::load_profile::Phase::session);
     // BLD-12: the loading screen's Begin button, pressed since the last frame.
     if (state.loading != nullptr && state.live_session && state.live_session->phase() == LiveSessionView::Phase::ready
@@ -1131,6 +1140,8 @@ std::optional<int> MapMode::process(const double delta) {
         // raw fixed point, object or "-").
         state.script_blip_clock += delta;
         for (const auto& call : state.live_session->take_presentation_calls()) {
+            // OPC-18: a script's highlight marker (words: the object, 1 or 0, the height as raw fixed point).
+            if (state.battle && state.battle->script_highlight(call)) continue;
             const auto raw = [](const std::string& word) {
                 return static_cast<double>(std::strtoll(word.c_str(), nullptr, 10)) / static_cast<double>(sim::math::Fixed::scale);
             };
@@ -1143,7 +1154,7 @@ std::optional<int> MapMode::process(const double delta) {
     }
     if (state.live_session && state.battle_audio) {
         state.battle_audio->add_script_sound_drops(state.live_session->take_sound_drops());
-        for (const auto& call : state.live_session->take_sound_calls()) state.battle_audio->script_sound(call);
+        for (const auto& call : state.live_session->take_sound_calls()) state.battle_audio->script_audio(call);
     }
     if (state.battle_story_text && state.perf_host && state.hud) {
         auto* hud = state.hud.get();
@@ -1330,7 +1341,10 @@ bool MapMode::console_multiplayer() const noexcept { return state_->live_session
 struct MapMode::State::ConsoleLink final : presentation::console::BattleLink {
     explicit ConsoleLink(State& state) : state_(state) {}
     bool facts(presentation::console::BattleFacts& out) override {
-        if (!state_.live_session || state_.options.attract || !state_.live_session->console_facts(out)) return false;
+        if (!state_.live_session || state_.options.attract) return false;
+        const auto selection = state_.battle ? std::span<const sim::EntityId>(state_.battle->selection())
+                                             : std::span<const sim::EntityId>{};
+        if (!state_.live_session->console_facts(out, selection)) return false;
         out.debug_ids = state_.debug_ids_on;
         if (state_.battle) {
             out.cursor = state_.battle->cursor_point();
@@ -1527,6 +1541,12 @@ void MapMode::input(const Ref<InputEvent>& event) {
     if (state.land_population && state.battle && state.live_session) {
         LandBattleCamera view(state.camera, state.map_camera.get());
         if (state.battle->input(event, *state.live_session, *state.land_population, view)) return;
+        // MNU-19: in a local land skirmish, targeting gets first use of Escape just as in space.
+        if (const auto* key = Object::cast_to<InputEventKey>(event.ptr());
+            key && key->is_pressed() && !key->is_echo() && key->get_keycode() == KEY_ESCAPE
+            && !state.options.borrowed_battle && !state.live_session->multiplayer() && state.open_game_menu()) {
+            return;
+        }
     }
     if (state.map_camera && !state.story_controls_locked && event.is_valid()) {
         if (const auto* saved = ActiveSettings::get()) {
@@ -1604,6 +1624,7 @@ MapMode::AttractStatus MapMode::attract_status() {
         status.audio_events_admitted = silence.events_admitted;
         status.audio_events_started = silence.events_started;
         status.audio_deaths_2d_refused = silence.deaths_2d_refused;
+        status.audio_sample_loads = silence.sample_loads;
     }
     if (!state.live_session) return status;
     status.live = true;

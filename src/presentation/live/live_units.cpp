@@ -200,31 +200,46 @@ bool interpolate_visible_units(const sim::tactical::TacticalSnapshot& previous,
                                const sim::tactical::TacticalSnapshot& latest,
                                const double alpha, const std::span<const sim::EntityId> visible,
                                const bool reveal, const std::span<const sim::EntityId> fading,
-                               std::vector<LiveUnitPose>& poses, const particles::StepExecutor* executor) {
+                               std::vector<LiveUnitPose>& poses, const particles::StepExecutor* executor,
+                               const std::span<const sim::EntityId> requested) {
     const double t = std::clamp(alpha, 0.0, 1.0);
     const auto before = previous.instances();
+    const auto current = latest.instances();
     poses.clear();
-    poses.reserve(reveal ? latest.instances().size() : visible.size() + fading.size());
-    for (const sim::tactical::TacticalInstance& instance : latest.instances()) {
-        if (reveal || std::binary_search(visible.begin(), visible.end(), instance.entity_id)
-            || std::binary_search(fading.begin(), fading.end(), instance.entity_id)) {
-            // #530 PU-36: arrival visibility remains independent of the reveal bypass.
-            if (instance.arrival_hidden()) continue;
-            LiveUnitPose slot;
-            slot.instance = &instance;
-            poses.push_back(slot);
+    const auto capacity = reveal ? current.size() : visible.size() + fading.size();
+    poses.reserve(requested.empty() ? capacity : std::min(capacity, requested.size()));
+    // The snapshots and both ID lists ascend. Catch-up lists may overlap or name departed units.
+    auto shown = visible.begin();
+    auto ghost = fading.begin();
+    const auto contains = [](auto& cursor, const auto last, const sim::EntityId id) {
+        while (cursor != last && *cursor < id) ++cursor;
+        return cursor != last && *cursor == id;
+    };
+    const auto select = [&](const sim::tactical::TacticalInstance& instance) {
+        if (!reveal && !contains(shown, visible.end(), instance.entity_id)
+            && !contains(ghost, fading.end(), instance.entity_id)) return;
+        // #530 PU-36: arrival visibility remains independent of the reveal bypass.
+        if (!instance.arrival_hidden()) poses.emplace_back().instance = &instance;
+    };
+    if (requested.empty()) {
+        for (const auto& instance : current) select(instance);
+    } else {
+        // A catch-up frame often needs only a handful of ships. Advance past each
+        // match, so even multiple bindings for the same entity produce a single pose.
+        auto next = current.begin();
+        for (const auto id : requested) {
+            next = std::lower_bound(next, current.end(), id,
+                [](const sim::tactical::TacticalInstance& item, const sim::EntityId key) { return item.entity_id < key; });
+            if (next == current.end()) break;
+            if (next->entity_id == id) select(*next++);
         }
     }
-    const auto interpolate = [&](const std::size_t index) {
+    const auto interpolate = [&](const std::size_t index, const sim::tactical::TacticalInstance* earlier) {
         const auto& instance = *poses[index].instance;
-
         const auto facing = instance_unit_facing(instance.fixed_transform);
         LiveUnitPose pose{instance.entity_id, instance.type_id, instance.owner,
                           translation(instance.fixed_transform), facing[0], facing[2], facing[1], &instance};
-        // Both lists ascend by ID.
-        const auto earlier = std::lower_bound(before.begin(), before.end(), instance.entity_id,
-            [](const sim::tactical::TacticalInstance& item, const sim::EntityId id) { return item.entity_id < id; });
-        if (earlier != before.end() && earlier->entity_id == instance.entity_id) {
+        if (earlier != nullptr) {
             const auto from = translation(earlier->fixed_transform);
             for (std::size_t axis = 0; axis < 3; ++axis) {
                 pose.position[axis] = from[axis] + (pose.position[axis] - from[axis]) * t;
@@ -247,10 +262,32 @@ bool interpolate_visible_units(const sim::tactical::TacticalSnapshot& previous,
         }
         poses[index] = pose;
     };
+    // Claim a short run of poses together. Each block owns its output slots and its previous-tick
+    // cursor. Adjacent ticks usually keep the first instance in the same snapshot slot. If a
+    // spawn or death shifted it, one search positions the cursor for the whole block.
+    constexpr std::size_t block_size = 16;
+    const auto blocks = (poses.size() + block_size - 1) / block_size;
+    const auto interpolate_block = [&](const std::size_t block) {
+        const auto first = block * block_size;
+        const auto last = std::min(first + block_size, poses.size());
+        const auto* anchor = poses[first].instance;
+        auto cursor = static_cast<std::size_t>(anchor - current.data());
+        if (cursor >= before.size() || before[cursor].entity_id != anchor->entity_id) {
+            const auto start = std::lower_bound(before.begin(), before.end(), anchor->entity_id,
+                [](const sim::tactical::TacticalInstance& item, const sim::EntityId id) { return item.entity_id < id; });
+            cursor = static_cast<std::size_t>(start - before.begin());
+        }
+        for (auto index = first; index < last; ++index) {
+            const auto id = poses[index].instance->entity_id;
+            while (cursor < before.size() && before[cursor].entity_id < id) ++cursor;
+            const auto* match = cursor < before.size() && before[cursor].entity_id == id ? &before[cursor] : nullptr;
+            interpolate(index, match);
+        }
+    };
     // A pool wake should not cost more than the independent arithmetic it replaces.
     constexpr std::size_t parallel_pose_threshold = 256;
-    if (executor != nullptr && poses.size() >= parallel_pose_threshold) return executor->run(poses.size(), interpolate);
-    for (std::size_t index = 0; index < poses.size(); ++index) interpolate(index);
+    if (executor != nullptr && poses.size() >= parallel_pose_threshold) return executor->run(blocks, interpolate_block);
+    for (std::size_t block = 0; block < blocks; ++block) interpolate_block(block);
     return true;
 }
 

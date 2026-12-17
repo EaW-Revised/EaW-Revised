@@ -80,12 +80,17 @@ core::Result<std::vector<std::uint8_t>> TacticalSession::save_checkpoint_state()
             [](const auto& entry) { return entry.second.group_order.has_value(); });
         // OR-29: a live unit flying an attack positioning detour selects the wider order layout.
         out.attack_detours = std::any_of(live.begin(), live.end(), [](const auto& unit) { return unit.state.order.detour.has_value(); });
+        // TL-20: script reinforcements still waiting.
+        out.pending_creations = !impl_->pending_creations.empty();
+        // TL-22: units flying out of the battle.
+        out.departures = !impl_->departures.empty();
         // Domain 38 base: script-view units archive their direct-creation reference (domain 37 layouts are refused).
-        // +1 fire range; +2 script invulnerability; +4 final facing; +8 deploy clips; +16 hold fire; +32 random-hardpoint projectiles; +64 script view flags; +128 combat-modifier projectiles; +256 suspended locomotors; +512 squadron group orders; +1024 attack detours. Older layouts are refused.
+        // +1 fire range; +2 script invulnerability; +4 final facing; +8 deploy clips; +16 hold fire; +32 random-hardpoint projectiles; +64 script view flags; +128 combat-modifier projectiles; +256 suspended locomotors; +512 squadron group orders; +1024 attack detours; +2048 pending script creations; +4096 script departures. Older layouts are refused.
         out(std::uint32_t{38U + (out.fire_range_bonuses ? 1U : 0U) + (out.script_invulnerable ? 2U : 0U)
             + (out.final_facing ? 4U : 0U) + (out.deploy_poses ? 8U : 0U) + (out.hold_fire ? 16U : 0U)
             + (out.random_hardpoints ? 32U : 0U) + (out.script_view ? 64U : 0U) + (out.combat_mods ? 128U : 0U)
-            + (out.suspended_locomotor ? 256U : 0U) + (out.squadron_group_orders ? 512U : 0U) + (out.attack_detours ? 1024U : 0U)});
+            + (out.suspended_locomotor ? 256U : 0U) + (out.squadron_group_orders ? 512U : 0U) + (out.attack_detours ? 1024U : 0U)
+            + (out.pending_creations ? 2048U : 0U) + (out.departures ? 4096U : 0U)});
         checkpoint_detail::Access::state(out, std::as_const(*impl_));
         out(live);
         out(checkpoint_detail::Access::visibility(*impl_));
@@ -133,7 +138,7 @@ core::Result<void> TacticalSession::load_checkpoint_state(const std::span<const 
         checkpoint_detail::Reader in(bytes);
         std::uint32_t version{};
         in(version);
-        if (version < 38U || version > 2085U) throw checkpoint_detail::Invalid("unsupported child state domain");
+        if (version < 38U || version > 8229U) throw checkpoint_detail::Invalid("unsupported child state domain");
         in.fire_range_bonuses = (version - 38U) % 2U == 1U;
         in.script_invulnerable = (version - 38U) % 4U >= 2U;
         in.final_facing = (version - 38U) % 8U >= 4U;
@@ -145,10 +150,30 @@ core::Result<void> TacticalSession::load_checkpoint_state(const std::span<const 
         in.suspended_locomotor = (version - 38U) % 512U >= 256U;
         in.squadron_group_orders = (version - 38U) % 1024U >= 512U;
         in.attack_detours = (version - 38U) % 2048U >= 1024U;
+        in.pending_creations = (version - 38U) % 4096U >= 2048U;
+        in.departures = version - 38U >= 4096U;
         const auto cursors = impl_->last_submitted;
         checkpoint_detail::Access::state(in, *impl_);
         // OA-01: "opening" is not saved; the setup's opening set says which unscripted arrivals are the battle's own.
         for (auto& [id, arrival] : impl_->arrivals) arrival.opening = !arrival.scripted && impl_->opening_arrival_member(id);
+        if (in.departures && impl_->departures.empty())
+            throw checkpoint_detail::Invalid("noncanonical empty script-departure domain");
+        for (const auto& [id, departure] : impl_->departures)
+            if (departure.frames_left == 0 || departure.frames_left > departure_frames || impl_->arrivals.contains(id))
+                throw checkpoint_detail::Invalid("invalid script departure");
+        if (in.pending_creations && impl_->pending_creations.empty())
+            throw checkpoint_detail::Invalid("noncanonical empty pending-creation domain");
+        {
+            std::set<std::uint64_t> waiting;
+            const auto battle_player = [&](const PlayerId id) {
+                return std::any_of(impl_->setup.players.begin(), impl_->setup.players.end(), [&](const auto& row) { return row.player_id == id; });
+            };
+            for (const auto& entry : impl_->pending_creations)
+                if (!script_creation_polled(entry.payload.reinforcement) || !valid_script_creation_flags(entry.payload.reinforcement)
+                    || (entry.payload.identity & script_creation_namespace) == 0 || entry.payload.identity == script_creation_namespace
+                    || !battle_player(entry.issuer) || !battle_player(entry.payload.owner) || !waiting.insert(entry.payload.identity).second)
+                    throw checkpoint_detail::Invalid("invalid pending script creation");
+        }
         if (in.squadron_group_orders && std::none_of(impl_->minds.begin(), impl_->minds.end(),
                 [](const auto& entry) { return entry.second.group_order.has_value(); }))
             throw checkpoint_detail::Invalid("noncanonical empty squadron group-order domain");
@@ -431,6 +456,18 @@ core::Result<void> TacticalSession::load_checkpoint_state(const std::span<const 
             impl_->executed.push_back(it->second);
             it = impl_->pending.erase(it);
         }
+        // #10201: a paused-frame call-in the log marked ran in the saved state, up to and including the frame the state was saved
+        // in (its key is the completed tick, so it is still queued here): it is a past command, not one to run again.
+        for (auto due = impl_->paused_frame_due.begin(); due != impl_->paused_frame_due.end();) {
+            if (due->tick > impl_->completed_tick) { ++due; continue; }
+            if (const auto queued = impl_->pending.find(*due); queued != impl_->pending.end()) {
+                impl_->executed.push_back(queued->second);
+                impl_->pending.erase(queued);
+            }
+            if (due->tick == impl_->completed_tick) impl_->paused_frame_tick_open = true;
+            impl_->paused_frame_ran.insert(*due);
+            due = impl_->paused_frame_due.erase(due);
+        }
         // #3644: the factory also submitted the object-turn uses of the past ticks.
         impl_->object_turns_executed.clear();
         while (!impl_->object_turn_pending.empty() && impl_->object_turn_pending.begin()->second.tick < impl_->completed_tick) {
@@ -440,6 +477,13 @@ core::Result<void> TacticalSession::load_checkpoint_state(const std::span<const 
         impl_->rebuild(live, false);
         impl_->publish_staged(live, {}, {});
         checkpoint_detail::Access::restore_visibility(*impl_, visibility);
+        // V-04: the restored grids were marked with the restored story teams (TL-24).
+        if (impl_->fog) {
+            auto players = impl_->setup.players;
+            for (auto& player : players)
+                for (const auto& row : impl_->story_world.teams) if (row.player == player.player_id) player.team_id = row.team;
+            impl_->fog->set_teams(players);
+        }
         return core::Result<void>::success();
     } catch (const checkpoint_detail::Invalid& error) {
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_setup, error.what()));
@@ -536,7 +580,7 @@ void TacticalSession::Impl::publish_staged(const std::vector<LiveUnit>& live, st
         for (const auto& unit : live) {
             states.push_back(unit.state);
         }
-        const auto field = SensorField::build(setup.players, states, sensors, {}, command_ledger.reveal_multipliers).value();
+        const auto field = SensorField::build(setup.players, states, sensors, {}, command_ledger.reveal_multipliers, squadrons).value();
         std::vector<TacticalInstance> instances;
         instances.reserve(live.size());
         waypoint_queues_present = false;
@@ -546,7 +590,7 @@ void TacticalSession::Impl::publish_staged(const std::vector<LiveUnit>& live, st
             auto instance = instance_for(unit, math::to_matrix(rotation, unit.state.position).value(), completed_tick);
             instance.visible_to = visible_to(field, fog ? &*fog : nullptr, unit.state.owner, unit.state.position,
                 unit.state.type_id, unit.state.rotation);
-            instance.reveal_range = field.reveal_range(unit.state.type_id, unit.state.owner);
+            instance.reveal_range = field.reveal_range(unit.state.type_id, unit.state.owner, unit.state.entity_id);
             if (const auto arrival = arrivals.find(unit.state.entity_id); arrival != arrivals.end()) {
                 instance.arrival = arrival->second.frame;
                 instance.arrival_exit = arrival->second.exit;
@@ -614,14 +658,14 @@ std::vector<FogRevealer> TacticalSession::Impl::revealers(const SensorField& fie
     const std::span<const HeldReveal> held) {
         std::vector<FogRevealer> result;
         for (const auto& unit : units) {
-            const auto range = field.reveal_range(unit.type_id, unit.owner);
+            const auto range = field.reveal_range(unit.type_id, unit.owner, unit.entity_id);
             if (!range) continue;
             math::Vec3 position = unit.position;
             const auto at = std::lower_bound(held.begin(), held.end(), unit.entity_id,
                 [](const HeldReveal& entry, const EntityId id) { return entry.id < id; });
             if (at != held.end() && at->id == unit.entity_id) position = at->position;
             result.push_back(FogRevealer{unit.entity_id, unit.owner, position, *range,
-                field.profile(unit.type_id)->dense_multiplier});
+                field.dense_multiplier(unit.type_id, unit.entity_id)});
         }
         return result;
     }
@@ -977,6 +1021,8 @@ std::vector<std::uint8_t> TacticalSession::Impl::canonical_bytes(const std::span
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.projectile_collection"); append_canonical_projectile_collection_state(bytes, parts(&CanonicalEncoding::projectile_trees)); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.economy"); append_canonical_economy_state(bytes); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.arrivals"); append_canonical_arrivals_state(bytes); }
+        append_canonical_pending_creations_state(bytes);
+        append_canonical_departures_state(bytes);
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.pads"); append_canonical_pads_state(bytes); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.population"); append_canonical_population_state(bytes); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.arrival_defence"); append_canonical_arrival_defence_state(bytes, units, counts); }

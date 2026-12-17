@@ -1,5 +1,6 @@
 #include "../support/result.hpp"
 #include "galactic_support.hpp"
+#include "eawr/campaign/story_plots.hpp"
 #include "story_plot_bindings.hpp"
 #include "tactical_ai_internal.hpp"
 #include "host.hpp"

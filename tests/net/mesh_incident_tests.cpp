@@ -368,6 +368,32 @@ void restoration_the_returner_never_agreed() {
             "seat " + std::to_string(seat) + " removes the seat once the room releases it");
 }
 
+// #10288: a seat that was cut off while the others removed it never saw the confirmation. When its pairs come back the survivors
+// tell it (they keep the confirmation for the removed seat), so it leaves as removed and is offered the Rejoin, instead of
+// waiting on until the window ends without a decision.
+void removed_while_cut_off_learns_when_the_pairs_return() {
+    bool released = false;
+    auto o = options(); o.rounds = 1;
+    o.relay_failed = [](net::PeerIndex) { return false; };
+    o.relay_holds = [&](net::PeerIndex seat) { return !(released && seat == 2); };
+    o.relay_released = [&](net::PeerIndex seat) { return released && seat == 2; };
+    o.repair_open = [] { return true; }; // the cut-off seat cannot see the room's release
+    Rig rig(3, o);
+    rig.network.cut(0, 2); rig.network.cut(1, 2);
+    rig.run(5'000);
+    released = true;
+    rig.run(40'000);
+    for (const unsigned seat : {0U, 1U})
+        expect(rig.results[seat].size() == 1 && rig.results[seat].front().kind == Kind::departure && rig.results[seat].front().removed == seats_of({2}),
+            "seat " + std::to_string(seat) + " removed the cut-off seat");
+    expect(rig.results[2].empty() && !rig.stopped[2], "the cut-off seat is still waiting and has learned nothing");
+    rig.network.heal(0, 2); rig.network.heal(1, 2);
+    expect(rig.until([&] { return rig.stopped[2]; }, 5'000), "the returned pairs tell the removed seat");
+    expect(rig.results[2].size() == 1 && rig.results[2].front().kind == Kind::leave && rig.results[2].front().code == std::string(net::mesh_errors::left),
+        "the removed seat leaves as removed (not with no decision)");
+    expect(!rig.stopped[0] && !rig.stopped[1], "the survivors play on");
+}
+
 // The returner's first reattachment fails because its network is still down (1519, not an answer of the room); a later one
 // succeeds. Its incident must not end in between: on the rig a Rejoin press 0.4 s before the network was back made it give up.
 void returner_waits_out_a_failed_reattachment() {
@@ -852,6 +878,7 @@ int main() {
         return_after_a_window_expired();
         room_release_removes_the_seat();
         restoration_the_returner_never_agreed();
+        removed_while_cut_off_learns_when_the_pairs_return();
         returner_waits_out_a_failed_reattachment();
         returner_misses_the_restoration_confirmation();
         two_all_open_seats();

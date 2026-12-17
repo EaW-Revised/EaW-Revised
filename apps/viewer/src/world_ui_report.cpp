@@ -279,6 +279,7 @@ void WorldUiView::write_report(std::ostream& output) const {
     }
     list(unresolved);
     output << "},\n";
+    highlights_->write_report(output);
 }
 
 } // namespace eawr::presentation::godot_backend

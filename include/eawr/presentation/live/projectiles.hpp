@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <vector>
@@ -17,6 +18,41 @@
 // a target type's hit particles. It reads immutable snapshots and events only and never writes
 // sim state; no draw here touches the simulation's random streams.
 namespace eawr::presentation::live {
+
+// Both the live caches and the snapshot are in ascending flight-ID order. Retire
+// absent flights in one walk without replacing the state of surviving flights.
+template <class State>
+void retain_flying_projectiles(std::map<std::uint64_t, State>& cache,
+                               std::span<const sim::tactical::Projectile> flights) {
+    auto flight = flights.begin();
+    for (auto entry = cache.begin(); entry != cache.end();) {
+        while (flight != flights.end() && flight->id < entry->first) ++flight;
+        if (flight == flights.end() || flight->id != entry->first) entry = cache.erase(entry);
+        else ++entry;
+    }
+}
+
+// Snapshots and the retained flight records ascend by ID. Fill gaps in the
+// previous snapshot for terminal events, then always observe the new snapshot.
+// The callback may update a record but must not remove entries from the map.
+template <class State, class Observe>
+void observe_flying_projectiles(std::map<std::uint64_t, State>& cache,
+                                std::span<const sim::tactical::Projectile> previous,
+                                std::span<const sim::tactical::Projectile> latest,
+                                const Observe& observe) {
+    const auto visit = [&](const auto flights, const bool historical) {
+        auto cursor = cache.begin();
+        for (const auto& flight : flights) {
+            while (cursor != cache.end() && cursor->first < flight.id) ++cursor;
+            if (cursor == cache.end() || cursor->first != flight.id)
+                cursor = cache.try_emplace(cursor, flight.id);
+            else if (historical) continue;
+            observe(flight, cursor->second, historical);
+        }
+    };
+    visit(previous, true);
+    visit(latest, false);
+}
 
 // BP-68: the unit camera-plane axis whose perspective projection follows the flight
 // tangent at `centre`. Eye, centre and direction use the same coordinate basis;

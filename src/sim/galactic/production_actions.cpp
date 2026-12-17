@@ -160,6 +160,59 @@ core::Result<void> GalacticSession::set_story_ai_usage(EntityId actor, std::opti
     impl.refresh_snapshot();
     return core::Result<void>::success();
 }
+core::Result<void> GalacticSession::set_player_stance(const PlayerId player, const PlayerId other, const PlayerStance stance) {
+    auto& impl = *impl_;
+    if (impl.failed || !impl.control || player == other || stance > PlayerStance::enemy)
+        return invalid<void>("player stance requires two players of the galaxy");
+    const auto same = [&](const auto& row) { return row.player == player && row.other == other; };
+    const auto relation = std::find_if(impl.control->relations.begin(), impl.control->relations.end(), same);
+    if (relation == impl.control->relations.end()) return invalid<void>("player stance requires two players of the galaxy");
+    if (!impl.native_replaying) {
+        std::vector<std::uint8_t> bytes;
+        detail::put_u32(bytes, player);
+        detail::put_u32(bytes, other);
+        detail::put_u8(bytes, static_cast<std::uint8_t>(stance));
+        if (auto saved = append_native_effect(NativeEffectKind::player_stance, std::move(bytes)); !saved) return saved;
+    }
+    relation->allied = stance == PlayerStance::ally;
+    impl.dirty[static_cast<std::size_t>(StateSection::control)] = true;
+    if (impl.production && impl.production->nested_creation) {
+        auto& rows = impl.production->nested_creation->relations;
+        const auto row = std::find_if(rows.begin(), rows.end(), same);
+        if (row != rows.end()) {
+            row->enemy = stance == PlayerStance::enemy;
+            impl.dirty[static_cast<std::size_t>(StateSection::production)] = true;
+        }
+    }
+    impl.invalidate_observer_projection();
+    impl.refresh_snapshot();
+    return core::Result<void>::success();
+}
+core::Result<void> GalacticSession::reset_player_stances() {
+    auto& impl = *impl_;
+    if (!impl.control || !impl.setup.control) return core::Result<void>::success();
+    const auto neutral = [&](PlayerId id) {
+        return std::any_of(impl.control->players.begin(), impl.control->players.end(),
+            [&](const auto& row) { return row.player == id && row.neutral; });
+    };
+    const auto enemy_in = [](const std::optional<ProductionSetup>& production, PlayerId player, PlayerId other) {
+        if (!production || !production->nested_creation) return false;
+        for (const auto& row : production->nested_creation->relations)
+            if (row.player == player && row.other == other) return row.enemy;
+        return false;
+    };
+    for (const auto& start : impl.setup.control->relations) {
+        if (start.player == start.other) continue;
+        const bool enemy = enemy_in(impl.setup.production, start.player, start.other);
+        if (!start.allied && !enemy && !neutral(start.player) && !neutral(start.other)) continue;
+        const bool allied_now = std::any_of(impl.control->relations.begin(), impl.control->relations.end(),
+            [&](const auto& row) { return row.player == start.player && row.other == start.other && row.allied; });
+        if (allied_now == start.allied && enemy_in(impl.production, start.player, start.other) == enemy) continue;
+        const auto stance = start.allied ? PlayerStance::ally : enemy ? PlayerStance::enemy : PlayerStance::neutral;
+        if (auto reset = set_player_stance(start.player, start.other, stance); !reset) return reset;
+    }
+    return core::Result<void>::success();
+}
 core::Result<void> GalacticSession::change_actor_current_type(EntityId actor, TypeId type) {
     auto& impl = *impl_;
     const auto at = impl.actor_records.find(actor);
@@ -2117,10 +2170,13 @@ core::Result<void> GalacticSession::commit_native_actions(std::span<const Native
     // ordinary PR5 path below remains unchanged for batches without removals.
     // A removal batch is the only shape that carries ordered script steps; several shadows with removals are
     // refused outright (diagnostic, never an abort) instead of silently taking the ordinary path.
-    if (shadows.size() > 1 && std::any_of(shadows.begin(), shadows.end(),
-            [](const auto& shadow) { return !shadow.data_->script_removed.empty(); }))
+    // A story batch's lifts (WST-98) take the same ordered path: each launch follows the birth it lifts.
+    const auto ordered = [](const NativeActionShadow& shadow) {
+        return !shadow.data_->script_removed.empty() || !shadow.data_->script_launch_planets.empty() || shadow.data_->script_fleet_orders;
+    };
+    if (shadows.size() > 1 && std::any_of(shadows.begin(), shadows.end(), ordered))
         return invalid<void>("script removals require a single ordered shadow");
-    if (shadows.size() == 1 && !shadows.front().data_->script_removed.empty()) {
+    if (shadows.size() == 1 && ordered(shadows.front())) {
         const auto& data = *shadows.front().data_;
         using Step = NativeActionShadow::Data::ScriptStep;
         // Every failure that can touch the world is refused in this validation pass, before the first mutation: the
@@ -2150,7 +2206,7 @@ core::Result<void> GalacticSession::commit_native_actions(std::span<const Native
                     || step.payload.size() > galactic_replay_max_payload)
                     return invalid<void>("script batch journal entry is out of range");
                 ++journal_steps;
-            } else if (step.kind == Step::Kind::despawn) {
+            } else if (step.kind == Step::Kind::despawn || step.kind == Step::Kind::launch || step.kind == Step::Kind::fleet) {
                 ++journal_steps;
             }
         }
@@ -2263,6 +2319,8 @@ core::Result<void> GalacticSession::commit_native_actions(std::span<const Native
                 auto balance = math::add(account->second, step.actual);
                 if (!balance) return core::Result<void>::failure(balance.error());
                 account->second = balance.value();
+            } else if (step.kind == Step::Kind::launch || step.kind == Step::Kind::fleet) {
+                continue;
             } else if (step.kind == Step::Kind::despawn && !live.erase(step.actor)) {
                 return invalid<void>("script batch removal is not live at publication");
             } else if (step.kind == Step::Kind::despawn) {
@@ -2309,6 +2367,28 @@ core::Result<void> GalacticSession::commit_native_actions(std::span<const Native
                 at->credits = balance.value(); impl_->dirty[static_cast<std::size_t>(StateSection::players)] = true;
             } else if (step.kind == Step::Kind::journal) {
                 if (auto saved = append_native_effect(step.effect, step.payload); !saved) return saved;
+            } else if (step.kind == Step::Kind::launch) {
+                // The world's launch writes its own journal entry; its actor changes reach the AI with the batch's below.
+                impl_->hold_script_delivery = true;
+                auto launched = launch_native_transport(step.player, step.actor, step.target, false);
+                impl_->hold_script_delivery = false;
+                if (!launched) return core::Result<void>::failure(launched.error());
+                if (launched.value().admitted != step.receipt.admitted || launched.value().object != step.receipt.object
+                    || launched.value().reason != step.receipt.reason) {
+                    impl_->failed = true; return invalid<void>("native action layer disagrees with ordered commit");
+                }
+                movement = impl_->movement_inputs ? std::make_shared<MovementSetup>(*impl_->movement_inputs) : nullptr;
+            } else if (step.kind == Step::Kind::fleet) {
+                // The world's fleet admission writes its own journal entry; its actor changes reach the AI with the batch's below.
+                impl_->hold_script_delivery = true;
+                auto admitted = admit_native_fleet(step.player, step.command, false);
+                impl_->hold_script_delivery = false;
+                if (!admitted) return core::Result<void>::failure(admitted.error());
+                if (admitted.value().admitted != step.receipt.admitted || admitted.value().object != step.receipt.object
+                    || admitted.value().reason != step.receipt.reason) {
+                    impl_->failed = true; return invalid<void>("native action layer disagrees with ordered commit");
+                }
+                movement = impl_->movement_inputs ? std::make_shared<MovementSetup>(*impl_->movement_inputs) : nullptr;
             } else {
                 std::vector<std::uint8_t> payload; detail::put_u64(payload, step.actor);
                 payload.push_back(1); // #8552: written under the emptied-transport rule (see despawn_script_object)

@@ -11,6 +11,7 @@
 #include "eawr/presentation/live/unit_fade.hpp"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1318,6 +1319,91 @@ void music() {
     expect(std::isfinite(fade.level) && near(fade.level, 0.0), "zero level/duration remains finite");
 }
 
+// OPC-21..OPC-23: a script's music against the mode-based music.
+void script_music() {
+    const auto ambient = audio::parse_music_event("Ambient", std::vector<Field>{{"Files", "Calm.MP3"}, {"Loop", "Yes"}});
+    const auto battle = audio::parse_music_event("Battle", std::vector<Field>{{"Files", "Fight.MP3"}, {"Loop", "Yes"}});
+    const auto theme = audio::parse_music_event("Theme", std::vector<Field>{{"Files", "One.MP3, Two.MP3"}, {"Loop", "Yes"}});
+    const auto once = audio::parse_music_event("Once", std::vector<Field>{{"Files", "Sting.MP3"}, {"Loop", "No"}});
+    const auto silent = audio::parse_music_event("Empty", std::vector<Field>{{"Loop", "Yes"}});
+    const auto win = audio::parse_music_event("Win", std::vector<Field>{{"Files", "Win.MP3"}});
+    using Mode = audio::MusicDirector::Mode;
+    audio::Random random(7);
+    audio::MusicDirector director({&ambient}, {&battle}, 3);
+    static_cast<void>(director.begin(random));
+    expect(!director.script(&silent) && !director.script(nullptr) && director.mode() == Mode::ambient,
+           "OPC-21: an event without files leaves the music alone");
+    auto cue = director.script(&theme);
+    expect(cue && cue->file == "One.MP3" && director.mode() == Mode::script, "OPC-21: a script's music takes over");
+    expect(!director.tick(true, random) && director.mode() == Mode::script, "OPC-21: a shot does not replace a script's music");
+    for (int i = 0; i < 5; ++i) expect(!director.tick(false, random), "OPC-21: the quiet count does not replace it either");
+    cue = director.track_ended(random);
+    expect(cue && cue->file == "Two.MP3" && cue->mode == Mode::script, "a looping script event goes on");
+    cue = director.script(&theme);
+    expect(cue && cue->file == "One.MP3", "OPC-21: the same event asked again starts again");
+    cue = director.resume(random);
+    expect(cue && cue->file == "Calm.MP3" && director.mode() == Mode::ambient, "OPC-23: resume returns to the ambient music");
+    static_cast<void>(director.script(&once));
+    expect(!director.track_ended(random) && director.mode() == Mode::none, "a script track that does not loop ends in silence");
+    cue = director.tick(true, random);
+    expect(cue && cue->file == "Fight.MP3" && director.mode() == Mode::battle, "the next shot starts battle music again");
+    director.stop();
+    expect(director.mode() == Mode::none && !director.track_ended(random) && !director.tick(false, random),
+           "OPC-22: stopped music stays silent in a quiet battle");
+    expect(director.tick(true, random) && director.mode() == Mode::battle, "OPC-22: a shot starts battle music after a stop");
+    static_cast<void>(director.script(&theme));
+    cue = director.result(true, &win);
+    expect(cue && cue->file == "Win.MP3" && director.mode() == Mode::victory, "the result music replaces a script's music");
+}
+
+// OPC-19, OPC-24: the words of the script audio calls and the voice switches.
+void script_audio_calls() {
+    using Kind = audio::ScriptAudioCall::Kind;
+    const auto parse = [](const std::string_view name, const std::vector<std::string>& words) {
+        return audio::parse_script_audio_call(name, words);
+    };
+    const auto stop = parse("Stop_SFX_Event", {"Loop_Sound", "42", std::to_string(std::bit_cast<std::uint64_t>(2.5))});
+    expect(stop && stop->kind == Kind::stop_sfx && stop->event == "Loop_Sound" && stop->object == 42 && stop->fade_seconds == 2.5,
+           "OPC-19: a stop names the event, the object and the fade-out");
+    const auto now = parse("Stop_SFX_Event", {"Loop_Sound", "42"});
+    expect(now && now->fade_seconds == 0.0, "OPC-19: without a number the sound stops at once");
+    const auto music = parse("Play_Music", {"Theme"});
+    expect(music && music->kind == Kind::play_music && music->event == "Theme", "OPC-05: music by name");
+    expect(!parse("Play_Music", {}) && !parse("Stop_All_Music", {"1"}) && !parse("Allow_Localized_SFX", {"x"})
+               && !parse("Play_Bink_Movie", {"Intro"}),
+           "words that do not read are not a call");
+
+    audio::ScriptSoundSwitches switches;
+    audio::SfxEvent plain, localized, response, hud, ambient;
+    localized.localized = true;
+    response.unit_response_vo = true;
+    hud.hud_vo = true;
+    ambient.ambient_vo = true;
+    expect(switches.allows(localized) && switches.allows(response) && switches.allows(hud) && switches.allows(ambient),
+           "OPC-24: every class is on at the start");
+    const auto apply = [&](const std::string_view name, const char* flag) {
+        const auto call = parse(name, {flag});
+        return call && switches.apply(*call);
+    };
+    expect(apply("Allow_Localized_SFX", "0") && !switches.allows(localized) && switches.allows(hud) && switches.allows(plain),
+           "OPC-24: localized sounds off");
+    expect(apply("SFXManager.Allow_Localized_SFXEvents", "1") && switches.allows(localized), "OPC-24: and on again");
+    expect(apply("SFXManager.Allow_Unit_Reponse_VO", "0") && !switches.allows(response), "OPC-24: unit responses off");
+    expect(apply("SFXManager.Allow_HUD_VO", "0") && !switches.allows(hud), "OPC-24: HUD voice off");
+    expect(apply("SFXManager.Allow_Ambient_VO", "0") && !switches.allows(ambient) && switches.allows(plain),
+           "OPC-24: ambient voice off");
+    const auto sighted = parse("SFXManager.Allow_Enemy_Sighted_VO", {"0"});
+    expect(sighted && !switches.apply(*sighted), "OPC-24: the enemy-sighted switch belongs to the sighting state");
+    audio::SightingAnnouncements sightings;
+    bool type_seen = true;
+    sightings.set_enemy_seen(true);
+    expect(sightings.observe(type_seen, false, false, false, true) == audio::SightingAnnouncements::Cue::none,
+           "OPC-24: switched off, no enemy is announced");
+    sightings.set_enemy_seen(false);
+    expect(sightings.observe(type_seen, false, false, false, true) == audio::SightingAnnouncements::Cue::enemy,
+           "OPC-24: switched on, the next sighting is announced");
+}
+
 void sighting_service_timing() {
     // SND-42/64, SND-E54, WSU-03: per-object countdown, bypassed while the fade differs from target.
     audio::SightingService service;
@@ -1559,6 +1645,8 @@ int main() {
     attached_voice_positions();
     speakers();
     music();
+    script_music();
+    script_audio_calls();
     announcements();
     sighting_service_timing();
     if (failures != 0) {

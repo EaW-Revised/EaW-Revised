@@ -130,9 +130,12 @@ struct Approaching {
 
 // WMV-10, WMV-13 (#719): where the owner last saw the unit an order on a unit (attack,
 // attack-move, guard) names. Kept every frame the owner sees that unit, while the order stands.
+// `offset` is the ordered unit's own place from that unit, set by each mapping (OR-05): the
+// approach slot, or where the unit stands when the order finds it in range.
 struct Sighting {
     EntityId target{};
     math::Vec3 point{};
+    math::Vec3 offset{};
     friend bool operator==(const Sighting&, const Sighting&) = default;
 };
 

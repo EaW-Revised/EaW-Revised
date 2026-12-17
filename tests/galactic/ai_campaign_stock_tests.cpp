@@ -757,7 +757,8 @@ int live_production(const std::filesystem::path& directory, std::uint64_t frames
         running->stop();
         auto on = eawr::platform::PreparedLiveCampaign::create(files, loaded.catalog, modified, types,
             campaign, setup, "Normal_Default", true, periods);
-        expect(!on && on.error().message.find(missing_fog ? "fog policy" : "authored AI player type") != std::string::npos,
+        if (missing_fog) expect(static_cast<bool>(on), "native AI starts with the code default for an omitted fog policy");
+        else expect(!on && on.error().message.find("authored AI player type") != std::string::npos,
             "explicit native AI opt-in clearly refuses its missing authored input");
         std::cout << "native AI off/on missing " << (missing_fog ? "fog policy" : "AI player mapping") << " checked\n";
     }

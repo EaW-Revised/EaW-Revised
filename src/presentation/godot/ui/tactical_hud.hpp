@@ -355,7 +355,7 @@ public:
     // A minimap point (x, y from -1 to 1) in viewport pixels while the minimap is shown.
     [[nodiscard]] std::optional<std::array<float, 2>> minimap_point(double x, double y) const;
     // #459: what the time panel's buttons and the pause banner's Resume Game do, and #453's
-    // Quit Game. Without handlers the buttons stay inert.
+    // end panel button (quit). Without handlers the buttons stay inert.
     struct TimeHandlers final {
         std::function<void()> pause;
         std::function<void()> fast_forward;

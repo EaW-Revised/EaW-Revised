@@ -35,6 +35,10 @@ namespace eawr::sim::tactical::detail {
 [[nodiscard]] core::Result<math::Vec3> approach_slot(
     const math::Vec3& unit, const math::Vec3& predicted, math::Fixed approach);
 
+// WMV-13: a unit's place from the unit its order names, and that place from another position of it.
+[[nodiscard]] core::Result<math::Vec3> place_offset(const math::Vec3& place, const math::Vec3& target);
+[[nodiscard]] core::Result<math::Vec3> offset_place(const math::Vec3& target, const math::Vec3& offset);
+
 // OR-28: try the nominal slot, then alternate five-degree offsets about the target.
 // The per-unit coordinator uses a quarter turn on either side; group layout remains OR-U1 (#6278).
 // No open point leaves slot placement to the existing planner's fallback.

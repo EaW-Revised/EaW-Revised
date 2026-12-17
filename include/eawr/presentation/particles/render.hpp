@@ -175,6 +175,8 @@ struct VertexStream final {
     // #8471: set when bounds_min/max enclose exactly the vertices (the quad builder keeps them); a producer that
     // appends vertices itself leaves it false and the backend measures the vertices.
     bool bounds_valid{};
+    // Peak alpha of accepted primitives after brightness. Skipped particles contribute nothing.
+    float maximum_alpha{};
     std::uint64_t axis_samples{};
     double axis_max_sine_error{};
     std::uint64_t axis_reversed{};
@@ -199,13 +201,16 @@ struct StreamBuildTimings final {
 // or computed positions, UVs, color, or bounds are nonfinite is skipped as a
 // whole quad; earlier stream contents remain intact. Camera axes are consumed
 // only by camera-facing families (or a kite using the no-direction fallback).
+// Brightness is the registry's validated PS-23 scale. Unit brightness preserves all colour bits.
 void build_stream(const EmitterRenderPlan& plan, std::span<const Particle> particles,
-                  const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* timing = nullptr);
+                  const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* timing = nullptr,
+                  float brightness = 1.0F);
 
 // The same geometry from an emitter-local selection, in the input system's
 // particle order. Selections remain valid until that system advances again.
 void build_stream_subset(const EmitterRenderPlan& plan, std::span<const Particle* const> particles,
-                         const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* timing = nullptr);
+                         const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* timing = nullptr,
+                         float brightness = 1.0F);
 
 // Instanced form of build_stream / build_stream_subset: the same particles, the same order (PS-32 depth sort or V1
 // slot order) and the same skip rules, as one InstanceRow each instead of a quad. Only plans an instanced backend
@@ -213,9 +218,11 @@ void build_stream_subset(const EmitterRenderPlan& plan, std::span<const Particle
 // nothing. Sets bounds_min/max (each row's quad at any rotation) and row_camera.
 [[nodiscard]] bool instanceable_plan(const EmitterRenderPlan& plan) noexcept;
 void build_rows(const EmitterRenderPlan& plan, std::span<const Particle> particles,
-                const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* timing = nullptr);
+                const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* timing = nullptr,
+                float brightness = 1.0F);
 void build_rows_subset(const EmitterRenderPlan& plan, std::span<const Particle* const> particles,
-                       const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* timing = nullptr);
+                       const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* timing = nullptr,
+                       float brightness = 1.0F);
 
 // FNV-1a over the exact float bits of the stream. Equal hashes across runs are
 // the determinism evidence; the hash is not a security primitive.
@@ -243,8 +250,8 @@ public:
     // A backend may then return an instanced resource; create_emitter never does, so callers that build quad streams
     // themselves (projectiles, beams) keep ordinary resources.
     [[nodiscard]] virtual std::uint64_t create_row_emitter(const EmitterRenderPlan& plan) { return create_emitter(plan); }
-    // True when this resource takes instanced rows (build_rows) instead of quads. Fixed for the resource's life, and
-    // read by registry workers, so it must not change after create_row_emitter returned the resource.
+    // True when this resource takes instanced rows (build_rows) instead of quads. The registry caches this
+    // at acquisition, so it must not change after create_row_emitter returns until destroy_emitter.
     [[nodiscard]] virtual bool instanced(std::uint64_t) const noexcept { return false; }
     // Worker-safe buffer preparation: independent resources may prepare concurrently.
     // No engine/scene calls here; update_emitter commits the prepared data in caller order.
@@ -522,8 +529,15 @@ public:
         const CameraFrame& camera, std::vector<EffectFrameStats>& stats);
     // The same batch with one step per handle: new attachment generations use zero while their
     // older drains advance the clock. A size mismatch fails before any instance changes.
+    // In a deferred upload scope an optional nonzero byte per intermediate handle permits
+    // omitting its geometry statistics (including per-emitter axis diagnostics and bounds).
+    // Only opt in handles whose stats are unused. Hashing still forces full geometry.
+    // CPU state, lifetime and render admission still advance. The last sample is drawn even on early exit.
+    // A nonzero lifecycle_only entry omits per-emitter stats and bounds even on a final
+    // sample. This never suppresses stream construction or submission. Hashing forces full stats.
     [[nodiscard]] core::Result<void> advance_all(std::span<const EffectHandle> handles,
-        std::span<const float> delta_seconds, const CameraFrame& camera, std::vector<EffectFrameStats>& stats);
+        std::span<const float> delta_seconds, const CameraFrame& camera, std::vector<EffectFrameStats>& stats,
+        std::span<const std::uint8_t> intermediate = {}, std::span<const std::uint8_t> lifecycle_only = {});
     // N1: advance_all (per-handle steps) in two halves. begin_advance_all resolves the handles, observes the camera and
     // starts the instances' step, stream build and pack on the executor WITHOUT the calling thread, then returns:
     // true started, false nothing was started (no executor able to run async, fewer than two handles, a backend
@@ -601,13 +615,19 @@ private:
     std::thread::id measurement_caller_{};
     double caller_work_ms_{};
     std::size_t batch_task_count_{};
+    // Current position in instances_, or its size when no live handle matches.
+    [[nodiscard]] std::size_t slot_index(EffectHandle handle) const noexcept;
     // The live instance of `handle`, or null.
     [[nodiscard]] Instance* find(EffectHandle handle) const noexcept;
     // Records and returns the unknown-handle diagnostic.
     [[nodiscard]] core::Diagnostic unknown(EffectHandle handle);
     // Builds the instance's streams from its live particles and fills `stats` when given; touches
     // nothing but the instance and `stats`, so instances build concurrently.
-    void build(Instance& instance, const CameraFrame& camera, EffectFrameStats* stats) const;
+    void build(Instance& instance, const CameraFrame& camera, EffectFrameStats* stats,
+        bool intermediate = false, bool lifecycle_only = false) const;
+    void build_streams(Instance& instance, const CameraFrame& camera, float brightness, EffectFrameStats* stats) const;
+    void materialize_pending(Instance& instance);
+    void count_pending_geometry(Instance& instance);
     void step(Instance& instance, float delta_seconds, EffectFrameStats& stats) const;
     // Hands the instance's built streams to the backend (the calling thread only) and counts the work.
     void upload(Instance& instance, bool stepped, bool hashed);
@@ -625,14 +645,16 @@ private:
     // Resolves `handles` to live, distinct instances into batch_, or records the diagnostic.
     [[nodiscard]] core::Result<void> resolve(std::span<const EffectHandle> handles);
     [[nodiscard]] core::Result<void> advance_batch(std::span<const EffectHandle> handles, float uniform_delta,
-        std::span<const float> deltas, const CameraFrame& camera, std::vector<EffectFrameStats>& stats);
+        std::span<const float> deltas, const CameraFrame& camera, std::vector<EffectFrameStats>& stats,
+        std::span<const std::uint8_t> intermediate = {}, std::span<const std::uint8_t> lifecycle_only = {});
     // Runs task(i) for every instance of batch_, on the executor when there is more than one.
     // task(i) builds batch_[i] (on the executor); consume(i) then commits it, on the caller in
     // order: after the barrier, or while later tasks still build when the commit is pipelined.
     [[nodiscard]] core::Result<void> run_batch(const std::function<void(std::size_t)>& task,
         const std::function<void(std::size_t)>& consume);
     // The step, stream build and pack of batch element `index` (instance `instance`, step `delta`); on a worker or the caller.
-    void advance_task(Instance& instance, float delta, const CameraFrame& camera, EffectFrameStats& slot, bool on_caller) const;
+    void advance_task(Instance& instance, float delta, const CameraFrame& camera, EffectFrameStats& slot,
+        bool on_caller, bool intermediate = false, bool lifecycle_only = false) const;
     // N1: the batch begin_advance_all started. Its own instance list: batch_ stays free for the caller's other calls.
     struct AsyncBatch final {
         bool active{};
@@ -657,8 +679,25 @@ private:
     ParticleDetail detail_;
     CullingFrame culling_;
     std::vector<Instance*> batch_;
-    std::vector<Instance*> sorted_;
-    std::vector<std::unique_ptr<Instance>> instances_;
+    // Keep retired keys until the next stable compaction. Lookups can binary-search the
+    // contiguous keys without chasing pointers or disturbing ordered submissions.
+    struct LiveSlot final {
+        EffectHandle handle;
+        std::uint32_t resolved_batch;  // serial duplicate check, next to the handle
+        std::unique_ptr<Instance> owner;
+    };
+    std::vector<LiveSlot> instances_;
+    std::size_t retired_slots_{};
+    // Remember both persistent effects and fresh bursts in the same 8-byte bucket.
+    // These are hints only. Full handles in the live slots remain authoritative.
+    struct LookupBucket {
+        std::uint32_t oldest_plus_one{};
+        std::uint32_t newest{};
+    };
+    void index_slot(std::size_t position) noexcept;
+    static constexpr std::size_t lookup_slots = 4096;
+    std::array<LookupBucket, lookup_slots> lookup_{};
+    std::uint32_t resolve_batch_{};
     std::vector<std::unique_ptr<Instance>> idle_;
     std::vector<std::unique_ptr<LayoutTelemetry>> layout_telemetry_;
     PayloadBudget default_budget_;

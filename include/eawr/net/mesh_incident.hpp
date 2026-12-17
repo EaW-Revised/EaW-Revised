@@ -187,6 +187,11 @@ private:
     // own resend window; starting or completing another incident must not strand those seats on the earlier incident id.
     struct Tail { MeshLossConfirmation confirmation; Time until{}, last_sent{}; };
     std::deque<Tail> tails_;
+    // #10288: a removed seat that was cut off never saw the confirmation that removed it. The survivors keep the confirmation and
+    // send it again, once per report interval, to each removed seat whose pair is open (it may come back at any time while the
+    // room holds it); the seat that receives it leaves with mesh_errors::left and is offered the Rejoin. Bounded by the removals.
+    struct Departed { MeshLossConfirmation confirmation; MeshSeats seats{}; Time last_sent{}; };
+    std::vector<Departed> departed_;
     MeshLinkReport row_;
     std::optional<MeshLossPolicy> policy_;
     std::optional<MeshLossDecision> proposal_;

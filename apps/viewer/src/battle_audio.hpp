@@ -15,6 +15,7 @@
 #include "eawr/data/xml_fwd.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/presentation/audio/ability_history.hpp"
+#include "eawr/presentation/audio/projectile_history.hpp"
 #include "eawr/presentation/audio/sfx.hpp"
 #include "eawr/presentation/audio/announcements.hpp"
 #include "eawr/presentation/audio/health_warning.hpp"
@@ -118,7 +119,8 @@ public:
                std::vector<LiveSessionView::AbilityClick> ability_clicks, const FixedCamera& camera, double delta,
                std::vector<LiveSessionView::ReinforcementFeedback> reinforcement_feedback = {});
     void frame_combat(const LiveSessionView& live, std::vector<BattleEffects::TerminalSound> terminal_sounds = {});
-    void script_sound(const platform::LivePresentationCall& call);
+    // The script audio calls of this frame, one at a time in the order they were made (OPC-19, OPC-21 to OPC-24).
+    void script_audio(const platform::LivePresentationCall& call);
     void add_script_sound_drops(std::uint64_t count) { script_sound_drops_ += count; }
     void release();
     // RP-05: the local player pressed the retreat button and the request was refused.
@@ -180,10 +182,12 @@ public:
         std::uint64_t events_admitted{};
         std::uint64_t events_started{};
         std::uint64_t deaths_2d_refused{};
+        std::uint64_t sample_loads{};
     };
     [[nodiscard]] AttractSilence attract_silenced() const noexcept {
         return {attract_refused_, speech_queued_, speech_class_starts_, attract_3d_refused_, spatial_starts_,
-                attract_events_refused_, events_admitted_, spatial_starts_ + two_d_starts_, attract_2d_deaths_refused_};
+                attract_events_refused_, events_admitted_, spatial_starts_ + two_d_starts_, attract_2d_deaths_refused_,
+                audio_load_rows_.size()};
     }
     // The report's "battle_audio" member, followed by ",\n".
     [[nodiscard]] diagnostics::MemoryCapacity memory_capacity() const;
@@ -418,6 +422,10 @@ private:
     void arm_droids(const sim::tactical::TacticalSnapshot& snapshot, const LiveSessionView& live);
     [[nodiscard]] const std::map<sim::tactical::AbilityKind, Toggle>& toggles_of(const std::string& faction);
     void cue_music(const audio::MusicDirector::Cue& cue);
+    void script_sound(const platform::LivePresentationCall& call); // Play_SFX_Event
+    void script_music(const audio::ScriptAudioCall& call);
+    void stop_music_streams();
+    void stop_script_sfx(const audio::ScriptAudioCall& call);
     // RP-01..RP-04: the faction cues of the space retreat, from the retreat state each snapshot publishes.
     void retreat_cues(const sim::tactical::TacticalSnapshot& snapshot, const LiveSessionView& live);
     // FC-R05: the jump sound of each ship that starts its accelerated flight (type cue, else its owner faction's).
@@ -624,6 +632,9 @@ private:
     std::array<const audio::SfxEvent*, 2> outcome_events_{}; // local faction's space win, lose
     bool outcome_shown_{};
     std::unique_ptr<audio::MusicDirector> music_;
+    audio::ScriptSoundSwitches script_switches_;
+    std::vector<std::string> script_audio_log_; // the script calls applied: "tick name words"
+    std::uint64_t script_refused_{};            // sounds a switched-off class refused
     std::optional<audio::MusicDirector::Cue> pending_music_;
     godot::SubViewport* listener_viewport_{};
     godot::Camera3D* listener_camera_{};
@@ -712,7 +723,7 @@ private:
     // The type of every unit the session has held (a hit's shooter may have died).
     core::FlatIdMap<sim::tactical::TypeId> entity_types_;
     audio::Vec3 listener_position_{};
-    std::set<std::uint64_t> projectiles_seen_;
+    audio::ProjectileHistory projectiles_seen_;
     // The abilities each unit showed active in the last snapshot read. A timed one is remembered as such
     // once it has read frames left, with its latest count: the snapshot of its last active tick reads
     // zero, like an untimed ability, so BA-51 tells a natural end from a switch-off by this history.

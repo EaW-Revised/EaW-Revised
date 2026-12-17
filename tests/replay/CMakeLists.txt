@@ -106,7 +106,7 @@ add_executable(tactical_economy_tests economy_tests.cpp
     economy_purchase_tests.cpp
     economy_complete_tests.cpp
     economy_arrival_tests.cpp)
-target_link_libraries(tactical_economy_tests PRIVATE eawr::sim eawr::platform)
+target_link_libraries(tactical_economy_tests PRIVATE eawr::sim eawr::platform eawr::checkpoint)
 target_compile_features(tactical_economy_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(tactical_economy_tests)
 add_test(
@@ -181,6 +181,7 @@ add_executable(tactical_fighter_tests fighter_tests.cpp
     fighter_scans_targeting_tests.cpp
     fighter_scans_destination_tests.cpp
     fighter_scans_grid_tests.cpp
+    fighter_lost_target_tests.cpp
     fighter_attract_tests.cpp)
 target_link_libraries(tactical_fighter_tests PRIVATE eawr::sim eawr::platform)
 target_compile_features(tactical_fighter_tests PRIVATE cxx_std_20)

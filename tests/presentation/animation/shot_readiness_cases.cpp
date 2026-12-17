@@ -209,9 +209,9 @@ int run_shot_readiness_cases(int argc, char** argv) {
         animation = std::move(parsed.value());
     }
     const eawr::assets::Animation* clip_data = animation ? &*animation : nullptr;
-    const auto census = playback::tracked_bind_census(model.value(), clip_data);
+    const auto census = playback::tracked_bind_census(model.value(), clip_data, playback::Binding::track_names);
     if (!census) { std::cerr << "shot readiness probe refused: census: " << census.error().message << '\n'; return 4; }
-    const auto player = playback::Player::create(model.value(), clip_data);
+    const auto player = playback::Player::create(model.value(), clip_data, playback::Binding::track_names);
     if (!player) { std::cerr << "shot readiness probe refused: player: " << player.error().message << '\n'; return 4; }
     const auto& p = player.value();
 

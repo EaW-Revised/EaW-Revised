@@ -207,6 +207,13 @@ public:
     // command is due. With an intent epoch provider, drains all current intents
     // and preserves their producer epochs for LAN admission. Thread-safe.
     [[nodiscard]] std::vector<sim::tactical::PlayerCommand> take(std::uint64_t next_tick);
+    // #10201 (the paused frame): removes and returns, in sequence order, the queued reinforcement call-ins, restamped to
+    // `completed_tick`, and leaves every other command, the open tick and the reservations (apart from marking these
+    // handed off) as they are. Returns nothing with an intent epoch provider (LAN admission). Thread-safe.
+    [[nodiscard]] std::vector<sim::tactical::PlayerCommand> take_reinforcements(std::uint64_t completed_tick);
+    // The consumer's answer: the `ran` call-ins took effect in the published paused frame, so their reservations end; the
+    // `declined` ones go back to the queue, in sequence order, as if never taken.
+    void settle_reinforcements(std::span<const sim::tactical::PlayerCommand> ran, std::vector<sim::tactical::PlayerCommand> declined);
 
     // Revoke only locally queued unit gestures; handed-off commands remain authoritative.
     void discard_unit_orders(sim::EntityId entity);

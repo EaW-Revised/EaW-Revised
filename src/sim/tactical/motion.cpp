@@ -318,6 +318,78 @@ std::string motion_decimal(const Fixed value) {
     return text;
 }
 
+// #8608 / LSL-P1 (DEV-50): craft, squadron and hangar rows are clamped like ship rows, each to exactly what
+// validate_squadron_table accepts, so a saturated read never refuses the battle content.
+template <typename Clamp>
+void normalize_squadrons(SquadronTable& table, core::LoadNoteBuffer& notes, const Clamp& clamp) {
+    constexpr auto distance = max_motion_coordinate * Fixed::scale;
+    constexpr auto rate = max_motion_rate * Fixed::scale;
+    const auto row = [&](Fixed& value, const std::int64_t minimum, const std::int64_t maximum, const char* tag,
+                         const std::string& object) {
+        clamp(value, minimum, maximum, "EAWR-LOAD-0161", tag, object,
+              "a squadron, craft or hangar value outside what the flight model holds is kept at its nearest edge", "LSL-P1");
+    };
+    const auto point = [&](Vec3& value, const char* tag, const std::string& object) {
+        for (auto* component : {&value.x, &value.y, &value.z}) row(*component, -distance, distance, tag, object);
+    };
+    row(table.side_error_min, 0, rate, "FormationMinimumSideError", "motion rules");
+    row(table.side_error_max, 0, rate, "FormationMaximumSideError", "motion rules");
+    for (auto& craft : table.craft) {
+        const auto object = std::to_string(craft.type_id);
+        row(craft.max_speed, 1, rate, "Max_Speed", object);
+        row(craft.min_speed, 0, rate, "Min_Speed", object);
+        row(craft.rate_of_turn, 1, rate, "Max_Rate_Of_Turn", object);
+        row(craft.lift, 0, rate, "Max_Lift", object);
+        row(craft.thrust, 1, rate, "Max_Thrust", object);
+        row(craft.roll_rate, 0, rate, "Max_Rate_Of_Roll", object);
+        row(craft.strafe_distance, 0, distance, "Strafe_Distance", object);
+        row(craft.follow_distance, 0, distance, "Minimum_Follow_Distance", object);
+        row(craft.attack_distance, 0, distance, "Targeting_Max_Attack_Distance", object);
+        row(craft.layer_z, -distance, distance, "Layer_Z_Adjust", object);
+        row(craft.out_of_combat_defense, -max_out_of_combat_defense * Fixed::scale, Fixed::scale,
+            "Out_Of_Combat_Defense_Adjustment", object);
+        if (craft.spin_away) {
+            row(craft.spin_away->chance, 0, Fixed::scale, "Spin_Away_On_Death_Chance", object);
+            row(craft.spin_away->time, 0, max_spin_seconds * Fixed::scale, "Spin_Away_On_Death_Time", object);
+        }
+    }
+    for (auto& squadron : table.squadrons) {
+        const auto object = std::to_string(squadron.type_id);
+        for (auto& offset : squadron.offsets) point(offset, "Squadron_Offsets", object);
+        row(squadron.guard_chase_range, -distance, distance, "Guard_Chase_Range", object);
+        row(squadron.idle_chase_range, -distance, distance, "Idle_Chase_Range", object);
+        row(squadron.attack_move_response_range, -distance, distance, "Attack_Move_Response_Range", object);
+        row(squadron.autonomous_move_extension_vs_attacker, -distance, distance,
+            "Autonomous_Move_Extension_Vs_Attacker", object);
+        row(squadron.formation_tolerance, 0, distance, "Squadron_Formation_Error_Tolerance", object);
+        row(squadron.formation_deceleration, 0, distance, "OverrideDeceleration", object);
+        row(squadron.formation_type_max_speed, 0, distance, "Max_Speed", object);
+        row(squadron.formation_min_speed, 0, distance, "Min_Speed", object);
+        if (squadron.formation_merge_max_speed) row(*squadron.formation_merge_max_speed, 0, distance, "Max_Speed", object);
+    }
+    const auto hangar = [&](SpawnerProfile& spawner) {
+        const auto object = std::to_string(spawner.type_id);
+        for (auto& bay : spawner.bays) {
+            point(bay.position, "Attachment_Bone", object);
+            point(bay.spawn_vector, "Attachment_Bone", object);
+        }
+        core::LoadNote note;
+        note.code = "EAWR-LOAD-0161";
+        note.object = object;
+        note.tag = "Spawned_Squadron_Delay_Seconds";
+        note.authored_value = std::to_string(spawner.delay_frames);
+        note.retail = "LSL-P1";
+        note.diagnostic_code = std::string(diagnostic_codes::invalid_setup);
+        note.message = "a hangar delay above an hour is kept at an hour";
+        spawner.delay_frames = core::clamp_note(spawner.delay_frames, std::uint32_t{0}, std::uint32_t{30U * 3600U},
+            std::move(note), notes);
+    };
+    for (auto& spawner : table.spawners) hangar(spawner);
+    for (auto& [key, spawner] : table.campaign_spawners) hangar(spawner);
+    for (auto& [type, tiers] : table.tech_spawners)
+        for (auto& spawner : tiers) hangar(spawner);
+}
+
 } // namespace
 
 void normalize_motion(MotionTable& table, core::LoadNoteBuffer& notes) {
@@ -359,6 +431,7 @@ void normalize_motion(MotionTable& table, core::LoadNoteBuffer& notes) {
           "Nebula_Ability_Disable_Time", "motion rules", "invalid nebula service content");
     clamp(table.squadrons.space_idle_speed, 0, rate_limit_raw, "EAWR-LOAD-0158", "SpaceIdleMovementSpeed",
           "motion rules", "the idle speed must be in [0, 1024]");
+    normalize_squadrons(table.squadrons, notes, clamp);
     // An unbound table has no path rules to normalize; keep its identity unchanged.
     if (table.profiles.empty() && table.footprints.empty() && !table.avoidance) return;
     clamp(table.rules.arc_degrees, 1, max_motion_arc_degrees * Fixed::scale, "EAWR-LOAD-0151", "MaxRotationsSpace",

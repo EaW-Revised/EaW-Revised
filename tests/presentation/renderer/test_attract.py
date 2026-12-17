@@ -105,6 +105,15 @@ class AttractStructure(unittest.TestCase):
         self.assertIn(r'\"sfx_3d\": {\"refused\"', runner)
         self.assertIn(r'\"audio_events\": {\"refused\"', runner)
 
+    def test_silent_battle_skips_sample_io_after_cue_binding(self):
+        source = (SRC / "battle_audio_prepare.cpp").read_text(encoding="utf-8")
+        preload = source[source.index("void BattleAudio::start_preload("):source.index("void BattleAudio::finish_prepare(")]
+        gate = preload.index("if (!admits_battle_audio())")
+        stop = preload.index("return;", gate)
+        self.assertIn("samples_prepared_ = true;", preload[gate:stop])
+        for path in ("enqueue_audio_batches(", "start_audio_readers(", "prepare_audio(", "finish_prepare("):
+            self.assertLess(stop, preload.index(path))
+
     def test_summary_music_and_its_loops_use_the_battle_admission_gate(self):
         events = (SRC / "battle_audio_events.cpp").read_text(encoding="utf-8")
         music = events[events.index("void BattleAudio::cue_music("):events.index("void BattleAudio::update_music(")]
@@ -263,6 +272,7 @@ class AttractGraphical(unittest.TestCase):
         self.assertGreater(speech["refused"], 0, "the gate saw the battle's own speech-class events")
         self.assertEqual(result["audio_events"]["admitted"], 0)
         self.assertEqual(result["audio_events"]["started"], 0)
+        self.assertEqual(result["audio_events"]["sample_loads"], 0)
 
     def test_capital_ship_death_admits_no_battle_audio_contract(self):
         # MAT-18: run the real demo, published death records and BattleAudio admission together.
@@ -276,6 +286,7 @@ class AttractGraphical(unittest.TestCase):
         self.assertGreater(result["audio_events"]["refused"], 0)
         self.assertEqual(result["audio_events"]["admitted"], 0)
         self.assertEqual(result["audio_events"]["started"], 0)
+        self.assertEqual(result["audio_events"]["sample_loads"], 0)
         self.assertEqual(result["speech"]["queued"], 0)
         self.assertEqual(result["speech"]["started"], 0)
         self.assertTrue(result["session_freed"])

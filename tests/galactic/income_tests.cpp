@@ -53,7 +53,7 @@ gc::GalacticSetup setup() {
     s.fiscal = gc::FiscalSetup{f(2500), {{1, true, f(1)}, {2, true, f(1)}}, {}};
     s.production.emplace(); s.production->maximum_human_queue = 5;
     for (gc::PlayerId player = 1; player <= 2; ++player)
-        s.production->players.push_back({player, true, false, true, f(100), {}, {}, {}, {}});
+        s.production->players.push_back({player, true, false, true, f(100), {}, {}, {}, {}, {}});
     s.income.emplace();
     gc::EconomicType planet; planet.type = 900;
     planet.reductions = {{2000, 1, d("0.2"), false, true}, {2000, 1, d("0.25"), true, true}};
@@ -290,7 +290,7 @@ void several_mining_blocks_per_object() {
                 "the planet's income is its base plus the income bonus plus the upkeep");
             auto inputs = *config.income; inputs.planets[0].destroyed = true;
             inputs.sources = {{ability_fixture::orbital_structure, source.type, planet, config.planets[0].owner, false, true}};
-            expect(take(gc::planet_income_bonus(inputs, planet, config.planets[0].owner, f(100))) == take(eawr::sim::math::add(bonus, upkeep)),
+            expect(take(gc::planet_income_bonus(inputs, planet, f(100))) == take(eawr::sim::math::add(bonus, upkeep)),
                 "the standalone reader sums the blocks of one object");
             const auto identities = eawr::checkpoint::game_identities(config);
             const auto saved = take(eawr::checkpoint::save_game_checkpoint(game, identities));
@@ -384,7 +384,7 @@ void ruined_income_readers() {
                 "ruined mining publication uses the authored base and colony multiplier");
             auto inputs = *config.income; inputs.planets[0].destroyed = true;
             inputs.sources = {{ability_fixture::orbital_structure, source.type, planet, config.planets[0].owner, false, true}};
-            expect(take(gc::planet_income_bonus(inputs, planet, config.planets[0].owner, f(base))) == mining,
+            expect(take(gc::planet_income_bonus(inputs, planet, f(base))) == mining,
                 "standalone mining reader accepts a ruined current planet");
             bool sampled = false;
             std::vector<std::string> hashes;
@@ -486,6 +486,14 @@ void nested_sources() {
         }
         config.income->types[1].gambling.reset();
         config.income->sources.push_back({hero, 1000, 1, 1, false, true});
+        // WGEP-175: the fleet's transport stands for company type 950, which authors its own bonus; only the transport's
+        // current type registers.
+        config.census->types.insert(config.census->types.begin() + 1, {950, {}, 0, {1100}, true, 1100});
+        for (auto& actor : config.census->objects) if (actor.id == container) actor.original_type = 950;
+        // A company binds only to a type with the transport movement role.
+        for (auto& type : config.movement->types) if (type.type == 1100) { type.transport = true; type.fleet_container = false; type.hyperspace_speed = f(2); }
+        auto company_profile = config.income->types[1]; company_profile.type = 950;
+        config.income->types.insert(config.income->types.begin() + 1, company_profile);
         auto invalid = config; invalid.income->sources.back().planet = 3;
         expect(!gc::GalacticSession::create(invalid), "nested income binding rejects a location different from its live parent");
         auto game = take(eawr::campaign::GameSession::create(config));
@@ -498,6 +506,11 @@ void nested_sources() {
             return rows ? std::count_if(rows->begin(), rows->end(), [](const auto& row) { return row.source_type == 1000; }) : 0;
         };
         expect(bonus(1) == 2, "carried hero and direct companion each contribute exactly once");
+        const auto company_rows = [&] {
+            const auto& rows = game.galaxy().snapshot()->economy_forecast()->planets[0].modifiers;
+            return rows ? std::count_if(rows->begin(), rows->end(), [](const auto& row) { return row.source_type == 950; }) : 0;
+        };
+        expect(company_rows() == 0, "the company type a transport stands for registers no bonus");
         take(game.submit(buy(0, 1))); step();
         expect(game.galaxy().snapshot()->production()->planets[0].queues[0][0].price == f(50),
             "nested discount uses category winners alongside the planet discount");
@@ -1638,10 +1651,80 @@ void malformed_service_restore() {
     production_case("queue entry is invalid", "queue entry of an unlisted builder is refused", [](auto& t) {
         gc::ProductionEntry entry{}; entry.type = 2000; entry.builder = 99; t->planets[0].queues[0].push_back(entry); });
 }
+// WGEP-10: a unit at a planet its owner does not own counts for the planet's owner; an
+// ownership change ends the old owner's units until they leave and arrive again.
+void foreign_unit_income() {
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter pool(workers);
+        auto config = setup();
+        config.rules.fiscal_cycle_frames = 100000;
+        gc::EconomicType upkeep; upkeep.type = 1000; upkeep.mining = gc::PlanetIncomeAbility{{}, f(-3), f(1)};
+        config.income->types = {upkeep}; config.income->sources.clear();
+        const auto fleet = config.fleets[1].id;
+        expect(config.fleets[1].owner == 2 && config.planets[0].owner == 1, "the second fleet belongs to the other player");
+        config.fleets.erase(config.fleets.begin());
+        config.fleets[0].orbit = config.planets[1].id;
+        auto game = take(gc::GalacticSession::create(config));
+        std::vector<std::string> hashes;
+        const auto step = [&](const gc::GameCommand& command) {
+            take(game.submit(command));
+            hashes.push_back(take(game.step(pool)).state_hash.get());
+        };
+        const auto actual = [&] { return game.snapshot()->economy_input_generation()->income->at(0).second; };
+        expect(actual() == f(10), "the foreign fleet starts elsewhere");
+        step(orbit(0, {2}, 1, fleet, 1));
+        expect(actual() == f(7), "the planet's owner pays the foreign unit's upkeep");
+        step(owner(1, {1}, 2, 1, 2));
+        expect(actual() == f(7), "the new owner's unit counts for its owner");
+        step(owner(2, {1}, 3, 1, 1));
+        expect(actual() == f(10), "losing the planet ends the old owner's unit although it stays");
+        const auto identities = eawr::checkpoint::game_identities(config);
+        eawr::campaign::GameSession campaign = take(eawr::campaign::GameSession::create(config));
+        for (const auto& command : {orbit(0, {2}, 1, fleet, 1), owner(1, {1}, 2, 1, 2), owner(2, {1}, 3, 1, 1)}) {
+            take(campaign.submit(command)); take(campaign.step(pool));
+        }
+        const auto saved = take(eawr::checkpoint::save_game_checkpoint(campaign, identities));
+        auto loaded = take(eawr::checkpoint::load_game_checkpoint(saved, identities, {}, pool));
+        expect(take(eawr::checkpoint::save_game_checkpoint(loaded.session, identities)) == saved,
+            "a withdrawn source restores from a checkpoint");
+        step(orbit(3, {2}, 4, fleet, 3));
+        step(orbit(4, {2}, 5, fleet, 1));
+        expect(actual() == f(7), "the unit counts again after it leaves and arrives");
+        if (reference.empty()) reference = hashes;
+        else expect(hashes == reference, "foreign unit income is equal on 1/2/4/8 workers");
+    }
+}
+// WGUI-13/192: another owner's planet publishes its rows only to a viewer who knows the breakdown; a faction that benefits
+// from a corruption there always gets its own share.
+void foreign_planet_publication() {
+    for (const bool spied : {false, true}) {
+        auto config = ability_fixture::ruins_setup(false);
+        const auto planet = config.planets[0].id;
+        const auto viewer = config.observer->human_observers.front();
+        expect(config.planets[0].owner != viewer, "the fixture's first planet is foreign to the viewer");
+        config.economy_corruption->planets[0].siphon = {};
+        const auto piracy = static_cast<std::size_t>(gc::corruption_fixture::Type::piracy);
+        config.economy_corruption->income_factors[piracy] = d("0.5");
+        const auto mask = spied ? gc::bit(gc::Intelligence::income_breakdown) : gc::IntelligenceMask{};
+        for (auto& row : config.observer->players) {
+            row.default_intelligence = mask;
+            row.benefits_from_corruption = row.player == viewer;
+        }
+        for (auto& row : config.observer->records) row.mask = mask;
+        auto game = take(gc::GalacticSession::create(config));
+        const auto& rows = game.snapshot()->economy_forecast()->planets;
+        const auto row = std::find_if(rows.begin(), rows.end(), [&](const auto& value) { return value.planet == planet; });
+        expect(row != rows.end() && row->actual.has_value() == spied && row->breakdown.has_value() == spied,
+            "a foreign planet's income and rows need the viewer's own knowledge");
+        expect(row != rows.end() && row->corruption_cut && row->corruption_cut->raw() > 0,
+            "the viewer's corruption share is published with or without that knowledge");
+    }
+}
 } // namespace
 int case_galactic_income_tests() {
     try { income_breakdown_rows(); mod_space_mining(); several_mining_blocks_per_object(); malformed_service_restore(); math_rules(); owner_qualified_reductions(); filters(); planet_reduction_cards(); technology_price_planets(); technology_price_callbacks(); lifecycle_and_queues(); replay_checkpoint(); installed_data(); publication_cache(); political_income_retention(); land_return_publication();
-        gathered_reduction_categories(); nonplanet_galaxy_wide_time(); nested_sources(); ruined_income_readers(); income_memos_follow_inputs(); }
+        gathered_reduction_categories(); nonplanet_galaxy_wide_time(); nested_sources(); ruined_income_readers(); income_memos_follow_inputs(); foreign_unit_income(); foreign_planet_publication(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return failures ? 1 : 0;
 }

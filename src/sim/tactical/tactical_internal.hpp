@@ -88,7 +88,11 @@ inline constexpr std::uint8_t opcode_script_face_immediate = 61; // Lua Face_Imm
 inline constexpr std::uint8_t opcode_script_reset_ability_counter = 62; // Lua Reset_Ability_Counter
 inline constexpr std::uint8_t opcode_script_prevent_opportunity_fire = 63; // Lua Prevent_Opportunity_Fire: flag and zero reserved word
 inline constexpr std::uint8_t opcode_attack_detour = 66; // OR-29/WTA-28: the AI's attack positioning detour: point
-inline constexpr std::uint8_t max_command_opcode = opcode_attack_detour;
+inline constexpr std::uint8_t opcode_script_fog_reveal = 67; // V-25 Lua FogOfWar.Reveal / Undo_Reveal: player, mode, handle, circle
+inline constexpr std::uint8_t opcode_script_teleport_facing = 68; // Lua Teleport_And_Face onto a map marker: world point, facing
+inline constexpr std::uint8_t opcode_script_poll_creations = 69; // TL-20: a script's poll of its waiting creations: the rounds, then a zero word
+inline constexpr std::uint8_t opcode_script_debit = 70; // WGA-100 (#10169): a script's debit: Q24 credits
+inline constexpr std::uint8_t max_command_opcode = opcode_script_debit;
 
 [[nodiscard]] core::Diagnostic diagnostic(
     std::string_view code,
@@ -121,12 +125,16 @@ void append_event(std::vector<std::uint8_t>& bytes, const Event& event);
 
 // Checks that do not depend on session state: issuer declared and commandable, unit list
 // size and order, attack target nonzero. `land_domain` is whether the battle is a land battle: the land-only ability kinds
-// (the vocabulary appended after the 32 space kinds) are refused everywhere else.
+// (the vocabulary appended after the 32 space kinds) are refused everywhere else. `story_battle` is whether the setup
+// carries a story: there a background player (declared, not commandable) issues its script and AI orders too (TL-27),
+// though never a seat or debug command.
 [[nodiscard]] core::Result<void> validate_command_shape(
     const PlayerCommand& command,
     const std::vector<Player>& players,
     std::string_view context,
     std::string_view logical_path,
-    bool land_domain = false);
+    bool land_domain = false,
+    bool story_battle = false,
+    bool shared_sides = false);
 
 } // namespace eawr::sim::tactical::detail

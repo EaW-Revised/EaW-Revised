@@ -151,6 +151,16 @@ bool GalacticMode::State::build_view() {
     }
     galactic_view::GalaxySnapshotStub snapshot = galactic_view::synthetic_galaxy();
     galaxy_setup = galactic_view::synthetic_live_setup();
+    // The synthetic galaxy's AI seat is a selectable local seat too (the Underworld command bar): the session publishes a
+    // view only to a human seat, so the seat the run observes from is seated as the human it is here.
+    if (options.seat != 0) {
+        for (auto& seat : galaxy_setup.seats)
+            if (seat.seat_id == sim::SeatId{options.seat} && seat.active && seat.kind != sim::SeatKind::human) {
+                seat.kind = sim::SeatKind::human;
+                seat.human_side_id = seat.player;
+            }
+        for (auto& seat : snapshot.seats) if (seat.id == options.seat && seat.active) seat.human = true;
+    }
     if (options.hud_provider && !options.hud_provider->configure_scene(*this, snapshot)) return false;
     if (filesystem) {
         std::optional<core::gc_load::Scope> step(std::in_place, "gc.build_view.catalog");
@@ -875,10 +885,8 @@ bool GalacticMode::State::refresh_game() {
     if (stayout_hint && stayout_hint->is_visible() && godot::Time::get_singleton()->get_ticks_msec() >= stayout_hint_until_msec) stayout_hint->hide();
     // #9283: a seat with no battle side (it stayed out) keeps the galaxy's independent orders while the child runs.
     stayout_orders_open = false; stayout_conflict.reset();
-    if (frame.conflict && frame.battle && !frame.pending_conflict && frame.summary_hold == 0 && galaxy->local.player != 0) {
-        const auto& seats = frame.conflict->seats;
-        const auto binding = std::find_if(seats.begin(), seats.end(), [&](const auto& row) { return row.seat == sim::SeatId{galaxy->local.seat}; });
-        if (binding == seats.end() || binding->player == 0) { stayout_orders_open = true; stayout_conflict = frame.conflict; }
+    if (galactic_view::stayout_orders_open(frame, sim::SeatId{galaxy->local.seat}, galaxy->local.player)) {
+        stayout_orders_open = true; stayout_conflict = frame.conflict;
     }
     service_stayout_proof(frame);
     published_hero_returns = frame.hero_returns;
@@ -888,11 +896,14 @@ bool GalacticMode::State::refresh_game() {
         fleet_layout_dirty = true;
         fleet_popup_publication.reset();
     }
-    if (frame.latest == published_snapshot || frame.latest == unchanged_snapshot) return true;
+    // #10287: a console reveal change under the pause redraws the publication that is already drawn.
+    const bool reveal_redraw = std::exchange(reveal_redraw_pending, false);
+    if (!reveal_redraw && (frame.latest == published_snapshot || frame.latest == unchanged_snapshot)) return true;
     seen_session_tick = frame.latest->clock().session_tick;
     // #10260: a paused publication that shows nothing new keeps what is drawn. A story change under the pause (a spawn, a
     // lock) arrives as a changed column and refreshes as usual.
-    if (published_snapshot && frame.latest->clock().pause_depth != 0) {
+    if (reveal_redraw) { if (published_snapshot && frame.latest->clock().pause_depth != 0) ++paused_refreshes["reveal"]; }
+    else if (published_snapshot && frame.latest->clock().pause_depth != 0) {
         // The newest unchanged one shows what is drawn too, and shares more storage with its successors.
         const auto change = galactic_view::paused_publication_change(pause_guard, *frame.latest,
             unchanged_snapshot ? *unchanged_snapshot : *published_snapshot, sim::SeatId{galaxy->local.seat}, frame.session_tick);
@@ -1050,6 +1061,11 @@ void GalacticMode::State::apply_selection(const galactic_view::SelectionEffects&
     const auto target = std::find_if(galaxy->planets.begin(), galaxy->planets.end(),
         [&](const auto& p) { return p.id == effects.target; });
     if (effects.position && target != galaxy->planets.end()) seat_flight().position(target->position);
+    // WST-38: the original raises STORY_SELECT_PLANET on every selection of a planet, the same one again and an
+    // undiscovered one included, before anything else about it.
+    if (effects.tutorial && target != galaxy->planets.end() && game
+        && game->story_listens_for_click(sim::galactic::story::select_planet_click))
+        submit_gui_click(std::string(sim::galactic::story::select_planet_click) + std::to_string(target->id));
     if (effects.changed) {
         selected_planet = map_input.selected;
         ++selection_invalidations; // WGUI-48: invalidate display/build choices before refresh.
@@ -1588,6 +1604,13 @@ bool GalacticMode::ready(Node3D& host) {
     // profile: MSAA / SMAA / supersampling there would only allocate targets and share the layers' VRAM allowance.
     state.galaxy_host = memnew(Node3D);
     state.galaxy_viewport->add_child(state.galaxy_host);
+    // Solo preparation just walked the entire catalog. Keep the mounted XML
+    // and the finished tables, but release the duplicate merged objects before
+    // uploading the galaxy and restoring a checkpoint. Later lookups refill on demand.
+    if (state.campaign_root && state.marker_catalog) {
+        const core::gc_load::Scope trim("gc.release_resolved_objects");
+        state.marker_catalog->release_resolved_objects();
+    }
     // Preparation has copied its simulation inputs: bound the model LRU now instead of after the
     // upload phase, which decodes through assets::load_model and never touches the cache. start_game
     // sets the same budget again and flips the gameplay phase (the zero-gameplay-decode gate).
@@ -1684,19 +1707,16 @@ bool GalacticMode::ready(Node3D& host) {
         }
         if (choice == galactic_view::BattleChoice::join_first || choice == galactic_view::BattleChoice::join_second
             || choice == galactic_view::BattleChoice::stay_out) {
-            // D11: the local seat joins a side of a battle its faction is not in, or stays on the galaxy (no battle player);
-            // the session command is the authority.
+            // D11: the local seat joins a side of a battle its faction is not in, or stays on the galaxy (no battle player); the
+            // session command is the authority.
             const auto join_frame = owner->game->frame(sim::SeatId{owner->galaxy->local.seat});
             const bool first = choice == galactic_view::BattleChoice::join_first;
             const bool stay_out = choice == galactic_view::BattleChoice::stay_out;
-            // #9635: the third button toggles the seat's agreed choice, stay_out <-> spectate; the session command is the authority.
+            // #10375: "Stay out" keeps the seat on the galaxy (stay_out) and never loads the battle; watching is the
+            // galaxy's "Watch battle" button (watch_running_battle).
             if (!join_frame.latest) return false;
-            const auto& control = join_frame.latest->seat_control();
-            const bool spectating = control && control->battle && std::any_of(control->battle->joins.begin(), control->battle->joins.end(), [&](const auto& row) {
-                return row.seat == sim::SeatId{owner->galaxy->local.seat} && row.side == sim::galactic::BattleJoinSide::spectate;
-            });
             const auto order = platform::battle_join_order(join_frame, sim::SeatId{owner->galaxy->local.seat}, conflict,
-                stay_out ? (spectating ? sim::galactic::BattleJoinSide::stay_out : sim::galactic::BattleJoinSide::spectate)
+                stay_out ? sim::galactic::BattleJoinSide::stay_out
                     : first ? sim::galactic::BattleJoinSide::first : sim::galactic::BattleJoinSide::second);
             if (order) { owner->game->submit(*order); ++owner->submitted_orders; }
             // #8802: the join click and the side it chose (the player team or the other side) are traced too.
@@ -1732,12 +1752,13 @@ bool GalacticMode::ready(Node3D& host) {
         if (choice == galactic_view::BattleChoice::join_first || choice == galactic_view::BattleChoice::join_second
             || choice == galactic_view::BattleChoice::stay_out) {
             const bool first = choice == galactic_view::BattleChoice::join_first;
+            const bool bystander = choice == galactic_view::BattleChoice::stay_out;
             UtilityFunctions::print(String(galactic_view::VoteTrace::join_click(frame, sim::SeatId{owner->galaxy->local.seat},
-                owner->galaxy->local.player, conflict, !frame.battle_join || choice == galactic_view::BattleChoice::stay_out ? 0
+                owner->galaxy->local.player, conflict, !frame.battle_join || bystander ? 0
                     : first ? frame.battle_join->first_player : frame.battle_join->second_player,
                 false, galactic_view::vote_trace_utc(), already_sent ? galactic_view::BattleClickRefusal::already_sent
                     // #9966: a fighting join pressed after the timeout is refused by the dialog, as the session would refuse it.
-                    : choice != galactic_view::BattleChoice::stay_out && frame.battle_join && frame.session_tick >= frame.battle_join->deadline_tick
+                    : !bystander && frame.battle_join && frame.session_tick >= frame.battle_join->deadline_tick
                         ? galactic_view::BattleClickRefusal::timeout_passed
                         : galactic_view::BattleClickRefusal::unavailable).c_str()));
             return;
@@ -1964,8 +1985,9 @@ std::optional<int> GalacticMode::process(const double delta) {
     if (state.tactical) state.tactical->set_pointer_blocked(!feed_allowed);
     const auto mouse_mode = capture_preview ? Input::MOUSE_MODE_CAPTURED
         : state.tactical && ui::hide_battlecam_cursor(state.tactical->battlecam_active(), world_allowed, modal)
-        ? Input::MOUSE_MODE_HIDDEN : confine ? Input::MOUSE_MODE_CONFINED : Input::MOUSE_MODE_VISIBLE;
+        ? Input::MOUSE_MODE_HIDDEN : confine ? confined_mouse_mode : Input::MOUSE_MODE_VISIBLE;
     if (input && input->get_mouse_mode() != mouse_mode) input->set_mouse_mode(mouse_mode);
+    if (input && display) keep_pointer_inside(*display, *input, confine && mouse_mode == confined_mouse_mode);
     // The first frame is drawn once the second process call runs; one log line per load.
     if (state.load_trace_frames < 2 && ++state.load_trace_frames == 2) {
         if (const auto line = core::gc_load::trace.finish(core::build_identity()))
@@ -3049,6 +3071,7 @@ struct GalaxyConsoleLink final : presentation::console::GalaxyLink {
             [](const auto& seat) { return seat.active && seat.kind == sim::SeatKind::human; }));
         // The draw-only reveal is single-player only (#3931): one seat must not see what the other humans hide.
         if (galactic_view::reveal_refusal(shown, humans, false, static_cast<bool>(state_.options.lan_match)) != nullptr) return false;
+        if (state_.options.galactic_reveal != shown) state_.reveal_redraw_pending = true; // #10287
         state_.options.galactic_reveal = shown;
         return true;
     }

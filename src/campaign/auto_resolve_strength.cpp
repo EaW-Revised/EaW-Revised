@@ -310,15 +310,6 @@ struct Contribution {
     std::optional<Fixed> weakest_power;
     bool superweapon{}, killer{};
 };
-core::Result<std::uint32_t> mask(const std::vector<std::string>& names, const std::span<const units::EnumValue> bits) {
-    std::uint32_t result{};
-    for (const auto& name : names) {
-        const auto found = std::find_if(bits.begin(), bits.end(), [&](const auto& value) { return same(value.name, name); });
-        if (found == bits.end()) return fail<std::uint32_t>("unknown strength category: " + name);
-        result |= static_cast<std::uint32_t>(found->value);
-    }
-    return core::Result<std::uint32_t>::success(result);
-}
 core::Result<Contribution> contribution(const AutoResolveCombatant& combatant, const AutoResolveSides& gathered,
     const units::GalacticTypeTable& types, const std::span<const AutoResolveCategory> categories,
     const std::span<const units::EnumValue> bits) {
@@ -331,16 +322,14 @@ core::Result<Contribution> contribution(const AutoResolveCombatant& combatant, c
     const auto add_type = [&](const std::string_view name, const std::int32_t count, const std::size_t total) -> core::Result<void> {
         const auto* type = types.find(name);
         if (!type) return fail<void>("strength contribution needs resolved type");
-        const auto type_mask = mask(type->category_mask, bits);
-        if (!type_mask) return core::Result<void>::failure(type_mask.error());
+        const auto type_mask = auto_resolve_category_bits(type->category_mask, bits);
         const auto multiplier = Fixed::from_integer(count);
         if (!multiplier) return core::Result<void>::failure(multiplier.error());
         const auto power = sim::math::multiply(type->ai_combat_power.value_or(Fixed{}), multiplier.value());
         if (!power) return core::Result<void>::failure(power.error());
         for (std::size_t i = 0; i < categories.size(); ++i) {
-            const auto category = mask({categories[i].name}, bits);
-            if (!category) return core::Result<void>::failure(category.error());
-            if ((type_mask.value() & category.value()) == 0) continue;
+            const auto category = auto_resolve_category_bits({&categories[i].name, 1}, bits);
+            if ((type_mask & category) == 0) continue;
             auto sum = sim::math::add(result.force[i + 2], power.value());
             if (!sum) return core::Result<void>::failure(sum.error());
             result.force[i + 2] = sum.value();
@@ -379,9 +368,8 @@ core::Result<Contribution> contribution(const AutoResolveCombatant& combatant, c
     if (combatant.has_special_abilities && !bonus_type) return fail<Contribution>("unknown hero bonus type");
     const std::vector<units::GalacticStrengthBonus> empty_bonuses;
     for (const auto& bonus : combatant.has_special_abilities ? bonus_type->strength_bonuses : empty_bonuses) {
-        const auto bonus_mask = mask(bonus.categories, bits);
-        if (!bonus_mask) return core::Result<Contribution>::failure(bonus_mask.error());
-        if (bonus_mask.value() == 0) continue; // WAR-83: no category means no bonus
+        const auto bonus_mask = auto_resolve_category_bits(bonus.categories, bits);
+        if (bonus_mask == 0) continue; // WAR-83: no category means no bonus
         Fixed value;
         if (bonus.defense) {
             value = bonus.enhancement.value_or(Fixed{});
@@ -391,22 +379,34 @@ core::Result<Contribution> contribution(const AutoResolveCombatant& combatant, c
             value = sum.value();
         }
         for (std::size_t bit = 0; bit < result.bonuses.size(); ++bit)
-            if ((bonus_mask.value() & (std::uint32_t{1} << bit)) != 0)
+            if ((bonus_mask & (std::uint64_t{1} << bit)) != 0)
                 result.bonuses[bit] = std::max(result.bonuses[bit], value);
     }
     if (!combatant.hero_type.empty()) {
         const auto* hero = types.find(combatant.hero_type);
         if (!hero) return fail<Contribution>("unknown superweapon hero type");
-        const auto hero_mask = mask(hero->category_mask, bits);
-        const auto super_mask = mask({"Super"}, bits);
-        if (!hero_mask) return core::Result<Contribution>::failure(hero_mask.error());
-        if (!super_mask) return core::Result<Contribution>::failure(super_mask.error());
-        result.superweapon = (hero_mask.value() & super_mask.value()) != 0;
+        result.superweapon = auto_resolve_is_superweapon(hero->category_mask, bits);
     }
     result.killer = combatant.contains_superweapon_killer;
     return core::Result<Contribution>::success(std::move(result));
 }
 } // namespace
+
+std::uint64_t auto_resolve_category_bits(const std::span<const std::string> names,
+    const std::span<const units::EnumValue> bits) noexcept {
+    std::uint64_t result{};
+    for (const auto& name : names) {
+        const auto found = std::find_if(bits.begin(), bits.end(), [&](const auto& value) { return same(value.name, name); });
+        if (found == bits.end()) return 0; // WAR-128: one unknown name rejects the whole list
+        result |= static_cast<std::uint64_t>(found->value);
+    }
+    return result;
+}
+
+bool auto_resolve_is_superweapon(const std::span<const std::string> names, const std::span<const units::EnumValue> bits) noexcept {
+    const std::string super = "Super"; // WAR-129: the original looks this one name up in the data's enum
+    return (auto_resolve_category_bits(names, bits) & auto_resolve_category_bits({&super, 1}, bits)) != 0;
+}
 
 bool auto_resolve_force_vanished(const ConflictRecord& conflict, const AutoResolveRoster& roster, const ConflictForce& force) {
     if (force.id == conflict.station && force.owner == roster.planet.owner) return false; // the station base is not a roster object

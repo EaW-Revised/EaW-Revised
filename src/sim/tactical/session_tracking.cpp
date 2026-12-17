@@ -483,21 +483,8 @@ core::Result<TacticalSession::Impl::SlicedSearch> TacticalSession::Impl::start_s
     }
 
 EntityId TacticalSession::Impl::approach_target(const LiveUnit& unit) noexcept {
-        if (!unit.motion) return invalid_entity_id;
-        const auto& order = unit.state.order;
-        if (order.detour) return invalid_entity_id; // OR-29: no approach while the unit flies its detour
-        switch (order.kind) {
-        case OrderKind::attack:
-            if (unit.combat && !(unit.combat->direct && unit.combat->attack_target == order.target)) {
-                return invalid_entity_id;
-            }
-            return order.target;
-        case OrderKind::attack_move:
-        case OrderKind::guard:
-            return order.target;
-        default:
-            return invalid_entity_id;
-        }
+        if (unit.state.order.detour) return invalid_entity_id; // OR-29: no approach while the unit flies its detour
+        return order_unit(unit);
     }
 
 EntityId TacticalSession::Impl::order_unit(const LiveUnit& unit) noexcept {
@@ -621,6 +608,11 @@ core::Result<TacticalSession::Impl::ApproachPlan> TacticalSession::Impl::approac
         if (!slot) return core::Result<ApproachPlan>::failure(slot.error());
         plan.slot = slot.value();
         plan.centre = predicted.value();
+        const auto base = predicted_approach_position(target, target.state.position, frame, plan.prediction_frame);
+        if (!base) return core::Result<ApproachPlan>::failure(base.error());
+        const auto offset = detail::place_offset(plan.slot, base.value());
+        if (!offset) return core::Result<ApproachPlan>::failure(offset.error());
+        plan.offset = offset.value();
         return core::Result<ApproachPlan>::success(plan);
     }
 

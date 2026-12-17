@@ -5,6 +5,8 @@
 #include "eawr/sim/tactical/replay.hpp"
 #include "eawr/sim/tactical/combat.hpp"
 #include "eawr/sim/tactical/abilities.hpp"
+#include "../../skirmish/land_test_support.hpp"
+#include "../../support/reverse_partition_executor.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1383,9 +1385,12 @@ void spending_wallet_reservations() {
                 std::holds_alternative<t::BuyPayload>(payload) ? std::vector<eawr::sim::EntityId>{1} : std::vector<eawr::sim::EntityId>{}, payload};
             expect(world.submit(control).has_value(), "WAS-25/26: human account control submits"); replay.commands.push_back(control);
         }
+        // #10169: the script's own debit (opcode 70) reaches a human at once and floors at zero.
+        const t::PlayerCommand script_debit{{human_tick, 1, command_sequence++}, {}, t::ScriptDebitPayload{q(100)}};
+        expect(world.submit(script_debit).has_value(), "#10169: a script debit submits"); replay.commands.push_back(script_debit);
         const t::PlayerCommand too_large{{human_tick, 2, command_sequence++}, {}, t::AiReservationDebitPayload{q(5000)}};
         expect(world.submit(too_large).has_value(), "WAS-25: unaffordable reservation debit submits"); replay.commands.push_back(too_large);
-        expect(world.step(executor).has_value() && world.ledgers()[0].credits == q(900)
+        expect(world.step(executor).has_value() && world.ledgers()[0].credits == q(800)
             && world.ledgers()[0].queues[0].empty() && world.ledgers()[1].credits == q(prior - 600 + 400 * multiplier),
             "WGA-100, WAS-25/26: a script debit reaches a human account; humans cannot use prepaid buys and an AI "
             "reservation above the balance is refused"); refresh();
@@ -1466,6 +1471,13 @@ void allied_resource_upgrade_selection() {
         expect(ai::EngineContractAccess::selection(engine, player, potential, 7)
             && potential.units == std::vector<t::TypeId>{50} && potential.sources == std::vector<std::uint8_t>{2},
             "SAE-12: each AI can select research from the human's shared station");
+        host->setup.perception.campaign_game = true;
+        ai::PlayerAi campaign_player; campaign_player.player = player_id;
+        ai::PotentialPlan campaign;
+        expect(ai::EngineContractAccess::selection(engine, campaign_player, campaign, 7)
+            && campaign.units == std::vector<t::TypeId>{50} && campaign.sources == std::vector<std::uint8_t>{2},
+            "SAE-14: a campaign battle offers the same production candidates");
+        host->setup.perception.campaign_game = false;
     }
     eawr::sim::InlineExecutor executor;
     expect(made.value().submit({{0, 2, 0}, {1}, t::BuyPayload{50}}).has_value()
@@ -1645,7 +1657,154 @@ static void tactical_has_unit() {
     }
 }
 
+// WAS-07, LC-46..51: a one-slot purchase isolates the room gate from company size and placement.
+enum class RoomCase { gain, loss, flight, half_allowed, half_charged };
+
+static std::vector<std::string> land_pool_room(const sim::PartitionExecutor& executor, RoomCase scenario) {
+    namespace t = tactical;
+    using eawr::land_test::whole;
+    using sim::math::Fixed;
+    const bool gain = scenario == RoomCase::gain;
+    const bool loss = scenario == RoomCase::loss;
+    const bool partial = scenario == RoomCase::half_allowed || scenario == RoomCase::half_charged;
+    t::TacticalSetup setup;
+    t::TacticalContent content;
+    setup.domain = content.domain = t::BattleDomain::land;
+    setup.players = {{1, 1, 1, t::player_flag_commandable}, {2, 1, 2, t::player_flag_commandable}, {3, 3, 3, 0}};
+    setup.units = {{1, 10, 1, {whole(80), whole(80), {}}},
+                   {2, 20, gain ? 3U : 2U, {whole(240), whole(240), {}}}};
+    // The ally holds or captures the point. In the loss case nobody holds it and it returns to neutral.
+    if (!loss) setup.units.push_back({3, 30, 2, {whole(240), whole(260), {}}});
+    content.land_terrain = eawr::land_test::make_field(std::vector<std::string>(32, std::string(32, '.'))).terrain;
+    content.land.clear_bit = eawr::land_test::clear;
+    content.land.contacts = {4096, 1, Fixed::from_ratio(1, 3).value(), whole(1)};
+    content.land.point_objects = {10, 20, 30};
+    auto& rules = content.land.reinforcement;
+    rules.enabled = true;
+    rules.use_points = false;
+    rules.capacities = {{20, 2}};
+    rules.caps = {{1, 1}, {2, 1}};
+    rules.delay_frames = 10;
+    rules.unload_frames = 1;
+    t::LandCompanyBinding company;
+    company.type = 50;
+    company.company.id = "Company";
+    company.company.population_value = 1;
+    eawr::units::LandCompanyMember member;
+    member.type = "Walker";
+    member.kind = eawr::units::LandObjectKind::infantry;
+    member.locomotor = "walking";
+    member.movement_class = "walker";
+    member.max_speed = whole(80);
+    company.company.members.push_back(member);
+    company.members.push_back({60, {whole(80), whole(120), whole(150), whole(2), whole(1), false,
+        eawr::units::LandCollisionGroup::infantry}, 0, {}, {}, {}});
+    content.land.companies.push_back(company);
+    if (partial) {
+        // LC-01/50: one missing creation type leaves exactly one of two registered halves.
+        company.type = 51;
+        company.company.id = "Partial";
+        company.company.members.push_back(member);
+        company.members.emplace_back();
+        content.land.companies.push_back(company);
+        setup.units.push_back({4, 51, 1, {whole(480), whole(480), {}}});
+        rules.allow_fraction = Fixed::from_raw(Fixed::scale / 2 - (scenario == RoomCase::half_charged ? 1 : 0));
+    }
+    content.economy.players = {{1, whole(1000), gain ? 0U : 1U}, {2, whole(1000), 1}};
+    content.economy.menus = {{10, 1, {{50, t::BuildKind::unit, t::BuildQueue::units, whole(100), 2, 2, 1, true}}}};
+    content.economy.pads.neutral = 3;
+    content.economy.pads.capture = {{20, whole(60), whole(1), {1, 2}, false, false, false}};
+    auto made = t::TacticalSession::create(setup, content);
+    if (!made) { expect(false, "land room: " + made.error().message); return {}; }
+    auto& world = made.value();
+    expect(world.submit({{0, 1, 1}, {1}, t::BuyPayload{50}})
+        && world.submit({{1, 1, 2}, {1}, t::BuyPayload{50}}), "land room: two purchases submitted");
+    std::vector<std::string> hashes;
+    const auto advance = [&](std::uint64_t frame) {
+        while (world.completed_tick() < frame) {
+            const auto tick = world.step(executor);
+            if (!tick) { expect(false, "land room: " + tick.error().message); return false; }
+            hashes.push_back(tick.value().state_sha256);
+        }
+        return true;
+    };
+    if (!advance(10)) return {};
+    const auto tokens = world.ledgers().front().pool_tokens;
+    expect(tokens.size() == 2 && tokens[0] != tokens[1], "land room: two distinct purchases before capture");
+    if (tokens.size() != 2) return {};
+    auto host = ai::make_tactical_host();
+    host->setup.domain = t::BattleDomain::land;
+    host->setup.perception.campaign_game = false;
+    host->setup.schedule.mode = foc::AiSchedule::Mode::staggered;
+    host->world = &world;
+    ai::AiData data;
+    const ai::ConverterFunction converters = [](std::string_view, std::string_view) -> std::optional<Real> { return std::nullopt; };
+    data.equations = ai::EquationSet::parse({{"room.xml", "<Root><Room>Variable_Self.UnitSpaceAvailable</Room></Root>"}},
+        converters).value();
+    ai::PlanDef plan;
+    plan.allow_free_store = plan.ignore_target = true;
+    auto& team = plan.taskforces.emplace_back().teams.emplace_back();
+    team.min_count = team.max_count = 1;
+    team.types = {50};
+    ai::Engine engine(host, std::move(data), {plan});
+    ai::EngineContractAccess::add_player(engine, 1);
+    auth::SessionConfig config;
+    config.tick_duration = auth::TickDuration{1, 30};
+    auto scripts = auth::ScriptScheduler::create(std::move(config), auth::ModuleManifest{});
+    if (!scripts) { expect(false, "land room: turn scheduler starts"); return {}; }
+    const sim::math::Vec3 point{whole(320), whole(240), {}};
+    const auto check = [&](bool open, const std::string& label) {
+        host->snapshot = world.snapshot();
+        host->view = foc::detail::build_view(world, *host->snapshot);
+        const auto& account = host->snapshot->economy().front();
+        expect(account.population_cap == (gain ? 0U : 1U) && account.population == (partial ? 1U : 0U),
+            label + ": account retains initial cap and rounded object shares");
+        const auto admitted = world.reinforcement_point(1, 50, point);
+        expect(admitted && admitted.value() == open, label + ": admission at clear point");
+        expect(engine.evaluate("Room", 1, nullptr) == ai::real(open ? 1 : 0), label + ": completed room equation");
+        ai::EngineContractAccess::turn(engine, 1, [&](ai::PlayerAi& player) {
+            expect(engine.evaluate("Room", 1, nullptr) == ai::real(open ? 1 : 0), label + ": staged room equation");
+            if (partial || scenario == RoomCase::flight)
+                expect(engine.evaluate("Room", 2, nullptr) == ai::real(1), label + ": ally shares capacity only");
+            ai::PotentialPlan potential;
+            const bool selected = ai::EngineContractAccess::selection(engine, player, potential, 67, 2);
+            expect(selected == open && (!open || (potential.sources == std::vector<std::uint8_t>{1}
+                && potential.pool_tokens == std::vector<std::uint64_t>{tokens.front()})), label + ": pooled selection");
+        });
+        expect(ai::EngineContractAccess::commit(engine, scripts.value()).has_value(), label + ": turn commits");
+    };
+    check(!gain && scenario != RoomCase::half_charged, partial ? "fractional share" : "initial capacity");
+    if (gain || loss) {
+        if (!advance(32)) return {};
+        const auto point_state = world.unit_state(2);
+        expect(point_state && point_state->owner == (gain ? 2U : 3U), "land room: point changed hands");
+        check(gain, gain ? "allied capture" : "allied loss");
+    } else if (scenario == RoomCase::flight) {
+        expect(world.submit({{10, 1, 3}, {}, t::ReinforcePayload{50, point, tokens[0]}}).has_value(),
+            "land room: first call submitted");
+        if (!advance(11)) return {};
+        expect(world.land_landings().size() == 1 && world.ledgers().front().pool_tokens == std::vector<std::uint64_t>{tokens[1]},
+            "land room: first token in flight and second still available");
+        check(false, "pending landing");
+        expect(world.submit({{11, 1, 4}, {}, t::ReinforcePayload{50, point, tokens[1]}}).has_value(),
+            "land room: second call submitted");
+        if (!advance(12)) return {};
+        const auto events = world.snapshot()->events();
+        expect(std::any_of(events.begin(), events.end(), [](const auto& event) {
+            return event.sequence == 4 && event.kind == t::EventKind::order_rejected && event.reason == t::RejectReason::no_population_room;
+        }) && world.ledgers().front().pool_tokens == std::vector<std::uint64_t>{tokens[1]},
+            "land room: admission refuses the second call without consuming its token");
+    }
+    return hashes;
+}
+
 void completed_purchases_are_available() {
+    for (const auto scenario : {RoomCase::gain, RoomCase::loss, RoomCase::flight, RoomCase::half_allowed, RoomCase::half_charged}) {
+        const auto expected = land_pool_room(eawr::platform::ThreadWorkerAdapter(1), scenario);
+        for (const auto workers : {2U, 4U, 8U})
+            expect(land_pool_room(eawr::platform::ThreadWorkerAdapter(workers), scenario) == expected, "land room: worker hashes");
+        expect(land_pool_room(eawr::test_support::ReverseOrderExecutor(8), scenario) == expected, "land room: reversed hashes");
+    }
     tactical_has_unit();
     namespace t = eawr::sim::tactical;
     const auto q = [](std::int64_t value) { return eawr::sim::math::Fixed::from_integer(value).value(); };
@@ -1704,6 +1863,14 @@ void completed_purchases_are_available() {
         && potential.units == std::vector<t::TypeId>{50} && potential.sources == std::vector<std::uint8_t>{1}
         && potential.pool_tokens.size() == 1 && potential.pool_tokens.front() != 0,
         "SAE-03: another goal selects the completed purchase while production remains blocked");
+    // SAE-13 (legacy #10310): a campaign battle proposes its pooled reserves the same way (the reserves are the parent mode's).
+    host->setup.perception.campaign_game = true;
+    ai::PotentialPlan campaign_potential;
+    expect(ai::EngineContractAccess::selection(engine, player, campaign_potential, 67, 2)
+        && campaign_potential.units == std::vector<t::TypeId>{50} && campaign_potential.sources == std::vector<std::uint8_t>{1}
+        && campaign_potential.pool_tokens.size() == 1 && campaign_potential.pool_tokens.front() != 0,
+        "SAE-13: a campaign battle goal selects a pooled reserve");
+    host->setup.perception.campaign_game = false;
     if (!potential.pool_tokens.empty()) {
         player.reserved_pool_tokens[potential.pool_tokens.front()] = 3;
         ++player.reserved_pool[50];
@@ -1712,6 +1879,49 @@ void completed_purchases_are_available() {
     }
 }
 
+
+// SAE-13 (legacy #10315): a pooled reserve is taken only while its population fits the open slots together with the
+// pooled reserves the same plan has already taken.
+void pooled_selection_fits_the_open_slots() {
+    namespace t = eawr::sim::tactical;
+    const auto q = [](std::int64_t value) { return eawr::sim::math::Fixed::from_integer(value).value(); };
+    const auto selected = [&](const std::uint32_t cap) {
+        t::TacticalSetup start;
+        start.players = {{1, 1, 100, t::player_flag_commandable}};
+        start.units = {{1, 10, 1}};
+        t::EconomyRules rules;
+        rules.players = {{1, q(1000), cap}};
+        rules.menus = {{10, 100, {{50, t::BuildKind::unit, t::BuildQueue::units, q(100), 1, 1, 2, true}}}};
+        auto made = t::TacticalSession::create(start, {}, {}, {}, {}, {}, {}, {}, rules);
+        expect(static_cast<bool>(made), "SAE-13: room fixture starts");
+        std::size_t count = 0;
+        if (!made) return count;
+        eawr::sim::InlineExecutor executor;
+        for (std::uint64_t sequence = 0; sequence < 2; ++sequence)
+            expect(made.value().submit({{0, 1, sequence}, {1}, t::BuyPayload{50}}).has_value(), "SAE-13: room fixture buys");
+        for (int frame = 0; frame < 6; ++frame) expect(made.value().step(executor).has_value(), "SAE-13: room fixture builds");
+        auto host = ai::make_tactical_host();
+        host->setup.perception.campaign_game = false;
+        host->world = &made.value();
+        host->snapshot = made.value().snapshot();
+        host->view = foc::detail::build_view(made.value(), *host->snapshot);
+        expect(host->snapshot->economy().front().pool.size() == 2, "SAE-13: two units wait in the pool");
+        ai::PlanDef definition;
+        definition.allow_free_store = definition.ignore_target = true;
+        auto& team = definition.taskforces.emplace_back().teams.emplace_back();
+        team.min_count = 1;
+        team.max_count = 2;
+        team.types = {50};
+        ai::Engine engine(host, {}, {definition});
+        auto& player = ai::EngineContractAccess::add_player(engine, 1);
+        ai::PotentialPlan potential;
+        if (ai::EngineContractAccess::selection(engine, player, potential, 67, 2)) count = potential.units.size();
+        return count;
+    };
+    expect(selected(4) == 2, "SAE-13: room for both reserves takes both");
+    expect(selected(3) == 1, "SAE-13: room for one reserve takes only one");
+    expect(selected(1) == 0, "SAE-13: a reserve larger than the open slots is not taken");
+}
 
 void reinforcement_work_budget() {
     namespace m = eawr::sim::math;
@@ -2204,6 +2414,7 @@ void stealth_blind_queries() {
         foc::AiType ship;
         ship.type_id = frigate; ship.name = "PROBE_FRIGATE"; ship.category_bits = 2;
         ship.combat_power = ai::real(1000); ship.max_attack_distance = ai::real(500); ship.locomotor = true;
+        ship.unit_ai = true; // FH-20: only UNIT_AI objects are on the list Find_Nearest searches
         auto gun = ship; gun.type_id = corvette; gun.name = "PROBE_CORVETTE";
         host->setup.content.types = {ship, gun};
         host->setup.content.categories.emplace("CORVETTE", 2);
@@ -2220,7 +2431,7 @@ void stealth_blind_queries() {
         const auto self = std::find_if(instances.begin(), instances.end(), [](const auto& item) { return item.entity_id == 1; });
         const auto* viewed = host->view->find(1);
         expect(self != instances.end() && self->stealth_invisible && viewed != nullptr
-            && !foc::detail::object_fogged(*host->view, *viewed, 2),
+            && !foc::detail::object_fogged(*host->view, *viewed, 2, false),
             "WST-16: the cloaked frigate is stealth-invisible yet unfogged in the AI's published view");
         auth::ModuleManifest manifest;
         expect(manifest.add("NEAR.LUA",

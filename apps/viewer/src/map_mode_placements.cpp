@@ -336,7 +336,7 @@ void MapMode::State::upload_placement_surfaces(scene::VfsAssetCache& cache, Plac
                 }
                 SurfaceUpload upload;
                 upload.renderer_asset = next_asset++;
-                if (fog && !surface.effect_missing) {
+                if ((fog || land_fog) && !surface.effect_missing) {
                     const auto declared = renderer->declare_fog_consumer(upload.renderer_asset);
                     if (!declared) fog_unsupported.push_back(asset.logical_path + " surface "
                         + std::to_string(index) + " asset " + std::to_string(upload.renderer_asset)

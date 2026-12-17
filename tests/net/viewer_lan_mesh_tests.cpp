@@ -45,6 +45,43 @@ tactical::TacticalContent content() { return setup_test::content(); }
 net::SetupOffer offer() { return setup_test::offer(); }
 tactical::TacticalSetup human_setup(unsigned count) { return setup_test::human_setup(count); }
 
+eawr::platform::LiveStepDriver keep_chat_hub(eawr::platform::LiveStepDriver inner, std::shared_ptr<net::MatchChatHub>& hub) {
+    return [inner = std::move(inner), &hub](eawr::platform::LiveStepContext& context,
+            std::span<const tactical::PlayerCommand> commands, std::uint64_t now) {
+        const auto before = net::ActiveMatchChat::current();
+        auto result = inner(context, commands, now);
+        if (const auto after = net::ActiveMatchChat::current(); after != before) hub = after;
+        return result;
+    };
+}
+
+void exchange_chat(const ChatHubs& hubs, const std::string& moment, const std::function<void()>& round) {
+    for (std::size_t sender = 0; sender < hubs.size(); ++sender) {
+        expect(hubs[sender] != nullptr, moment + ": peer " + std::to_string(sender) + " has a chat hub");
+        for (const auto channel : {net::ChatChannel::all, net::ChatChannel::allies}) {
+            const auto text = moment + " from " + std::to_string(sender) + (channel == net::ChatChannel::all ? " to all" : " to allies");
+            expect(hubs[sender]->submit(text, channel), text + ": the box takes the line");
+            const auto shown = [&](std::size_t peer) {
+                const auto snapshot = hubs[peer]->snapshot();
+                return std::any_of(snapshot->lines.begin(), snapshot->lines.end(), [&](const auto& line) { return line.text == text; });
+            };
+            const auto arrived = [&] {
+                if (channel == net::ChatChannel::allies) return shown(sender);
+                for (std::size_t peer = 0; peer < hubs.size(); ++peer) if (!shown(peer)) return false;
+                return true;
+            };
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (!arrived()) {
+                round();
+                for (const auto result : hubs[sender]->take_notices())
+                    expect(false, text + ": refused with ChatPostResult " + std::to_string(static_cast<int>(result)));
+                expect(std::chrono::steady_clock::now() < limit, text + ": not shown on every peer");
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+    }
+}
+
 void player_row_parser() {
     expect(require(viewer::skirmish_player_ids("1,2,3,4,5,6,7,8")).size() == 8, "eight local faction rows parse");
     expect(require(viewer::skirmish_player_ids("1,2,3,4,5,6,7,8,9")).size() == 9, "nine local faction rows parse");
@@ -266,7 +303,8 @@ void separate_mesh(std::uint32_t count, bool coop, bool ability_triage, unsigned
         context.snapshot = [&, peer] { return worlds[peer].snapshot(); };
     }
     std::uint64_t now{};
-    drivers[0] = matches[0]->driver(initial);
+    ChatHubs hubs(count);
+    drivers[0] = keep_chat_hub(matches[0]->driver(initial), hubs[0]);
     wait([&] {
         ++now;
         for (std::uint32_t peer = 0; peer < count; ++peer) {
@@ -274,7 +312,7 @@ void separate_mesh(std::uint32_t count, bool coop, bool ability_triage, unsigned
             else {
                 matches[peer]->pump_setup(selected);
                 if (matches[peer]->view().accept_enabled) matches[peer]->accept();
-                if (matches[peer]->take_start()) drivers[peer] = matches[peer]->driver(initial);
+                if (matches[peer]->take_start()) drivers[peer] = keep_chat_hub(matches[peer]->driver(initial), hubs[peer]);
             }
         }
         return std::all_of(drivers.begin(), drivers.end(), [](const auto& driver) { return !!driver; });
@@ -440,11 +478,21 @@ void separate_mesh(std::uint32_t count, bool coop, bool ability_triage, unsigned
         const auto all_paused = [&](bool paused) {
             return std::all_of(matches.begin(), matches.end(), [paused](const auto& match) { return match->view().clock_paused == paused; });
         };
+        const auto chat_round = [&] {
+            ++now;
+            for (std::uint32_t peer = 0; peer < count; ++peer) require(drivers[peer](contexts[peer], {}, now));
+        };
+        exchange_chat(hubs, "direct start, running", chat_round);
         const auto cycle = [&] {
             expect(matches[pauser]->request_pause(true), "pauser's request is accepted");
             pump_until([&] { return all_paused(true); });
         };
         cycle();
+        const auto held_hash = worlds[0].state_sha256();
+        const auto held_tick = worlds[0].completed_tick();
+        exchange_chat(hubs, "direct start, paused", chat_round);
+        expect(all_paused(true) && worlds[0].completed_tick() == held_tick && worlds[0].state_sha256() == held_hash,
+            "chat during a pause neither moves the game nor changes the agreed state");
         expect(matches[pauser]->view().input_feedback.empty(), "the waiting notice clears once the pause is agreed");
         for (std::uint32_t peer = 0; peer < count; ++peer)
             if (peer != pauser) expect(!matches[peer]->view().pause_name.empty() && matches[peer]->view().pause_name != "You",

@@ -25,7 +25,7 @@ struct LandCollisionRank {
 // Authored extents take precedence; an override cannot repair malformed XML.
 struct LandStaticGate {
     std::string type;
-    std::optional<sim::math::Fixed> scale_factor; // unverified absent constructor default
+    std::optional<sim::math::Fixed> scale_factor; // overrides the type default only when Scale_Factor is absent
     std::uint32_t primary_passability{};
 };
 
@@ -70,10 +70,7 @@ struct LandContentInputs {
 inline constexpr std::uint32_t unverified_contact_quota = 4096;
 inline constexpr std::uint32_t unverified_contact_reset_interval = 1;
 inline constexpr std::uint32_t unverified_last_known_capacity = 50;
-// LC-51 (#5894): the landing clip (phase 1 of the transport landing) is art data of the transport model: its frame count is not
-// in any XML and is not read. Named deviation LR-LANDING: five seconds until the clip length is captured from retail.
-inline constexpr std::uint32_t unverified_landing_frames = 150;
-// LC-51: one unload step is 2 s x (1 + deploy-time modifiers) in the debug build; no land modifier exists yet, so 2 s.
+// LC-51, LR5-10: one unload hold is 2 s x (1 + deploy-time modifiers), a code constant of the debug build; no land modifier exists yet, so 2 s.
 inline constexpr std::uint32_t retail_unload_step_frames = 60;
 inline constexpr std::size_t max_passability_names = 32; // Clear plus the named bits must fit the uint32_t mask.
 // LSL-02: the debug build's object type defaults for a tag a land member does not author.
@@ -131,10 +128,9 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
             return fail(row.field, row.reason);
     // LSL-08: a negative authored obstacle extent is kept as parsed; a non-positive extent rasterizes no cells.
     LandStaticBinding binding; binding.type = type_id(object.id);
-    const auto scale = object.scale_factor ? object.scale_factor : gate.scale_factor;
-    if (!scale) return fail("unverified-static-scale", "Scale_Factor is absent; constructor default remains unverified");
+    const auto scale = object.scale_factor.value_or(gate.scale_factor.value_or(type_default_scale_factor)); // LSL-02
     // LSL-10: a zero or negative scale sizes the geometry by its magnitude (zero for zero; unverified).
-    const auto size = *scale < Fixed{} ? Fixed::from_raw(-scale->raw()) : *scale;
+    const auto size = scale < Fixed{} ? Fixed::from_raw(-scale.raw()) : scale;
     Fixed x_half, y_half, z_half;
     if (object.collision_bounds) {
         const auto& box = *object.collision_bounds;
@@ -160,7 +156,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
     binding.z_extent = z_half;
     binding.fine_tune = object.fine_tune.value_or(true); // WLPA-64
     binding.model_present = object.model_present;
-    binding.scale_factor = *scale;
+    binding.scale_factor = scale;
     binding.collision_meshes = object.collision_meshes;
     const auto bit = [&](std::string_view name) -> std::optional<std::uint32_t> {
         if (name.empty() || core::iequals(name, "None")) return 0;
@@ -202,7 +198,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
 
 // LC-13 spacing remains in authored units: L5 applies the cited factor of 20 exactly once.
 // All other physical profile values are world units/second (turns/second for turn rate).
-// `optional_company_types` (#6993): companies a producer's menu offers. Each is bound like a selected one, but one that cannot be
+// `optional_company_types` (#6993, WLEN-57): menu companies and scripted releases. Each binds like a selected one, but one that cannot be
 // bound is left out with a note in static_notes instead of refusing the content (a stock company can be refused, see the land
 // start tests), and its menu entry is then disabled by the start build.
 [[nodiscard]] inline core::Result<LandStartBindings> build_land_bindings(const units::UnitTables& tables,
@@ -267,11 +263,19 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
             [id](const auto& row) { return row.type == id; });
         if (existing == result.land.garrisons.end()) result.land.garrisons.push_back({id, data});
     };
+    // A separate load can contribute unresolved unit rows outside the mounted
+    // catalog. Keep a direct root out of those slots even after the tables merge.
+    std::set<TypeId> unit_ids;
+    if (std::any_of(tables.land_companies.begin(), tables.land_companies.end(), [](const auto& row) { return row.direct_object; }))
+        for (const auto& unit : tables.units) unit_ids.insert(type_id(unit.id));
     for (const auto& object : tables.land_static_objects) add_garrison(type_id(object.id), object.garrison);
     for (const auto& company : tables.land_companies) {
-        add_garrison(type_id(company.id), company.team_garrison);
-        if (!company.team_garrison.entrant && !company.team_garrison.host && !company.member_garrisons.empty())
-            add_garrison(type_id(company.id), company.member_garrisons.front());
+        const auto root = type_id(company.id);
+        if (!company.direct_object || !unit_ids.contains(root)) {
+            add_garrison(root, company.team_garrison);
+            if (!company.team_garrison.entrant && !company.team_garrison.host && !company.member_garrisons.empty())
+                add_garrison(root, company.member_garrisons.front());
+        }
         for (std::size_t i = 0; i < company.members.size() && i < company.member_garrisons.size(); ++i)
             add_garrison(type_id(company.members[i].type), company.member_garrisons[i]);
     }
@@ -368,13 +372,16 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
         const auto company = std::find_if(tables.land_companies.begin(), tables.land_companies.end(),
             [&](const auto& value) { return equal(value.id, name); });
         if (company == tables.land_companies.end()) return fail(name, "Company_Units", "company is absent or unresolved");
-        if (!type_id(company->id) || !company_ids.insert(type_id(company->id)).second)
+        const auto root = type_id(company->id);
+        if (!root || !company_ids.insert(root).second)
             return fail(name, "type", "zero, duplicate or colliding company identity");
+        if (company->direct_object && unit_ids.contains(root))
+            return fail(name, "type", "direct company identity collides with a unit");
         if (company->members.empty() || company->locomotion.size() != company->members.size())
             return fail(name, "locomotion", "requires one authored profile per company member");
         if (!units::plan_land_company(*company)) return fail(name, "Max_Squad_Size", "invalid company expansion plan");
         LandCompanyBinding binding;
-        binding.type = type_id(company->id); binding.company = *company;
+        binding.type = root; binding.company = *company;
         binding.formation_spacing = spacing(company->formation_spacing).value_or(Fixed{});
         const auto frame_rate = Fixed::from_raw(logical_frames_per_second * Fixed::scale);
         // LSL-13: the conversion saturates at the land physical limit instead of refusing the company.
@@ -631,6 +638,30 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
         result.durability = std::move(durability).value();
         result.combat = std::move(combat).value();
         for (const auto& row : skipped) result.static_notes.push_back(row.code + ": " + row.message);
+    }
+    // WLEN-57: an object script enables the authored starting list for its current owner.
+    for (const auto& unit : tables.units) {
+        if (unit.lua_script.empty() || !unit.spawner) continue;
+        if (std::none_of(tables.land_static_objects.begin(), tables.land_static_objects.end(),
+                [&](const auto& row) { return !row.lua_script.empty() && equal(row.id, unit.id); })) continue;
+        for (const auto& entry : unit.spawner->starting) {
+            if (entry.count <= 0) continue;
+            // A direct entry names its sole physical member. Only the release
+            // instruction uses the command root, just as for an authored company.
+            const auto authored = type_id(entry.squadron);
+            const auto company = std::find_if(result.land.companies.begin(), result.land.companies.end(),
+                [&](const auto& binding) {
+                    if (binding.company.direct_object)
+                        return binding.members.size() == 1 && binding.members.front().type == authored
+                            && equal(binding.company.members.front().type, entry.squadron);
+                    return binding.type == authored && equal(binding.company.id, entry.squadron);
+                });
+            if (company == result.land.companies.end()) {
+                result.static_notes.push_back(unit.id + ": unbound starting company " + entry.squadron);
+                continue;
+            }
+            result.land.starting_garrisons.push_back({type_id(unit.id), company->type, static_cast<std::uint32_t>(entry.count)});
+        }
     }
     // Bind the complete land-only authored inputs plus external gates. Space never calls this adapter.
     auto bytes = units::canonical_encoding(tables);

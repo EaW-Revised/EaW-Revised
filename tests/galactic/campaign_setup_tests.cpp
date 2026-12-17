@@ -628,7 +628,8 @@ void planning() {
     expect(p.galaxy().campaign_identity != plan("Story").galaxy().campaign_identity, "selected campaign joins root identity");
     expect(p.galaxy().campaign_identity != inactive.value().galaxy().campaign_identity, "active owner selection joins root identity");
     input = data(); input.constants.pop_back();
-    expect(!cp::plan_campaign_setup(input, types(), "Ordinary", options()), "missing fiscal input refuses instead of stock literal");
+    const auto no_fiscal = cp::plan_campaign_setup(input, types(), "Ordinary", options());
+    expect(no_fiscal && no_fiscal.value().galaxy().rules.fiscal_cycle_frames == 1800, "an omitted fiscal cycle keeps the code default");
 }
 void pause_policy_defaults() {
     const auto make = [](const cp::CampaignSetupOptions& opts) {

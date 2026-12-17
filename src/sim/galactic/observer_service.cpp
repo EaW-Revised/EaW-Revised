@@ -29,20 +29,27 @@ core::Result<bool> GalacticSession::reveal_planet(const PlanetId planet, const b
     auto changed = set_planet_access(planet, access->restricted, revealed);
     if (!changed) return changed;
     auto& inputs = *impl_->observer;
-    const auto player = std::find_if(inputs.players.begin(), inputs.players.end(),
-        [&](const auto& row) { return row.player == inputs.solo_reference_human; });
     const auto at = std::find_if(inputs.planets.begin(), inputs.planets.end(), [&](const auto& row) { return row.planet == planet; });
-    if (!inputs.solo_reference_human || player == inputs.players.end() || at == inputs.planets.end()
-        || inputs.records.size() != inputs.players.size() * inputs.planets.size())
-        return changed;
-    auto& record = inputs.records[static_cast<std::size_t>(player - inputs.players.begin()) * inputs.planets.size()
-        + static_cast<std::size_t>(at - inputs.planets.begin())];
-    if (record.discovered == revealed) return changed;
-    record.discovered = revealed;
-    if (revealed) {
-        const auto fleets = impl_->sorted_fleets();
-        od::refresh(record, *player, *at, od::presence(inputs, fleets, impl_->movement_inputs.get(), impl_->actor_inputs()), record.refresh_frame);
+    if (at == inputs.planets.end() || inputs.records.size() != inputs.players.size() * inputs.planets.size()) return changed;
+    // WST-42, WGUI-130: the original sets the flag for the local player. That in multiplayer every machine runs every plot, so
+    // that each human gets it, is inferred (not read); so every human observer does here (the one solo reference human, or in
+    // multiplayer, where there is none, each seat's player).
+    bool discovered = false;
+    for (const auto human : inputs.human_observers) {
+        const auto player = std::find_if(inputs.players.begin(), inputs.players.end(),
+            [&](const auto& row) { return row.player == human; });
+        if (player == inputs.players.end()) continue;
+        auto& record = inputs.records[static_cast<std::size_t>(player - inputs.players.begin()) * inputs.planets.size()
+            + static_cast<std::size_t>(at - inputs.planets.begin())];
+        if (record.discovered == revealed) continue;
+        record.discovered = revealed;
+        discovered = true;
+        if (revealed) {
+            const auto fleets = impl_->sorted_fleets();
+            od::refresh(record, *player, *at, od::presence(inputs, fleets, impl_->movement_inputs.get(), impl_->actor_inputs()), record.refresh_frame);
+        }
     }
+    if (!discovered) return changed;
     impl_->dirty[static_cast<std::size_t>(StateSection::observer)] = true;
     impl_->invalidate_observer_projection(false);
     impl_->refresh_snapshot();

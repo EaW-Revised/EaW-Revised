@@ -3,6 +3,7 @@
 #include "eawr/script/numeric/q24_boundary.hpp"
 #include "../script/foc/galactic_ai_economic_replay.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -35,6 +36,8 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
     std::vector<std::pair<gc::NativeEffectKind, ga::economic_replay::Bytes>> effects;
     std::vector<gc::GalacticSession::CreditNotification> credits;
     std::vector<std::function<core::Result<void>(gc::GalacticSession&)>> publish_writes;
+    // #6819: the stances this batch has written but not published, so the same script step reads them back.
+    std::map<std::pair<gc::PlayerId, gc::PlayerId>, bool> stances;
     mutable std::uint64_t scanned{};
     WorldBatch(std::shared_ptr<const Shared> owner, gc::GalacticSession::NativeActionShadow shadow)
         : shared(std::move(owner)), batch(std::move(shadow)) {}
@@ -42,14 +45,17 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
     gc::GalacticSession::NativeActionShadow& shadow() noexcept override { return batch; }
     const gc::GalacticSession::NativeActionShadow& shadow() const noexcept override { return batch; }
     const gc::GalacticSession& world() const noexcept override { return *shared->world; }
-    void on_publish(std::function<core::Result<void>(gc::GalacticSession&)> write) override { publish_writes.push_back(std::move(write)); }
+    std::size_t publish_journal{};
+    void on_publish(std::function<core::Result<void>(gc::GalacticSession&)> write, std::size_t journal) override {
+        publish_writes.push_back(std::move(write)); publish_journal += journal;
+    }
     void note_query_work(std::uint64_t records) const noexcept override { scanned += records; }
     std::uint64_t take_query_work() noexcept override { return std::exchange(scanned, 0); }
     std::unique_ptr<auth::ImmediateEffectState> clone() const override { return std::make_unique<WorldBatch>(*this); }
     // The rows a clone shares and then copies on its first write are those this batch already changed, beside the
     // staged effects, notifications and publication writes it carries.
     std::uint64_t clone_units() const noexcept override {
-        return 1 + 4 * (effects.size() + credits.size() + publish_writes.size() + batch.actor_changes().size());
+        return 1 + 4 * (effects.size() + credits.size() + publish_writes.size() + stances.size() + batch.actor_changes().size());
     }
 
     // The actor as this batch sees it: an existing actor of the world, or one the batch created.
@@ -148,10 +154,33 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
         return Values::success({});
     }
 
-    // The command-journal entries publication will write: the batch's journal steps and removals, and one for each AI-usage
-    // write on an actor that survives the batch.
+    std::optional<PlayerStanceRead> stance(const auth::ValueList& args, gc::PlayerId& player, gc::PlayerId& other) const {
+        const auto first = args.size() >= 2 ? handle_id(args[0], script::foc::handle_player) : std::nullopt;
+        const auto second = args.size() >= 2 ? handle_id(args[1], script::foc::handle_player) : std::nullopt;
+        constexpr auto limit = std::numeric_limits<gc::PlayerId>::max();
+        if (!first || !second || *first > limit || *second > limit) return std::nullopt;
+        player = static_cast<gc::PlayerId>(*first); other = static_cast<gc::PlayerId>(*second);
+        auto read = read_player_stance(*shared->world->snapshot(), player, other);
+        if (const auto staged = stances.find({player, other}); read && staged != stances.end())
+            read = PlayerStanceRead{staged->second, !staged->second};
+        return read;
+    }
+    // #6819 / TL-24: Make_Ally and Make_Enemy set one player's stance toward the other, one direction only.
+    Values set_stance(const auth::ValueList& args) {
+        gc::PlayerId player{}, other{};
+        const auto* ally = args.size() == 3 ? std::get_if<bool>(&args[2].data) : nullptr;
+        if (!ally || !stance(args, player, other)) return refused<auth::ValueList>("a stance requires two players of the galaxy");
+        if (player == other) return Values::success({}); // a player stays its own ally
+        const auto value = *ally ? gc::GalacticSession::PlayerStance::ally : gc::GalacticSession::PlayerStance::enemy;
+        stances[{player, other}] = *ally;
+        on_publish([player, other, value](gc::GalacticSession& world) { return world.set_player_stance(player, other, value); }, 1);
+        return Values::success({});
+    }
+
+    // The command-journal entries publication will write: the batch's journal steps and removals, the publication writes'
+    // entries, and one for each AI-usage write on an actor that survives the batch.
     std::size_t journal_entries() const {
-        std::size_t entries = batch.script_journal_entries();
+        std::size_t entries = batch.script_journal_entries() + publish_journal;
         if (!batch.has_script_removals()) return entries + batch.script_usage_entries();
         for (const auto& change : batch.actor_changes())
             if (!batch.script_removed(change.actor) && (change.prevent_ai_usage || change.prefer_ground)) ++entries;
@@ -167,11 +196,18 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
         if (action == "galactic.prefer_ground") return prefer_ground(args);
         if (action == "galactic.spawn_unit") return spawn(args);
         if (action == "galactic.give_money") return give_money(args);
+        if (action == "galactic.set_stance") return set_stance(args);
         if (const auto extension = shared->rules.verbs.find(action); extension != shared->rules.verbs.end()) return extension->second(*this, args);
         return refused<auth::ValueList>("unknown world immediate action " + std::string(action), auth::codes::missing_api);
     }
     Values query(std::string_view name, const auth::ValueList& args) const override {
         if (const auto extension = shared->rules.queries.find(name); extension != shared->rules.queries.end()) return extension->second(*this, args);
+        if (name == "galactic.player_stance") {
+            gc::PlayerId player{}, other{};
+            const auto read = stance(args, player, other);
+            return read ? Values::success({auth::Value{read->allied}, auth::Value{read->enemy}})
+                : refused<auth::ValueList>("a stance requires two players of the galaxy");
+        }
         if (name == "galactic.credits") {
             const auto player = args.size() == 1 ? handle_id(args[0], script::foc::handle_player) : std::nullopt;
             if (!player || *player > std::numeric_limits<gc::PlayerId>::max()) return refused<auth::ValueList>("invalid credit query player");
@@ -229,7 +265,7 @@ struct WorldHost final : auth::ImmediateEffectHost {
         // Births reach the AI as ordinary actor-change notifications (not prepared here), with the staged AI-usage writes in
         // call order among them.
         if (auto committed = world.commit_native_actions(batch->batch, false, true); !committed) return committed;
-        if (!batch->batch.has_script_removals()) for (const auto& [kind, payload] : batch->effects)
+        if (!batch->batch.has_script_removals() && !batch->batch.has_script_launches()) for (const auto& [kind, payload] : batch->effects)
             if (auto recorded = world.append_native_effect(kind, payload); !recorded) return recorded;
         for (const auto& change : batch->batch.actor_changes()) {
             if (!batch->batch.script_removed(change.actor) && (change.prevent_ai_usage || change.prefer_ground))
@@ -243,6 +279,30 @@ struct WorldHost final : auth::ImmediateEffectHost {
     }
 };
 } // namespace
+
+std::optional<PlayerStanceRead> read_player_stance(const sim::galactic::GalacticSnapshot& snapshot,
+    const sim::galactic::PlayerId player, const sim::galactic::PlayerId other) {
+    const auto* control = snapshot.control();
+    if (!control) return std::nullopt;
+    const auto find = [&](sim::galactic::PlayerId id) {
+        return std::find_if(control->players.begin(), control->players.end(), [&](const auto& row) { return row.player == id; });
+    };
+    const auto self = find(player), at = find(other);
+    if (self == control->players.end() || at == control->players.end()) return std::nullopt;
+    if (player == other) return PlayerStanceRead{true, false};
+    const auto same = [&](const auto& row) { return row.player == player && row.other == other; };
+    PlayerStanceRead read;
+    read.allied = std::any_of(control->relations.begin(), control->relations.end(),
+        [&](const auto& row) { return same(row) && row.allied; });
+    // The creation rules hold the enemy flag; a world without them calls two non-neutral, unallied players enemies.
+    if (const auto& production = snapshot.production(); production && production->nested_creation) {
+        read.enemy = std::any_of(production->nested_creation->relations.begin(), production->nested_creation->relations.end(),
+            [&](const auto& row) { return same(row) && row.enemy; });
+    } else {
+        read.enemy = !read.allied && !self->neutral && !at->neutral;
+    }
+    return read;
+}
 
 std::shared_ptr<script::authoritative::ImmediateEffectHost> make_galactic_world_immediate_host(
     sim::galactic::GalacticSession& world, GalacticWorldImmediateRules rules, std::size_t max_requests) {

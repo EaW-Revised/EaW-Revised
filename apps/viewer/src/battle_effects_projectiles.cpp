@@ -151,7 +151,7 @@ void BattleEffects::plan_projectile_models(std::vector<SpacePopulation::Options:
                 ship.object_id = look.projectile;
                 ship.live_entity = projectile_slot_entity(pool.ordinal, index);
                 ship.projectile_slot = true;
-                model_ship_slot_.emplace(placed_ships.size(), std::pair{look.projectile, index});
+                model_ship_slot_.emplace(placed_ships.size(), ModelSlot{&pool, index});
                 pool.ships.push_back(placed_ships.size());
                 placed_ships.push_back(std::move(ship));
             }
@@ -212,13 +212,23 @@ const BattleEffects::ProjectileLook* BattleEffects::look_of(const tactical::Proj
     return weapon == type->second.weapons.end() ? nullptr : &weapon->second;
 }
 
+const BattleEffects::ProjectileLook* BattleEffects::flight_look(const tactical::Projectile& projectile,
+                                                                 const ProjectileVisibility& state) const {
+    // A launch profile resolves solely through the prepared type tables. The
+    // unkeyed path depends on current shooter and ability metadata, so repeat it.
+    if (projectile.profile_key && state.look && state.look_profile == projectile.profile_key) return state.look;
+    return look_of(projectile);
+}
+
 void BattleEffects::observe_projectiles(const tactical::TacticalSnapshot& previous,
                                         const tactical::TacticalSnapshot& latest, const double presented_tick,
                                         ProjectileObserver observer) {
     particles::lane::guard_main(); // L1.2: counts a main-thread call while a lane job owns this state; never aborts
+    if (!model_emitter_samples_.empty()) model_emitter_samples_.clear();
     projectile_observer_ = std::move(observer);
-    const auto observe = [&](const tactical::Projectile& projectile, const double tick,
-                             const tactical::TacticalSnapshot& snapshot) {
+    const auto observe = [&](const tactical::Projectile& projectile, ProjectileVisibility& state, const bool historical) {
+        const auto& snapshot = historical ? previous : latest;
+        const double tick = historical ? static_cast<double>(previous.completed_tick()) : presented_tick;
         // Historical observations need only this shot's metadata. Reuse the
         // snapshot's ordered indices, without traversing every unit per tick.
         if (const auto* shooter = space::find_instance(snapshot, projectile.shooter))
@@ -228,9 +238,11 @@ void BattleEffects::observe_projectiles(const tactical::TacticalSnapshot& previo
             [](const auto& item, const std::uint64_t id) { return item.id < id; });
         if (spawn != spawns.end() && spawn->id == projectile.id)
             spawned_projectile_types_[projectile.id] = spawn->type;
-        auto& state = projectile_visibility_[projectile.id];
         state.owner = projectile.owner;
-        if (const auto* look = look_of(projectile)) state.look = look;
+        if (const auto* look = flight_look(projectile, state)) {
+            state.look = look;
+            state.look_profile = projectile.profile_key;
+        }
         const auto fog_tick = snapshot.completed_tick();
         const bool limbo = projectile.muzzle_delay_until != 0 && fog_tick <= projectile.muzzle_delay_until;
         state.hide.advance(tick, limbo, state.look && state.look->immediate_fog, [&] {
@@ -240,12 +252,7 @@ void BattleEffects::observe_projectiles(const tactical::TacticalSnapshot& previo
                 || (projectile_observer_ && projectile_observer_(projectile.owner, projectile.position, fog_tick, true));
         });
     };
-    // Retain terminal owner/look even when the latest snapshot removed the shot.
-    for (const auto& projectile : previous.projectiles()) {
-        if (!projectile_visibility_.contains(projectile.id))
-            observe(projectile, static_cast<double>(previous.completed_tick()), previous);
-    }
-    for (const auto& projectile : latest.projectiles()) observe(projectile, presented_tick, latest);
+    live::observe_flying_projectiles(projectile_visibility_, previous.projectiles(), latest.projectiles(), observe);
 }
 
 bool BattleEffects::projectile_terminal_admitted(const tactical::CombatEvent& event) const {
@@ -259,11 +266,10 @@ bool BattleEffects::projectile_terminal_admitted(const tactical::CombatEvent& ev
 }
 
 float BattleEffects::projectile_model_opacity(const std::size_t ship) const {
+    if (const auto* posed = model_emitter_samples_.find(ship)) return posed->second.opacity;
     const auto slot = model_ship_slot_.find(ship);
     if (slot == model_ship_slot_.end()) return 1.0F;
-    const auto pool = model_pools_.find(slot->second.first);
-    if (pool == model_pools_.end()) return 0.0F;
-    const auto id = pool->second.slots.bound(slot->second.second);
+    const auto id = slot->second.pool->slots.bound(slot->second.index);
     if (!id) return 0.0F;
     const auto state = projectile_visibility_.find(*id);
     return state != projectile_visibility_.end() ? state->second.hide.opacity() : 0.0F;
@@ -271,11 +277,13 @@ float BattleEffects::projectile_model_opacity(const std::size_t ship) const {
 
 std::optional<std::pair<double, std::uint64_t>> BattleEffects::projectile_model_birth(const std::size_t ship,
     const tactical::TacticalSnapshot& latest, const SnapshotAt& snapshot_at) {
+    // A first sighting still needs the original snapshot walk. The sample
+    // remains read-only even if the owner discovers the birth in this frame.
+    if (const auto* posed = model_emitter_samples_.find(ship); posed && posed->second.birth)
+        return std::pair{*posed->second.birth, posed->second.projectile};
     const auto slot = model_ship_slot_.find(ship);
     if (slot == model_ship_slot_.end()) return std::nullopt;
-    const auto pool = model_pools_.find(slot->second.first);
-    if (pool == model_pools_.end()) return std::nullopt;
-    const auto id = pool->second.slots.bound(slot->second.second);
+    const auto id = slot->second.pool->slots.bound(slot->second.index);
     if (!id) return std::nullopt;
     if (const auto cached = model_births_.find(*id); cached != model_births_.end())
         return std::pair{cached->second, *id};
@@ -305,32 +313,47 @@ void BattleEffects::pose_projectile_models(const tactical::TacticalSnapshot& pre
     particles::lane::guard_main(); // L1.2: counts a main-thread call while a lane job owns this state; never aborts
     modelled_now_.clear();
     posed_ships_.clear();
+    if (!model_emitter_samples_.empty()) model_emitter_samples_.clear();
     if (released_ || model_pools_.empty()) return;
     // Birth metadata follows the projectile identity, not its reusable renderer slot.
     // Retire it with the snapshot so the cache stays bounded by live demand.
-    const auto projectiles = latest.projectiles();
-    std::erase_if(model_births_, [&](const auto& entry) {
-        const auto found = std::lower_bound(projectiles.begin(), projectiles.end(), entry.first,
-            [](const auto& row, const auto wanted) { return row.id < wanted; });
-        return found == projectiles.end() || found->id != entry.first;
-    });
+    live::retain_flying_projectiles(model_births_, latest.projectiles());
     note_types(previous, latest);
-    // WPJ-38/39: per pool, projectile observer admission, ascending ID.
-    std::map<std::string, std::vector<const tactical::Projectile*>> flying;
+    // WPJ-38/39: join the sorted snapshot and visibility rows before grouping by model.
+    // The snapshots and visibility map stay intact through binding and posing.
+    // Pool growth only appends proxies. Visibility retirement happens later.
+    struct Flight {
+        const tactical::Projectile* current;
+        const tactical::Projectile* before;
+        ProjectileVisibility* visibility;
+        std::optional<double> birth;
+    };
+    std::map<std::string, std::vector<Flight>> flying;
+    auto birth = model_births_.cbegin();
+    const auto earlier = previous.projectiles();
+    auto prior = earlier.begin();
+    auto visible = projectile_visibility_.begin();
     for (const tactical::Projectile& projectile : latest.projectiles()) {
         if (projectile.muzzle_delay_until != 0 && latest.completed_tick() <= projectile.muzzle_delay_until) continue;
-        const ProjectileLook* look = look_of(projectile);
+        while (visible != projectile_visibility_.end() && visible->first < projectile.id) ++visible;
+        if (visible == projectile_visibility_.end() || visible->first != projectile.id || !visible->second.hide.drawn()) continue;
+        const ProjectileLook* look = flight_look(projectile, visible->second);
         if (look == nullptr || look->render != Render::model) continue;
-        const auto visibility = projectile_visibility_.find(projectile.id);
-        if (visibility == projectile_visibility_.end() || !visibility->second.hide.drawn()) continue;
-        flying[look->projectile].push_back(&projectile);
+        while (prior != earlier.end() && prior->id < projectile.id) ++prior;
+        // The birth table, like the two snapshots, is in flight ID order.
+        while (birth != model_births_.cend() && birth->first < projectile.id) ++birth;
+        const auto known = birth != model_births_.cend() && birth->first == projectile.id
+            ? std::optional<double>{birth->second} : std::nullopt;
+        flying[look->projectile].push_back({&projectile,
+            prior != earlier.end() && prior->id == projectile.id ? &*prior : nullptr, &visible->second, known});
     }
-    const auto earlier = previous.projectiles();
+    std::vector<std::uint64_t> ids;
     for (auto& [name, pool] : model_pools_) {
         const auto found = flying.find(name);
-        std::vector<std::uint64_t> ids;
+        ids.clear();
         if (found != flying.end()) {
-            for (const tactical::Projectile* projectile : found->second) ids.push_back(projectile->id);
+            ids.reserve(found->second.size());
+            for (const auto& flight : found->second) ids.push_back(flight.current->id);
         }
         pool.peak_requested = std::max(pool.peak_requested, ids.size());
         bool grow_called = false;
@@ -347,14 +370,14 @@ void BattleEffects::pose_projectile_models(const tactical::TacticalSnapshot& pre
             placed.reserve(request.preferred - old_size);
             // Stage map nodes before backend publication: adding an index must
             // never fail after a proxy has been successfully admitted.
-            std::map<std::size_t, std::pair<std::string, std::size_t>> staged;
+            decltype(model_ship_slot_) staged;
             for (std::size_t index = old_size; index < request.preferred; ++index) {
                 SpacePopulation::Options::PlacedShip ship;
                 ship.object_id = name;
                 ship.live_entity = projectile_slot_entity(pool.ordinal, index);
                 ship.projectile_slot = true;
                 placed.push_back(std::move(ship));
-                staged.emplace(index - old_size, std::pair{name, index});
+                staged.emplace(index - old_size, ModelSlot{&pool, index});
             }
             auto result = population->append_model_proxies(*renderer, pool.ships.front(), placed);
             // Spare chunk capacity is optional under pressure; live demand is not.
@@ -392,7 +415,7 @@ void BattleEffects::pose_projectile_models(const tactical::TacticalSnapshot& pre
         }
         for (std::size_t index = 0; index < slots.size(); ++index) {
             if (slots[index]) continue;
-            auto& visibility = projectile_visibility_.at(ids[index]);
+            auto& visibility = *found->second[index].visibility;
             if (!visibility.model_denied) {
                 visibility.model_denied = true;
                 ++pool.unique_denied_flights;
@@ -405,11 +428,9 @@ void BattleEffects::pose_projectile_models(const tactical::TacticalSnapshot& pre
         }
         for (std::size_t index = 0; index < ids.size(); ++index) {
             if (!slots[index]) continue;
-            const tactical::Projectile& projectile = *found->second[index];
-            const auto before = std::lower_bound(earlier.begin(), earlier.end(), projectile.id,
-                [](const tactical::Projectile& item, const std::uint64_t id) { return item.id < id; });
-            auto pose = live::interpolate_projectile(
-                before != earlier.end() && before->id == projectile.id ? &*before : nullptr, projectile, alpha);
+            const auto& flight = found->second[index];
+            const tactical::Projectile& projectile = *flight.current;
+            auto pose = live::interpolate_projectile(flight.before, projectile, alpha);
             const auto spawns = latest.ability_spawns();
             const auto entry = std::lower_bound(spawns.begin(), spawns.end(), projectile.id,
                 [](const auto& spawn, const std::uint64_t id) { return spawn.id < id; });
@@ -424,29 +445,32 @@ void BattleEffects::pose_projectile_models(const tactical::TacticalSnapshot& pre
             if (!pose) continue;
             if (auto placed = live_pose(pool.ships[*slots[index]], *pose)) {
                 live.push_back(std::move(*placed));
-                posed_ships_.push_back(pool.ships[*slots[index]]);
+                const auto ship = pool.ships[*slots[index]];
+                const float opacity = flight.visibility->hide.opacity();
+                posed_ships_.push_back({ship, opacity});
+                model_emitter_samples_[ship] = {projectile.id, opacity, flight.birth};
                 modelled_now_.push_back(projectile.id);
                 if (ability_projectiles_.contains(projectile.id) || barrage_projectiles_.contains(projectile.id)) ++ability_shots_drawn_[name];
                 if (projectile.reflected) ++reflected_shots_drawn_[name];
-                auto& last = model_last_posed_tick_[projectile.id];
-                last = std::max(last, latest.completed_tick());
+                // A failed pose must never create a report entry. Historical
+                // samples and subsequent poses update this same stable node.
+                auto*& last = flight.visibility->last_model_tick;
+                if (!last) last = &model_last_posed_tick_[projectile.id];
+                *last = std::max(*last, latest.completed_tick());
             }
         }
     }
     std::sort(modelled_now_.begin(), modelled_now_.end());
 }
 
-std::optional<SpacePopulation::LivePose> BattleEffects::projectile_model_pose_at(const std::size_t ship,
-                                                                                const SnapshotAt& snapshot_at,
-                                                                                const double tick) {
+std::optional<ProjectileSample> BattleEffects::projectile_model_pose_at(
+    const SpacePopulation& population, const std::size_t ship, const SnapshotAt& snapshot_at, const double tick) const {
     const auto found = model_ship_slot_.find(ship);
     if (found == model_ship_slot_.end() || !snapshot_at) return std::nullopt;
-    const auto pool = model_pools_.find(found->second.first);
-    if (pool == model_pools_.end()) return std::nullopt;
     // #491: every tick this answers is a catch-up sample, always older than this frame's own, so
     // it must see the binding pose_projectile_models's bind() call started from this frame, not
     // the one it just computed for the frame's own (later) presented tick.
-    const auto projectile = pool->second.slots.bound_before(found->second.second);
+    const auto projectile = found->second.pool->slots.bound_before(found->second.index);
     if (!projectile) return std::nullopt;
     const auto visibility = projectile_visibility_.find(*projectile);
     if (visibility == projectile_visibility_.end() || !visibility->second.hide.drawn()) return std::nullopt;
@@ -476,12 +500,14 @@ std::optional<SpacePopulation::LivePose> BattleEffects::projectile_model_pose_at
         }
     }
     if (!pose) return std::nullopt;
-    auto placed = live_pose(ship, *pose);
-    if (placed) {
-        auto& last = model_last_posed_tick_[*projectile];
-        last = std::max(last, after->completed_tick());
-    }
-    return placed;
+    const auto placed = live_pose(ship, *pose);
+    if (!placed) return std::nullopt;
+    return ProjectileSample{{*projectile, after->completed_tick()}, population.live_transform(*placed)};
+}
+
+void BattleEffects::record_projectile_pose(const ProjectileSample::Stamp posed) {
+    auto& last = model_last_posed_tick_[posed.projectile];
+    last = std::max(last, posed.tick);
 }
 
 BattleEffects::Batch* BattleEffects::batch(const Render render) {
@@ -596,31 +622,36 @@ bool BattleEffects::draw_flying_projectiles(const sim::tactical::TacticalSnapsho
     beams_.stream.clear();
     const auto earlier = previous.projectiles();
     std::size_t cursor = 0;
-    std::map<std::uint64_t, tactical::TypeId> shooters;
+    // Flights and lookup ranges ascend by ID. Keep the existing shooter type even
+    // after death or reflection. Stage new nodes until the whole draw succeeds.
+    auto known = projectile_shooters_.cbegin();
+    auto visibility = projectile_visibility_.begin();
+    auto modelled = modelled_now_.cbegin();
+    std::map<std::uint64_t, tactical::TypeId> new_shooters;
     for (const tactical::Projectile& projectile : latest.projectiles()) {
-        while (cursor < earlier.size() && earlier[cursor].id < projectile.id) ++cursor;
-        const tactical::Projectile* before =
-            cursor < earlier.size() && earlier[cursor].id == projectile.id ? &earlier[cursor] : nullptr;
-        // The shooter's type, remembered while the projectile flies.
-        if (const auto known = projectile_shooters_.find(projectile.id); known != projectile_shooters_.end()) {
-            shooters.emplace(projectile.id, known->second);
+        while (known != projectile_shooters_.cend() && known->first < projectile.id) ++known;
+        std::optional<tactical::TypeId> shooter_type;
+        if (known != projectile_shooters_.cend() && known->first == projectile.id) {
+            shooter_type = known->second;
         } else if (const auto type = entity_types_.find(projectile.shooter); type != entity_types_.end()) {
-            shooters.emplace(projectile.id, type->second);
+            shooter_type = type->second;
+            new_shooters.emplace_hint(new_shooters.end(), projectile.id, *shooter_type);
         }
         if (projectile.muzzle_delay_until != 0 && latest.completed_tick() <= projectile.muzzle_delay_until) {
             ++projectiles_hidden_;
             continue;
         }
         // HIDE_WHEN_FOGGED, approximated: shown while the local player sees its shooter or target.
-        const auto visibility = projectile_visibility_.find(projectile.id);
-        if (visibility == projectile_visibility_.end() || !visibility->second.hide.drawn()) {
+        while (visibility != projectile_visibility_.end() && visibility->first < projectile.id) ++visibility;
+        if (visibility == projectile_visibility_.end() || visibility->first != projectile.id || !visibility->second.hide.drawn()) {
             ++projectiles_hidden_;
             continue;
         }
-        const ProjectileLook* look = look_of(projectile);
+        const ProjectileLook* look = flight_look(projectile, visibility->second);
         // #456: a model projectile flies on its pool's placed ship (pose_projectile_models).
+        while (modelled != modelled_now_.cend() && *modelled < projectile.id) ++modelled;
         if (look != nullptr && look->render == Render::model
-            && std::binary_search(modelled_now_.begin(), modelled_now_.end(), projectile.id)) {
+            && modelled != modelled_now_.cend() && *modelled == projectile.id) {
             ++models_drawn_;
             continue;
         }
@@ -628,15 +659,16 @@ bool BattleEffects::draw_flying_projectiles(const sim::tactical::TacticalSnapsho
             ++not_drawn_[look == nullptr ? std::string("<unknown weapon>") : look->projectile];
             continue;
         }
+        while (cursor < earlier.size() && earlier[cursor].id < projectile.id) ++cursor;
+        const tactical::Projectile* before =
+            cursor < earlier.size() && earlier[cursor].id == projectile.id ? &earlier[cursor] : nullptr;
         const V now = vec(projectile.position);
         auto& visual = visibility->second;
         const auto& launch = before ? *before : projectile;
-        if (land_muzzle_lookup_ && !visual.land_launch && launch.travelled.raw() == 0) {
-            if (const auto shooter = shooters.find(projectile.id); shooter != shooters.end()) {
-                const auto& birth = before ? previous : latest;
-                visual.land_launch = posed_land_launch(launch, shooter->second, birth, before != nullptr);
-                visual.launch_tick = birth.completed_tick();
-            }
+        if (land_muzzle_lookup_ && !visual.land_launch && launch.travelled.raw() == 0 && shooter_type) {
+            const auto& birth = before ? previous : latest;
+            visual.land_launch = posed_land_launch(launch, *shooter_type, birth, before != nullptr);
+            visual.launch_tick = birth.completed_tick();
         }
         // Q5: keep the posed origin for the birth frame, then interpolate onto the first simulated step.
         V centre = now;
@@ -735,7 +767,8 @@ bool BattleEffects::draw_flying_projectiles(const sim::tactical::TacticalSnapsho
         if (projectile.reflected) ++reflected_shots_drawn_[look->projectile];
         if (ability_projectiles_.contains(projectile.id) || barrage_projectiles_.contains(projectile.id)) ++ability_shots_drawn_[look->projectile];
     }
-    projectile_shooters_ = std::move(shooters);
+    live::retain_flying_projectiles(projectile_shooters_, latest.projectiles());
+    projectile_shooters_.merge(new_shooters);
     return true;
 }
 

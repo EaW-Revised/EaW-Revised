@@ -1003,7 +1003,7 @@ void test_arrival_exit_in_turn_rows() {
     // that is not arriving has none. The frigate is sent in with Cinematic_Hyperspace_In(1) at tick 2 from its own spot.
     const Fixture fixture;
     auto turn = std::make_shared<ScriptedTurn>();
-    turn->script = {{6, {}}};
+    turn->script = {{6, {}}, {175, {}}};
     auto session = make(fixture, turn);
     if (!session) return;
     expect(static_cast<bool>(session->submit({{2, 1, 0}, {frigate}, tactical::ScriptHyperspaceInPayload{1}})),
@@ -1022,6 +1022,20 @@ void test_arrival_exit_in_turn_rows() {
         "an arriving unit's turn row carries its arrival exit while it still flies the lane");
     expect(still != nullptr && !still->arriving && !still->published.arrival_exit,
         "a unit that is not arriving carries no arrival exit");
+    // On the next due turn the flight is over. Compare every staged field to
+    // a first-use buffer in another session, with the opposite partition order.
+    auto first = std::make_shared<ScriptedTurn>();
+    first->script = {{175, {}}};
+    auto reference = make(fixture, first);
+    if (!reference) return;
+    expect(static_cast<bool>(reference->submit({{2, 1, 0}, {frigate}, tactical::ScriptHyperspaceInPayload{1}})),
+        "reference hyperspace command submits");
+    Trace control;
+    const bool advanced = drive(*session, ReverseInline(4), 176, trace)
+        && drive(*reference, eawr::sim::InlineExecutor{}, 176, control);
+    expect(advanced && turn->seen.contains(175) && first->seen.contains(175)
+        && turn->seen.at(175) == first->seen.at(175) && trace.hashes == control.hashes,
+        "reusing an arrival row after a gap matches fresh turn rows and all world hashes");
 }
 
 int main() {

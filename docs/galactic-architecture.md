@@ -237,8 +237,8 @@ record feeds auto-resolve. Fields, with their rule owners:
   (WGM-41..43, WGS-48);
 - persistent forces of both sides, each a galactic ID with type, parent fleet or transport,
   and its role from the starting-force selector: initial deployment or reinforcement pool
-  (WGM-48/49, the population split WGT-05..08 with buckets in ascending type ID instead of the
-  original hash-table order), plus the AI tactical credit switch (WGA-53/54);
+  (WGM-48/49, the population split WGT-05..08 with buckets in the original hash-table
+  order), plus the AI tactical credit switch (WGA-53/54);
 - escort objects created in the galaxy for the battle and removed at the return (WGT-17,
   WGM-56): they are galactic objects with IDs from the shared allocator, created in the same
   ordered commit that builds the record;
@@ -463,8 +463,9 @@ one-seat case; the faction table has no fixed count and includes non-playable ow
   choice command, then follows the two-side vote rule; a seat count never changes the vote weight.
   This is a project rule for a mode FoC does not have, recorded on the fidelity list.
 - **Versus battle participation.** Every human seat whose faction is not in a battle must join one
-  of its two sides before the battle starts (owner rules D11-D13) (legacy EAWR-8082); no one stays on the
-  galaxy and there is no spectate choice yet; pure spectate is a later mode). The seat decides for
+  of its two sides before the battle starts (owner rules D11-D13) (legacy EAWR-8082) (superseded: such a
+  seat now stays out by default (legacy EAWR-9635) or watches the battle (legacy EAWR-10375); see
+  [architecture decisions](architecture-decisions.md)). The seat decides for
   itself, not its team: a conflict-scoped session command names the side (1 the player team, 2 the
   other fighting side); a seat that is not uninvolved at the start of the conflict, a stale
   conflict ID, a second decision and a decision after the start are refused. The countdown is
@@ -488,8 +489,8 @@ one-seat case; the faction table has no fixed count and includes non-playable ow
   pending battle prompt's style. While a join is open no seat enters or loads the battle, the fighters
   included (legacy EAWR-8821): they wait on the galaxy with the same dialog without buttons ("waiting for
   players to choose a side" and the countdown), and every seat enters and loads together once the join
-  is decided. This is presentation only. The view-only battle view (legacy EAWR-8182) stays for the later spectate
-  mode and no seat gets it today.
+  is decided. This is presentation only. The view-only battle view (legacy EAWR-8182) is the one a seat
+  gets after "Watch battle" on the galaxy of a seat that stays out (DEV-42) (legacy EAWR-10375).
 - **Per-seat presentation.** Selection, control groups and camera are per seat and live in the
   viewer, never in the simulation; a player-save stores them per seat in the unhashed
   presentation-hints section. Intelligence is per faction: all its seats see the same snapshot
@@ -518,8 +519,13 @@ one-seat case; the faction table has no fixed count and includes non-playable ow
   An agreed departure redistributes mobile roots among remaining human teammates by
   current root counts and seat-ID ties. With none left, the configured AI/passive fallback
   applies; AI takeover requires an activated child provider, otherwise the side stays
-  passive with an explicit diagnostic. Rejoin follows current GC admission restrictions
-  and never reclaims old roots. No per-seat campaign assets or transfer history are added.
+  passive with an explicit diagnostic. A seat that rejoins a running battle through the agreed
+  recovery takes its side back at the same tick on every peer: the side is human again, the AI
+  releases its running plans and gives no more orders, and mobile roots that no human holds go to
+  the returned seat. Where a teammate kept the side, the departure balance runs the other way (the
+  seat with the most roots gives its newest until the returned seat is at most one behind). It does
+  not get its old roots back as such. Loading a saved game makes the same change at the load barrier: for a saved seat
+  left without a player and for a departed seat taken back. No per-seat campaign assets or transfer history are added.
   Synthetic acceptance in `tests/galactic/seat_roles_tests.cpp` runs split, both callers,
   gift, departure, checkpoint continuation and ordinary faction return against AI and on
   two human sides. Every parent tick matches GC replay and two-peer lockstep, the active

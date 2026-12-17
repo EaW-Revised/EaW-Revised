@@ -4,6 +4,7 @@
 #include "eawr/sim/tactical/formation.hpp"
 #include "eawr/sim/tactical/pathfind.hpp"
 
+#include "../math/bounds.hpp"
 #include "../math/wide.hpp"
 #include "../replay_internal.hpp"
 #include "combat_internal.hpp"
@@ -138,9 +139,8 @@ core::Result<void> detail::prepare_projectile_defences(CombatWorld& world,
 
 core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vector<LiveUnit>& units,
     const std::vector<std::pair<EntityId, math::Vec3>>& starts, const std::uint64_t frame,
-    const PartitionExecutor& executor) const {
+    const PartitionExecutor& executor, const bool cease_fire) const {
         detail::CombatWorld world;
-        const bool cease_fire = scan_debug_use().cease_fire; // the console's CeaseFire: every weapon is held, as Prevent_All_Fire holds one
         world.players = setup.players;
         world.relationships = snapshot_players;
         world.table = &combat;
@@ -157,6 +157,32 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
         std::vector<std::optional<core::Diagnostic>> errors(units.size());
         std::vector<detail::ProjectileDefenceAbilityInput> defence_inputs(units.size());
         const auto instances = current_snapshot->instances();
+        // BP-01: which players have base power. Only content with a type that needs it pays for the gather;
+        // the workers fill one owner mask each and the masks are combined in order.
+        std::uint64_t powered_players{}; // bit k: players[k]
+        if (setup.domain == BattleDomain::space && std::any_of(durability.profiles.begin(), durability.profiles.end(),
+                [](const DurabilityProfile& profile) { return profile.requires_base_power; })) {
+            std::array<std::uint64_t, tick_partition_count> bearers{};
+            const auto gathered = executor.execute_phase("base-power", tick_partition_count, [&](const std::size_t partition) {
+                const auto range = partition_range(partition, units.size());
+                for (auto slot = range.begin; slot < range.end; ++slot) {
+                    const auto* health = health_profile(units[slot]);
+                    if (health == nullptr || !health->provides_base_power) continue;
+                    const auto owner = std::lower_bound(setup.players.begin(), setup.players.end(), units[slot].state.owner,
+                        [](const Player& candidate, const PlayerId id) { return candidate.player_id < id; });
+                    bearers[partition] |= std::uint64_t{1} << static_cast<std::size_t>(owner - setup.players.begin());
+                }
+            });
+            if (!gathered) return core::Result<detail::CombatWorld>::failure(gathered.error());
+            std::uint64_t owners{};
+            for (const auto mask : bearers) owners |= mask;
+            for (std::size_t owner = 0; owner < setup.players.size(); ++owner) {
+                if ((owners & (std::uint64_t{1} << owner)) == 0) continue;
+                for (std::size_t player = 0; player < setup.players.size(); ++player)
+                    if (player == owner || allied(setup.players[owner].player_id, setup.players[player].player_id))
+                        powered_players |= std::uint64_t{1} << player;
+            }
+        }
         const auto filled = executor.execute_phase("combat-world", tick_partition_count, [&](const std::size_t partition) {
             const auto range = partition_range(partition, units.size());
             if (range.begin == range.end) return;
@@ -210,6 +236,8 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
                 entry.durability_profile = land_wrapper ? nullptr : health_profile(unit);
                 entry.durability = unit.durability ? &*unit.durability : nullptr;
                 entry.combat = unit.combat ? &*unit.combat : nullptr;
+                entry.immobile = setup.domain == BattleDomain::space && entry.profile != nullptr && !entry.profile->star_base
+                    && motion.find(state.type_id) == nullptr && !motion.squadrons.find_craft(state.type_id);
                 // A-04: only a unit at rest turns toward its target.
                 entry.can_turn = unit.motion && unit.motion->kind == MotionKind::none && !unit.formation
                     && motion.find(state.type_id) != nullptr;
@@ -226,14 +254,22 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
                         && (sight->visible_to & (std::uint64_t{1} << entry.player_index)) != 0)
                         entry.facing_destination = destination->state.position;
                 }
-                // OR-12: a ship's attack-move toward a unit names its formation's attack target; a squadron's craft
-                // read their team's instead (WSQ-41).
-                if (state.order.kind == OrderKind::attack_move && state.order.target != invalid_entity_id
-                    && motion.find(state.type_id) != nullptr && !motion.squadrons.find_craft(state.type_id))
-                    entry.attack_move_target = state.order.target;
+                // OR-12: a ship's attack or attack-move on a unit names its formation's attack target; a squadron's
+                // craft read their team's instead (WSQ-41).
+                if ((state.order.kind == OrderKind::attack || state.order.kind == OrderKind::attack_move)
+                    && state.order.target != invalid_entity_id
+                    && motion.find(state.type_id) != nullptr && !motion.squadrons.find_craft(state.type_id)) {
+                    entry.order_target = state.order.target;
+                    entry.order_hardpoint = state.order.hardpoint;
+                }
                 entry.weapon_delay = ability_factor(unit, AbilityModifier::weapon_delay);
                 entry.fire_rate = ion_fire_rate(unit.ion_stun, world.frame); // IS-06
                 entry.hold_fire = unit.hold_fire || cease_fire;
+                // BP-01: an object that needs base power does not fire while its player has none.
+                if (setup.domain == BattleDomain::space && entry.durability_profile != nullptr
+                    && entry.durability_profile->requires_base_power
+                    && (powered_players & (std::uint64_t{1} << entry.player_index)) == 0)
+                    entry.hold_fire = true;
                 entry.opportunity_fire_prevented = unit.script_view && unit.script_view->opportunity_fire_prevented;
                 // WTA-21: a Set_Targeting_Priorities index the table does not hold (a hand-edited checkpoint) is ignored.
                 if (unit.script_view && unit.script_view->targeting_set && *unit.script_view->targeting_set < combat.priority_sets.size())
@@ -304,13 +340,7 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
         world.index = std::move(index).value();
         // #424: a player's attack on a squadron targets its team container, which its attackers
         // resolve to one of its live craft (FO-04).
-        for (const auto& squadron : squadrons) {
-            std::vector<EntityId> members;
-            for (const auto member : squadron.members) {
-                if (world.find(member) != nullptr) members.push_back(member);
-            }
-            world.teams.emplace_back(squadron.container, std::move(members));
-        }
+        world.rebuild_teams(squadrons, setup.domain);
         // WST-11: suitability tests the held team object before resolving a firing member.
         // Derive its cloak from the same nonempty/all-live-members rule as attack admission.
         std::vector<std::uint8_t> team_stealth(world.teams.size());
@@ -405,19 +435,9 @@ core::Result<std::optional<detail::CollectionTrees::Member>> TacticalSession::Im
                 box.max = {std::max(box.max.x, meshes.max.x), std::max(box.max.y, meshes.max.y),
                     std::max(box.max.z, meshes.max.z)};
             }
-            for (int corner = 0; corner < 8; ++corner) {
-                const math::Vec3 local{(corner & 1) != 0 ? box.max.x : box.min.x,
-                    (corner & 2) != 0 ? box.max.y : box.min.y, (corner & 4) != 0 ? box.max.z : box.min.z};
-                auto point = math::transform_point(transform.value(), local);
-                if (!point) return core::Result<Member>::failure(point.error());
-                const auto& p = point.value();
-                if (corner == 0) {
-                    bounds = detail::CullBox{p, p};
-                    continue;
-                }
-                bounds.min = {std::min(bounds.min.x, p.x), std::min(bounds.min.y, p.y), std::min(bounds.min.z, p.z)};
-                bounds.max = {std::max(bounds.max.x, p.x), std::max(bounds.max.y, p.y), std::max(bounds.max.z, p.z)};
-            }
+            const auto transformed = math::transform_bounds(transform.value(), box.min, box.max);
+            if (!transformed) return core::Result<Member>::failure(transformed.error());
+            bounds = detail::CullBox{transformed.value().min, transformed.value().max};
         } else {
             const auto tenth = math::Fixed::scale / 10;
             bounds = detail::CullBox{state.position, {math::Fixed::from_raw(state.position.x.raw() + tenth),

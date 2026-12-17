@@ -129,7 +129,15 @@ struct Inputs final {
     // `applied`; the rows then explain the planets, the corruption row and an adjustment row for the rest.
     std::optional<sim::math::Fixed> corruption;
     std::optional<sim::math::Fixed> applied;
+    // WGUI-191: what an active smuggler siphon takes from the planet (planet panel). Set: the smuggler row is listed
+    // before the total, the total is the income after it, and no siphon footer is added.
+    std::optional<sim::math::Fixed> siphon_loss;
 };
+
+// WGUI-192: the rows under the header of a planet whose income breakdown the player does not know: the player's own
+// corruption share and, for a faction that benefits from corruption, the planet's piracy income. Zero rows are left out.
+[[nodiscard]] std::vector<Row> unpermitted_rows(const Labels& labels, std::optional<sim::math::Fixed> corruption_cut,
+    std::optional<sim::math::Fixed> piracy);
 
 // #9399: the view player's planets as one: every published row kept in planet order, the totals added. Only the planets
 // `owned` lists (the economy pays a player's own planets; a planet known through intelligence is not income); a null

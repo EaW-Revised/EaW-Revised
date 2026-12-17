@@ -120,8 +120,6 @@ BattleResult run_money(const ParseResult& parsed, const BattleFacts& facts) {
         result.commands.push_back(debug_command(facts, facts.me, {}, tactical::CreditGrantPayload{Fixed::from_raw(amount * Fixed::scale)}));
         return result;
     }
-    // The named-recipient grant is a space-battle order (a land battle takes no credit order at all).
-    if (!facts.space) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
     result.commands.push_back(debug_command(facts, facts.me, {}, tactical::BattleCheatPayload{
         tactical::BattleCheatKind::grant_credits, target, static_cast<tactical::TypeId>(amount * Fixed::scale)}));
     return result;
@@ -143,10 +141,9 @@ BattleResult run_balance(const ParseResult& parsed, const BattleFacts& facts) {
 }
 
 BattleResult run_spawn(const ParseResult& parsed, const BattleFacts& facts) {
-    if (!facts.space) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
     const auto type = static_cast<tactical::TypeId>(*parsed.values[0].id);
     const auto count = parsed.values[1].number.value_or(1);
-    if (count < 1 || count > spawn_count_cap) return bad_argument();
+    if (count < 1 || count > spawn_count_cap || (!facts.space && count != 1)) return bad_argument();
     const auto owner = static_cast<tactical::PlayerId>(*parsed.values[2].id);
     const auto* row = player_row(facts, owner);
     if (row == nullptr) return bad_argument();
@@ -169,8 +166,7 @@ BattleResult run_spawn(const ParseResult& parsed, const BattleFacts& facts) {
         const auto y = (index / columns) * 2;
         create.position = {Fixed::from_raw(base->x.raw() + x * (spawn_spacing_units * Fixed::scale / 2)),
             Fixed::from_raw(base->y.raw() + y * (spawn_spacing_units * Fixed::scale / 2)), base->z};
-        create.identity = tactical::script_creation_namespace | (spawn_reference_instance << (20 + tactical::script_reference_member_bits))
-            | (sequence << tactical::script_reference_member_bits);
+        create.identity = tactical::console_spawn_reference(sequence);
         tactical::PlayerCommand command{{facts.tick, facts.me, sequence}, {}, create};
         command.debug = true;
         result.commands.push_back(std::move(command));
@@ -339,6 +335,11 @@ BattleResult execute_battle_line(const std::string_view line, const BattleFacts&
     if (command == nullptr) return refuse("TEXT_EAWR_CONSOLE_ERROR_UNKNOWN");
     // Simulation commands need the battle's permission; nothing is queued without it (the session refuses it as well).
     if (command->kind != CommandKind::local && (!facts.permitted || facts.sequences == nullptr)) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
+    // Refuse unsupported land orders before reserving a sequence on the live scheduler.
+    if (!facts.space && command->kind == CommandKind::simulation && command->name != "money"
+        && command->name != "complete" && command->name != "reveal" && command->name != "damage"
+        && command->name != "ceasefire" && command->name != "endbattle" && command->name != "spawn")
+        return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
     // `balance` sends nothing, but it shows the other players' money: only where cheats are permitted (a multiplayer room's switch).
     if (command->name == "balance" && !facts.permitted) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
     // `debug_ids` sends nothing either, but the viewer shows only where the console could run a command on the id.
@@ -394,9 +395,6 @@ BattleResult execute_battle_line(const std::string_view line, const BattleFacts&
         result.debug_ids = parsed.values[0].boolean.value_or(!facts.debug_ids);
         return result;
     }
-    // Every session-side verb below acts on a space battle only (a land session takes none of them).
-    if ((command->name == "damage" || command->name == "ceasefire" || command->name == "victory" || command->name == "endbattle"
-            || command->name == "remove" || command->name == "complete") && !facts.space) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
     if (command->name == "damage") return run_switch(parsed, facts, true);
     if (command->name == "ceasefire") return run_switch(parsed, facts, false);
     if (command->name == "victory") return run_decide(parsed, facts, true);

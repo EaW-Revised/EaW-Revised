@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cctype>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -22,17 +23,50 @@ struct UiMapMarker {
     float map_width{}, map_height{};
 };
 
-// WGT-79: increasing squared 3D distance from the mean. Equal-distance order is unspecified.
+// GPD-07: increasing squared distance from the mean of the header coordinates. Equal-distance entries keep header order.
 inline void prioritize_in_base_markers(std::vector<UiMapMarker>& markers) {
     if (markers.empty()) return;
-    double x = 0, y = 0, z = 0;
-    for (const auto& marker : markers) { x += marker.position.x; y += marker.position.y; z += marker.position.z; }
-    const auto n = static_cast<double>(markers.size()); x /= n; y /= n; z /= n;
+    double x = 0, y = 0;
+    for (const auto& marker : markers) { x += marker.x; y += marker.y; }
+    const auto n = static_cast<double>(markers.size()); x /= n; y /= n;
     const auto distance = [=](const UiMapMarker& marker) {
-        const double dx = marker.position.x - x, dy = marker.position.y - y, dz = marker.position.z - z;
-        return dx * dx + dy * dy + dz * dz;
+        const double dx = marker.x - x, dy = marker.y - y;
+        return dx * dx + dy * dy;
     };
-    std::sort(markers.begin(), markers.end(), [&](const auto& a, const auto& b) { return distance(a) < distance(b); });
+    std::stable_sort(markers.begin(), markers.end(), [&](const auto& a, const auto& b) { return distance(a) < distance(b); });
+}
+
+// GPD-06: one entry of the marker list the map file carries ahead of its body (root chunk 2): type name CRC and the
+// position normalised by the map size.
+struct UiMapHeaderEntry {
+    std::uint32_t type_crc{};
+    float x{}, y{};
+};
+[[nodiscard]] inline std::vector<UiMapHeaderEntry> ui_map_header(const Map& map) {
+    std::vector<UiMapHeaderEntry> result;
+    for (const auto& list : map.chunks) {
+        if (list.id != 2) continue;
+        for (const auto& record : list.children) {
+            if (record.id != 0xB) continue;
+            UiMapHeaderEntry entry;
+            unsigned seen = 0;
+            const auto& bytes = record.payload;
+            for (std::size_t at = 0; at + 2 <= bytes.size();) {
+                const auto id = std::to_integer<unsigned>(bytes[at]);
+                const auto size = std::to_integer<std::size_t>(bytes[at + 1]);
+                at += 2;
+                if (size > bytes.size() - at) break;
+                std::uint32_t word = 0;
+                if (size == 4) for (std::size_t i = 0; i < 4; ++i) word |= std::to_integer<std::uint32_t>(bytes[at + i]) << (8 * i);
+                if (size == 4 && id == 0xD) { entry.type_crc = word; seen |= 1; }
+                if (size == 4 && id == 0xE) { std::memcpy(&entry.x, &word, 4); seen |= 2; }
+                if (size == 4 && id == 0xF) { std::memcpy(&entry.y, &word, 4); seen |= 4; }
+                at += size;
+            }
+            if (seen == 7) result.push_back(entry);
+        }
+    }
+    return result;
 }
 
 // Deterministic parse-work receipt for performance tests; includes nested chunks.
@@ -45,23 +79,45 @@ inline void prioritize_in_base_markers(std::vector<UiMapMarker>& markers) {
     return count(count, map.chunks);
 }
 
-// GPD-05..10: only uniquely resolved eligible records enter the table. A marker position is measured from the map's corner
-// (installed Coruscant: every position lies between 0 and the declared size), so the normalised coordinate is position over size. Invalid map dimensions
-// or positions do not produce guessed positions. The preview orientation still needs capture.
+// GPD-05..10: the table is the map's header list, in its order; which types are in it was decided when the map was saved.
+// Each entry takes the record identity of the nearest unused placement of its type. A position is measured from the map's
+// corner, so the normalised coordinate is position over size. Invalid map dimensions or positions do not produce guesses.
 // A position outside [0, declared size] on either axis has no place in the window: it is skipped and counted in `notes`
-// (one line), never clamped and never an error.
+// (one line), never clamped and never an error. So is an entry without a placement.
 [[nodiscard]] inline std::vector<UiMapMarker> ui_map_markers(const Map& map, const data::Catalog& catalog,
     std::vector<std::string>* notes = nullptr) {
-    std::size_t refused = 0;
+    std::size_t refused = 0, unmatched = 0;
     std::vector<UiMapMarker> inside, outside, defenders, specific, reinforcements, bunkers, pads;
     if (!map.declared_extents || !(map.declared_extents->first > 0) || !(map.declared_extents->second > 0)) return {};
+    const auto width = map.declared_extents->first, height = map.declared_extents->second;
+    struct Candidate { std::uint32_t type_crc{}; const Placement* placement{}; bool used{}; };
+    std::vector<Candidate> candidates;
     for (const auto& placement : map.placements) {
         if (!placement.position || placement.type_resolution != TypeResolution::unique || placement.type_candidates.size() != 1) continue;
         const auto& pos = *placement.position;
         if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z)) continue;
+        candidates.push_back({object_type_crc(placement.type_candidates.front().logical_name), &placement, false});
+    }
+    for (const auto& entry : ui_map_header(map)) {
+        if (!std::isfinite(entry.x) || !std::isfinite(entry.y) || entry.x < 0 || entry.y < 0 || entry.x > 1 || entry.y > 1) {
+            ++refused;
+            continue;
+        }
+        Candidate* match = nullptr;
+        double nearest = 0;
+        for (auto& candidate : candidates) {
+            if (candidate.used || candidate.type_crc != entry.type_crc) continue;
+            const double dx = candidate.placement->position->x / width - entry.x;
+            const double dy = candidate.placement->position->y / height - entry.y;
+            const double distance = dx * dx + dy * dy;
+            if (!match || distance < nearest) { match = &candidate; nearest = distance; }
+        }
+        if (!match) { ++unmatched; continue; }
+        match->used = true;
+        const auto& placement = *match->placement;
         const auto& type = placement.type_candidates.front().logical_name;
         const auto resolved = catalog.resolve(type, data::Category::game_object);
-        if (!resolved || !data::retail::boolean(resolved.value().single_text("Include_In_UI_Map_Header")).value_or(false)) continue;
+        if (!resolved) continue;
         std::string name = type;
         std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
         const auto targets = resolved.value().single_text("Marker_For_Specific_Object_Type");
@@ -74,13 +130,7 @@ inline void prioritize_in_base_markers(std::vector<UiMapMarker>& markers) {
         else if (name == "GARRISON_BUNKER_CAPTURABLE") kind = UiMarkerKind::bunker;
         else if (name == "SKIRMISH_BUILD_PAD") kind = UiMarkerKind::build_pad;
         else continue;
-        if (pos.x < 0 || pos.y < 0 || pos.x > map.declared_extents->first || pos.y > map.declared_extents->second) {
-            ++refused;
-            continue;
-        }
-        UiMapMarker marker{placement.key.record_ordinal, kind, pos,
-            pos.x / map.declared_extents->first, pos.y / map.declared_extents->second, targets,
-            map.declared_extents->first, map.declared_extents->second};
+        UiMapMarker marker{placement.key.record_ordinal, kind, *placement.position, entry.x, entry.y, targets, width, height};
         switch (kind) {
         case UiMarkerKind::in_base: inside.push_back(marker); break;
         case UiMarkerKind::out_base: outside.push_back(marker); break;
@@ -93,6 +143,8 @@ inline void prioritize_in_base_markers(std::vector<UiMapMarker>& markers) {
     }
     if (notes && refused)
         notes->push_back(std::to_string(refused) + " map marker position(s) lie outside the declared map size and were skipped");
+    if (notes && unmatched)
+        notes->push_back(std::to_string(unmatched) + " map marker list entries have no placed object and were skipped");
     prioritize_in_base_markers(inside);
     std::vector<UiMapMarker> result;
     const auto append = [&](const auto& source, const std::size_t cap) {

@@ -4,6 +4,16 @@
 
 namespace eawr::presentation::animation {
 
+inline constexpr std::uint32_t land_clip_subdivisions = 1024;
+// Sample only the interval anchored at the member's published tick. A skipped
+// projectile birth still needs that tick's bone pose for its muzzle lookup.
+[[nodiscard]] double land_clip_fraction(double presented_tick, std::uint64_t tick, std::uint64_t shot_step) noexcept;
+// WLAN-02. Use one whole step to commit playback, or a fraction of that
+// same quantized step to draw between commits.
+[[nodiscard]] std::uint64_t land_clip_position(std::uint64_t position, std::uint32_t frames,
+    float fps, float rate, bool loop, double ticks) noexcept;
+[[nodiscard]] float land_outgoing_weight(std::uint64_t elapsed, std::uint64_t duration, double fraction) noexcept;
+
 // WLAN-01..06, 10..12. The caller supplies published motion and authored values.
 enum class LandClip { idle, move, walk, crouch, start, stop, turn_left, turn_right,
     turn_left_quarter, turn_right_quarter, turn_left_half, turn_right_half,

@@ -163,7 +163,7 @@ void no_source_transit_contracts() {
             galactic::GalacticPlayerEconomy economy; economy.player = player.player_id;
             setup.player_economy->players.push_back(economy);
             setup.fiscal->players.push_back({player.player_id, false, eawr::sim::math::Fixed::from_integer(1).value()});
-            setup.production->players.push_back({player.player_id, human, !human, human, {}, {}, {}, {}, {}});
+            setup.production->players.push_back({player.player_id, human, !human, human, {}, {}, {}, {}, {}, {}});
             setup.census->players.push_back({player.player_id, 0, false, {}});
             setup.movement->players.push_back({player.player_id, f(1), f(1), false});
             for (const auto& planet : setup.planets) setup.movement->access.push_back({player.player_id, planet.id, true, false});
@@ -324,7 +324,7 @@ void nested_actor_facts_contracts() {
         for (const auto& player : setup.players) {
             movement.players.push_back({player.player_id, f(1), f(1), false});
             setup.census->players.push_back({player.player_id, 0, false, {}});
-            setup.production->players.push_back({player.player_id, false, true, false, {}, {}, {}, {}, {}});
+            setup.production->players.push_back({player.player_id, false, true, false, {}, {}, {}, {}, {}, {}});
             setup.fiscal->players.push_back({player.player_id, false, f(1)});
             setup.player_economy->players.push_back({player.player_id, {}, {}});
             for (const auto& planet : setup.planets) movement.access.push_back({player.player_id, planet.id, true, false});

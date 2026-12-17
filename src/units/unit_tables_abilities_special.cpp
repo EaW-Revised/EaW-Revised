@@ -7,6 +7,8 @@
 #include "eawr/vfs/vfs.hpp"
 
 #include <algorithm>
+#include <limits>
+#include <optional>
 
 namespace eawr::units::unit_tables_detail {
 
@@ -16,9 +18,7 @@ void Loader::load_special_healing(UnitType& unit, sim::tactical::SpecialAbilityP
         const auto read = [&](const std::string_view tag, const Fixed fallback = {}) {
             const auto value = child_text(tag);
             if (value.empty()) return fallback;
-            const auto parsed = number(value);
-            if (!parsed) report_.missing(unit.id, std::string(tag), value, "not a decimal");
-            return parsed.value_or(fallback);
+            return real(unit.id, tag, value).value_or(fallback);
         };
         const auto frame_count = [&](const Fixed seconds) {
             const auto bounded = std::clamp<std::int64_t>(seconds.raw(), 0,
@@ -54,7 +54,7 @@ void Loader::load_special_healing(UnitType& unit, sim::tactical::SpecialAbilityP
             std::array<Fixed, 3> result{};
             const auto values = tokens(child_text(tag));
             for (std::size_t i = 0; i < std::min(values.size(), result.size()); ++i)
-                result[i] = number(values[i]).value_or(Fixed{});
+                result[i] = real(unit.id, tag, values[i]).value_or(Fixed{});
             return result;
         };
         const bool target_linear = iequals(child_text("Target_Light_Effect_Type"), "Linear_Pulse");
@@ -93,9 +93,7 @@ void Loader::load_special_beam(UnitType& unit, sim::tactical::SpecialAbilityProf
         || special_kind == sim::tactical::SpecialAbilityKind::energy_weapon) {
         const auto read_percent = [&](const std::string_view tag) {
             const auto value = child_text(tag);
-            const auto parsed = number(value);
-            if (!value.empty() && !parsed) report_.missing(unit.id, std::string(tag), value, "not a decimal");
-            return parsed.value_or(Fixed{});
+            return real(unit.id, tag, value).value_or(Fixed{});
         };
         special.target_damage_increase = read_percent("Target_Damage_Increase_Percent");
         special.target_speed_decrease = read_percent("Target_Speed_Decrease_Percent");
@@ -110,11 +108,11 @@ void Loader::load_special_beam(UnitType& unit, sim::tactical::SpecialAbilityProf
                     unit.id, "Tractor_Corvette_Exception", report_);
         }
         const auto text = child_text("Stacking_Category");
-        const auto category = number(text);
-        if (category && category->raw() >= 0 && category->raw() % Fixed::scale == 0
-            && category->raw() / Fixed::scale <= std::numeric_limits<std::uint32_t>::max()) {
-            special.concentrate_stacking_category = static_cast<std::uint32_t>(category->raw() / Fixed::scale);
-        } else if (!text.empty()) report_.missing(unit.id, "Stacking_Category", text, "not an unsigned integer");
+        // Stacking_Category is a signed integer tag: the C integer parse (LSA-P1), so `1.5` reads 1; a negative value is not
+        // an unsigned category and files a row.
+        const auto category = read_integer(text, report_, unit.id, "Stacking_Category");
+        if (category && *category >= 0) special.concentrate_stacking_category = static_cast<std::uint32_t>(*category);
+        else if (category) report_.missing(unit.id, "Stacking_Category", text, "not an unsigned integer");
     }
 }
 
@@ -123,9 +121,7 @@ void Loader::load_special_super_laser(UnitType& unit, sim::tactical::SpecialAbil
     // WSPL-01: absent range and damage tags read as 0; a malformed number is reported, not guessed.
     const auto read = [&](const std::string_view tag) {
         const auto value = child_text(tag);
-        const auto parsed = number(value);
-        if (!value.empty() && !parsed) report_.missing(unit.id, std::string(tag), value, "not a decimal");
-        return parsed.value_or(Fixed{});
+        return real(unit.id, tag, value).value_or(Fixed{});
     };
     special.beam_min_range = read("Activation_Min_Range");
     special.beam_max_range = read("Activation_Max_Range");
@@ -178,9 +174,8 @@ void Loader::load_special_super_laser(UnitType& unit, sim::tactical::SpecialAbil
     constexpr std::string_view tag = "Line_Color";
     const auto colour = tokens(child_text(tag));
     for (std::size_t channel = 0; channel < colour.size() && channel < special.leech_colour.size(); ++channel) {
-        const auto parsed = number(colour[channel]);
-        if (!parsed) { report_.missing(unit.id, std::string(tag), colour[channel], "not a decimal"); continue; }
-        special.leech_colour[channel] = static_cast<std::uint8_t>(std::clamp<std::int64_t>(parsed->raw() / Fixed::scale, 0, 255));
+        const auto parsed = real(unit.id, tag, colour[channel]).value_or(Fixed{});
+        special.leech_colour[channel] = static_cast<std::uint8_t>(std::clamp<std::int64_t>(parsed.raw() / Fixed::scale, 0, 255));
     }
 }
 
@@ -195,13 +190,11 @@ void Loader::load_special_blast(UnitType& unit, sim::tactical::SpecialAbilityPro
                 report_.missing(unit.id, std::string(tag), value, "required BLAST field is absent");
                 return fallback;
             }
-            const auto parsed = number(value);
-            if (!parsed) report_.missing(unit.id, std::string(tag), value, "not a decimal");
-            return parsed.value_or(fallback);
+            return real(unit.id, tag, value).value_or(fallback);
         };
         const auto charge = read("Charge_Up_Seconds", Fixed{});
         if (charge.raw() < 0 || charge.raw() > 3600 * Fixed::scale)
-            report_.missing(unit.id, "Charge_Up_Seconds", child_text("Charge_Up_Seconds"), "outside supported charge range");
+            report_.note(unit.id, "Charge_Up_Seconds", child_text("Charge_Up_Seconds"), "outside the supported charge range: held to it");
         blast.charge_frames = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
             charge.raw(), 0, 3600 * Fixed::scale) * sim::tactical::logical_frames_per_second / Fixed::scale);
         blast.damage_multiplier = read("Damage_Multiplier", Fixed::from_raw(Fixed::scale));
@@ -218,16 +211,15 @@ void Loader::load_special_stealth(UnitType& unit, sim::tactical::SpecialAbilityP
         // WST-12: the cloak's presentation, its fade time and end colour.
         const auto transition = child_text("Stealth_Transition_Time");
         if (!transition.empty()) {
-            const auto parsed = number(transition);
+            const auto parsed = real(unit.id, "Stealth_Transition_Time", transition);
             if (parsed && parsed->raw() >= 0) special.stealth_transition = *parsed;
-            else report_.missing(unit.id, "Stealth_Transition_Time", transition, "not a non-negative decimal");
+            else report_.note(unit.id, "Stealth_Transition_Time", transition, "negative fade time: the cloak keeps its default");
         }
         const auto colour = tokens(child_text("Stealth_Color"));
         for (std::size_t channel = 0; channel < colour.size() && channel < special.stealth_colour.size(); ++channel) {
-            const auto parsed = number(colour[channel]);
-            if (!parsed) { report_.missing(unit.id, "Stealth_Color", colour[channel], "not a decimal"); continue; }
+            const auto parsed = real(unit.id, "Stealth_Color", colour[channel]).value_or(Fixed{});
             special.stealth_colour[channel] = static_cast<std::uint8_t>(
-                std::clamp<std::int64_t>(parsed->raw() / Fixed::scale, 0, 255));
+                std::clamp<std::int64_t>(parsed.raw() / Fixed::scale, 0, 255));
         }
     }
 }
@@ -238,9 +230,7 @@ void Loader::load_special_leech(UnitType& unit, sim::tactical::SpecialAbilityPro
         // WLS-01..05: the named handler owns its range, duration, drain and beam.
         const auto read = [&](const std::string_view tag) {
             const auto value = child_text(tag);
-            const auto parsed = number(value);
-            if (!value.empty() && !parsed) report_.missing(unit.id, std::string(tag), value, "not a decimal");
-            return parsed.value_or(Fixed{});
+            return real(unit.id, tag, value).value_or(Fixed{});
         };
         special.beam_min_range = read("Activation_Min_Range");
         special.beam_max_range = read("Activation_Max_Range");
@@ -263,10 +253,9 @@ void Loader::load_special_leech(UnitType& unit, sim::tactical::SpecialAbilityPro
         special.leech_effect = child_text("Leech_Effect");
         const auto colour = tokens(child_text("Beam_Color"));
         for (std::size_t channel = 0; channel < colour.size() && channel < special.leech_colour.size(); ++channel) {
-            const auto parsed = number(colour[channel]);
-            if (!parsed) { report_.missing(unit.id, "Beam_Color", colour[channel], "not a decimal"); continue; }
+            const auto parsed = real(unit.id, "Beam_Color", colour[channel]).value_or(Fixed{});
             special.leech_colour[channel] = static_cast<std::uint8_t>(
-                std::clamp<std::int64_t>(parsed->raw() / Fixed::scale, 0, 255));
+                std::clamp<std::int64_t>(parsed.raw() / Fixed::scale, 0, 255));
         }
     }
 }
@@ -276,12 +265,19 @@ void Loader::load_special_corrupt(UnitType& unit, sim::tactical::SpecialAbilityP
     if (special_kind == sim::tactical::SpecialAbilityKind::corrupt_systems) {
         const auto read = [&](const std::string_view tag) {
             const auto value = child_text(tag);
-            const auto parsed = number(value);
-            if (!parsed || parsed->raw() < 0) report_.missing(unit.id, std::string(tag), value, "expected a nonnegative decimal");
-            return parsed.value_or(Fixed{});
+            return real(unit.id, tag, value).value_or(Fixed{});
         };
-        special.corrupt_min_range = read("Activation_Min_Range");
-        special.corrupt_max_range = read("Activation_Max_Range");
+        const auto read_distance = [&](const std::string_view tag) {
+            return ability_distance(report_, unit.id, tag, child_text(tag), read(tag));
+        };
+        special.corrupt_min_range = read_distance("Activation_Min_Range");
+        special.corrupt_max_range = read_distance("Activation_Max_Range");
+        if (special.corrupt_min_range > special.corrupt_max_range) {
+            // The ability table refuses a minimum above the maximum: the minimum is lowered to the maximum.
+            report_.note(unit.id, "Activation_Min_Range", child_text("Activation_Min_Range"),
+                "a minimum range above the maximum is kept at the maximum so the type still loads (LSL-P1)");
+            special.corrupt_min_range = special.corrupt_max_range;
+        }
         const auto duration = std::min(read("Duration_In_Seconds"), Fixed::from_raw(
             static_cast<std::int64_t>(sim::tactical::max_ability_frames) * Fixed::scale
                 / sim::tactical::logical_frames_per_second));
@@ -289,9 +285,10 @@ void Loader::load_special_corrupt(UnitType& unit, sim::tactical::SpecialAbilityP
             duration.raw() / Fixed::scale * sim::tactical::logical_frames_per_second
                 + duration.raw() % Fixed::scale * sim::tactical::logical_frames_per_second / Fixed::scale, 1,
             sim::tactical::max_ability_frames));
-        special.corrupt_drain_per_frame = Fixed::from_raw(read("Shield_Drain_Per_Second").raw()
-            / sim::tactical::logical_frames_per_second);
-        special.corrupt_inaccuracy = read("Inaccuracy_Radius");
+        special.corrupt_drain_per_frame = ability_distance(report_, unit.id, "Shield_Drain_Per_Second",
+            child_text("Shield_Drain_Per_Second"),
+            Fixed::from_raw(read("Shield_Drain_Per_Second").raw() / sim::tactical::logical_frames_per_second));
+        special.corrupt_inaccuracy = read_distance("Inaccuracy_Radius");
         special.corrupt_target_particle = child_text("Target_Particle_Effect");
         special.corrupt_owner_particle = child_text("Owner_Particle_Effect");
         special.corrupt_activate_sfx = child_text("SFXEvent_Activate");
@@ -304,22 +301,31 @@ void Loader::load_special_laser_defense(UnitType& unit, sim::tactical::SpecialAb
         // WLD-02..WLD-09, WLD-12: the point-defence handler's own timing, reach and look.
         const auto read_number = [&](const std::string_view tag) {
             const auto value = child_text(tag);
-            const auto parsed = number(value);
-            if (!value.empty() && !parsed) report_.missing(unit.id, std::string(tag), value, "not a decimal");
-            return parsed.value_or(Fixed{});
+            return real(unit.id, tag, value).value_or(Fixed{});
         };
-        // The engine counts whole frames of 1/30 s: trunc(seconds x 30), as AB-04.
-        const auto read_frames = [&](const std::string_view tag) {
+        // WLD-02a (debug build): the engine converts seconds x 30 to a signed 32-bit count of 1/30 s frames. A product
+        // that integer cannot hold, of either sign, converts to its smallest value; nullopt here. A negative count in
+        // range runs no frame (the original services it once).
+        const auto read_frames = [&](const std::string_view tag) -> std::optional<std::uint32_t> {
             const auto seconds = read_number(tag);
-            if (seconds.raw() <= 0) return std::uint32_t{0};
-            const auto product = static_cast<std::uint64_t>(seconds.raw()) * sim::tactical::logical_frames_per_second;
-            return static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                product / Fixed::scale, sim::tactical::max_ability_frames));
+            constexpr auto limit = static_cast<std::uint64_t>(sim::tactical::max_defence_frames);
+            const auto raw = seconds.raw();
+            const auto magnitude = raw < 0 ? std::uint64_t{0} - static_cast<std::uint64_t>(raw) : static_cast<std::uint64_t>(raw);
+            // The first bound keeps the product in 64 bits.
+            if (magnitude / Fixed::scale > limit / sim::tactical::logical_frames_per_second) return std::nullopt;
+            const auto frames = magnitude * sim::tactical::logical_frames_per_second / Fixed::scale;
+            if (frames > limit) return std::nullopt;
+            return raw < 0 ? std::uint32_t{0} : static_cast<std::uint32_t>(frames);
         };
-        special.defence_duration_frames = read_frames("Defense_Duration_In_Secs");
-        special.defence_look_frames = read_frames("Recharge_Time_In_Secs");
-        special.defence_radius = read_number("Protection_Radius");
-        special.defence_min_travel = read_number("Projectile_Dist_Travelled");
+        // The run counter stops only at zero and ends below one after its step down, so the smallest integer wraps to
+        // the largest and the shield stays up; the look counter looks whenever it is below one, so it looks every frame.
+        special.defence_duration_frames = read_frames("Defense_Duration_In_Secs").value_or(sim::tactical::max_defence_frames);
+        const auto look = read_frames("Recharge_Time_In_Secs").value_or(0U);
+        special.defence_look_frames = std::min(look, sim::tactical::max_ability_frames);
+        special.defence_radius = ability_distance(report_, unit.id, "Protection_Radius", child_text("Protection_Radius"),
+            read_number("Protection_Radius"), true);
+        special.defence_min_travel = ability_distance(report_, unit.id, "Projectile_Dist_Travelled",
+            child_text("Projectile_Dist_Travelled"), read_number("Projectile_Dist_Travelled"));
         special.defence_beam_width = read_number("Laser_Beam_Width");
         const auto beam_frames = child_text("Laser_Beam_Frames");
         if (const auto parsed = read_integer(beam_frames, report_, unit.id, "Laser_Beam_Frames")) {
@@ -341,10 +347,9 @@ void Loader::load_special_laser_defense(UnitType& unit, sim::tactical::SpecialAb
         if (!every_category_known) special.defence_categories = 0;
         const auto colour = tokens(child_text("Laser_Color"));
         for (std::size_t channel = 0; channel < colour.size() && channel < special.defence_colour.size(); ++channel) {
-            const auto parsed = number(colour[channel]);
-            if (!parsed) { report_.missing(unit.id, "Laser_Color", colour[channel], "not a decimal"); continue; }
+            const auto parsed = real(unit.id, "Laser_Color", colour[channel]).value_or(Fixed{});
             special.defence_colour[channel] = static_cast<std::uint8_t>(
-                std::clamp<std::int64_t>(parsed->raw() / Fixed::scale, 0, 255));
+                std::clamp<std::int64_t>(parsed.raw() / Fixed::scale, 0, 255));
         }
         special.defence_bones = tokens(child_text("Bone_Names"));
         special.defence_beam_texture = child_text("Laser_Beam_Texture");
@@ -360,9 +365,8 @@ void Loader::load_special_redirect(UnitType& unit, sim::tactical::SpecialAbility
         const auto read_range = [&](const std::string_view tag, const std::int64_t whole_max, const Fixed fallback,
                                     const bool clamp = false) {
             const auto value = child_text(tag);
-            const auto parsed = number(value);
-            if (value.empty()) return fallback;
-            if (!parsed) { report_.missing(unit.id, std::string(tag), value, "not a decimal"); return fallback; }
+            const auto parsed = real(unit.id, tag, value);
+            if (!parsed) return fallback;
             if (parsed->raw() < 0 || parsed->raw() > whole_max * Fixed::scale) {
                 report_.missing(unit.id, std::string(tag), value, "outside the authored range");
                 return clamp ? Fixed::from_raw(std::clamp<std::int64_t>(parsed->raw(), 0, whole_max * Fixed::scale)) : Fixed{};

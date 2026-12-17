@@ -3,6 +3,7 @@
 #include "eawr/core/sha256.hpp"
 #include <stdexcept>
 #include "eawr/platform/live_session.hpp"
+#include "eawr/platform/degradation_summary.hpp"
 
 #include "eawr/platform/live_scripts.hpp"
 #include "live_script_hide_requests.hpp"
@@ -194,6 +195,21 @@ private:
 
 } // namespace
 
+void LiveLandMotion::bind_landings(const std::uint64_t presented, const tactical::PlayerId player,
+    const tactical::LandSessionContent& content, std::vector<LiveLandTransport>& output) const {
+    output.clear();
+    if (tick != presented) return;
+    for (const auto& row : landings) {
+        if (row.owner != player) continue;
+        const auto binding = std::find_if(content.companies.begin(), content.companies.end(),
+            [&](const auto& entry) { return entry.type == row.company; });
+        if (binding == content.companies.end()) continue;
+        const auto& transport = binding->company.landing;
+        if (transport.present && !transport.type.empty() && !transport.model.empty())
+            output.push_back({row, &transport});
+    }
+}
+
 std::chrono::milliseconds LiveSession::tick_interval(const std::uint32_t target_rate) noexcept {
     const std::uint32_t rate = std::clamp<std::uint32_t>(target_rate, 1U, 1000U);
     return std::chrono::milliseconds(1000U / rate);
@@ -381,8 +397,10 @@ public:
     // scripted session that runs the scripts beside it (#79).
     Impl(std::optional<tactical::TacticalSession> session,
         std::unique_ptr<script::authoritative::ScriptedTacticalSession> scripted, const Options& options,
-        std::function<core::Result<tactical::TacticalSession>()> rebuild_world, bool launch = true)
+        std::function<core::Result<tactical::TacticalSession>()> rebuild_world, bool launch = true,
+        std::shared_ptr<const tactical::TacticalReplay> land_recording = {})
         : session_(std::move(session)), scripted_(std::move(scripted)), options_(options),
+          land_recording_(std::move(land_recording)),
           event_log_({std::max(options.event_history, std::max<std::size_t>(options.history, 2)), options.event_bytes}),
           rebuild_world_(std::move(rebuild_world)) {
         options_.history = std::max<std::size_t>(options_.history, 2);
@@ -552,6 +570,18 @@ public:
         if (!movement) return {};
         LiveLandMotion result;
         result.tick = world().completed_tick();
+        if (options_.land_landing_player) {
+            for (const auto& row : world().land_landings()) {
+                if (row.owner != *options_.land_landing_player) continue;
+                using Phase = LiveLandLanding::Phase;
+                if (row.phase > static_cast<std::uint8_t>(Phase::departing)) continue;
+                result.landings.push_back({row.owner, row.company, {row.position.x, row.position.y},
+                    row.yaw, row.transport_z, row.created_frame, static_cast<Phase>(row.phase),
+                    row.phase_frame, row.hold_until, row.phase_length, row.groups_done});
+            }
+        }
+        const auto snapshot = world().snapshot();
+        const auto instances = snapshot->instances();
         result.members.reserve(movement->members().size());
         for (std::size_t member_index = 0; member_index < movement->members().size(); ++member_index) {
             const auto& member = movement->members()[member_index];
@@ -569,10 +599,16 @@ public:
                     target = squad.path.nodes[index]; has_target = true; break;
                 }
             }
-            // The simulation does not yet publish spread-out or a stop-point producer (U-LR13-02).
-            result.members.push_back({member.object, member.state, member.speed, member.profile.maximum_speed,
+            // WLAB-12: even members without the switch share their company's spacing.
+            const auto instance = std::ranges::lower_bound(instances, member.object, {}, &tactical::TacticalInstance::entity_id);
+            bool spread_out = false;
+            if (instance != instances.end() && instance->entity_id == member.object) {
+                const auto slot = std::ranges::find(instance->abilities, tactical::AbilityKind::spread_out, &tactical::AbilityStatus::kind);
+                spread_out = slot != instance->abilities.end() && slot->active;
+            }
+            result.members.push_back({member.object, member.state, member.speed, member.speed_limit(),
                 member.profile.turn_rate, member.facing, member.transition_frame, member.position, target,
-                has_target, turning, false, false, input.heading_error, input.turn_fraction, input.valid, input.turn_fraction_valid,
+                has_target, turning, spread_out, false, input.heading_error, input.turn_fraction, input.valid, input.turn_fraction_valid,
                 team_speed, has_squad, has_squad ? movement->squads()[member.squad].object : sim::EntityId{}});
         }
         return result;
@@ -777,17 +813,23 @@ public:
         return std::exchange(story_presentation_requests_, {});
     }
 
+    // #10095: the audio calls stay queued for its own take (below), so the two takes are disjoint, as a campaign battle's two
+    // queues are, and a sound waits until the battle audio asks for it.
     std::vector<LivePresentationCall> take_presentation_calls() {
-        const std::lock_guard lock(story_presentation_mutex_);
-        return std::exchange(presentation_calls_, {});
+        return take_calls_where([](const LivePresentationCall& call) { return !is_script_audio_call(call.name); });
     }
 
-    std::vector<LivePresentationCall> take_presentation_calls_named(const std::string_view name) {
+    std::vector<LivePresentationCall> take_audio_calls() {
+        return take_calls_where([](const LivePresentationCall& call) { return is_script_audio_call(call.name); });
+    }
+
+    // Takes the pending calls that `wanted` accepts, in script order; the others stay queued in theirs.
+    template <typename Wanted>
+    std::vector<LivePresentationCall> take_calls_where(const Wanted& wanted) {
         const std::lock_guard lock(story_presentation_mutex_);
-        std::vector<LivePresentationCall> selected;
         auto first = std::stable_partition(presentation_calls_.begin(), presentation_calls_.end(),
-            [name](const auto& call) { return call.name != name; });
-        selected.assign(std::make_move_iterator(first), std::make_move_iterator(presentation_calls_.end()));
+            [&wanted](const LivePresentationCall& call) { return !wanted(call); });
+        std::vector<LivePresentationCall> selected(std::make_move_iterator(first), std::make_move_iterator(presentation_calls_.end()));
         presentation_calls_.erase(first, presentation_calls_.end());
         return selected;
     }
@@ -849,6 +891,7 @@ private:
         Clock::duration interval{};
         for (;;) {
             bool held = false;
+            bool paused_now = false;
             SaveSink requested;
             {
                 std::unique_lock lock(mutex_);
@@ -865,6 +908,8 @@ private:
                 };
                 if (options_.pacing == Pacing::driven || holding()) {
                     if (options_.step_driver) wake_.wait_for(lock, std::chrono::milliseconds(2), due);
+                    // #10201: the command source is polled while paused, since a call-in given then runs at once.
+                    else if (paused_ && options_.paused_command_source) wake_.wait_for(lock, std::chrono::milliseconds(16), due);
                     else wake_.wait(lock, due);
                 } else {
                     const auto next = clock_start + interval_ * static_cast<std::int64_t>(
@@ -885,6 +930,7 @@ private:
                 }
                 interval = interval_;
                 held = holding();
+                paused_now = paused_;
                 requested = std::exchange(save_request_, {});
             }
             // Derived markers (write-only): pause, resume and speed changes seen between two ticks.
@@ -902,6 +948,8 @@ private:
             if (requested) save_now(std::move(requested));
             // Orders for a tick that already ran are refused now; the rest wait for their tick.
             submit_due(world().completed_tick(), false);
+            // #10201: a reinforcement call-in given while paused runs now, in the paused frame.
+            if (paused_now) service_paused_frame();
             pacing_lag_ms_ = dropped_wall_ms_ = 0.0;
             clock_reset_ = false;
             if (held) {
@@ -956,6 +1004,105 @@ private:
         }
     }
 
+    // Simulation thread only, while the battle is paused in a solo session: the reinforcement call-ins waiting in the command
+    // source and the held untimed ones run in the paused frame (#10201). Whatever the world cannot run there goes back
+    // to where it came from and runs with the next tick, as every call-in did before.
+    void service_paused_frame() {
+        if (options_.step_driver || land_battle()) return;
+        std::vector<tactical::PlayerCommand> sourced;
+        if (options_.paused_command_source) sourced = options_.paused_command_source(world().completed_tick());
+        std::vector<LiveOrder> orders;
+        {
+            const std::lock_guard lock(mutex_);
+            for (auto order = held_.begin(); order != held_.end();) {
+                if (!order->tick && std::holds_alternative<tactical::ReinforcePayload>(order->payload)) {
+                    orders.push_back(std::move(*order));
+                    order = held_.erase(order);
+                } else ++order;
+            }
+        }
+        if (sourced.empty() && orders.empty()) return;
+        const auto tick = world().completed_tick();
+        std::vector<tactical::PlayerCommand> ran, declined;
+        std::vector<LiveOrder> kept;
+        std::vector<core::Diagnostic> refused;
+        {
+            const std::lock_guard lock(session_mutex_);
+            const auto attempt = [&](const tactical::PlayerCommand& command) -> std::optional<bool> {
+                auto serviced = scripted_ ? scripted_->reinforce_in_paused_frame(command) : session_->reinforce_in_paused_frame(command);
+                if (!serviced) { refused.push_back(serviced.error()); return std::nullopt; }
+                return serviced.value();
+            };
+            for (auto& command : sourced) {
+                command.key.tick = tick;
+                const auto outcome = attempt(command);
+                if (!outcome) continue;
+                if (*outcome) {
+                    auto& sequence = sequences_[command.key.player_id];
+                    sequence = std::max(sequence, command.key.sequence + 1U);
+                    ran.push_back(std::move(command));
+                } else declined.push_back(std::move(command));
+            }
+            for (auto& order : orders) {
+                tactical::PlayerCommand command;
+                auto& sequence = sequences_[order.issuer];
+                command.key = {tick, order.issuer, sequence};
+                command.units = order.units;
+                command.payload = order.payload;
+                const auto outcome = attempt(command);
+                if (!outcome) continue;
+                if (*outcome) ++sequence;
+                else kept.push_back(std::move(order));
+            }
+        }
+        if (!kept.empty()) {
+            const std::lock_guard lock(mutex_);
+            held_.insert(held_.begin(), std::make_move_iterator(kept.begin()), std::make_move_iterator(kept.end()));
+        }
+        if (!refused.empty()) {
+            const std::lock_guard lock(mutex_);
+            rejected_.insert(rejected_.end(), refused.begin(), refused.end());
+        }
+        const bool changed = !ran.empty() || orders.size() > kept.size();
+        if (changed) publish_paused_frame();
+        if (options_.paused_command_done && (!ran.empty() || !declined.empty()))
+            options_.paused_command_done(std::move(ran), std::move(declined));
+    }
+
+    // Simulation thread only: the paused world changed without a tick, so the newest snapshot is replaced by the world's
+    // current one (same tick). The frame keeps its previous snapshot and publication time: a paused picture holds, it does
+    // not slide in again.
+    void publish_paused_frame() {
+        std::shared_ptr<const LiveFog> fog;
+        std::shared_ptr<const tactical::TacticalSnapshot> snapshot;
+        {
+            const std::lock_guard lock(session_mutex_);
+            snapshot = world().snapshot();
+            fog = capture_fog();
+        }
+        const std::lock_guard lock(mutex_);
+        frame_ = {frame_.previous, snapshot, frame_.latest_published};
+        if (!history_.empty()) history_.front() = snapshot; else history_.push_front(snapshot);
+        if (fog) {
+            if (!fog_history_.empty() && fog_history_.front()->tick == fog->tick) fog_history_.front() = std::move(fog);
+            else fog_history_.push_front(std::move(fog));
+        }
+        published_.notify_all();
+    }
+
+    [[nodiscard]] bool land_battle() const { return world().initial_setup().domain == tactical::BattleDomain::land; }
+
+    // The playback source interleaves recorded and live input. Only the recorded quit can pass
+    // on playback. For live play use the selected human, independently of fog or landing visibility.
+    bool land_quit_allowed(const tactical::PlayerCommand& command) const {
+        if (options_.step_driver) return false;
+        if (!land_recording_) return options_.local_land_player == command.key.player_id;
+        const auto& commands = land_recording_->commands;
+        const auto found = std::lower_bound(commands.begin(), commands.end(), command.key,
+            [](const auto& entry, const auto& key) { return entry.key < key; });
+        return found != commands.end() && *found == command;
+    }
+
     // Submits what is due before `next_tick` runs, in the session's canonical order: when
     // stepping, first the command source's commands with their own keys (UI-07), then the held
     // orders for `next_tick` and the untimed ones, which take it; without stepping only held
@@ -979,8 +1126,17 @@ private:
         std::vector<core::Diagnostic> refused;
         {
             const std::lock_guard lock(session_mutex_);
+            const auto refuse_quit = [&] {
+                core::Diagnostic error;
+                error.code = tactical::diagnostic_codes::invalid_issuer;
+                error.message = "Only the local land skirmish player can issue Quit.";
+                refused.push_back(std::move(error));
+            };
             for (const auto& command : sourced) {
-                if (options_.step_driver) {
+                if (std::holds_alternative<tactical::QuitPayload>(command.payload) && land_battle()
+                    && !land_quit_allowed(command)) {
+                    refuse_quit();
+                } else if (options_.step_driver) {
                     driver_input_.push_back(command);
                 } else if (scripted_) {
                     // The scripted session submits it with the step; a refusal comes back then.
@@ -995,6 +1151,10 @@ private:
                 }
             }
             for (auto& order : due) {
+                if (std::holds_alternative<tactical::QuitPayload>(order.payload) && land_battle()) {
+                    refuse_quit();
+                    continue;
+                }
                 tactical::PlayerCommand command;
                 auto& sequence = sequences_[order.issuer];
                 command.key = {*order.tick, order.issuer, sequence};
@@ -1418,6 +1578,8 @@ private:
         ai_ms_ = static_cast<double>(result.timing.engine_ns) / 1.0e6;
         lua_ms_ = static_cast<double>(result.timing.service_ns) / 1.0e6;
         refusals = std::move(result.refused_input);
+        // What the battle's scripts ran into goes to the degradation summary. Observation only.
+        if (!result.scripts.diagnostics.empty()) script_faults_.record(result.scripts.tick, result.scripts.diagnostics);
         for (const auto& routed : result.script_input) {
             if (!routed.submitted) {
                 refusals.push_back(routed.dropped);
@@ -1538,7 +1700,7 @@ private:
         auto made = script_presentation::calls(commands, tick);
         if (made.empty()) return;
         const std::lock_guard lock(story_presentation_mutex_);
-        // Preserve other pending verbs when sound requests fill the bounded queue; #8688 will consume those separately.
+        // Preserve other pending verbs when sound requests fill the bounded queue (sounds are taken separately).
         constexpr std::size_t keep = 256;
         for (auto& call : made) {
             if (presentation_calls_.size() == keep) {
@@ -1570,9 +1732,11 @@ private:
     std::vector<LivePresentationCall> presentation_calls_; // guarded by story_presentation_mutex_ too
     double ai_ms_{}; // #957: the last scripted step's AI step and Lua service, for the cost phases
     double lua_ms_{};
+    ScriptFaultLedger script_faults_; // simulation thread only
     double world_ms_{};
     std::set<std::string> seen_diagnostics_;
     Options options_;
+    std::shared_ptr<const tactical::TacticalReplay> land_recording_;
     // Guards session_ and hashes_ against record() and tick_hashes() from other threads.
     mutable std::mutex session_mutex_;
     std::vector<sim::StateHash> hashes_; // resolved by tick_hashes()
@@ -1730,7 +1894,8 @@ core::Result<std::unique_ptr<LiveSession>> LiveSession::start_impl(
             std::make_unique<script::authoritative::ScriptedTacticalSession>(std::move(scripted).value()), options, rebuild_world))));
     }
     return StartResult::success(std::unique_ptr<LiveSession>(
-        new LiveSession(std::make_unique<Impl>(std::move(session).value(), nullptr, options, rebuild_world))));
+        new LiveSession(std::make_unique<Impl>(std::move(session).value(), nullptr, options, rebuild_world, true,
+            setup.domain == tactical::BattleDomain::land ? recording : nullptr))));
 }
 
 core::Result<std::unique_ptr<LiveSession>> LiveSession::start(
@@ -1903,7 +2068,7 @@ std::vector<LiveStoryRequest> LiveSession::take_story_requests() { return impl_-
 
 std::vector<LiveStoryPresentationRequest> LiveSession::take_story_presentation_requests() { return impl_->take_story_presentation_requests(); }
 std::vector<LivePresentationCall> LiveSession::take_presentation_calls() { return impl_->take_presentation_calls(); }
-std::vector<LivePresentationCall> LiveSession::take_presentation_calls_named(std::string_view name) { return impl_->take_presentation_calls_named(name); }
+std::vector<LivePresentationCall> LiveSession::take_audio_calls() { return impl_->take_audio_calls(); }
 void LiveSession::stop() { impl_->stop(); }
 std::vector<std::string> LiveSession::tick_hashes() const { return impl_->tick_hashes(); }
 void LiveSession::require_tick_hashes() { impl_->require_tick_hashes(); }

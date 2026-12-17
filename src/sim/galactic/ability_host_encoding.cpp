@@ -256,7 +256,7 @@ std::optional<GalacticAbilitySetup> decode_ability_setup(std::span<const std::ui
         if (has_siphon) {
             auto& s = p.siphon.emplace(); std::int64_t low{}, high{}, absence_low{}, absence_high{}; std::uint8_t enabled{}, consumes{}, hero{};
             if (!text_value(in, s.name) || s.name.empty() || !text_value(in, s.text_identity) || s.text_identity.size() > 1024
-                || !in.read_i64(low) || low < 0 || !in.read_i64(high) || high > math::Fixed::scale || low > high
+                || !in.read_i64(low) || !in.read_i64(high) || low > high
                 || !in.read_u32(s.cycles) || !in.read_i64(absence_low) || !in.read_i64(absence_high) || absence_low > absence_high
                 || !in.read_u8(enabled) || enabled > 1
                 || !in.read_u8(consumes) || consumes > 1 || !in.read_u8(hero) || hero > 1) return {};

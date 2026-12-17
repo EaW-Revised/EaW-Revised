@@ -27,6 +27,11 @@ std::optional<PlacementBox> placement_box(const units::UnitType& type) {
     return box;
 }
 
+std::optional<PlacementBox> model_placement_box(const units::UnitType& type) {
+    if (!type.collision) return std::nullopt;
+    return Box{type.collision->min.x, type.collision->min.y, type.collision->max.x, type.collision->max.y};
+}
+
 std::optional<PlacementBox> placement_box(const units::ObstacleType& type) {
     const auto& footprint = type.footprint;
     if (!footprint.collision_x || !footprint.collision_y) return std::nullopt;

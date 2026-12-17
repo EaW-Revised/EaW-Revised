@@ -64,6 +64,16 @@ class ConsoleZeroCostContracts(unittest.TestCase):
         self.assertGreaterEqual(overlay.count("set_process_input(false)"), 2)
         self.assertIn("MOUSE_FILTER_IGNORE", overlay)  # the world keeps the mouse outside the panel
 
+    def test_console_commands_read_the_battle_inputs_selection(self):
+        # #10547: the order input's copy is stale until an order is sent (after Select All it was empty).
+        link = read("apps/viewer/src/map_mode_live.cpp")
+        self.assertIn("state_.battle->selection()", link)
+        self.assertIn("console_facts(out, selection)", link)
+        facts = read("apps/viewer/src/live_session_frame.cpp").split("bool LiveSessionView::console_facts(", 1)[1]
+        facts = facts.split("\n}\n", 1)[0]
+        self.assertIn("facts.selection.assign(selection.begin(), selection.end());", facts)
+        self.assertNotIn("order_input_", facts)
+
     def test_the_menus_that_poll_escape_read_it_through_the_gate(self):
         for name in ("front_end_mode.cpp", "skirmish_setup_mode.cpp"):
             text = read("apps/viewer/src/" + name)

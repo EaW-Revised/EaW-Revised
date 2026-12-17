@@ -61,7 +61,7 @@ class SpaceSourceCases:
         keep = arrivals.split("void SpacePopulation::keep_unuploaded_bounds(", 1)[1].split("void SpacePopulation::compose_hull_pieces(", 1)[0]
         self.assertIn("cache.shared_model(model_path)", keep)
         # The queued bounds grow the same boxes the pieces grow, in the commit, before any piece is read.
-        commit = arrivals.split("float SpacePopulation::commit_composed_pieces(", 1)[1].split("bool SpacePopulation::finish_composed_range(", 1)[0]
+        commit = arrivals.split("bool SpacePopulation::commit_composed_pieces(", 1)[1].split("bool SpacePopulation::finish_composed_range(", 1)[0]
         self.assertIn("for (const auto& kept : batch.unuploaded_bounds) grow_pick_bounds(", commit)
         self.assertIn("grow_pick_bounds(*piece.live, piece.local, low, high,", commit)
         # A unit counts as drawn, and so as pickable, by its decision, not by its pieces.

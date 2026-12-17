@@ -518,7 +518,8 @@ void siphon_workers_and_validation() {
     expect(std::all_of(states.begin(), states.end(), [&](const auto& state) { return state == states.front(); }),
         "siphon arrival state is identical on 1/2/4/8 workers");
     expect(!Game::create(siphon_setup(false, high, low)), "an inverted siphon percentage range is refused at setup");
-    expect(!Game::create(siphon_setup(false, low, ability_fixture::whole(2))), "a siphon percentage above 1 is refused at setup (WGEP-12)");
+    expect(bool(Game::create(siphon_setup(false, ability_fixture::whole(5), ability_fixture::whole(20)))),
+        "a siphon percentage above 1 is accepted at setup, as the original loads it (WGEP-115)");
     auto unnamed = siphon_setup(false); unnamed.ability_host->profiles[0].siphon->name.clear();
     expect(!Game::create(unnamed), "an unnamed siphon ability is refused at setup");
 }

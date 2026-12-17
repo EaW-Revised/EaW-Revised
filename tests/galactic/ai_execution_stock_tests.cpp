@@ -27,6 +27,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -202,7 +203,7 @@ void execution_work_contracts() {
         configured.rules.maximum_fleet_movement_distance = Fixed{};
         configured.fleets = {{30, 1, 10, {{31, 100}, {32, 100}}}};
         configured.fleet_control = gc::FleetControlSetup{{}, {{100, false, true, false}}, {}};
-        configured.production = gc::ProductionSetup{5, {{1, false, true, true, whole(50), {}, {}, {}, {}}}, {}};
+        configured.production = gc::ProductionSetup{5, {{1, false, true, true, whole(50), {}, {}, {}, {}, {}}}, {}};
         gc::PlanetProduction producer; producer.planet = 10; producer.target_owner = producer.starbase_owner = producer.ground_occupier = 1;
         producer.enabled = producer.surface_accessible = true; producer.ground_slots = producer.space_slots = 3;
         producer.maximum_ground_forces = 10;
@@ -322,7 +323,7 @@ void goal_cull_contracts() {
     configured.rules.maximum_fleet_movement_distance = Fixed{};
     configured.fleets = {{30, 1, 10, {{31, 100}, {32, 100}}}};
     configured.fleet_control = gc::FleetControlSetup{{}, {{100, false, true, false}}, {}};
-    configured.production = gc::ProductionSetup{5, {{1, false, true, true, whole(50), {}, {}, {}, {}}}, {}};
+    configured.production = gc::ProductionSetup{5, {{1, false, true, true, whole(50), {}, {}, {}, {}, {}}}, {}};
     gc::PlanetProduction producer; producer.planet = 10; producer.target_owner = producer.starbase_owner = producer.ground_occupier = 1;
     producer.enabled = producer.surface_accessible = true; producer.ground_slots = producer.space_slots = 3;
     producer.maximum_ground_forces = 10;
@@ -374,6 +375,87 @@ void goal_cull_contracts() {
     take(world->bind(session.snapshot(), paths, executor, 3, session.next_entity_id()));
     auto& unreachable_player = ai::EngineContractAccess::propose_fixture(*engine, false);
     expect_free_pass(unreachable_player, "unreachable planet pairs (and the global pair alike an ACTIVE goal) are free in the proposal pass");
+}
+
+// WGA-515: a planet fits an application by its perceived owner (the player itself FRIENDLY, a neutral faction NEUTRAL, any other
+// player that is not an ally ENEMY, an ally none), and only while the player's AI may use it (WGA-256).
+void planet_filter_contracts() {
+    eawr::platform::ThreadWorkerAdapter executor(2);
+    ai::AiData data;
+    for (const char* name : {"GOAL", "GOAL_B", "GOAL_G"}) {
+        ai::GoalType goal; goal.name = name; goal.reachability = "ANY"; goal.application = {"FRIENDLY", "ENEMY", "NEUTRAL"};
+        if (goal.name == "GOAL_G") goal.application = {"GLOBAL"};
+        data.goals.emplace(goal.name, goal);
+    }
+    gc::GalacticSetup configured; configured.players = {{1, 1, 0}, {2, 1, 0}, {3, 2, 0}, {4, 3, 0}};
+    configured.planets = {{10, {}, 1}, {20, {whole(3), whole(4), {}}, 2}, {30, {whole(6), {}, {}}, 3}, {40, {whole(9), {}, {}}, 4}};
+    auto& observer = configured.observer.emplace(); observer.human_observers = {3}; observer.solo_reference_human = 3;
+    for (const gc::PlayerId id : {1U, 2U, 3U, 4U}) observer.players.push_back({id, id < 3, false, 0, 0, {}});
+    observer.players[0].allies = {2}; observer.players[1].allies = {1};
+    for (const auto& planet : configured.planets) {
+        gc::ObserverPlanet row; row.planet = planet.id;
+        row.allegiance = row.target_owner = row.current_owner = row.current_controller = row.space_owner = row.ground_owner = planet.owner;
+        observer.planets.push_back(row);
+    }
+    for (const gc::PlayerId id : {1U, 2U, 3U, 4U}) for (const auto& planet : configured.planets)
+        observer.records.push_back({id, planet.id, true, 0, 0, 0, {}});
+    ai::GalacticPerceptionSetup perception; perception.seed = 42;
+    perception.players = {{1, 1, "Empire", "Normal", false, true, false, 10}, {2, 1, "Hutts", "Normal", false, true, false, 20},
+        {3, 2, "Underworld", "Normal", false, false, true, 30}, {4, 3, "Neutral", "Normal", true, false, false, 0}};
+    for (const auto& planet : configured.planets) perception.planets.push_back({planet.id, "P" + std::to_string(planet.id), 1000, {}, {}, {}, {}, {}});
+
+    const auto answers = [](const auto& matches, std::uint64_t planet) {
+        ai::Target target; target.object = planet;
+        std::string out;
+        for (const char* flag : {"FRIENDLY", "ENEMY", "NEUTRAL"}) if (matches(std::set<std::string>{flag}, &target)) out += std::string(flag) + " ";
+        return out;
+    };
+    for (const bool fog : {false, true}) {
+        perception.uses_fog = fog;
+        auto setup = configured;
+        auto session = take(gc::GalacticSession::create(setup));
+        auto world = std::make_shared<ai::GalacticWorld>(perception);
+        take(world->bind(session.snapshot(), {}, executor, 1, session.next_entity_id()));
+        const auto owner_of = [&](const auto& flags, const auto* target) { return world->target_matches(1, flags, target); };
+        expect(answers(owner_of, 10) == "FRIENDLY " && answers(owner_of, 30) == "ENEMY " && answers(owner_of, 40) == "NEUTRAL ",
+            "WGA-515 the own planet is friendly, a hostile one enemy, a neutral one neutral");
+        expect(answers(owner_of, 20).empty(), "WGA-515 an ally's planet fits no application");
+        expect(answers(owner_of, 99).empty(), "WGA-515 an unknown planet fits no application");
+        setup.observer->planets[2].target_owner = 1;
+        auto turning = take(gc::GalacticSession::create(setup));
+        auto converted = std::make_shared<ai::GalacticWorld>(perception);
+        take(converted->bind(turning.snapshot(), {}, executor, 1, turning.next_entity_id()));
+        expect(answers([&](const auto& flags, const auto* target) { return converted->target_matches(1, flags, target); }, 30) == "FRIENDLY ",
+            "WGA-515 a planet turning to the player counts as the player's");
+    }
+
+    perception.uses_fog = false;
+    auto session = take(gc::GalacticSession::create(configured));
+    auto world = std::make_shared<ai::GalacticWorld>(perception);
+    ai::GalacticConnectivity paths; paths.revision = 1; paths.execution_available = true; paths.goal_reach = {{1, 20, "ANY", {10}}};
+    take(world->bind(session.snapshot(), paths, executor, 1, session.next_entity_id()));
+    auto host = std::make_shared<foc::detail::Host>(); host->ai_world = world; host->view = world->view();
+    ai::PlanDef plan; plan.name = "FIXTURE";
+    ai::Engine engine(host, data, std::vector{plan}); host->engine = &engine;
+    std::set<std::uint64_t> usable{10, 20, 30, 40}; bool available = true;
+    engine.set_galactic_stage_usability([&](auto player, const auto&, auto planet) {
+        using Answer = eawr::core::Result<bool>;
+        expect(player == 1, "WGA-256 usability is asked for the player whose goal it is");
+        return available ? Answer::success(usable.contains(planet)) : Answer::failure(eawr::core::Diagnostic{});
+    });
+    const auto filter = [&](const auto& flags, const auto* target) { return engine.target_matches(1, flags, target); };
+    expect(answers(filter, 10) == "FRIENDLY " && answers(filter, 20).empty() && answers(filter, 30) == "ENEMY " && answers(filter, 40) == "NEUTRAL ",
+        "WGA-515 usable planets keep their owner's application");
+    usable = {10};
+    expect(answers(filter, 10) == "FRIENDLY " && answers(filter, 30).empty() && answers(filter, 40).empty(),
+        "WGA-515 a planet the AI may not use fits no application");
+    available = false;
+    expect(answers(filter, 10).empty(), "WGA-515 a planet without planetary data fits no application");
+    available = true; usable.clear();
+    auto& player = ai::EngineContractAccess::propose_fixture(engine, false);
+    ai::EngineContractAccess::propose(engine, player);
+    expect(player.maintenance_due && player.nontrivial == 0 && player.proposed.empty(),
+        "WGA-515 pairs the filter drops are free in the proposal pass and propose nothing");
 }
 
 void immediate_cash_contracts() {
@@ -489,7 +571,7 @@ void paid_contracts() {
         setup.fleet_control = gc::FleetControlSetup{{}, {{1000, false, true, false}}, {}};
         setup.player_economy = gc::PlayerEconomySetup{{{1, whole(mode == 5 ? 0 : 250), whole(10000), 2, 5}}};
         setup.fiscal = gc::FiscalSetup{whole(2500), {{1, true, whole(1)}}, {}};
-        setup.production = gc::ProductionSetup{5, {{1, false, true, true, whole(50), {}, {}, {}, {}}}, {}};
+        setup.production = gc::ProductionSetup{5, {{1, false, true, true, whole(50), {}, {}, {}, {}, {}}}, {}};
         for (const auto& planet : setup.planets) {
             setup.fiscal->planets.push_back({planet.id, {}});
             gc::PlanetProduction producer;
@@ -668,7 +750,7 @@ void paid_contracts() {
         setup.player_economy = gc::PlayerEconomySetup{{{1, whole(200), whole(1000), 2, 5}, {2, whole(200), whole(1000), 2, 5}}};
         setup.fiscal = gc::FiscalSetup{whole(2500), {{1, true, whole(1)}, {2, true, whole(1)}}, {}};
         for (const auto& planet : setup.planets) setup.fiscal->planets.push_back({planet.id, {}});
-        setup.production = gc::ProductionSetup{5, {{1, false, true, true, whole(50), {}, {}, {}, {}}, {2, false, true, true, whole(50), {}, {}, {}, {}}}, {}};
+        setup.production = gc::ProductionSetup{5, {{1, false, true, true, whole(50), {}, {}, {}, {}, {}}, {2, false, true, true, whole(50), {}, {}, {}, {}, {}}}, {}};
         setup.control.emplace();
         setup.routes.clear(); setup.control->change_seconds = whole(30); setup.control->max_ground_forces = 10;
         setup.control->players = {{1, false, true, 1}, {2, true, false, 2}};
@@ -1422,7 +1504,7 @@ void installed() {
 int case_galactic_ai_execution_tests(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--installed") installed();
-        else { unnamed_ground_activation(); execution_work_contracts(); goal_cull_contracts(); immediate_cash_contracts(); native_execution_state(); live_execution_restore(); paid_contracts(); routes(); packed_routes(); admission(); safety(); lua_callbacks(); }
+        else { unnamed_ground_activation(); execution_work_contracts(); goal_cull_contracts(); planet_filter_contracts(); immediate_cash_contracts(); native_execution_state(); live_execution_restore(); paid_contracts(); routes(); packed_routes(); admission(); safety(); lua_callbacks(); }
     } catch (const std::exception& exception) { std::cerr << exception.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

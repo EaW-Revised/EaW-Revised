@@ -231,7 +231,7 @@ audit::FrozenMetadata frozen_of(const vfs::Vfs& effective) {
         auto parsed = assets::load_model(model_bytes.value(), assets::source_from(effective.stat(failure.selected_model).value()));
         expect(clip && parsed, "fixture clip and selected model parse");
         if (clip && parsed) {
-            auto player = presentation::animation::Player::create(parsed.value(), &clip.value());
+            auto player = presentation::animation::Player::create(parsed.value(), &clip.value(), eawr::presentation::animation::Binding::track_names);
             expect(!player, "fixture selected model fails binding");
             if (!player) { failure.code = player.error().code; failure.cause = player.error().message; }
         }

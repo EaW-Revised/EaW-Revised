@@ -6,23 +6,92 @@
 #include "eawr/core/tick_profile.hpp"
 
 #include <algorithm>
+#include <array>
 #include <limits>
+#include <map>
+#include <span>
 
 namespace eawr::sim::tactical::session_detail {
+// LE-BONUS / WPR-51: the land combat pass has already resolved this frame's hits.
+// Publish completed research before the landing pass so even a same-frame unload
+// reads the new profile. The shared checkpoint stores the committed profiles and
+// each unit's applied bonuses, including the hidden occupants of a garrison.
+core::Result<void> Tick::land_upgrade_bonuses() {
+    if (impl_->bonus_categories.empty()) return core::Result<void>::success();
+    const auto& accounts = *staging_->ledgers;
+    auto& live = *surviving_->survivors;
+    const bool changed = !std::equal(accounts.begin(), accounts.end(), impl_->ledgers.begin(), impl_->ledgers.end(),
+        [](const PlayerEconomy& after, const PlayerEconomy& before) {
+            return after.player == before.player && std::equal(after.completed.begin(), after.completed.end(),
+                before.completed.begin(), before.completed.end(), [](const CompletedBuild& a, const CompletedBuild& b) {
+                    return a.object == b.object && a.type == b.type && a.station == b.station;
+                });
+        });
+    if (!changed && *staging_->next_id == impl_->next_id) return core::Result<void>::success();
+    core::tick_profile::Scope phase("land-upgrade-bonuses");
+    // New pad children and console companies need only their own lookup for unchanged sources.
+    if (!changed) {
+        auto child = std::lower_bound(live.begin(), live.end(), impl_->next_id,
+            [](const LiveUnit& unit, EntityId id) { return unit.state.entity_id < id; });
+        for (; child != live.end(); ++child) {
+            const auto result = impl_->apply_bonuses(*child, impl_->bonuses_for(*child, true), Impl::BonusAdjustment::gain);
+            if (!result) return result;
+        }
+        return core::Result<void>::success();
+    }
+
+    std::map<EntityId, TypeId> containers;
+    for (const auto& account : accounts) for (const auto& held : account.completed)
+        if (const auto* host = survivor(held.station)) containers.emplace(held.station, host->state.type_id);
+    // WHE-18/19: clamp to retained maxima on loss, then add the signed gain.
+    // Both reductions run once per owner/type, independent of the number of copies.
+    std::vector<CombatBonuses> retained(impl_->ownership_keys.size());
+    const auto profiles = executor.execute_phase("land-upgrade-profiles", tick_partition_count, [&](std::size_t partition) {
+        const auto range = partition_range(partition, retained.size());
+        const auto count = impl_->bonus_categories.size();
+        const auto categories = std::span(impl_->bonus_parts).subspan(partition * count, count);
+        for (auto slot = range.begin; slot < range.end; ++slot) {
+            const auto key = impl_->ownership_keys[slot];
+            retained[slot] = impl_->profile_bonuses(key, accounts, containers, categories, true, true);
+            impl_->bonus_profiles[slot] = impl_->profile_bonuses(key, accounts, containers, categories);
+        }
+    });
+    if (!profiles) return profiles;
+    const auto update = [&](LiveUnit& unit) -> core::Result<void> {
+        const auto slot = impl_->ownership_slot(unit.state.owner, unit.state.type_id);
+        if (slot == retained.size()) return core::Result<void>::success();
+        if (unit.state.entity_id < impl_->next_id) {
+            const auto loss = impl_->apply_bonuses(unit, retained[slot], Impl::BonusAdjustment::loss);
+            if (!loss) return loss;
+        }
+        return impl_->apply_bonuses(unit, impl_->bonus_profiles[slot], Impl::BonusAdjustment::gain);
+    };
+    std::array<std::optional<core::Diagnostic>, tick_partition_count> errors{};
+    const auto applied = executor.execute_phase("land-upgrade-bonuses", tick_partition_count, [&](std::size_t partition) {
+        const auto range = partition_range(partition, live.size());
+        for (auto i = range.begin; i < range.end; ++i) {
+            const auto result = update(live[i]);
+            if (!result) { errors[partition] = result.error(); break; }
+        }
+    });
+    if (!applied) return applied;
+    for (const auto& error : errors) if (error) return core::Result<void>::failure(*error);
+    for (auto& entry : impl_->land->garrison_entries) for (auto& occupant : entry.second.hidden)
+        if (auto result = update(occupant); !result) return result;
+    impl_->committed_bonus_profiles.swap(impl_->bonus_profiles);
+    return core::Result<void>::success();
+}
+
 // LC-54..57: the land step runs the shared tactical economy and pad services. Land fills the Tick stage
 // optionals the space step opens in open_staging (the seam both steps share), so pad_lifecycle() and economy()
 // are the very same functions; the command routes call the same execute_economy as space.
 // Inert on land, each with a named TODO row in docs/behaviour/walks/land-combat.md:
-//   LE-CAPTURE   pad capture is not serviced (a pad keeps the owner its setup gave it, or the neutral player after
-//                its child died);
 //   LE-RESPAWN   a respawn batch scheduled by a destroy-when-child-dies pad is never serviced; a land death schedules none;
 //   LE-LEVELUP   station level-up upgrades (the space-only station_upgrades phase);
-//   LE-BONUS     upgrade combat bonuses (the space-only bonuses phase);
 //   LE-OCCUPY    a built child gets no occupancy of its own (the pad's collision stays);
-//   LE-ORDER     the economy commands run after the frame's combat, not first in the frame as in space;
-//   LE-UNITBUY   a unit option queues and pays into the pool, but land has no deployment route until reinforcement.
+//   LE-ORDER     the economy commands run after the frame's combat.
 core::Result<void> Tick::land_economy(std::vector<LiveUnit>& live, const std::vector<PlayerCommand>& economy_commands,
-    std::vector<Event>& events, std::vector<core::Diagnostic>& diagnostics) {
+    std::vector<EntityId>& unloaded, std::vector<Event>& events, std::vector<core::Diagnostic>& diagnostics) {
     // Nothing to service: no command, no pad or construction, no income source and every account idle. This is the
     // frame of a land battle that never touches the economy, and it costs a few comparisons.
     // LC-52: a capture point needs the service only on the four-frame capture cadence; a build pad is visited every frame.
@@ -38,12 +107,24 @@ core::Result<void> Tick::land_economy(std::vector<LiveUnit>& live, const std::ve
                 || state.constructed != invalid_entity_id) { pad_work = true; break; }
         }
     }
-    const bool busy = !economy_commands.empty() || pad_work || !impl_->construction.empty() || !impl_->earners.empty()
-        || std::any_of(impl_->ledgers.begin(), impl_->ledgers.end(), [](const PlayerEconomy& account) {
-            return !account.completed.empty() || !account.income_residuals.empty()
+    // A standalone spawn must not wake the ordinary ledger sweep (which prunes off-roster shares).
+    const bool service = pad_work || !impl_->construction.empty() || !impl_->earners.empty()
+        || std::any_of(economy_commands.begin(), economy_commands.end(), [](const PlayerCommand& command) {
+            return !std::holds_alternative<ScriptCreateObjectPayload>(command.payload);
+        })
+        || std::any_of(impl_->ledgers.begin(), impl_->ledgers.end(), [&](const PlayerEconomy& account) {
+            // Stable combat and tech sources need no service or ledger copy.
+            for (const auto& held : account.completed) {
+                const auto* upgrade = impl_->economy.upgrade(held.type);
+                const auto* holder = live_unit(live, held.station);
+                if (!upgrade || (upgrade->bonuses.empty() && !upgrade->increments_tech) || !upgrade->income_modifiers.empty()
+                    || impl_->economy.earner_stream(held.type) || !holder
+                    || (!impl_->setup.campaign && !impl_->allied(account.player, holder->state.owner))) return true;
+            }
+            return !account.income_residuals.empty()
                 || std::any_of(account.queues.begin(), account.queues.end(), [](const auto& queue) { return !queue.empty(); });
         });
-    if (!busy) return core::Result<void>::success();
+    if (!service && economy_commands.empty()) return core::Result<void>::success();
     core::tick_profile::Scope profile("serial.tactical.land-economy");
     auto& land = *impl_->land;
     const auto first_new = impl_->next_id;
@@ -93,6 +174,7 @@ core::Result<void> Tick::land_economy(std::vector<LiveUnit>& live, const std::ve
         events = std::move(out_events);
     };
 
+    LandPadRemovals removals;
     if (!economy_commands.empty()) {
         core::tick_profile::Scope phase("land-economy-commands");
         // WPR-33: a buy with a prerequisite or a build limit reads the ownership census, which is recounted before the
@@ -112,6 +194,7 @@ core::Result<void> Tick::land_economy(std::vector<LiveUnit>& live, const std::ve
             *tracked_->production_census_visits += survivors.size();
         }
         UnitStage staged(std::move(survivors));
+        bool ended_by_command = false;
         const auto route = [&](const PlayerCommand& ordered, const bool executing_pad) -> core::Result<void> {
             // WLAI-21..23: an AI reinforcement search is resolved here, against the ground and the account the landing is then
             // admitted in (units that moved or died this frame, companies landed by earlier commands of the frame). The recorded
@@ -138,12 +221,47 @@ core::Result<void> Tick::land_economy(std::vector<LiveUnit>& live, const std::ve
                 pad_requests, impl_->pad_stage, impl_->construction_stage, pending_economy_cues_, &placement_work};
             const auto first_added = next_id;
             std::optional<UnitState> sold_before;
+            bool linked_child = false;
             if (std::holds_alternative<PadSellPayload>(command.payload) && !command.units.empty()) {
                 const auto sold = staged.find(command.units.front());
-                if (sold != staged.end()) sold_before = sold->second.state;
+                if (sold != staged.end()) {
+                    sold_before = sold->second.state;
+                    // WBP-32 clears the completed link before erasing the child. Read the current
+                    // staged links here, including changes by earlier commands this tick.
+                    if (!land.garrison_entries.empty())
+                        linked_child = std::any_of(stage.pads.begin(), stage.pads.end(),
+                            [&](const auto& pad) { return pad.second.constructed == sold_before->entity_id; });
+                }
             }
             const auto before_events = out_events.size();
-            if (auto executed = impl_->execute_economy(command, tick, staged, stage, out_events, nullptr, executing_pad); !executed)
+            // Skirmish extension of RCC-006. Like space, replace a running countdown without removing units.
+            // Keep the result staged until land_commit_victory. LR-OUTCOME will finalize any deployed members
+            // and stop the remaining groups. Later calls this tick must not take another company from the pool.
+            const auto* cheat = std::get_if<BattleCheatPayload>(&command.payload);
+            if (cheat && cheat->kind == BattleCheatKind::end_battle) {
+                const bool ended = pending_outcome_ && pending_outcome_->end_tick <= tick;
+                if (!ended) {
+                    const auto winner = static_cast<PlayerId>(cheat->value);
+                    const auto condition = impl_->victory.condition != VictoryCondition::none
+                        ? impl_->victory.condition : VictoryCondition::all_enemy_units_destroyed;
+                    pending_outcome_ = BattleOutcome{condition, winner, current_team(winner), tick, invalid_entity_id, tick};
+                    pending_victory_event_ = Event{tick, EventKind::victory, winner};
+                    ended_by_command = true;
+                }
+                out_events.push_back(Event{tick, ended ? EventKind::order_rejected : EventKind::order_accepted,
+                    command.key.player_id, command.key.sequence, invalid_entity_id, OrderKind::battle_cheat,
+                    ended ? RejectReason::battle_decided : RejectReason::none});
+            } else if (ended_by_command && std::holds_alternative<ReinforcePayload>(command.payload)) {
+                out_events.push_back(Event{tick, EventKind::order_rejected, command.key.player_id, command.key.sequence,
+                    invalid_entity_id, OrderKind::reinforce, RejectReason::battle_decided});
+            } else if (std::holds_alternative<ScriptCreateObjectPayload>(command.payload)) {
+                Event event{tick, EventKind::order_accepted, command.key.player_id, command.key.sequence,
+                    invalid_entity_id, OrderKind::script_create_object};
+                event.reason = impl_->outcome || pending_outcome_ ? RejectReason::battle_decided
+                    : impl_->execute_land_spawn(command, staged, stage, event);
+                if (event.reason != RejectReason::none) event.kind = EventKind::order_rejected;
+                out_events.push_back(event);
+            } else if (auto executed = impl_->execute_economy(command, tick, staged, stage, out_events, nullptr, executing_pad); !executed)
                 return executed;
             if (first_added != next_id && first_added != invalid_entity_id) {
                 for (auto id = first_added; id < next_id; ++id) {
@@ -152,11 +270,14 @@ core::Result<void> Tick::land_economy(std::vector<LiveUnit>& live, const std::ve
                 }
             }
             if (sold_before && out_events.size() > before_events && out_events.back().kind == EventKind::order_accepted
-                && std::holds_alternative<PadSellPayload>(command.payload))
+                && std::holds_alternative<PadSellPayload>(command.payload)) {
                 track_victory_change(&*sold_before, nullptr, true);
+                if (linked_child) removals.sold_children.insert(sold_before->entity_id);
+            }
             if (out_events.size() > before_events && out_events.back().kind == EventKind::order_rejected) {
                 diagnostics.push_back(detail::diagnostic(diagnostic_codes::command_rejected,
-                    command_context(command.key) + ": " + std::string(to_string(out_events.back().order)) + " rejected ("
+                    (command.debug ? land_console_refusal_prefix(command.key.player_id) : std::string{})
+                        + command_context(command.key) + ": " + std::string(to_string(out_events.back().order)) + " rejected ("
                         + std::string(to_string(out_events.back().reason)) + ")", {}, core::Severity::warning));
             }
             return core::Result<void>::success();
@@ -195,7 +316,12 @@ core::Result<void> Tick::land_economy(std::vector<LiveUnit>& live, const std::ve
     }
     if (!ledgers.empty() || !earners.empty()) {
         core::tick_profile::Scope phase("land-economy-service");
-        if (auto done = economy(); !done) { restore_live(); return done; }
+        if (service) {
+            if (auto done = economy(); !done) { restore_live(); return done; }
+        }
+        // A spawn-only tick skips the ledger sweep but still inherits the held profiles.
+        // On a completion tick, publish only after holder pruning and queue completion.
+        if (auto done = land_upgrade_bonuses(); !done) { restore_live(); return done; }
     }
 
     // Registration of the creations and removals this frame made. Only a frame that touched a pad, a
@@ -230,7 +356,7 @@ core::Result<void> Tick::land_economy(std::vector<LiveUnit>& live, const std::ve
                 [](const LiveUnit& unit, const EntityId key) { return unit.state.entity_id < key; });
             return found != survivors.end() && found->state.entity_id == id;
         };
-        std::vector<EntityId> removed;
+        auto& removed = removals.roots;
         for (const auto& [id, pose] : land.static_roots) {
             static_cast<void>(pose);
             if (!present(id)) removed.push_back(id);
@@ -250,6 +376,9 @@ core::Result<void> Tick::land_economy(std::vector<LiveUnit>& live, const std::ve
                 restore_live();
                 return committed;
             }
+        }
+        if (!removed.empty() && !land.garrison_entries.empty()) {
+            if (auto done = land_garrison_deaths(survivors, unloaded, &removals); !done) { restore_live(); return done; }
         }
         // A creation joins the roster as a static root: the built child neither moves nor squads (LE-OCCUPY).
         const auto created = std::lower_bound(survivors.begin(), survivors.end(), first_new,

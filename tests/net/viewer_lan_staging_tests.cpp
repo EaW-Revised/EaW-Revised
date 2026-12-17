@@ -1125,7 +1125,9 @@ void authoritative_staging(bool play, std::optional<net::LobbyReason> end_during
     sim::InlineExecutor executor;
     std::array<tactical::TacticalSession, 2> worlds{require(tactical::TacticalSession::create(canonical, content())), require(tactical::TacticalSession::create(canonical, content()))};
     std::array<eawr::platform::LiveStepContext, 2> contexts;
-    std::array<eawr::platform::LiveStepDriver, 2> drivers{host->driver(canonical), join->driver(canonical)};
+    ChatHubs hubs(2);
+    std::array<eawr::platform::LiveStepDriver, 2> drivers{keep_chat_hub(host->driver(canonical), hubs[0]),
+        keep_chat_hub(join->driver(canonical), hubs[1])};
     for (std::size_t peer = 0; peer < 2; ++peer) {
         auto& context = contexts[peer]; context.advance_allowed = false;
         context.completed_tick = [&, peer] { return worlds[peer].completed_tick(); };
@@ -1150,6 +1152,22 @@ void authoritative_staging(bool play, std::optional<net::LobbyReason> end_during
     wait_step = "live ticks";
     wait([&] { for (std::size_t peer = 0; peer < 2; ++peer) if (worlds[peer].completed_tick() < 10) require(drivers[peer](contexts[peer], {}, clock())); return worlds[0].completed_tick() == 10 && worlds[1].completed_tick() == 10; });
     expect(worlds[0].state_sha256() == worlds[1].state_sha256(), "LobbySession commits through SetupSession into identical battle state");
+    const auto chat_round = [&] { for (std::size_t peer = 0; peer < 2; ++peer) require(drivers[peer](contexts[peer], {}, clock())); };
+    wait_step = "chat";
+    exchange_chat(hubs, "lobby start, running", chat_round);
+    for (const auto& pauser : {host, join}) {
+        expect(pauser->request_pause(true), "either player may pause");
+        wait([&] { chat_round(); return host->view().clock_paused && join->view().clock_paused; });
+        const auto held_hash = worlds[0].state_sha256();
+        const auto held_tick = worlds[0].completed_tick();
+        exchange_chat(hubs, pauser == host ? "lobby start, host paused" : "lobby start, guest paused", chat_round);
+        expect(worlds[0].completed_tick() == held_tick && worlds[0].state_sha256() == held_hash,
+            "chat during a pause neither moves the game nor changes the agreed state");
+        expect(host->request_pause(false), "resume");
+        wait([&] { chat_round(); return !host->view().clock_paused && !join->view().clock_paused; });
+        // The service allows four lines per sender in two seconds.
+        std::this_thread::sleep_for(std::chrono::milliseconds(2100));
+    }
     host->cancel(); join->cancel();
 }
 }

@@ -115,7 +115,7 @@ void validation() {
 }
 
 // LC-46: where the land start and the shared builder both set an EconomyPlayer row (credits, cap, tech, multipliers), the land row wins;
-// only the pad rules, menus and pad sales are taken from the builder.
+// the shared builder supplies the queues, income and supported research alongside the pad rules.
 void merge_rule() {
     EconomyRules land;
     EconomyPlayer own; own.player = 1; own.credits = whole(500); own.population_cap = 6; own.start_tech = 1; own.max_tech = 3;
@@ -135,6 +135,9 @@ void merge_rule() {
     IncomeProfile income; income.source = 7; income.base_value = whole(45); income.interval_seconds = whole(5);
     builder.income.push_back(income);
     builder.disabled_types = std::vector<TypeId>{77};
+    UpgradeProfile tech; tech.type = 78; tech.increments_tech = true;
+    UpgradeProfile unavailable; unavailable.type = 77;
+    builder.upgrades = {unavailable, tech};
     builder.max_queue = 99;
     skirmish::merge_land_pad_rules(land, std::move(builder));
     expect(land.players.size() == 1 && land.players.front() == own,
@@ -145,8 +148,9 @@ void merge_rule() {
         "LC-46: the pad rules, the build menus and the pad sales come from the builder");
     expect(land.income.size() == 1 && land.income.front().source == 7 && land.income.front().base_value == whole(45),
         "LR4-15: authored pad-tree income reaches the land economy");
-    expect(!land.disabled_types.contains(77) && land.max_queue != 99,
-        "LC-46: nothing else the builder derived (disabled types, queue size ...) reaches the land economy");
+    expect(!land.disabled_types.contains(77) && !land.upgrade(77) && land.max_queue == 99
+        && land.upgrade(78) && land.upgrade(78)->increments_tech,
+        "LR4-02/05: queue capacity and supported research survive without importing space roster flags");
 }
 }
 
@@ -248,6 +252,7 @@ void company_menu() {
     units::UnitType upgrade; upgrade.id = "Test_Upgrade"; upgrade.production.upgrade_object = true;
     upgrade.production.build_cost_multiplayer = whole(100); upgrade.production.build_time_seconds = whole(10);
     upgrade.production.production_queue = "Tactical_Upgrades"; upgrade.production.increments_tech = true;
+    upgrade.inactive_abilities = {"Weatherproof_Ability Test_Weather"};
     land.units.push_back(upgrade);
     const auto company = [](const std::string& id, const std::optional<Fixed> price, const std::optional<Fixed> seconds) {
         units::LandCompany row; row.id = id; row.members.push_back({}); row.members.front().type = id + "_Member";
@@ -264,6 +269,7 @@ void company_menu() {
     skirmish::StartFaction rebel; rebel.name = "Rebel"; rebel.playable = true;
     inputs.factions.push_back(rebel);
     skirmish::SkirmishStart start;
+    start.setup.domain = BattleDomain::land;
     const auto rules = skirmish::economy_rules(start, inputs, land, false);
     expect(static_cast<bool>(rules), "a land economy with company menus builds");
     if (!rules) return;
@@ -294,17 +300,127 @@ void company_menu() {
     expect(slow && !slow->available && !slow->disabled_reason.empty(), "a company with an out-of-range build time is listed disabled with a reason");
     const auto* research = menu->find(skirmish::type_id("Test_Upgrade"));
     expect(research && research->kind == BuildKind::upgrade && !research->available && !research->disabled_reason.empty(),
-        "LE-BONUS: an upgrade entry of a land menu is listed disabled, so no credits are taken for it");
+        "a tech increase cannot make a partially unsupported research object purchasable");
     const auto* unknown = menu->find(skirmish::type_id("Not_Decoded"));
     expect(unknown && !unknown->available, "an entry that is neither a type nor a company stays disabled");
     // The same names in a space table keep the old rule: a company row is a land row.
     auto space = land;
     space.domain = BattleDomain::space;
+    start.setup.domain = BattleDomain::space;
     const auto space_rules = skirmish::economy_rules(start, inputs, space, false);
     const auto* space_menu = space_rules ? space_rules.value().menu(skirmish::type_id("Test_Factory"), skirmish::faction_id("Rebel")) : nullptr;
     const auto* space_company = space_menu ? space_menu->find(skirmish::type_id("Co_Priced")) : nullptr;
     expect(space_company && !space_company->available && space_company->kind == BuildKind::upgrade,
         "space tables never read a land company row (the entry stays the unsupported-upgrade listing)");
+}
+
+void research_menu() {
+    units::UnitTables land;
+    land.domain = BattleDomain::land;
+    units::UnitType producer; producer.id = "Lab";
+    producer.production.buildable = {{"Rebel", {}}};
+    auto add = [&](units::UnitType row, const std::string& id) {
+        row.id = id;
+        producer.production.buildable.front().types.push_back(id);
+        land.units.push_back(std::move(row));
+    };
+    units::UnitType tech;
+    tech.production.upgrade_object = true;
+    tech.production.build_cost_multiplayer = whole(120);
+    tech.production.build_time_seconds = whole(3);
+    tech.production.production_queue = "Tactical_Units";
+    tech.production.current_allies = 1;
+    tech.production.increments_tech = true;
+    add(tech, "Tier");
+    auto effect = tech;
+    effect.production.increments_tech = false;
+    effect.production.production_queue = "Tactical_Upgrades";
+    effect.production.prerequisites = {"Tier", "Missing"};
+    add(effect, "No_Effect");
+    units::CombatBonus bonus;
+    bonus.types = {"Soldier"};
+    bonus.categories = {"Vehicle"};
+    bonus.stacking_category = 23;
+    bonus.percentages[4] = Fixed::from_ratio(1, 4).value();
+    effect.production.combat_bonuses.push_back(bonus);
+    effect.inactive_abilities = {"Combat_Bonus_Ability Armor"};
+    SpecialAbilityProfile handler;
+    handler.kind = SpecialAbilityKind::combat_bonus;
+    handler.style = SpecialActivationStyle::ground_automatic;
+    effect.special_abilities.push_back(handler);
+    add(effect, "Armor");
+    auto mixed = effect;
+    mixed.production.combat_bonuses.front().percentages[5] = bonus.percentages[4];
+    mixed.production.combat_bonuses.front().percentages[6] = bonus.percentages[4];
+    add(mixed, "Mixed");
+    auto mobile = effect;
+    auto& movement = mobile.production.combat_bonuses.front();
+    movement.percentages = {};
+    movement.percentages[5] = Fixed::from_ratio(-1, 8).value();
+    movement.percentages[1] = bonus.percentages[4];
+    add(mobile, "Mobile");
+    auto wrong = effect;
+    wrong.special_abilities.front().style = SpecialActivationStyle::space_automatic;
+    add(wrong, "Wrong_Mode");
+    auto orphan = effect;
+    orphan.production.combat_bonuses.front().types = {"Absent"};
+    orphan.production.combat_bonuses.front().categories.clear();
+    add(orphan, "No_Target");
+    auto invalid = tech;
+    invalid.production.production_queue = "Other";
+    add(invalid, "No_Queue");
+    invalid = tech;
+    invalid.production.build_cost_multiplayer.reset();
+    add(invalid, "No_Price");
+    invalid = tech;
+    invalid.production.level_up = true;
+    add(invalid, "Station_Level");
+    land.units.push_back(producer);
+    units::UnitType soldier; soldier.id = "Soldier";
+    land.units.push_back(soldier);
+    units::UnitType vehicle; vehicle.id = "Vehicle_A"; vehicle.category_mask = {"VEHICLE"};
+    units::UnitTables selected; selected.domain = BattleDomain::land;
+    selected.units = {vehicle, soldier};
+    skirmish::StartInputs inputs; inputs.tables = &selected;
+    skirmish::SkirmishStart start; start.setup.domain = BattleDomain::land;
+    const auto built = skirmish::economy_rules(start, inputs, land, false);
+    expect(static_cast<bool>(built), "land research builds from the authored tables");
+    if (!built) return;
+    const auto& rules = built.value();
+    const auto* menu = rules.menu(skirmish::type_id("Lab"), skirmish::faction_id("Rebel"));
+    expect(menu && menu->station_producer && menu->options.size() == 10, "the menu retains all ten research rows");
+    if (!menu) return;
+    const auto* tier = menu->find(skirmish::type_id("Tier"));
+    expect(tier && tier->available && tier->kind == BuildKind::upgrade && tier->queue == BuildQueue::units
+        && tier->requirements.current_allies == 1U && tier->price == whole(120) && tier->build_frames == 90
+        && rules.upgrade(tier->type) && rules.upgrade(tier->type)->increments_tech,
+        "a technology project is an upgrade on the units queue with its own limit, price and duration");
+    const auto* armor = menu->find(skirmish::type_id("Armor"));
+    const auto* profile = rules.upgrade(skirmish::type_id("Armor"));
+    std::vector<TypeId> ids{skirmish::type_id("Soldier"), skirmish::type_id("Vehicle_A")};
+    std::sort(ids.begin(), ids.end());
+    expect(armor && armor->available && armor->queue == BuildQueue::upgrades && profile
+        && profile->bonuses.size() == 1 && profile->bonuses.front().stacking_category == 23
+        && profile->bonuses.front().percentages == bonus.percentages && profile->bonuses.front().applicable == ids,
+        "exact and category matches from starting and offered types bind once in type order");
+    const auto* combined = rules.upgrade(skirmish::type_id("Mobile"));
+    expect(combined && menu->find(combined->type) && menu->find(combined->type)->available
+        && combined->bonuses.size() == 1 && combined->bonuses.front().stacking_category == 23
+        && combined->bonuses.front().percentages == movement.percentages && combined->bonuses.front().applicable == ids,
+        "the menu preserves signed speed and damage together for final body and weapon checks");
+    expect(armor && !production_allowed(*armor, true, [](TypeId id) {
+        ProductionCounts held; held.current_allies = id == skirmish::type_id("Tier") ? 1 : 0; return held;
+    }), "one held prerequisite does not substitute for another missing one");
+    PlayerEconomy account; account.player = 1; account.credits = whole(500);
+    EconomyPlayer player; player.player = 1;
+    for (const auto* id : {"No_Effect", "Mixed", "Wrong_Mode", "No_Target", "No_Queue", "No_Price", "Station_Level"}) {
+        const auto* option = menu->find(skirmish::type_id(id));
+        expect(option && !option->available && !option->disabled_reason.empty()
+            && queue_build(account, player, rules, *option, 7, 0) == RejectReason::cannot_produce,
+            "incomplete research stays visible with a reason and refuses direct purchases");
+    }
+    expect(account.credits == whole(500) && account.queues[0].empty() && account.queues[1].empty(),
+        "unsupported effects never take credits or queue capacity");
 }
 
 // #6993: the companies a structure's menu offers join the tables with the unresolved rows that name them, and nothing else.
@@ -333,6 +449,7 @@ void merge_companies() {
 
 int main() {
     company_menu();
+    research_menu();
     merge_companies();
     profiles();
     inertness();

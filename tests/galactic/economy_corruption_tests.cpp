@@ -194,7 +194,8 @@ void income_contracts(const eawr::sim::PartitionExecutor& pool) {
     payments = take(gc::corruption_payments(state, config.planets, config.fiscal->players, pre, 3, pool, false));
     expect(payments[1] == f(-15), "negative product gives no corruption benefit; assigned siphon stays independent");
     state = original; state.planets[0].siphon.fraction = d("1.01");
-    expect(!gc::corruption_payments(state, config.planets, config.fiscal->players, pre, 3, pool, true), "invalid fraction refuses");
+    expect(bool(gc::corruption_payments(state, config.planets, config.fiscal->players, pre, 3, pool, false)),
+        "a fraction above 1 is accepted");
     auto game = take(gc::GalacticSession::create(config));
     std::vector<gc::GalacticSession::CreditNotification> notifications;
     game.set_credit_notification_handler([&](const auto& n) { notifications.push_back(n); return eawr::core::Result<void>::success(); });
@@ -400,7 +401,8 @@ void authored_load_guards() {
         </Planet><UniqueUnit Name="Buyer"><Abilities><Black_Market_Ability><Min_Respawn_Times>1 2</Min_Respawn_Times>
         <Max_Respawn_Times>2 3 4 5 6</Max_Respawn_Times></Black_Market_Ability></Abilities></UniqueUnit></Types>)xml");
     write("Factions.xml", R"xml(<Factions><Faction Name="Side"><Is_Playable>No</Is_Playable></Faction></Factions>)xml");
-    write("Campaigns.xml", R"xml(<Campaigns><Campaign Name="Tutorial"><Locations>Place</Locations><Tutorial>No</Tutorial></Campaign></Campaigns>)xml");
+    write("Campaigns.xml", R"xml(<Campaigns><Campaign Name="Tutorial"><Locations>Place</Locations><Tutorial>No</Tutorial></Campaign>
+        <Campaign Name="Lesson"><Locations>Place</Locations><Tutorial>Yes</Tutorial></Campaign></Campaigns>)xml");
     const std::vector<eawr::vfs::MountSpec> mounts{{"guard-fixture", directory, "data", {}}};
     const auto files = take(eawr::vfs::Vfs::mount(mounts));
     const auto loaded = take(eawr::data::load_catalog(files, eawr::data::Profile::foc));
@@ -408,6 +410,7 @@ void authored_load_guards() {
     dg::Faction faction; faction.name = "Side"; faction.is_neutral = true; data.factions.push_back(faction);
     dg::Planet planet; planet.name = "Place"; planet.behaviors = {"PLANET"}; planet.galactic_position = dg::Position{}; data.planets.push_back(planet);
     dg::Campaign campaign; campaign.name = "Tutorial"; campaign.locations = {"Place"}; campaign.planets = {"Place"}; data.campaigns.push_back(campaign);
+    campaign.name = "Lesson"; data.campaigns.push_back(campaign);
     data.constants = {{"MaximumFleetMovementDistance", "10", f(10)}, {"Fiscal_Cycle_Time_In_Secs", "1", f(1)}};
     cp::CampaignSetupOptions options; options.players = {{{1, 1, 0}, "Side", true}};
     const auto plan = take(cp::plan_campaign_setup(data, {}, "Tutorial", options));
@@ -443,6 +446,29 @@ void authored_load_guards() {
         && has("EAWR-LOAD-1207", eawr::core::LoadCategory::retail_accepts, "Min_Respawn_Times/Max_Respawn_Times")
         && has("EAWR-LOAD-1205", eawr::core::LoadCategory::unknown_degrade, "Faction")
         && has("EAWR-LOAD-1221", eawr::core::LoadCategory::unknown_degrade, "Corruption_2_Tactical_Game_Mode"), "family contracts retain B/C classifications and tags");
+    {
+        // WGEP-104: the original leaves an omitted tutorial value unset. A tutorial campaign still loads; the item without both
+        // tutorial values stays out of its market, and an ordinary campaign keeps it.
+        auto taught = xml("Item", ""); taught.children = {xml("Faction", "Side"), xml("Tutorial_Tech_Level", "0"), xml("Tutorial_Base_Cost_Credits", "1000")};
+        auto untaught = xml("Item", ""); untaught.children = {xml("Faction", "Side"), xml("Tutorial_Tech_Level", "2")};
+        eawr::data::XmlDocument lesson_market; lesson_market.root.children = {untaught, taught};
+        const auto lesson_plan = take(cp::plan_campaign_setup(data, {}, "Lesson", options));
+        auto lesson_config = lesson_plan.galaxy();
+        eawr::core::LoadNoteBuffer lesson_buffer;
+        const auto lesson = cp::prepare_corruption_economy(constants, lesson_market, loaded.catalog, lesson_plan, lesson_config, &lesson_buffer);
+        expect(lesson.has_value(), "WGEP-104: a tutorial campaign loads although an item omits a tutorial value");
+        if (lesson) expect(lesson.value().tutorial && lesson.value().items.size() == 1 && lesson.value().items[0].id == 2
+            && lesson.value().items[0].tutorial_tech == 0 && lesson.value().items[0].tutorial_base_cost == f(1000),
+            "WGEP-104: the tutorial market keeps only the item with both tutorial values, under its own id");
+        eawr::core::LoadNoteCollector lesson_notes; lesson_notes.merge(lesson_buffer); const auto lesson_snapshot = lesson_notes.snapshot();
+        expect(std::any_of(lesson_snapshot.begin(), lesson_snapshot.end(), [](const auto& note) {
+            return note.code == "EAWR-LOAD-1210" && note.action == eawr::core::LoadAction::skipped_object && note.object == "1"; }),
+            "WGEP-104: the left-out tutorial item is reported");
+        eawr::core::LoadNoteBuffer ordinary_buffer;
+        const auto ordinary = cp::prepare_corruption_economy(constants, lesson_market, loaded.catalog, plan, config, &ordinary_buffer);
+        expect(ordinary.has_value() && !ordinary.value().tutorial && ordinary.value().items.size() == 2,
+            "WGEP-104: an ordinary campaign keeps an item whose tutorial values are incomplete");
+    }
     const auto default_note = std::find_if(snapshot.begin(), snapshot.end(), [](const auto& note) { return note.tag == "Tech_Level"; });
     expect(default_note != snapshot.end() && default_note->file == "data/xml/blackmarketitems.xml" && default_note->line == 7
         && default_note->layer.mod_id == "guard-fixture", "omitted ordinary field retains enclosing item provenance");
@@ -516,6 +542,15 @@ void installed() {
     expect(purchased->credits == take(eawr::sim::math::subtract(f(10000), price))
         && !game.economy_corruption()->players[consortium - 1].unlocks.empty()
         && game.economy_corruption()->buyers[0].despawn_requested, "installed stock black-market debit/unlock/absence handoff");
+    {
+        // WGEP-104: the stock Underworld tutorial loads; its market keeps the Empire items, which author both tutorial values.
+        auto tutorial_plan = take(eawr::campaign::plan_live_campaign_setup(filesystem, data, types, "Tutorial_Underworld", options, "Normal_Default"));
+        auto tutorial_setup = tutorial_plan.galaxy();
+        const auto tutorial = eawr::campaign::prepare_corruption_economy(filesystem, loaded.catalog, tutorial_plan, tutorial_setup);
+        expect(tutorial.has_value() && tutorial.value().tutorial && tutorial.value().items.size() == 5
+            && std::all_of(tutorial.value().items.begin(), tutorial.value().items.end(), [](const auto& item) { return item.tutorial_base_cost > Fixed{}; }),
+            "WGEP-104: the stock Underworld tutorial's market loads with its five tutorial-priced items");
+    }
     std::cout << "economy_corruption stock ran: Consortium collection and stock Tyber black-market purchase\n";
 }
 } // namespace

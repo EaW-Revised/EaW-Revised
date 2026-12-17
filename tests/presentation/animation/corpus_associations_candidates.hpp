@@ -114,7 +114,7 @@ struct AuditRow final {
     result.bone_count = model.bones.size();
     result.range_impossible = result.max_track_bone_index && *result.max_track_bone_index >= model.bones.size();
 
-    auto player = playback::Player::create(model, &clip);
+    auto player = playback::Player::create(model, &clip, playback::Binding::track_names);
     result.diagnosis = diagnose_binding(model, clip);
     result.player_accepts = static_cast<bool>(player);
     if (!player) {

@@ -29,6 +29,7 @@ READOUTS = ("Text_Day_Credits", "Text_Planetary_Income", "Text_Tech_Level")
 DRIVER = '''extends SceneTree
 var elapsed = 0.0
 var moved_at = -1.0
+var dismissed = false
 var instance
 func _initialize():
     instance = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
@@ -45,6 +46,15 @@ func _process(delta):
     if elapsed > 300.0:
         finish(2)
         return false
+    if DISMISS and not dismissed and elapsed > SETTLE - 5.0:
+        # A story campaign opens its objectives dialog over the readouts.
+        dismissed = true
+        for pressed in [true, false]:
+            var key = InputEventKey.new()
+            key.keycode = KEY_ESCAPE
+            key.physical_keycode = KEY_ESCAPE
+            key.pressed = pressed
+            Input.parse_input_event(key)
     var target = root.find_child(TARGET, true, false)
     if target == null or not target.is_visible_in_tree() or elapsed < SETTLE: return false
     var position = target.get_global_rect().get_center()
@@ -65,7 +75,7 @@ func _process(delta):
 
 @unittest.skipUnless(support.RUNTIME and support.GAME_ROOT, "requires GPU viewer and installed FoC")
 class GalacticIncomePanelsRuntime(unittest.TestCase):
-    def run_viewer(self, name, readout, width, height, campaign, seat=None, chain=None, fixture=None):
+    def run_viewer(self, name, readout, width, height, campaign, seat=None, chain=None, fixture=None, focus=None, dismiss=False):
         keep = os.environ.get("EAWR_INCOME_PICTURES_DIR")
         base = pathlib.Path(keep) if keep else pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-income-"))
         directory = base / f"{name}_{width}x{height}"
@@ -88,7 +98,7 @@ class GalacticIncomePanelsRuntime(unittest.TestCase):
         client = directory / f"{readout}-client.json"
         driver = directory / f"{readout}.gd"
         driver.write_text(DRIVER.replace("WIDTH", str(width)).replace("HEIGHT", str(height))
-            .replace("TARGET", json.dumps(readout)).replace("SETTLE", "20.0").replace("HOLD", "4.0")
+            .replace("DISMISS", "true" if dismiss else "false").replace("TARGET", json.dumps(readout)).replace("SETTLE", "20.0").replace("HOLD", "4.0")
             .replace("PICTURE", json.dumps(picture.as_posix())).replace("CLIENT", json.dumps(client.as_posix())),
             encoding="utf-8")
         report = directory / f"{readout}.json"
@@ -102,6 +112,8 @@ class GalacticIncomePanelsRuntime(unittest.TestCase):
             args += ["--eawr-galactic-seat", str(seat)]
         if fixture:
             args += ["--eawr-galactic-hud-fixture", fixture]
+        if focus is not None:
+            args += ["--eawr-galactic-focus", str(focus)]
         if chain:
             args += ["--eawr-mod-root", ";".join(chain)]
         result = subprocess.run(args, cwd=support.ROOT, capture_output=True, text=True, timeout=600)
@@ -109,7 +121,8 @@ class GalacticIncomePanelsRuntime(unittest.TestCase):
         print(f"INCOME-PANEL {name} {readout} {width}x{height}", picture, flush=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(picture.is_file() and report.is_file())
-        return json.loads(report.read_text(encoding="utf-8"))["command_bar"]
+        self.report = json.loads(report.read_text(encoding="utf-8"))
+        return self.report["command_bar"]
 
     def assert_panel(self, bar, readout):
         panel = bar["hover_panel"]
@@ -150,6 +163,15 @@ class GalacticIncomePanelsRuntime(unittest.TestCase):
     def test_stock_readouts_open_their_panel(self):
         for width, height in SIZES:
             self.check("stock-empire", width, height, "synthetic", seat=3, fixture="production")
+
+    def test_spied_foreign_planet_lists_its_breakdown(self):
+        # The Rebel seat owns Bothawui, whose spy network (WGUI-26/27) reaches the Underworld's Kuat.
+        campaign = "Sandbox_Gateways_Rebel"
+        self.run_viewer("spy-lookup", "Text_Planetary_Income", 1600, 900, campaign, dismiss=True)
+        planet = next(row for row in self.report["planets"] if row["name"].casefold() == "kuat")
+        bar = self.run_viewer("spied", "Text_Planetary_Income", 1600, 900, campaign, focus=planet["id"], dismiss=True)
+        self.assert_panel(bar, "Text_Planetary_Income")
+        self.assertTrue(bar["hover_panel"]["rows"], "a planet seen through the spy network lists its sources")
 
     @unittest.skipUnless(os.environ.get("EAWR_REMAKE_MOD_ROOT"), "requires the Remake mod chain")
     def test_remake_readouts_open_their_panel(self):

@@ -128,6 +128,8 @@ public:
     // order, and returns true; returns false (pushing nothing) when a key has no
     // canonical order. Host traversal: charges nothing and never raises.
     [[nodiscard]] bool push_canonical_keys(int index);
+    // The same for a table on `thread` (the state or one of its coroutines); the keys are pushed there.
+    [[nodiscard]] bool push_canonical_keys(lua_State* thread, int index);
 
     // Raw host inspection: pushes a global without executing Lua or charging
     // the temporary lookup key to the script's logical allocation quota.

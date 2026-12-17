@@ -48,41 +48,44 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticPerceptionSetup>> pr
         out->is_story_campaign = campaign->is_story_campaign.value_or(false); // WGS-10 / WGA-423.
         out->seed = static_cast<std::uint32_t>(plan.galaxy().seed); out->types = content.ai.types;
         const auto* radius = data.constant("MaximumFleetMovementDistance");
-        if (!radius || !radius->number) throw std::runtime_error("stock force neighbourhood radius unavailable");
-        out->maximum_fleet_distance = script::numeric::from_fixed(*radius->number);
-        if (const auto native = ai::parse_real(radius->text)) out->path_maximum_distance = ai::to_single(*native);
+        // #10518: an omitted constant keeps the code default, here and below (WGC-02).
+        if (radius && !radius->number) throw std::runtime_error("invalid MaximumFleetMovementDistance");
+        out->maximum_fleet_distance = script::numeric::from_fixed(
+            radius ? *radius->number : sim::math::Fixed::from_raw(sim::math::Fixed::scale));
+        if (const auto native = ai::parse_real(radius ? std::string_view{radius->text} : std::string_view{"1"}))
+            out->path_maximum_distance = ai::to_single(*native);
         if (const auto* factor = data.constant("TradeRouteMovementFactor"))
             if (const auto native = ai::parse_real(factor->text)) out->trade_movement_factor = ai::to_single(*native);
         // WGA-475: absent or zero leaves TargetPoliticalControl unavailable instead of dividing.
         if (const auto* control = data.constant("MaximumPoliticalControl"); control && control->number && control->number->raw())
             out->maximum_political_control = script::numeric::from_fixed(*control->number);
         const auto* fog = data.constant("AIUsesFogOfWarGalactic");
-        const auto uses_fog = fog ? data::retail::boolean(fog->text) : std::nullopt;
-        if (!uses_fog) throw std::runtime_error("authored galactic AI fog flag unavailable");
+        const auto uses_fog = fog ? data::retail::boolean(fog->text) : std::optional<bool>{false};
+        if (!uses_fog) throw std::runtime_error("invalid AIUsesFogOfWarGalactic");
         out->uses_fog = *uses_fog;
         const auto constants = required(data::load_document(filesystem, "Data/XML/GameConstants.xml"));
         const auto maximum = [&](std::string_view tag) {
             const auto row = std::find_if(constants.root.children.begin(), constants.root.children.end(),
                 [&](const auto& value) { return value.name == tag; });
-            if (row == constants.root.children.end()) throw std::runtime_error("stock base maximum unavailable");
+            if (row == constants.root.children.end()) return script::numeric::from_fixed(sim::math::Fixed::from_raw(sim::math::Fixed::scale));
             const auto value = script::numeric::from_fixed(required(data::fixed_value(*row)));
             if (!(ai::Real{} < value)) throw std::runtime_error("stock base maximum nonpositive");
             return value;
         };
         out->maximum_ground_level = maximum("MaximumGroundbaseLevel");
         out->maximum_space_level = maximum("MaximumStarbaseLevel");
-        const auto slots = std::find_if(constants.root.children.begin(), constants.root.children.end(),
-            [](const auto& row) { return row.name == "MaximumSpecialStructures"; });
-        if (slots == constants.root.children.end()) throw std::runtime_error("stock structure normalization unavailable");
-        const auto maximum_slots = script::numeric::from_fixed(required(data::fixed_value(*slots)));
-        if (!(ai::Real{} < maximum_slots)) throw std::runtime_error("stock structure normalization nonpositive");
+        const auto maximum_slots = maximum("MaximumSpecialStructures");
         ai::Real largest_income{};
         for (const auto& location : plan.locations()) if (location.planet) {
             const auto* planet = data.planet(location.original_type);
-            if (!planet || !planet->planet_credit_value) throw std::runtime_error("stock planet income unavailable");
-            largest_income = std::max(largest_income, script::numeric::from_fixed(*planet->planet_credit_value));
+            if (!planet) throw std::runtime_error("stock planet income unavailable");
+            largest_income = std::max(largest_income, script::numeric::from_fixed(planet->planet_credit_value.value_or(sim::math::Fixed{})));
         }
-        if (!(ai::Real{} < largest_income)) throw std::runtime_error("stock income normalization nonpositive");
+        // WGA-520: no positive income in the campaign (no planet, or none with a credit value) reads 0, not an error.
+        const auto normalized_income = [&](const sim::math::Fixed value) {
+            if (!(ai::Real{} < largest_income)) return ai::to_single(ai::Real{});
+            return ai::to_single(std::max(ai::Real{}, script::numeric::from_fixed(value) / largest_income));
+        };
         for (const auto& binding : plan.player_bindings()) {
             const auto* faction = data.faction(binding.faction);
             if (!faction) throw std::runtime_error("stock perception faction unavailable");
@@ -108,7 +111,7 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticPerceptionSetup>> pr
             });
             if (original == content.types.end()) throw std::runtime_error("stock planet constructor identity unavailable");
             out->planets.push_back({location.planet->id, location.original_type, original->first,
-                ai::to_single(script::numeric::from_fixed(*planet->planet_credit_value) / largest_income),
+                normalized_income(planet->planet_credit_value.value_or(sim::math::Fixed{})),
                 planet->special_structures_land ? std::optional{ai::to_single(ai::real(*planet->special_structures_land) / maximum_slots)} : std::nullopt,
                 planet->special_structures_land ? std::optional{ai::real(std::min<std::int64_t>(*planet->special_structures_land, 5)) / *out->maximum_ground_level} : std::nullopt,
                 {}, authored->second.indigenous_potential, planet->planet_retains_residual_influence.value_or(true)});

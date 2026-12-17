@@ -2,8 +2,12 @@
 
 #include "../support/result_require.hpp"
 
+#include "eawr/net/match_chat_hub.hpp"
+#include "eawr/platform/live_session.hpp"
+
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -30,6 +34,13 @@ eawr::sim::tactical::TacticalSetup human_setup(unsigned count);
 using eawr::testing::result_code_colon::require;
 std::shared_ptr<eawr::presentation::godot_backend::LanMatch> make_match(std::filesystem::path root = {}, std::uint64_t delay = 3,
     bool progress = false, std::filesystem::path trace = {});
+// #10655: the match chat through the real drivers. Both matches of one process publish into the same ActiveMatchChat slot, so
+// each peer's hub is taken from the drive call that published it.
+using ChatHubs = std::vector<std::shared_ptr<eawr::net::MatchChatHub>>;
+eawr::platform::LiveStepDriver keep_chat_hub(eawr::platform::LiveStepDriver inner, std::shared_ptr<eawr::net::MatchChatHub>& hub);
+// Every seat sends one line to all and one to its allies; `round` drives every peer once. Each line must reach the sender and,
+// for the line to all, every other peer.
+void exchange_chat(const ChatHubs& hubs, const std::string& moment, const std::function<void()>& round);
 void player_row_parser();
 void staging_ingress_bounds();
 void refused_rosters();

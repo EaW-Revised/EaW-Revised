@@ -58,9 +58,10 @@ def prepare(service: Path | None, launcher: Path | None, artifact: Path | None,
     for name, path in (("mods service", service), ("native launcher", launcher)):
         if path is None or not path.is_file():
             raise FileNotFoundError(f"{name} missing: {path}")
-    if not (service.parent / "eawr_loadcheck.exe").is_file():
+    if not load_check_helper(service).is_file():
         raise FileNotFoundError("load check helper missing beside mods service")
-    require_start_stub(launcher.parent)
+    if service.suffix == ".exe":  # only Windows has a second start program
+        require_start_stub(launcher.parent)
     return obtain(artifact, read_pin(pin_path), cache)
 
 
@@ -92,19 +93,24 @@ def require_start_stub(directory: Path) -> Path:
     return stub
 
 
+def load_check_helper(service: Path) -> Path:
+    return service.with_name("eawr_loadcheck" + service.suffix)
+
+
 def install_manager(kit: Path, service: Path, artifact: Path | None = None,
                     pin_path: Path = DEFAULT_PIN) -> dict:
     if not service.is_file():
         raise FileNotFoundError(f"mods service missing: {service}")
-    helper = service.parent / "eawr_loadcheck.exe"
+    helper = load_check_helper(service)
     if not helper.is_file():
         raise FileNotFoundError(f"load check helper missing: {helper}")
-    if not (kit / "EAWR.exe").is_file():
-        raise FileNotFoundError(f"EAWR.exe missing from kit: {kit}")
-    require_start_stub(kit)
+    if service.suffix == ".exe":
+        if not (kit / "EAWR.exe").is_file():
+            raise FileNotFoundError(f"EAWR.exe missing from kit: {kit}")
+        require_start_stub(kit)
     pin = install(kit / "launcher", artifact, pin_path)
-    shutil.copyfile(service, kit / "eawr_mods_service.exe")
-    shutil.copyfile(helper, kit / "eawr_loadcheck.exe")
+    shutil.copyfile(service, kit / ("eawr_mods_service" + service.suffix))
+    shutil.copyfile(helper, kit / helper.name)
     # CRLF on every host: kits cut on the Windows pool always had it (text mode translated the newlines there), and writing it
     # explicitly makes a kit cut on another host byte-equal.
     with (kit / "launcher-pin.json").open("w", encoding="utf-8", newline="\r\n") as stream:

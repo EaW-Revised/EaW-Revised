@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <string>
 #include <variant>
@@ -113,7 +114,7 @@ gc::GalacticSetup leader_setup() {
         const bool human = std::any_of(setup.seats.begin(), setup.seats.end(), [&](const auto& seat) {
             return seat.player == player.player_id && seat.kind == gc::SeatKind::human;
         });
-        setup.production->players.push_back({player.player_id, human, !human, human, {}, {}, {}, {}, {}});
+        setup.production->players.push_back({player.player_id, human, !human, human, {}, {}, {}, {}, {}, {}});
     }
     for (const auto& planet : setup.planets) {
         setup.fiscal->planets.push_back({planet.id, {}});
@@ -304,6 +305,82 @@ void live_story_rewards() {
             "WGS-173 existing different pending result survives forced reward");
     }
 }
+// WST-45, WGS-172..174: a galactic plot holds ordinary victory with its waits and ends the campaign with VICTORY.
+void plot_victory() {
+    namespace story = gc::story;
+    const auto event = [](std::string name, std::string type, std::string param, std::string reward = {}, std::string first = {}, std::string second = {}) {
+        story::EventDef e;
+        e.name = std::move(name); e.type = std::move(type); e.params[0] = {std::move(param)}; e.reward_type = std::move(reward);
+        if (!first.empty()) e.reward_params[0] = {std::move(first)};
+        if (!second.empty()) e.reward_params[1] = {std::move(second)};
+        return e;
+    };
+    for (const bool suppress : {false, true}) {
+        std::vector<std::string> baseline;
+        for (const std::size_t n : {1U, 2U, 4U, 8U}) {
+            gc::SyntheticGalaxyOptions spec; spec.players = 3; spec.planets = 2; spec.fleets_per_player = 0;
+            auto setup = gc::synthetic_galaxy(spec);
+            setup.victory = gc::install_victory({}, context(), 1);
+            const auto condition = setup.victory->installed.size();
+            story::SubPlotDef plot; plot.name = "P.xml"; plot.owner = 1;
+            plot.events = {event("HOLD_A", "STORY_ELAPSED", "0", "ENABLE_VICTORY", "0"), event("HOLD_B", "STORY_ELAPSED", "0", "ENABLE_VICTORY", "0"),
+                event("EMPTY", "STORY_ELAPSED", "0", "ENABLE_VICTORY"), event("NOBODY", "STORY_ELAPSED", "1", "VICTORY", "Hutts"),
+                event("WIN", "STORY_ELAPSED", "2", "VICTORY", "Second", suppress ? "1" : ""), event("LATE", "STORY_ELAPSED", "3", "VICTORY", "First"),
+                event("TOLD", "STORY_VICTORY", "Second"), event("NOT_TOLD", "STORY_VICTORY", "First")};
+            story::Config config; config.factions = {{"FIRST", 1}, {"SECOND", 2}};
+            const auto install = [&](eawr::campaign::GameSession& game) { return game.install_story(config, {{1, "p.xml"}}, {plot}); };
+            auto game = take(eawr::campaign::GameSession::create(setup));
+            take(install(game));
+            eawr::platform::ThreadWorkerAdapter executor(n);
+            const auto ids = cp::game_identities(setup);
+            cp::GameLoadOptions options; options.configure_session = install;
+            std::map<std::string, std::string> outcome;
+            std::vector<std::string> hashes;
+            std::vector<std::uint64_t> matured;
+            std::optional<eawr::checkpoint::GameRestore> restored;
+            std::uint64_t won_at{};
+            bool held = false;
+            for (int i = 0; i < 300; ++i) {
+                const auto tick = take(game.step(executor));
+                for (const auto& row : tick.story_triggers) outcome[row.event] = row.outcome;
+                const auto& monitor = *game.galaxy().victory();
+                held = held || (monitor.waits == 2 && !monitor.pending);
+                if (monitor.pending && won_at == 0) {
+                    won_at = tick.completed_tick;
+                    expect(monitor.waits == 0 && monitor.pending->kind == K::story_forced && monitor.pending->player == 2
+                        && monitor.pending->suppress_text == suppress && monitor.installed.size() == condition + 1,
+                        "WGS-172/173: VICTORY clears both waits and decides for its faction only");
+                }
+                for (const auto& row : tick.galaxy->events()) if (row.kind == gc::GalacticEventKind::victory_matured) {
+                    expect(row.subject == 2, "the named faction wins");
+                    matured.push_back(tick.completed_tick);
+                }
+                if (restored) {
+                    static_cast<void>(take(restored->session.step(executor)));
+                    expect(restored->session.state_sha256() == game.state_sha256(), "WST-45: a save from the countdown goes on alike");
+                }
+                if (won_at != 0 && tick.completed_tick == won_at + 10) {
+                    const auto bytes = take(cp::save_game_checkpoint(game, ids));
+                    restored.emplace(take(cp::load_game_checkpoint(bytes, ids, options, executor)));
+                    auto replayed = take(cp::replay_game_checkpoint_for_testing(bytes, ids, options, executor));
+                    expect(restored->session.state_sha256() == game.state_sha256() && replayed.session.state_sha256() == game.state_sha256()
+                        && replayed.session.galaxy().victory() == game.galaxy().victory(), "WST-45: loading and replaying reach the same countdown");
+                }
+                hashes.push_back(game.state_sha256());
+            }
+            expect(held, "WGS-174: two ENABLE_VICTORY 0 hold ordinary victory");
+            expect(outcome["HOLD_A"] == "applied" && outcome["HOLD_B"] == "applied" && outcome["WIN"] == "applied", "WST-45: the plot's victory rewards are applied");
+            expect(outcome["EMPTY"].starts_with("refused") && outcome["NOBODY"].starts_with("refused"), "WGS-173/174: an empty parameter and an unknown faction do nothing");
+            expect(matured.size() == 1 && matured[0] - won_at >= (suppress ? 29U : 209U) && matured[0] - won_at <= (suppress ? 31U : 211U),
+                "WST-45: the campaign ends once, after 7 seconds, or 1 with suppressed text");
+            const auto& monitor = *game.galaxy().victory();
+            expect(outcome["LATE"] == "applied" && monitor.pending && monitor.pending->player == 2, "WGS-18: a second VICTORY does not replace the first winner");
+            expect(game.story_engine()->triggered("P.xml", "TOLD") && !game.story_engine()->triggered("P.xml", "NOT_TOLD"),
+                "WGS-179: the plots hear the winner's STORY_VICTORY");
+            if (n == 1) baseline = hashes; else expect(hashes == baseline, "1/2/4/8 workers decide alike");
+        }
+    }
+}
 void pending_and_parity() {
     std::vector<std::uint8_t> baseline;
     for (const std::size_t n : {1U, 2U, 4U, 8U}) {
@@ -447,7 +524,7 @@ void account_admission() {
         setup.fleet_control = gc::FleetControlSetup{{}, {{1000, false, true, false}}, {}};
         setup.player_economy = gc::PlayerEconomySetup{{{1, f(250), f(10000), 2, 5}}};
         setup.fiscal = gc::FiscalSetup{f(2500), {{1, true, f(1)}}, {{1, f(10)}, {2, f(10)}}};
-        setup.production = gc::ProductionSetup{5, {{1, true, false, true, f(50), f(0), {}, {}, {}}}, {}};
+        setup.production = gc::ProductionSetup{5, {{1, true, false, true, f(50), f(0), {}, {}, {}, {}}}, {}};
         gc::PlanetProduction planet; planet.planet = 1; planet.target_owner = 1;
         planet.ground_occupier = 1; planet.enabled = true; planet.surface_accessible = true;
         planet.ground_slots = 3; planet.maximum_ground_forces = 10;
@@ -612,7 +689,7 @@ void periodic_request_order() {
 }
 }
 int case_galactic_victory_tests() {
-    try { predicates(); installation(); live_leader_lifecycle(); live_destruction_callback(); live_story_rewards(); pending_and_parity(); return_producers(); fiscal_admission(); checkpoint(); account_admission(); capture_admission(); periodic_request_order(); }
+    try { predicates(); installation(); live_leader_lifecycle(); live_destruction_callback(); live_story_rewards(); plot_victory(); pending_and_parity(); return_producers(); fiscal_admission(); checkpoint(); account_admission(); capture_admission(); periodic_request_order(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return galactic_test::failures == 0 ? 0 : 1;
 }

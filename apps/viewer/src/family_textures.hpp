@@ -6,7 +6,9 @@
 #include "legacy/registry.hpp"
 
 #include <cstddef>
+#include <memory>
 #include <optional>
+#include <type_traits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -65,7 +67,7 @@ struct SampledBinding final {
 }
 
 // One entry per texture the material's family samples besides BaseTexture,
-// loaded by `load(declared name) -> std::optional<assets::Texture>`. A binding
+// loaded by declared name as an optional value or a shared immutable texture. A binding
 // that is missing or not a texture gets no entry: the renderer then refuses
 // the material with its own diagnostic.
 template <typename Load>
@@ -77,8 +79,14 @@ template <typename Load>
         const MaterialBinding* binding = legacy::bindings::find(material, name);
         const auto* declared = binding == nullptr ? nullptr : std::get_if<std::string>(&binding->value);
         if (declared == nullptr) continue;
-        std::optional<assets::Texture> loaded = load(*declared);
-        result.push_back({std::string(name), loaded ? std::move(*loaded) : family_placeholder_texture(texture.placeholder)});
+        auto loaded = load(*declared);
+        if (!loaded) {
+            result.push_back({std::string(name), family_placeholder_texture(texture.placeholder)});
+        } else if constexpr (std::is_same_v<decltype(loaded), std::shared_ptr<const assets::Texture>>) {
+            result.push_back({std::string(name), {}, std::move(loaded)});
+        } else {
+            result.push_back({std::string(name), std::move(*loaded)});
+        }
     }
     return result;
 }

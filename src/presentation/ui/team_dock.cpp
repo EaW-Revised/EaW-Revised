@@ -97,8 +97,7 @@ bool TeamDockModel::refresh(const TeamResearchView& view,
                 if (queued == 0) {
                     const auto remaining = entry.complete_frame > view.completed_tick
                         ? std::min<std::uint64_t>(entry.frames, entry.complete_frame - view.completed_tick) : 0;
-                    percent = entry.frames == 0 ? 100 : static_cast<std::uint32_t>(
-                        (static_cast<std::uint64_t>(entry.frames) - remaining) * 100 / entry.frames);
+                    percent = queue_front_percent(entry.frames - remaining, entry.frames, 100);
                 }
                 emit({ledger.player, entry.type, entry.station, entry.entry_id, true, upgrade->level_up, percent});
             }

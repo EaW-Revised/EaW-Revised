@@ -69,8 +69,9 @@ void Sandbox::push_global(::std::string_view name) {
     lua_rawget(impl_->state, LUA_GLOBALSINDEX);
 }
 
-bool Sandbox::push_canonical_keys(int index) {
-    lua_State* state = impl_->state;
+bool Sandbox::push_canonical_keys(int index) { return push_canonical_keys(impl_->state, index); }
+
+bool Sandbox::push_canonical_keys(lua_State* state, int index) {
     if (index < 0 && index > LUA_REGISTRYINDEX) index = lua_gettop(state) + index + 1;
     const Table* table = static_cast<const Table*>(lua_topointer(state, index));
     if (!collect_canonical_keys(*impl_, table)) return false;

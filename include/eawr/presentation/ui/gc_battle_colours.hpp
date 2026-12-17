@@ -161,6 +161,21 @@ inline constexpr std::array<std::int64_t, 256> gc_linear = {0, 304, 607, 911, 12
     return policy;
 }
 
+// The saved seats of a battle with its departures and returns applied from the agreed `policy`. A bound human seat plays
+// exactly when its binding is active: a seat that had left before the battle started is saved as inactive and counts again
+// once it rejoins. A bound AI seat also has to be active in the saved roster.
+[[nodiscard]] inline std::vector<sim::galactic::Seat> gc_live_seats(const std::span<const sim::galactic::Seat> seats,
+        const sim::tactical::BattleControllerPolicy& policy) {
+    std::vector<sim::galactic::Seat> live(seats.begin(), seats.end());
+    for (auto& seat : live) {
+        const auto binding = std::find_if(policy.seats.begin(), policy.seats.end(),
+            [&](const auto& row) { return row.seat == seat.seat_id; });
+        if (binding == policy.seats.end()) continue;
+        seat.active = binding->active && (seat.kind == sim::SeatKind::human || seat.active);
+    }
+    return live;
+}
+
 // `seats` are the saved galactic seats with the live departures applied; `policy` is the agreed controller policy (binding.player
 // is the side the seat fights for); `view_side` is the viewer's own battle side, the only one that gets a table (zero: none);
 // `looks` holds each side's faction look by battle player; `team_of` the battle teams (for the allied AI seats). The table of a

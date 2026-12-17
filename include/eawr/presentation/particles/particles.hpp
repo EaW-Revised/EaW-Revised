@@ -306,6 +306,7 @@ public:
     void reset(std::uint32_t seed);
     [[nodiscard]] std::size_t total_dropped() const { return total_dropped_; }
     [[nodiscard]] std::size_t emitter_dropped(std::size_t index) const { return emitters_[index].dropped; }
+    [[nodiscard]] std::size_t emitter_live(std::size_t index) const { return emitters_[index].live; }
     [[nodiscard]] std::size_t live_child_instances() const;
 
     // Source ParticleSystemInstance::Detach with leave-particles set: every
@@ -337,9 +338,13 @@ private:
         std::size_t next_slot{};
         std::size_t live{};
         std::size_t dropped{};
+        // Immutable authored values used by every particle update.
+        int texture_grid{1};
+        std::uint8_t motion_modifiers{};
+        bool color_modifier{}, animated_size{}, animated_uv{};
         std::vector<std::size_t> free_slots{};
-        // PS-53: RGBA byte caches are built once, independently of live slots.
-        std::array<std::array<std::uint8_t, 32>, 4> color_cache{};
+        // PS-53: neighboring RGBA samples are read together in the update loop.
+        std::array<std::array<std::uint8_t, 4>, 32> color_cache{};
     };
     struct ChildInstance final {
         std::uint64_t id{};

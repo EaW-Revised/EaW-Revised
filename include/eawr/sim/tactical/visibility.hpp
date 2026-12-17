@@ -31,6 +31,10 @@ struct SensorProfile {
     math::Vec3 flash_offset{}; // V-19: model box centre, added without unit yaw
     math::Fixed flash_radius{};
     bool hide_when_fogged{}; // land static presentation input; visibility mask remains sensor contact
+    // V-03/WSQ-05a: the reveal range of the team container that a craft of this type has when it is its own
+    // squadron (a team of one); zero = none. A member of a larger squadron never takes it.
+    math::Fixed team_of_one_range{};
+    math::Fixed team_of_one_dense_multiplier{math::Fixed::from_raw(math::Fixed::scale / 2)};
     friend constexpr bool operator==(const SensorProfile&, const SensorProfile&) noexcept = default;
 };
 
@@ -50,13 +54,17 @@ public:
         std::span<const UnitState> units,
         std::span<const SensorProfile> sensors,
         std::span<const EntityId> disabled = {},
-        std::span<const std::pair<PlayerId, math::Fixed>> player_multipliers = {}); // WR-35/39: ascending IDs whose reveal service is disabled
+        std::span<const std::pair<PlayerId, math::Fixed>> player_multipliers = {}, // WR-35/39: ascending IDs whose reveal service is disabled
+        std::span<const Squadron> squadrons = {}); // ascending containers; one whose only member is itself is a team of one
 
     // Bit k is set when players[k] sees a unit of `owner` at `position`: players[k] is on
     // the owner's team, or a unit of players[k]'s team whose type has a sensor profile lies
     // within its reveal range, measured in the source XY plane, inclusive.
     [[nodiscard]] std::uint64_t visible_to(PlayerId owner, const math::Vec3& position) const;
-    [[nodiscard]] std::optional<math::Fixed> reveal_range(TypeId type_id, PlayerId owner = 0) const noexcept;
+    // `entity` names the unit asked about; only a team of one (V-03) changes the answer.
+    [[nodiscard]] std::optional<math::Fixed> reveal_range(TypeId type_id, PlayerId owner = 0, EntityId entity = 0) const noexcept;
+    // The dense-nebula factor of the circle reveal_range answers for that unit.
+    [[nodiscard]] math::Fixed dense_multiplier(TypeId type_id, EntityId entity) const noexcept;
     [[nodiscard]] const SensorProfile* profile(TypeId type_id) const noexcept;
 
 private:
@@ -67,6 +75,9 @@ private:
     std::array<std::pair<PlayerId, math::Fixed>, max_players> player_multipliers_{};
     std::size_t player_multiplier_count_{};
     SpaceIndex observers_;
+    [[nodiscard]] bool team_of_one_circle(const SensorProfile& profile, EntityId entity) const noexcept;
+
+    std::vector<EntityId> teams_of_one_; // ascending
     std::vector<math::Fixed> observer_ranges_; // aligned with observers_.bodies()
     math::Fixed max_range_{};
 };

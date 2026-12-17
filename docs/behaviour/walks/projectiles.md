@@ -218,8 +218,7 @@ or appearance acceptance and do not close G1/G8/G9.
 The audited `docs/tag-coverage/statuses.json` marks these direct flight/aim inputs
 **todo**: `Projectile_Acceleration_Per_Frame`, `Projectile_Bomb_Fall_Accel_Rate`,
 `Projectile_Redirect_Chance_Modifier`, `Ranged_Target_Z_Adjust` (including
-`SpaceStructure`/`SpaceUnit`), and `Targeting_Fire_Inaccuracy_Fixed_Radius`
-(`SpaceBuildable`/`SpaceUnit`). `Projectile/Projectile_Max_Scan_Range` is
+`SpaceStructure`/`SpaceUnit`). `Projectile/Projectile_Max_Scan_Range` is
 **foc-ignores**: both nonpositive and positive values produce no replacement
 under the original comparison in WPJ-14. Redirect probability is a defence
 interface whose exact consumer is U8.

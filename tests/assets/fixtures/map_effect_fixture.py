@@ -24,7 +24,8 @@ PLACEMENTS = [
 def particle_bytes(name: str, colour: tuple[float, float, float], *,
                    texture: str = "p_synthetic_glow.tga", blend: int = 1,
                    rate: int = 40, heat: bool = False, lifetime: float = 4.0,
-                   start_delay: float | None = None, speed: float = 1.0) -> bytes:
+                   start_delay: float | None = None, speed: float = 1.0,
+                   leave_particles: bool = True) -> bytes:
     emitter = effects._emitter(
         name, blend=blend, texture=texture,
         position=effects._group(0, point=(8.0, 0.0, 8.0)),
@@ -33,7 +34,7 @@ def particle_bytes(name: str, colour: tuple[float, float, float], *,
     root = (effects._chunk(0, effects._text(name))
             + effects._chunk(1, struct.pack("<I", 1))
             + effects._chunk(0x800, emitter, True)
-            + effects._chunk(2, b"\x01"))
+            + effects._chunk(2, bytes([leave_particles])))
     return effects._chunk(0x900, root, True)
 
 

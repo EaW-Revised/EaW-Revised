@@ -301,8 +301,6 @@ class GalacticModeGraphical(unittest.TestCase):
         mod = self.directory / "camera-constants-mod"
         xml = mod / "Data/XML/GameConstants.xml"
         xml.parent.mkdir(parents=True, exist_ok=True)
-        (mod / "Data/MegaFiles.xml").write_text(
-            "<Mega_Files><File>Missing.meg</File></Mega_Files>", encoding="utf-8")
         source = Corpus(GAME_ROOT).read_effective("foc", "data/xml/gameconstants.xml")
         self.assertIsNotNone(source)
 

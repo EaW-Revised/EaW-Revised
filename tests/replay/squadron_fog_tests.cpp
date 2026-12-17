@@ -9,6 +9,7 @@
 #include "eawr/sim/tactical/fog_cells.hpp"
 #include "eawr/sim/tactical/replay.hpp"
 #include "eawr/sim/tactical/session.hpp"
+#include "eawr/sim/world.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -339,6 +340,123 @@ void test_cell_circle() {
     expect(count(0) == 349, "RO-3: the corvette's radius-10 circle (range 1000, the last authored) is 349 cells");
 }
 
+// V-14: Kuat's story grid (M12), 160 x 160 cells of 100 from (-8000, 8000).
+[[nodiscard]] tactical::FogRules kuat() {
+    tactical::FogRules rules;
+    rules.map_left = units(-8000);
+    rules.map_top = units(8000);
+    rules.cell_size = units(100);
+    rules.cells_wide = 160;
+    rules.cells_tall = 160;
+    rules.ramp_down_step = tactical::fog_ramp_down_step(units(6)).value();
+    return rules;
+}
+
+[[nodiscard]] math::Vec3 kuat_cell(const std::int64_t row, const std::int64_t column) {
+    return at(-8000 + column * 100 + 50, 8000 - row * 100 - 50);
+}
+
+// V-14: a circle over the top edge is drawn shifted down by its overhang; the bottom and the
+// sides clip without a shift. Expected cells follow the debug build's row fill.
+void test_top_edge_shift() {
+    const std::vector<tactical::Player> players{{rebel, 0, 1, tactical::player_flag_commandable},
+        {empire, 1, 2, tactical::player_flag_commandable}};
+    const auto mark = [&](const std::vector<tactical::FogRevealer>& revealers, const std::size_t workers) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        tactical::FogCells cells(kuat(), players);
+        expect(cells.advance(0, false, revealers, executor).has_value(), "V-14: the circles mark");
+        return cells;
+    };
+    const auto count = [](const tactical::FogCells& cells) {
+        const auto values = cells.values(1);
+        return std::count_if(values.begin(), values.end(), [](const std::uint8_t value) { return value != 0U; });
+    };
+    const auto one = [&](const std::int64_t row, const std::int64_t column, const std::int64_t range,
+                         const std::size_t workers) {
+        return mark({{1, empire, kuat_cell(row, column), units(range)}}, workers);
+    };
+    std::vector<std::uint8_t> reference;
+    for (const auto workers : std::vector<std::size_t>{1, 2, 4, 8}) {
+        const auto o0 = one(12, 80, 1200, workers);
+        expect(count(o0) == 489 && o0.revealed(1, kuat_cell(0, 80)) && !o0.revealed(1, kuat_cell(25, 80)),
+            "V-14: a circle whose top row is the grid's first row is whole and unshifted");
+        const auto o1 = one(11, 80, 1200, workers);
+        expect(count(o1) == 482 && o1.revealed(1, kuat_cell(0, 77)) && o1.revealed(1, kuat_cell(0, 83))
+                && !o1.revealed(1, kuat_cell(0, 76)) && !o1.revealed(1, kuat_cell(0, 84))
+                && o1.revealed(1, kuat_cell(23, 80)) && !o1.revealed(1, kuat_cell(24, 80)),
+            "V-14: one row over the top: row 0 takes the circle's top row and one bottom row is dropped");
+        const auto o12 = one(0, 80, 1200, workers);
+        expect(count(o12) == 257 && !o12.revealed(1, kuat_cell(0, 92)) && o12.revealed(1, kuat_cell(12, 92))
+                && !o12.revealed(1, kuat_cell(13, 80)),
+            "V-14: twelve rows over the top: the circle's widest row lands on row 12, its lower half is dropped");
+        const auto bottom = one(155, 80, 1200, workers);
+        const auto left = one(80, 0, 1200, workers);
+        const auto right = one(80, 159, 1200, workers);
+        const auto corner = one(159, 159, 1200, workers);
+        expect(count(bottom) == 355 && bottom.revealed(1, kuat_cell(159, 91)) && !bottom.revealed(1, kuat_cell(159, 92))
+                && bottom.revealed(1, kuat_cell(143, 80)),
+            "V-14: the bottom edge clips without a shift");
+        expect(count(left) == 257 && count(right) == 257 && left.revealed(1, kuat_cell(80, 12))
+                && right.revealed(1, kuat_cell(80, 147)) && count(corner) == 135,
+            "V-14: the sides clip without a shift");
+        // The Eclipse at the start of M12: range 15000, 15 rows below the top edge.
+        const auto eclipse = mark({{1, empire, at(-5281, 6464), units(15000)}}, workers);
+        expect(count(eclipse) == 22552, "V-14: the Eclipse's shifted circle reveals 22552 of the 25600 cells");
+        expect(eclipse.revealed(1, at(6365, -7078)) && eclipse.revealed(1, at(7117, -6126)),
+            "V-14: the shifted circle reaches the Crusaders 17,861 and 17,670 away");
+        expect(!eclipse.revealed(1, kuat_cell(0, 100)) && !eclipse.revealed(1, kuat_cell(0, 40))
+                && eclipse.revealed(1, kuat_cell(0, 39)),
+            "V-14: the grid's top row takes the circle's narrow top row");
+        expect(!eclipse.revealed(0, at(6365, -7078)), "V-14: the shift reveals for the owner's team only");
+        const auto huge = mark({{1, empire, at(-5281, 6464), units(5000000)}}, workers);
+        const auto at_cap = mark({{1, empire, at(-5281, 6464), units((160 * 160 + 160) * 100)}}, workers);
+        expect(count(huge) == 25600 && count(at_cap) == 25600, "V-14: a circle at or past the radius cap covers the grid");
+        std::vector<std::uint8_t> joined;
+        for (const auto* cells : {&o0, &o1, &o12, &bottom, &left, &right, &corner, &eclipse}) {
+            const auto values = cells->values(1);
+            joined.insert(joined.end(), values.begin(), values.end());
+        }
+        if (reference.empty()) reference = joined;
+        expect(joined == reference, "V-14: the shifted circles agree across worker counts");
+    }
+}
+
+// V-14: the Eclipse's shifted reveal survives a checkpoint.
+void test_top_edge_checkpoint() {
+    constexpr tactical::TypeId eclipse_type = 60;
+    tactical::TacticalSetup setup;
+    setup.players = {{rebel, 0, 1, tactical::player_flag_commandable}, {empire, 1, 2, tactical::player_flag_commandable}};
+    setup.units = {
+        unit(1, eclipse_type, empire, at(-5281, 6464)),
+        unit(2, enemy_type, rebel, at(6365, -7078)),
+        unit(3, enemy_type, rebel, at(7117, -6126)),
+        unit(4, enemy_type, rebel, kuat_cell(0, 100)),
+    };
+    auto profiles = sensors();
+    profiles.push_back({eclipse_type, units(15000)});
+    const auto create = [&] {
+        return std::move(tactical::TacticalSession::create(setup, profiles, durability(), {}, kuat())).value();
+    };
+    const auto sees = [](const tactical::TacticalSession& session, const eawr::sim::EntityId id) {
+        const auto seen = session.snapshot()->visible_entities(empire);
+        return std::binary_search(seen.begin(), seen.end(), id);
+    };
+    auto session = create();
+    expect(sees(session, 2) && sees(session, 3) && !sees(session, 4),
+        "V-14: the Empire sees the Crusaders' cells, not the top row beside the Eclipse");
+    const eawr::platform::ThreadWorkerAdapter executor(2);
+    for (int tick = 0; tick < 3; ++tick) expect(session.step(executor).has_value(), "V-14: the session steps");
+    const auto saved = session.save_checkpoint_state();
+    auto restored = create();
+    expect(saved && restored.load_checkpoint_state(saved.value()) && restored.state_sha256() == session.state_sha256(),
+        "V-14: a checkpoint of the shifted reveal loads to the same world");
+    for (int tick = 0; tick < 3; ++tick) {
+        expect(session.step(executor).has_value() && restored.step(executor).has_value(), "V-14: both sessions step");
+    }
+    expect(restored.state_sha256() == session.state_sha256() && sees(restored, 2) && sees(restored, 3) && !sees(restored, 4),
+        "V-14: the loaded session keeps the shifted reveal");
+}
+
 // V-12: a revealer re-marks only after moving at least one cell width.
 void test_quantisation() {
     const auto staged = [](const std::int64_t first, const std::int64_t centre) {
@@ -617,6 +735,81 @@ void test_reveal_owner_transfer() {
     }
 }
 
+// V-04, TL-24: a circle reveals for every player on its owner's team as the teams stand now. When a player's team changes
+// (a story battle's Make_Ally or Make_Enemy), every circle leaves the grids of its owner's former allies and is marked for
+// its current ones; the former allies' cells then fade as released cells do.
+void test_team_change_regroups_circles() {
+    const std::vector<tactical::Player> start{{rebel, 0, 1, tactical::player_flag_commandable},
+        {empire, 1, 2, tactical::player_flag_commandable}, {13, 2, 2, 0}};
+    auto allied = start;
+    allied[2].team_id = 0; // player 13 joins the rebels
+    std::vector<std::uint8_t> reference;
+    for (const auto workers : std::vector<std::size_t>{1, 2, 4, 8}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        tactical::FogCells cells(coruscant(), start);
+        const std::vector<tactical::FogRevealer> revealers{{1, rebel, at(0, 0), units(800)}, {2, 13, at(3000, 0), units(800)}};
+        expect(cells.advance(0, false, revealers, executor, {}, {}, start).has_value(), "V-04: the circles mark");
+        expect(cells.revealed(0, at(0, 0)) && !cells.revealed(2, at(0, 0)) && !cells.revealed(0, at(3000, 0)),
+            "V-04: before the change each side holds only its own team's circles");
+        expect(cells.advance(1, false, revealers, executor, {}, {}, allied).has_value(), "V-04: the team change marks");
+        expect(cells.revealed(2, at(0, 0)) && cells.revealed(0, at(3000, 0)) && !cells.revealed(1, at(0, 0)),
+            "V-04: after Make_Ally each side's circles reveal for the other at once, and for no one else");
+        for (std::uint64_t tick = 2; tick <= 240; ++tick)
+            expect(cells.advance(tick, true, revealers, executor, {}, {}, allied).has_value(), "V-04: the alliance holds");
+        expect(cells.revealed(2, at(0, 0)) && cells.revealed(0, at(3000, 0)), "V-04: an allied circle stays held");
+        for (std::uint64_t tick = 241; tick <= 480; ++tick)
+            expect(cells.advance(tick, true, revealers, executor, {}, {}, start).has_value(), "V-04: the team change back services");
+        expect(!cells.revealed(2, at(0, 0)) && !cells.revealed(0, at(3000, 0)) && cells.revealed(0, at(0, 0))
+                && cells.revealed(2, at(3000, 0)),
+            "V-04: after Make_Enemy the former ally's cells fade and each side keeps its own");
+        std::vector<std::uint8_t> bytes;
+        cells.append_state(bytes);
+        if (reference.empty()) reference = bytes;
+        else expect(bytes == reference, "V-04: the regrouped state equals across 1/2/4/8 workers");
+    }
+}
+
+// V-04 in a story battle: Make_Ally shares the grid with the new ally from the next frame, Make_Enemy takes it back, and a
+// checkpoint taken while allied resumes to the same world.
+void test_story_ally_shares_fog() {
+    tactical::TacticalSetup setup;
+    setup.seed = 404;
+    setup.players = {{1, 0, 1, tactical::player_flag_commandable}, {2, 1, 2, tactical::player_flag_commandable}, {3, 2, 3, 0}};
+    setup.units = {unit(1, tartan_type, 1, at(0, 0)), unit(2, tartan_type, 2, at(-4000, 4000)), unit(3, tartan_type, 3, at(4000, -4000))};
+    setup.story = tactical::StoryBattleSetup{};
+    const eawr::sim::InlineExecutor executor;
+    const auto stance = [](tactical::PlayerId player, tactical::PlayerId other, bool ally, std::uint64_t tick, std::uint64_t sequence) {
+        return tactical::PlayerCommand{{tick, 1, sequence}, {}, tactical::ScriptStancePayload{player, other, ally}};
+    };
+    auto created = tactical::TacticalSession::create(setup, sensors(), durability(), {}, coruscant());
+    expect(static_cast<bool>(created), "V-04: the story battle creates");
+    if (!created) return;
+    auto& session = created.value();
+    const auto step_to = [&](tactical::TacticalSession& battle, std::uint64_t tick) {
+        while (battle.completed_tick() < tick) if (!battle.step(executor)) { expect(false, "V-04: the battle steps"); return; }
+    };
+    step_to(session, 10);
+    const auto sees = [](const tactical::TacticalSession& battle, std::size_t player, std::int64_t x, std::int64_t y) {
+        return battle.fog_cells() != nullptr && battle.fog_cells()->revealed(player, at(x, y));
+    };
+    expect(!sees(session, 2, 0, 0) && !sees(session, 0, 4000, -4000), "V-04: before Make_Ally player 3 and player 1 share nothing");
+    expect(session.submit(stance(1, 3, true, 10, 0)) && session.submit(stance(3, 1, true, 10, 1)), "V-04: Make_Ally submits");
+    step_to(session, 12);
+    expect(sees(session, 2, 0, 0) && sees(session, 0, 4000, -4000) && !sees(session, 1, 0, 0),
+        "V-04: after Make_Ally the new allies see each other's coverage, the third side does not");
+    const auto saved = session.save_checkpoint_state();
+    auto restored = std::move(tactical::TacticalSession::create(setup, sensors(), durability(), {}, coruscant())).value();
+    expect(saved && restored.load_checkpoint_state(saved.value()) && restored.state_sha256() == session.state_sha256(),
+        "V-04: a checkpoint taken while allied loads to the same world");
+    for (auto* battle : {&session, &restored}) {
+        expect(battle->submit(stance(1, 3, false, 12, 2)) && battle->submit(stance(3, 1, false, 12, 3)), "V-04: Make_Enemy submits");
+        step_to(*battle, 260);
+    }
+    expect(!sees(session, 2, 0, 0) && !sees(session, 0, 4000, -4000) && sees(session, 0, 0, 0) && sees(session, 2, 4000, -4000),
+        "V-04: after Make_Enemy the former allies' shared cells fade and each keeps its own");
+    expect(restored.state_sha256() == session.state_sha256(), "V-04: the restored battle reaches the same world");
+}
+
 void test_dense_and_multisample() {
     const std::vector<tactical::Player> players{{rebel, 0, 1, tactical::player_flag_commandable},
         {empire, 1, 2, tactical::player_flag_commandable}};
@@ -725,12 +918,16 @@ void test_neutral_pad_detection() {
 int main() {
     test_neutral_pad_detection();
     test_reveal_owner_transfer();
+    test_team_change_regroups_circles();
+    test_story_ally_shares_fog();
     test_dense_and_multisample();
     test_validation();
     test_replay();
     test_squadron_exact();
     test_squadron_cells();
     test_cell_circle();
+    test_top_edge_shift();
+    test_top_edge_checkpoint();
     test_quantisation();
     test_phase_map();
     test_row_copy_budget();

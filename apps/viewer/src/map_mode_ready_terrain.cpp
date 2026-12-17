@@ -57,7 +57,7 @@ const std::string terrain_lit_shader = land_look::terrain_shader(true);
 } // namespace
 
 std::string MapMode::State::terrain_material_program() const {
-    return fog ? fog_terrain_shader(policy != lighting::Policy::off)
+    return (fog || land_fog) ? fog_terrain_shader(policy != lighting::Policy::off)
         : std::string(policy == lighting::Policy::off ? terrain_surface_shader : terrain_lit_shader);
 }
 
@@ -116,7 +116,7 @@ bool MapMode::State::upload_terrain_surface(const terrain::Mesh& mesh, const ter
     if (!uploaded) return fail_ready(core::format_diagnostic(uploaded.error()));
     // The terrain receives shadows but does not cast them.
     renderer->set_casts_shadows(next_asset, false);
-    if (fog) {
+    if (fog || land_fog) {
         const auto declared = renderer->declare_fog_consumer(next_asset);
         if (!declared) return fail_ready("terrain fog consumer " + std::to_string(next_asset)
             + ": " + core::format_diagnostic(declared.error()));

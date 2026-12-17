@@ -176,7 +176,7 @@ void play_animation(Playback& playback, const eawr::vfs::Vfs& mounted, const cor
             "Retain the model parser failure and retry playback after its owning format work."});
         return;
     }
-    auto player = eawr::presentation::animation::Player::create(*entry.model, &clip);
+    auto player = eawr::presentation::animation::Player::create(*entry.model, &clip, eawr::presentation::animation::Binding::track_names);
     row.binding = corpus::diagnose_binding(*entry.model, clip);
     const bool consistent = row.binding->player_accepts == static_cast<bool>(player)
         && (player || (row.binding->player_code == player.error().code

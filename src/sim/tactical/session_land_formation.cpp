@@ -79,7 +79,7 @@ std::optional<std::vector<LandFormationPlan>> plan_land_group_move(const LandSes
             object.id = squad.object; object.position = squad.position;
             object.half_forward = extents.forward; object.half_side = extents.side;
             object.radius = std::max(extents.radius, request->second.radius); object.spacing = extents.spacing;
-            object.speed = squad.maximum_speed; object.mask = request->second.mask;
+            object.speed = squad.speed_limit(); object.mask = request->second.mask;
             const auto range = ranges.find(squad.object);
             object.range = range != ranges.end() ? range->second : Fixed{};
             object.infantry_class = bike_or_infantry(group); object.giant = group == units::LandCollisionGroup::giant_vehicle;
@@ -304,8 +304,8 @@ core::Result<void> prepare_land_formation_speeds(LandSession& land, const Partit
                 scratch.segments.push_back(*segment);
             }
             if (!scratch.valid || scratch.indices.empty()) continue;
-            Fixed maximum{}, minimum{}, common = context.squads[scratch.indices.front()].maximum_speed;
-            for (const auto index : scratch.indices) common = std::min(common, context.squads[index].maximum_speed);
+            Fixed maximum{}, minimum{}, common = context.squads[scratch.indices.front()].speed_limit();
+            for (const auto index : scratch.indices) common = std::min(common, context.squads[index].speed_limit());
             for (std::size_t i = 0; i < scratch.indices.size(); ++i) {
                 const auto& member = formation.slots[i];
                 const auto& squad = context.squads[scratch.indices[i]];
@@ -317,7 +317,7 @@ core::Result<void> prepare_land_formation_speeds(LandSession& land, const Partit
                     const auto slowed = [&](EntityId id, const std::optional<Fixed>& limit) {
                         const auto peer = std::find_if(context.squads.begin(), context.squads.end(),
                             [id](const auto& row) { return row.object == id; });
-                        return peer != context.squads.end() && ((limit && *limit < peer->maximum_speed)
+                        return peer != context.squads.end() && ((limit && *limit < peer->speed_limit())
                             || peer->collision_speed < peer->assigned_speed);
                     };
                     collision_slow = collision_slow || (contact.first == squad.object && slowed(contact.second, contact.second_speed_limit))
@@ -347,7 +347,7 @@ core::Result<void> prepare_land_formation_speeds(LandSession& land, const Partit
             for (std::size_t i = 0; i < scratch.indices.size(); ++i) {
                 const auto index = scratch.indices[i];
                 const auto cap = land_formation_speed(scratch.deviations[i], maximum, minimum, common,
-                    context.squads[index].maximum_speed, context.land.movement.formation_deceleration(index));
+                    context.squads[index].speed_limit(), context.land.movement.formation_deceleration(index));
                 if (!cap) { scratch.valid = false; break; }
                 scratch.speeds.emplace_back(index, *cap);
             }

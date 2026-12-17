@@ -91,7 +91,105 @@ int main() {
 """
 
 
+PICK_HANDOFF = r"""
+#include <cassert>
+#include <cstdint>
+#include <optional>
+#include <utility>
+#include <vector>
+
+struct LiveSessionView {
+    std::uint64_t frame{1};
+    bool land{};
+    std::uint64_t live_frames() const { return frame; }
+    bool land_terrain() const { return land; }
+};
+struct BattleScene {};
+struct BattleInput {
+    bool pick_shapes_loaded_{true};
+    const LiveSessionView* live_{};
+    const BattleScene* scene_{};
+    std::vector<int> units_{0}, prepared_picks_;
+    std::optional<std::uint64_t> prepared_picks_frame_;
+    int builds{};
+    void collect_pick_units(const LiveSessionView&, const BattleScene&, std::vector<int>& rows) {
+        rows.assign(1, ++builds);
+    }
+    void prepare_space_picks(const LiveSessionView&, const BattleScene&);
+    void refresh_pick_units(const LiveSessionView&, const BattleScene&, bool);
+};
+
+__FUNCTIONS__
+
+int main() {
+    LiveSessionView live;
+    BattleScene scene, other;
+    BattleInput input;
+    input.live_ = &live;
+    input.scene_ = &scene;
+    const auto prepare = [&] { input.prepare_space_picks(live, scene); };
+    const auto publish = [&] { input.refresh_pick_units(live, scene, true); };
+    prepare();
+    const auto* staged = input.prepared_picks_.data();
+    assert(input.units_[0] == 0 && input.builds == 1);
+    publish();
+    assert(input.units_[0] == 1 && input.builds == 1 && input.units_.data() == staged);
+    publish();
+    assert(input.units_[0] == 2);
+    prepare();
+    ++live.frame;
+    publish();
+    assert(input.units_[0] == 4);
+    prepare();
+    input.refresh_pick_units(live, scene, false);
+    assert(input.units_[0] == 6);
+    publish();
+    assert(input.units_[0] == 7);
+    input.prepare_space_picks(live, other);
+    live.land = true;
+    prepare();
+    live.land = false;
+    input.pick_shapes_loaded_ = false;
+    prepare();
+    assert(input.builds == 7);
+    publish();
+    assert(input.units_[0] == 8);
+}
+"""
+
+
 class RetireAfterEffects(unittest.TestCase):
+    def test_pick_handoff_is_single_use_and_frame_local(self):
+        toolchain = select_toolchain()
+        if toolchain is None:
+            self.skipTest('requires C++ compiler')
+        path = 'apps/viewer/src/battle_input.cpp'
+        body = function(path, 'void BattleInput::prepare_space_picks(') + '\n' + function(path, 'void BattleInput::refresh_pick_units(')
+        with tempfile.TemporaryDirectory(prefix='eawr-pick-handoff-') as temp:
+            directory = Path(temp)
+            cpp = directory / 'picks.cpp'
+            exe = directory / ('picks.exe' if os.name == 'nt' else 'picks')
+            cpp.write_text(PICK_HANDOFF.replace('__FUNCTIONS__', body))
+            compile_fixture(toolchain, cpp, exe)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_pick_handoff_order(self):
+        source = (ROOT / 'apps/viewer/src/map_mode_ready_population.cpp').read_text()
+        lane = source[source.index('auto finish_lane = ['):source.index('auto finish = [')]
+        self.assertIn('if (!lane_frame->settled && retiring->empty() && map_state->battle)', lane)
+        self.assertLess(lane.index('prepare_space_picks('), lane.index('settle_lane();'))
+        self.assertLess(lane.rindex('settle_lane();'), lane.index('retire_clones();'))
+        path = 'apps/viewer/src/battle_input.cpp'
+        gather = function(path, 'void BattleInput::collect_pick_units(')
+        self.assertIn('population.live_ship_box(', gather)
+        self.assertNotIn('selection_.', gather)
+        self.assertNotIn('project(', gather)
+        refresh = function(path, 'void BattleInput::refresh(')
+        self.assertLess(refresh.index('selection_.replace_entity('), refresh.index('refresh_pick_units('))
+        self.assertLess(refresh.index('refresh_pick_units('), refresh.index('unit.screen = project('))
+        self.assertLess(refresh.index('unit.screen = project('), refresh.index('selection_.retain_sorted('))
+
     def test_owed_ships_read_like_retired_ones(self):
         toolchain = select_toolchain()
         if toolchain is None:

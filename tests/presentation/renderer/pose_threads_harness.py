@@ -73,21 +73,34 @@ struct Player {
         return true;
     }
 };
-core::Result<Pose> sample_idle(const Player& player, int, unsigned start, std::uint64_t tick, unsigned) {
-    if (++player.calls == 1 && player.fail_first) return {};
-    Pose pose; pose.bones.resize(3);
+namespace detail {
+// Defer all output in this double to catch contacts or palettes read before scope exit.
+struct BoneTransformBatch {
+    const Player& player;
+    Pose& pose;
+    Pose pending;
+    BoneTransformBatch(const Player& p,Pose& out): player(p),pose(out),pending(out) {}
+    ~BoneTransformBatch() { pose=std::move(pending); }
+    bool apply(std::size_t bone,const Matrix& transform) {
+        return player.apply_bone_transform(pending,bone,transform);
+    }
+};
+}
+core::Result<int> sample_idle(const Player& player, int, unsigned start, std::uint64_t tick, unsigned, Pose& pose) {
+    const bool fail=++player.calls == 1 && player.fail_first;
+    pose.bones.resize(3);
     for (unsigned i=0;i<3;++i) {
         auto& b=pose.bones[i]; b.model_asset=b.skin_asset=Player::identity_matrix();
         b.model_asset[12]=b.skin_asset[12]=static_cast<float>(tick+start+i);
         b.model_asset[1]=b.skin_asset[1]=-0.0F; b.visible=i!=2;
     }
-    return {std::move(pose)};
+    if (fail) return {}; // A failed attempt can leave the destination dirty.
+    return {0};
 }
-core::Result<int> sample_idle(const Player& player, int playback, unsigned start, std::uint64_t tick,
-    unsigned rate, Pose& output) {
-    auto pose=sample_idle(player,playback,start,tick,rate);
-    if (!pose) return {};
-    output=std::move(pose.value()); return {0};
+core::Result<Pose> sample_idle(const Player& player, int playback, unsigned start, std::uint64_t tick, unsigned rate) {
+    Pose pose;
+    if (!sample_idle(player,playback,start,tick,rate,pose)) return {};
+    return {std::move(pose)};
 }
 }
 namespace particles {
@@ -100,9 +113,10 @@ public:
 }
 struct Executor : particles::StepExecutor {
     unsigned count; bool fail_partial{}; mutable unsigned runs{};
+    mutable std::vector<std::size_t> batches;
     explicit Executor(unsigned n) : count(n) {}
     bool run(std::size_t size,const std::function<void(std::size_t)>& task) const override {
-        ++runs;
+        ++runs; batches.push_back(size);
         if (fail_partial) { if(size) task(0); return false; }
         std::vector<std::thread> jobs;
         for(unsigned w=0;w<count;++w) jobs.emplace_back([&,w] {
@@ -211,9 +225,11 @@ struct SpacePopulation {
     using GatedInstance = Piece;
     struct Index {
         std::vector<std::vector<std::size_t>> rows;
+        mutable std::size_t queries{};
         std::span<const std::size_t> pieces(std::size_t ship) const {
             // Production queries increment shared counters; they must stay on the caller.
             assert(std::this_thread::get_id()==caller);
+            ++queries;
             if(ship>=rows.size()) return {};
             return rows[ship];
         }
@@ -253,7 +269,15 @@ struct SpacePopulation {
     std::size_t idle_uploaded_{}, idle_skipped_{}, idle_visited_{}, idle_disturbed_{};
     std::array<std::uint64_t,9> idle_causes_{}, idle_causes_seen_{};
     std::vector<std::vector<PreparedTurretBinding>> turret_staged_;
-    std::vector<std::span<const std::size_t>> turret_piece_rows_;
+    struct TurretRow { std::size_t pose; std::span<const std::size_t> pieces; };
+    std::vector<TurretRow> turret_piece_rows_;
+    std::vector<std::size_t> ordinary_turret_rows_, hardpoint_turret_rows_;
+    std::vector<std::optional<std::size_t>> prepared_transforms_;
+    std::optional<std::size_t> live_transform(const LivePose& pose) const {
+        if(pose.ship%7==0) return {};
+        return pose.ship+1;
+    }
+    bool prepare_live_transforms(std::span<const LivePose>,const particles::StepExecutor&);
     std::vector<std::string> turret_errors_;
     std::vector<std::uint8_t> turret_succeeded_, turret_ships_;
     std::vector<std::size_t> active_clips_;
@@ -344,6 +368,54 @@ void same_contacts(const SpacePopulation& a,const SpacePopulation& b) {
     assert(a.contact_bones_.size()==b.contact_bones_.size());
     for(std::size_t i=0;i<a.contact_bones_.size();++i) assert(bytes(a.contact_bones_[i])==bytes(b.contact_bones_[i]));
 }
+void check_idle_reuse(const Executor& executor, const Executor& interrupted) {
+    auto serial=idle_population(), parallel=idle_population();
+    const auto compare=[&](unsigned tick, const Executor& runner) {
+        GodotRenderer expected,actual;
+        serial.pose_units(expected,tick,nullptr);
+        parallel.pose_units(actual,tick,&runner);
+        assert(expected.uploads==actual.uploads);
+        assert(serial.idle_sample_failures_==parallel.idle_sample_failures_);
+        same_contacts(serial,parallel);
+    };
+    compare(20,executor);
+    const auto* first=parallel.contact_bones_[0].data();
+    const auto palette=parallel.idle_last_palette_[0];
+    const auto palette_bytes=bytes(*palette.bones);
+    compare(21,executor);
+    const auto* second=parallel.contact_bones_[0].data();
+    assert(first!=second && parallel.prepared_idle_[0].pose->bones.data()==first);
+    compare(22,executor);
+    assert(parallel.contact_bones_[0].data()==first && parallel.prepared_idle_[0].pose->bones.data()==second);
+    assert(bytes(*palette.bones)==palette_bytes);
+    // Discard a completed first row on an interrupted dispatch, including its profiling counters.
+    compare(23,interrupted);
+    assert(parallel.idle_skin_work_.builds==1 && parallel.idle_skin_work_.validations==1);
+    const auto prior=bytes(parallel.contact_bones_[0]);
+    for (auto* p : {&serial,&parallel}) {
+        auto failing=std::make_shared<animation::Player>();
+        failing->fail_first=true;
+        p->clips_.push_back(failing);
+        p->idle_placements_[0].clip=1;
+    }
+    compare(24,executor);
+    assert(parallel.idle_sample_failures_==1 && bytes(parallel.contact_bones_[0])==prior);
+    assert(!parallel.prepared_idle_[0].pose && !parallel.idle_clean_[0]);
+    compare(25,executor);
+    for (auto* p : {&serial,&parallel}) {
+        p->live_retired_[0]=true;
+        p->contact_bones_[0].clear();
+    }
+    compare(26,executor);
+    assert(parallel.contact_bones_[0].empty() && !parallel.prepared_idle_[0].pose);
+    // Two placements map to one live ship. The later successful sample wins in both paths.
+    for (auto* p : {&serial,&parallel}) {
+        p->live_retired_[0]=false;
+        p->idle_live_ships_[1]=0;
+    }
+    compare(27,executor);
+    compare(28,executor);
+}
 void same_visibility(const SpacePopulation& a,const SpacePopulation& b) {
     assert(a.instances_==b.instances_);
     assert(a.instance_count_==b.instance_count_ && a.attachments_drawn_==b.attachments_drawn_);
@@ -424,11 +496,32 @@ int main() {
         retry.pose_units(retry_renderer,12,&failed);
         assert(retry.idle_sample_failures_==0 && retry_renderer.uploads==idle_renderer.uploads);
         same_contacts(retry,idle); // resets failed preparation before serial rebuild
+        check_idle_reuse(executor,failed);
 
         auto t=turret_population(); GodotRenderer r; GodotRenderer::builds=0;
         assert(t.pose_live_turrets(r,poses,{},&executor));
         assert(r.uploads==turret_renderer.uploads && GodotRenderer::builds==4); same_contacts(t,turret);
         assert(t.turret_piece_rows_.empty());
+        // A hull edit can be followed by an independent attachment and another hull edit.
+        // On failure the successful prefix remains in the binding, but contacts stay unpublished.
+        for (const bool invalid_barrel : {false,true}) {
+            auto serial=turret_population(),parallel=turret_population();
+            auto mixed_poses=poses;
+            mixed_poses[0].hardpoint_turrets.insert(mixed_poses[0].hardpoint_turrets.begin(),{8,*poses[0].turret});
+            mixed_poses[0].hardpoint_turrets.back().hardpoint=10;
+            for (auto* p : {&serial,&parallel}) {
+                auto& bindings=p->hardpoint_turret_bindings_[0];
+                bindings[10]=bindings.at(8);
+                if (invalid_barrel) bindings[10].barrel=99;
+            }
+            GodotRenderer sr,pr;
+            assert(serial.pose_live_turrets(sr,mixed_poses,{},nullptr)==!invalid_barrel);
+            assert(parallel.pose_live_turrets(pr,mixed_poses,{},&executor)==!invalid_barrel);
+            assert(bytes(serial.parent_hardpoint_turret_bindings_[0]->pose.bones)
+                ==bytes(parallel.parent_hardpoint_turret_bindings_[0]->pose.bones));
+            same_contacts(serial,parallel);
+            if (!invalid_barrel) assert(sr.uploads==pr.uploads);
+        }
         auto duplicate=poses; duplicate.push_back(poses[0]);
         auto expected=turret_population(),actual=turret_population(); GodotRenderer er,ar;
         assert(expected.pose_live_turrets(er,duplicate,{},nullptr));
@@ -442,6 +535,47 @@ int main() {
         auto interrupted=turret_population(); GodotRenderer stopped;
         assert(!interrupted.pose_live_turrets(stopped,poses,{},&failed) && stopped.uploads.empty());
         assert(interrupted.turret_piece_rows_.empty());
+
+        // Most requests have no turret work. Keep the two upload phases ordered even
+        // when their active rows are interleaved and the first active row has no consumer.
+        auto sparse=turret_population(); Executor compact(workers); GodotRenderer sr;
+        std::vector<SpacePopulation::LivePose> mixed(1025);
+        for(std::size_t i=0;i<mixed.size();++i) mixed[i].ship=i+10;
+        mixed[100].turret=poses[0].turret; // out of range
+        mixed[200].ship=2; // bound ship without any angles
+        assert(sparse.pose_live_turrets(sr,mixed,{},&compact) && compact.runs==0);
+        assert(sparse.piece_index_.queries==0 && sparse.turret_piece_rows_.empty());
+        mixed[200]=poses[2];
+        mixed[511]=poses[0]; mixed[511].turret.reset();
+        mixed[991]=poses[1]; mixed[991].hardpoint_turrets.clear();
+        auto reference=turret_population(); GodotRenderer rr;
+        assert(reference.pose_live_turrets(rr,mixed,{},nullptr));
+        assert(sparse.pose_live_turrets(sr,mixed,{},&compact));
+        assert((compact.batches==std::vector<std::size_t>{2,1}));
+        assert(sparse.piece_index_.queries==3 && sparse.turret_piece_rows_.empty());
+        assert(sr.uploads==rr.uploads && sr.uploads.size()==3 && sr.uploads[0].entity==20);
+        same_contacts(sparse,reference);
+        // Even a duplicate with no angles preserves the serial fallback.
+        mixed[300].ship=1;
+        assert(sparse.pose_live_turrets(sr,mixed,{},&compact) && compact.runs==2);
+        // A hardpoint-only frame skips the empty ordinary phase and recovers after failure.
+        const auto hp_only=std::span(mixed).subspan(511,1);
+        auto hp=turret_population(); GodotRenderer hp_uploads;
+        assert(!hp.pose_live_turrets(hp_uploads,hp_only,{},&failed));
+        assert(hp_uploads.uploads.empty() && hp.turret_piece_rows_.empty());
+        assert(hp.pose_live_turrets(hp_uploads,hp_only,{},&compact));
+        assert(compact.runs==3 && compact.batches.back()==1 && hp_uploads.uploads.size()==2);
+
+        // Independent transform blocks preserve holes and tail indices as the roster changes.
+        auto transforms=turret_population(); Executor tiled(workers);
+        assert(!transforms.prepare_live_transforms(mixed,failed));
+        for(const auto count:{1025U,16U,17U,1U,0U,257U}) {
+            const auto view=std::span(mixed).first(count);
+            assert(transforms.prepare_live_transforms(view,tiled));
+            assert(tiled.batches.back()==(count+15U)/16U && transforms.prepared_transforms_.size()==count);
+            for(std::size_t i=0;i<count;++i)
+                assert(transforms.prepared_transforms_[i]==transforms.live_transform(view[i]));
+        }
 
         // Warm buffers survive changed request counts and a failed phase.
         const auto staged_capacity=t.turret_staged_[0].capacity();

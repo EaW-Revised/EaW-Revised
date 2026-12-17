@@ -3,6 +3,10 @@
 #include "eawr/platform/live_game_session.hpp"
 
 #include <algorithm>
+#include <array>
+#include <limits>
+#include <optional>
+#include <span>
 
 namespace eawr::viewer::galactic {
 // #9475: use the resolved battle player and team, including a seat that joined another side.
@@ -31,21 +35,63 @@ struct BattleSeatView {
     friend constexpr bool operator==(const BattleSeatView&, const BattleSeatView&) noexcept = default;
 };
 
-[[nodiscard]] inline bool battle_can_watch(const platform::LiveGameFrame& frame, const sim::SeatId seat) {
+// #10375: the agreed join row of a human seat with no battle player while the battle runs (stay_out or spectate): the seats
+// that may watch it. Empty before the battle starts, for every seat in the battle and for any other seat.
+[[nodiscard]] inline std::optional<sim::galactic::BattleJoinSide> battle_bystander_side(const platform::LiveGameFrame& frame,
+    const sim::SeatId seat) {
     if (!frame.conflict || !frame.latest || !frame.battle_join || !frame.battle_join->resolved || !frame.battle_join->ready_resolved
         || !frame.battle_join->first_player ||
-        frame.battle_join->conflict != frame.conflict->id) return false;
+        frame.battle_join->conflict != frame.conflict->id) return {};
     if (std::none_of(frame.latest->seats().begin(), frame.latest->seats().end(), [&](const auto& row) {
         return row.seat_id == seat && row.active && row.kind == sim::SeatKind::human;
-    })) return false;
+    })) return {};
     const auto& control = frame.latest->seat_control();
-    if (!control || !control->battle || control->battle->conflict != frame.conflict->id) return false;
+    if (!control || !control->battle || control->battle->conflict != frame.conflict->id) return {};
     const auto binding = std::find_if(frame.conflict->seats.begin(), frame.conflict->seats.end(),
         [&](const auto& row) { return row.seat == seat; });
-    return binding != frame.conflict->seats.end() && binding->player == 0 &&
-        std::any_of(control->battle->joins.begin(), control->battle->joins.end(), [&](const auto& row) {
-            return row.seat == seat && row.side == sim::galactic::BattleJoinSide::spectate;
-        });
+    if (binding == frame.conflict->seats.end() || binding->player != 0) return {};
+    for (const auto& row : control->battle->joins)
+        if (row.seat == seat && (row.side == sim::galactic::BattleJoinSide::stay_out || row.side == sim::galactic::BattleJoinSide::spectate))
+            return row.side;
+    return {};
+}
+
+// The seat is a spectator of the running battle: its view may mount it.
+[[nodiscard]] inline bool battle_can_watch(const platform::LiveGameFrame& frame, const sim::SeatId seat) {
+    return battle_bystander_side(frame, seat) == sim::galactic::BattleJoinSide::spectate;
+}
+
+// #10375: the running battle offers this seat "Watch battle": it watches already, or it stayed out and may start to.
+[[nodiscard]] inline bool battle_offers_watch(const platform::LiveGameFrame& frame, const sim::SeatId seat) {
+    return battle_bystander_side(frame, seat).has_value();
+}
+
+// #10375: where a watcher's view opens, in source units: the ship of the followed side that stands closest to an enemy (the
+// front of the fight; the side's first ship when it has no enemy), else any ship. Presentation only.
+[[nodiscard]] inline std::optional<std::array<float, 2>> battle_watch_focus(const std::span<const sim::tactical::TacticalInstance> units,
+    const std::span<const sim::tactical::SnapshotPlayer> players, const sim::tactical::PlayerId view_player) {
+    const auto point = [](const sim::tactical::TacticalInstance& unit) {
+        const auto axis = [&](const std::size_t row) {
+            return static_cast<float>(static_cast<double>(unit.fixed_transform.rows[row][3].raw()) / static_cast<double>(sim::math::Fixed::scale));
+        };
+        return std::array<float, 2>{axis(0), axis(1)};
+    };
+    const sim::tactical::TacticalInstance* chosen{};
+    double closest = std::numeric_limits<double>::infinity();
+    for (const auto& unit : units) {
+        if (!unit.durability || unit.owner != view_player) continue;
+        if (!chosen) chosen = &unit;
+        const auto from = point(unit);
+        for (const auto& other : units) {
+            if (!other.durability || !sim::tactical::players_hostile(players, unit.owner, other.owner)) continue;
+            const auto to = point(other);
+            const double x = static_cast<double>(from[0]) - to[0], y = static_cast<double>(from[1]) - to[1];
+            if (const double distance = x * x + y * y; distance < closest) { closest = distance; chosen = &unit; }
+        }
+    }
+    if (!chosen) for (const auto& unit : units) if (unit.durability) { chosen = &unit; break; }
+    if (!chosen) return std::nullopt;
+    return point(*chosen);
 }
 
 [[nodiscard]] inline BattleSeatView battle_seat_view(const platform::LiveGameFrame& frame, const sim::SeatId seat,
@@ -59,6 +105,27 @@ struct BattleSeatView {
     if (binding->player == 0)
         return !on_map && battle_can_watch(frame, seat) ? BattleSeatView{true, frame.battle_join->first_player, false} : BattleSeatView{};
     return {true, binding->player, true};
+}
+
+// #9283: this seat stays out of the running battle (no battle player): the galaxy stays held for the clock, but the seat's own
+// orders are open. The viewer reads it once per publication; the session admits the same orders.
+[[nodiscard]] inline bool stayout_orders_open(const platform::LiveGameFrame& frame, const sim::SeatId seat, const sim::galactic::PlayerId local_player) {
+    if (!frame.conflict || !frame.battle || frame.pending_conflict || frame.summary_hold != 0 || local_player == 0) return false;
+    const auto& seats = frame.conflict->seats;
+    const auto binding = std::find_if(seats.begin(), seats.end(), [&](const auto& row) { return row.seat == seat; });
+    return binding == seats.end() || binding->player == 0;
+}
+// #10375: whether a battle flow holds the seat's fleet orders on the paused galaxy. A battle the seat stays out of does not:
+// its orders are those of a paused galaxy, and the order funnel refuses the ones that name the contested planet. A pending
+// prompt (the co-op vote), a summary, an auto-resolve and a battle the seat is in all hold.
+[[nodiscard]] inline bool fleet_orders_held(const platform::LiveGameFrame& frame, const sim::SeatId seat, const sim::galactic::PlayerId local_player) {
+    return frame.pending_conflict || frame.summary_hold != 0 || frame.auto_resolve_progress
+        || (frame.conflict && !stayout_orders_open(frame, seat, local_player));
+}
+// #10364: whether a visible battle prompt still takes the galaxy's own orders (drag, select, deploy). A bystander's join
+// prompt that was not answered stays up for the whole running battle (#9966): while the seat's orders are open it must not hold them.
+[[nodiscard]] constexpr bool battle_prompt_holds_orders(const bool prompt_visible, const bool orders_open) noexcept {
+    return prompt_visible && !orders_open;
 }
 
 // The live handoff uses the same resolved perspective for the objective as for the battle view.

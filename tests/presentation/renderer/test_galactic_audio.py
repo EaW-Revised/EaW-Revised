@@ -573,8 +573,6 @@ func _process(delta):
             mod = directory / "mod"
             xml = mod / "Data" / "XML"
             xml.mkdir(parents=True)
-            (xml.parent / "MegaFiles.xml").write_text(
-                "<Mega_Files><File>Missing.meg</File></Mega_Files>", encoding="utf-8")
             (xml / "Audio.xml").write_text(
                 "<Audio><Music_Event_Battle_End_Summary_Screen_Win>Galactic_Map_Empire_Music_Event"
                 "</Music_Event_Battle_End_Summary_Screen_Win>"
@@ -792,8 +790,6 @@ func _process(_delta):
             mod = directory / "mod"
             xml = mod / "Data/XML"
             xml.mkdir(parents=True)
-            (xml.parent / "MegaFiles.xml").write_text(
-                "<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
             files = reversed_extensions(self, Corpus(os.environ["EAWR_EAW_GAME_ROOT"]), xml.parent)
             for name in files:
                 with self.subTest(file=name):
@@ -814,8 +810,6 @@ func _process(_delta):
             mod = directory / "mod"
             xml = mod / "Data" / "XML"
             xml.mkdir(parents=True)
-            (xml.parent / "MegaFiles.xml").write_text(
-                "<Mega_Files><File>Missing.meg</File></Mega_Files>", encoding="utf-8")
             (xml / "MusicEvents.xml").write_text(
                 '<MusicEvents><MusicEvent Name="Galactic_Map_Rebel_Music_Event">'
                 '<Files>gc_audio_missing_regression.mp3</Files>'

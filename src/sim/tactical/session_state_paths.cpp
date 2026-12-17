@@ -78,6 +78,9 @@ void TacticalSession::Impl::append_canonical_sightings_state(std::vector<std::ui
                 append_fixed(bytes, sighting->point.x);
                 append_fixed(bytes, sighting->point.y);
                 append_fixed(bytes, sighting->point.z);
+                append_fixed(bytes, sighting->offset.x);
+                append_fixed(bytes, sighting->offset.y);
+                append_fixed(bytes, sighting->offset.z);
             }
         }
 }

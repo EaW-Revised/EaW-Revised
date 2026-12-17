@@ -17,7 +17,7 @@ the rules below apply them to the land path and give each accepted value its lan
 
 | ID | Tags | Rule | Evidence |
 |---|---|---|---|
-| LSL-02 | `Max_Speed`, `Max_Rate_Of_Turn`, `Scale_Factor` (company members) | An absent value is the object type default: maximum speed 0.25, rate of turn 2.3, scale 1.0. | debug build object type defaults |
+| LSL-02 | `Max_Speed`, `Max_Rate_Of_Turn`, `Scale_Factor` (company members), `Scale_Factor` (statics) | An absent value uses the object type default of maximum speed 0.25, rate of turn 2.3 or scale 1.0. An explicit static scale input takes precedence over the default. | debug build object type defaults |
 | LSL-03 | `Max_Speed`, `Max_Rate_Of_Turn` (members), team `Max_Speed` | Zero binds: a zero speed is an immobile member (the movement service already skips it), a zero turn rate never turns. A negative value applies as zero. | zero: authored stationary objects (Felucia plants, model props); negative: unverified |
 | LSL-04 | `Custom_Soft_Footprint_Radius`, `Custom_Hard_XExtent`, `Custom_Hard_YExtent` (members) | A zero value is the type default (zero), which means unauthored: the model's collision half extents apply, per axis for the hard extents, the larger one for the radius. A negative value takes the same fallback; the loaded data keeps it as parsed. | zero: debug build object type defaults plus WLPA-06/14 and AV-05; negative: unverified (RaW `Siege_Tank` -0.4) |
 | LSL-05 | `Company_Units` | An empty or `TBD` member list leaves the list at its empty default, the same state as an absent tag, so the company takes LC-01's direct-object branch and attempts its own object. A company object without a locomotor then meets LC-84's formation-admission refusal, which names the company; the start never sees an unresolved member list. | debug build: the type default is an empty member list, LC-01 (no member list = the direct-object branch), LC-84; LSA-P5 |
@@ -32,15 +32,13 @@ the rules below apply them to the land path and give each accepted value its lan
 
 Stock land values all read exactly as written: the installed land test counts every stock company's
 retail-parse notes and expects none. A stock company or static that bound before takes none of the changed
-branches (those values were refusals), so stock starts and their land identity are unchanged. Booleans already
+branches (those values were refusals). Newly bound static obstacles can change land identity. Booleans already
 follow AU-82 and never fail.
 
 ## Open (not applied here)
 
 - The type defaults also give `Tactical_Health` 100 and `Max_Squad_Size` 10, but an absent value keeps today's
   meaning (no durability row; one unsized squad) because changing it moves stock land identities.
-- An absent static `Scale_Factor` keeps its named `unverified-static-scale` gate for the same reason, although the
-  type default is 1.0.
 - The type default of both acceleration overrides is zero and MV-01 reads a missing override as the maximum speed,
   which suggests an authored zero also means the maximum speed. Authored zero still applies as zero.
 - The combat, durability and targeting rows of a land body still use the strict shared reader and belong to

@@ -809,6 +809,16 @@ void LiveSessionView::write_report_light_effects(std::ostream& output) const {
            << ", \"order_flashes\": " << order_flashes_started_
            << ", \"order_flash_samples\": " << order_flash_samples_
            << ", \"max_order_flash_multiplier\": " << max_order_flash_multiplier_
+           << ", \"order_flash_drawn\": [" << [&] {
+                  std::ostringstream rows;
+                  for (const sim::EntityId entity : order_flash_drawn_) rows << (rows.tellp() > 0 ? ", " : "") << entity;
+                  return rows.str();
+              }() << "], \"shield_flash_drawn\": [" << [&] {
+                  std::ostringstream rows;
+                  for (const auto& [entity, tick] : shield_flash_drawn_)
+                      rows << (rows.tellp() > 0 ? ", " : "") << '[' << entity << ", " << tick << ']';
+                  return rows.str();
+              }() << "]"
            << ", \"uploaded_light_scale_samples\": " << uploaded_light_scale_samples_.size()
            << ", \"uploaded_light_scales\": [" << [&] {
                   std::ostringstream samples;

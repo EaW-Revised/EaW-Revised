@@ -13,6 +13,7 @@ std::size_t row_bytes(const std::string& key, const Scalar& scalar) {
     const auto payload = std::visit([](const auto& part) -> std::size_t {
         using T = std::decay_t<decltype(part)>;
         if constexpr (std::is_same_v<T, std::string>) return 9 + part.size();
+        else if constexpr (std::is_same_v<T, script::authoritative::GlobalTable>) return 9 + part.encoded.size();
         else if constexpr (std::is_same_v<T, bool>) return 10;
         else return 8;
     }, scalar);
@@ -22,7 +23,9 @@ std::optional<Scalar> scalar_of(const script::authoritative::Value& value) {
     if (const auto* flag = std::get_if<bool>(&value.data)) return Scalar{*flag};
     if (const auto* number = std::get_if<script::numeric::LuaNumber>(&value.data)) return Scalar{*number};
     if (const auto* text = std::get_if<std::string>(&value.data)) return Scalar{*text};
-    return std::nullopt; // only scalars enter a registry (L-55)
+    if (const auto* list = std::get_if<script::authoritative::ValueList>(&value.data))
+        if (auto table = script::authoritative::encode_global_table(*list)) return Scalar{std::move(*table)};
+    return std::nullopt; // engine objects never enter a registry (L-55)
 }
 } // namespace
 

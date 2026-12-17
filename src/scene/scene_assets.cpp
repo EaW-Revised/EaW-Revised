@@ -208,10 +208,10 @@ std::vector<std::uint8_t> capture_variant_bones(
         std::vector<std::uint8_t> visible;
         visible.reserve(model.bones.size());
         for (const assets::Bone& bone : model.bones) visible.push_back(bone.visible ? 1U : 0U);
-        for (const assets::AnimationTrack& track : clip.tracks) {
-            if (track.bone_index >= model.bones.size() || track.samples.empty()
-                || !ieq(track.bone_name, model.bones[track.bone_index].name)) continue;
-            visible[track.bone_index] = track.samples.front().visible ? 1U : 0U;
+        if (!assets::clip_fits_skeleton(model, clip)) continue; // UA-14: the model keeps its bind pose
+        for (std::size_t index = 1; index < visible.size(); ++index) {
+            const assets::AnimationTrack& track = clip.tracks[index - 1U];
+            if (!track.samples.empty()) visible[index] = track.samples.front().visible ? 1U : 0U;
         }
         for (std::size_t index = 0; index < visible.size(); ++index) {
             if (visible[index]) seen_visible[index] = 1U;

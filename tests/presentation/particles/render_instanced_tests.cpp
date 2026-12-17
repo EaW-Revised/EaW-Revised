@@ -2,10 +2,12 @@
 // into one buffer per batch (instance_packer.hpp). Synthetic particles only.
 
 #include "render_test_support.hpp"
+#include "../../../src/presentation/particles/render_internal.hpp"
 
 #include "eawr/presentation/particles/instance_packer.hpp"
 
 #include <cstring>
+#include <memory>
 
 namespace particle_render_contracts {
 namespace {
@@ -77,9 +79,68 @@ bool rows_reproduce_quads(const particles::VertexStream& rows, const particles::
     return true;
 }
 
+// A positive proof must agree with the builder. An inconclusive result can still draw.
+void check_geometry_guarantees() {
+    enum class Result { guaranteed, fallback, empty };
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    constexpr float largest = std::numeric_limits<float>::max();
+    for (const bool rows : {false, true}) {
+        auto plan = particles::plan_emitter(drawable_emitter(), 0);
+        auto camera = test_camera();
+        std::array<particles::Particle, 1> live{};
+        auto& particle = live.front();
+        particle.emitter_index = 0;
+        particle.draw_eligible = true;
+        particle.color = {1, 1, 1, 0};
+        particle.texcoords = {0, 0, 1, 1};
+        particle.rotation = 0.3F;
+        particle.size = 0.0F;
+        const auto check = [&](const Result expected, const char* message) {
+            const bool proof = particles::render_detail::guarantees_geometry(plan, particle, camera, rows);
+            particles::VertexStream stream;
+            if (rows) particles::build_rows(plan, live, camera, stream, nullptr, 0.0F);
+            else particles::build_stream(plan, live, camera, stream, nullptr, 0.0F);
+            expect(proof == (expected == Result::guaranteed) && stream.has_geometry() == (expected != Result::empty),
+                message);
+        };
+        check(Result::guaranteed, "zero size, alpha and brightness still produce geometry");
+        particle.size = 1.0F;
+        particle.draw_eligible = false;
+        check(Result::empty, "a masked particle cannot prove geometry");
+        particle.draw_eligible = true;
+        particle.emitter_index = 1;
+        check(Result::empty, "a particle from another emitter cannot prove geometry");
+        particle.emitter_index = 0;
+        particle.texcoords = {largest, 0, largest, 1};
+        check(Result::empty, "finite UV inputs can overflow at the far corner");
+        particle.texcoords = {0, 0, 1, 1};
+        particle.position.x = largest / 16.0F;
+        check(Result::fallback, "large finite coordinates can draw outside the proof range");
+        particle.position.x = 0.0F;
+        plan.sort_particles = plan.depth_test = true;
+        camera.position.x = nan;
+        check(Result::empty, "an invalid eye rejects depth-sorted geometry");
+        plan.depth_test = false;
+        check(Result::guaranteed, "without depth testing the eye is unused");
+        camera.right.x = nan;
+        check(Result::empty, "a billboard needs finite camera axes");
+        plan.world_plane = true;
+        check(Result::guaranteed, "world-plane geometry ignores camera axes");
+        plan.world_plane = false;
+        camera = test_camera();
+        plan.triangles = true;
+        check(rows ? Result::empty : Result::guaranteed, "triangles prove vertex geometry only");
+        plan.triangles = false;
+        plan.kite_geometry = plan.legacy_kite_motion = true;
+        particle.motion_velocity = {};
+        check(rows ? Result::empty : Result::fallback, "even a stationary kite needs the full builder");
+    }
+}
+
 } // namespace
 
 void test_instanced_rows_match_quads() {
+    check_geometry_guarantees();
     // For every plan build_rows accepts, each row carries exactly the inputs append_quad uses: expanded with the
     // documented corner rule it is the quad build_stream draws, in the same order, with the same particles skipped.
     const auto live = varied_particles();
@@ -174,6 +235,73 @@ void test_instanced_stream_bookkeeping() {
     expect(!stream.has_geometry() && stream.rows.empty() && stream.instanced_rows == 0 && !stream.bounds_valid,
         "clear() drops the rows");
     expect(particles::stream_hash(stream) == empty_hash, "a cleared stream hashes as an empty one");
+    expect(stream.maximum_alpha == 0.0F, "clear also resets the peak alpha");
+
+    // Invalid geometry must not contribute the brightest particle to the reported peak.
+    auto sample = live;
+    sample[11].color.w = 1.0F;  // nonfinite rotation
+    for (const float brightness : {0.0F, 0.2F, 1.25F, 2.0F}) {
+        particles::VertexStream rows, quads;
+        particles::build_rows(plan, sample, test_camera(), rows, nullptr, brightness);
+        particles::build_stream(plan, sample, test_camera(), quads, nullptr, brightness);
+        const float peak = std::min(255.0F, std::trunc(0.75F * 255 * brightness)) / 255;
+        expect(!rows.rows.empty() && rows_reproduce_quads(rows, quads, test_camera())
+            && rows.maximum_alpha == peak && quads.maximum_alpha == peak && rows.rows.front().color.w == peak,
+            "rows and quads agree on byte brightness and peak alpha after skipping invalid particles");
+    }
+
+    // One id is reused with a different representation after its owner is retired.
+    struct SwitchingBackend final : particles::RenderBackend {
+        std::uint64_t create_emitter(const particles::EmitterRenderPlan&) override { return 1; }
+        bool instanced(std::uint64_t) const noexcept override { ++queries; return use_rows; }
+        void update_emitter(std::uint64_t, const particles::VertexStream& value) override {
+            row_capacity = value.rows.capacity();
+            vertex_capacity = value.vertices.capacity();
+            index_capacity = value.indices.capacity();
+            last = value;
+        }
+        std::size_t row_capacity{}, vertex_capacity{}, index_capacity{};
+        void destroy_emitter(std::uint64_t) override { last.clear(); }
+        mutable std::size_t queries{};
+        bool use_rows{};
+        particles::VertexStream last;
+    } backend;
+    particles::EffectRegistry registry(backend);
+    auto system = std::make_shared<particles::SystemDefinition>();
+    system->emitters.push_back(spray_emitter());
+    for (const bool use_rows : {true, false}) {
+        backend.use_rows = use_rows;
+        backend.queries = 0;
+        const auto single = registry.spawn(*system, 42, 128);
+        expect(bool(single), "spawn a single-generation emitter");
+        if (!single) return;
+        const auto count = registry.emitter_capacities(single.value()).front().reserved;
+        const auto frame = registry.advance(single.value(), 0.1F, test_camera());
+        expect(frame && backend.queries == 1 && count && backend.last.has_geometry()
+            && (use_rows
+                ? backend.row_capacity >= count && !backend.vertex_capacity && !backend.index_capacity
+                : !backend.row_capacity && backend.vertex_capacity >= 4 * count && backend.index_capacity >= 6 * count),
+            "single-generation streams reserve only their actual backend representation");
+        expect(bool(registry.release(single.value())), "retire the single-generation emitter");
+
+        backend.queries = 0;
+        const auto effect = registry.spawn_authored(system, 42);
+        expect(effect && (use_rows || effect.reused), "second generation reuses CPU storage");
+        if (!effect) return;
+        expect(bool(registry.set_brightness(effect.handle, 0.2F)), "dim the emitter");
+        for (int frame = 0; frame < 3; ++frame) {
+            const auto stats = registry.advance(effect.handle, 0.1F, test_camera());
+            const auto& submitted = backend.last;
+            expect(stats && !stats.value().emitters.empty() && submitted.has_geometry()
+                && (use_rows ? !submitted.rows.empty() : !submitted.vertices.empty())
+                && stats.value().emitters[0].particles == stats.value().particles
+                && stats.value().emitters[0].maximum_alpha == submitted.maximum_alpha
+                && stats.value().emitters[0].hash == particles::stream_hash(submitted),
+                "each generation submits its own layout and reports the submitted content");
+        }
+        expect(backend.queries == 1, "the resource format is queried once per acquisition");
+        expect(bool(registry.release(effect.handle)), "retire the current resource");
+    }
 }
 
 namespace {
@@ -183,6 +311,7 @@ class ThreadExecutor final : public particles::StepExecutor {
 public:
     explicit ThreadExecutor(const std::size_t width) : width_(width) {}
     bool run(const std::size_t count, const std::function<void(std::size_t)>& task) const override {
+        ++dispatches;
         for (std::size_t first = 0; first < count; first += width_) {
             std::vector<std::thread> threads;
             for (std::size_t index = first; index < std::min(count, first + width_); ++index)
@@ -192,14 +321,23 @@ public:
         return true;
     }
     std::size_t participants() const noexcept override { return width_; }
+    mutable std::size_t dispatches{};
 private:
     std::size_t width_;
 };
-// Claims several participants and then runs nothing: the packer must repeat the pass itself.
+// Reject the pass before any writes or after the first slice. Both require a complete caller retry.
 class FailingExecutor final : public particles::StepExecutor {
 public:
-    bool run(std::size_t, const std::function<void(std::size_t)>&) const override { return false; }
+    explicit FailingExecutor(const bool partial) : partial_(partial) {}
+    bool run(const std::size_t count, const std::function<void(std::size_t)>& task) const override {
+        ++dispatches;
+        if (partial_ && count > 1) task(0);
+        return false;
+    }
     std::size_t participants() const noexcept override { return 4; }
+    mutable std::size_t dispatches{};
+private:
+    bool partial_;
 };
 
 struct SyntheticSource final {
@@ -287,31 +425,47 @@ void test_instance_packer() {
         expect(held, "batch bounds hold every packed quad");
     }
 
-    const auto matches = [&reference](const packing::Packer& packer) {
-        const auto packed = flatten(packer);
-        return packed.size() == reference.size()
-            && std::memcmp(packed.data(), reference.data(), packed.size() * sizeof(packing::Row)) == 0;
+    const auto matches = [&serial](const packing::Packer& packer) {
+        if (packer.batches().size() != serial.batches().size()) return false;
+        for (std::size_t index = 0; index < serial.batches().size(); ++index) {
+            const auto& expected = serial.batches()[index];
+            const auto& actual = packer.batches()[index];
+            if (actual.count != expected.count ||
+                std::memcmp(actual.bounds.min, expected.bounds.min, sizeof(expected.bounds.min)) != 0 ||
+                std::memcmp(actual.bounds.max, expected.bounds.max, sizeof(expected.bounds.max)) != 0 ||
+                (actual.count != 0 && std::memcmp(actual.data, expected.data, actual.count * sizeof(packing::Row)) != 0))
+                return false;
+        }
+        return true;
     };
     // The same bytes on any executor, with a failed run repeated, into a RowTarget, and on a reused packer.
     for (const std::size_t width : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
         ThreadExecutor executor(width);
         packing::Packer packer;
         packer.pack(source, batch_count, &executor);
-        expect(matches(packer), "packing is byte-identical for any number of executor threads");
+        expect(executor.dispatches == (width == 1 ? 0U : 1U), "only parallel row writes dispatch worker tasks");
+        expect(matches(packer), "ordered rows and bounds are byte-identical for any number of executor threads");
     }
-    {
-        FailingExecutor executor;
+    for (const bool partial : {false, true}) {
+        FailingExecutor executor(partial);
         packing::Packer packer;
         packer.pack(source, batch_count, &executor);
-        expect(matches(packer), "a run the executor could not complete is repeated on the caller with the same result");
+        expect(executor.dispatches == 1 && matches(packer),
+            "caller retry preserves every batch's rows and bounds after a rejected or partial dispatch");
     }
     {
         ThreadExecutor executor(4);
         VectorTarget target;
         packing::Packer packer;
         packer.pack(source, batch_count, &executor, &target);
-        expect(target.calls == 3 && packer.batches()[0].data == target.storage[0].data() && matches(packer),
-            "a RowTarget receives the final rows of every batch");
+        expect(executor.dispatches == 1 && target.calls == 3
+            && packer.batches()[0].data == target.storage[0].data() && matches(packer),
+            "one dispatch fills a RowTarget in order with the same bounds");
+        packer.pack(SyntheticSource{}, batch_count, &executor, &target);
+        expect(executor.dispatches == 1 && target.calls == 3 && packer.total_rows() == 0
+            && std::none_of(packer.batches().begin(), packer.batches().end(),
+                [](const auto& batch) { return batch.bounds.valid() || batch.data != nullptr; }),
+            "an empty frame resets the previous batches without dispatching or requesting buffers");
     }
     {
         // A packer reused for fewer batches (only the changed groups of a frame) leaves no stale rows behind.

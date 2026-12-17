@@ -454,9 +454,14 @@ core::Result<void> GalacticSession::Impl::retreat_departure(PlayerId player, Pla
         || !impl.planets.contains(source) || !impl.planets.contains(destination)
         || std::none_of(impl.setup.players.begin(), impl.setup.players.end(), [&](const auto& row) { return row.player_id == player; }))
         return invalid_return("retreat requires live movement, endpoints and player");
+    // WGM-55/61: the retreat moves each LIVE owned fleet of the source orbit. A fleet the planner listed that the battle's own
+    // casualty/landing commits removed before this return (all members dead, emptied by a landing) is gone from the orbit
+    // and simply does not retreat; it never ends the campaign (#10363). A repeated id retreats once.
     std::set<FleetId> unique;
+    std::vector<FleetId> live_fleets;
     for (const auto id : orbital_fleets) {
-        if (!unique.insert(id).second || !impl.fleets.contains(id)) return invalid_return("invalid retreat fleet identity");
+        if (!impl.fleets.contains(id) || !unique.insert(id).second) continue;
+        live_fleets.push_back(id);
         const auto& fleet = impl.registry.get<session_detail::FleetData>(impl.fleets.at(id));
         if (fleet.owner != player || fleet.orbit != source || fleet.motion.transit)
             return invalid_return("retreat fleet differs from its source orbit");
@@ -468,7 +473,7 @@ core::Result<void> GalacticSession::Impl::retreat_departure(PlayerId player, Pla
     const auto living = [&](const SurfaceForce& force) {
         return force.owner == player && !std::binary_search(confirmed_destroyed.begin(), confirmed_destroyed.end(), force.id);
     };
-    std::vector<FleetId> departing(orbital_fleets.begin(), orbital_fleets.end());
+    std::vector<FleetId> departing(live_fleets.begin(), live_fleets.end());
     if (surface) {
         if (!impl.control) return invalid_return("surface retreat needs control presence");
         auto planet = std::find_if(impl.control->planets.begin(), impl.control->planets.end(), [&](const auto& row) { return row.planet == source; });
@@ -502,6 +507,15 @@ core::Result<void> GalacticSession::Impl::retreat_departure(PlayerId player, Pla
         impl.execute_movement(command, impl.completed_tick, events, false, player);
     }
     return core::Result<void>::success();
+}
+
+bool GalacticSession::fleet_skips_space_combat(const FleetId id) const {
+    const auto& impl = *impl_;
+    const auto at = impl.fleets.find(id);
+    if (at == impl.fleets.end() || !impl.movement_inputs) return false;
+    const auto& members = impl.registry.get<session_detail::FleetData>(at->second).members;
+    try { return skips_combat(*impl.movement_inputs, {members.begin(), members.end()}); }
+    catch (const InvalidMovement&) { return false; }
 }
 
 void GalacticSession::set_movement_access_provider(MovementAccessProvider provider) {

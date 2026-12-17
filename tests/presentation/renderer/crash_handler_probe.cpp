@@ -2,10 +2,50 @@
 #include "crash_log_path.hpp"
 #include "eawr/core/exit_watchdog.hpp"
 #include <windows.h>
+#include <dbghelp.h>
 
 #include <chrono>
 #include <cstdio>
 #include <thread>
+
+namespace {
+// #10112: the engine's Windows build wraps main() in __try with its own crash handler as the filter. That handler walks
+// the stack with StackWalk64 on the exception's own context record (so the record ends up at the bottom of the stack),
+// closes the process's symbol session and passes the exception on; ours only runs after it.
+LONG engine_filter(EXCEPTION_POINTERS* pointers) noexcept {
+    const HANDLE process = GetCurrentProcess();
+    // The engine gives up here when a session is already open; either way it must leave ours able to walk.
+    if (!SymInitialize(process, nullptr, FALSE)) SymCleanup(process);
+    SymInitialize(process, nullptr, TRUE);
+#if defined(_M_X64) || defined(__x86_64__)
+    CONTEXT* context = pointers->ContextRecord;
+    STACKFRAME64 frame{};
+    frame.AddrPC = {context->Rip, 0, AddrModeFlat};
+    frame.AddrStack = {context->Rsp, 0, AddrModeFlat};
+    frame.AddrFrame = {context->Rbp, 0, AddrModeFlat};
+    for (unsigned n = 0; n < 256; ++n) {
+        if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, process, GetCurrentThread(), &frame, context, nullptr,
+                SymFunctionTableAccess64, SymGetModuleBase64, nullptr) || !frame.AddrReturn.Offset) break;
+    }
+#endif
+    SymCleanup(process);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+int* volatile fault_target = nullptr;
+__declspec(noinline) void fault_inner() { *fault_target = 1; }
+__declspec(noinline) void fault_middle() { fault_inner(); fault_target = nullptr; }
+__declspec(noinline) void fault_outer() { fault_middle(); fault_target = nullptr; }
+
+int crash_under_engine_handler() {
+    __try {
+        fault_outer();
+    } __except (engine_filter(GetExceptionInformation())) {
+        return 1;
+    }
+    return 6;
+}
+}
 
 int wmain(int argc, wchar_t** argv) {
     if (argc != 1 && argc != 3) return 2;
@@ -48,6 +88,10 @@ int wmain(int argc, wchar_t** argv) {
             std::chrono::seconds(20), [] { end_process_now(9); });
         stuck.join();
         return 6;
+    }
+    if (lstrcmpW(argv[2], L"engine") == 0) {
+        if (!install_crash_handler(argv[1], "0.1.0+crash-probe")) return 3;
+        return crash_under_engine_handler();
     }
     static char maximum_build[256]{};
     for (unsigned index = 0; index < sizeof(maximum_build) - 1; ++index) maximum_build[index] = 'b';

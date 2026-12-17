@@ -73,6 +73,9 @@ public:
     [[nodiscard]] bool ping_input(const godot::Ref<godot::InputEvent>& event, BattleCamera& space);
     [[nodiscard]] bool input(const godot::Ref<godot::InputEvent>& event, LiveSessionView& live,
                              const BattleScene& population, BattleCamera& space);
+    // Main thread, while the particle lane runs. The previous frame stays available to input
+    // until frame() publishes the new rows after the renderer submit and lane join.
+    void prepare_space_picks(const LiveSessionView& live, const BattleScene& population);
     // After the view drew a frame: refreshes the pickable units, drops destroyed ones from the
     // selection, replays due --eawr-live-input gestures through the engine's input queue and
     // redraws the overlay.
@@ -223,7 +226,11 @@ public:
     // point (MM-09); and a right click on the minimap, which orders the selection to the source
     // point as a right click on empty space does (MM-11). True when an order was issued.
     void follow_waypoint_lighting(const GodotRenderer& renderer) { world_ui_->follow_waypoint_lighting(renderer); }
+    // OPC-18: a battle script's Highlight / Highlight_Small call; false for any other call.
+    bool script_highlight(const platform::LivePresentationCall& call) { return world_ui_->stage_script_highlight(call); }
     [[nodiscard]] bool selected(sim::EntityId entity) const { return selection_.contains(entity); }
+    // The player's current selection, however it was made (click, box, group, Select All, card).
+    [[nodiscard]] const std::vector<sim::EntityId>& selection() const noexcept { return selection_.units(); }
     // #10014: the pointer the pick used this frame, in viewport pixels (a scripted hover included).
     [[nodiscard]] std::optional<std::array<float, 2>> pointer() const noexcept { return pointer_; }
     [[nodiscard]] std::optional<sim::EntityId> hovered_subject() const {
@@ -241,6 +248,7 @@ public:
     // Where the tethered unit stands this frame (source x, y): its presented pose, else the mean of a squadron's craft.
     [[nodiscard]] std::optional<std::array<double, 2>> tether_position(const LiveSessionView& live, sim::EntityId entity) const;
     void tether_minimap_click(const bool double_click) noexcept { tether_.minimap_click(double_click); }
+    void tether_follow(const sim::EntityId entity) noexcept { tether_.follow(entity); } // OPC-20
     [[nodiscard]] const ui::TetherCamera& tether() const noexcept { return tether_; }
     // OF-01: one local presentation acknowledgement for an admitted destination order.
     using MoveFeedback = std::function<void(const sim::math::Vec3&, ui::OrderMode, bool, std::uint64_t)>;
@@ -274,7 +282,10 @@ private:
         std::array<float, 2> end{};
         bool moved{};
     };
-    void refresh(LiveSessionView& live, const BattleScene& population, const BattleCamera& space);
+    void collect_pick_units(const LiveSessionView& live, const BattleScene& population,
+                            std::vector<ui::BattleUnit>& rows) const;
+    void refresh_pick_units(const LiveSessionView& live, const BattleScene& population, bool presented);
+    void refresh(LiveSessionView& live, const BattleScene& population, const BattleCamera& space, bool presented = false);
     [[nodiscard]] std::optional<ui::PickRay> ray(float x, float y) const;
     [[nodiscard]] std::optional<std::array<float, 2>> project(const ui::Vec3f& source) const;
     [[nodiscard]] std::optional<std::array<float, 2>> project_ping(const ui::Vec3f& source) const;
@@ -340,6 +351,8 @@ private:
     std::optional<camera::TacticalFrame> frame_;
     std::array<float, 2> viewport_{};
     std::vector<ui::BattleUnit> units_;
+    std::vector<ui::BattleUnit> prepared_picks_;
+    std::optional<std::uint64_t> prepared_picks_frame_;
     ui::Selection selection_;
     ui::WorldUiSettings world_ui_settings_;
     std::optional<std::uint64_t> controller_tick_;

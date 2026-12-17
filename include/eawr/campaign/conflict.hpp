@@ -13,6 +13,14 @@ namespace eawr::sim { class PartitionExecutor; }
 
 namespace eawr::campaign {
 
+// #10600: the AI identity a held faction's battle keeps for the moment its last human drops. It exists only in the battle's
+// controller policy: it is no galaxy or lobby seat, and its ID lies far outside the range those are numbered in.
+inline constexpr std::uint32_t battle_fallback_seat_base = 0x40000000U;
+[[nodiscard]] constexpr sim::SeatId battle_fallback_seat(const sim::tactical::PlayerId player) noexcept {
+    return {battle_fallback_seat_base + static_cast<std::uint32_t>(player)};
+}
+[[nodiscard]] constexpr bool is_battle_fallback_seat(const sim::SeatId seat) noexcept { return seat.value >= battle_fallback_seat_base; }
+
 // Value records for the boundary in galactic architecture section 3. No health crosses it
 // (WGT-24); roster selection, map placement and reconciliation remain their rule owners' work.
 enum class BattleLayer { space, land };
@@ -67,6 +75,13 @@ struct ConflictRecord {
 
 // WGM-202: the tactical station fights for its starbase owner when that is a battle side, otherwise for the defender.
 [[nodiscard]] sim::galactic::PlayerId station_side(const ConflictRecord& record) noexcept;
+
+// WST-128: a LINK_TACTICAL battle whose option 13 (show the battle-pending dialog, the seventh stored option) is off starts as
+// soon as it has loaded; nothing waits for Begin. Every other battle keeps the loading screen's Begin.
+[[nodiscard]] inline bool linked_battle_starts_when_loaded(const ConflictRecord& record) noexcept {
+    constexpr std::size_t pending_dialog = 6;
+    return record.linked_mission_options.size() > pending_dialog && record.linked_mission_options[pending_dialog] == 0;
+}
 
 // `despawned` (#8670, WGT-12): an object script removed the unit from the battle (Object.Despawn). The galaxy drops it like a
 // destroyed identity, but it is no casualty: no loss row, no scoring death, no final blow. Appended last so older rows keep
@@ -136,5 +151,11 @@ public:
 
 // H(session seed, conflict ID), without ambient RNG state.
 [[nodiscard]] std::uint64_t child_seed(std::uint64_t session_seed, sim::EntityId conflict);
+
+// WGP-81: a battle that a story link (LINK_TACTICAL, WST-50) or a corruption mission queued ends without the battle-end screen.
+// The galaxy goes straight on, and the story hears battle_end_closed at its next service (WST-114).
+[[nodiscard]] inline bool battle_end_screen_skipped(const ConflictRecord& record) noexcept {
+    return record.corruption_mission || !record.linked_mission_options.empty();
+}
 
 } // namespace eawr::campaign

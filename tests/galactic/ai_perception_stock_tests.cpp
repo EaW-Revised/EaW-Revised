@@ -883,7 +883,7 @@ std::vector<std::uint8_t> perception_archive(ai::GalacticPerceptionState state,
     const auto optional = [&](std::optional<gc::PlayerId> value) {
         word(value.has_value(), 1); if (value) word(*value, 4);
     };
-    text("eawr-galactic-perception"); word(5, 4); word(state.cache.size());
+    text("eawr-galactic-perception"); word(6, 4); word(state.cache.size());
     for (const auto& row : state.cache) {
         word(row.key.player, 4); optional(row.key.enemy); optional(row.key.human); word(row.key.planet);
         word(row.key.tokens.size()); for (const auto& token : row.key.tokens) text(token);
@@ -908,6 +908,14 @@ std::vector<std::uint8_t> perception_archive(ai::GalacticPerceptionState state,
     word(state.conversions.size());
     for (const auto& row : state.conversions) {
         word(row.player, 4); word(row.planet); word(row.frame);
+    }
+    word(state.ground_conflicts.size());
+    for (const auto& row : state.ground_conflicts) {
+        word(row.player, 4); word(row.planet); word(row.frame);
+    }
+    word(state.conflict_roles.size());
+    for (const auto& row : state.conflict_roles) {
+        word(row.player, 4); word(static_cast<std::uint32_t>(row.role), 4); word(row.frame);
     }
     word(markup.size()); bytes.insert(bytes.end(), markup.begin(), markup.end());
     return bytes;
@@ -1654,6 +1662,13 @@ void installed() {
     const auto default_story = cp::prepare_ai_perception_content(filesystem, control_data, control_plan, *control_selection, "Normal").value();
     expect(default_story->is_story_campaign == false,
         "WGS-10/WGA-423 production preparation turns an absent authored story tag into available false");
+    auto bare_data = control_data;
+    std::erase_if(bare_data.constants, [](const auto& row) {
+        return row.tag == "MaximumFleetMovementDistance" || row.tag == "AIUsesFogOfWarGalactic";
+    });
+    const auto bare_story = cp::prepare_ai_perception_content(filesystem, bare_data, control_plan, *control_selection, "Normal");
+    expect(bare_story && !bare_story.value()->uses_fog && bare_story.value()->maximum_fleet_distance == real(1),
+        "AI perception keeps the code defaults for omitted constants");
     const auto control_services = cp::prepare_live_campaign_services(filesystem, catalog.catalog, control_data, types, control_plan, "Normal_Default").value();
     auto control_root = cp::CampaignRoot::create(control_plan, control_services).value();
     std::string reference;

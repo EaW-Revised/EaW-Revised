@@ -9,6 +9,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace eawr::viewer::galactic;
@@ -154,6 +155,17 @@ int case_galactic_planet_info_card_tests() {
         facts = discovered_facts(); facts.space_capacity.reset(); facts.ground_capacity.reset();
         content = planet_info_card_content(&facts, synthetic_planet());
         assert(content && content->station_max == 0 && content->land_max == 0 && content->station_filled == 0);
+    }
+    {
+        // GPI-11: the limit counts characters. A line holds fewer than the limit and ends at its last space.
+        using Lines = std::vector<std::u32string>;
+        assert(planet_info_card_wrap(U"abc def", 8) == Lines{U"abc def"});
+        assert((planet_info_card_wrap(U"abc def", 7) == Lines{U"abc", U"def"}));
+        assert((planet_info_card_wrap(U"ab cd ef gh", 7) == Lines{U"ab cd", U"ef gh"}));
+        // No space within the limit: cut after limit - 1 characters.
+        assert((planet_info_card_wrap(U"abcdefgh", 4) == Lines{U"abc", U"def", U"gh"}));
+        assert(planet_info_card_wrap(U"", 4).empty());
+        assert(planet_info_card_wrap(U"abcdef", 0) == Lines{U"abcdef"});
     }
     return 0;
 }

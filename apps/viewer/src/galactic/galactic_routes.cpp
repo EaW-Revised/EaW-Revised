@@ -125,7 +125,7 @@ void GalacticMode::State::update_fleet_route_preview() {
     if (!dragged_fleet || !fleet_drag_receiver || !published_snapshot || !galaxy || tactical || loading
         || !map_input.gates.galactic || !map_input.gates.hud_enabled || !map_input.gates.world_allowed()
         || map_input.gates.tutorial_locked || map_input.gates.action_menu || map_input.gates.selection_locked
-        || retreat_dialog_open || (battle_dialog && battle_dialog->visible())
+        || retreat_dialog_open || battle_prompt_holds_orders()
         || !pause_allows(presentation::GalacticPausedAction::fleet_move)) { clear(); return; }
     const auto fleets = published_snapshot->fleets();
     const auto source = std::find_if(fleets.begin(), fleets.end(), [this](const auto& row) { return row.id == dragged_fleet; });
@@ -330,7 +330,8 @@ bool GalacticMode::State::update_routes() {
     fleet_line_quads = 0;
     fleet_line_colours.clear();
     fleet_preview_quads = 0;
-    const bool service = route_animation_updates != animation_updates;
+    const auto logic_step = galactic_view::route_spark_logic_step(animation_time);
+    const auto logic_updates = logic_step - route_logic_step;
     const auto& flight = seat_flight();
     // WGP-13 / U-04 research: outward alpha is complemented, focused is exactly 1.
     const float zoom = flight.state() == galactic_view::CameraState::focused ? 1.0F :
@@ -350,18 +351,20 @@ bool GalacticMode::State::update_routes() {
         const auto to = std::find_if(galaxy->planets.begin(), galaxy->planets.end(),
             [&](const auto& item) { return item.id == route.to; });
         if (from == galaxy->planets.end() || to == galaxy->planets.end() || !route_discovered(*from, *to)) continue;
-        const Vector3 a = point(route.a), b = point(route.b), delta = b - a;
+        const Vector3 a = point(galactic_view::route_lane_end(route.a)), b = point(galactic_view::route_lane_end(route.b));
+        const Vector3 delta = b - a;
         if (delta.length_squared() == 0.0F) continue;
         const Vector3 along = delta.normalized();
         const Vector3 side = along.cross(eye - (a + b) * 0.5F).normalized();
         auto* geometry = ensure_geometry(line.style().texture);
         if (!geometry) return false;
         const float width = line.style().width > 0.0F ? line.style().width : geometry->texture_width();
-        batches[line.style().texture].push_back(quad(a, b, side * (width * 0.5F), line.colour()));
+        for (int draw = 0; draw < galactic_view::route_lane_draws; ++draw)
+            batches[line.style().texture].push_back(quad(a, b, side * (width * 0.5F), line.colour()));
         ++route_quads;
         if (line.sparks()) {
             auto& count = spark_services[route.id];
-            count = galactic_view::advance_spark_services(count, service,
+            count = galactic_view::advance_spark_services(count, logic_updates,
                 galactic_view::route_line_listings(galaxy->planets, route.from, route.to));
             auto colour = line.colour();
             colour.r *= galactic_view::route_spark_colour_scale;
@@ -371,7 +374,8 @@ bool GalacticMode::State::update_routes() {
             const float half = galactic_view::route_spark_size * 0.5F;
             for (const float initial : galactic_view::route_spark_positions) {
                 const Vector3 centre = a + delta * galactic_view::spark_position(initial, count);
-                batches[line.style().spark_texture].push_back(quad(centre - along * half, centre + along * half, side * half, colour));
+                for (int draw = 0; draw < galactic_view::route_lane_draws; ++draw)
+                    batches[line.style().spark_texture].push_back(quad(centre - along * half, centre + along * half, side * half, colour));
                 ++spark_quads;
             }
         }
@@ -443,6 +447,7 @@ bool GalacticMode::State::update_routes() {
         fleet_drag_receiver->set_meta("route_preview", preview);
     }
     route_animation_updates = animation_updates;
+    route_logic_step = logic_step;
     return true;
 }
 

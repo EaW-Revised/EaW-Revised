@@ -1,6 +1,7 @@
 // #80 part A: where the viewer draws a live session's units between two published ticks
 // (presentation::live::interpolate_units). Synthetic snapshots only.
 
+#include "../../../apps/viewer/src/live_pose_lookup.hpp"
 #include "../../../apps/viewer/src/no_fog_option.hpp"
 #include "../../support/check.hpp"
 #include "eawr/presentation/live/live_units.hpp"
@@ -17,6 +18,7 @@
 #include <functional>
 #include <initializer_list>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -457,6 +459,139 @@ void test_script_mesh_hide() {
     expect(hidden == std::set<std::uint32_t>{3}, "mesh show clears only the named mesh");
 }
 
+void test_live_pose_lookup() {
+    struct Frame {
+        std::array<double, 3> position;
+        double yaw;
+        tactical::TypeId type;
+        double roll;
+        double pitch;
+    };
+    std::map<eawr::sim::EntityId, Frame> frames;
+    std::vector<live::LiveUnitPose> poses(4);
+    tactical::TacticalInstance made{};
+    made.script_identity = 99;
+    poses[0].entity = 1;
+    poses[1].entity = 3;
+    poses[2].entity = 5;
+    poses[2].instance = &made;
+    poses[3].entity = 7;
+    live::refresh_unit_frames(frames, poses, {});
+    expect(frames.size() == 4 && frames.contains(3), "live pose lookup admits a fresh roster");
+    const auto* retained = &frames.at(3);
+    const auto old = poses;
+    poses.erase(poses.begin());
+    poses.pop_back();
+    poses[0].yaw_degrees = 42;
+    poses[1].entity = 4;
+    poses[1].position[0] = 18;
+    poses[1].pitch_degrees = -6;
+    poses[1].roll_degrees = 12;
+    live::refresh_unit_frames(frames, poses, std::span(old).first(2));
+    expect(frames.size() == 3 && frames.contains(1) && frames.contains(4) && !frames.contains(5)
+               && !frames.contains(7) && &frames.at(3) == retained && frames.at(3).yaw == 42
+               && frames.at(4).position[0] == 18 && frames.at(4).pitch == -6 && frames.at(4).roll == 12,
+           "continuing poses update in place, live wins over spin, departed poses leave the frame");
+    expect(live::story_unit_pose(poses, 3) == &poses[0] && live::story_unit_pose(poses, 99) == &poses[1]
+               && !live::story_unit_pose(poses, 0) && !live::story_unit_pose(poses, 7),
+           "story attachment reads entity and script keys only from the posed roster");
+    made.script_identity = 3;
+    expect(live::story_unit_pose(poses, 3) == &poses[1], "the last pose writing a camera key wins");
+    live::refresh_unit_frames(frames, {}, {});
+    expect(frames.empty() && !live::story_unit_pose({}, 3), "empty frames leave no stale attachments");
+}
+
+void test_pose_block_matching() {
+    // Removed IDs shift the same-slot hint. New units interleave with survivors, then fill
+    // the tail after the previous roster is exhausted. Both ID lists include stale entries.
+    std::vector<tactical::TacticalInstance> before, after;
+    std::vector<eawr::sim::EntityId> visible, fading;
+    for (eawr::sim::EntityId id = 1; id <= 720; ++id) {
+        const double x = static_cast<double>(id);
+        if (id <= 675 && id % 7 != 0) before.push_back({id, 100, 1, 1, pose(-x, 0, 170), 1, {}, {}});
+        if (id % 5 != 0) {
+            after.push_back({id, 100, 1, 1, pose(3 * x, 0, -170), 1, {}, {}});
+            if (id % 31 == 0) after.back().arrival = 0;
+        }
+        if (id % 2 == 0) visible.push_back(id);
+        if (id % 3 == 0) fading.push_back(id);
+    }
+    const auto previous = snapshot(1, std::move(before));
+    const auto latest = snapshot(2, std::move(after));
+    PoseExecutor executor(4);
+    std::vector<live::LiveUnitPose> poses;
+    expect(live::interpolate_visible_units(previous, latest, .5, visible, false, fading, poses, &executor),
+           "mixed visible and fading poses complete in parallel");
+    expect(executor.runs == 1 && executor.tasks == 24 && poses.size() == 372,
+           "overlap, stale IDs and hidden arrivals leave 23 complete blocks and a four-pose tail");
+    std::size_t index = 0;
+    for (const auto& instance : latest.instances()) {
+        const auto id = instance.entity_id;
+        if ((id % 2 != 0 && id % 3 != 0) || id % 31 == 0) continue;
+        const bool survived = id <= 675 && id % 7 != 0;
+        const double x = static_cast<double>(id);
+        expect(index < poses.size() && poses[index].entity == id && poses[index].instance == &instance
+               && poses[index].position[0] == (survived ? x : 3 * x)
+               && near(poses[index].yaw_degrees, survived ? 180.0 : -170.0),
+               "each block matches the earlier pose by ID and retains the current instance in order");
+        ++index;
+    }
+    expect(index == poses.size(), "each selected instance occurs once");
+}
+
+void test_requested_poses() {
+    using Id = eawr::sim::EntityId;
+    std::vector<tactical::TacticalInstance> before{
+        {2, 101, 1, 1, craft(2, 170, 45, -20), 1, {}, {}},
+        {4, 102, 2, 2, pose(4, 2, 175), 1, {}, {}},
+        {6, 103, 1, 1, pose(6, 0, 0), 1, {}, {}}, // removed
+        {8, 104, 2, 2, pose(8, 0, 0), 0, {}, {}},
+    };
+    std::vector<tactical::TacticalInstance> after{
+        {2, 101, 1, 1, craft(12, -160, 70, 25), 1, {}, {}},
+        {4, 102, 2, 2, pose(14, -8, -175), 0, {}, {}}, // fading only
+        {8, 104, 2, 2, pose(18, 0, 20), 0, {}, {}},   // reveal only
+        {10, 105, 1, 1, pose(20, 0, 0), 1, {}, {}},
+        {14, 106, 1, 1, pose(24, 0, 90), 1, {}, {}}, // new
+    };
+    after[3].arrival = 0;
+    std::vector<Id> visible{2, 6, 10, 14};
+    const std::vector<Id> fading{2, 4, 6, 10};
+    // Make the unrestricted roster large enough to dispatch even though only a few poses are needed.
+    for (Id id = 20; id < 532; ++id) {
+        before.push_back({id, 107, 1, 1, pose(1, 0, 0), 1, {}, {}});
+        after.push_back({id, 107, 1, 1, pose(3, 0, 45), 1, {}, {}});
+        visible.push_back(id);
+    }
+    const auto previous = snapshot(1, std::move(before));
+    const auto latest = snapshot(2, std::move(after));
+    const std::vector<Id> requested{1, 2, 2, 4, 6, 7, 8, 10, 10, 14, 529, 529, 900};
+    const std::vector<Id> missing{1, 6, 7, 10, 900};
+    const auto same_pose = [](const live::LiveUnitPose& a, const live::LiveUnitPose& b) {
+        return a.entity == b.entity && a.type == b.type && a.owner == b.owner && a.position == b.position
+            && a.yaw_degrees == b.yaw_degrees && a.roll_degrees == b.roll_degrees
+            && a.pitch_degrees == b.pitch_degrees && a.instance == b.instance && a.spinning == b.spinning;
+    };
+    for (const bool reveal : {false, true}) {
+        PoseExecutor executor(4);
+        std::vector<live::LiveUnitPose> full, poses;
+        expect(live::interpolate_visible_units(previous, latest, .375, visible, reveal, fading, full, &executor, {})
+               && full.size() == (reveal ? 516U : 515U) && executor.runs == 1,
+               "an empty request still interpolates the whole large roster");
+        std::vector<live::LiveUnitPose> expected;
+        for (const auto& unit : full) {
+            if (std::binary_search(requested.begin(), requested.end(), unit.entity)) expected.push_back(unit);
+        }
+        expect(live::interpolate_visible_units(previous, latest, .375, visible, reveal, fading, poses, &executor, requested)
+               && poses.size() == (reveal ? 5U : 4U)
+               && std::equal(poses.begin(), poses.end(), expected.begin(), expected.end(), same_pose),
+               "requested poses exactly match the ordered subset, including pitched craft and snapshot pointers");
+        expect(live::interpolate_visible_units(previous, latest, .375, visible, reveal, fading, poses, &executor, missing)
+               && poses.empty(), "absent, removed and hidden arrivals leave no stale poses, even under reveal");
+        expect(executor.runs == 1, "small and empty requested results stay inline despite the large roster");
+    }
+}
+
 void test_pose_worker_budget() {
     std::vector<tactical::TacticalInstance> before(512), after(512);
     for (std::size_t i = 0; i < before.size(); ++i) {
@@ -474,8 +609,8 @@ void test_pose_worker_budget() {
         std::vector<live::LiveUnitPose> poses;
         expect(live::interpolate_visible_units(previous, latest, .5, {}, true, {}, poses, &executor),
                "pose executor completed");
-        expect(executor.runs == 1 && executor.tasks == 512 && poses.size() == 512,
-               "each shown unit is exactly one disjoint pose task at every worker count");
+        expect(executor.runs == 1 && executor.tasks == 32 && poses.size() == 512,
+               "512 poses share 32 disjoint blocks at every worker count");
         for (std::size_t i = 0; i < poses.size(); ++i) {
             expect(poses[i].entity == after[i].entity_id && poses[i].instance == &latest.instances()[i]
                    && poses[i].position[0] == 5.0 && poses[i].yaw_degrees == 180.0 && poses[i].roll_degrees == 180.0,
@@ -503,7 +638,10 @@ int main() {
     test_stealth_visibility();
     test_script_view_lists();
     test_script_mesh_hide();
+    test_live_pose_lookup();
     test_pose_worker_budget();
+    test_pose_block_matching();
+    test_requested_poses();
     test_fading_entities();
     test_spinning();
     if (failures != 0) {

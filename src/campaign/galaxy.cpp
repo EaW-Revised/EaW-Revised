@@ -31,11 +31,13 @@ core::Result<GalaxyModel> build_campaign_galaxy(const data::galactic::GalacticDa
     if (initial_owner == 0 || first_free == 0 || count >= std::numeric_limits<sim::EntityId>::max() - first_free)
         return invalid(campaign, "invalid initial owner or allocator frontier");
     const auto* maximum = data.constant("MaximumFleetMovementDistance");
-    if (!maximum || !maximum->number)
-        return invalid(campaign, "missing or invalid MaximumFleetMovementDistance");
+    // #10518: an omitted constant keeps the code default of 1.
+    if (maximum && !maximum->number)
+        return invalid(campaign, "invalid MaximumFleetMovementDistance");
     GalaxyModel result;
     result.next_id = first_free;
-    result.maximum_movement_distance = *maximum->number;
+    result.maximum_movement_distance = maximum ? *maximum->number
+        : sim::math::Fixed::from_raw(sim::math::Fixed::scale);
     const auto warn = [&](std::string code, std::string message) {
         core::Diagnostic diagnostic;
         diagnostic.code = std::move(code);

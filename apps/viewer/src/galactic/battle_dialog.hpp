@@ -26,11 +26,12 @@ public:
         std::function<bool(std::uint64_t, viewer::galactic::BattleChoice)> choice);
     ~BattleDialog();
     void present(viewer::galactic::BattleDialogView view);
+    // #10366: a loaded game is a new timeline; forget the shown prompt and its press state, also for the same conflict id.
+    void restart();
     void service_layout();
     [[nodiscard]] bool visible() const;
     [[nodiscard]] bool blocks_world(godot::Vector2 point) const;
     // The local watch control reuses an authored join-button rectangle.
-    [[nodiscard]] std::optional<presentation::ui::PixelRect> watch_rect() const;
     [[nodiscard]] const viewer::galactic::BattleDialogView& view() const { return view_; }
     [[nodiscard]] std::string report_json() const;
     void scroll(std::size_t side, double value);
@@ -51,6 +52,8 @@ private:
     Style style_;
     std::function<bool(std::uint64_t, viewer::galactic::BattleChoice)> choice_;
     std::function<void(std::uint64_t, viewer::galactic::BattleChoice, bool)> refused_;
+    // #10375: the conflict whose prompt this seat dismissed with "Stay out" or "Watch battle".
+    std::uint64_t dismissed_conflict_{};
     viewer::galactic::BattleClickRefusal pressed_refusal_{}; // #8802: the reason of the last dead press of this prompt
     godot::Control* root_{};
     godot::Label* advisor_{};

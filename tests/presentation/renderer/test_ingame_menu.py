@@ -61,7 +61,7 @@ class InGameMenuContracts(unittest.TestCase):
         build = read("src/presentation/godot/ui/tactical_hud_build.cpp")
         self.assertIn("options_handler", build.split("state.options_button->setup_art", 1)[1].split("}\n", 1)[0])
 
-    def test_quit_game_frees_the_match_and_shows_the_main_menu(self):
+    def test_quit_game_leaves_the_match_through_the_host(self):
         host = read("apps/viewer/src/viewer_host_process.cpp")
         battle = host.split("void ViewerHost::process_battle_frame(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("map_mode_->leave_to_menu()", battle)
@@ -225,14 +225,15 @@ func _process(delta):
 
 @unittest.skipUnless(RUNTIME and GAME_ROOT, "requires the viewer GPU lane and installed game data")
 class InGameMenuGpu(unittest.TestCase):
-    def test_skirmish_escape_and_button_open_the_menu_and_quit_reaches_the_main_menu(self):
+    def test_skirmish_escape_and_button_open_the_menu_and_quit_shows_results_then_setup(self):
         # Start from the single-player menu, begin the battle, open the menu with the HUD's button, close
         # it with Escape, open it with Escape, walk Options and back, answer No and then Yes to Quit Game.
         # The battle stays paused behind the menu, so the gestures are on frames.
         gestures = (
             "f5:click:hud=begin", "f40:click:hud=options", "f60:key:ESCAPE", "f80:key:ESCAPE",
             "f100:click:hud=menu_options", "f120:click:hud=menu_back", "f140:click:hud=menu_quit",
-            "f160:click:hud=menu_no", "f180:click:hud=menu_quit", "f200:click:hud=menu_yes")
+            "f160:click:hud=menu_no", "f180:click:hud=menu_quit", "f200:click:hud=menu_yes",
+            "f480:click:hud=quit")  # the results screen's Exit
         with tempfile.TemporaryDirectory(prefix="ingame-menu-") as temporary:
             output = pathlib.Path(temporary).resolve()
             report = output / "battle.json"
@@ -246,9 +247,9 @@ class InGameMenuGpu(unittest.TestCase):
             self.assertEqual(log.count("EAWR in-game menu opened: paused true; by menu true"), 2, log[-6000:])
             self.assertEqual(log.count("EAWR in-game menu closed: resumed true; quit false"), 1, log[-6000:])
             self.assertEqual(log.count("EAWR in-game menu closed: resumed true; quit true"), 1, log[-6000:])
+            self.assertNotIn("EAWR front end returned to the main menu", log)
             self.assertLess(log.index("EAWR in-game menu closed: resumed true; quit true"),
-                            log.index("EAWR front end returned to the main menu"))
-            self.assertRegex(log, r"EAWR front end battle returned: main_menu; setup visible false")
+                            log.index("EAWR front end battle returned: skirmish_setup; setup visible true"))
             self.assertIn("EAWR front end quit", log)
             self.assertNotIn("EAWR front end test:", log)
             self.assertNotIn("its target is not on screen", log)

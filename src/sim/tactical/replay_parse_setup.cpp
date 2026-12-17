@@ -135,15 +135,15 @@ core::Result<void> parse_squadrons(
         for (std::uint32_t index = 0; index < header_reserved; ++index) {
             Squadron squadron;
             std::uint32_t members{};
-            std::uint32_t reserved{};
-            if (!reader.read_u64(squadron.container) || !reader.read_u32(members) || !reader.read_u32(reserved)
-                || members > reader.remaining() / 8U) {
+            std::uint32_t company{};
+            if (!reader.read_u64(squadron.container) || !reader.read_u32(members) || !reader.read_u32(company)
+                || (company == 1 && !reader.read_u64(squadron.company)) || members > reader.remaining() / 8U) {
                 return fail<Parsed>(diagnostic_codes::malformed,
                     "truncated squadron record at index " + std::to_string(index), logical_path);
             }
-            if (reserved != 0) {
+            if (company > 1 || (company == 1 && squadron.company == invalid_entity_id)) {
                 return fail<Parsed>(diagnostic_codes::version,
-                    "nonzero reserved squadron field at index " + std::to_string(index), logical_path);
+                    "unknown squadron company field at index " + std::to_string(index), logical_path);
             }
             squadron.members.resize(members);
             for (auto& member : squadron.members) {

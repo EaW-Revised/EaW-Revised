@@ -103,6 +103,14 @@ void indexed_nested_creation_preserves_first_matches() {
     fixture.inputs.runtime_types.push_back({18, false, false, {}});
     fixture.source(11).squadron_units = {"sHiP", "SHIP"};
     const auto old = cp::prepare_nested_creation(fixture.inputs);
+    const auto identity = eawr::units::galactic_content_identity(fixture.inputs.types);
+    fixture.inputs.types.rebuild_name_index();
+    auto copy = fixture.inputs.types;
+    expect(copy.find("sHiP") == &copy.types.front() && !copy.find(" SHIP")
+        && eawr::units::galactic_content_identity(copy) == identity,
+        "index keeps the first folded name, exact whitespace and copied table identity");
+    copy.types.erase(copy.types.begin());
+    expect(copy.find("ship") == &copy.types.back(), "a resized table falls back to the remaining alias");
     const auto indexed = cp::prepare_initial_nested_creation(fixture.inputs, nullptr, nullptr);
     expect(old && indexed && old.value() == indexed.value(), "indexed nested creation retains first matching type and binding");
     if (indexed) {
@@ -153,6 +161,11 @@ void reconciled_placement_contracts() {
     const auto missing = cp::stock_native_force_reconciliation_builder(inputs, {1, 1, 99999, {}})(view(), 100);
     expect(!missing && missing.error().code == std::string(gc::diagnostic_codes::invalid_setup),
         "unbound constructor content remains an error rather than an ordinary refusal");
+    auto listed = fixture.inputs; listed.creates_nothing = {99999};
+    const auto nothing = cp::stock_native_force_shadow_builder(
+        std::make_shared<const cp::StartingForceInputs>(listed), {1, 1, 99999, {}})(view(), 100);
+    expect(nothing && nothing.value().next_id == 100 && nothing.value().originals.empty() && nothing.value().fleets.empty(),
+        "CGS-09: an original type that is no creation input creates nothing");
     fixture.context.production.planets[0].ground_slots = 3;
     const auto base = cp::stock_native_force_reconciliation_builder(inputs, {1, 1, 13, {}})(view(), 100);
     expect(base && base.value() && base.value()->next_id == 100 && base.value()->starbase,
@@ -245,7 +258,30 @@ void duplicate_authored_starbases() {
     invalid.source(13).base_level = -1; expect(!invalid.place(13), "negative station level refuses");
     invalid.source(13).base_level = 0; expect(!invalid.place(13), "zero station level refuses");
     invalid.source(13).base_level = 6; expect(!invalid.place(13), "out-of-range station level refuses");
+    // #10319: the station chain is data. A planet whose own maximum is 7 keeps a level-7 starting base; level 8 still refuses.
+    Fixture seven;
+    seven.context.production.planets.front().maximum_space_level = 7;
+    seven.source(13).base_level = 7;
+    const auto kept_seven = seven.place(13);
+    expect(kept_seven && kept_seven.value().starbase == gc::ControlBase{1, 7}, "a level-7 base is kept on a planet whose station maximum is 7");
+    seven.source(13).base_level = 8;
+    expect(!seven.place(13), "a level-8 base is refused on a planet whose station maximum is 7");
+    // The stock floor stays: a planet with a lower maximum still takes level 5 and refuses level 6.
+    seven.context.production.planets.front().maximum_space_level = 3;
+    seven.source(13).base_level = 5; expect(bool(seven.place(13)), "the stock floor of 5 holds below the planet maximum");
+    seven.source(13).base_level = 6; expect(!seven.place(13), "level 6 refuses when the planet maximum is below the stock floor");
 }
+void transport_ship_has_an_empty_cargo_row() {
+    // #6819: a mod's single ship with the transport behaviour (a scout named like a squadron) needs the row a transport reads.
+    Fixture fixture;
+    auto plain = fixture.place(7);
+    expect(plain && plain.value().contents.empty(), "an ordinary starship has no cargo row");
+    fixture.source(7).behavior = {"DUMMY_STARSHIP", "TRANSPORT"};
+    auto placed = fixture.place(7);
+    expect(placed && placed.value().contents.size() == 1 && placed.value().contents.front().container == 101
+        && placed.value().contents.front().children.empty(), "a transport starship has one empty cargo row");
+}
+
 void starting_ships_take_open_orbit_slots() {
     // #9397: a starting ship is linked to orbit with no previous slot, so the retail chooser (WGM-153) tries slot 1,
     // then 2, then 0, skipping slots an equal-owner fleet at that planet holds; a full set falls back to 0.
@@ -360,6 +396,15 @@ void bases_structures_and_chains() {
         "recursive additional fleet cannot replace the primary ship fleet");
     chain.source(7).additional_creation_type = "Starbase";
     expect(!chain.place(13), "cyclic additional creation refuses without partial commit");
+    // CGS-09: a lone ground unit (no company carries it) creates nothing, and its additional creation still follows.
+    Fixture lone;
+    auto nothing = lone.place(8);
+    expect(nothing && !nothing.value().created && nothing.value().next_id == 100 && nothing.value().primary == 0
+        && nothing.value().fleets.empty() && nothing.value().originals.empty(), "a type with no creation class creates nothing");
+    lone.source(8).additional_creation_type = "Ship";
+    auto extra = lone.place(8);
+    expect(extra && extra.value().primary == 0 && extra.value().fleets.size() == 1,
+        "additional creation follows a primary with no creation class");
     Fixture unknown; unknown.inputs.runtime_types.erase(unknown.inputs.runtime_types.begin() + 1);
     expect(!unknown.place(10), "missing nested runtime predicate refuses");
     unknown.source(10).company_transport = "Absent";
@@ -946,7 +991,7 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
     services.home = [](const auto&) { return eawr::core::Result<void>::success(); };
     services.credit_cap = [](const auto&, const auto&) { return eawr::core::Result<Fixed>::success(f(100)); };
     services.assign_tech = [](const auto& tech, const auto&) { return eawr::core::Result<std::int64_t>::success(tech.requested_current); };
-    std::vector<std::string> reference, continuation_reference; std::string slot_reference;
+    std::vector<std::string> reference, continuation_reference; std::string slot_reference, shell_state;
     for (const auto workers : {1U, 2U, 4U, 8U}) {
         auto root = cp::CampaignRoot::create(planned.value(), services);
         if (!root) std::cerr << root.error().message << '\n';
@@ -1014,18 +1059,60 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
             const auto notes = root.value().load_notes();
             expect(std::count_if(notes.begin(), notes.end(), [](const auto& note) {
                 return note.code == "EAWR-LOAD-1032" && note.action == eawr::core::LoadAction::skipped_object;
-            }) == 2, "empty company and squadron each emit a skipped-object note");
+            }) == 1, "only the empty squadron emits a skipped-object note");
             const auto& nested = *setup.production->nested_creation;
-            for (const auto id : {10U, 11U}) {
-                const auto row = std::find_if(nested.types.begin(), nested.types.end(),
-                    [&](const auto& value) { return value.type == id; });
-                expect(row != nested.types.end() && row->role == gc::NestedCreationRole::other && row->members.empty(),
-                    "empty template is omitted before production validation");
-                const auto& offers = setup.production->planets.front().offers;
-                const auto offer = std::find_if(offers.begin(), offers.end(), [&](const auto& value) { return value.type == id; });
-                expect(offer != offers.end() && !offer->direct_build_allowed, "omitted template cannot be produced");
+            const auto company = std::find_if(nested.types.begin(), nested.types.end(),
+                [](const auto& value) { return value.type == 10; });
+            const auto squadron = std::find_if(nested.types.begin(), nested.types.end(),
+                [](const auto& value) { return value.type == 11; });
+            expect(company != nested.types.end() && company->role == gc::NestedCreationRole::company && company->members.empty(),
+                "CGS-31: a company without members keeps its transport template");
+            expect(squadron != nested.types.end() && squadron->role == gc::NestedCreationRole::other,
+                "empty squadron template is omitted before production validation");
+            const auto& offers = setup.production->planets.front().offers;
+            expect(offers[0].direct_build_allowed && !offers[1].direct_build_allowed, "only the empty squadron cannot be produced");
+            // CGS-31 at the campaign start: the transport lands, carries nothing and keeps the company as its original.
+            const auto& objects = setup.census->objects;
+            const auto carried = std::find_if(objects.begin(), objects.end(),
+                [](const auto& row) { return row.original_type == 10; });
+            expect(carried != objects.end() && carried->current_type == 9
+                && setup.control->planets.front().landed.size() == 1, "CGS-31: the start lands the empty company's transport");
+            if (carried != objects.end()) {
+                const auto& contents = setup.movement->contents;
+                const auto row = std::find_if(contents.begin(), contents.end(),
+                    [&](const auto& value) { return value.container == carried->id; });
+                expect(row != contents.end() && row->children.empty(), "CGS-31: the transport has an empty cargo row");
             }
             const eawr::platform::ThreadWorkerAdapter executor(workers);
+            // CGS-31: a save with the empty company on its planet loads and continues like the uninterrupted game.
+            {
+                auto game = cp::GameSession::create(setup); expect(bool(game), "a start with an empty company creates a game");
+                if (!game) return;
+                const auto ids = eawr::checkpoint::game_identities(setup);
+                const auto saved = eawr::checkpoint::save_game_checkpoint(game.value(), ids);
+                expect(bool(saved), "CGS-31: a game with an empty company saves"); if (!saved) return;
+                auto loaded = eawr::checkpoint::load_game_checkpoint(saved.value(), ids, {}, executor);
+                if (!loaded) std::cerr << loaded.error().message << '\n';
+                expect(bool(loaded), "CGS-31: a game with an empty company loads"); if (!loaded) return;
+                const auto a = game.value().step(executor), b = loaded.value().session.step(executor);
+                expect(a && b && a.value().state_hash.get() == b.value().state_hash.get(),
+                    "CGS-31: the loaded game continues like the uninterrupted one");
+            }
+            // CGS-31 spawned by script or a finished build: the same creation, equal on every worker count.
+            auto world = gc::GalacticSession::create(setup);
+            expect(bool(world), "a start with an empty company creates a session");
+            if (world) {
+                const gc::GalacticSession::NativeProductionRequest request{1, 1, 10, {}};
+                const auto frontier = world.value().next_entity_id();
+                auto placed = world.value().place_due_hero(request,
+                    cp::stock_native_force_builder(services.stock_starting_forces, request), executor);
+                expect(placed && placed.value().primary == frontier && world.value().next_entity_id() == frontier + 1,
+                    "CGS-31: a spawned empty company is one transport");
+                const auto state = world.value().canonical_state_bytes();
+                if (shell_state.empty()) shell_state.assign(state.begin(), state.end());
+                else expect(shell_state == std::string(state.begin(), state.end()),
+                    "CGS-31: spawned state is equal on 1/2/4/8 workers");
+            }
             auto stepped = root.value().game()->step(executor);
             expect(bool(stepped), "campaign with empty templates advances");
             if (stepped) {
@@ -1096,17 +1183,26 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
             expect(bool(game.stage_battle(conflict, content, cp::ScriptRequirement::none)), "the battle stages");
             (void)game.step(serial);
             expect(bool(game.submit({{2, {1}, 1}, reinforce(1, false)})) && bool(game.submit({{2, {1}, 2}, reinforce(2, true)}))
-                && bool(game.submit({{2, {1}, 3}, reinforce(3, true)})), "the script's reinforcements submit");
+                && bool(game.submit({{2, {1}, 3}, reinforce(3, true)})) && bool(game.submit({{2, {1}, 4}, reinforce(4, true)})),
+                "the script's reinforcements submit");
+            const auto block = [](std::uint64_t slot) {
+                return tactical::script_creation_namespace | (slot << tactical::script_reference_member_bits);
+            };
+            // The script polls the first three; the fourth, whose block it dropped, waits until the battle ends.
+            expect(bool(game.submit({{2, {1}, 5}, layer({{0, 1, 1}, {block(1), block(2), block(3)}, tactical::ScriptPollCreationsPayload{}})})),
+                "the script's poll submits");
             while (game.completed_tick() < 4) (void)game.step(serial);
-            expect(game.battle() != nullptr && ships_at(conflict.planet) == before + 3,
+            expect(game.battle() != nullptr && ships_at(conflict.planet) == before + 4,
                 "TL-20: every reinforcement is a galactic ship at the battle's planet while the battle runs");
             std::optional<eawr::sim::EntityId> doomed; // the third reinforcement's unit
-            const auto third = tactical::script_creation_namespace | (std::uint64_t{3} << tactical::script_reference_member_bits);
+            const auto third = block(3);
+            if (game.battle()) expect(game.battle()->waiting_creation_owner(block(4)) == 1 && !game.battle()->waiting_creation_owner(third),
+                "TL-20: only the reinforcement no script polls still waits");
             if (game.battle()) for (const auto& [identity, unit] : game.battle()->script_references())
                 if (identity >= third && identity < third + tactical::script_reference_member_limit) doomed = unit;
             expect(doomed.has_value(), "the third reinforcement stands in the battle"); if (!doomed) return;
-            expect(bool(game.submit({{5, {1}, 4}, layer({{0, 1, 1}, {*doomed}, tactical::DamagePayload{f(1000)}})}))
-                && bool(game.submit({{8, {1}, 5}, layer({{0, 1, 1}, {theirs->members.front().id}, tactical::DamagePayload{f(1000)}})})),
+            expect(bool(game.submit({{5, {1}, 6}, layer({{0, 1, 1}, {*doomed}, tactical::DamagePayload{f(1000)}})}))
+                && bool(game.submit({{8, {1}, 7}, layer({{0, 1, 1}, {theirs->members.front().id}, tactical::DamagePayload{f(1000)}})})),
                 "the shots submit");
             std::optional<cp::BattleResult> result;
             bool warned = false;
@@ -1117,8 +1213,8 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
                 for (const auto& line : tick.value().diagnostics) warned = warned || line.code == "EAWR-RETURN-0001";
             }
             expect(result && result->winner == 1, "the reinforced battle returns a win for the invader");
-            expect(ships_at(conflict.planet) == before + 1 && !warned,
-                "TL-20: after the battle only the standing kept reinforcement is a galactic ship; the temporary and the fallen ones are gone");
+            expect(ships_at(conflict.planet) == before + 2 && !warned,
+                "TL-20: after the battle the kept reinforcements that stand or never arrived are galactic ships; the temporary and the fallen ones are gone");
             continue;
         }
         if (due_heroes) {
@@ -1423,6 +1519,7 @@ int case_galactic_starting_forces_tests() {
     indexed_nested_creation_preserves_first_matches();
     reconciled_placement_contracts();
     duplicate_authored_starbases();
+    transport_ship_has_an_empty_cargo_row();
     starting_ships_take_open_orbit_slots();
     level_one_starbase_clears_space_structures();
     excess_special_structures();

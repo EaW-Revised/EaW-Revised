@@ -312,7 +312,8 @@ TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const S
             core::load_profile::Scope fog_scope(core::load_profile::Phase::fog);
             // Tick zero marks every revealer's circle; there is no service before the first
             // step. The inline executor runs the same partitions a step does.
-            const auto field = SensorField::build(source.players, source.units, sensors, {}, command_ledger.reveal_multipliers).value();
+            const auto field = SensorField::build(source.players, source.units, sensors, {}, command_ledger.reveal_multipliers,
+                squadrons).value();
             fog.emplace(*fog_rules, source.players);
             static_cast<void>(fog->advance(0, false, revealers(field, source.units), InlineExecutor{}));
             if (tracks_player_reveal()) last_fog_multipliers=fog_multipliers(command_ledger);
@@ -442,9 +443,11 @@ LiveUnit TacticalSession::Impl::new_unit(const UnitState& unit, const std::uint6
             if (!ability_profile.dispatch_defaults_to_members) {
                 for (std::size_t i = 0; i < ability_profile.abilities.size(); ++i) {
                     const auto& ability = ability_profile.abilities[i];
-                    if (!ability.active_by_default || ability.kind != AbilityKind::interdict) continue;
+                    // WSD-13: a default-on SELF_DESTRUCT counts down from creation (a mod's death leftovers).
+                    if (!ability.active_by_default
+                        || (ability.kind != AbilityKind::interdict && ability.kind != AbilityKind::self_destruct)) continue;
                     const auto switched = activate_ability(ability, live.abilities->slots[i], ability_gate(live, frame), frame);
-                    if (switched.changed) {
+                    if (switched.changed && ability.kind == AbilityKind::interdict) {
                         // A newborn has no move to halt: clearing the order is the same stop that the team path
                         // below reaches through plan_order (FS-51/52).
                         live.state.order = {};
@@ -597,6 +600,7 @@ core::Result<TacticalSession> TacticalSession::from_replay(const TacticalReplay&
             return core::Result<TacticalSession>::failure(submitted.error());
         }
     }
+    for (const auto& key : replay.paused_frame) session.mark_paused_frame(key);
     for (const auto& record : replay.object_turns) {
         if (const auto submitted = session.submit_object_turn(record); !submitted)
             return core::Result<TacticalSession>::failure(submitted.error());
@@ -677,6 +681,7 @@ core::Result<TacticalSession> TacticalSession::from_replay(const TacticalReplay&
     if (!result) return result;
     for (const auto& command : replay.commands)
         if (auto submitted = result.value().submit(command); !submitted) return core::Result<TacticalSession>::failure(submitted.error());
+    for (const auto& key : replay.paused_frame) result.value().mark_paused_frame(key);
     for (const auto& record : replay.object_turns) {
         if (record.tick >= replay.final_tick_count) {
             return core::Result<TacticalSession>::failure(detail::diagnostic(diagnostic_codes::malformed,

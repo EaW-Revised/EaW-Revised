@@ -507,7 +507,29 @@ void interdict_default_parameter() {
         "FS-51: effective default binds content identity");
 }
 
-// FS-51: only INTERDICT and REPLENISH_WINGMEN read the default; another kind says so at load and stays unaffected.
+// WSD-13: a space SELF_DESTRUCT reads the default too (a mod's death leftovers count down from creation).
+void self_destruct_default_parameter() {
+    for (const auto authored : {"", "<Active_By_Default>Yes</Active_By_Default>"}) {
+        TempTree tree;
+        auto xml = with_second_frigate(layer_xml("15", "0.8"));
+        const auto ship = xml.find("<SpaceUnit Name=\"Test_Frigate\">");
+        const auto begin = xml.find("<Unit_Abilities_Data", ship);
+        const auto end = xml.find("</Unit_Abilities_Data>", begin);
+        xml.replace(begin, end + std::string_view("</Unit_Abilities_Data>").size() - begin,
+            std::string("<Unit_Abilities_Data SubObjectList=\"Yes\"><Unit_Ability><Type>SELF_DESTRUCT</Type>")
+            + "<Expiration_Seconds>1</Expiration_Seconds><Spawned_Object_Type>Proj_Test_Turbo</Spawned_Object_Type>"
+            + authored + "</Unit_Ability></Unit_Abilities_Data>");
+        write_fixture(tree.root, xml);
+        const auto tables = load_layers({tree.root});
+        expect(tables.has_value(), "WSD-13: the default-on self destruct fixture loads");
+        if (!tables) continue;
+        const auto bound = eawr::units::ability_table(*tables, {}, nullptr, true, eawr::units::ContentErrors::skip_object);
+        const auto* ability = bound ? ability_of(bound.value(), "Test_Frigate", t::AbilityKind::self_destruct) : nullptr;
+        expect(ability && ability->active_by_default == (*authored != '\0'), "WSD-13: the authored default reaches the simulation");
+    }
+}
+
+// FS-51: only kinds with a creation-time activation read the default; another kind says so at load and stays unaffected.
 void active_by_default_other_kind_note() {
     std::vector<std::array<std::uint8_t, 32>> identities;
     for (const auto authored : {"", "<Active_By_Default>Yes</Active_By_Default>"}) {
@@ -526,7 +548,7 @@ void active_by_default_other_kind_note() {
         identities.push_back(eawr::units::content_identity(*tables));
         const bool noted = std::any_of(tables->notes.begin(), tables->notes.end(), [](const auto& row) {
             return row.owner == "Test_Frigate" && row.field == "Active_By_Default"
-                && row.reason.find("applied only to INTERDICT and REPLENISH_WINGMEN") != std::string::npos;
+                && row.reason.find("Active_By_Default is applied only to") != std::string::npos;
         });
         expect(noted == (*authored != '\0'), "FS-51: an authored default on another kind raises a load note");
         const auto bound = eawr::units::ability_table(*tables, {}, nullptr, true, eawr::units::ContentErrors::skip_object);
@@ -1641,6 +1663,34 @@ void unit_type_policy_abilities() {
 
 } // namespace
 
+// WRB-01: the element name does not decide who carries a Redirect_Blaster handler. A GenericHeroUnit with a space body
+// keeps it; the same type without a model (a carried hero) has none.
+void redirect_carriers() {
+    for (const bool body : {true, false}) {
+        TempTree tree;
+        auto xml = with_second_frigate(layer_xml("15", "0.8"));
+        const auto first = xml.find("<SpaceUnit Name=\"Test_Frigate\">");
+        xml.replace(xml.find("</SpaceUnit>", first), std::string_view("</SpaceUnit>").size(), "</GenericHeroUnit>");
+        xml.replace(first, std::string_view("<SpaceUnit").size(), "<GenericHeroUnit");
+        expect(replace_once(xml, "<Lua_Script>ObjectScript_Test</Lua_Script>",
+            "<Abilities SubObjectList=\"Yes\"><Redirect_Blaster_Ability Name=\"Test_Shield\">"
+            "<Activation_Style>Take_Damage</Activation_Style><Initially_Enabled>No</Initially_Enabled>"
+            "</Redirect_Blaster_Ability></Abilities><Lua_Script>ObjectScript_Test</Lua_Script>"),
+            "WRB-01: the fixture authors a redirect handler on a GenericHeroUnit");
+        if (!body) expect(replace_once(xml, "TARGETING,REVEAL , HIDE_WHEN_FOGGED, SIMPLE_SPACE_LOCOMOTOR",
+            "TARGETING,REVEAL , HIDE_WHEN_FOGGED"), "WRB-01: the carried hero has no space locomotor");
+        write_fixture(tree.root, xml);
+        const auto tables = load_layers({tree.root});
+        if (!tables) continue;
+        const auto* unit = tables->find("Test_Frigate");
+        const auto handlers = unit == nullptr ? 0 : std::count_if(unit->special_abilities.begin(), unit->special_abilities.end(),
+            [](const auto& special) { return special.kind == t::SpecialAbilityKind::redirect_blaster; });
+        expect(unit && unit->xml_type == "GenericHeroUnit" && handlers == (body ? 1 : 0),
+            body ? "WRB-01: a GenericHeroUnit ship loads its redirect handler"
+                 : "WRB-01: a carried hero loads no redirect handler");
+    }
+}
+
 void ability_limits() {
     unit_type_policy_combat();
     unit_type_policy_geometry();
@@ -1649,6 +1699,7 @@ void ability_limits() {
     area_decal_distance_is_authored();
     container_replenishment_loading();
     rocket_hero_loading();
+    redirect_carriers();
     // WHE-61: unknown and omitted references retain the ability and its sibling in both modes.
     for (const auto kind : {"HARMONIC_BOMB", "WEAKEN_ENEMY", "SELF_DESTRUCT", "FOW_REVEAL_PING"}) {
         for (const bool omitted : {false, true}) {
@@ -1693,6 +1744,58 @@ void ability_limits() {
             for (auto& unit : changed.units) if (unit.id == "Test_Frigate")
                 unit.abilities.front().spawned_object = "Another_Missing_Object";
             expect(before != eawr::units::content_identity(changed), "WHE-61: distinct missing references change identity");
+        }
+    }
+    // WFP-02 (#10210): a ping naming a type of a game-object class (not Projectile) creates that object; it is no projectile.
+    {
+        TempTree tree;
+        auto xml = with_second_frigate(layer_xml("15", "0.8"));
+        const auto ship = xml.find("<SpaceUnit Name=\"Test_Frigate\">");
+        const auto begin = xml.find("<Unit_Abilities_Data", ship);
+        const auto end = xml.find("</Unit_Abilities_Data>", begin);
+        xml.replace(begin, end + std::string_view("</Unit_Abilities_Data>").size() - begin,
+            "<Unit_Abilities_Data SubObjectList=\"Yes\"><Unit_Ability><Type>FOW_REVEAL_PING</Type>"
+            "<Spawned_Object_Type>Test_Frigate_Two</Spawned_Object_Type><Recharge_Seconds>20</Recharge_Seconds>"
+            "</Unit_Ability></Unit_Abilities_Data>");
+        write_fixture(tree.root, xml);
+        const auto tables = load_layers({tree.root});
+        if (tables) {
+            const auto* unit = tables->find("Test_Frigate");
+            expect(unit && !unit->abilities.empty() && unit->abilities.front().spawned_game_object
+                && unit->abilities.front().spawned_projectile_index == eawr::units::no_index,
+                "WFP-02: a non-projectile Spawned_Object_Type is a game object, not a projectile");
+            const auto result = eawr::units::ability_table(*tables, {}, nullptr, true, eawr::units::ContentErrors::strict, nullptr);
+            expect(static_cast<bool>(result), "WFP-02: the game-object ping binds");
+            if (result) {
+                const auto* ability = ability_of(result.value(), "Test_Frigate", t::AbilityKind::fow_reveal_ping);
+                expect(ability && !ability->spawned && !ability->unresolved_spawn
+                    && ability->spawned_object_type == eawr::assets::object_type_crc("Test_Frigate_Two"),
+                    "WFP-02: the profile names the object type to create");
+            }
+        }
+    }
+    // WSD-14: a SELF_DESTRUCT naming a unit creates that object; it is no blast projectile.
+    {
+        TempTree tree;
+        auto xml = with_second_frigate(layer_xml("15", "0.8"));
+        const auto ship = xml.find("<SpaceUnit Name=\"Test_Frigate\">");
+        const auto begin = xml.find("<Unit_Abilities_Data", ship);
+        const auto end = xml.find("</Unit_Abilities_Data>", begin);
+        xml.replace(begin, end + std::string_view("</Unit_Abilities_Data>").size() - begin,
+            "<Unit_Abilities_Data SubObjectList=\"Yes\"><Unit_Ability><Type>SELF_DESTRUCT</Type>"
+            "<Spawned_Object_Type>Test_Frigate_Two</Spawned_Object_Type><Expiration_Seconds>0.01</Expiration_Seconds>"
+            "</Unit_Ability></Unit_Abilities_Data>");
+        write_fixture(tree.root, xml);
+        const auto tables = load_layers({tree.root});
+        if (tables) {
+            const auto result = eawr::units::ability_table(*tables, {}, nullptr, true, eawr::units::ContentErrors::strict, nullptr);
+            expect(static_cast<bool>(result), "WSD-14: the self destruct naming a unit binds strictly");
+            if (result) {
+                const auto* ability = ability_of(result.value(), "Test_Frigate", t::AbilityKind::self_destruct);
+                expect(ability && !ability->spawned && !ability->unresolved_spawn && ability->expiration_frames == 1
+                    && ability->spawned_object_type == eawr::assets::object_type_crc("Test_Frigate_Two"),
+                    "WSD-14: the profile names the object type to create");
+            }
         }
     }
     // WHE-58: XML values above the former ceiling remain authored distances.
@@ -1803,6 +1906,7 @@ void ability_limits() {
     self_destruct_stop_parameter();
     interdict_default_parameter();
     active_by_default_other_kind_note();
+    self_destruct_default_parameter();
     zero_speed_multiplier_loads();
     large_speed_multiplier_loads();
     concentrate_fire_large_damage_loads();

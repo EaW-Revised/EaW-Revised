@@ -101,7 +101,7 @@ Severity: H = could change M2/M3 behaviour; M = doc or code needs a check; L = w
 | N-18 | Retail reads modded perceptual equations and evaluator scripts **only from MEG archives** ("AI Guide", "Perceptual Equations", "Lua and XML: Evaluator Scripts"). | AI-51 keeps this pending. The remake VFS needs a mod-loading *policy* decision: whether loose-file AI XML/Lua is accepted, which would deviate from retail. Owner: the mod-support / VFS docs. | not checked |
 | N-19 | `ShouldDisplayPredictionPaths` draws each space unit's predicted track as a line ("GameConstants AI Settings"). | A mod-switched, player-visible path line for selected ships, not a debug overlay: applied by PL-01..PL-08 (docs/behaviour/space-path-lines.md). | checked |
 | N-20 | Land tactical tokens: `IsBombingRunAvailable`, `IsValidBombingTarget`, `IsOrbitalBombardmentAvailable`, `GarrisonSlotsAvailable`, `LandedForceUnnormalized`, `AdditionalPopulationCapacity`, `IsLandControlGame`, `IsInsideFriendlyShield`/`EnemyShield`, `IsCashPoint`/`CashPointValue`, `IsSetupPhase`, the reinforcement-point application flags ("Perceptual Tokens Reference", Tactical; "Goals"). | Land milestone. List them in the land AI inventory when it exists. | not checked |
-| N-21 | Tactical tokens that the stock space closure does not use, and that the remake does not implement: `Energy`, `HasTakenDamage` (`Parameter_Time`), `IsRetreating`, `Enemy/FriendlyUnitConcentration(NBTD/Unnormalized)`, `ForceNBTP`, `NearbyOpenBuildPadCount`, `EnemyUnitsBitfield`/`FriendlyUnitsBitfield`, `DistanceToNearestEnemy` on players. | Mod support (later). Any of them, if used by a modded space equation, fails evaluation (0 with EAWR-SCRIPT-0216 per PE-30). Document that behaviour as the deliberate policy. | not checked |
+| N-21 | Tactical tokens that the stock space closure does not use, and that the remake does not implement: `Energy`, `HasTakenDamage` (`Parameter_Time`), `Enemy/FriendlyUnitConcentration(NBTD/Unnormalized)`, `ForceNBTP`, `NearbyOpenBuildPadCount`, `EnemyUnitsBitfield`/`FriendlyUnitsBitfield`, `DistanceToNearestEnemy` on players. | Mod support (later). Any of them, if used by a modded space equation, fails evaluation (0 with EAWR-SCRIPT-0216 per PE-30). Document that behaviour as the deliberate policy. | not checked |
 
 ## Perceptual tokens: wiki vs `src/script/foc`
 
@@ -174,7 +174,7 @@ by stock space AI as far as our docs show.
 | `HasBuiltObject` | I | yes | ignores `Parameter_Type` (C-09) |
 | `TimeLastSeen`, `TimeLastSeenUnnormalized` | S | yes | 0 for the AI (PE-25) |
 | `IsEnemyStartLocation`, `IsFriendlyStartLocation` | S | yes | 0 (C-10) |
-| `Energy`, `HasTakenDamage`, `IsRetreating`, `EnemyUnitConcentration*`, `FriendlyUnitConcentration*`, `NearbyOpenBuildPadCount`, `FriendlyUnitsBitfield`, `EnemyUnitsBitfield`, `IsSetupPhase` | N | – | N-21 |
+| `Energy`, `HasTakenDamage`, `EnemyUnitConcentration*`, `FriendlyUnitConcentration*`, `NearbyOpenBuildPadCount`, `FriendlyUnitsBitfield`, `EnemyUnitsBitfield`, `IsSetupPhase` | N | – | N-21 |
 | `IsBombingRunAvailable`, `IsValidBombingTarget`, `IsOrbitalBombardmentAvailable`, `GarrisonSlotsAvailable`, `LandedForceUnnormalized`, `AdditionalPopulationCapacity`, `IsLandControlGame`, `IsInsideFriendlyShield`, `IsInsideEnemyShield`, `IsCashPoint`, `CashPointValue` | N | – | land (N-20) |
 
 ### Planet, galactic player and unnormalised internals (all N, M3)

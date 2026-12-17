@@ -111,11 +111,17 @@ const LandMovingMember* find_member(const LandSession& land, const EntityId obje
     return found != members.end() && found->object == object ? &*found : nullptr;
 }
 
-// A host that is not a member of a moving squad (a structure) always stands still. A transport must be stopped or deployed
-// before its occupants leave (G-07).
-bool host_stationary(const LandSession& land, const EntityId host) {
-    const auto* member = find_member(land, host);
-    return member == nullptr || member->state == LandWalkState::stopped || member->state == LandWalkState::deployed;
+bool host_stationary(const LandSession& land, const LandGarrisonEntry& entry, const Pose& pose) {
+    const auto* member = find_member(land, entry.host);
+    if (!member) return true;
+    // LC-41: the movement body is stopped at the landing spot throughout flight and descent.
+    const auto motion = land.ability_motion.find(entry.host);
+    if (motion != land.ability_motion.end() && motion->second.jump_phase >= 2) return false;
+    if (member->state == LandWalkState::stopped || member->state == LandWalkState::deployed) return true;
+    // G-07: Walk_Transition can wait for stop animation gates after braking ends. Check the last
+    // resident pose too, since the host can still turn at zero speed.
+    return member->profile.walk_transition && member->state == LandWalkState::stopping && member->speed == Fixed{}
+        && pose.position == entry.host_position && pose.turns == entry.host_facing;
 }
 
 bool walk_finished(const LandSession& land, const LandMovingSquad& squad) {
@@ -267,7 +273,7 @@ void land_garrison_restore_occupants(LandSession& land, std::vector<LiveUnit>& r
 }
 
 std::vector<EntityId> admit_land_garrison(LandSession& land, std::vector<LiveUnit>& live, const PlayerId issuer,
-    const PlayerCommand& command, const LandGarrisonPayload& payload, const std::uint64_t tick) {
+    const PlayerCommand& command, const LandGarrisonPayload& payload, const std::uint64_t tick, bool& refused_spawn) {
     std::vector<EntityId> accepted;
     const auto* host = land_live_unit(live, payload.host);
     const auto* host_data = host != nullptr ? land_garrison_data(land, host->state.type_id) : nullptr;
@@ -278,6 +284,12 @@ std::vector<EntityId> admit_land_garrison(LandSession& land, std::vector<LiveUni
     const auto host_type = host->state.type_id;
     for (const auto id : command.units) {
         const auto* unit = land_live_unit(live, id);
+        // The hidden-occupant checkpoint omits script references. Keep console creations
+        // on the map and leave their current orders alone, even in a mixed selection.
+        if (unit && unit->state.owner == issuer && unit->script_view && is_land_console_spawn(unit->script_view->identity)) {
+            refused_spawn = true;
+            continue;
+        }
         const auto* data = unit != nullptr ? land_garrison_data(land, unit->state.type_id) : nullptr;
         const auto squads = land.movement.squads();
         const auto squad = std::find_if(squads.begin(), squads.end(),
@@ -343,9 +355,9 @@ Decision evaluate_entry(const CombatTable& table, const LandSession& land, const
     const auto* host = land_live_unit(live, entry.host);
     if (entry.phase == LandGarrisonPhase::waiting_exit) {
         // A dead host is resolved by the death-phase release, not here.
-        if (data == nullptr || host == nullptr || !host_stationary(land, entry.host)) return decision;
+        if (data == nullptr || host == nullptr) return decision;
         const auto pose = state_pose(host->state);
-        if (!pose) return decision;
+        if (!pose || !host_stationary(land, entry, *pose)) return decision;
         const auto plan = exit_plan(*data, *pose, entry.bone, host_extent(table, entry.host_type));
         if (!plan) return decision;
         // LG-EXITSPOT: the exit spot is legal when the land placement query accepts it as it stands.
@@ -368,7 +380,13 @@ Decision evaluate_entry(const CombatTable& table, const LandSession& land, const
         return decision;
     }
     if (entry.phase == LandGarrisonPhase::fading) return decision;
-    const auto pose = state_pose(host->state);
+    auto pose = state_pose(host->state);
+    // G-04: movement published the landing body. Poll the member's last flight position before the next jump step.
+    const auto motion = land.ability_motion.find(entry.host);
+    if (pose && motion != land.ability_motion.end() && motion->second.jump_phase == 2) {
+        const auto& position = motion->second.jump_position;
+        pose->position = {position.x, position.y};
+    }
     const auto target = pose ? entrance_point(*data, *pose, entry.bone) : std::nullopt;
     Vec2 delta;
     Fixed distance;
@@ -407,7 +425,14 @@ bool enter_host(LandSession& land, std::vector<LiveUnit>& live, LandGarrisonEntr
     const auto index = static_cast<std::size_t>(squad - squads.begin());
     std::vector<EntityId> ids{entry.entrant};
     for (const auto& member : land.movement.members()) if (member.squad == index) ids.push_back(member.object);
-    for (const auto id : ids) if (land_live_unit(live, id) == nullptr) return false;
+    // Check the final membership before stopping or detaching anything, including after a restore.
+    for (const auto id : ids) {
+        const auto* unit = land_live_unit(live, id);
+        if (!unit || (unit->script_view && is_land_console_spawn(unit->script_view->identity))) return false;
+        // G-05: a resident needs its host in the live roster. It may have boarded earlier in this commit.
+        if (!unit->state.contained.empty() && std::any_of(land.garrison_entries.begin(), land.garrison_entries.end(),
+                [id](const auto& row) { return row.second.host == id && resident(row.second); })) return false;
+    }
     stop_squad(land, live, entry.entrant, tick);
     auto detached = land.movement.detach_squad(entry.entrant);
     if (!detached) return false;
@@ -444,6 +469,7 @@ bool enter_host(LandSession& land, std::vector<LiveUnit>& live, LandGarrisonEntr
     purged.push_back(entry.entrant);
     entry.detached = std::move(detached);
     entry.phase = LandGarrisonPhase::inside;
+    for (const auto& unit : entry.hidden) land.change_resident(unit.state, true);
     return true;
 }
 
@@ -463,6 +489,7 @@ bool leave_host(LandSession& land, std::vector<LiveUnit>& live, LandGarrisonEntr
     const auto& terrain = land.occupancy.terrain();
     const auto squads = land.movement.squads();
     for (auto& unit : entry.hidden) {
+        land.change_resident(unit.state, false);
         Vec2 position;
         Fixed facing;
         if (const auto* member = find_member(land, unit.state.entity_id)) {
@@ -501,7 +528,8 @@ namespace eawr::sim::tactical {
 // partitioned phase on the retained session (immutable inputs, disjoint decision slots); the commit is serial in ascending
 // entrant id, which also decides a race for the last slot deterministically. Entries are sparse (only squads under a
 // garrison order), so the serial commit is not a per-entity loop.
-core::Result<void> TacticalSession::Impl::land_garrison_service(std::vector<LiveUnit>& live, const PartitionExecutor& executor) {
+core::Result<void> TacticalSession::Impl::land_garrison_service(std::vector<LiveUnit>& live, const PartitionExecutor& executor,
+    std::vector<EntityId>& unloaded) {
     using namespace session_detail;
     auto& state = *land;
     if (state.garrison_entries.empty()) return core::Result<void>::success();
@@ -546,6 +574,7 @@ core::Result<void> TacticalSession::Impl::land_garrison_service(std::vector<Live
                 }
                 if (leave_host(state, live, entry, spot)) {
                     taken.bodies.push_back({spot, entry.request.radius});
+                    unloaded.push_back(entry.entrant);
                     state.garrison_entries.erase(found);
                 }
             }
@@ -575,6 +604,16 @@ core::Result<void> TacticalSession::Impl::land_garrison_service(std::vector<Live
         }
     }
     if (!purged.empty()) {
+        // G-04: without profiles or projectiles combat can skip its missing-host cleanup.
+        // Both ID orders read the host before it boarded, so cancel pending arrivals after all commits.
+        if (combat.profiles.empty() && projectiles.empty()) {
+            std::erase_if(state.garrison_entries, [&](const auto& row) {
+                const auto& entry = row.second;
+                if (resident(entry) || std::find(purged.begin(), purged.end(), entry.host) == purged.end()) return false;
+                stop_squad(state, live, entry.entrant, tick);
+                return true;
+            });
+        }
         // The movement step preserves occupations it does not own as scenery: free the bodies that left.
         std::vector<LandOccupation> keep;
         for (const auto& occupation : state.occupancy.occupations())
@@ -587,20 +626,52 @@ core::Result<void> TacticalSession::Impl::land_garrison_service(std::vector<Live
 // G-09, FS-50, FD-80, FSC-88: the death commit of the tick: a destroyed walking host or structure releases its occupants where it stood; a destroyed hovering host
 // takes them with it. The shared destruction journal has already accounted for the carried members of a hovering host and
 // skipped the others (Tick::destruction_event consults LandSession::garrison_hiding).
-core::Result<void> session_detail::Tick::land_garrison_deaths(std::vector<LiveUnit>& live) {
+core::Result<void> session_detail::Tick::land_garrison_deaths(std::vector<LiveUnit>& live,
+    std::vector<EntityId>& unloaded, const LandPadRemovals* removals) {
     auto& state = *impl_->land;
-    LandSpawnFilter taken; // spots given out in this death commit
     std::vector<EntityId> ids;
-    for (const auto& pair : state.garrison_entries)
-        if (resident(pair.second) && land_live_unit(live, pair.second.host) == nullptr) ids.push_back(pair.first);
+    for (const auto& [id, entry] : state.garrison_entries) {
+        if (removals) {
+            // G-04 cancels any approach to a removed static root. Only WBP-32 destruction of
+            // the linked structure itself warrants LC-100 release, never replacement or unlink.
+            if (!std::binary_search(removals->roots.begin(), removals->roots.end(), entry.host)) continue;
+            if (resident(entry) && (entry.destroy_with_host || !removals->sold_children.contains(entry.host))) continue;
+            ids.push_back(id);
+        } else if (land_live_unit(live, entry.host) == nullptr || (!resident(entry) && !state.requests.contains(id))) {
+            ids.push_back(id);
+        }
+    }
+    if (ids.empty()) return core::Result<void>::success();
+    // Neither G-07 exits nor combat releases are in this tick's movement occupancy.
+    // leave_host saved the actual spot in the request, lost with the last member.
+    LandSpawnFilter taken;
+    for (const auto id : unloaded) {
+        const auto request = state.requests.find(id);
+        if (request != state.requests.end())
+            taken.bodies.push_back({request->second.start, request->second.radius});
+    }
     for (const auto id : ids) {
         const auto found = state.garrison_entries.find(id);
         auto& entry = found->second;
+        // G-04: a removal can invalidate a walk or fade after the entrant poll. Cancel before
+        // checkpoint publication. A squad lost with its last member already lost its request.
+        if (!resident(entry)) {
+            if (state.requests.contains(id)) stop_squad(state, live, id, tick);
+            state.garrison_entries.erase(found);
+            continue;
+        }
         const auto* data = land_garrison_data(state, entry.host_type);
         bool released = false;
         if (!entry.destroy_with_host && data != nullptr) {
+            auto pose = saved_pose(entry);
+            // G-09: combat saw the flying member after the resident poll recorded its landing body.
+            const auto motion = state.ability_motion.find(entry.host);
+            if (motion != state.ability_motion.end() && motion->second.jump_phase == 2) {
+                const auto& position = motion->second.jump_position;
+                pose.position = {position.x, position.y};
+            }
             // U-G6-11 (unverified): the occupants are placed at the nearest legal spot to the normal exit point.
-            const auto plan = exit_plan(*data, saved_pose(entry), entry.bone, host_extent(impl_->combat, entry.host_type));
+            const auto plan = exit_plan(*data, pose, entry.bone, host_extent(impl_->combat, entry.host_type));
             if (plan) {
                 LandPlacementQuery query;
                 query.mask = entry.request.mask; query.from = plan->start; query.desired = plan->destination;
@@ -609,16 +680,21 @@ core::Result<void> session_detail::Tick::land_garrison_deaths(std::vector<LiveUn
                 const auto placement = land_find_open_position(state.occupancy, query);
                 if (placement.status != LandPlacementStatus::none && leave_host(state, live, entry, placement.position)) {
                     taken.bodies.push_back({placement.position, entry.request.radius});
+                    if (!removals) unloaded.push_back(id);
                     released = true;
                 }
             }
         }
         if (!released) {
+            state.lose_direct_wrapper(entry.entrant, impl_->completed_tick);
             // A hovering host, or no legal spot at all (LG-DEADEXIT): the occupants are lost with the host. Carried members of a
             // hovering host were accounted by the destruction journal; the others and the squad roots are accounted here.
             for (const auto& unit : entry.hidden) {
+                state.change_resident(unit.state, false);
                 track_victory_change(&unit.state, nullptr, true);
                 const bool root = unit.state.entity_id == entry.entrant;
+                // The ledger sweep already retained these hidden members before the sale release.
+                if (removals && !root) impl_->shares.erase(unit.state.entity_id);
                 if (!entry.destroy_with_host && !root)
                     pending_losses_.push_back({unit.state.owner, unit.state.type_id, PlayerId{}, 1, tick});
                 if (root || !entry.destroy_with_host)

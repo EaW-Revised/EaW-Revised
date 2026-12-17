@@ -72,6 +72,7 @@ void MapMode::State::write_attached_owner(std::ostream& output, const std::size_
             << ", \"detaches\": " << life.detaches()
             << ", \"drains_released\": " << life.drains_released()
             << ", \"drains_cut_short\": " << life.drains_cut_short()
+            << ", \"drains_reset\": " << life.drains_reset()
             << ", \"peak_live_instances\": " << owner->peak_live_instances()
             << ", \"released\": " << (owner->released() ? "true" : "false")
             << ", \"events\": [";
@@ -86,6 +87,7 @@ void MapMode::State::write_attached_owner(std::ostream& output, const std::size_
             if (entry.detached) output << json(particles::to_string(*entry.detached)); else output << "null";
             output << ", \"drains_released\": " << entry.drains_released
                 << ", \"drains_cut_short\": " << entry.drains_cut_short
+                << ", \"drains_reset\": " << entry.drains_reset
                 << ", \"live_instances\": " << entry.live_instances << "}";
         }
         output << "]";
@@ -332,7 +334,8 @@ void MapMode::State::write_report_effects(std::ostream& output, const std::uint6
             << ", \"attached_budget\": " << attached_budget
             << ", \"drain_headroom\": " << attached_drain_headroom
             << ", \"live_capacity_limit\": " << attached_owners.live_capacity_limit
-            << ", \"policy\": \"respawn\", \"max_draining\": " << particles::map_owner_max_draining
+            << ", \"policy\": " << json(particles::to_string(particles::map_owner_policy))
+            << ", \"max_draining\": " << particles::map_owner_max_draining
             << ", \"mesh_pose\": \"bind\""
             << ", \"animation_failure\": " << json(attached_animation_failure)
             << ", \"owners_empty_at_capture\": " << particle_owners_empty;

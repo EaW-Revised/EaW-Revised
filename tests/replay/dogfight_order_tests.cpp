@@ -204,8 +204,8 @@ void test_retarget_clears_the_hardpoint() {
     expect_workers(fixture, 700, hashes, "C-29");
 }
 
-// FM-28: a squadron moved or sent to attack together with a ship first escorts that ship and takes the group's order only
-// once the ship has stopped; moved without a ship, it flies the order at once. A new order replaces the waiting one.
+// FM-28: a squadron sent to attack together with a ship first escorts that ship and takes the attack only once the ship
+// has stopped. A move is never held back, with or without a ship, and neither is an attack without one.
 void test_group_escort() {
     const auto fixture = [](const bool with_ship, const bool attack) {
         Session value;
@@ -232,11 +232,10 @@ void test_group_escort() {
     for (const auto& [with_ship, attack] : {std::pair{true, false}, std::pair{false, false}, std::pair{true, true}, std::pair{false, true}}) {
         const auto label = std::string("FM-28 ") + (attack ? "attack" : "move") + (with_ship ? " with a ship" : " alone");
         const auto session = fixture(with_ship, attack);
-        bool seen_first = false, escorted_at_first = false, waited = false, took_order = false, order_before_stop = false;
+        bool seen_first = false, escorted_at_first = false, waited = false, took_order = false, at_once = false;
         const auto hashes = run(session, 1, 900, [&](const tactical::TacticalSession& live, const tactical::TacticalTick& tick) {
             const auto state = live.squadron_state(10);
             if (!state) return;
-            const auto ship = position_of(*tick.snapshot, 30);
             if (!seen_first && state->group_order) {
                 seen_first = true;
                 escorted_at_first = state->mode == tactical::SquadronMode::escort && state->escorted == 30;
@@ -246,19 +245,144 @@ void test_group_escort() {
                 : state->mode == tactical::SquadronMode::move;
             if (ordered && !took_order) {
                 took_order = true;
-                // The ship moves 1 unit a frame towards x = -900 (move) or towards the rebel frigate (attack); it is still on its
-                // way while it is short of its point by more than its stopping room.
-                if (with_ship && !attack && ship && ship->x < units(-920)) order_before_stop = true;
+                const auto ship = position_of(*tick.snapshot, 30);
+                // The ship moves at most 1 unit a frame from x = -1600.
+                at_once = !ship || ship->x < units(-1590);
             }
         });
-        if (with_ship) {
-            expect(escorted_at_first, label + ": the squadron first escorts the ship and keeps the group's order");
-            expect(waited && took_order, label + ": it takes the group's order once the ship has stopped");
-            expect(!order_before_stop, label + ": not while the ship is still on its way");
+        if (with_ship && attack) {
+            expect(escorted_at_first, label + ": the squadron first escorts the ship and keeps the attack");
+            expect(waited && took_order && !at_once, label + ": it takes the attack once the ship has stopped");
+        } else if (!attack) {
+            expect(!waited && took_order && at_once, label + ": the squadron flies the move at once");
         } else {
-            expect(!waited && took_order, label + ": a squadron moved alone flies the order at once");
+            expect(!waited && took_order, label + ": a squadron sent alone flies the order at once");
         }
         expect_workers(session, 300, std::vector<std::string>(hashes.begin(), hashes.begin() + std::min<std::size_t>(300, hashes.size())), label);
+    }
+}
+
+// FM-28: squadrons moved together pace each other on shared lanes (FO-10, FO-11); with a ship in the move they only take
+// their places.
+void test_group_move_lanes() {
+    for (const bool with_ship : {false, true}) {
+        Session value;
+        value.setup.seed = seed;
+        value.setup.players = players();
+        value.setup.units = {unit(10, trio_type, empire, at(-1500, 40)), unit(11, craft_type, empire, at(-1500, 40)),
+            unit(12, craft_type, empire, at(-1520, 60)), unit(13, craft_type, empire, at(-1520, 20)),
+            unit(20, trio_type, empire, at(-1500, -40)), unit(21, craft_type, empire, at(-1500, -40)),
+            unit(22, craft_type, empire, at(-1520, -20)), unit(23, craft_type, empire, at(-1520, -60)),
+            unit(30, frigate_type, empire, at(-1600, 0))};
+        value.setup.squadrons = {{10, {11, 12, 13}}, {20, {21, 22, 23}}};
+        value.motion = motion();
+        tactical::MotionProfile ship;
+        ship.type_id = frigate_type;
+        ship.max_speed = ship.acceleration = ship.deceleration = units(1);
+        ship.rate_of_turn = units(90);
+        ship.turn_in_place_slowdown = units(1);
+        value.motion.profiles = {ship};
+        value.durability = durability(1000000);
+        std::vector<EntityId> more{20};
+        if (with_ship) more.push_back(30);
+        value.orders = {{empire, 10, tactical::MovePayload{at(900, 0)}, more}};
+        bool moving = false, laned = false;
+        static_cast<void>(run(value, 1, 30, [&](const tactical::TacticalSession& live, const tactical::TacticalTick&) {
+            for (const EntityId id : {EntityId{10}, EntityId{20}}) {
+                const auto state = live.squadron_state(id);
+                if (!state || state->mode != tactical::SquadronMode::move) continue;
+                moving = true;
+                laned = laned || state->lane.has_value();
+            }
+        }));
+        expect(moving, "FM-28 lanes: the squadrons take the move");
+        expect(laned != with_ship, with_ship ? "FM-28 lanes: no shared lanes with a ship in the move"
+                                             : "FM-28 lanes: squadrons alone keep their lanes");
+    }
+}
+
+// FM-28: a lone fighter (a hero ship with no squadron) moved together with a ship flies straight to the point at its own
+// speed, ahead of the slower ship.
+void test_solo_group_move() {
+    constexpr tactical::TypeId hero_type = 210;
+    Session value;
+    value.setup.seed = seed;
+    value.setup.players = players();
+    value.setup.units = {unit(14, hero_type, empire, at(-1500, -300)), unit(30, frigate_type, empire, at(-1600, 0))};
+    value.motion = motion();
+    auto hero = value.motion.squadrons.craft.front();
+    hero.type_id = hero_type;
+    hero.max_speed = units(4);
+    hero.min_speed = units(1);
+    value.motion.squadrons.craft.insert(value.motion.squadrons.craft.begin() + 1, hero);
+    value.motion.squadrons.squadrons.insert(value.motion.squadrons.squadrons.begin(),
+        {hero_type, {hero_type}, {at(0, 0)}, units(1000), units(200), units(300), units(20)});
+    value.motion.squadrons.space_idle_speed = {};
+    tactical::MotionProfile ship;
+    ship.type_id = frigate_type;
+    ship.max_speed = ship.acceleration = ship.deceleration = units(2);
+    ship.rate_of_turn = units(90);
+    ship.turn_in_place_slowdown = units(1);
+    value.motion.profiles = {ship};
+    value.durability = durability(1000000);
+    value.orders = {{empire, 14, tactical::MovePayload{at(900, 0)}, {30}}};
+    int frames = 0;
+    double hero_left = 1e9, ship_left = 0;
+    const auto hashes = run(value, 1, 800, [&](const tactical::TacticalSession&, const tactical::TacticalTick& tick) {
+        const auto hero_at = position_of(*tick.snapshot, 14);
+        const auto ship_at = position_of(*tick.snapshot, 30);
+        if (!hero_at || !ship_at || ++frames != 750) return;
+        hero_left = distance(*hero_at, at(900, 0));
+        ship_left = distance(*ship_at, at(900, 0));
+    });
+    // The ship needs about 1250 frames for the 2500 units, the fighter about 600.
+    expect(hero_left < 400, "FM-28 solo: the lone fighter is at the destination long before the ship");
+    expect(ship_left > 600, "FM-28 solo: the ship is still on its way");
+    expect_workers(value, 300, std::vector<std::string>(hashes.begin(), hashes.begin() + std::min<std::size_t>(300, hashes.size())),
+        "FM-28 solo");
+}
+
+// WSQ-05a: a solo craft whose type authors Create_Team has a team of one: left alone it circles its point as a
+// squadron does; without a team it follows the team-less idle rule and, at idle speed 0, stands still (WSQ-05).
+void test_solo_team_idle() {
+    constexpr tactical::TypeId hero_type = 210;
+    for (const bool team : {true, false}) {
+        Session value;
+        value.setup.seed = seed;
+        value.setup.players = players();
+        value.setup.units = {unit(14, hero_type, empire, at(-1500, -300))};
+        value.motion = motion();
+        auto hero = value.motion.squadrons.craft.front();
+        hero.type_id = hero_type;
+        hero.min_speed = units(1);
+        value.motion.squadrons.craft.insert(value.motion.squadrons.craft.begin() + 1, hero);
+        tactical::SquadronProfile solo{hero_type, {hero_type}, {at(0, 0)}, units(1000), units(200), units(300), units(20)};
+        solo.creates_team = team;
+        value.motion.squadrons.squadrons.insert(value.motion.squadrons.squadrons.begin(), solo);
+        value.motion.squadrons.space_idle_speed = {};
+        value.durability = durability(1000000);
+        tactical::SensorProfile sensor{hero_type, {}};
+        sensor.reveals = false;
+        sensor.team_of_one_range = units(800);
+        value.extra_sensors = {sensor};
+        std::optional<math::Vec3> earlier;
+        int frames = 0;
+        double travelled = 0, farthest = 0;
+        bool revealed = true;
+        static_cast<void>(run(value, 1, 900, [&](const tactical::TacticalSession&, const tactical::TacticalTick& tick) {
+            for (const auto& instance : tick.snapshot->instances())
+                if (instance.entity_id == 14) revealed = revealed && instance.reveal_range == units(800);
+            const auto now = position_of(*tick.snapshot, 14);
+            if (!now) return;
+            if (++frames > 600) {
+                if (earlier) travelled += distance(*earlier, *now);
+                earlier = now;
+                farthest = std::max(farthest, distance(*now, at(-1500, -300, now->z.raw() / one)));
+            }
+        }));
+        expect(revealed, "V-03: the session publishes the lone craft's team-of-one reveal range");
+        if (team) expect(travelled > 100 && farthest < 250, "WSQ-05a: a solo craft with a team circles its point");
+        else expect(travelled < 1, "WSQ-05: a team-less solo craft stands still at idle speed 0");
     }
 }
 

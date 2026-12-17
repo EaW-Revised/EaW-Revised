@@ -390,5 +390,28 @@ int main() {
     eawr::skirmish::bind_skipped_types(bound, ids);
     check(bound.identity.sha256 == first, "binding the same set again is stable");
 
+    // A warning that keeps the type but drops a part of it is a load note, so it reaches the degradation summary.
+    {
+        eawr::units::UnitTables part_tables;
+        eawr::units::UnitType station;
+        station.id = "Part_Station";
+        station.hull = eawr::sim::math::Fixed::from_raw(100 * eawr::sim::math::Fixed::scale);
+        station.retreat_self_destruct = "Missing_Blast"; // EAWR-UNITS-0005: no retreat blast
+        eawr::units::Ability ability;
+        ability.type = "DEFEND";
+        station.abilities.assign(2, ability); // EAWR-UNITS-0006: the last entry is used
+        part_tables.units.push_back(station);
+        std::vector<eawr::core::Diagnostic> part_warnings;
+        auto part = eawr::skirmish::session_content(part_tables, {}, {}, eawr::units::ContentErrors::skip_object, &part_warnings);
+        check(static_cast<bool>(part), "part warnings keep the content");
+        for (const std::string_view code : {"EAWR-UNITS-0005", "EAWR-UNITS-0006"}) {
+            check(std::any_of(part_warnings.begin(), part_warnings.end(), [&](const auto& row) { return row.code == code; }),
+                std::string("fixture raises ") + std::string(code));
+            check(part && std::count_if(part.value().load_notes.begin(), part.value().load_notes.end(), [&](const auto& load) {
+                return load.code == code && load.object == "Part_Station";
+            }) >= 1, std::string("the warning is a load note: ") + std::string(code));
+        }
+    }
+
     return checker.finish();
 }

@@ -281,7 +281,7 @@ implemented, without reusing the ion-stun gate.
 | AB-U5 | The order within a frame of the shield hit that ends `DEFEND` and the move plan. | The remake plans the slower speed from the next tick (one tick late after a depletion). |
 | AB-U6 | `DEFEND` blocking hangar launches (space-hardpoints HD-13). | No M2 type has both a hangar and `DEFEND`; not modelled. |
 | AB-U7 | The exact frame FoC asks an autofire ion shot to lock on (AB-68). The matched S-48 archive contains six ion contacts, so the earlier claim that quick-loaded non-human recordings never fired ion shots is withdrawn. The debug build notifies nested targeted abilities from an attack command (AF-R04), but the complete retry cadence remains unverified. | The remake may lock on earlier after a recharge than FoC; the Rebel AI's Y-wings use the shot on autofire (AB-68). |
-| AB-U8 | A Lua `Activate_Ability` with a target (AB-69). | No M2 script issues one; the remake reports it. |
+| AB-U8 | A Lua `Activate_Ability` with a target object for a targeted ability (AB-69). BARRAGE's target position is hosted (BARR-06), as are BUZZ_DROIDS (WAB-76) and WEAKEN_ENEMY (WHE-61). | No M2 script issues one; the remake reports it. |
 
 Duplicate `Mod_Flag` and `Mod_Multiplier` precedence (AB-26) is unverified in retail. For abilities read by the loader, the remake retains every authored occurrence for content identity and uses the last value in the ability profile as an inferred host choice. Conflicting duplicate flags or multipliers in mod data may therefore differ from retail; stock data has no duplicate flags.
 

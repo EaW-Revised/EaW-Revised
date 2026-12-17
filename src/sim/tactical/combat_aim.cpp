@@ -618,6 +618,15 @@ void UnitCombat::hardpoint_turret(const std::uint32_t slot) {
                 take(math::add(point.y, math::Fixed::from_raw(random.symmetric_raw(radius)))),
                 take(math::add(point.z, math::Fixed::from_raw(random.symmetric_raw(radius))))};
         }
+        // DG-24: the type's fixed radius replaces the rows for every weapon, doubled in space like them. An ability's
+        // override (above) is not doubled, and a corruption entry with no radius leaves the rows.
+        if (!unit_.corrupt_inaccuracy && profile_.fire_inaccuracy_fixed_radius.raw() > 0) {
+            const auto radius = profile_.fire_inaccuracy_fixed_radius.raw() * 2;
+            const auto x = take(math::add(point.x, math::Fixed::from_raw(random.symmetric_raw(radius))));
+            const auto y = take(math::add(point.y, math::Fixed::from_raw(random.symmetric_raw(radius))));
+            const auto z = take(math::add(point.z, math::Fixed::from_raw(random.symmetric_raw(radius))));
+            return math::Vec3{x, y, z};
+        }
         const auto row = std::find_if(weapon.shot->inaccuracy.begin(), weapon.shot->inaccuracy.end(),
             [&](const InaccuracyRow& entry) { return (entry.category_bits & categories(target)) != 0U; });
         if (row == weapon.shot->inaccuracy.end() || row->distance.raw() <= 0) {

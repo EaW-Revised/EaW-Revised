@@ -30,7 +30,8 @@ inline void configure_ground_fixture(sim::galactic::GalacticSetup& setup,
     std::erase_if(setup.fleets, [local](const auto& row) { return row.owner != local; });
     // "ground-no-lander": the same accessible surface, but no fleet type carries ground forces, so nothing can land (GPD-29).
     setup.fleet_control->types[0].transport = name != "ground-no-lander";
-    if (name == "ground-launch-move" || name == "ground-tray" || name == "ground-transfer" || name == "ground-slot-return") {
+    if (name == "ground-launch-move" || name == "ground-tray" || name == "ground-transfer" || name == "ground-slot-return"
+        || name == "ground-launch-lit") {
         setup.planets[1].position = setup.planets[0].position;
         setup.planets[1].position.x = sim::math::Fixed::from_raw(setup.planets[0].position.x.raw()
             + 4 * sim::math::Fixed::scale);
@@ -87,6 +88,15 @@ inline void configure_ground_fixture(sim::galactic::GalacticSetup& setup,
         planet.allegiance = planet.target_owner = planet.ground_owner = planet.space_owner = owner;
         planet.current_owner = planet.current_controller = owner;
         planet.landed_transports = {{8004,owner,false,false}};
+    }
+    if (name == "ground-launch-lit") {
+        // GFDH-04: ground-launch-move plus an allied surface with no stack of its own, so a held stack has one to light.
+        for (auto& planet : setup.planets) if (planet.id == 102) planet.owner = local;
+        for (auto& planet : control.planets) if (planet.planet == 102) planet.ground_base = {local, 1};
+        for (auto& planet : setup.observer->planets) if (planet.planet == 102) {
+            planet.allegiance = planet.target_owner = planet.ground_owner = planet.space_owner = local;
+            planet.current_owner = planet.current_controller = local;
+        }
     }
     if (name == "ground-slot-return") {
         // Two launchable companies, an empty return surface, and a space-only

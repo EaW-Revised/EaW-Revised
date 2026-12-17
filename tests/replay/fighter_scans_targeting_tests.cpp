@@ -55,9 +55,15 @@ void test_member_service_prefix() {
                 output.next_scan_frame = deadline;
             }
             world.frame = supplied + 1;
+            output.weapons.resize(1);
+            output.weapons.front().countdown = static_cast<std::uint32_t>(turn + 1);
+            const auto* storage = output.weapons.data();
             auto committed = tactical::detail::commit_squadron_target(world, world.units.front(),
-                output, members[turn], roster, team, at(400, -1500), units(200), at(400, -1500), context, false);
+                std::move(output), members[turn], roster, team, at(400, -1500), units(200), at(400, -1500), context, false);
             expect(static_cast<bool>(committed), "FSC-75: each staged member has one targeting tail");
+            expect(members[turn].weapons.size() == 1 && members[turn].weapons.data() == storage
+                && members[turn].weapons.front().countdown == turn + 1,
+                "FSC-75: a serviced member retains its scan's weapon storage through sharing and the tail");
             weapon_inputs[turn] = members[turn];
         }
         for (std::size_t slot = 0; slot < members.size(); ++slot) {

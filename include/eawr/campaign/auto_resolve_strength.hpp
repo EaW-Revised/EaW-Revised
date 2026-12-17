@@ -110,6 +110,13 @@ struct AutoResolveStrength {
 // is mandatory/exhaustive: reverse membership is the unresolved conflict-to-roster adapter seam.
 [[nodiscard]] core::Result<AutoResolveSides> gather_auto_resolve_sides(
     const ConflictRecord& conflict, const AutoResolveRoster& roster, const units::GalacticTypeTable& types);
+// WAR-128: the bits of an authored category list against the data's enum, as the original's list parser reads it: a name the
+// enum lacks leaves the whole list as no categories. Never a failure.
+[[nodiscard]] std::uint64_t auto_resolve_category_bits(
+    std::span<const std::string> names, std::span<const units::EnumValue> category_bits) noexcept;
+// WAR-129: the superweapon test. False for every type when the data's enum has no Super category.
+[[nodiscard]] bool auto_resolve_is_superweapon(
+    std::span<const std::string> names, std::span<const units::EnumValue> category_bits) noexcept;
 // Category bit values come from the existing validated dynamic enum loader; no hardcoded
 // category order. Immutable per-combatant work is partitioned; sums/ties commit in gather order.
 [[nodiscard]] core::Result<AutoResolveStrength> auto_resolve_strength(

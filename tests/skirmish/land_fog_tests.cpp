@@ -127,11 +127,18 @@ void reveal_circle() {
     expect(reach(marked(rules, 100, 100, whole(22)), rules, 100, 100).along_row == 1
             && reach(marked(rules, 100, 100, whole(23)), rules, 100, 100).along_row == 2,
         "LC-86: the radius in cells is the range over the cell size plus a half, truncated");
-    // The edge of the terrain clips the circle instead of wrapping or failing.
+    // The edge of the terrain clips the circle instead of wrapping or failing; at the top edge the shared raster
+    // draws it shifted down by its 9 overhanging rows (V-14), so row 9 gets the circle's centre row.
     const auto corner = marked(rules, 0, 0, whole(130));
-    expect(corner.revealed(0, centre_of(rules, 9, 0)) && !corner.revealed(0, centre_of(rules, 10, 0))
+    expect(corner.revealed(0, centre_of(rules, 9, 9)) && !corner.revealed(0, centre_of(rules, 10, 9))
+            && corner.revealed(0, centre_of(rules, 2, 0)) && !corner.revealed(0, centre_of(rules, 3, 0))
             && corner.revealed(0, centre_of(rules, 0, 9)) && !corner.revealed(0, centre_of(rules, 0, 10)),
-        "LC-85: a circle at the terrain corner is clipped to the grid");
+        "LC-85: a circle at the terrain corner is clipped at the side and shifted down at the top");
+    // Away from the top edge only the side clips: the centre row keeps its full half width.
+    const auto side = marked(rules, 0, 100, whole(130));
+    expect(side.revealed(0, centre_of(rules, 9, 100)) && !side.revealed(0, centre_of(rules, 10, 100))
+            && side.revealed(0, centre_of(rules, 0, 91)) && !side.revealed(0, centre_of(rules, 0, 90)),
+        "LC-85: a circle at the terrain's side is clipped without a shift");
     // A land map has no dense areas (named deviation): the dense multiplier changes nothing.
     const auto dense_zero = marked(rules, 100, 100, whole(130), Fixed{});
     const auto dense_one = marked(rules, 100, 100, whole(130), whole(1));

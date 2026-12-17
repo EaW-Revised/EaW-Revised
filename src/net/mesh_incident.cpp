@@ -402,6 +402,17 @@ core::Result<void> MeshIncident::service(Time now, bool receive_drained) {
             if (auto sent = broadcast(static_cast<MeshSeats>(active_ & ~mesh_seat(self_)), frame.value()); !sent) return sent;
         }
     }
+    for (auto& departed : departed_) {
+        if (departed.last_sent != Time{0} && now - departed.last_sent < options_.report_interval) continue;
+        auto frame = encode_mesh_confirmation(departed.confirmation);
+        if (!frame) return core::Result<void>::failure(frame.error());
+        bool open = false;
+        for (PeerIndex seat = 0; seat < max_match_seats; ++seat)
+            if ((departed.seats & mesh_seat(seat)) && seat != self_ && transport_->link(seat) == LinkState::open) open = true;
+        if (!open) continue;
+        departed.last_sent = now > Time{0} ? now : Time{1};
+        if (auto sent = broadcast(departed.seats, frame.value()); !sent) return sent;
+    }
     if (phase_ == Phase::quiet) {
         // A closed stream is conclusive only after the available queue drained (an ordinary quit's batch may still be queued).
         if (receive_drained && std::popcount(active_) >= 3)
@@ -547,6 +558,8 @@ std::optional<MeshIncidentResult> MeshIncident::take_result() {
 void MeshIncident::settled() {
     if (phase_ != Phase::settling || !policy_) return;
     policy_->settled();
+    if (const auto& taken = policy_->confirmation_taken(); taken && (taken->proposal.active & ~taken->survivors) != 0 && departed_.size() < max_match_seats)
+        departed_.push_back({*taken, static_cast<MeshSeats>(taken->proposal.active & ~taken->survivors), Time{0}});
     const auto survivors = policy_->decision() ? policy_->decision()->survivors : active_;
     ++incident_;
     phase_ = Phase::quiet; policy_.reset(); proposal_.reset(); frozen_.reset(); removed_ = 0; confirmed_ = false;

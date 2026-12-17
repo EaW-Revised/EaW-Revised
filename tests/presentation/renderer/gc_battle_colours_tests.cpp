@@ -125,6 +125,27 @@ int main() {
             "the next human becomes #1");
     }
 
+    // (b3) #1 had left before the battle started (saved inactive) and rejoins during it: the agreed binding gives the colour
+    // back, and takes it away again if the seat leaves. An AI seat the roster has inactive stays out.
+    {
+        std::array<Seat, 4> seats{{human(1, 1, 0), human(2, 1, 1), human(3, 1, 2), ai(4, 1)}};
+        seats[0].active = false;
+        seats[3].active = false;
+        const auto table_of = [&](const bool first_back) {
+            const auto policy = policy_of({bind(1, 1, sim::SeatKind::human, first_back), bind(2, 1), bind(3, 1),
+                bind(4, 1, sim::SeatKind::ai)}, {1});
+            return ui::gc_side_colours(ui::gc_live_seats(seats, policy), policy, 1, looks, teams);
+        };
+        const auto away = table_of(false);
+        expect(!away.seats.contains({1}) && away.seats.at({2}) == rebel_red && away.seats.at({3}) == rebel_list[0],
+            "away since before the battle: the others move up");
+        const auto back = table_of(true);
+        expect(back.seats.contains({1}) && back.seats.at({1}) == rebel_red && back.seats.at({2}) == rebel_list[0]
+                && back.seats.at({3}) == rebel_list[1],
+            "a returned player takes its colour again");
+        expect(!back.seats.contains({4}), "an inactive AI seat stays out");
+    }
+
     // (a) A Rebel main and an Empire joiner on the Rebel side against a lone Underworld human. The main and the joiner both see
     // the split in the REBEL order (main = colour 1, joiner = colour 2, never Empire blue); the Underworld viewer sees all plain.
     {

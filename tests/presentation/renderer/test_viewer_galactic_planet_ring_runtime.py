@@ -72,6 +72,58 @@ func _process(_delta):
     return false
 '''
 
+# #10334: pan the camera to each screen edge with the real pan keys and sample every ring before and after the pan. A pan
+# moves the rings that are on screen; a ring that stays where it was is a ghost the label pass kept as "culled".
+PAN_DRIVER = '''extends SceneTree
+var frame = 0
+var output = %s
+var samples = {}
+var keys = {"right": KEY_RIGHT, "left": KEY_LEFT, "top": KEY_UP, "bottom": KEY_DOWN}
+var order = ["right", "left", "top", "bottom"]
+func _initialize():
+    var instance = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
+    root.add_child(instance)
+    current_scene = instance
+func rings():
+    var rows = {}
+    for node in root.find_children("planet_ring_*", "TextureRect", true, false):
+        if node.is_visible_in_tree():
+            var center = node.get_global_rect().get_center()
+            rows[str(node.name)] = {"x": center.x, "y": center.y, "w": node.size.x, "h": node.size.y}
+    return rows
+func press(code, down):
+    # The camera pan keys go through the real key path (the cursor edge scroll polls the desktop pointer, which a rig
+    # session without focus does not move).
+    var key = InputEventKey.new()
+    key.physical_keycode = code
+    key.keycode = code
+    key.pressed = down
+    Input.parse_input_event(key)
+func _process(_delta):
+    if root.find_child("GalacticPlanetUi", true, false) == null:
+        return false
+    frame += 1
+    if frame < 240:
+        return false
+    var step = (frame - 240) / 200
+    var phase = (frame - 240) %% 200
+    if step >= order.size():
+        var file = FileAccess.open(output + "/pan.json", FileAccess.WRITE)
+        file.store_string(JSON.stringify(samples))
+        file.close()
+        current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+        quit()
+        return false
+    var edge = order[step]
+    if phase == 0:
+        press(keys[edge], true)
+        samples[edge] = {"z": rings()}
+    if phase == 190:
+        samples[edge]["c"] = rings()
+        press(keys[edge], false)
+    return false
+'''
+
 
 @unittest.skipUnless(support.RUNTIME and support.GAME_ROOT, "requires GPU viewer and installed FoC")
 class GalacticPlanetRingRuntime(unittest.TestCase):
@@ -130,6 +182,36 @@ class GalacticPlanetRingRuntime(unittest.TestCase):
                 self.assertEqual(after.index(name_label), len(after) - 1, f"{group}: the name is not last: {after} {directory}")
             late.extend(name for name in added if name.startswith(("planet_bonus_", "planet_weather_")))
         self.assertTrue(late, f"pressing the filter created no ability or weather icon after the rings: {directory}")
+
+    def test_rings_follow_the_camera_at_every_screen_edge(self):
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-planet-ring-pan-"))
+        script, report = directory / "pan.gd", directory / "report.json"
+        script.write_text(PAN_DRIVER % json.dumps(directory.as_posix()), encoding="utf-8")
+        campaign = depth.GalacticPlanetUiDepthRuntime.campaign(self, None)
+        args = [os.environ["EAWR_GODOT_EXECUTABLE"], "--render-thread", "separate", "--resolution", "1600x900",
+                "--max-fps", "60", "--fixed-fps", "60", "--path", str(support.ROOT / "apps/viewer/project"),
+                "--script", str(script), "--", "--eawr-galactic", campaign, "--eawr-game-root", support.GAME_ROOT,
+                "--eawr-galactic-paused", "yes", "--eawr-galactic-dismiss-story", "yes",
+                "--eawr-audio", "off", "--eawr-report", str(report)]
+        result = subprocess.run(args, cwd=support.ROOT, capture_output=True, text=True, timeout=600, check=False)
+        (directory / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, f"{directory}\n{result.stdout}\n{result.stderr}")
+        samples = json.loads((directory / "pan.json").read_text(encoding="utf-8"))
+        moved_edges = 0
+        for edge, sample in samples.items():
+            first, second = sample["z"], sample["c"]
+            deltas = {name: (second[name]["x"] - first[name]["x"], second[name]["y"] - first[name]["y"])
+                      for name in second if name in first}
+            if not any(abs(dx) + abs(dy) > 2.0 for dx, dy in deltas.values()):
+                continue  # the camera did not move at this edge (map limit): nothing to compare
+            moved_edges += 1
+            for name, (dx, dy) in deltas.items():
+                ring = second[name]
+                on_screen = (ring["x"] + ring["w"] / 2 > 0 and ring["x"] - ring["w"] / 2 < 1600
+                             and ring["y"] + ring["h"] / 2 > 0 and ring["y"] - ring["h"] / 2 < 900)
+                if on_screen:  # a ring left where it was while the camera moved, still reaching the screen: the ghost
+                    self.assertGreater(abs(dx) + abs(dy), 0.5, f"{edge}: {name} stayed put while the camera moved: {directory}")
+        self.assertTrue(moved_edges, f"the camera moved at no edge: {directory}")
 
 
 if __name__ == "__main__":

@@ -404,6 +404,19 @@ void type_resolution(const GalacticTypeTable& types) {
     expect(actual.sides[0].superweapon == 40 && actual.sides[0].superweapon_killer == 40
         && actual.sides[0].force[1] == f(90) && actual.sides[0].category_bonuses[4] == Fixed::from_decimal("0.3").value(),
         "WAR-25 immediate company hero/killer and WAR-26 omitted damage percentage defaults zero");
+    {
+        // #10272: a mod's category enum without Super. The fight resolves; no type is a superweapon (WAR-129).
+        auto renamed = bits;
+        std::erase_if(renamed, [](const auto& value) { return value.name == "Super"; });
+        const eawr::sim::InlineExecutor executor;
+        const auto result = auto_resolve_strength(actual.gathered, types, categories, renamed, executor);
+        expect(result && result.value().sides[0].superweapon == 0 && result.value().sides[0].force == actual.sides[0].force,
+            "an enum without Super resolves with no superweapon and unchanged force");
+        const std::vector<std::string> known{"fighter", "Bomber"}, mixed{"Fighter", "No_Such_Category"}, super{"Super"};
+        expect(auto_resolve_category_bits(known, bits) == 3 && auto_resolve_category_bits(mixed, bits) == 0,
+            "WAR-128 a list with an unknown name reads as no categories");
+        expect(auto_resolve_is_superweapon(super, bits) && !auto_resolve_is_superweapon(super, renamed), "WAR-129 Super is read from the enum");
+    }
     input.objects[0].current_type = "StrongCompany";
     actual = strength(conflict(), input, types);
     expect(actual.gathered.sides[0].combatants[0].type == "StrongCompany" && actual.sides[0].force[1] == f(100),

@@ -168,6 +168,10 @@ core::Result<AdmittedSeatCommand> TacticalSession::submit_human(const SeatBindin
             "departed human controller cannot submit"));
     auto admitted = admit_human_command(binding, command);
     if (!admitted) return admitted;
+    // Without a controller policy this path would otherwise drop the seat before submit().
+    if (impl_->land && std::holds_alternative<QuitPayload>(command.payload))
+        return core::Result<AdmittedSeatCommand>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
+            "a seat cannot quit a standalone land skirmish"));
     admitted.value().command.key.sequence = faction_sequence;
     if (impl_->setup.controllers) {
         admitted.value().command.issuing_seat = binding.seat;
@@ -179,28 +183,56 @@ core::Result<AdmittedSeatCommand> TacticalSession::submit_human(const SeatBindin
 }
 
 core::Result<void> TacticalSession::submit(const PlayerCommand& command) {
+    if (auto admitted = admit(command); !admitted) return admitted;
+    const auto context = command_context(command.key);
+    const std::pair key{command.key.tick, command.key.sequence};
+    const auto previous = impl_->last_submitted.find(command.key.player_id);
+    if (previous != impl_->last_submitted.end() && !(previous->second < key)) {
+        return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::order,
+            context + ": does not follow the issuer's previous command (tick "
+                + std::to_string(previous->second.first) + ", sequence "
+                + std::to_string(previous->second.second) + ")"));
+    }
+    if (impl_->executed.size() + impl_->pending.size() >= max_commands) {
+        return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::resource_limit,
+            context + ": session command count limit reached"));
+    }
+    impl_->pending.emplace(command.key, command);
+    impl_->last_submitted.insert_or_assign(command.key.player_id, key);
+    return core::Result<void>::success();
+}
+
+core::Result<void> TacticalSession::admit(const PlayerCommand& command) const {
     // G-02/G-07: garrison and unload orders belong to the land garrison service (session_land_garrison.cpp).
     if (!impl_->land && (std::holds_alternative<LandGarrisonPayload>(command.payload)
         || std::holds_alternative<LandUnloadPayload>(command.payload)))
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
             "land garrison commands need a land session"));
-    // LC-57, LC-42..51: the economy routes and the reinforcement route share the space command path.
+    if (impl_->land && session_detail::land_object_route(command.payload)
+        && (command.debug || command.origin == CommandOrigin::seat))
+        return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
+            "land object script orders cannot come from a seat or the debug console"));
+    const bool local_land_quit = impl_->land && std::holds_alternative<QuitPayload>(command.payload)
+        && !command.debug && command.origin == CommandOrigin::ordinary && command.issuing_seat.value == 0
+        && session_detail::land_quit_enemy(impl_->setup, impl_->victory, impl_->economy, command.key.player_id);
+    // LC-57, LC-42..51: land economy includes engine grants. Object commands use the impact journal.
+    // The rejection below describes the player routes. Engine commands still require valid provenance.
     if (impl_->land && (!std::holds_alternative<MovePayload>(command.payload)
         && !std::holds_alternative<StopPayload>(command.payload)
         && !std::holds_alternative<AttackPayload>(command.payload)
-        && !std::holds_alternative<BuyPayload>(command.payload)
-        && !std::holds_alternative<CancelPayload>(command.payload)
-        && !std::holds_alternative<PadBuildPayload>(command.payload)
-        && !std::holds_alternative<PadSellPayload>(command.payload)
-        && !std::holds_alternative<ReinforcePayload>(command.payload)
+        && !session_detail::land_economy_route(command.payload)
+        && !session_detail::land_object_route(command.payload)
+        && !local_land_quit
+        && !battle_switch(command.payload)
         && !std::holds_alternative<RevealAllPayload>(command.payload)
+        && !std::holds_alternative<ScriptFogRevealPayload>(command.payload)
         && !std::holds_alternative<BeaconPayload>(command.payload)
         && !std::holds_alternative<LandGarrisonPayload>(command.payload)
         && !std::holds_alternative<LandUnloadPayload>(command.payload)
         && !std::holds_alternative<AbilityPayload>(command.payload)
         && !std::holds_alternative<AreaAbilityPayload>(command.payload)))
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
-            "land sessions accept move, stop, attack, garrison, unload, reveal-all, beacon, ability and the buy, cancel, pad and reinforce routes only; attack-move and guard are not supported"));
+            "land sessions accept move, stop, attack, garrison, unload, reveal-all, script fog reveal, beacon, local human quit, ability, buy, cancel, pad, reinforce and debug money, complete, damage, ceasefire, endbattle and spawn only; attack-move and guard are not supported"));
     if (impl_->land) if (const auto* move = std::get_if<MovePayload>(&command.payload); move && (move->append || move->through_hazards || move->final_yaw))
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
             "land move does not support waypoints, hazard overrides or a final facing"));
@@ -222,7 +254,7 @@ core::Result<void> TacticalSession::submit(const PlayerCommand& command) {
     }
     const auto context = command_context(command.key);
     const auto shape = detail::validate_command_shape(command, impl_->setup.players, context, {},
-        impl_->setup.domain == BattleDomain::land);
+        impl_->setup.domain == BattleDomain::land, impl_->setup.story.has_value(), impl_->setup.controllers.has_value());
     if (!shape) {
         return shape;
     }
@@ -241,20 +273,6 @@ core::Result<void> TacticalSession::submit(const PlayerCommand& command) {
                 + " has already executed; the next tick to execute is "
                 + std::to_string(impl_->completed_tick)));
     }
-    const std::pair key{command.key.tick, command.key.sequence};
-    const auto previous = impl_->last_submitted.find(command.key.player_id);
-    if (previous != impl_->last_submitted.end() && !(previous->second < key)) {
-        return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::order,
-            context + ": does not follow the issuer's previous command (tick "
-                + std::to_string(previous->second.first) + ", sequence "
-                + std::to_string(previous->second.second) + ")"));
-    }
-    if (impl_->executed.size() + impl_->pending.size() >= max_commands) {
-        return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::resource_limit,
-            context + ": session command count limit reached"));
-    }
-    impl_->pending.emplace(command.key, command);
-    impl_->last_submitted.insert_or_assign(command.key.player_id, key);
     return core::Result<void>::success();
 }
 
@@ -430,7 +448,7 @@ std::optional<UnitState> TacticalSession::unit_state(const EntityId unit) const 
     return UnitState{unit, identity.type_id, identity.owner, placement.position, placement.rotation,
         registry.get<CurrentOrder>(found->second).value, identity.purchase_type,
         carried ? carried->value : std::vector<CarriedObject>{}, identity.purchase_token,
-        identity.barrage_source, identity.garrison_enabled};
+        identity.barrage_source, identity.garrison_enabled, identity.controller_seat, identity.control};
 }
 
 std::vector<std::pair<std::uint64_t, EntityId>> TacticalSession::script_references() const {
@@ -442,6 +460,27 @@ std::vector<std::pair<std::uint64_t, EntityId>> TacticalSession::script_referenc
     }
     std::sort(result.begin(), result.end());
     return result;
+}
+std::optional<PlayerId> TacticalSession::waiting_creation_owner(const std::uint64_t reference) const noexcept {
+    for (const auto& entry : impl_->pending_creations) if (entry.payload.identity == reference) return entry.payload.owner;
+    return std::nullopt;
+}
+bool TacticalSession::polls_every_waiting_creation(const PlayerId issuer, const std::span<const EntityId> references) const noexcept {
+    if (references.empty()) return false;
+    std::size_t matched = 0;
+    for (const auto& entry : impl_->pending_creations) {
+        if (entry.issuer != issuer) continue;
+        if (matched == references.size() || references[matched] != entry.payload.identity) return false;
+        ++matched;
+    }
+    return matched == references.size()
+        && std::none_of(impl_->pending.begin(), impl_->pending.end(), [&](const auto& row) {
+               const auto& command = row.second;
+               if (std::holds_alternative<ScriptCreateObjectPayload>(command.payload)) return command.key.player_id == issuer;
+               return std::holds_alternative<ScriptPollCreationsPayload>(command.payload)
+                   && (command.key.player_id == issuer || std::any_of(command.units.begin(), command.units.end(), [&](const EntityId unit) {
+                          return std::find(references.begin(), references.end(), unit) != references.end(); }));
+           });
 }
 std::span<const Squadron> TacticalSession::squadrons() const noexcept { return impl_->squadrons; }
 const FogCells* TacticalSession::fog_cells() const noexcept { return impl_->fog ? &*impl_->fog : nullptr; }
@@ -585,8 +624,23 @@ std::shared_ptr<const TacticalSnapshot> TacticalSession::snapshot() const noexce
     return impl_->current_snapshot;
 }
 
+namespace {
+// #10201: the keys of the call-ins that ran in a paused frame, plus those still marked for one.
+std::vector<CommandKey> paused_frame_keys(const std::set<CommandKey>& ran, const std::set<CommandKey>& due) {
+    std::vector<CommandKey> keys(ran.begin(), ran.end());
+    keys.insert(keys.end(), due.begin(), due.end());
+    std::sort(keys.begin(), keys.end());
+    return keys;
+}
+} // namespace
+
 TacticalReplay TacticalSession::record() const {
-    return TacticalReplay{initial_setup(), impl_->completed_tick, impl_->executed, impl_->object_turns_executed};
+    // A call-in that ran in the paused frame of the completed tick is keyed to that tick, which has not run: the replay then
+    // ends one tick later, as record_through_next_tick() does, so its commands stay below the final tick.
+    const bool open = !impl_->paused_frame_ran.empty() && impl_->paused_frame_ran.rbegin()->tick >= impl_->completed_tick;
+    TacticalReplay replay{initial_setup(), impl_->completed_tick + (open ? 1U : 0U), impl_->executed, impl_->object_turns_executed};
+    replay.paused_frame = paused_frame_keys(impl_->paused_frame_ran, impl_->paused_frame_due);
+    return replay;
 }
 
 std::span<const PlayerCommand> TacticalSession::executed_commands() const noexcept { return impl_->executed; }
@@ -599,8 +653,12 @@ TacticalReplay TacticalSession::record_last_tick() const {
         [](const auto& command, const auto value) { return command.key.tick < value; });
     const auto turns = std::lower_bound(impl_->object_turns_executed.begin(), impl_->object_turns_executed.end(), tick,
         [](const auto& turn, const auto value) { return turn.tick < value; });
-    replay.commands.assign(commands, impl_->executed.end());
+    // #10201: a call-in that ran in the paused frame after this tick is keyed to the next one, not to this.
+    const auto commands_end = std::lower_bound(commands, impl_->executed.end(), impl_->completed_tick,
+        [](const auto& command, const auto value) { return command.key.tick < value; });
+    replay.commands.assign(commands, commands_end);
     replay.object_turns.assign(turns, impl_->object_turns_executed.end());
+    for (const auto& key : impl_->paused_frame_ran) if (key.tick >= tick && key.tick < impl_->completed_tick) replay.paused_frame.push_back(key);
     return replay;
 }
 
@@ -611,6 +669,11 @@ TacticalReplay TacticalSession::record_through_next_tick() const {
         if (key.tick > impl_->completed_tick) break;
         replay.commands.push_back(command);
     }
+    // #10201: the call-ins that ran in the paused frame of the completed tick sit in `executed`, ahead of the queue's commands
+    // of that tick; the replay lists every command in key order.
+    std::sort(replay.commands.begin(), replay.commands.end(),
+        [](const PlayerCommand& a, const PlayerCommand& b) { return a.key < b.key; });
+    replay.paused_frame = paused_frame_keys(impl_->paused_frame_ran, impl_->paused_frame_due);
     // The uses recorded for the next tick's seam; a provider's own uses exist only once that tick has run.
     for (const auto& [key, record] : impl_->object_turn_pending) {
         if (std::get<0>(key) > impl_->completed_tick) break;

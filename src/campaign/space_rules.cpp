@@ -143,8 +143,12 @@ core::Result<void> apply_space_rules(ConflictEntry& entry, const skirmish::Start
     const auto& tables = *content.tables;
     const auto cap = std::find_if(tables.constants.scalars.begin(), tables.constants.scalars.end(),
         [](const auto& c) { return c.tag == "Credit_Cap_Per_Planet"; });
-    if (cap == tables.constants.scalars.end() || !cap->value || cap->value->raw() <= 0)
-        return fail<void>("Credit_Cap_Per_Planet is required");
+    // #10518: an omitted constant keeps the code default of 5000 (WGC-02); an authored value must still be positive.
+    Fixed per_planet = Fixed::from_raw(5000 * Fixed::scale);
+    if (cap != tables.constants.scalars.end()) {
+        if (!cap->value || cap->value->raw() <= 0) return fail<void>("Credit_Cap_Per_Planet is not a positive number");
+        per_planet = *cap->value;
+    }
     if (!std::is_sorted(inputs.restricted_reserves.begin(), inputs.restricted_reserves.end())
         || std::adjacent_find(inputs.restricted_reserves.begin(), inputs.restricted_reserves.end()) != inputs.restricted_reserves.end()
         || inputs.corruption_price_multiplier.raw() <= 0)
@@ -189,7 +193,7 @@ core::Result<void> apply_space_rules(ConflictEntry& entry, const skirmish::Start
             return fail<void>("Space_Tactical_Unit_Cap is required");
         const auto owned = Fixed::from_integer(std::max(1U, input.owned_planets));
         if (!owned) return core::Result<void>::failure(owned.error());
-        const auto credit_cap = sim::math::multiply(*cap->value, owned.value());
+        const auto credit_cap = sim::math::multiply(per_planet, owned.value());
         if (!credit_cap) return core::Result<void>::failure(credit_cap.error());
         tactical::EconomyPlayer player{input.player, input.credits, participant ? *faction->space_unit_cap : 0U,
             input.ai, input.reinforcement_yaw, input.tech, input.max_tech};

@@ -4,6 +4,7 @@
 set(EAWR_CAMPAIGN_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/galactic_ai_runtime.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/galactic_story_scripts.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/galactic_story_target.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/galactic_story_tray.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/galactic_object_perception.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/galactic_ai_stock_runtime.cpp"

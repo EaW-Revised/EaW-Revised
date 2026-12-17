@@ -512,6 +512,7 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                     // L1.3: a lane job a skipped finish left in flight is joined before anything touches the population
                     // (the view's finish runs on every exit of its step, so this is a backstop for the invariant).
                     if (map_state->particle_lane) static_cast<void>(map_state->particle_lane->join());
+                    renderer.measure_submit(map_state->perf_trace.has_value(), PerfTrace::fine_particle_timings());
                     live_session->trace_frames(map_state->perf_trace.has_value());
                     population->trace_frames(map_state->perf_trace.has_value());
                     if (sound) sound->trace_frames(map_state->perf_trace.has_value());
@@ -639,9 +640,11 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                                 FrameTimer timer(emitters->clone_prepare_timer(), true);
                                 const auto shown = live_session->clone_frame(*population, ship, tick);
                                 const animation::Player* player = population->live_clip(ship);
-                                if (!shown || !shown->death || player == nullptr) return std::nullopt;
+                                if (!shown || (player != nullptr && !shown->death)) return std::nullopt;
                                 const auto transform = population->live_transform(shown->pose);
                                 if (!transform) return std::nullopt;
+                                // No death clip: no bones, so its proxies run on the rest pose (BP-46).
+                                if (player == nullptr) return UnitEmitters::ClonePose{*transform, {}};
                                 const auto held = population->held_clip_bones(ship, shown->death->position,
                                     shown->death->blend_from);
                                 if (!held.empty()) return UnitEmitters::ClonePose{*transform,
@@ -652,12 +655,12 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                             },
                             // #456: a model projectile's pose at a sample's tick.
                             [input = frame_input.get(), population, effects](const std::size_t ship, const double tick)
-                                -> std::optional<sim::math::Mat3x4> {
+                                -> std::optional<ProjectileSample> {
                                 if (effects == nullptr) return std::nullopt;
-                                const auto pose = effects->projectile_model_pose_at(ship,
+                                return effects->projectile_model_pose_at(*population, ship,
                                     [input](const std::uint64_t at) { return input->snapshot_at(at); }, tick);
-                                return pose ? population->live_transform(*pose) : std::nullopt;
                             },
+                            [effects](const ProjectileSample::Stamp posed) { effects->record_projectile_pose(posed); },
                             in.camera, in.presented_tick, in.reveal,
                             [live_session](const sim::EntityId entity) { return live_session->unit_opacity(entity); },
                             in.unfogged_props,
@@ -829,14 +832,28 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                     const bool combat_owed = window(true);
                     // The rest owns the merged flush from here, at its end (also on a failure).
                     merged_flush.armed = false;
-                    // L1.3: the lane's tail on the main thread, after the join.
+                    // L1.3: the main thread can read the posed ship boxes during the lane.
                     auto finish_lane = [live_session, effects, sound, map_state, combat_owed, latches,
-                                        lane_frame, settle_lane, retire_clones]() -> core::Result<void> {
+                                        lane_frame, settle_lane, retire_clones, population, retiring]() -> core::Result<void> {
                         // The frame's latches go back to the live values when the particle work ends, on every exit.
                         struct LatchRelease final {
                             ParticleLatches& latches;
                             ~LatchRelease() { latches.clear(); }
                         } latch_release{*latches};
+                        // Ordinary space frames: build the pick list on main while the lane still works.
+                        // Both only read the posed population. If retirement may change it, keep the
+                        // normal post-retirement build. Capture and quit frames already settled above.
+                        if (!lane_frame->settled && retiring->empty() && map_state->battle) {
+                            try {
+                                FrameTimer timer(map_state->perf_trace ? &map_state->hud_ms : nullptr, true);
+                                map_state->battle->prepare_space_picks(*live_session, *population);
+                                // Pose data only. Radar permission and selection follow battle input as usual.
+                                map_state->prepare_minimap_squadrons();
+                            } catch (...) {
+                                settle_lane(); // the lane must release its inputs before the latches clear
+                                throw;
+                            }
+                        }
                         settle_lane();
                         const ParticleFrameOutput& out = lane_frame->out;
                         retire_clones();
@@ -1039,6 +1056,7 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
                                  : std::function<void(std::size_t, std::size_t)>{},
                 .compose_texture_budget_bytes = compose_texture_default_budget_bytes,
                 .release_compose_pins = true,
+                .attract_texture_plan = state.options.attract.has_value(),
                 .texture_prefetch = population_uses_texture_prefetch(live, state.live_options.texture_prefetch),
                 .texture_prefetch_solid_state = population_uses_texture_prefetch(live, state.live_options.texture_prefetch)
                     && game_data_volumes_solid_state(ViewerPath::utf8(state.options.game_root), ViewerPath::utf8(state.options.mod_root)),
@@ -1100,6 +1118,7 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
             .shader_filesystem = state.shader_generation ? state.filesystem : nullptr,
             .model_prefetch_solid_state = game_data_volumes_solid_state(ViewerPath::utf8(state.options.game_root),
                                                                         ViewerPath::utf8(state.options.mod_root)),
+            .overlap_attract_scene = state.options.attract.has_value() && state.live_options.texture_prefetch,
             .report_path = state.options.report_path,
             .capture_path = state.options.capture_path,
             .warmup_frames = state.options.warmup_frames,

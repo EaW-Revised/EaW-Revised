@@ -1076,4 +1076,18 @@ std::string authoritative_state_sha256(
     return core::sha256_hex(std::span(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
 }
 
+std::optional<GlobalTable> encode_global_table(const ValueList& items) {
+    detail::ByteWriter out;
+    detail::write_value(out, Value{items});
+    if (!out.ok()) return std::nullopt;
+    return GlobalTable{std::move(out.bytes())};
+}
+
+std::optional<Value> decode_global_table(const GlobalTable& table) {
+    detail::ByteReader in(table.encoded);
+    Value value;
+    if (!detail::read_value(in, value, 0) || !in.at_end() || !std::holds_alternative<ValueList>(value.data)) return std::nullopt;
+    return value;
+}
+
 } // namespace eawr::script::authoritative

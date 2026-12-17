@@ -3,7 +3,9 @@
 #include "eawr/campaign/setup_plan.hpp"
 #include "eawr/campaign/game_session.hpp"
 #include "eawr/core/load_note.hpp"
+#include <map>
 #include <memory>
+#include <string>
 #include <set>
 
 namespace eawr::diagnostics { class GcMemory; }
@@ -40,6 +42,12 @@ struct ProductionPreparation {
 // WGEP-69: effective inherited original-type values precede the shared zero defaults.
 [[nodiscard]] core::Result<sim::galactic::CensusType> prepare_census_type(
     const units::GalacticType&, sim::galactic::TypeId, std::span<const FleetTypeBinding> bindings = {}, core::LoadNoteBuffer* notes = nullptr);
+// The same type against the bindings' identity index, built once by census_identities: a caller that prepares every bound
+// type does not index the bindings again for each.
+using CensusIdentities = std::map<std::string, sim::galactic::TypeId>;
+[[nodiscard]] core::Result<CensusIdentities> census_identities(std::span<const FleetTypeBinding>);
+[[nodiscard]] core::Result<sim::galactic::CensusType> prepare_bound_census_type(
+    const units::GalacticType&, sim::galactic::TypeId, const CensusIdentities&, core::LoadNoteBuffer* notes = nullptr);
 // WGP-191: Planet data is separate from the ordinary starting-force type table.
 // The resolved object reader supplies power; an absent reader stays unknown.
 [[nodiscard]] core::Result<sim::galactic::CensusType> prepare_census_planet(

@@ -39,14 +39,17 @@ bone that becomes visible again gets a new instance, and the previous
 instance's drain continues beside it. This is the reference implementation's
 rule. The FoC debug build instead establishes the reset on reappearance in
 [battle presentation](battle-presentation.md) BP-48; retail observation remains
-unverified. The MapMode respawn policy below retains the reference behaviour.
+unverified. MapMode follows BP-48 and the [particle walk](walks/particles.md)
+PS-03 on both hide and reappearance. A hidden host keeps its existing
+particles regardless of `leave_particles`. PS-04 describes scene removal
+and PS-06 describes owner lifetime. U01 leaves individual removal timing open.
 
 ## EAWR contract
 
 `particles::AttachmentLifecycle`
 (`include/eawr/presentation/particles/attachment_lifecycle.hpp`) is
 header-only. It composes the public `EffectRegistry` API: `spawn`,
-`set_frame`, `set_mesh_frame`, `advance`, `detach` and `release`. It adds no
+`set_frame`, `set_mesh_frame`, `advance`, `detach`, `stop_emission` and `release`. It adds no
 source file to any build and changes no registry, CPU or Player behaviour.
 
 The owner calls `step(visible, frame, mesh, delta, camera)` once per
@@ -55,11 +58,14 @@ presentation sample. `visible` is the host bone's
 Each step does the following, in order:
 
 1. **Visibility edge.** At most one of these happens:
-   - Active generation and hidden: `EffectRegistry::detach` is called once.
-     `released` drops the generation. `draining` moves it to the drain list.
-     The slot is then empty, so later hidden samples do nothing (V-03).
-   - No active generation, visible, and either no generation has started yet
-     or the policy is `respawn`: one generation is spawned (V-04, V-05).
+   - When an active generation becomes hidden, the default `HidePolicy::detach`
+     calls `EffectRegistry::detach` once. The reference flag selects immediate
+     release or draining. Land idle attachments select `HidePolicy::stop_emission`
+     and always move the generation to the drain list. Both policies empty the
+     active slot so later hidden samples cannot repeat the transition.
+   - When visible with no active generation, spawn one if none has started
+     yet or the policy allows reappearance. Reset clears
+     pending drains first (BP-48). Respawn keeps them (V-04, V-05).
 2. **Host frames.** The sample's emitter frame (and mesh frame, for a proxy
    mesh binding) goes to the active generation and to every drain (V-06).
 3. **Advance.** Every live instance advances once. A generation's first
@@ -138,7 +144,7 @@ works as follows:
 ## MapMode idle-clip owner
 
 `--eawr-map-effect-animation <none|idle>` (default `none`) is the MapMode
-owner of V-02 to V-06 for land maps. With `none`, MapMode samples only the
+option for land attachment visibility. With `none`, MapMode samples only the
 bind pose, as before: a static bind pose has no visibility edge, so nothing
 detaches, and the report is unchanged byte for byte apart from timing.
 
@@ -161,7 +167,8 @@ With `idle`:
 - **Owner.** Every admitted record of a clip-bound placement gets a
   `particles::MapAttachmentOwner`
   (`include/eawr/presentation/particles/map_attachment_owner.hpp`, header-only).
-  It drives one `AttachmentLifecycle` with `respawn` and one drain
+  It drives one `AttachmentLifecycle` with `stop_emission` on hide,
+  `reset` on return and room for one hidden drain
   (`map_owner_max_draining`). Generation 0 waits for the first visible sample.
   Before that, at prepare time, the owner's system is spawned once into a
   throwaway registry whose backend creates nothing but accepts exactly what
@@ -237,6 +244,6 @@ With `idle`:
 | A-01 | The reference scans every animation frame in the update window (V-03, V-04). | EAWR reads the visibility of each presentation sample from `Player::sample` (EffectMode) or `Player::sample_tick` (MapMode, exact frame index). A hidden interval shorter than one sample step can be missed, and so can a visible one. Samples at 1/30 s over clips at 30 fps or slower cover every clip frame; on EffectMode's binary32 clock a loop whose duration is not exact can read a sample one frame early. |
 | A-02 | The reference advances an instance before it kills it, and back-dates a new spawn to the visible frame (V-02, V-04). | EAWR detaches before the advance, the same order as `--eawr-effect-detach-frame`, and starts a new generation with a zero-delta advance at the sample time. Timing differs by at most one sample. |
 | A-03 | Spawning also depends on the proxy's static visibility flag and its ALT/LOD selection (V-04, V-07). `ResetAnimation` kills proxies whose bind visibility is hidden. | Not modelled in the helper or in EffectMode. MapMode's admission already classifies hidden proxies; any ALT/LOD selection belongs to its owner. |
-| A-04 | BP-48 establishes the debug-build reset on reappearance; retail observation remains unverified. | MapMode retains the reference respawn policy; matching the reset there needs code. |
+| A-04 | BP-48 and PS-03 establish debug-build drain on hide and reset on return. Retail observation remains unverified. | Land idle attachments drain with either flag value and reset on return. EffectMode keeps reference detach and offers respawn (V-05). BP-48 does not establish end-of-effect detach behaviour. |
 | A-05 | The reference keeps any number of drains alive. | EAWR bounds drains per attachment (default 8). A drain cut short by the bound is released early and counted. |
 | A-06 | The reference's owner is `RenderObject`, and every attached proxy of a live object goes through V-02 to V-04. | EffectMode drives the helper, and MapMode does for admitted land attachments of placements with a bound idle clip, only under `--eawr-map-effect-animation idle`. The clip is an EAWR corpus-naming observation, not the original's clip selection. MapMode draws the mesh in bind pose. Hardpoint, death and proxy-replacement owners are not wired: MapMode has no event source for them (see G-02 in particle-system-detach.md). |

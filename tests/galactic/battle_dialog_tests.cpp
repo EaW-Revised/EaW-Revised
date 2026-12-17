@@ -20,6 +20,24 @@ int main() {
         const PixelRect fallback{50, 10, 12, 8};
         const auto from_auto = spectate_button_rect(left, fallback, fallback, {0, 0, 80, 60}, 0);
         assert(from_auto.width == 12 && from_auto.height == 8 && from_auto.x == 32);
+        // #10375: "Stay out" hangs under the shell's lowest drawn part, centred between the two join buttons.
+        const auto under = stay_out_button_rect(left, right, left, 40, 0);
+        assert(under.x == 30 && under.y == 42.5 && under.width == 20 && under.height == 10);
+        // #10375: the baked button art: the backdrop cut to the button grown by its side inset (5), moved, UVs interpolated.
+        using eawr::data::ui::ShellTriangle;
+        const std::vector<ShellTriangle> backdrop{{{{{{0, 0}, {0, 0}}, {{100, 0}, {1, 0}}, {{100, 100}, {1, 1}}}}, "art"},
+            {{{{{0, 0}, {0, 0}}, {{100, 100}, {1, 1}}, {{0, 100}, {0, 1}}}}, "art"}};
+        const auto art = button_frame_art(backdrop, {0, 0, 100, 100}, {5, 40, 30, 10}, 20, -10);
+        assert(!art.empty());
+        float low_x = 1000, high_x = -1000, low_y = 1000, high_y = -1000;
+        for (const auto& triangle : art) for (const auto& vertex : triangle.vertices) {
+            low_x = std::min(low_x, vertex.position.x); high_x = std::max(high_x, vertex.position.x);
+            low_y = std::min(low_y, vertex.position.y); high_y = std::max(high_y, vertex.position.y);
+            assert(std::abs(vertex.uv.x - (vertex.position.x - 20) / 100) < 1e-5F);
+            assert(std::abs(vertex.uv.y - (vertex.position.y + 10) / 100) < 1e-5F);
+        }
+        assert(low_x == 20 && high_x == 60 && low_y == 25 && high_y == 45);
+        assert(button_frame_art(backdrop, {5, 0, 90, 100}, {5, 40, 30, 10}, 0, 0).empty()); // no inset
     }
     // Legacy #9305, WGUI-187: the list, faction icon and graph colour is the resolver result; the name keeps the authored one.
     {
@@ -58,10 +76,18 @@ int main() {
         assert(pending_battle_title(join, join_text) == "Example: TEXT_EAWR_BATTLE_JOIN_PENDING 12");
         assert(battle_join_caption(join, 0, join_text) == "TEXT_EAWR_BATTLE_JOIN Alpha");
         assert(battle_join_caption(join, 1, join_text) == "TEXT_EAWR_BATTLE_JOIN Beta");
-        // #9635: the third join button names the seat's current state, and its tooltip what a press does from there.
-        assert(battle_stay_out_caption(join_text) == "TEXT_EAWR_STAY_OUT" && battle_stay_out_caption(join_text, false) == "TEXT_EAWR_STAY_OUT");
-        assert(battle_stay_out_caption(join_text, true) == "TEXT_EAWR_SPECTATING");
-        assert(battle_stay_out_tooltip(join_text) == "TEXT_EAWR_STAY_OUT_TIP" && battle_stay_out_tooltip(join_text, true) == "TEXT_EAWR_SPECTATING_TIP");
+        // #9635, #10375: the button that stays out reads "Stay out" in every state.
+        assert(battle_stay_out_caption(join_text) == "TEXT_EAWR_STAY_OUT");
+        assert(battle_stay_out_tooltip(join_text) == "TEXT_EAWR_STAY_OUT_TIP");
+        // #10375: "Stay out" or an agreed watch closes the prompt for this battle.
+        {
+            BattleDialogView shown = join; shown.conflict = 7;
+            assert(!battle_join_prompt_dismissed(shown, 0) && !battle_join_prompt_dismissed(shown, 6) && battle_join_prompt_dismissed(shown, 7));
+            shown.join_spectating = true;
+            assert(battle_join_prompt_dismissed(shown, 0));
+            shown.join = false;
+            assert(!battle_join_prompt_dismissed(shown, 7));
+        }
         assert(battle_join_enabled(join, false) && !battle_join_enabled(join, true));
         join.join_allowed = false; assert(!battle_join_enabled(join, false));
         join.join_allowed = true; join.join_sides_allowed = false; assert(!battle_join_enabled(join, false, BattleChoice::join_first) && battle_join_enabled(join, false)); join.join_sides_allowed = true;

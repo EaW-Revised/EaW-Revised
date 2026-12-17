@@ -133,6 +133,7 @@ public:
         std::uint32_t restarts{};
         std::uint32_t waited{};
         LandPathStats stats;
+        std::uint64_t pass_work_base{};  // cumulative work at begin_pass, before charging the triggering step
         std::vector<Node> nodes;
         std::vector<Entry> open;
         std::vector<std::uint32_t> cells, kept;

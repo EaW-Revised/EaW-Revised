@@ -40,10 +40,11 @@ enum class NativeEffectKind : std::uint16_t {
     identity_reservation = 21, // coordinator-reserved: S9b entity/invasion ID frontiers (GFS-A22)
     story_ai_usage = 22, // world-owned script actor facts
     object_despawn = 23, // script removal without battle scoring
-    debug_console = 24 // DC-5 #8378: a debug-console credit grant or creation, applied by the campaign's debug executor
+    debug_console = 24, // DC-5 #8378: a debug-console credit grant or creation, applied by the campaign's debug executor
+    player_stance = 25 // #6819: a script's Make_Ally / Make_Enemy, and the reset when a tactical battle returns
 };
 // The highest kind a journal may carry (framing checks use it, so a new kind moves only this line).
-inline constexpr NativeEffectKind last_native_effect_kind = NativeEffectKind::debug_console;
+inline constexpr NativeEffectKind last_native_effect_kind = NativeEffectKind::player_stance;
 struct NativeEffect {
     std::uint64_t frontier{}, sequence{};
     NativeEffectPhase phase{};

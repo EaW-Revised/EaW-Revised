@@ -124,6 +124,9 @@ struct UnitType final {
     // FW-25/26: presentation memory only; excluded from content identity.
     bool last_state_visible_under_fow{};
     bool initial_state_visible_under_fow{};
+    // WNO-45: neither HIDE_WHEN_FOGGED nor TEAM in its Behavior or SpaceBehavior list, so fog never hides the object.
+    // AI-only, excluded from content identity.
+    bool never_fogged{};
     std::optional<std::uint32_t> neutral_fog_animation_index; // FW-30: presentation only
     bool shielded{}; // SHIELDED in its Behavior or SpaceBehavior list (#74)
     // WLAB-08 (#3238): a land type with DISABLE_FORCE_ABILITIES and an authored Disable_Force_Abilities_Range. Land tables only.
@@ -157,7 +160,10 @@ struct UnitType final {
     std::optional<PermanentWeaponSwap> permanent_weapon_swap;
     std::optional<Fixed> passive_missile_shield_radius;
     std::optional<Fixed> ranged_target_z_adjust;
+    std::optional<Fixed> fire_inaccuracy_fixed_radius; // DG-24: Targeting_Fire_Inaccuracy_Fixed_Radius
     bool powered{};  // POWERED in its Behavior or SpaceBehavior list: it has an energy pool (#361)
+    bool requires_base_power{}; // Requires_Base_Power, space tables only (BP-01)
+    bool provides_base_power{}; // an automatic space Base_Power_Ability (BP-01)
     bool ion_stun_effect{}; // ION_STUN_EFFECT in its Behavior or SpaceBehavior list: it can be ion stunned (#561)
     bool damage_tracking{}; // DAMAGE_TRACKING in its Behavior or SpaceBehavior list: its rate of damage taken (WCC-82)
     std::optional<CollisionBounds> collision; // collidable meshes of its model (#74)
@@ -179,6 +185,10 @@ struct UnitType final {
     Movement team_movement; // WMV-44: the spawned container's own formation inputs
     std::optional<Fixed> team_reveal_range;
     Fixed team_dense_fow_multiplier{Fixed::from_raw(Fixed::scale / 2)};
+    // V-03/WSQ-05a: a craft that authors Create_Team is a team of one when it flies alone; its container's
+    // reveal range (REVEAL containers only) and dense factor.
+    std::optional<Fixed> team_of_one_reveal_range;
+    Fixed team_of_one_dense_fow_multiplier{Fixed::from_raw(Fixed::scale / 2)};
     // WSQ-60: container trace metadata, independent of the craft's combat durability.
     std::optional<Fixed> team_hull; // Tactical_Health, including the debug-build default
     std::optional<Fixed> team_shield_points;

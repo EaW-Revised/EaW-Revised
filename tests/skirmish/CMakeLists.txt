@@ -288,6 +288,12 @@ eawr_add_game_data_test(NAME foc_ai_station_pace
         "$<TARGET_FILE:ai_progression_probe>" "${CMAKE_CURRENT_BINARY_DIR}/station-pace")
 set_tests_properties(foc_ai_station_pace PROPERTIES
     SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data" TIMEOUT 1800)
+# #10503: the stock AIs must reach tech 2 and buy units from their level-2 starbase (ten game minutes).
+eawr_add_game_data_test(NAME foc_ai_tier2_buys
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/tier2_buys_check.py"
+        "$<TARGET_FILE:ai_progression_probe>" "${CMAKE_CURRENT_BINARY_DIR}/tier2-buys")
+set_tests_properties(foc_ai_tier2_buys PROPERTIES
+    SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data;ai-tier2" TIMEOUT 1800)
 # Coordinator-defined #3716 acceptance remains outside CTest/default release
 # suites while the timing gap is open. This target is deliberately not ALL.
 add_custom_target(foc_ai_extractor_lifetime
@@ -398,7 +404,7 @@ target_compile_features(skirmish_sandbox_identity_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(skirmish_sandbox_identity_tests)
 add_test(NAME skirmish_sandbox_identity_contracts COMMAND skirmish_sandbox_identity_tests)
 add_executable(land_session_tests land_session_tests.cpp)
-target_link_libraries(land_session_tests PRIVATE eawr::checkpoint eawr::skirmish eawr::platform)
+target_link_libraries(land_session_tests PRIVATE eawr::checkpoint eawr::skirmish eawr::platform eawr::ui_model eawr::presentation eawr::ui_data)
 target_compile_features(land_session_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(land_session_tests)
 add_test(NAME land_session_contracts COMMAND land_session_tests)
@@ -438,6 +444,21 @@ eawr_target_project_warnings(land_ai_session_tests)
 add_test(NAME land_ai_session_contracts COMMAND land_ai_session_tests)
 set_tests_properties(land_ai_session_contracts PROPERTIES TIMEOUT 300)
 
+# #9238: XML-attached object scripts run in a land session (attach, pump, scripted death, workers, checkpoint).
+add_executable(land_object_script_tests land_object_script_tests.cpp)
+target_link_libraries(land_object_script_tests PRIVATE eawr::script_foc eawr::skirmish eawr::platform)
+target_compile_features(land_object_script_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(land_object_script_tests)
+add_test(NAME land_object_script_contracts COMMAND land_object_script_tests)
+set_tests_properties(land_object_script_contracts PROPERTIES TIMEOUT 300)
+
+add_executable(land_object_script_stock_tests land_object_script_stock_tests.cpp)
+target_link_libraries(land_object_script_stock_tests PRIVATE eawr::script_foc eawr::skirmish eawr::platform eawr::platform_live_ai)
+target_compile_features(land_object_script_stock_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(land_object_script_stock_tests)
+eawr_add_game_data_test(NAME land_object_script_stock COMMAND land_object_script_stock_tests --installed)
+set_tests_properties(land_object_script_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data" TIMEOUT 1800)
+
 add_executable(land_ai_plan_audit_tests land_ai_plan_audit.cpp)
 target_link_libraries(land_ai_plan_audit_tests PRIVATE eawr::script_foc eawr::skirmish)
 target_compile_features(land_ai_plan_audit_tests PRIVATE cxx_std_20)
@@ -471,6 +492,8 @@ eawr_add_game_data_test(NAME land_order_sample_stock COMMAND land_order_measure_
 set_tests_properties(land_order_sample_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data" TIMEOUT 1800)
 eawr_add_game_data_test(NAME land_m1_contact_orders COMMAND land_order_measure_tests --tank-contacts)
 set_tests_properties(land_m1_contact_orders PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data;land" TIMEOUT 300)
+eawr_add_game_data_test(NAME land_scout_corner_orders COMMAND land_order_measure_tests --scout-corners)
+set_tests_properties(land_scout_corner_orders PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data;land" TIMEOUT 300)
 # The full measurement (about 40 minutes) is a manual tool: configure with -DEAWR_LAND_MEASURE=ON to register it, then
 # ctest -R land_order_measure_stock -V (windows_build.py ... --game-data --ctest-verbose keeps its tables in the test log).
 option(EAWR_LAND_MEASURE "Register the manual land order measurement test (about 40 minutes, report only)" OFF)
@@ -488,8 +511,8 @@ eawr_target_project_warnings(land_factory_buy_tests)
 eawr_add_game_data_test(NAME land_factory_buy_stock COMMAND land_factory_buy_tests --installed)
 set_tests_properties(land_factory_buy_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data" TIMEOUT 1800)
 
-add_executable(land_combat_tests land_combat_tests.cpp)
-target_link_libraries(land_combat_tests PRIVATE eawr::checkpoint eawr::skirmish eawr::platform)
+add_executable(land_combat_tests land_combat_tests.cpp land_two_seat_tests.cpp)
+target_link_libraries(land_combat_tests PRIVATE eawr::checkpoint eawr::skirmish eawr::platform eawr::net)
 target_compile_features(land_combat_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(land_combat_tests)
 add_test(NAME land_combat_contracts COMMAND land_combat_tests)
@@ -528,6 +551,10 @@ eawr_target_project_warnings(land_start_tests)
 add_test(NAME land_start_contracts COMMAND land_start_tests)
 eawr_add_game_data_test(NAME land_start_stock_maps COMMAND land_start_tests --installed "${EAWR_SKIRMISH_FIXTURES}")
 set_tests_properties(land_start_stock_maps PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" TIMEOUT 1800)
+eawr_add_game_data_test(NAME land_start_stock_endor COMMAND land_start_tests --endor)
+set_tests_properties(land_start_stock_endor PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" TIMEOUT 1800)
+eawr_add_game_data_test(NAME land_start_stock_vehicles COMMAND land_start_tests --vehicles-only)
+set_tests_properties(land_start_stock_vehicles PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" TIMEOUT 1800)
 
 add_executable(land_formation_tests land_formation_tests.cpp)
 target_link_libraries(land_formation_tests PRIVATE eawr::checkpoint eawr::skirmish eawr::platform)

@@ -135,6 +135,26 @@ core::Result<void> Engine::apply_galactic_policy(tactical::PlayerId id, const ga
     return core::Result<void>::success();
 }
 
+void Engine::release_goals(PlayerAi& player, authoritative::ScriptScheduler& scripts) {
+    std::set<std::uint64_t> released;
+    std::vector<std::uint64_t> plans;
+    for (const auto& [plan_id, plan] : player.running) { plans.push_back(plan_id); released.insert(plan.goal); }
+    for (const auto plan_id : plans) finish_plan(player, plan_id, scripts, true);
+    for (auto& goal : player.active) if (!released.contains(goal.id)) release(player, goal);
+    player.active.clear(); player.proposed.clear();
+    player.proposal_blocks = 0; player.proposal_blockers.clear();
+    player.proposal_counts.clear(); player.exclusion_counts.clear();
+}
+
+void Engine::release_taken_controller(PlayerAi& player, authoritative::ScriptScheduler& scripts) {
+    if (!host_->ai_controller_taken(player.player) || (player.running.empty() && player.active.empty() && player.proposed.empty())) return;
+    const auto native_record_write = native_record_scope();
+    native_records_changed(player.player, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 21, 22, 23, 24, 32, 33});
+    native_records_changed(0, {29});
+    mark_native_state_changed();
+    release_goals(player, scripts);
+}
+
 core::Result<void> Engine::replace_galactic_player_type(tactical::PlayerId id, std::string_view type_name, std::string_view level,
     authoritative::ScriptScheduler& scripts) {
     const auto native_record_write = native_record_scope();
@@ -148,14 +168,7 @@ core::Result<void> Engine::replace_galactic_player_type(tactical::PlayerId id, s
     // The old instance's work ends the way a plan's own end does: every running plan is abandoned (finish_plan releases its goal,
     // task forces, blocks, reservations, pad claims and refunds its funds, and stages its script's removal). The goals that held a
     // plan were released there; the rest release here.
-    std::set<std::uint64_t> released;
-    std::vector<std::uint64_t> plans;
-    for (const auto& [plan_id, plan] : player->running) { plans.push_back(plan_id); released.insert(plan.goal); }
-    for (const auto plan_id : plans) finish_plan(*player, plan_id, scripts, true);
-    for (auto& goal : player->active) if (!released.contains(goal.id)) release(*player, goal);
-    player->active.clear(); player->proposed.clear();
-    player->proposal_blocks = 0; player->proposal_blockers.clear();
-    player->proposal_counts.clear(); player->exclusion_counts.clear();
+    release_goals(*player, scripts);
     // The controller is new: no learning, no template policy, nothing due yet.
     player->activations.clear(); player->goal_outcomes.clear(); player->plan_outcomes.clear(); player->plan_success.clear();
     player->goal_success.clear(); player->unit_survival.clear(); player->target_goal_success.clear(); player->target_plan_success.clear();
@@ -477,7 +490,11 @@ core::Result<void> Engine::before_service(const World& world,
     std::optional<core::Diagnostic> turn_failure;
     for (PlayerAi& player : players_) {
         if (turn_failure) break;
-        if (!host_->ai_admitted(player.player)) continue;
+        if (!host_->ai_admitted(player.player)) {
+            const TurnScope turn(*this, player);
+            release_taken_controller(player, scripts);
+            continue;
+        }
         // S-T3b: this player's writes to engine-wide state stage in its effects until the commit below.
         const TurnScope turn(*this, player);
         if (staggered() && !player.galactic && staged() != &player.effects)
@@ -548,6 +565,7 @@ void Engine::commit_global_values(authoritative::ServiceReport& report) {
         const auto payload = std::visit([](const auto& part) -> std::size_t {
             using T = std::decay_t<decltype(part)>;
             if constexpr (std::is_same_v<T, std::string>) return 9 + part.size();
+            else if constexpr (std::is_same_v<T, authoritative::GlobalTable>) return 9 + part.encoded.size();
             else if constexpr (std::is_same_v<T, bool>) return 10;
             else return 8;
         }, scalar);
@@ -579,21 +597,24 @@ void Engine::commit_global_values(authoritative::ServiceReport& report) {
             row.effective_value = "GlobalValue write refused; prior registry preserved";
             report.load_notes.push_back(std::move(row));
         };
-        if (args.size() != 2) { note("GlobalValue.Set table ignored; cross-instance graph identity is unimplemented (L-55)"); return true; }
+        if (args.size() != 2) { note("GlobalValue.Set table holding engine objects ignored (L-55)"); return true; }
         const auto old = globals_.find(*key);
         const bool deleting = std::holds_alternative<std::monostate>(args[1].data);
         const auto old_bytes = old == globals_.end() ? 0 : row_bytes(old->first, old->second);
         const auto* text = std::get_if<std::string>(&args[1].data);
         const auto* number = std::get_if<Real>(&args[1].data);
         const auto* boolean = std::get_if<bool>(&args[1].data);
-        if (!deleting && !text && !number && !boolean) {
+        std::optional<authoritative::GlobalTable> table;
+        if (const auto* list = std::get_if<authoritative::ValueList>(&args[1].data)) table = authoritative::encode_global_table(*list);
+        if (!deleting && !text && !number && !boolean && !table) {
             note("GlobalValue.Set unsupported value ignored; registry unchanged (L-55)"); return true;
         }
         if (!deleting && (key->size() > galactic_ai::native_state_max_text_bytes
-                || (text && text->size() > galactic_ai::native_state_max_text_bytes))) {
+                || (text && text->size() > galactic_ai::native_state_max_text_bytes)
+                || (table && table->encoded.size() > galactic_ai::native_state_max_text_bytes))) {
             note("GlobalValue.Set refused by project archive quotas; registry unchanged (L-55)"); return true;
         }
-        const auto payload = text ? 9 + text->size() : boolean ? std::size_t{10} : std::size_t{8};
+        const auto payload = text ? 9 + text->size() : table ? 9 + table->encoded.size() : boolean ? std::size_t{10} : std::size_t{8};
         const auto added_bytes = deleting ? 0 : 2 * (8 + key->size()) + payload;
         const auto remaining = retained - old_bytes;
         const auto count = globals_.size() + (!deleting && old == globals_.end() ? 1U : 0U);
@@ -612,6 +633,7 @@ void Engine::commit_global_values(authoritative::ServiceReport& report) {
         else if (number) globals_[*key] = *number;
         else if (text) globals_[*key] = *text;
         else if (boolean) globals_[*key] = *boolean;
+        else if (table) globals_[*key] = std::move(*table);
         if (deleting) global_writes_.emplace_back(*key, std::nullopt);
         else global_writes_.emplace_back(*key, globals_.at(*key));
         return true;
@@ -735,6 +757,11 @@ core::Result<void> Engine::after_service(authoritative::ServiceReport& report) {
                 if (auto* owner = actor != nullptr ? player_ai(actor->owner) : nullptr)
                     owner->order_locks.emplace(actor->id, OrderLock{frame_});
             }
+            continue;
+        }
+        if (operation == "new_orders" && arguments.size() == 2) {
+            // EX-31: an object's own movement order, from any script, takes it out of its movement blocks.
+            if (const auto unit = handle_id(arguments[1], handle_game_object)) new_orders(*unit);
             continue;
         }
         Plan* plan = mutable_plan_of_instance(command.issuer);
@@ -1057,15 +1084,21 @@ core::Result<void> Engine::after_service(authoritative::ServiceReport& report) {
             if (const auto* flag = std::get_if<bool>(&arguments[1].data))
                 if (auto* goal = find_goal(*player, plan->goal); goal && goal->potential) goal->potential->target_contrast_disabled = !*flag;
         } else if (operation == "release" && tf != taskforces_.end() && arguments.size() >= 3) {
-            if (const auto unit = handle_id(arguments[2], handle_game_object)) {
-                remove_member(tf->second, *unit);
-                player->assigned.erase(*unit);
+            if (const auto handle = handle_id(arguments[2], handle_game_object)) {
+                // EX-62: a unit the script knows by its creation reference is released as the unit itself.
+                const ViewUnit* named = host_->view != nullptr ? host_->view->find(*handle) : nullptr;
+                const sim::EntityId unit = named != nullptr ? named->id : *handle;
+                const bool member = std::find(tf->second.units.begin(), tf->second.units.end(), unit) != tf->second.units.end();
+                remove_member(tf->second, unit);
+                player->assigned.erase(unit);
+                if (member) release_claim(*player, plan->goal, unit);
             }
         } else if (operation == "release_all" && tf != taskforces_.end()) {
             fail_galactic_assembly_members(tf->second, std::nullopt);
             for (const sim::EntityId unit : tf->second.units) {
                 return_galactic_actor(tf->second, unit);
                 player->assigned.erase(unit);
+                release_claim(*player, plan->goal, unit);
             }
             tf->second.units.clear();
         } else if (operation == "collect" && tf != taskforces_.end()) {

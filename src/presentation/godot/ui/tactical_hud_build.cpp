@@ -680,6 +680,14 @@ std::shared_ptr<OverlayBuild> build_battle_overlay_begin(HudState& state, const 
         }
         return EawrBattleOverlay::Font{state.fonts->font(resolved), resolved.point_size};
     };
+    // TM-09, GHUD-S66: the pause text and Resume Game are text buttons, which the original draws with a bold request.
+    const auto bold_font = [&](const std::string& face, const std::int32_t points, const std::string& use) {
+        auto font = overlay_font(face, points, use);
+        const auto retail = state.fonts->retail_text(state.fonts->resolve({face, points}, state.options.language), 1);
+        font.font = retail.font;
+        font.smear = retail.smear;
+        return font;
+    };
     const auto game_text = [&](const std::string_view key) {
         const data::ui::TextEntry* entry = text_database ? text_database->find(key) : nullptr;
         if (entry == nullptr) {
@@ -707,14 +715,14 @@ std::shared_ptr<OverlayBuild> build_battle_overlay_begin(HudState& state, const 
     overlay.win = colour(state.message_looks.win);
     overlay.lose = colour(state.message_looks.lose);
     const auto [banner_face, banner_points] = component_font("text_attack");
-    overlay.banner = overlay_font(banner_face, banner_points, "pause banner");
+    overlay.banner = bold_font(banner_face, banner_points, "pause banner");
     overlay.paused = colour(state.message_looks.pending);
     // BEP-03/TP-07: the fallback and extra project captions keep their 12-point face.
     // The native Resume caption below uses the component's authored point size.
     const auto [button_face, button_points] = component_font("attack_button");
     overlay.button = overlay_font(button_face, 12, "battle buttons");
     overlay.button_colour = colour(resume_colour);
-    overlay.native_button = overlay_font(button_face, button_points, "native Resume button");
+    overlay.native_button = bold_font(button_face, button_points, "native Resume button");
     overlay.button_emboss = resume_component && resume_component->flag(data::ui::Field::text_emboss);
     overlay.button_outline = resume_component && resume_component->flag(data::ui::Field::text_outline);
     if (auto pause = model::pause_shell(filesystem, catalog)) {
@@ -735,6 +743,7 @@ std::shared_ptr<OverlayBuild> build_battle_overlay_begin(HudState& state, const 
             const auto rollover = resume_component->list(data::ui::Field::mouse_over_texture_name);
             if (!rollover.empty() && !rollover.front().empty()) {
                 overlay.pause_rollover = state.command_texture(rollover.front(), "Resume rollover");
+                overlay.pause_rollover_swap = resume_component->flag(data::ui::Field::swap_texture);
             }
         }
         if (!overlay.pause_text || !overlay.pause_button) state.warn("EAWR-UI-0320", "pause shell lacks its text/button anchors");
@@ -824,14 +833,15 @@ void build_battle_overlay_finish(HudState& state, const std::shared_ptr<OverlayB
                 return BuiltDialog{};
             }
             const auto theme = theme_for(size);
-            auto built = build_dialog(*dialog, theme, nullptr, model::Placement::full_screen);
+            auto built = build_dialog(*dialog, theme, nullptr, model::Placement::full_screen_stretched);
             built.frame->set_theme(build_theme(theme, *textures, *fonts));
             for (auto& gadget : built.gadgets) {
                 if (auto* label = Object::cast_to<EawrUiLabel>(gadget.control)) {
                     // WBF-43/44: results replaces the skin's default title/time
                     // ink with white; the authored font and alignment remain.
                     if (gadget.id == "IDC_TITLE_STATIC" || gadget.id == "IDC_TIME_STATIC") {
-                        const String role = gadget.statement == "RTEXT" ? "R_Text" : "L_Text";
+                        const String role = gadget.statement == "RTEXT" ? "R_Text"
+                            : gadget.statement == "LTEXT" ? "L_Text" : "Global_Default";
                         label->add_theme_color_override(role + String("_top"), Color(1, 1, 1, 1));
                         label->add_theme_color_override(role + String("_bottom"), Color(1, 1, 1, 1));
                     }
@@ -841,6 +851,12 @@ void build_battle_overlay_finish(HudState& state, const std::shared_ptr<OverlayB
                         label->set_text(text(gadget.caption));
                         if (gadget.caption.starts_with("TEXT_")) state.warn("EAWR-UI-0321", gadget.caption + " is not in the text DB; the key is shown");
                     }
+                } else if (auto* button = Object::cast_to<EawrUiButton>(gadget.control)) {
+                    // MNU-45: the dialog is built without a text lookup, so a button (Save Replay) gets its caption
+                    // from the game's text like the labels above; Continue is captioned again by the overlay.
+                    const auto* entry = state.text_database ? state.text_database->find(gadget.caption) : nullptr;
+                    if (entry) button->set_text(text(data::ui::to_utf8(entry->value)));
+                    else if (gadget.caption.starts_with("TEXT_")) state.warn("EAWR-UI-0321", gadget.caption + " is not in the text DB; the key is shown");
                 }
             }
             return built;

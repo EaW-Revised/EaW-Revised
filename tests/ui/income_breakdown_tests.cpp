@@ -207,6 +207,19 @@ void test_rows() {
     expect(modded && modded->footer == std::vector<gib::Row>{{"TEXT_EAWR_INCOME_SIPHON", "4"}},
         "a 1x multiplier is not shown");
 
+    // WGUI-191: a siphon is a row of its own and comes off the total; no siphon footer beside it.
+    auto drained = inputs;
+    drained.siphon_loss = f(4);
+    const auto smuggled = gib::build_tooltip(*parse_text(with("<Line Source=\"Base\">B</Line>")).value, drained);
+    expect(smuggled && smuggled->rows == std::vector<gib::Row>{{"B", "+40"}, {"Other", "+5"}, {"TEXT_INCOME_SMUGGLER", "-4"}}
+        && smuggled->total.amount == "+81" && smuggled->footer.empty(), "the smuggler row precedes the reduced total");
+
+    // WGUI-192: without the breakdown only the viewer's own corruption share and piracy income are listed.
+    expect(gib::unpermitted_rows(test_labels, f(12), f(3)) == std::vector<gib::Row>{
+        {"TEXT_ENCYCLOPEDIA_PLANET_CORRUPTION_INCOME", "+12", true}, {"TEXT_INCOME_PIRACY:", "+3", true}},
+        "corruption share, then piracy income");
+    expect(gib::unpermitted_rows(test_labels, {}, Fixed{}).empty(), "nothing to add leaves the header alone");
+
     sim::galactic::PlanetIncomeForecast blocked;
     blocked.actual = Fixed{};
     blocked.breakdown = std::vector<Line>{{Line::Kind::blocked, 0, Fixed{}}};

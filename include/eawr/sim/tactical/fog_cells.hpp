@@ -70,10 +70,15 @@ struct FogFlash {
     math::Fixed radius{};
 };
 
-// One whole-map reveal command of the tick (V-20): the recipient, and whether it restores the player's own fog.
+// One reveal command of the tick: a whole-map reveal or its restore (V-20), or, when `handle` is nonzero, a script's local
+// reveal or its undo (V-25).
 struct FogRevealChange {
     PlayerId player{};
     bool restore{};
+    std::uint64_t handle{}; // V-25: the script's reveal handle; 0 for a whole-map change
+    bool undo{};            // V-25: release the handle's cells
+    math::Fixed x{}, y{};   // V-25: the reveal centre
+    math::Fixed inner{}, outer{}; // V-25: open cells within the larger radius, dense cells within `outer`
 };
 
 // Per-player cell grids, the value copy retail keeps per player, plus each revealer's
@@ -93,10 +98,18 @@ public:
     // owned by those players after a range modifier event; player IDs are sorted and unique.
     // revealers are in strictly increasing ID. Per-row work is
     // partitioned; the result does not depend on the executor.
+    // V-04: `teams`, when given, are the players with their current teams (a story battle's Make_Ally and Make_Enemy move a
+    // player to another team, TL-24). A circle reveals for every player on its owner's team; when a player's team differs
+    // from the one the grids were last marked with, every circle is first released from the grids of its owner's former
+    // allies and marked again for its current ones.
     [[nodiscard]] core::Result<void> advance(std::uint64_t tick, bool service,
         std::span<const FogRevealer> revealers, const PartitionExecutor& executor,
         std::span<const FogFlash> flashes = {},
-        std::span<const PlayerId> force_players = {});
+        std::span<const PlayerId> force_players = {},
+        std::span<const Player> teams = {});
+    // V-04: the teams the grids are marked with, without marking (a checkpoint restores the grids and the story teams that
+    // marked them). Players not listed keep their team.
+    void set_teams(std::span<const Player> teams) noexcept;
 
     // V-20: holds the entire grid for this player across ordinary refresh. Transactional,
     // with row assignments partitioned; retained snapshots keep their previous rows.
@@ -105,7 +118,13 @@ public:
     // fogged; the holds were kept up to date while the map was revealed), and ordinary refresh resumes. A player with no whole-map
     // reveal is left as it is. Same transaction rules as reveal_all.
     [[nodiscard]] core::Result<void> restore_fog(PlayerId player, const PartitionExecutor& executor);
-    // One reveal command, in command order: reveal_all, or restore_fog when `change.restore`.
+    // V-25: a script's local reveal: holds the cells of its circle in that player's grid (each cell held once more, its value
+    // 255) and keeps them under `handle` until undo_reveal releases them. A repeated handle fails.
+    [[nodiscard]] core::Result<void> local_reveal(const FogRevealChange& change);
+    // V-25: releases the cells `handle` holds (they regrow, V-15) and forgets it; an unknown handle changes nothing.
+    void undo_reveal(std::uint64_t handle);
+    // One reveal command, in command order: a local reveal or its undo when `change.handle` is set, otherwise reveal_all,
+    // or restore_fog when `change.restore`.
     [[nodiscard]] core::Result<void> apply_reveal(const FogRevealChange& change, const PartitionExecutor& executor);
 
     // Whether a unit at `position` is unfogged for the player_index-th player: its cell is in
@@ -122,6 +141,8 @@ public:
     [[nodiscard]] const FogRules& rules() const noexcept { return rules_; }
     // V-20: whether the player's whole map is revealed (reveal_all, until restore_fog).
     [[nodiscard]] bool fully_revealed(PlayerId player) const noexcept { return full_reveals_.contains(player); }
+    // V-25: the script reveals that hold cells, by handle.
+    [[nodiscard]] std::size_t local_reveal_count() const noexcept { return local_reveals_.size(); }
     // Hashed state: every anchor in ascending ID, then every player's values.
     void append_state(std::vector<std::uint8_t>& bytes) const;
 
@@ -137,6 +158,18 @@ private:
         friend constexpr bool operator==(const Anchor&, const Anchor&) noexcept = default;
     };
 
+    // V-25: a script reveal's circle in one player's grid, from which its held cells are found again at its undo.
+    struct LocalReveal {
+        PlayerId player{};
+        std::int32_t column{};
+        std::int32_t row{};
+        std::int32_t radius{};       // open cells
+        std::int32_t dense_radius{}; // dense cells
+        friend constexpr bool operator==(const LocalReveal&, const LocalReveal&) noexcept = default;
+    };
+    // Adds (`hold`) or removes one hold on each cell of the circle in that player's grid; a new hold also shows the cell.
+    void hold_circle(std::size_t player_index, const LocalReveal& reveal, bool hold);
+
     FogRules rules_{};
     std::vector<Player> players_;
     std::shared_ptr<const std::map<EntityId, Anchor>> anchors_ = std::make_shared<const std::map<EntityId, Anchor>>();
@@ -147,6 +180,7 @@ private:
     mutable std::vector<std::shared_ptr<const std::vector<std::uint8_t>>> flat_values_;
     std::size_t copied_grid_bytes_{};
     std::set<PlayerId> full_reveals_; // V-20; canonical only when nonempty
+    std::map<std::uint64_t, LocalReveal> local_reveals_; // V-25, by handle; canonical only when nonempty
     std::shared_ptr<const std::vector<std::uint8_t>> dense_;
 };
 

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 
@@ -43,6 +44,40 @@ inline void write_index_bytes(const std::span<const std::uint32_t> topology, con
     return previous != nullptr && current != nullptr
         && std::memcmp(previous, current, static_cast<std::size_t>(previous_size)) == 0;
 }
+
+// Only the group's final arrays cross the renderer boundary. Each emitter stages two
+// contiguous planes in ordinary CPU storage, keeping the previous commit for exact comparison.
+class MergedEmitterBytes final {
+public:
+    void prepare(const std::size_t vertex_bytes, const std::size_t attribute_bytes) {
+        if (vertex_bytes > current_.max_size() || attribute_bytes > current_.max_size() - vertex_bytes)
+            throw std::length_error("merged particle buffer too large");
+        const auto size = vertex_bytes + attribute_bytes;
+        if (pending_) {
+            // A second pack before commit replaces the pending data and always dirties the group.
+            current_.resize(size);
+        } else {
+            previous_.resize(size);
+            current_.swap(previous_);
+        }
+        comparable_ = !pending_ && split_ == vertex_bytes;
+        pending_ = true;
+        split_ = vertex_bytes;
+    }
+
+    [[nodiscard]] std::uint8_t* vertices() noexcept { return current_.data(); }
+    [[nodiscard]] std::uint8_t* attributes() noexcept { return current_.data() + split_; }
+    [[nodiscard]] bool unchanged() const noexcept {
+        return comparable_ && same_bytes(previous_.data(), static_cast<std::int64_t>(previous_.size()),
+            current_.data(), static_cast<std::int64_t>(current_.size()));
+    }
+    void commit() noexcept { pending_ = false; }
+
+private:
+    std::vector<std::uint8_t> current_, previous_;
+    std::size_t split_{};
+    bool pending_{}, comparable_{};
+};
 
 // `--eawr-particle-merge-additive [on|off]`: the merge is on by default; the flag turns it off only
 // with the value "off". A bare flag, "on" or any other next argument leaves it on (the next

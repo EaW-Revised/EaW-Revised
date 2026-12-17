@@ -408,6 +408,8 @@ void ViewerHost::_process(const double delta) {
     // #9053: during a window drag our per-resize work waits; it runs once when the drag settles.
     if (auto* window = get_window()) settle_root_resize(*window);
     refresh_render_viewport_sizes();
+    cover_dock();
+    fit_settled_window();
     if (console_ != nullptr) console_->poll_notices(); // #9969: a queued console command the battle refused later
     if (startup_splash_pending_) {
         if (startup_splash_frames_++ == 0) return;
@@ -444,9 +446,11 @@ void ViewerHost::_process(const double delta) {
     const auto desired_mouse_mode = capture_preview ? Input::MOUSE_MODE_CAPTURED
         : map_mode_ && map_mode_->battlecam_active() && !options_mode_
         && !input_focus(*get_viewport()).modal_open ? Input::MOUSE_MODE_HIDDEN
-        : confine ? Input::MOUSE_MODE_CONFINED : Input::MOUSE_MODE_VISIBLE;
-    if ((!galactic_mode_ || options_mode_) && input && input->get_mouse_mode() != desired_mouse_mode)
-        input->set_mouse_mode(desired_mouse_mode);
+        : confine ? confined_mouse_mode : Input::MOUSE_MODE_VISIBLE;
+    if ((!galactic_mode_ || options_mode_) && input) {
+        if (input->get_mouse_mode() != desired_mouse_mode) input->set_mouse_mode(desired_mouse_mode);
+        if (display) keep_pointer_inside(*display, *input, confine && desired_mouse_mode == confined_mouse_mode);
+    }
     // BCAM-33: retail's one-axis rule works on each pointer move event. Godot merges a frame's moves into one event by default,
     // which would keep only the larger axis of the whole frame's sum; the preview turns that merging off and restores it on exit.
     if (input && capture_preview != preview_unaccumulated_) {
@@ -616,7 +620,7 @@ void ViewerHost::process_battle_frame(const double delta) {
             UtilityFunctions::print("EAWR battle left with exit code ", *exit_code);
             const auto return_start = StartupTrace::Clock::now();
             world_capture_.clear();
-            // Quit Game in the battle's menu goes to the main menu, not back to the setup screen.
+            // A multiplayer Quit Game goes to the main menu; a single-player one returns to setup (WBF-48, WBF-49).
             const bool to_menu = front_end_ && (saved_battle_from_front_end_ || map_mode_->leave_to_menu());
             // A battle that stops with an error names it (the load's or the session's own failure text).
             const std::string stopped_with(*exit_code != 0 ? map_mode_->failure() : std::string_view{});

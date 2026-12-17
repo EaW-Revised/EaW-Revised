@@ -759,7 +759,7 @@ core::Result<void> session_detail::Tick::deliver_redirected_impact(const EntityI
     const auto recipient = staged.find(id);
     if (recipient == staged.end() || !recipient->second.durability) return core::Result<void>::success();
     const auto arriving = arrivals.find(id);
-    if (arriving != arrivals.end() && arriving->second.frame < arrival_visible_frame) return core::Result<void>::success();
+    if (arriving != arrivals.end() && arrival_hides_hits(arriving->second)) return core::Result<void>::success();
     auto& unit = recipient->second;
     const auto defense = craft_defense.find(id);
     hit.defense = math::Fixed::from_raw((defense == craft_defense.end() ? 0 : defense->second.raw())
@@ -796,7 +796,7 @@ core::Result<void> session_detail::Tick::deliver_area_impact(const Projectile& p
     const auto target = staged.find(recipient.id);
     if (target == staged.end() || !target->second.durability) return core::Result<void>::success();
     const auto arriving = arrivals.find(recipient.id);
-    if (arriving != arrivals.end() && arriving->second.frame < arrival_visible_frame) return core::Result<void>::success();
+    if (arriving != arrivals.end() && arrival_hides_hits(arriving->second)) return core::Result<void>::success();
     const auto* profile = impl_->health_profile(target->second);
     const auto defense = craft_defense.find(recipient.id);
     const auto modifier = math::Fixed::from_raw((defense == craft_defense.end() ? 0 : defense->second.raw())
@@ -1004,7 +1004,8 @@ core::Result<bool> session_detail::Tick::redirect_projectile_impact(const UnitSt
         std::vector<CombatEvent>& combat_events, std::uint32_t& hardpoint, auto& deliver_blast,
         std::size_t& flight_index) {
     if (source != staged.end() && !impl_->abilities.profiles.empty()) {
-        const auto handlers = impl_->redirect_blaster_handlers(target->second, source->second, staging_->ledgers.value());
+        const auto handlers = impl_->redirect_blaster_handlers(target->second, source->second, staging_->ledgers.value(),
+            named_ability_locks_);
         bool deflected = false;
         CombatRandom random(impl_->setup.seed, tick, projectile.id, redirect_blaster_slot);
         CombatRandom direction_random(impl_->setup.seed, tick, projectile.id, redirect_blaster_direction_slot);
@@ -1156,7 +1157,7 @@ core::Result<void> session_detail::Tick::commit_projectile_flight(std::size_t& f
     // #530 PU-37: a hidden arriving unit takes no damage; the projectile is spent. PU-38: a
     // visible one takes the elevated vulnerability for the rules' duration.
     const auto arriving = arrivals.find(*flight->hit);
-    if (arriving != arrivals.end() && arriving->second.frame < arrival_visible_frame) {
+    if (arriving != arrivals.end() && arrival_hides_hits(arriving->second)) {
         return core::Result<void>::success();
     }
     const auto arrival_defense = target->second.arrival_vulnerable_until ? impl_->economy.vulnerability : math::Fixed{};
@@ -1366,7 +1367,7 @@ core::Result<void> session_detail::Tick::late_impacts() {
         const auto recipient = staged.find(id);
         if (recipient == staged.end() || !recipient->second.durability) return core::Result<void>::success();
         const auto arriving = arrivals.find(id);
-        if (arriving != arrivals.end() && arriving->second.frame < arrival_visible_frame) return core::Result<void>::success();
+        if (arriving != arrivals.end() && arrival_hides_hits(arriving->second)) return core::Result<void>::success();
         auto& unit = recipient->second;
         const auto defense = craft_defense.find(id);
         hit.defense = math::Fixed::from_raw((defense == craft_defense.end() ? 0 : defense->second.raw())
@@ -1645,6 +1646,10 @@ core::Result<void> session_detail::Tick::service_self_destruct(UnitStage& staged
             impl_->ability_spawns.push_back({blast.id, spawn.type, AbilityKind::self_destruct, unit.state.owner, id,
                 unit.state.position, unit.state.rotation, tick + 1, false, {}});
             projectiles.push_back(blast);
+        }
+        // WSD-14: the named unit is created before its creator dies, as the original does.
+        if (const auto type = profile->abilities[*slot].spawned_object_type; type != 0) {
+            if (auto born = create_ability_object(unit.state, type); !born) return born;
         }
         events.push_back(destruction_event(tick, EventKind::unit_destroyed, unit.state, 0, unit.state.owner));
         killed.push_back(unit.state);

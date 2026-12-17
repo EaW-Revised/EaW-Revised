@@ -190,11 +190,28 @@ PlanetHudFacts observed_hud_facts(const sim::galactic::ObservedPlanet& observati
     return result;
 }
 
+ObjectId planet_hover_under_pointer(const std::span<const PlanetHoverCandidate> candidates, const float pointer_x,
+    const float pointer_y, const bool other_control_hovered) {
+    if (other_control_hovered) return {};
+    for (const auto& candidate : candidates)
+        if (pointer_x >= candidate.x && pointer_x < candidate.x + candidate.width
+            && pointer_y >= candidate.y && pointer_y < candidate.y + candidate.height) return candidate.id;
+    return {};
+}
+
+std::optional<std::int64_t> planet_label_ground_filled(const PlanetHudFacts& facts) {
+    // #10319: the label row fills by live ground structures against the slot count, both data. The ground base level
+    // is a separate, clamped production gate and does not drive the fill.
+    if (!facts.ground_level_known || !facts.ground_structure_count) return std::nullopt;
+    const auto count = static_cast<std::int64_t>(*facts.ground_structure_count);
+    return facts.ground_capacity ? std::min(count, std::max<std::int64_t>(0, *facts.ground_capacity)) : count;
+}
+
 PlanetHoverLevels planet_hover_levels(const PlanetHudFacts& facts, const std::optional<std::int64_t> space_max,
     const std::optional<std::int64_t> ground_max) {
     PlanetHoverLevels result;
-    // The live starbase maximum is validated at five; keep the same bound for authored-only fallback.
-    result.space_max = std::clamp<std::int64_t>(facts.space_capacity.value_or(space_max.value_or(0)), 0, 5);
+    // #10319: the station maximum is the planet's data (the chain length of the mod), with no fixed bound.
+    result.space_max = std::max<std::int64_t>(0, facts.space_capacity.value_or(space_max.value_or(0)));
     result.ground_max = std::max<std::int64_t>(0, facts.ground_capacity.value_or(ground_max.value_or(0)));
     if (facts.space_level_known && facts.space_level)
         result.space_filled = std::clamp(*facts.space_level, std::int64_t{0}, result.space_max);
@@ -397,7 +414,7 @@ std::uint64_t label_placement_digest(const PlanetHudFacts& facts) {
     digest.add(facts.hero_ally); digest.add(facts.hero_foreign); digest.add(facts.hero_good);
     digest.add(facts.hero_evil); digest.add(facts.hero_corrupt); digest.add(facts.hero_red_green);
     digest.add(static_cast<std::uint64_t>(facts.hero_tips.size()));
-    for (const auto& tip : facts.hero_tips) { digest.add(tip.owner); digest.add(tip.type); digest.add(tip.allied); }
+    for (const auto& tip : facts.hero_tips) { digest.add(tip.owner); digest.add(tip.type); digest.add(tip.allied); digest.add(tip.stealth); }
     return digest.value();
 }
 
@@ -460,6 +477,13 @@ std::string status_effect_component_name(const PlanetStatusIcon kind) {
 std::vector<sim::galactic::TypeId> hero_tooltip_types(const std::vector<PlanetHeroTip>& heroes, const PlanetStatusIcon kind,
     const std::function<HeroSide(PlayerId)>& side_of) {
     std::vector<sim::galactic::TypeId> result;
+    for (const auto& hero : hero_tooltip_heroes(heroes, kind, side_of)) result.push_back(hero.type);
+    return result;
+}
+
+std::vector<PlanetHeroTip> hero_tooltip_heroes(const std::vector<PlanetHeroTip>& heroes, const PlanetStatusIcon kind,
+    const std::function<HeroSide(PlayerId)>& side_of) {
+    std::vector<PlanetHeroTip> result;
     HeroSide wanted = HeroSide::none;
     switch (kind) {
         case PlanetStatusIcon::hero_good: wanted = HeroSide::good; break;
@@ -472,7 +496,7 @@ std::vector<sim::galactic::TypeId> hero_tooltip_types(const std::vector<PlanetHe
         const bool listed = kind == PlanetStatusIcon::hero_ally ? hero.allied
             : kind == PlanetStatusIcon::hero_foreign ? !hero.allied
             : side_of && side_of(hero.owner) == wanted;
-        if (listed) result.push_back(hero.type);
+        if (listed) result.push_back(hero);
     }
     return result;
 }
@@ -617,6 +641,7 @@ std::string production_denial_text(sim::galactic::ProductionAdmission admission)
     case A::tech: return "Technology requirements not met";
     case A::prerequisites: return "Prerequisites not met";
     case A::locked: return "Production locked";
+    case A::disabled: return "Production disabled";
     case A::slots: return "No available slot";
     case A::planet_limit: case A::current_limit: case A::lifetime_limit: return "Build limit reached";
     case A::resource_limit: return "Production resource limit reached";

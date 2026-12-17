@@ -1089,7 +1089,8 @@ void uncaptured_capture_point_contracts() {
     }
     const auto clip = [&](const bool rebel, const bool empire) {
         eawr::assets::Animation result;
-        for (const auto& [index, visible] : {std::pair{2U, rebel}, {3U, empire}}) {
+        // UA-14: one track for every bone but the first.
+        for (const auto& [index, visible] : {std::pair{1U, true}, {2U, rebel}, {3U, empire}, {4U, false}}) {
             eawr::assets::AnimationTrack track;
             track.bone_index = index;
             track.bone_name = model.bones[index].name;

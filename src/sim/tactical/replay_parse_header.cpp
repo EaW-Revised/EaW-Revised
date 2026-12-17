@@ -1,5 +1,7 @@
 #include "replay_parse_internal.hpp"
 
+#include <algorithm>
+
 namespace eawr::sim::tactical::replay_parse_detail {
 using namespace replay_detail;
 
@@ -722,6 +724,25 @@ core::Result<void> parse_header_extensions(
                 replay.setup.opening_arrival = std::move(opening);
                 continue;
             }
+            if (tag == replay_extension_paused_frame) {
+                // #10201: version 1, the count, then the strictly increasing keys; parse_command_records checks each names a command.
+                Reader body(bytes.subspan(reader.offset(), length));
+                std::uint32_t version{}, count{};
+                if (!replay.paused_frame.empty() || !body.read_u32(version) || version != 1 || !body.read_u32(count) || count == 0
+                    || count > max_commands || body.remaining() != 20U * static_cast<std::uint64_t>(count))
+                    return fail<Parsed>(diagnostic_codes::malformed, "invalid or duplicate paused-frame extension", logical_path);
+                replay.paused_frame.resize(count);
+                for (auto& key : replay.paused_frame)
+                    if (!body.read_u64(key.tick) || !body.read_u32(key.player_id) || !body.read_u64(key.sequence))
+                        return fail<Parsed>(diagnostic_codes::malformed, "truncated paused-frame extension", logical_path);
+                if (!std::is_sorted(replay.paused_frame.begin(), replay.paused_frame.end())
+                    || std::adjacent_find(replay.paused_frame.begin(), replay.paused_frame.end()) != replay.paused_frame.end())
+                    return fail<Parsed>(diagnostic_codes::malformed, "paused-frame keys are not strictly increasing", logical_path);
+                std::vector<std::uint8_t> consumed(length);
+                if (!reader.read_bytes(consumed))
+                    return fail<Parsed>(diagnostic_codes::malformed, "truncated paused-frame extension", logical_path);
+                continue;
+            }
             if (tag == replay_extension_market_purchases) {
                 if (!replay.setup.campaign || replay.setup.campaign->market_abilities)
                     return fail<Parsed>(diagnostic_codes::malformed, "market purchases require a campaign", logical_path);
@@ -923,7 +944,7 @@ core::Result<void> parse_header_extensions(
                 && replay.setup.cinematic_seats.empty() && !replay.setup.match_identity
                 && !replay.setup.departure_policy && replay.setup.beacon_rules.empty()
                 && !replay.setup.attract_pool && !replay.setup.native_scene && object_turn_count == 0
-                && replay.setup.domain == BattleDomain::space && !replay.setup.tsw && !replay.setup.debug_permitted && marked_garrisons.empty() && !replay.setup.story && !replay.setup.opening_arrival)) {
+                && replay.setup.domain == BattleDomain::space && !replay.setup.tsw && !replay.setup.debug_permitted && marked_garrisons.empty() && !replay.setup.story && !replay.setup.opening_arrival && replay.paused_frame.empty())) {
             return fail<Parsed>(diagnostic_codes::malformed, "invalid replay header extension length", logical_path);
         }
     }

@@ -1,6 +1,7 @@
 #include "../support/result.hpp"
 #include "galactic_support.hpp"
 #include "ability_fixture.hpp"
+#include "eawr/campaign/tactical_return.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/campaign/debug_console_live.hpp"
 #include <limits>
@@ -640,6 +641,116 @@ void attached_object_script_checkpoint() {
         expect(live_hash == reference_hash, "type-bound object restore is equal across worker counts");
     }
 }
+// TR's RandomEnable library on the object host: FindPlanet (the newest of a repeated name, RGC-113), the random calls
+// (RGC-195..198, the same draws at every worker count) and Lock_Tech / Unlock_Tech.
+void object_script_random_and_planet_calls() {
+    auto config = ability_fixture::base_setup();
+    config.debug_commands = true;
+    const auto owner = config.players.front().player_id;
+    config.production->technology_types = {{1000, 0, false, false, {owner}}};
+    config.seats.push_back({{99}, config.players.front().player_id, galactic::SeatKind::script, 0, true, 0});
+    const auto directory = std::filesystem::temp_directory_path() / "eawr-object-random" / "Data";
+    std::filesystem::create_directories(directory / "scripts" / "gameobject");
+    std::filesystem::create_directories(directory / "XML");
+    {
+        std::ofstream output(directory / "scripts" / "gameobject" / "probe.lua", std::ios::binary);
+        output << "function Base_Definitions() ServiceRate = 0 end\n"
+                  "function main()\n"
+                  "    Planet = FindPlanet(\"alpha\")\n"
+                  "    Free = GameRandom.Free_Random(1, 30000)\n"
+                  "    Synced = GameRandom(1, 30000)\n"
+                  "    local owner = Find_Player(\"Probe\")\n"
+                  "    owner.Unlock_Tech(Find_Object_Type(\"ScriptedProbe\"))\n"
+                  "    owner.Lock_Tech(Find_Object_Type(\"ScriptedProbe\"))\n"
+                  "    Done = 1\n"
+                  "    while true do coroutine.yield(true) end\n"
+                  "end\n";
+    }
+    const auto write_xml = [&](std::string_view name, std::string_view text) {
+        std::ofstream output(directory / "XML" / name, std::ios::binary);
+        output << text;
+    };
+    write_xml("GameObjectFiles.xml", "<Game_Object_Files><File>Objects.xml</File></Game_Object_Files>");
+    write_xml("HardpointDataFiles.xml", "<Hard_Point_Files/>");
+    write_xml("FactionFiles.xml", "<Faction_Files/>");
+    write_xml("CampaignFiles.xml", "<Campaign_Files/>");
+    write_xml("SFXEventFiles.xml", "<SFXEvent_Files/>");
+    write_xml("TradeRouteFiles.xml", "<Trade_Route_Files/>");
+    write_xml("Objects.xml", R"XML(<Types>
+        <SpaceUnit Name="ScriptedProbe"><Behavior>DUMMY_STARSHIP</Behavior><Lua_Script>Probe</Lua_Script></SpaceUnit>
+        </Types>)XML");
+    eawr::vfs::MountSpec mount; mount.layer_id = "object-random"; mount.data_root = directory;
+    const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+    const auto catalog = take(eawr::data::load_catalog(files, eawr::data::Profile::foc));
+    const std::vector<campaign::FleetTypeBinding> types{{1000, "ScriptedProbe"}};
+    const auto content = take(campaign::load_world_object_scripts(files, catalog.catalog, types));
+    auth::SessionConfig script_config; script_config.seed = 913; script_config.galactic_clock = true;
+    const campaign::GalacticObjectEffectsFactory effects = [](galactic::GalacticSession&,
+            const eawr::sim::PartitionExecutor&) {
+        return eawr::core::Result<std::shared_ptr<auth::ImmediateEffectHost>>::success(std::make_shared<NoObjectEffectsHost>());
+    };
+    campaign::GalacticStoryPlayers players;
+    players.players.push_back({config.players.front().player_id, "Probe"});
+    players.factions = {"Probe"};
+    players.planets = {{"Alpha", 5}, {"Alpha", 9}};
+    players.types = {{"ScriptedProbe", 1000}};
+    std::optional<std::array<std::int32_t, 2>> reference;
+    for (const std::size_t workers : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto game = take(campaign::GameSession::create(config));
+        // Script commands are applied by the story engine's committer, which only a session with a plot has.
+        galactic::story::SubPlotDef plot; plot.name = "idle.xml"; plot.owner = owner;
+        galactic::story::EventDef event; event.name = "IDLE"; event.type = "STORY_CLICK_GUI"; event.params[0] = {"never"};
+        plot.events.push_back(std::move(event));
+        check(game.install_story({}, {{owner, "idle.xml"}}, {plot}));
+        check(campaign::install_world_object_scripts(game, content, script_config, players,
+            std::make_shared<campaign::GalacticStoryLink>(), effects));
+        // The live provider's two script calls: UNLOCK_TECH and LOCK_TECH move the named type between the lists.
+        std::vector<std::string> rewards;
+        game.set_story_rewards([&rewards](auto& world, const auto& record, const auto&)
+            -> eawr::core::Result<campaign::GameSession::StoryRewardOutcome> {
+            using Outcome = eawr::core::Result<campaign::GameSession::StoryRewardOutcome>;
+            const bool unlock = record.reward_type == "UNLOCK_TECH";
+            rewards.push_back(record.reward_type + " " + (record.reward_params[0].empty() ? "" : record.reward_params[0].front()));
+            const auto applied = world.apply_production_lock(galactic::GalacticSession::script_tech_write(record.owner, 1000, unlock));
+            if (!applied) return Outcome::failure(applied.error());
+            return Outcome::success({true, {}});
+        });
+        for (int tick = 0; tick < 3; ++tick) (void)take(game.step(executor));
+        const auto snapshot = game.galaxy().snapshot();
+        const auto& accounts = snapshot->production()->players;
+        const auto account = std::find_if(accounts.begin(), accounts.end(), [&](const auto& row) { return row.player == owner; });
+        expect(account != accounts.end() && account->locked == std::vector<galactic::TypeId>{1000}
+                && account->unlocked.empty(),
+            "the player's type is unlocked and then locked, and only on the locked list");
+        auto* scheduler = game.galactic_scripts()->object_scheduler();
+        const auto attached = scheduler->object_scripts();
+        expect(!attached.empty(), "the probe object script attaches");
+        if (attached.empty()) return;
+        // Every probe object runs the script once: one unlock then lock per instance, in instance order.
+        std::vector<std::string> expected;
+        for (std::size_t at = 0; at < attached.size(); ++at)
+            expected.insert(expected.end(), {"UNLOCK_TECH ScriptedProbe", "LOCK_TECH ScriptedProbe"});
+        std::string seen = std::to_string(attached.size()) + " scripts:";
+        for (const auto& reward : rewards) seen += " [" + reward + "]";
+        expect(rewards == expected, "Unlock_Tech and Lock_Tech reach the reward provider in call order: " + seen);
+        const auto global = [&](std::string_view name) { return take(scheduler->read_global(attached.front().instance, name)); };
+        const auto planet = global("Planet"), free = global("Free"), synced = global("Synced"), done = global("Done");
+        expect(done.has_value(), "the script runs past the random and tech calls");
+        const auto* handle = planet ? std::get_if<auth::Handle>(&planet->data) : nullptr;
+        expect(handle && handle->id == 9, "FindPlanet answers the newest planet of that name");
+        const auto number = [](const std::optional<auth::Value>& value) {
+            return value ? std::get_if<eawr::script::numeric::LuaNumber>(&value->data) : nullptr;
+        };
+        const auto* first = number(free);
+        const auto* second = number(synced);
+        expect(first && second, "both random calls answer a number");
+        if (!first || !second) return;
+        const std::array<std::int32_t, 2> drawn{static_cast<std::int32_t>(*first), static_cast<std::int32_t>(*second)};
+        if (!reference) reference = drawn;
+        expect(drawn == *reference, "the draws are equal across worker counts");
+    }
+}
 // The data's base library defines TestValid in Lua. Its load must succeed, and a module that does fail to load is
 // published with the step (one line for many instances) instead of leaving every script silently dead.
 void object_script_load_errors_are_published() {
@@ -1056,6 +1167,33 @@ void pending_conflict_barriers(const std::uint64_t resolve_tick, const bool paus
     expect(windowed > 0 && resaved_windowed > 0, "barriers and re-saves were taken inside the pause window");
     expect(station_owner_checked > 0, "a pending conflict exercised the station owner round trip");
     if (published_progress) expect(progress_windowed > 0, "the progress save/load completion proof exercised initiated windows");
+}
+// #10372: a galaxy the player paused keeps serving the AI on every paused step (the retained manager admits them), so after more paused
+// steps than the batch window the AI tick leads the frame by more than the window. Such a save must reload on the same build.
+void player_paused_ai_lead_resave() {
+    const auto config = victory_setup(); const auto identities = cp::game_identities(config);
+    const eawr::sim::InlineExecutor serial;
+    auto options = scripted_options();
+    options.configure_galactic = [&](auth::ScriptedGalacticSession& host) {
+        auto configured = configure_gc(host);
+        if (configured) check(host.set_ai_engine(std::make_shared<PausedPlanning>()));
+        return configured;
+    };
+    auto game = take(campaign::GameSession::create(config));
+    check(game.install_galactic_scripts(gc_scheduler(1), gc_scheduler(2)));
+    check(configure_gc(*game.galactic_scripts())); check(game.galactic_scripts()->set_ai_engine(std::make_shared<PausedPlanning>()));
+    check(game.submit({{2, {1}, 1}, galactic::PauseGalaxy{}}));
+    const auto lead = [](campaign::GameSession& session) {
+        return static_cast<std::int64_t>(session.galactic_scripts()->ai_scheduler().completed_tick())
+            - static_cast<std::int64_t>(session.galaxy().clock().galactic_frame);
+    };
+    for (int tick = 0; tick < 3 + static_cast<int>(auth::galactic_ai_batch_window) + 40; ++tick) (void)take(game.step(serial));
+    expect(game.galaxy().clock().pause_depth != 0 && lead(game) > static_cast<std::int64_t>(auth::galactic_ai_batch_window),
+        "the player-paused fixture leads the frame by more than the AI batch window");
+    const auto saved = take(cp::save_game_checkpoint(game, identities));
+    auto restored = take(cp::load_game_checkpoint(saved, identities, options, serial));
+    expect(take(cp::save_game_checkpoint(restored.session, identities)) == saved, "the player-paused save reloads canonically");
+    expect(lead(restored.session) == lead(game), "the reloaded session keeps the AI lead");
 }
 void pending_conflict_resave() {
     for (const auto resolve_tick : {std::uint64_t{0}, std::uint64_t{20}})
@@ -1612,6 +1750,16 @@ void refusals() {
     auto frontier = original; ++frontier.header.frontier.sequence; unchanged(take(cp::write_checkpoint(frontier)), identities);
     auto tick = original; tick.header.completed_tick = galactic::galactic_max_ticks + 1; unchanged(take(cp::write_checkpoint(tick)), identities);
     auto version = original; version.sections.front().version = cp::galaxy_section_version + 1; unchanged(take(cp::write_checkpoint(version)), identities);
+    {
+        auto older = original;
+        for (auto& section : older.sections) if (section.version == cp::galaxy_section_version) --section.version;
+        const auto file = take(cp::write_checkpoint(older));
+        unchanged(file, identities);
+        const auto refused = cp::load_game_checkpoint(file, identities, {}, executor);
+        expect(!refused && refused.error().code == cp::diagnostic_codes::version
+            && refused.error().message.find("unsupported galaxy section version " + std::to_string(cp::galaxy_section_version - 1)) != std::string::npos,
+            "a save with the previous galaxy section version is refused by its version");
+    }
     auto missing = original; missing.sections.erase(missing.sections.begin() + 2); unchanged(take(cp::write_checkpoint(missing)), identities);
     expect(!running.session.submit({{10, {1}, 12}, galactic::PauseGalaxy{}}), "accepted future cursor restored");
     check(running.session.submit({{11, {1}, 1}, galactic::ResumeGalaxy{}}));
@@ -1651,6 +1799,232 @@ tactical::TacticalContent fight_content(const campaign::ConflictRecord& record) 
     content.victory.humans = {1}; content.victory.countdown_frames = 2;
     for (const auto& profile : content.durability.profiles) content.victory.relevant_types.push_back(profile.type_id);
     return content;
+}
+// FL-23: pooling and the threshold, in fleet order.
+void squadron_refill_rule() {
+    const auto fraction = [](int n, int d) {
+        return eawr::sim::math::Fixed::from_raw(eawr::sim::math::Fixed::scale * n / d);
+    };
+    const auto live = [](std::vector<campaign::SquadronStrength> rows, eawr::sim::math::Fixed threshold) {
+        campaign::refill_squadrons(rows, threshold);
+        std::vector<std::uint32_t> out;
+        for (const auto& row : rows) out.push_back(row.live);
+        return out;
+    };
+    using Live = std::vector<std::uint32_t>;
+    expect(live({{1, 0, 8, 18}}, fraction(1, 2)) == Live{0}, "below the threshold the squadron is lost");
+    expect(live({{1, 0, 9, 18}}, fraction(1, 2)) == Live{18}, "exactly at the threshold it is refilled");
+    expect(live({{1, 0, 10, 18}}, fraction(1, 2)) == Live{18}, "above the threshold it is refilled");
+    expect(live({{1, 0, 4, 12}, {2, 0, 4, 12}}, fraction(1, 2)) == Live({12, 0}),
+        "two damaged squadrons pool: the first is filled from the second, which has nothing left");
+    expect(live({{1, 0, 4, 12}, {2, 1, 4, 12}}, fraction(1, 2)) == Live({0, 0}), "other types do not pool");
+    expect(live({{1, 0, 9, 12}, {2, 0, 9, 12}}, fraction(1, 2)) == Live({12, 12}), "a donor left at half is refilled");
+    expect(live({{1, 0, 9, 18}}, fraction(3, 4)) == Live{0}, "an authored threshold replaces the default");
+}
+// The synthetic galaxy with movement inputs, which name the types that are squadron objects (FL-23). The fleets' first members
+// have type 1000; `object` makes it a squadron type, else it is a company's. `reserve` gives the first fleet one more of them.
+galactic::GalacticSetup refill_setup(bool object, bool reserve = false) {
+    constexpr galactic::TypeId craft = 999, first = 1000, ship = 1001;
+    auto config = setup();
+    if (reserve) {
+        auto member = config.fleets.front().members.front();
+        member.id = take(galactic::GalacticSession::create(config)).next_entity_id();
+        config.fleets.front().members.push_back(member);
+        // A campaign battle returns each side's credits to its galactic ledger.
+        config.player_economy = galactic::PlayerEconomySetup{};
+        for (const auto& player : config.players) config.player_economy->players.push_back(
+            {player.player_id, {}, eawr::sim::math::Fixed::from_integer(1000).value(), 0, 5});
+    }
+    const auto one = eawr::sim::math::Fixed::from_integer(1).value();
+    config.rules.maximum_fleet_movement_distance = eawr::sim::math::Fixed::from_integer(100000).value();
+    config.fleet_control.emplace();
+    config.fleet_control->types = {{craft, false, true, false}, {first, false, true, object}, {ship, false, true, false}};
+    config.movement.emplace();
+    auto& movement = *config.movement;
+    movement.mode_modifier = one;
+    movement.types = {{craft, one, {}, 0, true, false, false, false}, {first, one, {}, 0, true, object, false, false},
+        {ship, one, {}, 0, true, false, false, false}};
+    for (const auto& player : config.players) movement.players.push_back({player.player_id, one, one, false});
+    for (const auto& planet : config.planets) movement.planets.push_back({planet.id, one, false});
+    for (const auto& player : config.players)
+        for (const auto& planet : config.planets) movement.access.push_back({player.player_id, planet.id, true, false});
+    if (object) for (const auto& fleet : config.fleets) for (const auto& member : fleet.members)
+        if (member.type == first) movement.contents.push_back({member.id, {{member.id + 100000, craft}}});
+    std::sort(movement.contents.begin(), movement.contents.end(),
+        [](const auto& a, const auto& b) { return a.container < b.container; });
+    return config;
+}
+// #10618: which squadrons the refill rule keeps after a fought battle. Craft 0 is the leader.
+void squadron_refill_battle() {
+    constexpr tactical::TypeId craft_type = 5001, company_squadron = 5002;
+    // `object`: the force is itself a squadron object in the galaxy; else a company that deploys as a squadron.
+    struct Case { unsigned craft, team; std::vector<unsigned> killed; bool object, authored, survives; };
+    const std::vector<Case> cases{
+        // Four craft in two teams: the second team keeps the squadron at half when the first one dies.
+        {4, 2, {0, 1}, true, false, true}, {4, 2, {0, 1, 2}, true, false, false}, {4, 2, {3}, true, false, true},
+        {4, 2, {0, 1}, true, true, false},
+        // Rogue Squadron is a hero squadron and a squadron object: 2 of 6 is lost, 3 of 6 refilled.
+        {6, 6, {0, 1, 2, 3}, true, false, false}, {6, 6, {0, 1, 2}, true, false, true},
+        // Darth Vader's company: the leader with two escorts, then alone. It stays.
+        {7, 8, {3, 4, 5, 6}, false, false, true}, {7, 8, {1, 2, 3, 4, 5, 6}, false, false, true}};
+    for (const auto& scenario : cases) {
+        std::vector<std::string> reference;
+        for (const auto workers : eawr::platform::determinism_worker_counts()) {
+            const eawr::platform::ThreadWorkerAdapter pool(workers);
+            const auto config = refill_setup(scenario.object); auto conflict = child(config);
+            const auto squadron = conflict.forces[0].id;
+            const auto type = conflict.forces[0].type;
+            const auto deployed = scenario.object ? static_cast<tactical::TypeId>(type) : company_squadron;
+            conflict.forces[0].hero = scenario.craft != 4;
+            if (!scenario.object) {
+                conflict.forces[0].tactical_type = company_squadron;
+                conflict.forces[0].purchase_type = type;
+                for (auto& unit : conflict.tactical.units) if (unit.entity_id == squadron) {
+                    unit.type_id = company_squadron; unit.purchase_type = type;
+                }
+            }
+            const auto first = conflict.id + 1;
+            const auto tail = first + scenario.craft;
+            std::vector<eawr::sim::EntityId> lead, rest;
+            for (unsigned i = 0; i < scenario.craft; ++i) {
+                tactical::UnitState unit; unit.entity_id = first + i; unit.type_id = craft_type; unit.owner = 1;
+                conflict.tactical.units.push_back(unit);
+                (i < scenario.team ? lead : rest).push_back(unit.entity_id);
+            }
+            conflict.tactical.squadrons = {{squadron, lead}};
+            if (!rest.empty()) {
+                tactical::UnitState container; container.entity_id = tail; container.type_id = deployed; container.owner = 1;
+                conflict.tactical.units.push_back(container);
+                conflict.tactical.squadrons.push_back({tail, rest, squadron});
+            }
+            std::sort(conflict.tactical.units.begin(), conflict.tactical.units.end(),
+                [](const auto& a, const auto& b) { return a.entity_id < b.entity_id; });
+            auto content = fight_content(conflict);
+            tactical::DurabilityProfile craft; craft.type_id = craft_type;
+            craft.max_hull = eawr::sim::math::Fixed::from_integer(100).value();
+            content.durability.profiles.push_back(craft);
+            if (!scenario.object) { // the company's team container, like the fleet members' own
+                auto container = craft; container.type_id = company_squadron;
+                content.durability.profiles.push_back(container);
+            }
+            std::sort(content.durability.profiles.begin(), content.durability.profiles.end(),
+                [](const auto& a, const auto& b) { return a.type_id < b.type_id; });
+            tactical::SquadronProfile profile; profile.type_id = deployed;
+            profile.members.assign(scenario.craft, craft_type); profile.offsets.resize(scenario.craft);
+            profile.max_squad_size = scenario.team;
+            tactical::CraftProfile flight; flight.type_id = craft_type;
+            flight.max_speed = eawr::sim::math::Fixed::from_integer(10).value();
+            flight.min_speed = flight.rate_of_turn = flight.lift = flight.thrust = flight.roll_rate
+                = eawr::sim::math::Fixed::from_integer(1).value();
+            content.motion.squadrons.craft = {flight};
+            content.motion.squadrons.squadrons = {profile};
+            if (scenario.authored) content.motion.squadrons.refill_threshold =
+                eawr::sim::math::Fixed::from_raw(eawr::sim::math::Fixed::scale * 3 / 4);
+            const auto identities = cp::game_identities(config);
+            auto game = take(campaign::GameSession::create(config));
+            check(game.stage_battle(conflict, content, eawr::campaign::ScriptRequirement::none));
+            const eawr::sim::InlineExecutor serial;
+            (void)take(game.step(serial));
+            std::uint64_t sequence = 0;
+            const auto kill = [&](eawr::sim::EntityId id, std::uint64_t tick) {
+                ++sequence;
+                check(game.submit({{tick, {1}, sequence}, input(conflict,
+                    {{0, 1, sequence}, {id}, tactical::DamagePayload{eawr::sim::math::Fixed::from_integer(1000).value()}})}));
+            };
+            for (const auto i : scenario.killed) kill(first + i, 2);
+            kill(conflict.forces[1].id, 12);
+            while (game.completed_tick() < 24) (void)take(game.step(pool));
+            expect(!game.battle() && game.latest_tactical_result(), "the squadron battle finishes");
+            const auto* result = game.latest_tactical_result();
+            if (!result) return;
+            expect((result->forces[0].disposition != campaign::ForceDisposition::destroyed) == scenario.survives,
+                "a squadron object's share of living craft decides whether it survives; a company's squadron stays");
+            const auto saved = take(cp::save_game_checkpoint(game, identities));
+            cp::GameLoadOptions options; options.script_requirement = eawr::campaign::ScriptRequirement::none;
+            options.content = [content](const auto&) { return eawr::core::Result<tactical::TacticalContent>::success(content); };
+            auto loaded = take(cp::load_game_checkpoint(saved, identities, options, pool));
+            expect(loaded.session.state_sha256() == game.state_sha256(), "the save directly after the battle restores");
+            if (reference.empty()) reference = {game.state_sha256()};
+            else expect(reference.front() == game.state_sha256(), "the squadron return is equal on 1/2/4/8 workers");
+        }
+    }
+}
+// #10646: a split squadron called in during a campaign battle arrives as its teams, only the first with the campaign identity,
+// and the refill rule counts the craft of all of them.
+void squadron_refill_reinforcement() {
+    constexpr tactical::TypeId craft_type = 5001;
+    // How many of the four craft die, the first team's first: that team alone leaves 2 of 4, one more leaves 1.
+    struct Case { std::size_t killed; bool survives; };
+    for (const auto scenario : {Case{2, true}, Case{3, false}}) {
+        std::vector<std::string> reference;
+        for (const auto workers : eawr::platform::determinism_worker_counts()) {
+            const eawr::platform::ThreadWorkerAdapter pool(workers);
+            const auto config = refill_setup(true, true); auto conflict = child(config);
+            const auto reserve = config.fleets.front().members.back();
+            conflict.forces.push_back({reserve.id, reserve.type, 1, config.fleets.front().id, campaign::ForceRole::reinforcement});
+            std::sort(conflict.forces.begin(), conflict.forces.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+            conflict.tactical.campaign.emplace();
+            for (const tactical::PlayerId player : {1U, 2U}) {
+                tactical::EconomyPlayer account; account.player = player; account.population_cap = 20;
+                account.credit_cap = eawr::sim::math::Fixed{};
+                conflict.tactical.campaign->players.push_back(account);
+            }
+            conflict.tactical.campaign->reserves.push_back({reserve.id, reserve.type, 1, false, 0, {}});
+            auto content = fight_content(conflict);
+            content.economy.campaign = true;
+            content.economy.players = conflict.tactical.campaign->players;
+            content.economy.campaign_population = {{reserve.type, 1}};
+            tactical::DurabilityProfile craft; craft.type_id = craft_type;
+            craft.max_hull = eawr::sim::math::Fixed::from_integer(100).value();
+            content.durability.profiles.push_back(craft);
+            std::sort(content.durability.profiles.begin(), content.durability.profiles.end(),
+                [](const auto& a, const auto& b) { return a.type_id < b.type_id; });
+            tactical::SquadronProfile profile; profile.type_id = reserve.type;
+            profile.members.assign(4, craft_type); profile.offsets.resize(4); profile.max_squad_size = 2;
+            tactical::CraftProfile flight; flight.type_id = craft_type;
+            flight.max_speed = eawr::sim::math::Fixed::from_integer(10).value();
+            flight.min_speed = flight.rate_of_turn = flight.lift = flight.thrust = flight.roll_rate
+                = eawr::sim::math::Fixed::from_integer(1).value();
+            content.motion.squadrons.craft = {flight};
+            content.motion.squadrons.squadrons = {profile};
+            auto game = take(campaign::GameSession::create(config));
+            check(game.stage_battle(conflict, content, eawr::campaign::ScriptRequirement::none));
+            const eawr::sim::InlineExecutor serial;
+            (void)take(game.step(serial));
+            std::uint64_t sequence = 0;
+            tactical::PlayerCommand call{{0, 1, 1}, {}, tactical::ReinforcePayload{reserve.type, {}, reserve.id}};
+            auto body = take(tactical::encode_command_body(call, game.battle()->initial_setup()));
+            check(game.submit({{2, {1}, ++sequence},
+                galactic::TacticalLayerCommand{conflict.id, tactical::command_body_opcode(call), std::move(body)}}));
+            while (game.completed_tick() < 200) (void)take(game.step(pool)); // past the hyperspace arrival
+            std::vector<eawr::sim::EntityId> craft_ids, tail;
+            for (const auto& team : game.battle()->squadrons()) {
+                if (team.container == reserve.id) craft_ids = team.members;
+                else if (team.company == reserve.id) tail = team.members;
+            }
+            expect(craft_ids.size() == 2 && tail.size() == 2, "the called squadron arrives as two teams of its campaign squadron");
+            if (craft_ids.size() != 2 || tail.size() != 2) return;
+            craft_ids.insert(craft_ids.end(), tail.begin(), tail.end());
+            const auto kill = [&](eawr::sim::EntityId id, std::uint64_t tick) {
+                ++sequence;
+                check(game.submit({{tick, {1}, sequence}, input(conflict,
+                    {{0, 1, sequence}, {id}, tactical::DamagePayload{eawr::sim::math::Fixed::from_integer(1000).value()}})}));
+            };
+            for (std::size_t i = 0; i < scenario.killed; ++i) kill(craft_ids[i], 201);
+            for (const auto& force : conflict.forces) if (force.owner == 2) kill(force.id, 210);
+            while (game.completed_tick() < 224) (void)take(game.step(pool));
+            expect(!game.battle() && game.latest_tactical_result(), "the reinforced squadron battle finishes");
+            const auto* result = game.latest_tactical_result();
+            if (!result) return;
+            const auto row = std::find_if(result->forces.begin(), result->forces.end(),
+                [&](const auto& force) { return force.id == reserve.id; });
+            expect(row != result->forces.end()
+                && (row->disposition != campaign::ForceDisposition::destroyed) == scenario.survives,
+                "the craft of both arrived teams decide whether the squadron survives");
+            if (reference.empty()) reference = {game.state_sha256()};
+            else expect(reference.front() == game.state_sha256(), "the reinforced squadron return is equal on 1/2/4/8 workers");
+        }
+    }
 }
 void observer_load_clock() {
     std::vector<std::string> baseline;
@@ -1949,21 +2323,21 @@ void direct_child_refusals() {
     (void)take(galaxy.step(executor));
     auto state = take(galaxy.save_checkpoint_state());
     archive::Reader in(state); Bytes world; std::uint32_t owner_version{};
-    in(owner_version, world); expect(owner_version == 8, "crafted refusal fixture reads the current owner format");
+    in(owner_version, world); expect(owner_version == 9, "crafted refusal fixture reads the current owner format");
     const auto offset = state.size() - in.remaining();
     state[offset] = 2; // parent tick now ahead of the galaxy clock without a child
     auto fresh = take(campaign::GameSession::create(config));
     const auto result = fresh.load_checkpoint_state(state);
     expect(!result && result.error().message == "inconsistent direct game barrier",
         "galaxy-only direct import refuses a lagging world clock");
-    // legacy #236, story intake: an owner blob in the previous format (7) is refused, and the message names the format found and expected.
+    // legacy #236, story intake: an owner blob in the previous format (8) is refused, and the message names the format found and expected.
     auto previous = take(galaxy.save_checkpoint_state());
-    expect(previous.size() > 4 && previous[0] == 8 && previous[1] == 0 && previous[2] == 0 && previous[3] == 0, "the owner blob starts with its format, little-endian");
-    previous[0] = 7;
+    expect(previous.size() > 4 && previous[0] == 9 && previous[1] == 0 && previous[2] == 0 && previous[3] == 0, "the owner blob starts with its format, little-endian");
+    previous[0] = 8;
     auto refusing = take(campaign::GameSession::create(config));
     const auto refused = refusing.load_checkpoint_state(previous);
-    expect(!refused && refused.error().message.find("unsupported campaign owner format 7") != std::string::npos
-        && refused.error().message.find("expected 8") != std::string::npos, "an owner blob in format 7 is refused with both formats named");
+    expect(!refused && refused.error().message.find("unsupported campaign owner format 8") != std::string::npos
+        && refused.error().message.find("expected 9") != std::string::npos, "an owner blob in format 8 is refused with both formats named");
 }
 
 auth::ScriptScheduler child_scheduler(const campaign::ConflictRecord& conflict) {
@@ -2189,9 +2563,9 @@ void child_casualty_return() {
     }
 }
 // #8670 / WGT-12: a unit the battle's script despawns (a mod's stand-in for an orbital structure) is not a casualty. A unit that is
-// really destroyed in the same battle still is. TL-22: a unit that hyperspaces away keeping its galactic link survives the battle
-// and stays in the galaxy. Both survive a save in the middle of the battle.
-void child_despawn_return() {
+// really destroyed in the same battle still is. TL-22: a unit that hyperspaces away keeping its galactic link is lost as a
+// destroyed one is, with no final blow; one whose link was cut stays in the galaxy. All survive a save in the middle of the battle.
+void child_despawn_return(const bool keep_link) {
     const auto config = setup(true); auto conflict = child(config);
     conflict.forces.clear(); conflict.tactical.units.clear();
     for (const auto& fleet : config.fleets) for (const auto& member : fleet.members) {
@@ -2201,21 +2575,23 @@ void child_despawn_return() {
     }
     const auto content = fight_content(conflict); const auto identities = cp::game_identities(config);
     const auto stand_in = conflict.forces[2].id; const auto last_enemy = conflict.forces[3].id;
+    conflict.superweapon = stand_in;
     const auto kill = [&](eawr::sim::EntityId id) { return input(conflict,
         {{0, 1, 1}, {id}, tactical::DamagePayload{eawr::sim::math::Fixed::from_integer(1000).value()}}); };
     const auto despawn = [&](eawr::sim::EntityId id) { return input(conflict, {{0, 1, 1}, {id}, tactical::ScriptDespawnPayload{}}); };
     const auto departer = conflict.forces[1].id; // the winner's second unit: its first one still holds the battle
-    const auto depart = [&](eawr::sim::EntityId id) { return input(conflict, {{0, 1, 1}, {id}, tactical::ScriptDespawnPayload{true}}); };
+    const auto depart = [&](eawr::sim::EntityId id) { return input(conflict, {{0, 1, 1}, {id}, tactical::ScriptDespawnPayload{keep_link, true}}); };
     const auto make = [&] {
         auto game = take(campaign::GameSession::create(config)); check(game.stage_battle(conflict, content, eawr::campaign::ScriptRequirement::none));
         const eawr::sim::InlineExecutor serial; (void)take(game.step(serial));
         check(game.submit({{2, {1}, 1}, despawn(stand_in)})); check(game.submit({{4, {1}, 3}, depart(departer)}));
-        check(game.submit({{12, {1}, 2}, kill(last_enemy)}));
+        check(game.submit({{4 + tactical::departure_frames + 8, {1}, 2}, kill(last_enemy)}));
         return game;
     };
+    constexpr std::uint64_t last_tick = 4 + tactical::departure_frames + 20; // the departure flies out first, then the last enemy falls
     const eawr::sim::InlineExecutor serial; auto reference = make(); std::vector<std::string> hashes;
     std::optional<campaign::BattleResult> expected_result;
-    while (reference.completed_tick() < 24) {
+    while (reference.completed_tick() < last_tick) {
         const auto tick = take(reference.step(serial)); hashes.push_back(tick.state_hash.get());
         if (tick.result) expected_result = tick.result;
     }
@@ -2228,18 +2604,20 @@ void child_despawn_return() {
     expect(forced(*expected_result, stand_in).disposition == campaign::ForceDisposition::despawned
         && forced(*expected_result, stand_in).final_blow_player == 0 && !forced(*expected_result, stand_in).hero_defeated,
         "the despawned force returns as despawned: no final blow, no hero defeat");
+    expect(!expected_result->superweapon_destroyed, "#8766: a despawned superweapon is not reported destroyed");
     expect(forced(*expected_result, last_enemy).disposition == campaign::ForceDisposition::destroyed,
         "a force destroyed in the same battle still returns as destroyed");
-    expect(forced(*expected_result, departer).disposition == campaign::ForceDisposition::survived
+    expect(forced(*expected_result, departer).disposition
+            == (keep_link ? campaign::ForceDisposition::destroyed : campaign::ForceDisposition::survived)
         && forced(*expected_result, departer).final_blow_player == 0 && !forced(*expected_result, departer).hero_defeated,
-        "TL-22: a unit that hyperspaced away keeping its galactic link returns as a survivor");
-    expect(std::none_of(expected_result->casualties.begin(), expected_result->casualties.end(),
-            [&](const auto& row) { return row.id == departer; }),
-        "TL-22: the departed unit is not a casualty");
+        "TL-22: a unit that hyperspaced away returns as lost without a final blow when it kept its galactic link, else as a survivor");
+    expect(std::any_of(expected_result->casualties.begin(), expected_result->casualties.end(),
+            [&](const auto& row) { return row.id == departer; }) == keep_link,
+        "TL-22: the departed unit is a casualty exactly when it kept its link");
     bool departer_kept = false;
     for (const auto& fleet : reference.galaxy().snapshot()->fleets())
         for (const auto& member : fleet.members) departer_kept = departer_kept || member.id == departer;
-    expect(departer_kept, "TL-22: the departed unit's galactic object stays in the galaxy");
+    expect(departer_kept != keep_link, "TL-22: the departed unit's galactic object stays only when its link was cut");
     expect(std::none_of(expected_result->casualties.begin(), expected_result->casualties.end(),
             [&](const auto& row) { return row.id == stand_in; }),
         "the despawned stand-in is not on the results screen's loss list");
@@ -2258,14 +2636,14 @@ void child_despawn_return() {
     options.content = [content](const auto&) { return eawr::core::Result<tactical::TacticalContent>::success(content); };
     for (const auto workers : eawr::platform::determinism_worker_counts()) {
         const eawr::platform::ThreadWorkerAdapter pool(workers);
-        for (const auto barrier : {3, 8}) {
+        for (const auto barrier : {3U, 8U, 4U + tactical::departure_frames + 4U}) { // before, during and after the flight
             auto game = make(); while (game.completed_tick() < static_cast<std::uint64_t>(barrier)) (void)take(game.step(pool));
             const auto saved = take(cp::save_game_checkpoint(game, identities));
             auto restored = take(cp::load_game_checkpoint(saved, identities, options, GalaxyOnlyExecutor{}));
             expect(take(cp::save_game_checkpoint(restored.session, identities)) == saved,
                 "a battle with a despawned stand-in restores canonically");
             std::optional<campaign::BattleResult> actual;
-            for (std::size_t tick = barrier; tick < 24; ++tick) {
+            for (std::size_t tick = barrier; tick < last_tick; ++tick) {
                 const auto stepped = take(restored.session.step(pool));
                 expect(stepped.state_hash.get() == hashes[tick - 1], "the restored battle continues like the uninterrupted one");
                 if (stepped.result) actual = stepped.result;
@@ -2296,6 +2674,10 @@ void child_reinforcement_return() {
             tactical::script_creation_namespace | (slot << tactical::script_reference_member_bits),
             tactical::script_creation_reinforcement | (kept ? tactical::script_creation_kept : 0U)}});
     };
+    std::vector<eawr::sim::EntityId> blocks; // the script polls all four creations once
+    for (std::uint64_t slot = 1; slot <= 4; ++slot)
+        blocks.push_back(tactical::script_creation_namespace | (slot << tactical::script_reference_member_bits));
+    const auto poll = input(conflict, {{0, 1, 1}, blocks, tactical::ScriptPollCreationsPayload{}});
     const auto kill = input(conflict, {{0, 1, 1}, {last_enemy}, tactical::DamagePayload{eawr::sim::math::Fixed::from_integer(1000).value()}});
     struct Placed {
         galactic::TypeId type{}; galactic::PlayerId owner{}; galactic::PlanetId planet{};
@@ -2331,7 +2713,8 @@ void child_reinforcement_return() {
         const eawr::sim::InlineExecutor serial; (void)take(game.step(serial));
         check(game.submit({{2, {1}, 1}, reinforce(1, 1, false)})); check(game.submit({{2, {1}, 2}, reinforce(1, 2, true)}));
         check(game.submit({{2, {1}, 3}, reinforce(3, 3, false)})); check(game.submit({{2, {1}, 4}, reinforce(3, 4, true)}));
-        check(game.submit({{8, {1}, 5}, kill}));
+        check(game.submit({{2, {1}, 5}, poll}));
+        check(game.submit({{8, {1}, 6}, kill}));
         return game;
     };
     const eawr::sim::InlineExecutor serial;
@@ -2398,7 +2781,7 @@ galactic::GalacticSetup tech_setup() {
     config.fleet_control = galactic::FleetControlSetup{{}, {{1000, false, true, false}}, {}};
     config.player_economy = galactic::PlayerEconomySetup{{{1, f(250), f(10000), 2, 5}}};
     config.fiscal = galactic::FiscalSetup{f(2500), {{1, true, f(1)}}, {}};
-    config.production = galactic::ProductionSetup{5, {{1, true, false, true, f(50), f(0), {}, {}, {}}}, {}, {}, {}};
+    config.production = galactic::ProductionSetup{5, {{1, true, false, true, f(50), f(0), {}, {}, {}, {}}}, {}, {}, {}};
     for (const auto& planet : config.planets) {
         config.fiscal->planets.push_back({planet.id, f(10)});
         galactic::PlanetProduction production;
@@ -3433,9 +3816,9 @@ int case_galactic_game_checkpoint_tests(int argc, char** argv) {
         if (argc == 3 && std::string_view(argv[1]) == "--other-build-battle-records") {
             other_build_battle_records(argv[2]); other_build_pending_record(argv[2]); return failures == 0 ? 0 : 1;
         }
-        pending_actor_checkpoint_roundtrip(); mod_description_contracts(); resume_metadata_contracts(); agreed_capture_contracts(); save_log_line_contracts(); nested_child_commands(); debug_console_backbone(); debug_console_phase1(); debug_victory_roundtrip(); large_blob_contracts<GalacticArchive>("galactic"); large_blob_contracts<TacticalArchive>("tactical"); direct_child_refusals(); direct_restore_equality(); eight_side_checkpoint_roundtrip(); owner_journal_refusal(); owner_journal_after_rebase(); human_command_history_growth(); future_native_frontier(); scripted_roundtrip(); script_binding_upgrade_checkpoint(); goal_identity_detail_contracts(); object_script_checkpoint(); on_demand_scripted_session(); attached_object_script_checkpoint(); object_script_load_errors_are_published(); victory_tail_barrier(); victory_tail_refusals(); hero_return_tail_barrier(); story_clock_refusals(); pending_conflict_resave();
+        squadron_refill_rule(); squadron_refill_battle(); squadron_refill_reinforcement(); pending_actor_checkpoint_roundtrip(); mod_description_contracts(); resume_metadata_contracts(); agreed_capture_contracts(); save_log_line_contracts(); nested_child_commands(); debug_console_backbone(); debug_console_phase1(); debug_victory_roundtrip(); large_blob_contracts<GalacticArchive>("galactic"); large_blob_contracts<TacticalArchive>("tactical"); direct_child_refusals(); direct_restore_equality(); eight_side_checkpoint_roundtrip(); owner_journal_refusal(); owner_journal_after_rebase(); human_command_history_growth(); future_native_frontier(); scripted_roundtrip(); script_binding_upgrade_checkpoint(); goal_identity_detail_contracts(); object_script_checkpoint(); on_demand_scripted_session(); attached_object_script_checkpoint(); object_script_random_and_planet_calls(); object_script_load_errors_are_published(); victory_tail_barrier(); victory_tail_refusals(); hero_return_tail_barrier(); story_clock_refusals(); pending_conflict_resave(); player_paused_ai_lead_resave();
         admission_and_fixups(); prebattle_autosave_admission(); refusals(); child_roundtrip(); observer_load_clock(); child_return_and_future_input();
-        scripted_child_barriers(); child_casualty_return(); child_despawn_return(); child_reinforcement_return();
+        scripted_child_barriers(); child_casualty_return(); child_despawn_return(true); child_despawn_return(false); child_reinforcement_return();
         if (argc != 2) throw std::runtime_error("expected corpus directory");
         corpus(argv[1]);
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

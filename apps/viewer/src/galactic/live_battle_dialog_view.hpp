@@ -220,6 +220,9 @@ private:
         // WGM-178: only the space initializer has the multiplayer bypass.
         // Read the pinned campaign mode; a live human-seat count is not that mode.
         const bool multiplayer = frame.latest && frame.latest->victory() && frame.latest->victory()->context.multiplayer;
+        // WST-128: a linked battle that starts once loaded opens no battle-pending dialog; its load follows at once.
+        // A multiplayer game keeps the prompt, where its sides vote.
+        if (!multiplayer && campaign::linked_battle_starts_when_loaded(entry)) return {};
         if (entry.layer == campaign::BattleLayer::space && frame.auto_resolve_progress
             && frame.auto_resolve_progress->conflict == entry.id && multiplayer) return {};
         // WAR-02/WGM-173: a solo conflict the local player is not part of resolves instantly and bypasses the
@@ -319,7 +322,8 @@ private:
             }
         }
     } else if (frame.result && returned_conflict && frame.result->conflict == returned_conflict->id
-        && !acknowledged.contains(frame.result->conflict)) {
+        && !acknowledged.contains(frame.result->conflict) && !campaign::battle_end_screen_skipped(*returned_conflict)) {
+        // WGP-81: a story-linked or corruption-mission battle returns straight to the galaxy.
         const auto& entry = *returned_conflict;
         const auto& result = *frame.result;
         view.conflict = entry.id;

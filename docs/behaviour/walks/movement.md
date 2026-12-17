@@ -95,10 +95,15 @@
   has one member (FM-01), so a ship's speed comes from FM-09's planning speed alone.
 - **WMV-13** (debug build, EMV-07) *Done*, for an order on a unit (attack, guard) the ship can no
   longer see (the unit is fogged, or stealthed and the ship cannot target stealth): the order's
-  point becomes the target's last observed position. When that point lies within 40 units (in the
-  plane) of the ship, the order becomes a move to where the ship stands and the ship drops its
-  attack target; otherwise the formation re-plans toward the point. So a ship that loses sight of
-  its target flies to where it last saw it and gives up there. (This settles space-orders OR-U3.)
+  point becomes the target's last observed position plus the ship's own place from the target, the
+  offset its last mapping gave it (its attack slot, or where it stood when it was already in range;
+  zero for a unit without a space layer). When that point lies within 40 units (in the plane) of
+  the ship, the order becomes a move to where the ship stands and the ship drops its attack target;
+  otherwise the formation re-plans toward the point. So a ship that loses sight of its target flies
+  to its attack slot around where it last saw it and gives up there, and one already in its slot
+  gives up at once. The first update after a mapping records the target's position without a fog
+  test, so an order on an unseen target starts from where the target is. (This settles space-orders
+  OR-U3.)
 - **WMV-14** (debug build, EMV-07; U-04 of space-movement) *Done*, otherwise: with FoC's
   `ShouldUseSpaceIdleMovement` (code default **false**; the FoC data also authors false) a
   lone ship with a layer and no target takes an idle drift of `IdleMovementFrames` (code default
@@ -227,7 +232,7 @@ Our code: `src/sim/tactical/motion.cpp` (the locomotor and the search), `session
 | WMV-06 | LZ rules, authored ship flight heights | same once authored ship flight heights merges |
 | WMV-10, WMV-11, WMV-19 | FM and OR rules | same |
 | WMV-12 | none for squadron escorts (FM-21: the carrier's exact position at `Max_Speed`) | **differs**, filed as squadron escort formation moves (legacy EAWR-692) |
-| WMV-13 | OR-08: the unit flies to its lost target's last observed position and drops the target within 40 units (`session_step_targets.cpp`). Project choice: the move there starts once the unit's current movement ends | same |
+| WMV-13 | OR-08: the unit flies to its own place from its lost target's last observed position and drops the target within 40 units of it (`session_step_targets.cpp`). Project choices: the move there is planned at the order's next check (OR-06), and the offset is measured from the target's centre. A squadron's attack order: FO-03 ([space-fighters](../space-fighters.md)), with a zero offset and the test on its idle cell's point | same |
 | WMV-14 | none | same for FoC's disabled default; enabled idle drift is not implemented |
 | **WMV-15, WMV-16, WMV-17** | squadrons: FT-01 keeps a target, FO-05 measures from the leader, no cancel check | **differs** (squadron diversions) |
 | **WMV-18** | optional formation presence, base destination and completion history; member scans add allowance only when diversion is admitted | same for creation/presence and completed position bases; full destination stacks and attack-move tethers remain incomplete |
@@ -498,6 +503,6 @@ Question IDs are retained; these boundaries no longer require a new source read.
 ## Unverified, and what would settle it
 
 - **U-03** A retail capture of a ship ordered to attack a unit that then goes into fog
-  (WMV-13): the ship should fly to the last seen point and stop there.
+  (WMV-13): the ship should fly to its attack slot around the last seen point and stop there.
 - **U-04** A retail capture of a Nebulon-B ordered through a held MC80 (WMV-04) would show the
   pass-through on screen for the owner.

@@ -152,6 +152,20 @@ core::Result<std::int64_t> GalacticSession::set_technology(const TechnologyWrite
     impl.refresh_snapshot();
     return result;
 }
+core::Result<bool> GalacticSession::set_production_disabled(const PlayerId player, const TypeId type, const bool disabled) {
+    auto& impl = *impl_;
+    const auto row = impl.production ? std::find_if(impl.production->players.begin(), impl.production->players.end(),
+        [&](const auto& value) { return value.player == player; }) : decltype(impl.production->players.begin()){};
+    if (impl.failed || !impl.production || row == impl.production->players.end() || !type)
+        return core::Result<bool>::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "production disable requires a bound player and type"));
+    const auto at = std::lower_bound(row->disabled.begin(), row->disabled.end(), type);
+    if ((at != row->disabled.end() && *at == type) == disabled) return core::Result<bool>::success(false);
+    note_native_output_published();
+    if (disabled) row->disabled.insert(at, type); else row->disabled.erase(at);
+    impl.dirty[static_cast<std::size_t>(StateSection::production)] = true;
+    impl.refresh_snapshot();
+    return core::Result<bool>::success(true);
+}
 core::Result<GalacticSession::ProductionLockReceipt> GalacticSession::apply_production_lock(const ProductionLockWrite& write) {
     using Result = core::Result<ProductionLockReceipt>;
     auto& impl = *impl_;
@@ -185,7 +199,8 @@ core::Result<GalacticSession::ProductionLockReceipt> GalacticSession::apply_prod
     }
     std::vector<std::uint8_t> bytes;
     detail::put_u32(bytes, write.player); detail::put_u64(bytes, write.unlock); detail::put_u64(bytes, write.lock);
-    detail::put_u8(bytes, write.slicer_check ? 1 : 0); detail::put_i64(bytes, account->current_tech);
+    detail::put_u8(bytes, static_cast<std::uint8_t>((write.slicer_check ? 1U : 0U) | (write.move_to_locked ? 2U : 0U)));
+    detail::put_i64(bytes, account->current_tech);
     auto recorded = append_native_effect(NativeEffectKind::production_lock, std::move(bytes));
     if (!recorded) return Result::failure(recorded.error());
     note_native_output_published(); // story production locks write the live account
@@ -199,7 +214,13 @@ core::Result<GalacticSession::ProductionLockReceipt> GalacticSession::apply_prod
     }
     if (write.lock) {
         const auto at = std::lower_bound(player->locked.begin(), player->locked.end(), write.lock);
-        if (at == player->locked.end() || *at != write.lock) player->locked.insert(at, write.lock);
+        if (at == player->locked.end() || *at != write.lock) {
+            player->locked.insert(at, write.lock);
+            if (write.move_to_locked) {
+                const auto listed = std::lower_bound(player->unlocked.begin(), player->unlocked.end(), write.lock);
+                if (listed != player->unlocked.end() && *listed == write.lock) player->unlocked.erase(listed);
+            }
+        }
     }
     impl.dirty[static_cast<std::size_t>(StateSection::production)] = true;
     if (write.slicer_check) {
@@ -553,6 +574,8 @@ ProductionAdmission queried_admission(const ProductionAdmissionInputs& inputs,
     if (query != ProductionQuery::menu) {
         if (!population_fits(inputs, *type, reservations)) return (ProductionAdmission::population);
         if (inputs.next_id >= std::numeric_limits<EntityId>::max() - 2 || inputs.live_object_count >= galactic_max_objects) return (ProductionAdmission::resource_limit);
+        // WST-40: a disabled type stays in the menu (the capability query above), greyed, and is never ordered.
+        if (std::binary_search(player.disabled.begin(), player.disabled.end(), type->type)) return ProductionAdmission::disabled;
     }
     return ProductionAdmission::allowed;
 }
@@ -608,7 +631,7 @@ core::Result<void> validate_production(const GalacticSetup& setup) {
                 return invalid("current_representation_squadron_container_unbound");
             members += row.members.size();
             if (members > galactic_max_objects) return invalid("nested authored member limit exceeded");
-            if ((row.role == NestedCreationRole::company || row.role == NestedCreationRole::squadron) && row.members.empty())
+            if (row.role == NestedCreationRole::squadron && row.members.empty())
                 return invalid("nested template has no authored members");
             if (row.role == NestedCreationRole::company && (!find(row.transport)
                 || find(row.transport)->role != NestedCreationRole::transport)) return invalid("nested company transport is unbound");
@@ -640,7 +663,8 @@ core::Result<void> validate_production(const GalacticSetup& setup) {
         if (row.player != setup.players[i].player_id || row.population_used.raw() < 0
             || row.population_used.raw() > (std::int64_t{1} << 48)
             || !ordered(row.counts, [](const auto& count) { return count.type; })
-            || !ordered(row.locked, [](auto id) { return id; }) || !ordered(row.unlocked, [](auto id) { return id; }))
+            || !ordered(row.locked, [](auto id) { return id; }) || !ordered(row.unlocked, [](auto id) { return id; })
+            || !ordered(row.disabled, [](auto id) { return id; }))
             return invalid("invalid player census/lock table");
         const bool human = std::any_of(setup.seats.begin(), setup.seats.end(), [&](const auto& seat) { return seat.player == row.player && seat.kind == SeatKind::human; });
         if (row.human != human || (human && !row.uses_population_cap) || (!human && !row.pay_as_you_go))
@@ -677,8 +701,8 @@ core::Result<void> validate_production(const GalacticSetup& setup) {
             return invalid("tick-zero planet tables require ordered offers and empty queues");
         const auto player = [&](PlayerId id) { return id == 0 || std::any_of(setup.players.begin(), setup.players.end(), [&](const auto& r) { return r.player_id == id; }); };
         if (!player(row.target_owner) || !player(row.starbase_owner) || !player(row.ground_occupier) || !player(row.orbit_occupier)
-            || row.ground_level < 0 || row.ground_level > 5 || row.space_level < 0 || row.space_level > 5
-            || row.maximum_space_level < 0 || row.maximum_space_level > 5 || row.ground_slots < 0 || row.space_slots < 0
+            || row.ground_level < 0 || row.ground_level > 5 || row.space_level < 0
+            || row.maximum_space_level < 0 || row.ground_slots < 0 || row.space_slots < 0
             || row.landed_transports < 0 || row.maximum_ground_forces < 0) return invalid("invalid planet gates");
         if (!ordered(row.objects, [](const auto& object) { return object.id; })) return invalid("initial results must follow ID order");
         for (const auto& object : row.objects) {
@@ -863,7 +887,7 @@ core::Result<void> validate_census(const GalacticSetup& setup) {
             const auto contents = std::lower_bound(setup.movement->contents.begin(), setup.movement->contents.end(), row.id,
                 [](const auto& value, auto id) { return value.container < id; });
             if (transport == setup.movement->types.end() || transport->type != actual || !transport->transport
-                || contents == setup.movement->contents.end() || contents->container != row.id || contents->children.empty())
+                || contents == setup.movement->contents.end() || contents->container != row.id)
                 return invalid("company original identity requires explicit live transport contents");
             for (const auto& child : contents->children)
                 if (!std::binary_search(original->members.begin(), original->members.end(), child.type))
@@ -1752,7 +1776,8 @@ core::Result<NestedCreationResult> place_nested_force(const NestedCreationSetup&
     const auto planet = std::find_if(control.planets.begin(), control.planets.end(),
         [&](const auto& row) { return row.planet == location; });
     if (!source || !type(inputs.fleet_type) || !owner || !first_free || planet == control.planets.end()
-        || source->members.empty() || (source->role != NestedCreationRole::company && source->role != NestedCreationRole::squadron))
+        || (source->role != NestedCreationRole::company && source->role != NestedCreationRole::squadron)
+        || (source->role == NestedCreationRole::squadron && source->members.empty()))
         return fail("nested creation requires original bindings and live planet presence");
     const bool company = source->role == NestedCreationRole::company;
     if (company && !type(source->transport)) return fail("nested company transport is unbound");
@@ -1911,6 +1936,13 @@ core::Result<void> GalacticSession::Impl::service_production(const PartitionExec
     using Queues = std::array<std::vector<ProductionEntry>, 2>;
     std::vector<Queues> staged(producers.size());
     const auto fleet_inputs = sorted_fleets();
+    // #10297 / WGEP-38: the arrival that starts a space conflict is already pending when the producer is serviced. The
+    // campaign queues the battle only in the conflict tail, after this service, so this tick's arrival conflicts count here.
+    std::vector<std::uint64_t> arrival_conflicts;
+    for (const auto& event : events) if (event.kind == GalacticEventKind::movement_conflict) arrival_conflicts.push_back(event.value);
+    const auto conflict_at = [&](PlanetId planet) {
+        return pending_conflict || std::find(arrival_conflicts.begin(), arrival_conflicts.end(), planet) != arrival_conflicts.end();
+    };
     struct Notices { std::vector<ProductionEntry> cancelled; std::uint64_t visited{}; bool blocked{}; };
     std::vector<Notices> notices(producers.size());
     std::vector<ConstructStoryNotice> story; // WST-33: delivered after the ordered commit, sorted
@@ -1930,7 +1962,7 @@ core::Result<void> GalacticSession::Impl::service_production(const PartitionExec
             }
             // GFD-09: revalidation precedes front countdown/completion,
             // after prerequisite removal has selected the actual space front.
-            if (!pending_conflict && !staged[i][1].empty()
+            if (!conflict_at(planet.planet) && !staged[i][1].empty()
                 && offer(planet, staged[i][1].front().type)->kind == ProductionKind::starbase)
                 notices[i].blocked = starbase_blocked(*production, planet, staged[i][1].front().builder, fleet_inputs);
         }
@@ -1953,7 +1985,7 @@ core::Result<void> GalacticSession::Impl::service_production(const PartitionExec
             auto& queue = planet.queues[domain]; if (queue.empty()) continue;
             auto& front = queue.front(); const auto* type = offer(planet, front.type);
             if ((domain == 1 && type->kind != ProductionKind::starbase && planet.starbase_owner != front.builder)
-                || (type->kind == ProductionKind::starbase && !pending_conflict && notices[i].blocked)) {
+                || (type->kind == ProductionKind::starbase && !conflict_at(planet.planet) && notices[i].blocked)) {
                 const auto cancelled = front; queue.erase(queue.begin());
                 if (!queue.empty()) session_detail::native_production_start_next(queue, production->players, clock.galactic_frame);
                 dirty[8] = true; dirty[0] = true; population_stale = true;

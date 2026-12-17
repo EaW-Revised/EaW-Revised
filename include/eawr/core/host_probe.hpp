@@ -21,8 +21,8 @@ namespace eawr::core::host {
 struct ProcessMemory final { std::uint64_t resident_bytes{}, private_bytes{}; };
 [[nodiscard]] ProcessMemory process_memory_bytes() noexcept;
 
-// Whether the volume of the drive letter (A-Z) reports a seek penalty (a spinning disk); empty when the host cannot say,
-// and always empty off Windows.
+// Prefer the drive letter's own seek penalty. If unavailable, check every disk backing
+// the volume. An incomplete answer or a non-Windows host leaves the result unknown.
 [[nodiscard]] std::optional<bool> volume_seek_penalty(wchar_t drive_letter) noexcept;
 
 } // namespace eawr::core::host

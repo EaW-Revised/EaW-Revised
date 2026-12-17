@@ -155,6 +155,9 @@ enum class Placement : std::uint8_t {
     upper_centre,
     lower_centre,
     full_screen,
+    // UI-L7: a full-screen dialog whose 1024 x 768 gadget area is stretched over the safe area, x by
+    // width/1024 and y by height/768, as the original draws the battle results screen.
+    full_screen_stretched,
 };
 
 // Thickness of the dialog frame on its left and top edges, in pixels.

@@ -96,13 +96,22 @@ struct FileFilter {
     bool hide_identical = false;
 };
 
+struct FileIndexProgress {
+    virtual void bytes_read(std::uint64_t done, std::uint64_t total) = 0;
+
+protected:
+    ~FileIndexProgress() = default;
+};
+
 // Reuses an already-mounted VFS: one enumerate_raw, then exact candidates/read_chunks(candidate).
 // Hashing reuses at most 1 MiB of read storage. A sole copy is never opened (include lists aside). No native mod-file
 // writes or second mount. With `chain` (resolve_manifest_chain's result behind the mount) the roots are also walked for
-// .meg files the game does not mount, and the patch slots are described.
+// .meg files the game does not mount, and the patch slots are described. `progress` is told after each copy read for
+// hashing with the bytes done so far and the bytes to read in all; this is most of the time of a large mod chain.
 [[nodiscard]] core::Result<FileIndex> build_file_index(const vfs::Vfs& filesystem,
     std::span<const std::string> layer_order, std::string chain_fingerprint,
-    std::span<const vfs::ManifestResolution> chain = {});
+    std::span<const vfs::ManifestResolution> chain = {},
+    FileIndexProgress* progress = nullptr);
 void summarize_file_index(FileIndex& index);
 [[nodiscard]] bool matches_file_filter(const FileRow& row, const FileFilter& filter);
 [[nodiscard]] std::string file_row_json(const FileRow& row);

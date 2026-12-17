@@ -62,6 +62,8 @@ int main() {
     test_hero_glow();
     test_catchup_defer_predicate();
     test_batch_matches_serial();
+    test_particle_program_cache();
+    test_collapsed_opaque_quad();
     test_kite_program_sampling();
     test_attachment_batch_matches_serial();
     test_attachment_batch_requires_stats();
@@ -80,6 +82,7 @@ int main() {
     test_pipelined_commit_off_when_backend_forbids_overlap();
     test_async_advance_matches_advance_all();
     test_async_advance_falls_back_and_joins();
+    test_intermediate_geometry();
     test_lazy_packing_matches_eager_commit();
     test_lazy_packing_completes_after_failures();
     test_lazy_packing_keeps_merged_groups_current();
@@ -88,6 +91,8 @@ int main() {
     test_catchup_screen_space_decision();
     test_offscreen_updates_and_bounds();
     test_empty_stream_residency();
+    test_stationary_frame_write_is_redundant();
+    test_frame_application_matches_eager_cpu();
     test_batch_rejects_repeats_and_unknown();
     test_batch_present_allocates_nothing();
     if (failures != 0) { std::cerr << failures << " particle render contract(s) failed\n"; return 1; }

@@ -62,7 +62,7 @@ assets::Animation animation_data() {
 // its first-failing-track field is a prediction from Player's check order.
 corpus::BindingDiagnosis diagnose_consistently(
     const assets::Model& model, const assets::Animation& animation, const std::string_view label) {
-    const auto player = playback::Player::create(model, &animation);
+    const auto player = playback::Player::create(model, &animation, playback::Binding::track_names);
     const auto diagnosis = corpus::diagnose_binding(model, animation);
     const bool consistent = diagnosis.player_accepts == static_cast<bool>(player)
         && (player || (diagnosis.player_code == player.error().code

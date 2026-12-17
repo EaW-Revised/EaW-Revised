@@ -238,12 +238,10 @@ bool is_scoring_script_report(const std::string_view code) noexcept {
         || code == codes::unsupported_api || code == codes::script_warning;
 }
 
-core::Result<std::optional<Fixed>> scoring_decimal(const std::string_view raw) {
-    using Out = core::Result<std::optional<Fixed>>;
-    if (data::retail::is_placeholder(raw)) return Out::success(std::nullopt);
-    auto parsed = Fixed::from_decimal(trim(std::string(raw)));
-    if (!parsed) return Out::failure(parsed.error());
-    return Out::success(parsed.value());
+std::optional<Fixed> scoring_decimal(const std::string_view raw) {
+    const auto parsed = data::retail::float_value(raw); // LSL-P1: never a refusal
+    if (!parsed) return std::nullopt;
+    return parsed->value;
 }
 
 core::Result<std::unique_ptr<BattleScoring>> BattleScoring::create(const vfs::Vfs& files,
@@ -332,11 +330,8 @@ core::Result<std::unique_ptr<BattleScoring>> BattleScoring::create(const vfs::Vf
             bool create_team = false; // WBF-46: verified debug-build type default.
             if (const auto* field = member.value().value("Create_Team")) {
                 data::tag_trace::used(field->value);
-                auto flag = trim(field->value.raw_text);
-                std::transform(flag.begin(), flag.end(), flag.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                if (flag == "true" || flag == "yes" || flag == "1") create_team = true;
-                else if (flag != "false" && flag != "no" && flag != "0")
-                    return Result::failure(error("scoring Create_Team is not a boolean"));
+                // AU-82: `1` or a first letter Y or T is true (a mod writes `Tes`); empty or TBD keeps the default.
+                create_team = data::retail::boolean(field->value.raw_text).value_or(create_team);
             }
             if (create_team) {
                 // WBF-46: only a team-creating first member activates the authored size clamp.
@@ -346,11 +341,9 @@ core::Result<std::unique_ptr<BattleScoring>> BattleScoring::create(const vfs::Vf
                 // PR-C1/C2: an empty or TBD value skips the key; the default stays.
                 if (const auto* field = object.value().value("Max_Squad_Size")) {
                     data::tag_trace::used(field->value);
-                    const auto parsed = scoring_decimal(field->value.raw_text);
-                    if (!parsed) return Result::failure(parsed.error());
-                    if (parsed.value() && parsed.value()->raw() % Fixed::scale != 0)
-                        return Result::failure(error("scoring Max_Squad_Size is not an integer"));
-                    if (parsed.value()) maximum = numeric(*parsed.value());
+                    // LSL-P2: the leading integer, as the original reads an integer tag.
+                    if (const auto parsed = data::retail::integer_value(field->value.raw_text))
+                        maximum = numeric(Fixed::from_raw(static_cast<std::int64_t>(parsed->value) * Fixed::scale));
                 }
                 type.power = type.power * std::clamp(maximum / Number(unit.members.size()), Number(0), Number(1));
             }
@@ -360,9 +353,7 @@ core::Result<std::unique_ptr<BattleScoring>> BattleScoring::create(const vfs::Vf
             // types) skips the key, so the debug-build default of zero stays (WBF-45).
             if (const auto* build = object.value().value("Build_Cost_Credits")) {
                 data::tag_trace::used(build->value);
-                const auto parsed = scoring_decimal(build->value.raw_text);
-                if (!parsed) return Result::failure(parsed.error());
-                if (parsed.value()) type.build = *parsed.value();
+                if (const auto parsed = scoring_decimal(build->value.raw_text)) type.build = *parsed;
             }
         }
         state->types.emplace(battle::type_id(unit.id), std::move(type));

@@ -108,3 +108,9 @@ width, so on the galaxy map (a ring about 1.5 px wide) the sampler reads the sma
 gives those levels the file's own spread of brightness, and its 1x1 level the median, which is black here: the ring added
 nothing. Other textures that are not a power of two are still not resampled, and other additive surfaces keep the compensated
 chain (gaps, not covered here).
+
+## MT-08: the cloud map of a galaxy planet's mounted effect (legacy EAWR-10566)
+
+| Rule | Presentation contract | Evidence |
+|---|---|---|
+| MT-08 | A galaxy planet surface drawn by the mod's mounted planet effect gets the plain 2x2 box chain for every family texture that is not a normal map (the cloud colour map), as for its base and normal textures. | As MT-02: the debug build's effect texture request asks for a full chain (box). Remake 4.0 ships its map cloud maps (2048 pixels) and its `_gc` planet textures (256 pixels) with one level; without the chain the 25-pixel map discs showed scattered bright points that the retail map at maximum detail (debug build) does not. |

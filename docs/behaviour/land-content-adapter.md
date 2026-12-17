@@ -95,8 +95,8 @@ produces zero dimensions; zero and negative dimensions have an empty raster (LSL
 `Fine_Tune_Occupied_Passability` defaults true. Each raster sample requires a
 vertical collision-triangle hit between world Z -1000 and +1000; false selects
 rectangle samples. Empty geometry is never filled as a bounding rectangle.
-An absent static `Scale_Factor` remains the named `unverified-static-scale` gate;
-its constructor default is unsourced and may be qualified explicitly by the caller.
+When the selected geometry omits `Scale_Factor`, the binding uses the caller's
+explicit scale if supplied, otherwise the object type default of 1.0 (LSL-02).
 An authored zero or negative scale sizes the geometry by its magnitude (LSL-10).
 Proxy collision uses its selected model and scale with the original instance
 pose; the refined route requires the original model. Dropped map roll/pitch
@@ -123,10 +123,13 @@ model-backed counts and retain raw-bit qualification as an explicit test input.
 
 Companies resolve only their own `Create_Team_Type`, with schema type `Team` as
 the fallback (LC-81). Member references never substitute for that choice. The
-generic `TEAM_LOCOMOTOR` path remains a named refusal pending member path/start
-dispatch (legacy EAWR-4871); its raw type default 0.25 is never used as a universal
-team motion rate. Transport-only members, unique-ground creation and absent
-locomotors also retain distinct named refusals (LC-84).
+generic `TEAM_LOCOMOTOR` passes the path and start request to eligible member
+locomotors (LC-83) (legacy EAWR-4871). Members use their own motion profiles without
+a container speed cap. The raw team type default 0.25 sets no common movement
+rate. The installed `land_start_stock_maps` audit recorded 162 valid bindings
+and 17 refusals (legacy EAWR-4812). It explicitly checks five generic teams for
+admission without a container speed cap. The refusals covered 15 transport-only
+entries, one unique-ground creation and one missing locomotor (LC-84).
 
 After ownership/removal and pre-built placement, admitted static roots retain
 their entity, type, owner and exact pose. All their occupations commit before

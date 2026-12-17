@@ -1,4 +1,5 @@
 #pragma once
+#include "battle_seat_view.hpp"
 #include "tutorial_arrows.hpp"
 #include "galactic_memory.hpp"
 #include "eawr/diagnostics/heap_compaction.hpp"
@@ -333,6 +334,8 @@ struct GalacticMode::State final {
     // #10260: a paused galaxy publishes every tick. The newest publication that showed nothing new (published_snapshot stays
     // the one drawn), and report counters: the newest tick seen, the publications skipped and what refreshed a paused view.
     std::shared_ptr<const sim::galactic::GalacticSnapshot> unchanged_snapshot;
+    // #10287: the console reveal changed; the next refresh redraws the drawn publication even when it is paused and unchanged.
+    bool reveal_redraw_pending{};
     std::uint64_t seen_session_tick{}, unchanged_publications{};
     std::map<std::string, std::uint64_t, std::less<>> paused_refreshes;
     bool published_system_hold{};
@@ -340,6 +343,11 @@ struct GalacticMode::State final {
     // are open (the sim refuses the ones that touch the battle; stayout_lock_reason names them first).
     bool stayout_orders_open{};
     std::shared_ptr<const campaign::ConflictRecord> stayout_conflict;
+    // #10364: a bystander's unanswered join prompt stays up for the whole running battle (#9966). It must not take the galaxy's
+    // own orders away from a seat that stays out: only a prompt that is not that seat's open choice holds them.
+    [[nodiscard]] bool battle_prompt_holds_orders() const {
+        return galactic_view::battle_prompt_holds_orders(battle_dialog && battle_dialog->visible(), stayout_orders_open);
+    }
     [[nodiscard]] std::optional<std::string> stayout_lock_reason(const sim::galactic::CommandPayload& payload) const {
         if (!stayout_orders_open || !stayout_conflict || !published_snapshot) return std::nullopt;
         return campaign::stayout_order_verdict(payload, *stayout_conflict, *published_snapshot, galaxy ? galaxy->local.player : sim::galactic::PlayerId{}).refusal;
@@ -542,6 +550,8 @@ struct GalacticMode::State final {
     std::string hover_panel_shown; // the readout whose panel is on screen ("" none)
     [[nodiscard]] std::optional<presentation::ui::UnitCardLooks> hover_panel_looks(const std::string& name);
     [[nodiscard]] std::string hover_panel_source_label(sim::galactic::TypeId type, std::uint32_t ability = 0) const;
+    // WGUI-191: what an active siphon takes from a planet whose actual income the view player knows.
+    [[nodiscard]] std::optional<sim::math::Fixed> planet_siphon_loss(const sim::galactic::PlanetIncomeForecast&) const;
     std::shared_ptr<const sim::galactic::GalacticSnapshot> economy_hud_snapshot;
     bool income_layer_visible{};
     std::shared_ptr<const sim::galactic::GalacticSnapshot> income_labels_snapshot;
@@ -578,7 +588,7 @@ struct GalacticMode::State final {
         std::optional<galactic_view::PlayerId> selected_owner;
         // The pressed state of the toggle buttons as the player left them: a click that the model refuses or has not
         // published yet leaves a button pressed that the update would release, and the next publication must see that.
-        std::uint32_t toggles{};
+        std::uint64_t toggles{}; // a digest of which toggle buttons are pressed: a mask would stop at 32 buttons (#10286)
         friend bool operator==(const HudCommandKey&, const HudCommandKey&) = default;
     };
     std::optional<HudCommandKey> hud_command_key;
@@ -670,6 +680,7 @@ struct GalacticMode::State final {
         godot::TextureRect* frame{};
         godot::TextureRect* icon{};
         sim::galactic::TypeId type{};
+        bool stealth{}; // GHUD-S102: the hero skips space combat, so the cell carries the stealth mark
     };
     std::array<HeroTooltipCell, galactic_view::tooltip_slot_capacity> hero_tooltip_cells{};
     std::uint64_t hero_hover_key{}, hero_hover_since{};
@@ -753,6 +764,9 @@ struct GalacticMode::State final {
     // GHUD-S101: the card type of the zoomed station model under the pointer, or 0.
     [[nodiscard]] sim::galactic::TypeId station_hover_type() const;
     bool encyclopedia_existing_object{};
+    // GBT-21: the hover card of the build tray's "+N" slot, kept while it fades out.
+    std::optional<presentation::ui::UnitCardLooks> queue_overflow_looks;
+    std::string queue_overflow_key;
     bool encyclopedia_ability{}, encyclopedia_weather{}; // the special popup is the weather one
     bool encyclopedia_corruption{}; // the special popup is a per-type corruption icon's (WGCI-1)
     std::uint8_t encyclopedia_corruption_type{};
@@ -1202,6 +1216,9 @@ struct GalacticMode::State final {
     std::size_t detail_base_slots{};
     // #9398: the shell's plate draws opaque (stock), so the window around it is black and the galaxy scene is off.
     bool advanced_map_plate_opaque{true};
+    // GPD-46 (#10629): the `map_overlay_shell`, drawn over the whole opened map (edge fade, scan lines).
+    EawrTacticalHud* advanced_map_overlay{};
+    std::size_t advanced_map_overlay_meshes{};
     std::vector<EawrHudButton*> detail_post_pads, detail_strongpoint_pads;
     std::array<EawrHudButton*, 10> detail_unit_pads{};
     std::array<godot::TextureRect*, 80> detail_shield_rings{};
@@ -1267,8 +1284,8 @@ struct GalacticMode::State final {
     std::optional<galactic_view::Vec3> last_radar_position;
     std::map<galactic_view::ObjectId, godot::Label*> planet_labels;
     struct PlanetLevels final {
-        std::array<godot::TextureRect*, 9> ground{};
-        std::array<godot::TextureRect*, 5> space{};
+        // Sized from the planet's data (ground slots, station chain length); no fixed count (#10319).
+        std::vector<godot::TextureRect*> ground, space;
         godot::TextureRect* political{};
     };
     std::map<galactic_view::ObjectId, PlanetLevels> planet_levels;
@@ -1497,6 +1514,7 @@ struct GalacticMode::State final {
     // The unit colourisation each fleet model was last given (WGUI-187-S6), for the report.
     std::map<galactic_view::ObjectId, galactic_view::Rgb> fleet_model_colours;
     std::uint64_t route_animation_updates{};
+    std::uint64_t route_logic_step{}; // WGP-14: the logic update the glints were last advanced to.
     std::map<galactic_view::ObjectId, std::uint64_t> spark_services;
     godot::Node3D* host{};
     godot::Node3D* galaxy_host{};
@@ -1690,11 +1708,15 @@ struct GalacticMode::State final {
     sim::EntityId failed_presentation_conflict{};
     bool spectator_on_map{};
     godot::CanvasLayer* watch_layer{};
-    EawrUiButton* watch_nav{};
-    godot::Vector2 watch_size{};
-    bool watch_layout_valid{};
-    std::optional<bool> watch_caption_state;
+    // #10375: this seat's galaxy offers "Watch battle" (with the "Battle in progress" banner): the battle runs, the seat has no
+    // battle player and its join prompt is gone. Set each frame by sync_watch_navigation, read by the pause banner.
+    bool watch_offered{};
+    sim::galactic::PlanetId watched_planet{}; // the running battle's planet, for that banner
+    bool watch_focus_due{}; // the mounted watched battle has not been aimed at its ships yet
     void sync_watch_navigation(const platform::LiveGameFrame& frame);
+    void watch_running_battle();
+    void leave_watched_battle(); // "Galactic map" on the watched battle's banner
+    [[nodiscard]] std::string watched_planet_name() const;
     bool handoff_requested{}; // Retained after the ordinary child presentation is released.
     std::uint64_t loading_frames{};
     std::uint64_t returned_frame{};

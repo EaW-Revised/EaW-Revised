@@ -396,19 +396,22 @@ void WorldUiView::draw_icons(const Frame& frame, const RID canvas_item, const fl
         static_cast<void>(squadron);
         sample_icon(gripper);
     }
-    for (const auto& [squadron, members] : frame.live->squadron_members()) {
+    const auto& squadrons = frame.live->squadron_members();
+    if (!squadrons.empty()) squadron_picks_.rebuild(*frame.units);
+    std::vector<const tactical::TacticalInstance*> live_members;
+    std::vector<float> craft_health;
+    for (const auto& [squadron, members] : squadrons) {
         // WU-20: every squadron the local player sees has its icon; the pointer can grab it.
-        std::vector<const ui::BattleUnit*> seen;
-        for (const ui::BattleUnit& unit : *frame.units) {
-            if (unit.entity == squadron && unit.part != sim::invalid_entity_id) seen.push_back(&unit);
-        }
+        const auto seen = squadron_picks_.slots(squadron);
         if (seen.empty()) continue;
+        const auto& first_pick = (*frame.units)[seen.front()];
         Vec3 at{};
         if (const auto container = frame.live->unit_frame(squadron)) {
             at = {static_cast<float>(container->position[0]), static_cast<float>(container->position[1]),
                   static_cast<float>(container->position[2])};
         } else {
-            for (const ui::BattleUnit* unit : seen) {
+            for (const auto slot : seen) {
+                const auto* unit = &(*frame.units)[slot];
                 for (std::size_t axis = 0; axis < 3; ++axis) at[axis] += unit->position[axis] / static_cast<float>(seen.size());
             }
         }
@@ -472,13 +475,26 @@ void WorldUiView::draw_icons(const Frame& frame, const RID canvas_item, const fl
         }
         gripper.desired = desired;
         gripper.idle = idle_grid;
-        if (!arrival_owns_anchor && !resumed) {
+        // Motion and health use the full live roster in member order, independently
+        // of visibility. Resolve it once, skipping culled icons that need neither.
+        const auto collect_members = [&] {
+            live_members.clear();
+            live_members.reserve(members.size());
+            for (const sim::EntityId member : members) {
+                if (const auto* craft = instance_of(snapshot.get(), member)) live_members.push_back(craft);
+            }
+        };
+        // WSU-34: one step per drawn frame. An order or selection input redraws the battle UI again
+        // within the frame (#10723), and that redraw shows the point where it already is.
+        const bool stepped = gripper.slid_frame == frame.live->live_frames();
+        gripper.slid_frame = frame.live->live_frames();
+        const bool sliding = !arrival_owns_anchor && !resumed && !stepped;
+        if (sliding) {
+            collect_members();
             float fastest = 0.0F;
             float thrust = 0.0F;
             bool leader = true;
-            for (const sim::EntityId member : members) {
-                const auto* craft = instance_of(snapshot.get(), member);
-                if (craft == nullptr) continue;
+            for (const auto* craft : live_members) {
                 if (leader) {
                     if (const auto type = types_.find(craft->type_id); type != types_.end()) thrust = type->second.max_thrust;
                     leader = false;
@@ -498,7 +514,8 @@ void WorldUiView::draw_icons(const Frame& frame, const RID canvas_item, const fl
         if (gripper.last_arrival_tick != 0 && snapshot->completed_tick() <= gripper.last_arrival_tick + 60) {
             // Bounded per-frame arrival evidence uses storage allocated with the identity.
             Vec3 centre{};
-            for (const ui::BattleUnit* unit : seen) {
+            for (const auto slot : seen) {
+                const auto* unit = &(*frame.units)[slot];
                 for (std::size_t axis = 0; axis < 3; ++axis) centre[axis] += unit->position[axis] / static_cast<float>(seen.size());
             }
             if (gripper.arrival_sample_count < gripper.arrival_samples.size()) {
@@ -526,12 +543,12 @@ void WorldUiView::draw_icons(const Frame& frame, const RID canvas_item, const fl
         }
         // WSU-32 (WU-22): the mean display health of the craft still standing; a lost craft leaves
         // the mean.
-        std::vector<float> craft_health;
-        craft_health.reserve(members.size());
+        if (!sliding) collect_members();
+        craft_health.clear();
+        craft_health.reserve(live_members.size());
         const sim::tactical::DurabilityTable* table = frame.live->durability();
-        for (const sim::EntityId member : members) {
-            const auto* craft = instance_of(snapshot.get(), member);
-            if (craft == nullptr || !craft->durability) continue;
+        for (const auto* craft : live_members) {
+            if (!craft->durability) continue;
             craft_health.push_back(ui::display_health(*craft->durability, table != nullptr ? table->find(craft->type_id) : nullptr));
         }
         const float fraction = ui::squadron_health(craft_health);
@@ -543,7 +560,7 @@ void WorldUiView::draw_icons(const Frame& frame, const RID canvas_item, const fl
             auto ability_type = types_.find(container->type_id);
             // Match the cards: a container without an ability takes its live craft's type.
             if (ability_type != types_.end() && ability_type->second.abilities[0] == ui::ability_none) {
-                const auto* craft = instance_of(snapshot.get(), seen.front()->part);
+                const auto* craft = instance_of(snapshot.get(), first_pick.part);
                 if (craft != nullptr) ability_type = types_.find(craft->type_id);
             }
             if (ability_type != types_.end()) {
@@ -554,7 +571,7 @@ void WorldUiView::draw_icons(const Frame& frame, const RID canvas_item, const fl
         if (container != nullptr) {
             const auto identity = types_.find(container->type_id);
             if (identity != types_.end()) {
-                draw_identity(frame, canvas_item, squadron, identity->second, owner, seen.front()->hostile,
+                draw_identity(frame, canvas_item, squadron, identity->second, owner, first_pick.hostile,
                               {x, y}, fraction, ui_scale);
                 if (!icon_rows_.empty()) icon_rows_.back() += gridded;
                 icon_sample.screen = *screen;
@@ -570,7 +587,7 @@ void WorldUiView::draw_icons(const Frame& frame, const RID canvas_item, const fl
         draw_group(frame, canvas_item, squadron, {x, y}, true, ui_scale);
         // WU-37, WU-38 (#632): a launched squadron's icon carries FoC's small white flag, on an
         // ally's icon only.
-        if (art_texture(garrison_icon_).is_valid() && frame.live->squadron_launched(squadron) && frame.live->is_ally_of_local(owner)) {
+        if (container && container->garrison_unit && frame.live->is_ally_of_local(owner) && art_texture(garrison_icon_).is_valid()) {
             if (const auto region = atlas_region(garrison_icon_)) {
                 const float flag_w = region->size.x * ui_scale;
                 const float flag_h = region->size.y * ui_scale;

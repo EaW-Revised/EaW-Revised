@@ -10,7 +10,6 @@
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/label.hpp>
-#include <godot_cpp/classes/text_server.hpp>
 #include <godot_cpp/classes/texture_rect.hpp>
 
 #include <algorithm>
@@ -143,13 +142,14 @@ void GalacticMode::State::update_planet_info_card(const presentation::ui::ShellP
 
     const float scale = static_cast<float>(placement.scale);
     if (scale <= 0.0F) return;
+    // GPI-11: every card text asks for the bold weight (GHUD-S66).
     const auto text_of = [&](const ui::CommandBarComponent* component) {
         CardText out;
         if (!component) return out;
         const auto face = hud_fonts->resolve({std::string(component->text(ui::Field::font_name)),
             component->integer(ui::Field::font_point_size).value_or(0)}, "english");
-        out.font = hud_fonts->font(face);
         out.pixels = std::max(1, presentation::ui::font_pixel_height(face.point_size, camera.height));
+        out.font = hud_fonts->gdi_font(face, out.pixels);
         const auto ink = component->color(ui::Field::text_color).value_or(ui::Rgba8{255, 255, 255, 255});
         out.colour = Color(ink.r / 255.0F, ink.g / 255.0F, ink.b / 255.0F, ink.a / 255.0F);
         return out;
@@ -173,11 +173,9 @@ void GalacticMode::State::update_planet_info_card(const presentation::ui::ShellP
     const auto texture_size = [](const Ref<Texture2D>& art) { return art.is_valid() ? art->get_size() : Vector2(); };
     const auto shell_height = [&](const float pixels) { return pixels / scale; }; // pixels to shell units
 
-    // The shared header offsets (Encyclopedia_*_Offset) and the encyclopedia icon scale come from the same
-    // authored constants as the hover encyclopedia.
+    // The shared header offsets (Encyclopedia_*_Offset) come from the same authored constants as the hover
+    // encyclopedia.
     const auto& constants = encyclopedia_globals;
-    const auto* icon_style = command_catalog.find("encyclopedia_icon");
-    const float emblem_scale = icon_style ? icon_style->vec2(ui::Field::size).value_or(ui::Vec2{}).x : 0.0F;
 
     // The header (GPI-07/08). A nonzero contribution picks the badge band; the name and emblem move with it.
     const bool badge = content->population != 0;
@@ -185,28 +183,35 @@ void GalacticMode::State::update_planet_info_card(const presentation::ui::ShellP
     const Ref<Texture2D> band = texture_of(badge ? "e_topbar.tga" : "e_topbar2.tga");
     // #6756: the header's weather icon is a command-bar icon component: an entry of the mega texture or nothing.
     const Ref<Texture2D> weather = command_atlas_texture(content->weather_icon);
-    const Vector2 emblem_px = texture_size(emblem) * emblem_scale * scale;
+    // GPI-12: the header asks for icon scale one.
+    const Vector2 emblem_px = texture_size(emblem) * scale;
     const float population_shift = badge ? 0.0F : constants.population_offset;
     const float name_offset = emblem.is_valid() ? constants.name_offset - population_shift
         : badge ? constants.name_offset - (constants.icon_x_offset - constants.population_offset)
         : constants.population_offset;
-    // The emblem hangs below the header band: its centre sits Encyclopedia_Icon_Y_Offset under the band's centre.
-    const float emblem_reach = emblem.is_valid()
-        ? style.header_row_minimum * 0.5F - constants.icon_y_offset + shell_height(emblem_px.y) * 0.5F : 0.0F;
-    const float weather_reach = weather.is_valid() ? style.header_row_minimum + shell_height(texture_size(weather).y) : 0.0F;
-    const std::array<float, 2> header_icons{emblem_reach, weather_reach};
-    std::vector<float> rows;
-    rows.push_back(galactic_view::planet_info_card_row_height(style.header_row_minimum, header_icons));
+    // GPI-12: two header rows. The first is the text row or the title bar picture, whichever is taller; the second is
+    // the header divider and the weather icon. The emblem hangs below the title bar and sizes neither.
+    const Ref<Texture2D> divider = texture_of("e_line.tga");
+    const float band_height = galactic_view::planet_info_card_row_height(style.header_row_minimum, {}, texture_size(band).y);
+    const std::array<float, 2> detail_icons{texture_size(divider).y, texture_size(weather).y};
+    std::vector<float> rows{band_height, galactic_view::planet_info_card_row_height(0.0F, detail_icons)};
+    constexpr std::size_t first_line_row = 2;
 
-    // GPI-08: each Encyclopedia_Text entry in authored order, wrapped to the content box.
-    const float content_pixels = std::max(0.0F, (style.back_width - 2.0F * style.offset_x) * scale);
-    std::vector<String> paragraphs;
-    for (const auto& line : content->description) paragraphs.push_back(String::utf8(line.c_str()));
-    for (const auto& paragraph : paragraphs) {
-        const float measured = shell_height(static_cast<float>(
-            body.font->get_multiline_string_size(paragraph, HORIZONTAL_ALIGNMENT_LEFT, content_pixels, body.pixels).y));
-        rows.push_back(galactic_view::planet_info_card_row_height(style.back_row_minimum, {}, measured));
+    // GPI-08/11: each Encyclopedia_Text entry in authored order, cut by character count, one row per line. An empty
+    // entry keeps its row.
+    const float authored_budget = std::max(0.0F, body_style->vec2(ui::Field::size).value_or(ui::Vec2{}).x);
+    const bool narrow_screen = static_cast<int>(std::lround(camera.width)) == 800;
+    const auto budget = static_cast<std::size_t>(authored_budget * (narrow_screen ? 0.95F : 1.0F));
+    std::vector<String> lines;
+    for (const auto& entry : content->description) {
+        const String text = String::utf8(entry.c_str());
+        const auto wrapped = galactic_view::planet_info_card_wrap(
+            std::u32string_view(text.ptr(), static_cast<std::size_t>(text.length())), budget);
+        if (wrapped.empty()) lines.emplace_back();
+        for (const auto& line : wrapped) lines.emplace_back(line.c_str());
     }
+    for (std::size_t index = 0; index < lines.size(); ++index)
+        rows.push_back(galactic_view::planet_info_card_row_height(style.back_row_minimum, {}));
     // GPI-09: the separator, then the station row and the ground-structure row at icon scale 1.5.
     const Ref<Texture2D> separator = texture_of("e_line2.tga");
     const Ref<Texture2D> space_pip = content->station_max > 0 ? texture_of("i_bar_icons_space.tga") : Ref<Texture2D>{};
@@ -240,7 +245,7 @@ void GalacticMode::State::update_planet_info_card(const presentation::ui::ShellP
         planet_info_card->add_child(node);
     };
     const auto add_text = [&](const String& value, const CardText& face, const Rect2& rect,
-        const HorizontalAlignment alignment, const bool wrap, const Color* tint = nullptr) {
+        const HorizontalAlignment alignment, const Color* tint = nullptr) {
         if (value.is_empty() || !face.valid()) return;
         auto* label = memnew(Label);
         label->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
@@ -249,7 +254,6 @@ void GalacticMode::State::update_planet_info_card(const presentation::ui::ShellP
         label->add_theme_font_size_override("font_size", face.pixels);
         label->add_theme_color_override("font_color", tint ? *tint : face.colour);
         label->set_horizontal_alignment(alignment);
-        if (wrap) label->set_autowrap_mode(TextServer::AUTOWRAP_WORD_SMART);
         label->set_position(rect.position);
         label->set_size(rect.size);
         planet_info_card->add_child(label);
@@ -283,7 +287,6 @@ void GalacticMode::State::update_planet_info_card(const presentation::ui::ShellP
     if (!backgrounds.empty()) add_texture(texture_of(backgrounds.front()), screen_rect(layout.background, placement), backdrop_tint);
 
     const auto& header_row = layout.rows.front();
-    const float band_height = style.header_row_minimum;
     // Retail draws the header band across the whole backdrop, flush with both frame edges (two retail frames); the
     // badge circle in its art then sits over the contribution digit, which is centred at the backdrop's left plus 11.
     const galactic_view::CardRect band_rect{layout.background.x, header_row.top() - band_height,
@@ -296,7 +299,7 @@ void GalacticMode::State::update_planet_info_card(const presentation::ui::ShellP
         const Color badge_ink = content->population > 0 ? Color(0, 1, 0, 1) : Color(1, 215.0F / 255.0F, 56.0F / 255.0F, 1);
         add_text(String::utf8(galactic_view::planet_info_card_population_text(*content).c_str()), centre,
             text_rect({popup_left, header_top - band_height, constants.population_offset * 2.0F, band_height}, centre_style),
-            HORIZONTAL_ALIGNMENT_CENTER, false, &badge_ink);
+            HORIZONTAL_ALIGNMENT_CENTER, &badge_ink);
     }
     const float cost_right = popup_left + constants.cost_offset;
     const float name_left = popup_left + name_offset;
@@ -308,25 +311,30 @@ void GalacticMode::State::update_planet_info_card(const presentation::ui::ShellP
         ? shell_height(static_cast<float>(cost.font->get_string_size(income, HORIZONTAL_ALIGNMENT_LEFT, -1, cost.pixels).x)) : 0.0F;
     add_text(String::utf8(content->name.c_str()), header,
         text_rect({name_left, header_top - band_height, std::max(1.0F, cost_right - cost_width - name_left), band_height}, header_style),
-        HORIZONTAL_ALIGNMENT_LEFT, false);
+        HORIZONTAL_ALIGNMENT_LEFT);
     if (cost_width > 0.0F)
         add_text(income, cost, text_rect({cost_right - cost_width, header_top - band_height, cost_width, band_height}, cost_style),
-            HORIZONTAL_ALIGNMENT_RIGHT, false);
+            HORIZONTAL_ALIGNMENT_RIGHT);
     if (emblem.is_valid()) {
         const float centre_x = popup_left + constants.icon_x_offset - population_shift;
         const float centre_y = header_top - band_height * 0.5F + constants.icon_y_offset;
         const float half_w = shell_height(emblem_px.x) * 0.5F, half_h = shell_height(emblem_px.y) * 0.5F;
         add_texture(emblem, screen_rect({centre_x - half_w, centre_y - half_h, half_w * 2.0F, half_h * 2.0F}, placement), Color(1, 1, 1, 1));
     }
+    if (divider.is_valid()) {
+        const Vector2 size = texture_size(divider);
+        add_texture(divider, screen_rect({layout.background.x + (layout.background.width - size.x) * 0.5F,
+            header_top - band_height - size.y, size.x, size.y}, placement), Color(1, 1, 1, 1));
+    }
     if (weather.is_valid()) {
-        // The weather icon hangs from the end of the header text row, against the content's right edge, at scale 1.
+        // The weather icon sits in the divider's row, against the content's right edge, at scale 1.
         const Vector2 weather_size = texture_size(weather) * scale;
         const float width = shell_height(weather_size.x), height = shell_height(weather_size.y);
         add_texture(weather, screen_rect({layout.content_left + layout.content_width - width, header_top - band_height - height, width, height},
             placement), Color(1, 1, 1, 1));
     }
-    for (std::size_t index = 0; index < paragraphs.size(); ++index)
-        add_text(paragraphs[index], body, text_rect(layout.rows[1 + index], body_style), HORIZONTAL_ALIGNMENT_LEFT, true);
+    for (std::size_t index = 0; index < lines.size(); ++index)
+        add_text(lines[index], body, text_rect(layout.rows[first_line_row + index], body_style), HORIZONTAL_ALIGNMENT_LEFT);
     if (pips && separator.is_valid())
         add_texture(separator, screen_rect(layout.rows[separator_row], placement), Color(1, 1, 1, 1));
     // The pips advance by their rendered width; filled ones take the owner's colour, the rest the same colour dimmed

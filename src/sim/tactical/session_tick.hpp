@@ -17,7 +17,7 @@ class Tick final {
     friend class CombatPhases;
     using Impl = TacticalSession::Impl;
 public:
-    Tick(TacticalSession& session, Impl* impl, const PartitionExecutor& executor);
+    Tick(TacticalSession& session, Impl* impl, const PartitionExecutor& executor, const DebugUse& prior);
     ~Tick();
     Tick(const Tick&) = delete;
     Tick& operator=(const Tick&) = delete;
@@ -26,17 +26,25 @@ public:
     static void replace_order(LiveUnit& live, const CommandPayload& payload, std::uint64_t tick);
     core::Result<void> land_combat(std::vector<LiveUnit>& live,
         const std::vector<std::pair<EntityId, math::Vec3>>& starts,
+        const std::vector<PlayerCommand>& object_commands, std::vector<EntityId>& unloaded,
         std::vector<Event>& events, std::vector<CombatEvent>& combat_events);
     // LC-91: one V-19 flash per weapon_fired event, from the combat view of this tick (session_land_combat.cpp).
     core::Result<void> land_fire_flashes(const SensorField& sensing, const std::vector<CombatEvent>& combat_events,
         std::vector<FogFlash>& flashes) const;
     core::Result<void> land_victory_census(const std::vector<LiveUnit>& live);
-    // G-09: the death phase of the garrison service (session_land_garrison.cpp), run inside land_combat after the kills.
-    core::Result<void> land_garrison_deaths(std::vector<LiveUnit>& live);
+    // G-04/G-09: the late pad commit has narrower authority than combat.
+    struct LandPadRemovals {
+        std::vector<EntityId> roots; // ascending static ids
+        std::set<EntityId> sold_children;
+    };
+    core::Result<void> land_garrison_deaths(std::vector<LiveUnit>& live, std::vector<EntityId>& unloaded,
+        const LandPadRemovals* removals = nullptr);
+    void land_stage_quit(PlayerQuit quit, const Player& enemy);
     void land_commit_victory(std::vector<Event>& events);
     // LC-54..57: the shared economy and pad services on the land step (session_land_economy.cpp).
     core::Result<void> land_economy(std::vector<LiveUnit>& live, const std::vector<PlayerCommand>& economy_commands,
-        std::vector<Event>& events, std::vector<core::Diagnostic>& diagnostics);
+        std::vector<EntityId>& unloaded, std::vector<Event>& events, std::vector<core::Diagnostic>& diagnostics);
+    core::Result<void> land_upgrade_bonuses();
     // LC-52/53: the shared capture service over the land objects with a capture profile (session_land_reinforce.cpp).
     core::Result<void> land_capture(std::vector<LiveUnit>& survivors, std::vector<Event>& events);
     // LC-104..LC-107 (G-11..G-13): the free garrison's depletion check and refill timer in land (session_land_free_garrison.cpp).
@@ -161,6 +169,14 @@ private:
     struct CommandOrders;
     struct CommandHandlers;
     struct PlanLanes;
+    core::Result<void> land_object_commands(const std::vector<PlayerCommand>& object_commands);
+    // WLEN-57: these grants live only until the reinforcement phase of this tick.
+    struct LandReward {
+        PlayerId owner;
+        TypeId company;
+        math::Vec3 position;
+    };
+    std::vector<LandReward> land_rewards_;
     core::Result<void> commands();
     core::Result<void> request_survivor_defaults(std::span<const EntityId> created);
     core::Result<void> service_retreat_flight(UnitStage&, std::vector<Event>&, std::vector<UnitState>&);
@@ -278,6 +294,10 @@ private:
         const std::uint32_t hardpoint = no_hardpoint, const bool direct = false, const bool divert = true);
     void divert_target(EntityId container, EntityId target, bool direct = false);
     void end_combat(const EntityId container, SquadronState& state, const CraftView* leader);
+    // FT-01: the squadron and its craft let go of the target and end its approach.
+    void release_squadron_target(EntityId container, SquadronState& state, EntityId target);
+    // OR-08, FO-03 (WMV-13): a squadron's attack order while its owner does not see the target.
+    void service_squadron_sight(LiveUnit& unit, SquadronState& state, const detail::CombatUnit& target, bool seen);
     [[nodiscard]] Event destruction_event(const std::uint64_t tick, const EventKind kind, const UnitState& unit,
         const std::uint32_t hardpoint = 0, const PlayerId killer = 0);
     void sync_radar_creations(const UnitStage& staged, EntityId first, EntityId next);
@@ -340,12 +360,13 @@ private:
     };
     std::vector<PoolReturn> pool_returns_; // MAT-15: ordered, applied by economy() before production
     std::vector<BattleProduction> pending_productions_;
+    std::uint64_t polled_creation_{}; // TL-20: the waiting creation a script's poll is trying
     std::vector<BattleEconomyCue> pending_economy_cues_;
     std::map<EntityId, std::pair<std::size_t, PlayerId>> loss_killers_;
     std::set<EntityId> loss_ids_;
     std::set<EntityId> victory_removed_;
     std::set<EntityId> despawned_; // #7886: units a script removed this frame; a pad child among them is detached, never a child death
-    std::set<EntityId> departed_; // TL-22: those of despawned_ that hyperspaced away keeping their galactic link
+    std::map<EntityId, bool> departed_; // TL-22: those of despawned_ that hyperspaced away; whether they kept their galactic link
     std::array<std::uint64_t, max_players> victory_counts_{};
     std::vector<PlayerQuit> pending_quits_; // notification order; processed after this frame
     std::vector<BeaconState> beacons_; // transactional, bounded by max_players.
@@ -389,6 +410,8 @@ private:
     std::optional<core::Diagnostic> destruction_birth_error_;
     std::vector<EntityId> born_entity_ids_; // sparse placement overlay for same-tick births
     core::Result<void> create_destruction_survivors(const UnitState& source);
+    // WSD-14: one object of `type` for the source's owner and controller at its position and facing.
+    core::Result<void> create_ability_object(const UnitState& source, TypeId type);
     core::Result<void> join_destruction_survivors();
     void count_destruction_birth_ownership();
     core::Result<math::Vec3> survivor_flyout(const UnitState& source,
@@ -428,6 +451,7 @@ private:
     struct Staging {
         std::optional<detail::MapStage<CraftState>> crafts;
         std::optional<std::map<EntityId, ArrivalState>> arrivals;
+        std::map<EntityId, DepartureState> departures;
         std::optional<std::vector<EntityId>> unloaded;
         std::optional<std::vector<PlayerEconomy>> ledgers;
         std::optional<detail::MapStage<RespawnBatch>> respawns;
@@ -437,6 +461,7 @@ private:
         std::vector<EntityId> born_spawners;
         std::optional<std::vector<std::pair<EntityId, PlayerId>>> earners;
         std::optional<EntityId> next_id;
+        std::optional<std::vector<PendingCreation>> pending_creations;
     };
     std::optional<Staging> staging_;
     struct Moved {

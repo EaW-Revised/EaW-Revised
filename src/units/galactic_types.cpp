@@ -1,4 +1,5 @@
 #include "eawr/units/galactic_types.hpp"
+#include "eawr/units/unit_tables.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/core/text.hpp"
 
@@ -7,11 +8,13 @@
 #include "eawr/data/tag_trace.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <limits>
 #include <optional>
 #include <functional>
 #include <span>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 namespace eawr::units {
@@ -186,7 +189,28 @@ bool destroy_raises_story_notice(const GalacticType& type) noexcept {
         || selectable(type.galactic_behavior);
 }
 
+struct GalacticTypeTable::NameIndex {
+    std::unordered_map<std::string, std::size_t, NameHash, NameEqual> first;
+    std::size_t count{};
+};
+
+void GalacticTypeTable::rebuild_name_index() {
+    auto index = std::make_shared<NameIndex>();
+    index->count = types.size();
+    index->first.reserve(types.size());
+    for (std::size_t i = 0; i < types.size(); ++i) index->first.try_emplace(types[i].name, i);
+    names = std::move(index);
+}
+
 const GalacticType* GalacticTypeTable::find(const std::string_view name) const noexcept {
+    if (names && names->count == types.size()) {
+        const auto at = names->first.find(name);
+        if (at != names->first.end() && equal(types[at->second].name, name)) {
+            assert(std::none_of(types.begin(), types.begin() + static_cast<std::ptrdiff_t>(at->second),
+                [&](const auto& earlier) { return equal(earlier.name, name); }));
+            return &types[at->second];
+        }
+    }
     for (const auto& type : types) if (equal(type.name, name)) return &type;
     return nullptr;
 }
@@ -199,7 +223,7 @@ core::Result<GalacticType> resolve_initial_galactic_type(const GalacticTypeTable
         return core::Result<GalacticType>::failure(std::move(error));
     };
     if (!original) return fail("missing original galactic type");
-    for (const auto& issue : table.issues) if (equal(issue.owner, original->name) && issue.kind == IssueKind::bad_value
+    for (const auto& issue : table.issues) if (issue.kind == IssueKind::bad_value && equal(issue.owner, original->name)
         && ((!original->hyperspace_speed && issue.tag == "Hyperspace_Speed")
             || (!original->political_control && issue.tag == "Political_Control")
             || (!original->squadron_capacity && issue.tag == "Squadron_Capacity")
@@ -408,6 +432,7 @@ GalacticTypeTable galactic_type_table(const data::Catalog& catalog, const bool i
         apply_build_level_fixup(type);
         table.types.push_back(std::move(type));
     }
+    table.rebuild_name_index();
     // Validate references without constructing any tactical types or hard-coding faction names.
     for (auto& type : table.types) {
         const auto reference = [&](const std::string_view tag, const std::string& name, const data::Category category) {

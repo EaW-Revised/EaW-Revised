@@ -67,3 +67,10 @@ target_link_libraries(mods_window_icon_tests PRIVATE eawr::mods)
 target_compile_features(mods_window_icon_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(mods_window_icon_tests)
 add_test(NAME mods_window_icon_contracts COMMAND mods_window_icon_tests)
+
+# The folders of the Steam, GOG and disc editions.
+add_executable(mods_game_layout_tests game_layout_tests.cpp)
+target_link_libraries(mods_game_layout_tests PRIVATE eawr::mods)
+target_compile_features(mods_game_layout_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(mods_game_layout_tests)
+add_test(NAME mods_game_layout_contracts COMMAND mods_game_layout_tests)

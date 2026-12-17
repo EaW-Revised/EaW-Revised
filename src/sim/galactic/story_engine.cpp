@@ -80,7 +80,7 @@ constexpr std::string_view known_rewards[] = {
 
 enum class Kind : std::uint8_t { trigger, elapsed, flag, tech, click, open_corruption, ai_notification, speech_done, generic, black_market,
     sabotage, corruption_changed, corruption_complete, corruption_failed, victory, mission_lost, win, lose, conquer, conquer_count, destroy, destroy_base, defeat_hero,
-    enter, move_hero, land_on, deploy, fleet_bounced, invasion_bounced, construct, construct_level, tactical_destroy, tactical, pending };
+    enter, move_hero, land_on, deploy, fleet_bounced, invasion_bounced, construct, construct_level, tactical_destroy, check_destroyed, select_planet, movie_done, tactical, pending };
 
 Kind kind_of(std::string_view type) noexcept {
     if (type == "STORY_TRIGGER") return Kind::trigger;
@@ -92,6 +92,7 @@ Kind kind_of(std::string_view type) noexcept {
     if (type == "STORY_AI_NOTIFICATION") return Kind::ai_notification; // WST-37, WST-55
     if (type == "STORY_SPEECH_DONE") return Kind::speech_done; // WST-109, WST-111
     if (type == "STORY_GENERIC") return Kind::generic; // WST-111
+    if (type == "STORY_MOVIE_DONE") return Kind::movie_done; // WST-39, WST-73
     if (type == "STORY_BUY_BLACK_MARKET") return Kind::black_market;
     if (type == "STORY_GALACTIC_SABOTAGE") return Kind::sabotage;
     if (type == "STORY_CORRUPTION_CHANGED") return Kind::corruption_changed; // WST-112
@@ -115,6 +116,7 @@ Kind kind_of(std::string_view type) noexcept {
     if (type == "STORY_INVASION_BOUNCED") return Kind::invasion_bounced;
     if (type == "STORY_LAND_ON") return Kind::land_on; // WST-31, WST-118
     if (type == "STORY_DEPLOY") return Kind::deploy;
+    if (type == "STORY_SELECT_PLANET") return Kind::select_planet; // WST-38
     if (tactical_event_type(type)) return Kind::tactical;
     return Kind::pending;
 }
@@ -378,6 +380,7 @@ struct Engine::Impl {
     core::Result<void> dispatch_click(std::optional<Player> player, std::string_view component, Kind kind = Kind::click);
     core::Result<void> dispatch_ai_notification(std::optional<Player> player, const TextNotice& notice);
     core::Result<void> dispatch_corruption(std::optional<Player> player, const CorruptionNotice& notice, Kind kind);
+    core::Result<void> dispatch_select_planet(std::optional<Player> player, std::string_view planet);
     core::Result<void> dispatch_victory(std::optional<Player> player, const BattleNotice& notice);
     core::Result<void> dispatch_mission_lost(std::optional<Player> player, const BattleNotice& notice);
     // WST-32/34/35: `step(s, e)` decides whether one eligible event of the kind fires for the notice (and counts it).
@@ -635,6 +638,20 @@ core::Result<void> Engine::Impl::dispatch_click(std::optional<Player> player, st
             if (index[s][e].kind != kind || !eligible(s, e)) continue;
             const auto& names = defs[s].events[e].params[0];
             if (std::none_of(names.begin(), names.end(), [&](const std::string& name) { return upper(name) == wanted; })) continue;
+            if (auto done = trigger(s, e, false, 0); !done) return done;
+        }
+    }
+    return ok();
+}
+
+// WST-38: a selected planet fires the events whose planet list (Event_Param1) names it, an empty list every planet.
+core::Result<void> Engine::Impl::dispatch_select_planet(std::optional<Player> player, std::string_view planet) {
+    for (const auto s : subplot_walk) {
+        if (!state.subplots[s].active || (player && defs[s].owner != *player)) continue; // WST-14
+        for (const auto e : event_walk[s]) {
+            if (index[s][e].kind != Kind::select_planet || !eligible(s, e)) continue;
+            const auto& named = defs[s].events[e].params[0];
+            if (!named.empty() && !planet_listed(named, planet)) continue;
             if (auto done = trigger(s, e, false, 0); !done) return done;
         }
     }
@@ -943,6 +960,8 @@ core::Result<Engine> Engine::create(Config config, std::vector<PlotRecord> plots
             kind = kind_of(def.type);
             // WST-34: in a battle's own plot the event means an object destroyed in that battle, which no battle announces yet.
             if (config.tactical_plot && kind == Kind::tactical_destroy) kind = Kind::tactical;
+            // WST-39: only a battle's own plot has a force to count.
+            if (config.tactical_plot && def.type == "STORY_CHECK_DESTROYED") kind = Kind::check_destroyed;
             impl->index[s][e].declared_prereqs = !def.prereqs.empty();
             EventState es;
             es.name = def.name; es.active = def.prereqs.empty(); // WST-06
@@ -997,7 +1016,7 @@ core::Result<Engine> Engine::create(Config config, std::vector<PlotRecord> plots
             else if (index.kind == Kind::destroy_base)
                 never_fires("evaluated, but the session emits no starbase-loss notice yet: the event cannot fire");
             else if (index.kind == Kind::pending)
-                never_fires("no evaluator yet (the story engine evaluates STORY_TRIGGER, STORY_ELAPSED, STORY_FLAG, STORY_TECH_LEVEL, STORY_CLICK_GUI, STORY_OPEN_CORRUPTION, STORY_AI_NOTIFICATION, STORY_SPEECH_DONE, STORY_GENERIC, STORY_BUY_BLACK_MARKET, STORY_GALACTIC_SABOTAGE, STORY_CORRUPTION_CHANGED, STORY_CORRUPTION_TACTICAL_COMPLETE, STORY_CORRUPTION_TACTICAL_FAILED, STORY_VICTORY, STORY_MISSION_LOST, STORY_WIN_BATTLES, STORY_LOSE_BATTLES, STORY_CONQUER, STORY_CONQUER_COUNT, STORY_DESTROY, STORY_TACTICAL_DESTROY, STORY_DESTROY_BASE, STORY_DEFEAT_HERO, STORY_ENTER, STORY_MOVE, STORY_FLEET_BOUNCED, STORY_INVASION_BOUNCED, STORY_CONSTRUCT and STORY_CONSTRUCT_LEVEL)");
+                never_fires("no evaluator yet (the story engine evaluates STORY_TRIGGER, STORY_ELAPSED, STORY_FLAG, STORY_TECH_LEVEL, STORY_CLICK_GUI, STORY_OPEN_CORRUPTION, STORY_AI_NOTIFICATION, STORY_SPEECH_DONE, STORY_GENERIC, STORY_BUY_BLACK_MARKET, STORY_GALACTIC_SABOTAGE, STORY_CORRUPTION_CHANGED, STORY_CORRUPTION_TACTICAL_COMPLETE, STORY_CORRUPTION_TACTICAL_FAILED, STORY_VICTORY, STORY_MISSION_LOST, STORY_WIN_BATTLES, STORY_LOSE_BATTLES, STORY_CONQUER, STORY_CONQUER_COUNT, STORY_DESTROY, STORY_TACTICAL_DESTROY, STORY_DESTROY_BASE, STORY_DEFEAT_HERO, STORY_ENTER, STORY_MOVE, STORY_FLEET_BOUNCED, STORY_INVASION_BOUNCED, STORY_MOVIE_DONE, STORY_CONSTRUCT and STORY_CONSTRUCT_LEVEL)");
             if (tactical_reward_type(def.reward_type))
                 impl->unavailable.push_back({defs[s].owner, defs[s].name, def.name, def.reward_type, std::string(land_battle_refusal), false});
             else if (!def.reward_type.empty() && std::find(std::begin(known_rewards), std::end(known_rewards), def.reward_type) == std::end(known_rewards))
@@ -1041,12 +1060,16 @@ core::Result<void> Engine::notify(std::optional<Player> player, const Payload& p
         return impl_->dispatch_click(player, text->text, Kind::black_market);
     if (const auto* text = std::get_if<TextNotice>(&payload); text && text->kind == Text::sabotage)
         return impl_->dispatch_click(player, text->text, Kind::sabotage);
+    if (const auto* view = std::get_if<ViewNotice>(&payload); view && view->kind == View::select_planet) // WST-38
+        return impl_->dispatch_select_planet(player, view->planet);
     if (const auto* corruption = std::get_if<CorruptionNotice>(&payload)) // WST-112
         return impl_->dispatch_corruption(player, *corruption, corruption->kind == Corruption::changed ? Kind::corruption_changed
             : corruption->kind == Corruption::complete ? Kind::corruption_complete : Kind::corruption_failed);
     if (const auto* battle = std::get_if<BattleNotice>(&payload)) return impl_->dispatch_battle(player, *battle); // WST-35
     if (const auto* conquest = std::get_if<ConquestNotice>(&payload)) return impl_->dispatch_conquest(player, *conquest); // WST-32
     if (std::holds_alternative<ConquestCountNotice>(payload)) return impl_->dispatch_conquest_count(player);
+    if (std::holds_alternative<MovieDoneNotice>(payload)) // WST-39: no filter, no parameter
+        return impl_->dispatch_counting(player, Kind::movie_done, [](std::size_t, std::size_t) { return true; });
     if (const auto* loss = std::get_if<LossNotice>(&payload)) return impl_->dispatch_loss(player, *loss); // WST-34
     if (const auto* tactical = std::get_if<TacticalNotice>(&payload); tactical && tactical->kind == Tactical::destroy)
         return impl_->dispatch_tactical_destroy(player, *tactical); // WST-34
@@ -1061,6 +1084,22 @@ core::Result<void> Engine::service(Fixed time, bool paused) {
     return impl.poll(time);
 }
 
+core::Result<void> Engine::service_destroyed(const ForceQuery& battle) {
+    auto& impl = *impl_;
+    return impl.dispatch_counting(std::nullopt, Kind::check_destroyed, [&](const std::size_t s, const std::size_t e) {
+        const auto& p = impl.defs[s].events[e].params;
+        const auto player = impl.config.factions.find(upper(first(p[0])));
+        if (player == impl.config.factions.end()) return false;
+        const auto keyword = first(p[1]);
+        const auto what = keyword.empty() || keyword == "DESTROY_ALL" ? std::optional(Destruction::all)
+            : keyword == "DESTROY_ALL_UNITS" ? std::optional(Destruction::all_units)
+            : keyword == "DESTROY_ALL_STRUCTURES" ? std::optional(Destruction::all_structures)
+            : keyword == "DESTROY_ALL_INDIGENOUS_SPAWNERS" ? std::optional(Destruction::all_spawners)
+                                                           : std::nullopt;
+        return what && battle.gone(player->second, *what, first(p[2]));
+    });
+}
+
 std::uint64_t Engine::click_listener_revision() const noexcept { return impl_->listener_revision; }
 // #5857: every component name a STORY_CLICK_GUI event of any sub-plot, owner or state lists. Definition-wide on purpose:
 // a plot that switches on later must hear the click that comes after it, and the set then changes only by an edit.
@@ -1070,6 +1109,11 @@ std::vector<std::string> Engine::click_listeners() const {
         for (std::size_t e = 0; e < impl_->defs[s].events.size(); ++e)
             if (impl_->index[s][e].kind == Kind::click)
                 for (const auto& name : impl_->defs[s].events[e].params[0]) names.insert(upper(name));
+            else if (impl_->index[s][e].kind == Kind::select_planet)
+                names.insert(std::string(select_planet_click));
+            else if (impl_->index[s][e].kind == Kind::generic) // #10359: the closing of the story summary is raised as a click
+                for (const auto& name : impl_->defs[s].events[e].params[0])
+                    if (upper(name) == "CLOSE_STORY_DIALOG") names.insert(std::string(close_story_dialog_click));
     return {names.begin(), names.end()};
 }
 // WST-74/108: a kill empties the queue, whether or not it held a line, and is counted so the presentation stops its own speech.
@@ -1112,6 +1156,7 @@ void Engine::set_flag(const std::string_view name, const std::int64_t value) {
     impl_->touch();
 }
 std::vector<Triggered> Engine::take_triggered() { return std::exchange(impl_->queue, {}); }
+std::uint64_t Engine::triggered_sequence() const noexcept { return impl_->state.sequence; }
 std::vector<ScriptCall> Engine::take_script_calls() { return std::exchange(impl_->script_calls, {}); }
 const State& Engine::state() const noexcept { return impl_->state; }
 bool Engine::started() const noexcept { return impl_->state.started; }

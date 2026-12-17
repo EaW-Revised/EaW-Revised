@@ -1,9 +1,11 @@
 #include <algorithm>
 #include <span>
 #include "transit_reveal.hpp"
+#include "transit_marker_pick.hpp"
 #include "eawr/data/tag_trace.hpp"
 #include <pugixml.hpp>
 #include <cmath>
+#include <numbers>
 #include <cstdlib>
 #include <set>
 #include "eawr/data/ui/text_database.hpp"
@@ -603,6 +605,50 @@ void GalacticMode::State::service_fleet_stack_popup() {
             hovered = ((key.first << 2U) | key.second) + 1U; shown = &badge; break;
         }
     }
+    // #10304: a fleet marker in transit opens the same card as an orbit stack icon (retail capture: the route line itself shows
+    // nothing). The card is the observer's own knowledge only (observed_transit_fleet: own and allied fleets), so a hostile marker
+    // stays without one. The key lies above every orbit key ((planet << 2 | icon) + 1) and names the fleet.
+    std::optional<FleetStackBadge> transit_badge;
+    if (!hovered && fleet_popup_admitted && fleet_publication && galaxy && world_pointer && hud
+        && !pointer_over_panel(*hud, *world_pointer) && seat_flight().state() == galactic_view::CameraState::overview) {
+        const Vector3 eye(camera.eye[0], camera.eye[1], camera.eye[2]);
+        const Vector3 target(camera.target[0], camera.target[1], camera.target[2]);
+        const Vector3 forward = (target - eye).normalized();
+        const Vector3 right = forward.cross(Vector3(0, 1, 0)).normalized();
+        const Vector3 up = right.cross(forward);
+        viewer::galactic::TransitPickCamera view;
+        view.eye = {eye.x, eye.y, eye.z}; view.forward = {forward.x, forward.y, forward.z};
+        view.right = {right.x, right.y, right.z}; view.up = {up.x, up.y, up.z};
+        view.tangent = std::tan(camera.vertical_fov_degrees * std::numbers::pi_v<float> / 360.0F);
+        view.width = static_cast<float>(camera.width); view.height = static_cast<float>(camera.height);
+        view.near_plane = camera.near_plane;
+        std::vector<viewer::galactic::TransitPickMarker> markers;
+        for (const auto& marker : galaxy->fleets) {
+            if (!marker.transit) continue;
+            markers.push_back({marker.fleet, galactic_view::render_point(marker.position)});
+        }
+        const auto picked = viewer::galactic::pick_transit_marker(markers, view, world_pointer->x, world_pointer->y, 24.0F);
+        if (picked) {
+            hovered = (std::uint64_t{1} << 62U) | *picked;
+            if (hovered != fleet_popup_key || fleet_popup_publication != fleet_publication) {
+                if (const auto card = sim::galactic::observed_transit_fleet(*fleet_publication, galaxy->local.player, *picked)) {
+                    const std::vector<const sim::galactic::ObservedFleet*> cards{&*card};
+                    std::size_t textures = 0;
+                    if (const auto* style = command_catalog.find("g_planet_fleet"))
+                        textures = style->list(data::ui::Field::blank_texture_name).size();
+                    const auto icons = galactic_view::fleet_stack_icons(cards, {}, textures, std::nullopt, {},
+                        presentation::console::debug_id_shown(debug_id_context(true)));
+                    if (!icons.empty()) {
+                        FleetStackBadge popup;
+                        popup.owner = icons.front().owner; popup.best = icons.front().best; popup.texture = icons.front().texture;
+                        popup.contents = icons.front().contents; popup.stealth = icons.front().stealth;
+                        popup.fleets = icons.front().fleets;
+                        transit_badge = std::move(popup);
+                    }
+                }
+            }
+        }
+    }
     // #10014: the copy chord copies the first fleet of the hovered icon while the debug ID viewer shows ids.
     const auto note_debug_hover = [this, &hovered] {
         if (hovered && !fleet_popup_debug_fleets.empty() && presentation::console::debug_id_shown(debug_id_context(true)))
@@ -612,7 +658,10 @@ void GalacticMode::State::service_fleet_stack_popup() {
     fleet_popup_key = hovered; fleet_popup_publication = fleet_publication;
     fleet_popup_debug_fleets.clear();
     std::optional<presentation::ui::UnitCardLooks> looks;
-    if (shown && shown->ground_planet) {
+    if (transit_badge) {
+        fleet_popup_debug_fleets = transit_badge->fleets;
+        if (!transit_badge->contents.empty()) looks = fleet_stack_looks(*transit_badge);
+    } else if (shown && shown->ground_planet) {
         looks = fleet_stack_looks(*shown);
     } else if (shown && fleet_publication) {
         // WGUI-166: the encyclopedia lists all admitted types. WGUI-72's
@@ -934,11 +983,8 @@ void GalacticMode::State::rebuild_fleet_projection() {
             badge.stealth_overlay->set_stretch_mode(TextureRect::STRETCH_SCALE);
             badge.stealth_overlay->hide();
             button->add_child(badge.stealth_overlay);
-            button->set_action([this, planet = planet] {
-                if (!map_input.hud_event() || map_input.gates.selection_locked || !map_input.gates.world_allowed()) return;
-                const auto planets = selection_planets();
-                apply_selection(map_input.select(planets, planet, seat_flight().state()));
-            });
+            // GHUD-S103 (#7401): a click without a drag does nothing, as in the original; the press starts a drag.
+            button->set_action([] {});
             attach_fleet_drag(button, "g_planet_fleet", [this, key, button] {
                 if (!button->is_visible_in_tree() || button->is_disabled()) return FleetDragSource{};
                 const auto found = fleet_badges.find(key);
@@ -1454,6 +1500,11 @@ void GalacticMode::State::update_fleet_badges(const galactic_view::ObjectId plan
             button->set_modulate(Color(1, 1, 1, alpha));
             button->set_visible(alpha > 0 && texture.is_valid());
             button->set_disabled(!map_input.gates.hud_enabled || map_input.gates.tutorial_locked);
+            // The units this surface stack names, for a test driver that waits for an arrival.
+            std::int64_t units = 0;
+            for (const auto& entry : badge.contents) units += static_cast<std::int64_t>(entry.count);
+            if (!button->has_meta("stack_units") || static_cast<std::int64_t>(button->get_meta("stack_units")) != units)
+                button->set_meta("stack_units", units);
             continue;
         }
         const auto size = place(button, found->first.second);

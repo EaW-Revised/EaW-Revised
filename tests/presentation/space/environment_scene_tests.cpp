@@ -387,6 +387,14 @@ void test_sky_reach() {
     expect(space::sky_reach_factor(0.0F) == 1.0F && space::sky_reach_factor(-1.0F) == 1.0F
                && space::sky_reach_factor(std::numeric_limits<float>::infinity()) == 1.0F,
            "a radius that is not positive and finite leaves the sky as authored");
+
+    // A primary sky that draws nothing (radius 0), then a small visible secondary.
+    const auto after_empty = space::latch_sky_reach(std::nullopt, 0.0F);
+    expect(!after_empty, "a sky that draws nothing does not set the shared reach factor");
+    const auto secondary = space::latch_sky_reach(after_empty, 28000.0F);
+    expect(secondary && *secondary == space::sky_reach_factor(28000.0F), "the first visible sky sets the shared reach factor");
+    const auto reaching = space::latch_sky_reach(std::nullopt, space::environment_sky_reach);
+    expect(reaching && *space::latch_sky_reach(reaching, 28000.0F) == 1.0F, "a later sky shares the factor already set");
 }
 
 void test_camera_relative_sky() {

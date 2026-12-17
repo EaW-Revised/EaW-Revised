@@ -2,6 +2,7 @@
 #include "../support/check.hpp"
 #include "math_support.hpp"
 #include "eawr/sim/math/math.hpp"
+#include "../../src/sim/math/bounds.hpp"
 #include "../../src/sim/math/cordic_constants.hpp"
 #include "../../src/sim/math/wide.hpp"
 
@@ -95,6 +96,67 @@ void scalar_tests() {
     expect(negative.floor_to_integer() == -2, "explicit floor");
     expect(negative.ceil_to_integer() == -1, "explicit ceiling");
     expect(negative.nearest_even_to_integer() == -2, "explicit nearest-even integer");
+}
+
+void transformed_bounds_tests() {
+    const auto compare = [](const Mat3x4& matrix, const Vec3 a, const Vec3 b) {
+        const auto actual = transform_bounds(matrix, a, b);
+        Vec3 low{}, high{};
+        for (int corner = 0; corner < 8; ++corner) {
+            const auto point = transform_point(matrix, {(corner & 1) ? b.x : a.x,
+                (corner & 2) ? b.y : a.y, (corner & 4) ? b.z : a.z});
+            if (!point) {
+                expect(!actual && actual.error().code == point.error().code
+                    && actual.error().message == point.error().message
+                    && actual.error().severity == point.error().severity,
+                    "box transform preserves the eight-corner overflow diagnostic");
+                return;
+            }
+            const auto& v = point.value();
+            if (corner == 0) low = high = v;
+            low = {std::min(low.x, v.x), std::min(low.y, v.y), std::min(low.z, v.z)};
+            high = {std::max(high.x, v.x), std::max(high.y, v.y), std::max(high.z, v.z)};
+        }
+        expect(actual && actual.value().min == low && actual.value().max == high,
+            "box transform matches eight independently rounded points exactly");
+    };
+    constexpr auto raw = Fixed::from_raw;
+    constexpr auto smallest = raw(std::numeric_limits<std::int64_t>::min());
+    constexpr auto largest = raw(std::numeric_limits<std::int64_t>::max());
+    const Vec3 left{smallest, largest, smallest}, right{largest, smallest, largest};
+    compare(identity_matrix(), left, right);
+    compare(Mat3x4{}, right, left);
+    auto matrix = identity_matrix();
+    matrix.rows[0] = {raw(Fixed::scale / 2), {}, {}, raw(1)};
+    matrix.rows[1] = {Fixed{}, raw(-Fixed::scale / 2), {}, raw(-1)};
+    compare(matrix, {raw(3), raw(-1), {}}, {raw(-3), raw(5), {}}); // odd translation at half ties
+    matrix.rows[0][3] = largest;
+    compare(matrix, {}, {raw(1), {}, {}}); // positive half-tie rounds out of range
+    matrix.rows[0][3] = smallest;
+    compare(matrix, {raw(-1), {}, {}}, {}); // negative half-tie rounds to the even limit
+
+    // Both endpoints fit. Only a mixed corner overflows, in the last row.
+    matrix = identity_matrix();
+    matrix.rows[2] = {raw(Fixed::scale), raw(-Fixed::scale), {}, raw(1)};
+    compare(matrix, {}, {largest, largest, {}});
+    matrix.rows[2][3] = raw(-2);
+    compare(matrix, {largest, largest, {}}, {});
+    matrix.rows[2] = {largest, largest, {}, raw(1)};
+    const Vec3 cancel{largest, raw(-largest.raw()), {}};
+    compare(matrix, cancel, cancel); // unrounded products cancel before the final shift
+    compare(matrix, left, right);
+
+    std::uint64_t seed = 0x923ad546ULL;
+    const auto sample = [&] {
+        seed = seed * 6364136223846793005ULL + 1U;
+        return raw(static_cast<std::int64_t>(seed >> 37U) - 4 * Fixed::scale);
+    };
+    for (int trial = 0; trial < 1024; ++trial) {
+        for (auto& row : matrix.rows) for (auto& value : row) value = sample();
+        const Vec3 a{sample(), sample(), sample()};
+        const Vec3 b{sample(), sample(), sample()};
+        compare(matrix, a, b);
+    }
 }
 
 void geometry_tests() {
@@ -225,6 +287,7 @@ using namespace math_test_support;
 int main(int argc, char** argv) {
     scalar_tests();
     geometry_tests();
+    transformed_bounds_tests();
     trig_exact_tests();
     wide_fast_path_tests();
     fixed_fast_path_tests();

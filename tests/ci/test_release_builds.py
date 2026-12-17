@@ -1,0 +1,126 @@
+"""One build identity in every file of a release (tools/release/check_release_builds.py)."""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools/release"))
+import check_release_builds as builds  # noqa: E402
+
+ONE, OTHER = "a" * 40, "b" * 40
+
+
+def binary(commit: str, label: str = "1.2.3", extra: str = "") -> bytes:
+    return b"\x00text\x00" + f"{label}+{commit}{extra}+gcsync2".encode() + b"\x00more\x00"
+
+
+def elf_image(squashfs: bytes) -> bytes:
+    """A 64-bit ELF header whose empty section table ends where the squashfs image starts."""
+    head = bytearray(64)
+    head[:6] = b"\x7fELF\x02\x01"
+    head[40:48] = (64).to_bytes(8, "little")
+    return bytes(head) + squashfs
+
+
+class ReleaseBuildsTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+
+    def release(self, windows: bytes, linux: bytes, build_id: str = ONE) -> Path:
+        with zipfile.ZipFile(self.root / "game-windows-x64-player.zip", "w") as archive:
+            archive.writestr("game/project/bin/libeawr_viewer.windows.template_release.x86_64.dll", windows)
+            archive.writestr("game/eawr_mods_service.exe", windows)
+            archive.writestr("game/README.txt", "no identity here")
+        with zipfile.ZipFile(self.root / "game-linux-x64-developer.zip", "w") as archive:
+            archive.writestr("game/bin/sim_headless", linux)
+        self.manifest(builds.MANIFESTS[0], build_id)
+        return self.root
+
+    def manifest(self, name: str, build_id: str) -> None:
+        (self.root / name).write_text(json.dumps({"build_id": build_id}), encoding="utf-8")
+
+    def run_main(self) -> int:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return builds.main([str(self.root)])
+
+    def test_one_build_passes(self):
+        lines, problems = builds.check(self.release(binary(ONE), binary(ONE)))
+        self.assertEqual(problems, [])
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(self.run_main(), 0)
+
+    def test_two_commits_of_one_version_fail(self):
+        _, problems = builds.check(self.release(binary(ONE), binary(OTHER)))
+        self.assertTrue(any("cannot join each other" in problem for problem in problems))
+        self.assertEqual(self.run_main(), 1)
+
+    def test_two_labels_of_one_commit_fail(self):
+        _, problems = builds.check(self.release(binary(ONE, "1.2.3-preview.2"), binary(ONE, "1.2.3")))
+        self.assertTrue(any("cannot join each other" in problem for problem in problems))
+
+    def test_a_manifest_of_another_commit_fails(self):
+        _, problems = builds.check(self.release(binary(ONE), binary(ONE), OTHER))
+        self.assertEqual(len(problems), 1)
+        self.assertIn(f"{builds.MANIFESTS[0]}: build_id {OTHER} is not the build of", problems[0])
+
+    def test_a_missing_manifest_fails(self):
+        self.release(binary(ONE), binary(ONE))
+        (self.root / builds.MANIFESTS[0]).unlink()
+        self.assertIn(f"{builds.MANIFESTS[0]} is missing", builds.check(self.root)[1])
+
+    def test_the_linux_manifest_and_the_appimage_come_together(self):
+        self.release(binary(ONE), binary(ONE))
+        read = [("game/eawr_mods_service", binary(ONE))]
+        linux = builds.LINUX_MANIFEST
+        self.manifest(linux, ONE)
+        with mock.patch.object(builds, "archive_files", return_value=read):
+            self.assertEqual(builds.check(self.root)[1], [f"{linux} has no AppImage beside it"])
+            (self.root / "game.AppImage").write_bytes(b"")
+            self.assertEqual(builds.check(self.root)[1], [])
+            self.manifest(linux, OTHER)
+            self.assertEqual(len(builds.check(self.root)[1]), 1)
+            (self.root / linux).unlink()
+            self.assertEqual(builds.check(self.root)[1], [f"{linux} is missing"])
+            (self.root / "game.AppImage").unlink()
+            self.assertEqual(builds.check(self.root)[1], [])
+
+    def test_changed_tree_missing_identity_and_empty_folder_fail(self):
+        _, problems = builds.check(self.release(binary(ONE, extra="+dirty"), b"none"))
+        self.assertTrue(any("changed tree" in problem for problem in problems))
+        self.assertTrue(any("carries 0 build identities" in problem for problem in problems))
+        with tempfile.TemporaryDirectory() as empty:
+            self.assertTrue(builds.check(Path(empty))[1])
+
+    def test_an_unreadable_image_is_an_error(self):
+        self.release(binary(ONE), binary(ONE))
+        (self.root / "game.AppImage").write_bytes(b"not an image")
+        self.assertEqual(self.run_main(), 2)
+
+    @unittest.skipUnless(shutil.which("mksquashfs") and shutil.which("unsquashfs"), "squashfs-tools required")
+    def test_an_appimage_is_read(self):
+        content = self.root / "content"
+        content.mkdir()
+        (content / "eawr_mods_service").write_bytes(binary(OTHER))
+        subprocess.run(["mksquashfs", str(content), str(self.root / "fs"), "-quiet", "-no-progress"], check=True,
+                       stdout=subprocess.DEVNULL)
+        self.release(binary(ONE), binary(ONE))
+        (self.root / "game.AppImage").write_bytes(elf_image((self.root / "fs").read_bytes()))
+        lines, problems = builds.check(self.root)
+        self.assertIn(f"game.AppImage: 1.2.3+{OTHER}+gcsync2", lines)
+        self.assertTrue(any("cannot join each other" in problem for problem in problems))
+
+
+if __name__ == "__main__":
+    unittest.main()

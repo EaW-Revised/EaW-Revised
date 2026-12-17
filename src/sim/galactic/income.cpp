@@ -311,7 +311,7 @@ core::Result<void> validate_income(const GalacticSetup& setup) {
                     [](const auto& row, auto id) { return row.id < id; });
                 if (actor == setup.census->objects.end() || actor->id != child.id || actor->dead || actor->delete_pending
                     || actor->container != parent || actor->planet != planet || actor->owner != owner) continue;
-                if (live_sources.emplace(actor->id, std::tuple{actor->original_type, planet, owner}).second)
+                if (live_sources.emplace(actor->id, std::tuple{actor->current_type, planet, owner}).second)
                     pending.push_back(actor->id);
             }
         }
@@ -337,13 +337,23 @@ core::Result<void> validate_income(const GalacticSetup& setup) {
     return core::Result<void>::success();
 }
 
+namespace {
+// WGEP-10: the planet's owner collects every source at the planet, whoever owns the
+// object; only an ownership change there has ended some of them.
+bool income_withdrawn(std::span<const IncomeWithdrawal> rows, PlanetId planet, EntityId source) {
+    const auto at = std::lower_bound(rows.begin(), rows.end(), std::pair{planet, source},
+        [](const auto& row, const auto& key) { return std::pair{row.planet, row.source} < key; });
+    return at != rows.end() && at->planet == planet && at->source == source;
+}
+} // namespace
+
 core::Result<math::Fixed> planet_income_bonus(const IncomeSetup& income, PlanetId planet,
-    PlayerId current_owner, math::Fixed basic) {
+    math::Fixed basic, std::span<const IncomeWithdrawal> withdrawn) {
     math::Fixed total;
     const auto* where = location(income, planet);
     if (!where) return core::Result<math::Fixed>::success(total);
     for (const auto& source : income.sources) {
-        if (!source.enabled || source.planet != planet || (!source.planet_source && source.owner != current_owner)) continue;
+        if (!source.enabled || source.planet != planet || income_withdrawn(withdrawn, planet, source.id)) continue;
         const auto* type = profile(income, source.type);
         if (!type || !type->mining) continue;
         // WGEP-168: each authored block is its own source; the blocks of one object sum.
@@ -447,13 +457,14 @@ void session_detail::project_native_income(IncomeSetup& inputs, const IncomeSetu
         add(row.id, row.type, planet.planet, row.owner);
     if (production) for (const auto& planet : production->planets) for (const auto& row : planet.objects)
         add(row.id, row.type, planet.planet, row.owner, true);
+    // WGEP-175: an object registers the abilities of the type it is (current), not of the company it stands for.
     // WGEP-10/73/74: canonical actor writes recursively relocate carried heroes,
     // set their location to zero in transit, and remove them on losses. Reading
     // retained actors also covers detached/landed payloads without rewalking the
     // static contents graph or reviving a child after its destruction.
     for (const auto& actor : actors)
         if (actor.id != actor.planet && !actor.dead && !actor.delete_pending)
-            add(actor.id, actor.original_type, actor.planet, actor.owner);
+            add(actor.id, actor.current_type, actor.planet, actor.owner);
     // Match the former map's precedence exactly: last primary row, otherwise first
     // eligible production fallback. Stable sorting preserves the canonical gather order.
     std::stable_sort(income_source_candidates.begin(), income_source_candidates.end(),
@@ -570,7 +581,7 @@ void session_detail::gather_production_income_sources(std::span<const EconomicTy
 void session_detail::gather_actor_income_sources(std::span<const EconomicType> types, const CensusObject& actor, IncomeSourceRows& rows) {
     // WGEP-10/73/74: the retained actors also cover detached/landed payloads; see project_native_income.
     if (actor.id != actor.planet && !actor.dead && !actor.delete_pending)
-        append_income_source(types, actor.id, actor.id, actor.original_type, actor.planet, actor.owner, false, rows);
+        append_income_source(types, actor.id, actor.id, actor.current_type, actor.planet, actor.owner, false, rows);
 }
 
 std::shared_ptr<const IncomeProjectionBasis> session_detail::project_native_income_basis(const NativeIncomeProjectionState& state,
@@ -634,7 +645,8 @@ std::shared_ptr<const IncomeProjectionBasis> session_detail::project_native_inco
     }
     basis->sources = std::move(sources);
     ++counts.contributions_rebuilt;
-    const IncomeSourceTables tables{types, state.schema ? std::span<const EconomicPlanet>(state.schema->planets) : std::span<const EconomicPlanet>{}, *basis->sources};
+    const IncomeSourceTables tables{types, state.schema ? std::span<const EconomicPlanet>(state.schema->planets) : std::span<const EconomicPlanet>{}, *basis->sources,
+        state.income ? std::span<const IncomeWithdrawal>(state.income->withdrawn) : std::span<const IncomeWithdrawal>{}};
     const auto gambling = state.income ? std::span<const GamblingIncomeState>(state.income->gambling) : std::span<const GamblingIncomeState>{};
     auto bonuses = project_native_income_bonuses(state.schema ? &tables : static_cast<const IncomeSourceTables*>(nullptr), gambling, state.planets, state.base_credits, executor);
     if (bonuses) {
@@ -655,7 +667,8 @@ std::optional<std::vector<std::pair<PlanetId, math::Fixed>>> session_detail::pro
         if (sources) *sources = inputs->sources;
     }
     const auto gambling = state.income ? std::span<const GamblingIncomeState>(state.income->gambling) : std::span<const GamblingIncomeState>{};
-    auto bonuses = project_native_income_bonuses(inputs ? &*inputs : nullptr, gambling, state.planets, state.base_credits, executor);
+    const auto withdrawn = state.income ? std::span<const IncomeWithdrawal>(state.income->withdrawn) : std::span<const IncomeWithdrawal>{};
+    auto bonuses = project_native_income_bonuses(inputs ? &*inputs : nullptr, withdrawn, gambling, state.planets, state.base_credits, executor);
     if (!bonuses) return std::nullopt;
     auto contributions = project_native_income_contributions(*state.fiscal, state.planets, state.base_credits, state.control, state.corruption,
         state.income, bonuses.value(), *state.edges, executor);
@@ -766,6 +779,12 @@ core::Result<void> GalacticSession::Impl::service_income(const PartitionExecutor
         dirty[15] = true;
     }
     income_inputs_stored = income_gather_generation;
+    // WGEP-10: leaving the planet ends the withdrawn source too; the next arrival starts it again.
+    if (!income->withdrawn.empty() && std::erase_if(income->withdrawn, [&](const IncomeWithdrawal& row) {
+            const auto source = std::lower_bound(live.sources.begin(), live.sources.end(), row.source,
+                [](const auto& value, auto id) { return value.id < id; });
+            return source == live.sources.end() || source->id != row.source || source->planet != row.planet;
+        }) > 0) dirty[15] = true;
     for (const auto& notice : notices) if (notice) events.push_back(*notice);
     return core::Result<void>::success();
 }
@@ -791,7 +810,8 @@ static core::Result<std::vector<math::Fixed>> native_income_bonuses_core(
             if (!source.enabled || !source.planet) continue;
             const auto planet = std::lower_bound(current.begin(), current.end(), source.planet,
                 [](const auto& row, auto id) { return row.id < id; });
-            if (planet == current.end() || planet->id != source.planet || (!source.planet_source && planet->owner != source.owner)) continue;
+            if (planet == current.end() || planet->id != source.planet
+                || income_withdrawn(inputs.withdrawn, source.planet, source.id)) continue;
             const auto* where = location(inputs, source.planet); const auto* type = profile(inputs, source.type);
             if (!where || !type || !type->mining) continue;
             const auto index = static_cast<std::size_t>(planet - current.begin());
@@ -848,11 +868,12 @@ core::Result<std::vector<math::Fixed>> session_detail::project_native_income_bon
     return native_income_bonuses_core(source_inputs, gambling, current, base_credits, executor, nullptr);
 }
 core::Result<std::vector<math::Fixed>> session_detail::project_native_income_bonuses(
-    const IncomeSetup* source_inputs, std::span<const GamblingIncomeState> gambling, std::span<const Planet> current,
+    const IncomeSetup* source_inputs, std::span<const IncomeWithdrawal> withdrawn,
+    std::span<const GamblingIncomeState> gambling, std::span<const Planet> current,
     std::span<const math::Fixed> base_credits, const PartitionExecutor& executor,
     std::vector<std::vector<PlanetIncomeForecast::Line>>* rows) {
     if (!source_inputs) return native_income_bonuses_core(nullptr, gambling, current, base_credits, executor, rows);
-    const session_detail::IncomeSourceTables tables{source_inputs->types, source_inputs->planets, source_inputs->sources};
+    const session_detail::IncomeSourceTables tables{source_inputs->types, source_inputs->planets, source_inputs->sources, withdrawn};
     return native_income_bonuses_core(&tables, gambling, current, base_credits, executor, rows);
 }
 
@@ -862,7 +883,7 @@ core::Result<std::vector<math::Fixed>> GalacticSession::Impl::income_bonuses(con
     const auto current = sorted_planets();
     std::vector<math::Fixed> base_credits; base_credits.reserve(current.size());
     for (std::size_t i = 0; i < current.size(); ++i) base_credits.push_back(planet_base_credits(i));
-    return session_detail::project_native_income_bonuses(&inputs, income->gambling, current, base_credits, executor);
+    return session_detail::project_native_income_bonuses(&inputs, income->withdrawn, income->gambling, current, base_credits, executor);
 }
 
 core::Result<std::vector<PlanetIncomeContribution>> session_detail::project_native_income_contributions(
@@ -993,6 +1014,25 @@ core::Result<std::span<const PlanetIncomeContribution>> GalacticSession::Impl::f
 // WGEP-05/163..165: source-scoped Boolean income blockers. The ledger holds only
 // unexpired rows (ordered expiry commits at the GC frame advance), so the OR of
 // "unexpired modifiers" is "the planet has a row". Nothing else writes a row.
+void GalacticSession::Impl::rebind_income_sources(PlanetId planet, PlayerId old_owner, PlayerId new_owner) {
+    if (!income || old_owner == new_owner) return;
+    auto& rows = income->withdrawn;
+    for (const auto& source : live_income_inputs().sources) {
+        if (source.planet != planet || source.planet_source) continue;
+        const auto at = std::lower_bound(rows.begin(), rows.end(), std::pair{planet, source.id},
+            [](const auto& row, const auto& key) { return std::pair{row.planet, row.source} < key; });
+        const bool present = at != rows.end() && at->planet == planet && at->source == source.id;
+        // WGEP-10: the old owner's objects (all of them if there was none) end; the new owner's start again.
+        if (source.owner == new_owner) {
+            if (!present) continue;
+            rows.erase(at);
+        } else if (!present && (old_owner == 0 || source.owner == old_owner)) {
+            rows.insert(at, {planet, source.id});
+        } else continue;
+        dirty[15] = true;
+    }
+}
+
 bool GalacticSession::Impl::income_blocked(PlanetId planet) const {
     if (!income) return false;
     const auto& rows = income->blockers;
@@ -1151,7 +1191,7 @@ void GalacticSession::Impl::publish_income_modifiers(EconomyForecast& value,
             // modifier is part of its published breakdown.
             if (at == value.planets.end() || at->planet != source.planet || income_blocked(source.planet)
                 || owner == current_planets.end() || owner->id != source.planet
-                || (!source.planet_source && source.owner != owner->owner)
+                || income_withdrawn(income->withdrawn, source.planet, source.id)
                 || !type || !type->mining || !where) continue;
             auto& modifiers = income_modifiers[static_cast<std::size_t>(at - value.planets.begin())];
             // WGEP-168: one modifier per authored block of the source.
@@ -1211,7 +1251,7 @@ void GalacticSession::Impl::publish_income_breakdown(EconomyForecast& value,
         bool have_sources = true;
         if (income) {
             const auto& inputs = live_income_inputs();
-            have_sources = session_detail::project_native_income_bonuses(&inputs, income->gambling, current_planets,
+            have_sources = session_detail::project_native_income_bonuses(&inputs, income->withdrawn, income->gambling, current_planets,
                 base_credits, executor, &sources).has_value();
         } else sources.assign(current_planets.size(), {});
         if (have_sources && contributions.size() == value.planets.size() && sources.size() == value.planets.size())

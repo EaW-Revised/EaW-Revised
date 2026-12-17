@@ -672,7 +672,8 @@ class TerminalWrecks(unittest.TestCase):
             self.skipTest('requires C++ compiler')
         animation_path = 'apps/viewer/src/space_populate_animation.cpp'
         functions = [function(animation_path, signature) for signature in (
-            'void SpacePopulation::pose_units(', 'bool SpacePopulation::pose_live_turrets(')]
+            'void SpacePopulation::pose_units(', 'bool SpacePopulation::pose_live_turrets(',
+            'bool SpacePopulation::prepare_live_transforms(')]
         functions.append(function('apps/viewer/src/space_populate.cpp',
                                   'bool SpacePopulation::attached_art_shown('))
         functions.append(function('apps/viewer/src/space_populate.cpp',

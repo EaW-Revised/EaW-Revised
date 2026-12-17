@@ -48,6 +48,8 @@ int main(int argc, char* argv[]) {
     }
     if (argc == 2 && std::string_view(argv[1]) == "--reveal-ping") {
         test_squadron_reveal_ping();
+        test_ping_creates_game_object();
+        test_self_destruct_creates_unit();
         test_cluster_bomb_and_reveal_ping();
         if (failures != 0) return EXIT_FAILURE;
         std::cout << "reveal ping contracts accepted\n";
@@ -94,6 +96,7 @@ int main(int argc, char* argv[]) {
     test_script_despawn();
     test_script_despawn_whole();
     test_script_despawn_return_record();
+    test_script_departure_squadron();
     test_script_despawn_cleanup();
     test_script_hold_fire();
     test_script_layering();
@@ -101,11 +104,13 @@ int main(int argc, char* argv[]) {
     test_script_creation_reference();
     test_debug_creation_without_ledger();
     test_console_spawn_identity();
+    test_spawn_unit_open_position();
     test_script_change_owner();
     test_script_change_owner_edges();
     test_script_recharge();
     test_script_hold_fire_beam();
     test_script_teleport();
+    test_script_teleport_marker_facing();
     test_script_teleport_layer_height();
     test_hero_environment_damage_routing();
     test_hero_damage_after_escorts_die();
@@ -145,6 +150,8 @@ int main(int argc, char* argv[]) {
     test_barrage_proxy_and_override();
     test_cluster_bomb_and_reveal_ping();
     test_squadron_reveal_ping();
+    test_ping_creates_game_object();
+    test_self_destruct_creates_unit();
     test_mc30_object_script();
     test_mc30_proximity_sample();
     if (failures != 0) {

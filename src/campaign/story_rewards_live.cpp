@@ -1,15 +1,21 @@
 #include "eawr/campaign/story_rewards_live.hpp"
+#include "eawr/campaign/galactic_world_immediate_host.hpp"
 #include "eawr/campaign/starting_forces.hpp"
 #include "eawr/campaign/tactical_return_live.hpp"
 #include "eawr/sim/math/fixed.hpp"
+#include "eawr/sim/galactic/graph.hpp"
 #include "eawr/sim/math/geometry.hpp"
 
+#include "galactic_ai_runtime.hpp"
+
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 
 namespace eawr::campaign {
@@ -25,7 +31,12 @@ constexpr std::uint8_t op_credits = 2; // uint32 player, int64 Q24 raw amount
 constexpr std::uint8_t op_switch_control = 3; // uint32 player, uint32 type length, the type name's bytes (#6917)
 constexpr std::uint8_t op_planet_faction = 4; // uint32 new owner player, uint64 planet
 constexpr std::uint8_t op_black_market = 5; // uint32 player, uint32 item id (its 1-based registration ordinal)
-constexpr std::uint8_t op_planet_access = 6; // uint32 player (unused), uint64 planet, uint8 operation (0 reveal, 1 restrict), uint8 flag
+constexpr std::uint8_t op_planet_access = 6; // uint32 player (unused), uint64 planet, uint8 operation (0 reveal, 1 restrict, 2 invasion enabled), uint8 flag
+constexpr std::uint8_t op_invade = 7; // uint32 player, uint64 planet, uint64 transport (WST-43 INVADE_PLANET)
+constexpr std::uint8_t op_invade_fleet = 8; // uint32 player, uint64 planet, uint32 count, count uint64 transports (WST-57 Invade)
+// 9 and 10 are the planet site operations of Change_Owner. Every number is a case label of Rewards::replay's one switch, so
+// using a number twice does not compile.
+constexpr std::uint8_t op_buildable_switch = 11; // uint32 player, uint64 type, uint8 disabled (WST-40)
 
 template<class T> core::Result<T> failure(std::string message) {
     core::Diagnostic d; d.code = std::string(gc::diagnostic_codes::invalid_setup);
@@ -67,15 +78,22 @@ struct Cursor {
     [[nodiscard]] bool done() const noexcept { return at == bytes.size(); }
 };
 
-// Operation 0 reveals (WGUI-130), 1 restricts (WST-52); the access row's other half is kept.
+// Operation 0 reveals (WGUI-130), 1 restricts (WST-52), 2 enables or disables invasion; the rest of the access row is kept.
 core::Result<bool> apply_planet_access(gc::GalacticSession& world, gc::PlanetId planet, unsigned operation, bool flag) {
     if (operation == 0) return world.reveal_planet(planet, flag);
+    if (operation == 2) return world.set_planet_invasion(planet, flag);
     const auto snapshot = world.snapshot();
     const auto* state = snapshot->planet_access();
     if (!state) return failure<bool>("the galaxy has no planet access owner");
     const auto row = std::find_if(state->planets.begin(), state->planets.end(), [&](const auto& r) { return r.planet == planet; });
     if (row == state->planets.end()) return failure<bool>("the galaxy has no planet access row for that planet");
     return world.set_planet_access(planet, flag, row->local_revealed);
+}
+
+// WST-43/57: the player of a story invasion order: the local one, or 0, who owns no fleet, when there is none or the session
+// has no owner for the invasion queue.
+gc::PlayerId ordering_player(const gc::GalacticSession& world, const std::optional<gc::PlayerId> local_player) {
+    return world.native_invasion_available() ? local_player.value_or(0) : 0;
 }
 
 // The first token of one reward parameter slot (WST-05), or empty.
@@ -125,6 +143,8 @@ private:
     core::Result<Outcome> spawn(gc::GalacticSession&, const st::Triggered&, const sim::PartitionExecutor&);
     core::Result<Outcome> buildable(gc::GalacticSession&, const st::Triggered&);
     core::Result<Outcome> lock(gc::GalacticSession&, const st::Triggered&);
+    core::Result<Outcome> script_tech(gc::GalacticSession&, const st::Triggered&, bool unlock);
+    core::Result<Outcome> buildable_switch(gc::GalacticSession&, const st::Triggered&);
     core::Result<Outcome> tech(gc::GalacticSession&, const st::Triggered&, bool maximum_only);
     core::Result<Outcome> credits(gc::GalacticSession&, const st::Triggered&);
     core::Result<Outcome> switch_control(gc::GalacticSession&, const st::Triggered&);
@@ -132,7 +152,11 @@ private:
     core::Result<Outcome> black_market(gc::GalacticSession&, const st::Triggered&);
     core::Result<Outcome> corruption(gc::GalacticSession&, const st::Triggered&);
     core::Result<Outcome> planet_access(gc::GalacticSession&, const st::Triggered&);
+    core::Result<Outcome> reveal_all(gc::GalacticSession&, const st::Triggered&);
+    core::Result<Outcome> enable_invasion(gc::GalacticSession&, const st::Triggered&);
     core::Result<Outcome> remove_unit(gc::GalacticSession&, const st::Triggered&);
+    core::Result<Outcome> invade(gc::GalacticSession&, const st::Triggered&);
+    core::Result<Outcome> move_fleets(gc::GalacticSession&, const st::Triggered&);
     core::Result<std::optional<gc::PlanetId>> destination(const gc::GalacticSnapshot&, gc::PlayerId,
         std::optional<gc::PlanetId> named, std::string& reason) const;
     core::Result<bool> spawn_one(gc::GalacticSession&, gc::PlayerId, gc::PlanetId, gc::TypeId, const sim::PartitionExecutor&);
@@ -144,6 +168,8 @@ core::Result<Outcome> Rewards::apply(gc::GalacticSession& world, const st::Trigg
     if (kind == "SPAWN_HERO" || kind == "UNIQUE_UNIT") return spawn(world, record, executor);
     if (kind == "BUILDABLE_UNIT") return buildable(world, record);
     if (kind == "LOCK_UNIT") return lock(world, record);
+    if (kind == "LOCK_TECH" || kind == "UNLOCK_TECH") return script_tech(world, record, kind == "UNLOCK_TECH");
+    if (kind == "DISABLE_BUILDABLE" || kind == "ENABLE_BUILDABLE") return buildable_switch(world, record);
     if (kind == "SET_TECH_LEVEL") return tech(world, record, false);
     if (kind == "SET_MAX_TECH_LEVEL") return tech(world, record, true);
     if (kind == "CREDITS") return credits(world, record);
@@ -152,8 +178,12 @@ core::Result<Outcome> Rewards::apply(gc::GalacticSession& world, const st::Trigg
         return corruption(world, record);
     if (kind == "PLANET_FACTION") return planet_faction(world, record);
     if (kind == "REVEAL_PLANET" || kind == "SET_PLANET_RESTRICTED") return planet_access(world, record);
+    if (kind == "REVEAL_ALL_PLANETS") return reveal_all(world, record);
+    if (kind == "ENABLE_INVASION") return enable_invasion(world, record);
     if (kind == "GIVE_BLACK_MARKET") return black_market(world, record);
     if (kind == "REMOVE_UNIT") return remove_unit(world, record);
+    if (kind == "INVADE_PLANET") return invade(world, record);
+    if (kind == "MOVE_FLEET") return move_fleets(world, record);
     return declined("this reward type has no live owner yet");
 }
 
@@ -324,6 +354,30 @@ core::Result<Outcome> Rewards::lock(gc::GalacticSession& world, const st::Trigge
     return applied();
 }
 
+// A script's Lock_Tech / Unlock_Tech (WST-126): no story reward and no post-check.
+core::Result<Outcome> Rewards::script_tech(gc::GalacticSession& world, const st::Triggered& record, bool unlock) {
+    const auto named = token(record, 0).empty() ? std::nullopt : type(token(record, 0));
+    if (!named) return declined("names no registered original type");
+    auto written = world.apply_production_lock(gc::GalacticSession::script_tech_write(record.owner, *named, unlock));
+    if (!written) return core::Result<Outcome>::failure(written.error());
+    return applied();
+}
+
+// WST-40: DISABLE_BUILDABLE and ENABLE_BUILDABLE (1 type) put the type on the plot owner's disabled list or take it off; it is
+// not the build lock. Nothing already queued changes.
+core::Result<Outcome> Rewards::buildable_switch(gc::GalacticSession& world, const st::Triggered& record) {
+    const auto named = token(record, 0).empty() ? std::nullopt : type(token(record, 0));
+    if (!named) return declined("names no registered original type (WST-40)");
+    const bool disable = record.reward_type == "DISABLE_BUILDABLE";
+    auto written = world.set_production_disabled(record.owner, *named, disable);
+    if (!written) return core::Result<Outcome>::failure(written.error());
+    std::vector<std::uint8_t> bytes{op_buildable_switch};
+    put(bytes, record.owner, 4); put(bytes, *named, 8); put(bytes, disable ? 1U : 0U, 1);
+    if (auto recorded = world.append_native_effect(gc::NativeEffectKind::story_reward, std::move(bytes)); !recorded)
+        return core::Result<Outcome>::failure(recorded.error());
+    return applied();
+}
+
 // WST-41: SET_TECH_LEVEL (1 faction, 2 level) raises the maximum when needed, then sets the level;
 // SET_MAX_TECH_LEVEL sets the maximum alone. Both parameters are required.
 core::Result<Outcome> Rewards::tech(gc::GalacticSession& world, const st::Triggered& record, bool maximum_only) {
@@ -419,6 +473,45 @@ core::Result<Outcome> Rewards::planet_access(gc::GalacticSession& world, const s
     return applied();
 }
 
+// WST-42: REVEAL_ALL_PLANETS takes no parameter: every planet of the galaxy is discovered for the local player, as one
+// REVEAL_PLANET with flag 1 per planet would (journaled as such).
+core::Result<Outcome> Rewards::reveal_all(gc::GalacticSession& world, const st::Triggered& record) {
+    const auto snapshot = world.snapshot();
+    const auto* access = snapshot->planet_access();
+    if (!access) return declined("the galaxy has no planet access owner");
+    // One snapshot rebuild for the whole galaxy, not two per planet.
+    struct Batch {
+        gc::GalacticSession& world;
+        explicit Batch(gc::GalacticSession& value) : world(value) { world.begin_snapshot_batch(); }
+        ~Batch() { world.end_snapshot_batch(); }
+        Batch(const Batch&) = delete;
+        Batch& operator=(const Batch&) = delete;
+    } batch(world);
+    for (const auto& row : access->planets) {
+        if (auto changed = world.reveal_planet(row.planet, true); !changed) return core::Result<Outcome>::failure(changed.error());
+        std::vector<std::uint8_t> bytes{op_planet_access};
+        put(bytes, record.owner, 4); put(bytes, row.planet, 8); put(bytes, 0U, 1); put(bytes, 1U, 1);
+        if (auto recorded = world.append_native_effect(gc::NativeEffectKind::story_reward, std::move(bytes)); !recorded)
+            return core::Result<Outcome>::failure(recorded.error());
+    }
+    return applied();
+}
+
+// WST-42: ENABLE_INVASION (1 planet, required; 2 on/off, default on) disables or enables the human's own invasion of the planet.
+core::Result<Outcome> Rewards::enable_invasion(gc::GalacticSession& world, const st::Triggered& record) {
+    if (token(record, 0).empty()) return declined("needs a planet (WST-42)");
+    const auto at = planets.find(upper(token(record, 0)));
+    if (at == planets.end()) return declined("planet " + std::string(token(record, 0)) + " is not in the galaxy");
+    const auto flag = token(record, 1).empty() ? std::optional<std::int64_t>{1} : integer(token(record, 1));
+    if (!flag) return declined("flag " + std::string(token(record, 1)) + " is not a whole number");
+    if (auto changed = apply_planet_access(world, at->second, 2, *flag != 0); !changed) return core::Result<Outcome>::failure(changed.error());
+    std::vector<std::uint8_t> bytes{op_planet_access};
+    put(bytes, record.owner, 4); put(bytes, at->second, 8); put(bytes, 2U, 1); put(bytes, *flag != 0 ? 1U : 0U, 1);
+    if (auto recorded = world.append_native_effect(gc::NativeEffectKind::story_reward, std::move(bytes)); !recorded)
+        return core::Result<Outcome>::failure(recorded.error());
+    return applied();
+}
+
 // WST-42: PLANET_FACTION (1 planet, 2 faction; both required) gives the named planet to the named faction's player
 // after clearing its structures, starbase, previous owner's forces and political modifiers. Any planet and faction
 // the galaxy knows are valid: no name is special. An empty planet parameter is refused rather than guessed (its
@@ -437,6 +530,130 @@ core::Result<Outcome> Rewards::planet_faction(gc::GalacticSession& world, const 
     put(bytes, *owner, 4); put(bytes, planet->second, 8);
     if (auto recorded = world.append_native_effect(gc::NativeEffectKind::story_reward, std::move(bytes)); !recorded)
         return core::Result<Outcome>::failure(recorded.error());
+    return applied();
+}
+
+// WST-43: INVADE_PLANET (1 planet, 2 company type; empty means any) orders one invasion with the first transport of the plot
+// owner's or an ally's fleets in orbit that represents the company and carries a combat passenger. Nothing when the planet is
+// the owner's or an ally's. The order is the local player's: the plots hear the landing first (WST-118: a deploy or land-on
+// mission takes it over), then that player's own transport joins the invasion queue, which the next step serves.
+core::Result<Outcome> Rewards::invade(gc::GalacticSession& world, const st::Triggered& record) {
+    if (token(record, 0).empty()) return declined("names no planet (WST-43)");
+    const auto planet = planets.find(upper(token(record, 0)));
+    if (planet == planets.end()) return declined("planet " + std::string(token(record, 0)) + " is not in the galaxy");
+    gc::TypeId company{};
+    if (!token(record, 1).empty()) {
+        const auto named = type(token(record, 1));
+        if (!named) return declined("unit type " + std::string(token(record, 1)) + " is not a registered original type");
+        company = *named;
+    }
+    const auto transport = world.story_invasion_transport(record.owner, planet->second, company);
+    if (!transport) return declined("no allied transport in orbit carries the company, or the planet is allied (WST-43)");
+    const std::array<sim::EntityId, 1> landing{*transport};
+    const auto shared = shared_story_local_player(plan);
+    const auto player = ordering_player(world, shared ? shared : plan.solo_reference_human());
+    auto queued = world.queue_story_invasion(player, planet->second, landing);
+    if (!queued) return core::Result<Outcome>::failure(queued.error());
+    // Written also when nothing was queued: the plots heard the landing, so a replay has to tell them again.
+    std::vector<std::uint8_t> bytes{op_invade};
+    put(bytes, player, 4); put(bytes, planet->second, 8); put(bytes, *transport, 8);
+    if (auto recorded = world.append_native_effect(gc::NativeEffectKind::story_reward, std::move(bytes)); !recorded)
+        return core::Result<Outcome>::failure(recorded.error());
+    if (!player) return declined("no local player or land battle owner can invade; only the plots heard the landing (WST-43)");
+    return applied();
+}
+
+// WST-43: MOVE_FLEET (1 from planet, 2 to planet, 3 filter; all three required). The fleets in orbit of the source are taken in
+// orbit order: FILTER_FRIENDLY_ONLY takes the local player's allies', FILTER_ENEMY_ONLY everyone else's (an enemy or a neutral).
+// They merge into the first, which is then ordered along the path the ordering player (the local one, or its first enemy) would
+// get: a fleet that skips space combat passes hostile and defended planets, and it or a neutral player passes neutral ones. Both
+// orders are the world's own fleet commands under the fleet's owner, which journals them like a player's (no reward entry).
+core::Result<Outcome> Rewards::move_fleets(gc::GalacticSession& world, const st::Triggered& record) {
+    if (token(record, 0).empty() || token(record, 1).empty() || token(record, 2).empty())
+        return declined("needs a source planet, a destination planet and a filter (WST-43)");
+    const auto from = planets.find(upper(token(record, 0)));
+    const auto to = planets.find(upper(token(record, 1)));
+    if (from == planets.end() || to == planets.end())
+        return declined("planet " + std::string(token(record, from == planets.end() ? 0 : 1)) + " is not in the galaxy");
+    const auto filter = upper(token(record, 2));
+    const bool enemies = filter == "FILTER_ENEMY_ONLY";
+    if (!enemies && filter != "FILTER_FRIENDLY_ONLY") return declined("the filter " + filter + " takes no fleet (WST-43)");
+    const auto shared = shared_story_local_player(plan);
+    const auto local = shared ? shared : plan.solo_reference_human();
+    if (!local) return declined("there is no local player to take the fleets of (WST-43)");
+    const auto snapshot = world.snapshot();
+    const auto& victory = snapshot->victory();
+    const gc::VictoryPlayer* mover = nullptr;
+    if (victory) for (const auto& row : victory->context.players) if (row.player == *local) mover = &row;
+    if (enemies) {
+        // The original's Get_Enemy: the first player of the list that the relationship table holds as this one's enemy.
+        mover = nullptr;
+        if (victory) for (const auto& row : victory->context.players) {
+            const auto stance = read_player_stance(*snapshot, *local, row.player);
+            if (!mover && stance && stance->enemy) mover = &row;
+        }
+    }
+    if (!mover) return declined("the local player has no enemy to order the fleets (WST-43)");
+    const auto allied = [&](gc::PlayerId other) {
+        if (other == *local) return true;
+        if (const auto* control = snapshot->control())
+            for (const auto& row : control->relations) if (row.player == *local && row.other == other) return row.allied;
+        return false;
+    };
+    std::vector<gc::Fleet> taken;
+    for (const auto& fleet : snapshot->fleets())
+        if (fleet.orbit == from->second && !fleet.motion.transit && allied(fleet.owner) != enemies) taken.push_back(fleet);
+    if (taken.empty()) return declined("no fleet the filter takes is in orbit of the source planet (WST-43)");
+    std::stable_sort(taken.begin(), taken.end(), [](const auto& a, const auto& b) { return a.motion.orbit_entry < b.motion.orbit_entry; });
+    const auto id = taken.front().id;
+    const auto owner = taken.front().owner;
+    for (std::size_t i = 1; i < taken.size(); ++i) {
+        if (taken[i].owner != owner) continue; // the fleet rules merge one player's fleets only
+        const auto receipt = world.admit_native_fleet(owner, gc::MergeFleets{taken[i].id, id});
+        if (!receipt) return core::Result<Outcome>::failure(receipt.error());
+    }
+    // The outcome answers for the move: merges made before a refused one stay, as their own journaled orders.
+    const auto done = [](std::string note) { return declined(std::move(note)); };
+    const auto current = world.snapshot();
+    const auto fleets = current->fleets();
+    const auto fleet = std::find_if(fleets.begin(), fleets.end(), [&](const auto& row) { return row.id == id; });
+    const auto* movement = current->movement();
+    const auto* graph = world.graph();
+    if (fleet == fleets.end() || !movement || !graph) return done("the galaxy has no fleet movement (WST-43)");
+    if (from->second == to->second) return done("the fleets are already at the destination (WST-43)");
+    const bool skips = world.fleet_skips_space_combat(id);
+    gc::PathOptions options;
+    // An AI is not held to what it has revealed, like multiplayer; the AI's own planet classification is not available here, so
+    // the search is otherwise the one a player's order gets.
+    options.multiplayer = victory->context.multiplayer || mover->ai;
+    options.ai_restrictions = false;
+    options.allow_bad_final = true;
+    options.allow_neutral = mover->neutral || skips;
+    options.allow_hostile = options.allow_defended = skips;
+    const auto& observer = current->observer();
+    for (const auto& row : movement->players)
+        if (row.player == mover->player) options.benefits_from_corruption = row.benefits_from_corruption;
+    std::vector<gc::PathPlanet> access;
+    for (const auto& node : graph->nodes()) {
+        gc::PathPlanet row; row.id = node.id;
+        const auto permitted = std::find_if(movement->access.begin(), movement->access.end(),
+            [&](const auto& at) { return at.player == mover->player && at.planet == node.id; });
+        const auto discovered = observer && std::any_of(observer->records.begin(), observer->records.end(),
+            [&](const auto& at) { return at.player == mover->player && at.planet == node.id && at.discovered; });
+        row.revealed = discovered && permitted != movement->access.end() && permitted->accessible;
+        row.fleet_presence_visible = true;
+        row.nonallied_fleet = permitted == movement->access.end() || permitted->potential_conflict;
+        row.corrupted = std::any_of(movement->planets.begin(), movement->planets.end(),
+            [&](const auto& at) { return at.planet == node.id && at.corrupted; });
+        access.push_back(row);
+    }
+    auto path = gc::find_planet_path(*graph, from->second, to->second, access, options);
+    if (!path) return core::Result<Outcome>::failure(path.error());
+    if (path.value().planets.size() < 2) return done("there is no path to the destination for the ordering player (WST-43)");
+    const auto ordered = world.admit_native_fleet(owner, gc::MoveFleet{id, std::move(path).value().planets, {}, false});
+    if (!ordered) return core::Result<Outcome>::failure(ordered.error());
+    if (!ordered.value().admitted)
+        return done("the fleet rules refused the move order, reason " + std::to_string(static_cast<int>(ordered.value().reason)));
     return applied();
 }
 
@@ -467,34 +684,48 @@ core::Result<void> Rewards::replay(gc::GalacticSession& world, const gc::NativeE
     Cursor in{effect.payload};
     std::uint64_t op{}, player{}, a{}, b{};
     if (!in.read(op, 1) || !in.read(player, 4)) return failure<void>("invalid story reward journal");
-    if (op == op_spawn) {
+    switch (op) {
+    case op_spawn: {
         if (!in.read(a, 8) || !in.read(b, 8) || !in.done()) return failure<void>("invalid story spawn journal");
         if (auto ready = ensure_force(*world.snapshot()); !ready) return ready;
         auto placed = spawn_one(world, static_cast<gc::PlayerId>(player), a, b, executor); // the journal is already applying
         return placed ? core::Result<void>::success() : core::Result<void>::failure(placed.error());
     }
-    if (op == op_credits) {
+    case op_credits: {
         if (!in.read(a, 8) || !in.done()) return failure<void>("invalid story credits journal");
         return credit(world, static_cast<gc::PlayerId>(player), Fixed::from_raw(static_cast<std::int64_t>(a)));
     }
-    if (op == op_planet_faction) {
+    case op_buildable_switch: {
+        std::uint64_t disable{};
+        if (!in.read(a, 8) || !in.read(disable, 1) || disable > 1 || !in.done()) return failure<void>("invalid story buildable journal");
+        auto written = world.set_production_disabled(static_cast<gc::PlayerId>(player), a, disable != 0);
+        return written ? core::Result<void>::success() : core::Result<void>::failure(written.error());
+    }
+    case op_planet_faction: {
         if (!in.read(a, 8) || !in.done()) return failure<void>("invalid story planet faction journal");
         auto changed = world.set_planet_faction(a, static_cast<gc::PlayerId>(player));
         return changed ? core::Result<void>::success() : core::Result<void>::failure(changed.error());
     }
-    if (op == op_planet_access) {
+    case op_planet_access: {
         std::uint64_t operation{}, flag{};
-        if (!in.read(a, 8) || !in.read(operation, 1) || operation > 1 || !in.read(flag, 1) || flag > 1 || !in.done())
+        if (!in.read(a, 8) || !in.read(operation, 1) || operation > 2 || !in.read(flag, 1) || flag > 1 || !in.done())
             return failure<void>("invalid story planet access journal");
         auto changed = apply_planet_access(world, a, static_cast<unsigned>(operation), flag != 0);
         return changed ? core::Result<void>::success() : core::Result<void>::failure(changed.error());
     }
-    if (op == op_black_market) {
+    case op_invade: {
+        if (!in.read(a, 8) || !in.read(b, 8) || !in.done()) return failure<void>("invalid story invasion journal");
+        const std::array<sim::EntityId, 1> landing{b};
+        auto queued = world.queue_story_invasion(static_cast<gc::PlayerId>(player), a, landing);
+        return queued ? core::Result<void>::success() : core::Result<void>::failure(queued.error());
+    }
+    case op_invade_fleet: return replay_scripted_invasion(world, effect);
+    case op_black_market: {
         if (!in.read(a, 4) || !in.done()) return failure<void>("invalid story black-market journal");
         auto granted = world.grant_black_market_item(static_cast<gc::PlayerId>(player), static_cast<std::uint32_t>(a));
         return granted ? core::Result<void>::success() : core::Result<void>::failure(granted.error());
     }
-    if (op == op_switch_control) {
+    case op_switch_control: {
         if (!in.read(a, 4)) return failure<void>("invalid story control-switch journal");
         const auto size = static_cast<std::size_t>(a);
         if (size > 256 || size != effect.payload.size() - in.at) return failure<void>("invalid story control-switch journal");
@@ -507,9 +738,39 @@ core::Result<void> Rewards::replay(gc::GalacticSession& world, const gc::NativeE
         }
         return core::Result<void>::success();
     }
+    default: break;
+    }
     return failure<void>("unknown story reward journal operation");
 }
 } // namespace
+
+core::Result<bool> land_scripted_invasion(gc::GalacticSession& world, const std::optional<gc::PlayerId> local_player,
+    const gc::PlanetId planet, const std::span<const sim::EntityId> transports) {
+    if (transports.empty() || transports.size() > (gc::galactic_replay_max_payload - 17) / 8)
+        return failure<bool>("a scripted invasion needs between one transport and a journal entry's worth");
+    const auto player = ordering_player(world, local_player);
+    auto queued = world.queue_story_invasion(player, planet, transports);
+    if (!queued) return queued;
+    std::vector<std::uint8_t> bytes{op_invade_fleet};
+    put(bytes, player, 4); put(bytes, planet, 8); put(bytes, transports.size(), 4);
+    for (const auto transport : transports) put(bytes, transport, 8);
+    if (auto recorded = world.append_native_effect(gc::NativeEffectKind::story_reward, std::move(bytes)); !recorded)
+        return core::Result<bool>::failure(recorded.error());
+    return queued;
+}
+
+core::Result<void> replay_scripted_invasion(gc::GalacticSession& world, const gc::NativeEffect& effect) {
+    Cursor in{effect.payload};
+    std::uint64_t op{}, player{}, planet{}, count{};
+    if (effect.kind != gc::NativeEffectKind::story_reward || !in.read(op, 1) || op != op_invade_fleet || !in.read(player, 4)
+        || !in.read(planet, 8) || !in.read(count, 4) || count == 0 || (effect.payload.size() - in.at) % 8 != 0
+        || count != (effect.payload.size() - in.at) / 8)
+        return failure<void>("invalid story fleet invasion journal");
+    std::vector<sim::EntityId> transports(static_cast<std::size_t>(count));
+    for (auto& transport : transports) if (!in.read(transport, 8)) return failure<void>("invalid story fleet invasion journal");
+    auto queued = world.queue_story_invasion(static_cast<gc::PlayerId>(player), planet, transports);
+    return queued ? core::Result<void>::success() : core::Result<void>::failure(queued.error());
+}
 
 core::Result<void> bind_story_rewards(GameSession& game, const CampaignSetupPlan& plan, const data::galactic::GalacticData& data,
     std::vector<std::string> black_market_items) {

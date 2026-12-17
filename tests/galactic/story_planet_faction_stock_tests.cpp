@@ -83,7 +83,7 @@ struct Installed {
     }
 };
 
-struct Choice { std::string planet, from_faction, to_faction; gc::PlanetId id{}; gc::PlayerId from{}, to{}; };
+struct Choice { std::string planet, from_faction, to_faction; gc::PlanetId id{}; gc::PlayerId from{}, to{}; std::string disabled, enabled; };
 
 // Any planet a playable faction owns, handed to a different playable faction: the first by planet id.
 bool has_forces(const gc::GalacticSnapshot& snapshot, gc::PlanetId planet) {
@@ -117,7 +117,7 @@ Choice choose(const Installed& installed, const cp::CampaignSetupPlan& plan, con
         for (const auto& [other, other_name] : faction) {
             if (other == row.owner || !playable(other)) continue;
             const auto from = faction.find(row.owner);
-            return {name->second, from == faction.end() ? std::string("neutral") : from->second, other_name, row.id, row.owner, other};
+            return {name->second, from == faction.end() ? std::string("neutral") : from->second, other_name, row.id, row.owner, other, {}, {}};
         }
     }
     throw std::runtime_error(std::string("the campaign has no ") + (forces ? "playable-owned planet with" : "neutral planet without") + " forces");
@@ -129,9 +129,20 @@ std::string plot_text(const Choice& pick) {
             "\t\t<Reward_Type>PLANET_FACTION</Reward_Type>\n\t\t<Reward_Param1>" + planet + "</Reward_Param1>\n"
             "\t\t<Reward_Param2>" + faction + "</Reward_Param2>\n\t</Event>\n";
     };
-    return "<?xml version=\"1.0\" ?>\n<Story>\n" + event("Flip_Chosen_Planet", pick.planet, pick.to_faction)
+    // WST-40: one type disabled, a second one disabled and enabled again.
+    const auto buildable = [](std::string name, const char* reward, const std::string& type, const char* prerequisite) {
+        return "\t<Event Name=\"" + name + "\">\n\t\t<Event_Type>" + (*prerequisite ? "STORY_TRIGGER" : "STORY_ELAPSED") + "</Event_Type>\n"
+            + (*prerequisite ? "\t\t<Prereq>" + std::string(prerequisite) + "</Prereq>\n" : std::string("\t\t<Event_Param1>1</Event_Param1>\n"))
+            + "\t\t<Reward_Type>" + reward + "</Reward_Type>\n\t\t<Reward_Param1>" + type + "</Reward_Param1>\n\t</Event>\n";
+    };
+    return "<?xml version=\"1.0\" ?>\n<Story>\n" + buildable("Disable_A", "DISABLE_BUILDABLE", pick.disabled, "")
+        + buildable("Disable_B", "DISABLE_BUILDABLE", pick.enabled, "")
+        + buildable("Enable_B", "ENABLE_BUILDABLE", pick.enabled, "Disable_B") + event("Flip_Chosen_Planet", pick.planet, pick.to_faction)
         + event("Flip_Missing_Planet", "Not_A_Planet_In_This_Galaxy", pick.to_faction)
-        + event("Flip_Empty_Planet", "", pick.to_faction) + "</Story>\n";
+        + event("Flip_Empty_Planet", "", pick.to_faction)
+        // WST-42, #10206: the same plot reveals the whole galaxy.
+        + "\t<Event Name=\"Reveal_Galaxy\">\n\t\t<Event_Type>STORY_ELAPSED</Event_Type>\n\t\t<Event_Param1>1</Event_Param1>\n"
+          "\t\t<Reward_Type>REVEAL_ALL_PLANETS</Reward_Type>\n\t</Event>\n</Story>\n";
 }
 
 // One line per planet owner, fleet and actor: the first difference between two sessions names what diverged.
@@ -195,7 +206,19 @@ void report_difference(const gc::GalacticSnapshot& live, const gc::GalacticSnaps
     if (!shown) std::cerr << "replay differs only below the published rows (" << a.size() << " rows equal)\n";
 }
 
-struct Run { std::string state; std::string chosen, missing, empty; gc::PlayerId owner_after{}, bystander_after{}; };
+// Every planet carries the reveal and every human observer has discovered it.
+bool all_revealed(const gc::GalacticSnapshot& snapshot) {
+    const auto* access = snapshot.planet_access();
+    const auto& observer = snapshot.observer();
+    if (!access || !observer || access->planets.empty() || observer->human_observers.empty()) return false;
+    for (const auto& row : access->planets) if (row.local_revealed != std::optional<bool>(true)) return false;
+    for (const auto& record : observer->records)
+        if (std::find(observer->human_observers.begin(), observer->human_observers.end(), record.player) != observer->human_observers.end()
+            && !record.discovered) return false;
+    return true;
+}
+
+struct Run { std::string state; std::string chosen, missing, empty, reveal; gc::PlayerId owner_after{}, bystander_after{}; };
 
 } // namespace
 
@@ -207,7 +230,10 @@ int run_case(bool forces) {
         const auto plain_plan = plain.plan();
         const auto plain_services = must(cp::prepare_live_campaign_services(*plain.files, plain.loaded.catalog, plain.data, plain.types, plain_plan, "Normal_Default"));
         auto plain_root = must(cp::CampaignRoot::create(plain_plan, plain_services));
-        const auto pick = choose(plain, plain_plan, *plain_root.game()->galaxy().snapshot(), forces);
+        auto pick = choose(plain, plain_plan, *plain_root.game()->galaxy().snapshot(), forces);
+        if (plain_plan.type_bindings().size() < 2) throw std::runtime_error("the campaign binds no two types");
+        pick.disabled = plain_plan.type_bindings()[0].original_type;
+        pick.enabled = plain_plan.type_bindings()[1].original_type;
         std::cout << "planet faction stock (" << (forces ? "with" : "without") << " forces): " << pick.planet << ' ' << pick.from_faction << " -> " << pick.to_faction << '\n';
         gc::PlanetId bystander{};
         for (const auto& row : plain_root.game()->galaxy().snapshot()->planets()) if (row.id != pick.id) { bystander = row.id; break; }
@@ -252,6 +278,7 @@ int run_case(bool forces) {
                     if (row.event == "FLIP_CHOSEN_PLANET") run.chosen = row.outcome;
                     if (row.event == "FLIP_MISSING_PLANET") run.missing = row.outcome;
                     if (row.event == "FLIP_EMPTY_PLANET") run.empty = row.outcome;
+                    if (row.event == "REVEAL_GALAXY") run.reveal = row.outcome;
                 }
             }
             run.owner_after = owner_of(pick.id);
@@ -265,6 +292,16 @@ int run_case(bool forces) {
             expect(run.empty.rfind("refused:", 0) == 0 && run.empty.find("needs a planet") != std::string::npos,
                 "an empty planet parameter is refused rather than guessed (" + run.empty + ")");
             const auto snapshot = game->galaxy().snapshot();
+            {
+                std::vector<gc::TypeId> listed;
+                if (snapshot->production())
+                    for (const auto& row : snapshot->production()->players) listed.insert(listed.end(), row.disabled.begin(), row.disabled.end());
+                gc::TypeId expected{};
+                for (const auto& binding : plan.type_bindings()) if (binding.original_type == pick.disabled) expected = binding.id;
+                expect(listed == std::vector<gc::TypeId>{expected},
+                    "WST-40: the plot owner's disabled list holds the disabled type and not the re-enabled one");
+            }
+            expect(run.reveal == "applied" && all_revealed(*snapshot), "WST-42: REVEAL_ALL_PLANETS discovers every planet (" + run.reveal + ")");
             expect(std::any_of(snapshot->events().begin(), snapshot->events().end(), [&](const auto& event) {
                 return event.kind == gc::GalacticEventKind::planet_owner_changed && event.subject == pick.id; })
                 || run.owner_after == pick.to, "the owner change is published");

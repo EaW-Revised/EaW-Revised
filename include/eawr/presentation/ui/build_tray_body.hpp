@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -27,6 +28,13 @@ struct Collapsed final {
 // row of the buildings group; with only one of the two, its first two rows. Nothing marks the choices left out: the
 // handle expands the tray (legacy #10293).
 [[nodiscard]] Collapsed pack_collapsed(const std::vector<Group>& groups, const Metrics& metrics);
+
+// GBT-15: what the replacing tray's handle shows: "+N" while the collapsed rows leave N choices out, else nothing,
+// which is the arrow (an open tray, or nothing left out).
+[[nodiscard]] std::string handle_count(bool open, std::size_t hidden);
+
+// GBT-27: the height of a collapsed tray with a unit row and a headed buildings row, for the empty tray to keep.
+[[nodiscard]] float empty_collapsed_height(const Metrics& metrics) noexcept;
 
 // GBT-16: the narrowest width from `normal` to `full` at which the collapsed rows hide nothing; `full` when none does.
 // `metrics.panel_width` is ignored; `normal` above `full` reads as `full`. Whole pixels above `normal`.

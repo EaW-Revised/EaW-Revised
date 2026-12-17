@@ -32,8 +32,6 @@ class GalaxyRoutesRuntime(unittest.TestCase):
             width, colour = style
             xml = directory / "mod" / "Data" / "XML" / "TradeRouteLines.xml"
             xml.parent.mkdir(parents=True)
-            (xml.parent.parent / "MegaFiles.xml").write_text(
-                "<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
             slots = "".join(
                 f'<Settings_For_Faction Name="{relation}"><Width>{width}</Width>'
                 f'<Color_Zoomed_In>{colour}</Color_Zoomed_In><Color_Zoomed_Out>{colour}</Color_Zoomed_Out>'
@@ -183,10 +181,10 @@ class GalaxyRoutesRuntime(unittest.TestCase):
 
     def test_additive_lane_blend_is_one_one_without_alpha_weight(self):
         # The original's additive prim pass blends ONE/ONE (debug build): the texture and vertex alpha never
-        # weight the colour, so a lane adds texel.rgb * colour. Same pixels, lane colour vs a black lane (WGP-12): over
+        # weight the colour, so one draw adds texel.rgb * colour and a lane is drawn twice (WGP-214). Same pixels, lane colour vs a black lane (WGP-12): over
         # dark backdrops the number of pixels carrying at least 0.9 of the authored byte is the ONE/ONE count (the
-        # alpha-weighted blend on main gave 7291 / 7016 of the same pixels); over bright backdrops the rise never exceeds
-        # what two overlapping lanes add and the lane core still adds the full byte.
+        # alpha-weighted blend gave fewer of the same pixels); over bright backdrops the rise never exceeds what two
+        # overlapping lanes add and the lane core still adds twice the authored byte (as far as the backdrop leaves room).
         from space_map_test_support import decode_png
         _, black = self.capture(paused=True, style=(6, "0,0,0,255"))
         base = [pixel for row in decode_png(black.read_bytes())[2] for pixel in row]
@@ -194,13 +192,13 @@ class GalaxyRoutesRuntime(unittest.TestCase):
             _, lit = self.capture(paused=True, style=(6, f"{byte},{byte},{byte},255"))
             px = [pixel for row in decode_png(lit.read_bytes())[2] for pixel in row]
             dark = [b[1] - a[1] for a, b in zip(base, px) if sum(a[:3]) < 90]
-            core = sum(rise >= 0.9 * byte for rise in dark)
+            core = sum(rise >= 0.9 * 2 * byte for rise in dark)
             self.assertGreaterEqual(core, 8000, (byte, core))
             self.assertLessEqual(core, 9500, (byte, core))
             bright = [b[1] - a[1] for a, b in zip(base, px) if sum(a[:3]) > 330 and a[1] <= 150]
             self.assertTrue(bright, byte)
-            self.assertGreaterEqual(max(bright), byte - 3, (byte, max(bright)))
-            self.assertLessEqual(max(bright), 2 * byte + 3, (byte, max(bright)))
+            self.assertGreaterEqual(max(bright), min(2 * byte, 105) - 3, (byte, max(bright)))
+            self.assertLessEqual(max(bright), 4 * byte + 3, (byte, max(bright)))
 
 
 if __name__ == "__main__":

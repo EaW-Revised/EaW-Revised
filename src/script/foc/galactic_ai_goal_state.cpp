@@ -103,9 +103,17 @@ struct Archive {
         if (nodes_only) return;
         if (reading && input.size() == 8) { Real number{}; item(number); value = number; return; }
         if (!reading) if (auto* number = std::get_if<Real>(&value)) { item(*number); return; }
-        std::uint8_t kind = std::holds_alternative<std::string>(value) ? 1 : 2;
-        item(kind); check(kind == 1 || kind == 2);
-        if (kind == 1) {
+        std::uint8_t kind = std::holds_alternative<std::string>(value) ? 1 : std::holds_alternative<bool>(value) ? 2 : 3;
+        item(kind); check(kind >= 1 && kind <= 3);
+        if (kind == 3) {
+            std::string encoded = reading ? std::string{} : std::get<authoritative::GlobalTable>(value).encoded;
+            item(encoded);
+            if (reading) {
+                authoritative::GlobalTable table{std::move(encoded)};
+                check(authoritative::decode_global_table(table).has_value());
+                value = std::move(table);
+            }
+        } else if (kind == 1) {
             std::string text = reading ? std::string{} : std::get<std::string>(value);
             item(text); if (reading) value = std::move(text);
         } else {
@@ -166,7 +174,11 @@ struct Archive {
     void item(History& v) { item(v.entries); }
     void item(Difficulty& v) { fields(v.space_contrast_multiplier, v.space_goal_cycle_sleep, v.galactic_contrast_multiplier, v.galactic_build_time_multiplier, v.galactic_goal_cycle_sleep, v.credit_multiplier); }
     void item(TeamDef& v) { fields(v.min_count, v.max_count, v.percentage, v.percentage_based, v.types); }
-    void item(TaskForceDef& v) { fields(v.name, v.teams, v.escort, v.required, v.minimum_force, v.minimum_size); }
+    void item(TaskForceDef& v) {
+        fields(v.name, v.teams, v.escort, v.required, v.minimum_force, v.minimum_size);
+        // HA-01: bind the hero permission only where an entry denies it, keeping other configuration bytes.
+        if (v.deny_hero_attach) { std::string tag{"ai-deny-hero-attach-v1"}; fields(tag, v.deny_hero_attach); }
+    }
     void item(detail::ContrastEntry& v) { fields(v.category_bits, v.type, v.weight); }
     void item(PlanDef& v) {
         fields(v.name, v.module, v.goals, v.taskforces, v.ignore_target, v.magic, v.allow_free_store, v.allow_special_weapons, v.allow_engaged, v.per_failure_contrast_adjust, v.min_contrast, v.max_contrast, v.required_categories);
@@ -201,6 +213,12 @@ struct Archive {
         if (v.dummy && v.locomotor && !v.star_base && !v.space_special_weapon) {
             std::string tag{"ai-dummy-freestore-v1"}; fields(tag, v.dummy);
         }
+        // WNO-45: bound only for the types fog never hides, keeping other configuration bytes.
+        if (v.never_fogged) { std::string tag{"ai-never-fogged-v1"}; fields(tag, v.never_fogged); }
+        // HA-03: bind a hero candidate's refusal only for types that are one.
+        if (v.hero_candidate || v.special_weapon_candidate) {
+            std::string tag{"ai-hero-candidate-v1"}; fields(tag, v.hero_candidate, v.special_weapon_candidate);
+        }
     }
     void item(GoalFunction& v) { fields(v.goal, v.function); }
     void item(Node& v) { fields(v.kind, v.value, v.text, v.lookup); }
@@ -212,7 +230,7 @@ struct Archive {
         else check(v.galactic_assembly == BuildTask::GalacticAssembly::none && !v.galactic_assembly_request);
     }
     void item(DesireRequest& v) { fields(v.player, v.goal_type, v.target, v.bonus, v.expiry); }
-    void item(Block& v) { fields(v.kind, v.id, v.instance, v.taskforce, v.order, v.attack, v.destination_object, v.destination, v.movers, v.ordered_tick, v.side, v.distance, v.tolerance, v.last_update, v.ready, v.finished, v.result, v.reinforcing, v.entity_floor, v.issued, v.reinforcement_attempt, v.pool_token, v.waiting_on, v.galactic_request, v.galactic_actor, v.held_owner);
+    void item(Block& v) { fields(v.kind, v.id, v.instance, v.taskforce, v.order, v.attack, v.destination_object, v.destination, v.movers, v.ordered_tick, v.side, v.distance, v.tolerance, v.last_update, v.ready, v.finished, v.result, v.reinforcing, v.entity_floor, v.issued, v.reinforcement_attempt, v.pool_token, v.waiting_on, v.galactic_request, v.galactic_actor, v.held_owner, v.members);
         if (galactic_tasks) item(v.desire_request);
         else check(!v.desire_request);
     }
@@ -1262,20 +1280,45 @@ core::Result<void> GoalStateContributor::validate(const Engine& e, const detail:
 
 namespace {
 void global_scalar_tail(Archive& ar, std::map<std::string, Engine::GlobalScalar, std::less<>>& globals) {
-    std::map<std::string, std::string> strings;
+    std::map<std::string, std::string> strings, tables;
     std::map<std::string, bool> booleans;
     if (!ar.reading) for (const auto& [key, scalar] : globals) {
         if (const auto* text = std::get_if<std::string>(&scalar)) strings.emplace(key, *text);
         else if (const auto* flag = std::get_if<bool>(&scalar)) booleans.emplace(key, *flag);
+        else if (const auto* table = std::get_if<authoritative::GlobalTable>(&scalar)) tables.emplace(key, table->encoded);
     }
-    if (ar.reading ? ar.input.empty() : strings.empty() && booleans.empty()) return;
-    std::string tag = "global-scalars-v1";
-    ar.item(tag); ar.check(tag == "global-scalars-v1");
-    ar.fields(strings, booleans);
-    ar.check(!strings.empty() || !booleans.empty());
-    if (ar.reading) {
-        for (const auto& [key, text] : strings) ar.check(globals.emplace(key, text).second);
-        for (const auto& [key, flag] : booleans) ar.check(globals.emplace(key, flag).second);
+    // Two optional sections, each written only when it has rows: strings and booleans, then tables.
+    if (!ar.reading) {
+        if (!strings.empty() || !booleans.empty()) {
+            std::string tag = "global-scalars-v1";
+            ar.item(tag);
+            ar.fields(strings, booleans);
+        }
+        if (!tables.empty()) {
+            std::string tag = "global-tables-v1";
+            ar.item(tag);
+            ar.item(tables);
+        }
+        return;
+    }
+    while (!ar.input.empty()) {
+        std::string tag;
+        ar.item(tag);
+        if (tag == "global-scalars-v1" && strings.empty() && booleans.empty() && tables.empty()) {
+            ar.fields(strings, booleans);
+            ar.check(!strings.empty() || !booleans.empty());
+        } else {
+            ar.check(tag == "global-tables-v1" && tables.empty());
+            ar.item(tables);
+            ar.check(!tables.empty());
+        }
+    }
+    for (const auto& [key, text] : strings) ar.check(globals.emplace(key, text).second);
+    for (const auto& [key, flag] : booleans) ar.check(globals.emplace(key, flag).second);
+    for (const auto& [key, encoded] : tables) {
+        authoritative::GlobalTable table{encoded};
+        ar.check(authoritative::decode_global_table(table).has_value());
+        ar.check(globals.emplace(key, std::move(table)).second);
     }
 }
 } // namespace
@@ -1317,7 +1360,7 @@ core::Result<Bytes> GoalStateContributor::encode(Engine& engine) const {
         Archive ar; ar.galactic_tasks = true;
         // The saved identity is the digest, then (when this load knows them) the digests of the groups it is made of, so a
         // later load that refuses can say which group changed. Only the digest decides; the groups only word the refusal.
-        std::string tag(domain), identity(content_identity_ + (identity_detail_.empty() ? std::string() : " " + identity_detail_)), configuration = GoalStateCodec::configuration(engine); std::uint32_t version{20};
+        std::string tag(domain), identity(content_identity_ + (identity_detail_.empty() ? std::string() : " " + identity_detail_)), configuration = GoalStateCodec::configuration(engine); std::uint32_t version{21};
         ar.fields(tag, version, identity, configuration);
         auto credits = engine.host_->credit_changes;
         GoalStateCodec::runtime(ar, engine, credits);
@@ -1384,7 +1427,7 @@ core::Result<void> GoalStateContributor::restore(const galactic_ai::NativeState&
         std::string tag, identity, configuration; std::uint32_t version{};
         ar.fields(tag, version, identity, configuration);
         // Four separate causes, each named: they used to share one check that reported only an encoding line number.
-        if (tag != domain || version != 20)
+        if (tag != domain || version != 21)
             return fail<void>("the saved AI goal state is a different record (tag or version " + std::to_string(version)
                 + "): it was written by another EAWR version than the one that loads it");
         const auto split = identity.find(' ');

@@ -498,6 +498,13 @@ static void encode_production_impl(std::vector<std::uint8_t>& bytes, const Produ
             put_u32(bytes, row.player); put_u32(bytes, row.other); put_u8(bytes, row.enemy ? 1 : 0);
         }
     }
+    // WST-40: a sparse tail; a campaign with no disabled type keeps its bytes.
+    const auto disabling = static_cast<std::uint32_t>(std::count_if(production.players.begin(), production.players.end(),
+        [](const auto& row) { return !row.disabled.empty(); }));
+    if (disabling) {
+        put_u32(bytes, disabling);
+        for (const auto& row : production.players) if (!row.disabled.empty()) { put_u32(bytes, row.player); rows(bytes, row.disabled); }
+    }
 }
 void encode_production(std::vector<std::uint8_t>& bytes, const ProductionSetup& production) {
     encode_production_impl(bytes, production, nullptr);
@@ -580,7 +587,7 @@ void encode_production_hash(std::vector<std::uint8_t>& bytes, const ProductionSe
 }
 void encode_production_menu_globals(std::vector<std::uint8_t>& bytes, const ProductionSetup& production, PlayerId local) {
     put_u32(bytes, production.maximum_human_queue);
-    for (const auto& player : production.players) if (player.player == local) encode_row(bytes, player);
+    for (const auto& player : production.players) if (player.player == local) { encode_row(bytes, player); rows(bytes, player.disabled); }
     put_u8(bytes, production.fleet_blockers ? 1 : 0);
     if (production.fleet_blockers) rows(bytes, *production.fleet_blockers);
 }
@@ -623,6 +630,16 @@ std::optional<ProductionSetup> decode_production(std::span<const std::uint8_t> b
             NestedCreationRelation row;
             if (!reader.read_u32(row.player) || !reader.read_u32(row.other) || !decode_row(reader, row.enemy)) return std::nullopt;
             setup.relations.push_back(row);
+        }
+    }
+    if (reader.remaining() != 0) { // WST-40: the disabled tail, only when some player has one
+        std::uint32_t count{};
+        if (!reader.read_u32(count) || !count || count > result.players.size()) return std::nullopt;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            PlayerId player{};
+            if (!reader.read_u32(player)) return std::nullopt;
+            const auto row = std::find_if(result.players.begin(), result.players.end(), [&](const auto& value) { return value.player == player; });
+            if (row == result.players.end() || !row->disabled.empty() || !rows(reader, row->disabled) || row->disabled.empty()) return std::nullopt;
         }
     }
     if (reader.remaining() != 0) return std::nullopt;

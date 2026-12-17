@@ -74,8 +74,11 @@ Output: the minimap image inside the radar mesh; camera moves and move orders fr
   right click). A left double click also points the camera and ends a tethered camera.
 - MM-12 (MME-2, supplemented by WNO-41/44). A live unit requires radar type permission and
   local visibility or active interdiction; enemy radar permission, jamming, stealth and nebula
-  exclusions still apply. The radar permission requirement applies to a player that has a radar permission list or, in a skirmish, is taken to have an empty one (WRAD-06); a campaign battle, single-player or multiplayer, has no such list (owner ruling: the radar-source rule exists only in skirmish) (legacy EAWR-7856), so enemies stay on the minimap under the ordinary gates with no station needed. `Visible_On_Radar_When_Fogged` and replay bypass only hidden-model
-  and radar-fade rejection. Previously revealed retained fog models use a separate remembered
+  exclusions still apply. The radar permission requirement applies to a player that has a radar permission list or, in a skirmish, is taken to have an empty one (WRAD-06); a campaign battle, single-player or multiplayer, has no such list (owner ruling: the radar-source rule exists only in skirmish) (legacy EAWR-7856), so enemies stay on the minimap under the ordinary gates with no station needed. `Visible_On_Radar_When_Fogged` also needs no local sight, so such a type
+  shows under fog; it and replay bypass the hidden-model
+  and radar-fade rejection. A model a script hid (`Hide_Object`) counts as hidden, so it shows no live blip
+  (debug build radar icon admission; a mod's invisible helper ship, such as a skirmish AI's yard builder,
+  stays off the radar). Previously revealed retained fog models use a separate remembered
   radar pass, never a live target. Asteroid fields, ion storms and nebulae never show as ordinary
   blips. Capture colours follow WNO-43, including raw-fog Neutral colour and capture progress,
   after selected recolouring. See the [neutral-object radar rules](walks/neutral-objects.md).

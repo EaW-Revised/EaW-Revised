@@ -70,6 +70,16 @@ class GalacticPlanetDetailRuntime(unittest.TestCase):
         self.assertFalse(black["visible"], "the focused view is covered in black")
         self.assertTrue(black["galaxy_updating"], "the galaxy scene is not rendered in the focused view")
 
+    def test_the_overlay_shell_covers_the_opened_map_only(self):
+        # GPD-46: the map overlay shell (edge fade and scan lines) is drawn with the opened map and not without it.
+        opened, _ = self.capture_map()
+        overlay = opened["ground_hud"]["detail"]["overlay"]
+        self.assertTrue(overlay["visible"], "the opened map has no overlay shell")
+        self.assertGreater(overlay["meshes"], 0, "the overlay shell draws nothing")
+        focused, _ = support.PlanetHudRuntime.capture(self, CAMPAIGN,
+            "--eawr-galactic-focus", CORUSCANT, "--eawr-galactic-flight-ms", "750", "--eawr-galactic-dismiss-story", "yes")
+        self.assertFalse(focused["ground_hud"]["detail"]["overlay"]["visible"], "the overlay covers the focused view")
+
     def test_closing_the_map_brings_the_galaxy_back(self):
         # The same map opened and then closed by a wheel step (the land-tray driver, which holds a tray unit while
         # closing): the black rect is gone and the galaxy viewports render again.

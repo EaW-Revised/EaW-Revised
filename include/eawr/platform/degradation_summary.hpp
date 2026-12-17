@@ -2,11 +2,14 @@
 
 #include "eawr/core/degradation_ledger.hpp"
 #include "eawr/platform/publish_files.hpp" // std::filesystem::path, as its API uses it
+#include "eawr/script/authoritative/scheduler.hpp" // ScriptDiagnostic
 
 #include <map>
 #include <memory>
+#include <set>
 #include <span>
 #include <string>
+#include <utility>
 
 namespace eawr::vfs { class Vfs; }
 
@@ -30,12 +33,16 @@ public:
     explicit ScriptFaultLedger(std::shared_ptr<const vfs::Vfs> files = {});
     // Records every row whose code is a script-fault code; other rows are ignored.
     void record(std::span<const core::Diagnostic> rows);
+    // The rows of a tactical battle's script step (skirmish), under the session's source. A fault that repeats tick after
+    // tick is recorded once per battle, as a campaign's battle publishes it.
+    void record(std::uint64_t tick, std::span<const script::authoritative::ScriptDiagnostic> rows);
     // The ledger source of one fault (what `record` files it under).
     [[nodiscard]] std::string source_of(const core::Diagnostic& fault);
 
 private:
     std::shared_ptr<const vfs::Vfs> files_;
     std::map<std::string, std::string> sources_;
+    std::set<std::pair<std::string, std::string>> script_rows_; // (code, message) already recorded
 };
 
 } // namespace eawr::platform

@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "space_test_support.hpp"
+#include "eawr/presentation/space/frame_instances.hpp"
 
 // Pure contracts for E-space-primary-sky-v1. Every value is invented here: a
 // synthetic space map, a two-surface sky model with asymmetric placement and
@@ -28,6 +29,26 @@ int& failures = local_checker.failures;
 
 void expect(const bool condition, const std::string& message) {
     local_checker.check(condition, message, std::cerr);
+}
+
+void test_frame_instances() {
+    using Pieces = std::vector<eawr::sim::RenderInstance>;
+    Pieces environment{{1, 21, {}}, {2, 22, {}}, {3, 23, {}}, {4, 24, {}}};
+    Pieces population{{2, 50, {}}, {2, 51, {}}, {5, 52, {}}};
+    const auto all = space::frame_instances(environment, {}, population);
+    expect(all == Pieces{environment[0], environment[1], environment[2], environment[3],
+                         population[0], population[1], population[2]}, "preserve order and duplicate entity IDs");
+    const auto filtered = space::frame_instances(environment, {0, 1, 3}, population);
+    expect(filtered == Pieces{environment[2], population[0], population[1], population[2]},
+        "hide only the requested environment records");
+    environment[2].asset_id = 80;
+    const auto next = space::frame_instances(environment, {0, 1, 3}, population);
+    expect(next[0].asset_id == 80 && filtered[0].asset_id == 23 && next.back() == population.back(),
+        "a camera-only refresh keeps the population and leaves the previous frame intact");
+    expect(space::frame_instances(environment, {}, {}) == environment &&
+           space::frame_instances({}, {}, population) == population &&
+           space::frame_instances(environment, {0, 1, 2, 3}, {}).empty(),
+        "standalone, empty and fully hidden environments");
 }
 
 eawr::assets::Source source(const std::string& path) {
@@ -147,6 +168,7 @@ int main(const int argc, const char* const argv[]) {
             return 0;
         }
     }
+    test_frame_instances();
     test_environment_selection();
     test_model_selection();
     test_two_surface_plan();

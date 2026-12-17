@@ -20,8 +20,32 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <vector>
 
 namespace eawr::presentation::particles {
+
+// After interpolation the sorted pose list includes spinning craft. An absent
+// ordinary unit would only stop its emitters. Omit that visit if even the stop
+// and clone cleanup are no-ops. Pooled flights and death clones have their own
+// history sources, independent of the unit poses.
+template<class Slots, class Ships, class Poses>
+void prune_idle_catchup_slots(std::vector<std::size_t>& visits, const Slots& slots,
+                              const Ships& ships, const Poses& poses) {
+    std::erase_if(visits, [&](const std::size_t index) {
+        if (index >= slots.size() || index >= ships.size()) return false;
+        const auto& slot = slots[index];
+        if (slot.projectile_slot || slot.death_clone) return false;
+        const auto& ship = ships[index];
+        if (!ship.running.empty() || !ship.clone.empty() || ship.reconciled || ship.clone_planned
+            || ship.placed_pose) return false;
+        const auto id = slot.live_entity;
+        // Prewarmed slots commonly have placeholder IDs above the live range.
+        if (poses.empty() || id > poses.back().entity) return true;
+        const auto found = std::lower_bound(poses.begin(), poses.end(), id,
+            [](const auto& pose, const auto key) { return pose.entity < key; });
+        return found == poses.end() || found->entity != id;
+    });
+}
 
 // A ship keeps the historical pass once the predicted error reaches this many pixels, and returns to one pass when
 // it falls below the lower bound. The gap only avoids flicker in the work counters: both modes draw continuous

@@ -50,8 +50,9 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
     }
     if (command.verb == verb_create_object) {
         // TL-20: a story battle's Reinforce_Unit adds its reinforcement flags (script_creation_reinforcement, _kept);
-        // SSU-06: Spawn_Unit adds script_creation_faces_origin.
-        if (arguments.size() != 5 && arguments.size() != 6) return bad("expects issuer, type, position, owner, identity and flags");
+        // SSU-06: Spawn_Unit adds script_creation_faces_origin; both add script_creation_population.
+        // WGS-P11: a seventh argument names the object whose script made the creation (shared sides).
+        if (arguments.size() < 5 || arguments.size() > 7) return bad("expects issuer, type, position, owner, identity, flags and source");
         const auto* issuer = std::get_if<LuaNumber>(&arguments[0].data);
         const auto* type = as_handle(arguments[1], handle_type);
         const auto* owner = as_handle(arguments[3], handle_player);
@@ -72,18 +73,39 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
             *axes[axis] = fixed.value();
         }
         std::uint32_t reinforcement = 0;
-        if (arguments.size() == 6) {
+        if (arguments.size() >= 6) {
             const auto* flags = std::get_if<LuaNumber>(&arguments[5].data);
             if (flags == nullptr) return bad("invalid creation flags");
             const auto value = numeric::to_exact_integer(*flags);
-            if (!value || (value.value() != tactical::script_creation_reinforcement
-                    && value.value() != (tactical::script_creation_reinforcement | tactical::script_creation_kept)
-                    && value.value() != tactical::script_creation_faces_origin))
+            const bool none = arguments.size() == 7 && value && value.value() == 0;
+            if (!none && (!value || value.value() <= 0 || value.value() > std::numeric_limits<std::uint32_t>::max()
+                    || !tactical::valid_script_creation_flags(static_cast<std::uint32_t>(value.value()))))
                 return bad("invalid creation flags");
             reinforcement = static_cast<std::uint32_t>(value.value());
         }
-        return OrderResult::success({static_cast<tactical::PlayerId>(player.value()), {},
+        std::vector<sim::EntityId> source;
+        if (arguments.size() == 7) {
+            const auto* object = as_handle(arguments[6], handle_game_object);
+            if (object == nullptr) return bad("malformed creation source");
+            source.push_back(object->id);
+        }
+        return OrderResult::success({static_cast<tactical::PlayerId>(player.value()), std::move(source),
             tactical::ScriptCreateObjectPayload{type->id, static_cast<tactical::PlayerId>(owner->id), position, identity->id, reinforcement}});
+    }
+    if (command.verb == verb_poll_creations) { // TL-20
+        if (arguments.size() != 2) return bad("expects issuer and creation references");
+        const auto* issuer = std::get_if<LuaNumber>(&arguments[0].data);
+        const auto* listed = std::get_if<std::vector<Value>>(&arguments[1].data);
+        if (issuer == nullptr || listed == nullptr) return bad("malformed creation poll");
+        const auto player = numeric::to_exact_integer(*issuer);
+        if (!player || player.value() < 0 || player.value() > std::numeric_limits<tactical::PlayerId>::max()) return bad("malformed issuer");
+        std::vector<sim::EntityId> references;
+        for (const auto& entry : *listed) {
+            const auto* reference = as_handle(entry, handle_reinforce_block);
+            if (reference == nullptr) return bad("malformed creation reference");
+            references.push_back(reference->id);
+        }
+        return OrderResult::success({static_cast<tactical::PlayerId>(player.value()), std::move(references), tactical::ScriptPollCreationsPayload{}});
     }
     if (command.verb == verb_reveal_all) {
         if (arguments.size() != 2) return bad("expects issuer and player");
@@ -97,8 +119,35 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
         return OrderResult::success({static_cast<tactical::PlayerId>(player.value()), {},
             tactical::RevealAllPayload{static_cast<tactical::PlayerId>(recipient->id)}});
     }
+    if (command.verb == verb_fog_reveal || command.verb == verb_fog_undo_reveal) { // V-25
+        const bool undo = command.verb == verb_fog_undo_reveal;
+        if (arguments.size() != (undo ? 2U : 7U)) return bad(undo ? "expects issuer and reveal handle" : "expects issuer, player, centre, radii and reveal handle");
+        const auto* issuer = std::get_if<LuaNumber>(&arguments[0].data);
+        if (issuer == nullptr) return bad("malformed issuer");
+        const auto by = numeric::to_exact_integer(*issuer);
+        if (!by || by.value() < 0 || by.value() > std::numeric_limits<tactical::PlayerId>::max()) return bad("malformed issuer");
+        const Handle* reveal = as_handle(arguments.back(), handle_fog_reveal);
+        if (reveal == nullptr || reveal->id == 0) return bad("malformed reveal handle");
+        tactical::ScriptFogRevealPayload payload;
+        payload.handle = reveal->id;
+        payload.undo = undo;
+        if (!undo) {
+            const Handle* recipient = as_handle(arguments[1], handle_player);
+            if (recipient == nullptr || recipient->id > std::numeric_limits<tactical::PlayerId>::max()) return bad("malformed player");
+            payload.player = static_cast<tactical::PlayerId>(recipient->id);
+            math::Fixed* fields[] = {&payload.x, &payload.y, &payload.inner, &payload.outer};
+            for (std::size_t index = 0; index < 4; ++index) {
+                const auto* number = std::get_if<LuaNumber>(&arguments[2 + index].data);
+                if (number == nullptr) return bad("malformed reveal centre or radius");
+                const auto fixed = numeric::to_fixed(*number);
+                if (!fixed) return bad("invalid reveal centre or radius");
+                *fields[index] = fixed.value();
+            }
+        }
+        return OrderResult::success({static_cast<tactical::PlayerId>(by.value()), {}, payload});
+    }
     if (command.verb == verb_despawn) {
-        // TL-22: Hyperspace_Away adds whether the unit keeps its galactic link; Despawn never does.
+        // TL-22: Hyperspace_Away adds whether the unit keeps its galactic link and flies out; Despawn removes it at once.
         if (arguments.size() != 2 && arguments.size() != 3) return bad("expects issuer, unit and the keep-link flag");
         const auto* issuer = std::get_if<LuaNumber>(&arguments[0].data);
         const Handle* unit = as_handle(arguments[1], handle_game_object);
@@ -109,7 +158,7 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
         const auto* keep_link = arguments.size() == 3 ? std::get_if<bool>(&arguments[2].data) : nullptr;
         if (arguments.size() == 3 && keep_link == nullptr) return bad("malformed keep-link flag");
         return OrderResult::success({static_cast<tactical::PlayerId>(player.value()), {unit->id},
-            tactical::ScriptDespawnPayload{keep_link != nullptr && *keep_link}});
+            tactical::ScriptDespawnPayload{keep_link != nullptr && *keep_link, keep_link != nullptr}});
     }
     if (command.verb == verb_stop) { // TL-21: the player's stop order for the one object
         if (arguments.size() != 2) return bad("expects issuer and unit");
@@ -153,7 +202,9 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
             static_cast<tactical::AbilityKind>(ability.value()), authored, authored ? 0U : static_cast<std::uint32_t>(length.value())}});
     }
     if (command.verb == verb_teleport_position || command.verb == verb_face_immediate || command.verb == verb_attack_detour) {
-        if (arguments.size() != 5) return bad("expects issuer, unit and three coordinates");
+        // TL-10: a teleport onto a map marker also carries the marker's facing as four quaternion components.
+        const bool with_facing = command.verb == verb_teleport_position && arguments.size() == 9;
+        if (arguments.size() != 5 && !with_facing) return bad("expects issuer, unit and three coordinates");
         const auto* issuer = std::get_if<LuaNumber>(&arguments[0].data);
         const Handle* unit = as_handle(arguments[1], handle_game_object);
         if (issuer == nullptr || unit == nullptr) return bad("malformed issuer or unit");
@@ -173,7 +224,21 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
             return OrderResult::success({static_cast<tactical::PlayerId>(player.value()), {unit->id}, tactical::ScriptFaceImmediatePayload{point}});
         if (command.verb == verb_attack_detour)
             return OrderResult::success({static_cast<tactical::PlayerId>(player.value()), {unit->id}, tactical::AttackDetourPayload{point}});
-        return OrderResult::success({static_cast<tactical::PlayerId>(player.value()), {unit->id}, tactical::ScriptTeleportPositionPayload{point}});
+        tactical::ScriptTeleportPositionPayload teleport{point, std::nullopt};
+        if (with_facing) {
+            sim::math::Quat facing;
+            sim::math::Fixed* parts[] = {&facing.x, &facing.y, &facing.z, &facing.w};
+            for (std::size_t part = 0; part < 4; ++part) {
+                const auto* component = std::get_if<LuaNumber>(&arguments[5 + part].data);
+                if (component == nullptr) return bad("malformed facing");
+                const auto fixed = numeric::to_fixed(*component);
+                if (!fixed) return bad("facing out of range");
+                *parts[part] = fixed.value();
+            }
+            if (facing.x.raw() == 0 && facing.y.raw() == 0 && facing.z.raw() == 0 && facing.w.raw() == 0) return bad("zero facing");
+            teleport.facing = facing;
+        }
+        return OrderResult::success({static_cast<tactical::PlayerId>(player.value()), {unit->id}, teleport});
     }
     if (arguments.size() < 3) return bad("too few arguments");
     const auto* issuer = std::get_if<LuaNumber>(&arguments[0].data);
@@ -355,11 +420,13 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
         return OrderResult::success(make_order({unit->id}, tactical::SpecialFirePayload{target->id,
             static_cast<tactical::SpecialFireAdmission>(value.value())}));
     }
-    if (command.verb == verb_credit_grant || command.verb == verb_reservation_debit) {
+    if (command.verb == verb_credit_grant || command.verb == verb_reservation_debit || command.verb == verb_script_debit) {
         const auto* value = std::get_if<LuaNumber>(&arguments[2].data);
         if (arguments.size() != 3 || value == nullptr) return bad("malformed credit grant");
         const auto amount = numeric::to_fixed(*value);
         if (!amount || amount.value().raw() <= 0) return bad("invalid credit grant");
+        if (command.verb == verb_script_debit)
+            return OrderResult::success(make_order({}, tactical::ScriptDebitPayload{amount.value()}));
         if (command.verb == verb_reservation_debit)
             return OrderResult::success(make_order({}, tactical::AiReservationDebitPayload{amount.value()}));
         return OrderResult::success(make_order({}, tactical::CreditGrantPayload{amount.value()}));
@@ -439,10 +506,11 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
             return OrderResult::success(make_order({unit->id}, tactical::AbilityPayload{
                 tactical::AbilityKind::leech_shields, tactical::AbilityAction::activate, target->id}));
         }
-        // WAB-76, WHE-61: BUZZ_DROIDS and WEAKEN_ENEMY from Lua switch on at a point.
+        // WAB-76, WHE-61: BUZZ_DROIDS and WEAKEN_ENEMY from Lua switch on at a point; BARR-06: BARRAGE is fired at one.
         if ((values[0] != static_cast<std::int64_t>(tactical::AbilityKind::buzz_droids)
                 && values[0] != static_cast<std::int64_t>(tactical::AbilityKind::corrupt_systems)
-                && values[0] != static_cast<std::int64_t>(tactical::AbilityKind::weaken_enemy))
+                && values[0] != static_cast<std::int64_t>(tactical::AbilityKind::weaken_enemy)
+                && values[0] != static_cast<std::int64_t>(tactical::AbilityKind::barrage))
             || values[1] != static_cast<std::int64_t>(tactical::AbilityAction::activate))
             return bad("only an area ability activation takes a point");
         math::Vec3 point;
@@ -454,6 +522,9 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
             if (!fixed) return bad("invalid ability point");
             *axes[i] = fixed.value();
         }
+        // BARR-01: a barrage is the area command its button issues on a point.
+        if (values[0] == static_cast<std::int64_t>(tactical::AbilityKind::barrage))
+            return OrderResult::success(make_order({unit->id}, tactical::AreaAbilityPayload{tactical::AbilityKind::barrage, point}));
         tactical::AbilityPayload payload{static_cast<tactical::AbilityKind>(values[0]), tactical::AbilityAction::activate};
         payload.position = point;
         return OrderResult::success(make_order({unit->id}, payload));

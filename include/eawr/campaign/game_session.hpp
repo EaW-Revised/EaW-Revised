@@ -306,6 +306,14 @@ public:
     // Every player, AI, script and test input enters here (ADR-015). Session and galactic layers
     // go to the galaxy; a tactical command needs a running battle, so without one it is refused.
     [[nodiscard]] core::Result<void> submit(const sim::galactic::GameCommand& command);
+    // #10201 (docs/behaviour/tactical-time-controls.md TP-03a): a reinforcement call-in of a solo player, made while the battle is
+    // paused, runs between two session ticks in the child's paused frame: the objects exist and count to the population at once,
+    // the child's tick and every other state stay (battle()->snapshot() is the new frame of the same tick). `command` is a
+    // TacticalLayerCommand with `paused` set, keyed to the session tick that has not run. Success(true): it ran, and it is recorded
+    // in record() like an executed command; a replay, a restore or a recording runs it again before the commands of its tick.
+    // Success(false): nothing changed (a multiplayer or seat-controlled session, a story battle, a birth the paused frame cannot
+    // make): submit it as an ordinary command and it runs in the next tick.
+    [[nodiscard]] core::Result<bool> service_paused_battle(const sim::galactic::GameCommand& command);
     // Multiplayer setup keeps session ticks alive while agreed pause controls freeze the child and its scripts.
     // The saved setup, rather than a caller flag or local clock, determines this on replay and restore as well.
     [[nodiscard]] core::Result<GameTick> step(const sim::PartitionExecutor& executor);
@@ -398,6 +406,8 @@ public:
     void set_auto_resolve_withdrawal(AutoResolveWithdrawal withdraw);
     [[nodiscard]] std::optional<AutoResolveProgress> auto_resolve_progress() const;
     [[nodiscard]] bool auto_resolve_needs_service() const noexcept;
+    // True in the one paused step between an unprompted battle's pause and its set-up; no input ends that step.
+    [[nodiscard]] bool battle_entry_needs_service() const noexcept;
     void set_control_effects_handler(sim::galactic::GalacticSession::ControlEffectsHandler handler);
     [[nodiscard]] core::Result<void> change_actor_current_type(sim::EntityId, sim::galactic::TypeId);
     [[nodiscard]] core::Result<void> set_ability_lifecycle(sim::EntityId, bool enabled, bool cancelled, sim::galactic::AbilityKind = sim::galactic::AbilityKind::black_market);
@@ -588,10 +598,10 @@ public:
     // choices still enter through BattleChoice in the agreed seat inbox.
     [[nodiscard]] core::Result<void> configure_multiplayer_votes(std::uint64_t timeout_ticks);
     // WAR-74 / WAR-08 content constants (mounted data, the same on every peer; not part of the checkpoint, set by the live
-    // conflict install on a fresh start and on a restore). `vote_default_tactical` is AutoResolveVoteDefaultToTactical: what
-    // a side that did not vote by the deadline chooses (stock False: Auto-Resolve; true: Begin). `bypass_auto_resolve` is
-    // AlwaysBypassAutoResolve: the pending-battle alert offers Begin only. A bypassed room cannot auto-resolve, so its
-    // timed-out votes always choose Begin. Without a call: Begin on timeout, button offered.
+    // conflict install on a fresh start and on a restore). `vote_default_tactical` is AutoResolveVoteDefaultToTactical; since the owner
+    // decision of 2026-12-14 (#10367) it no longer changes the timeout: a side that did not vote by the deadline always chooses
+    // Begin (retail's stock False would auto-resolve). `bypass_auto_resolve` is AlwaysBypassAutoResolve: the pending-battle
+    // alert offers Begin only. Without a call: Begin on timeout, button offered.
     void set_auto_resolve_tags(bool vote_default_tactical, bool bypass_auto_resolve) noexcept;
     // Named zoom/vote/load/speech eligibility input of the manager tail (WGM-43/47,
     // GFD-18). A closed gate delays arbitration, without inventing a timeout.
@@ -705,6 +715,9 @@ private:
     // retained result selection. Called only from process_session_commands.
     [[nodiscard]] core::Result<void> execute_invasion_accept(sim::galactic::SeatId, sim::EntityId conflict, bool& summary_closed);
     [[nodiscard]] core::Result<void> process_session_commands(StepContext&, const sim::PartitionExecutor&);
+    // submit()'s checks before the queue. A paused-frame call-in runs through run_paused_battle_command.
+    [[nodiscard]] core::Result<void> admit_command(const sim::galactic::GameCommand&) const;
+    [[nodiscard]] core::Result<bool> run_paused_battle_command(const sim::galactic::GameCommand&);
     [[nodiscard]] core::Result<void> step_child(StepContext&, const sim::PartitionExecutor&);
     [[nodiscard]] core::Result<void> reconcile_child_return(StepContext&, const sim::PartitionExecutor&);
     [[nodiscard]] core::Result<void> step_galaxy(StepContext&, const sim::PartitionExecutor&);

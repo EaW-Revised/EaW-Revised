@@ -242,6 +242,18 @@ void source_contracts() {
     check(rejection(glow_material).empty(), "glow accepts both distinct sampler bindings");
     glow_material.bindings.back().value = 0.5F;
     check(!rejection(glow_material).empty(), "glow rejects a scalar specular texture");
+    // Unset samplers (legacy #10242): the ps_2_0 stage reads (0, 0, 0, 1); authored twice still fails closed.
+    for (const std::string_view unset : {"NormalTexture", "SpecularTexture", "both"}) {
+        auto partial = selector(glow_family, RenderPass::opaque);
+        if (unset != "NormalTexture" && unset != "both") partial.bindings.push_back({"NormalTexture", std::string("normal.tga")});
+        if (unset != "SpecularTexture" && unset != "both") partial.bindings.push_back({"SpecularTexture", std::string("specular.tga")});
+        check(rejection(partial).empty()
+                && legacy::unbound_sampler(partial, "NormalTexture") == legacy::UnboundSampler::black_opaque
+                && legacy::unbound_sampler(partial, "SpecularTexture") == legacy::UnboundSampler::black_opaque,
+            "glow with " + std::string(unset) + " unset is admitted with the ps_2_0 unset texel");
+    }
+    glow_material.bindings = {{"NormalTexture", std::string("normal.tga")}, {"NormalTexture", std::string("other.tga")}};
+    check(!rejection(glow_material).empty(), "glow rejects a duplicated NormalTexture");
     auto skin_additive = selector(legacy::rskin::additive_family, RenderPass::transparent);
     skin_additive.bindings = {{"UVScrollRate", eawr::assets::Vec4f{0.25F, 0.0F, 7.0F, 9.0F}},
         {"eawr_effect_time", 2.5F}};

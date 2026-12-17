@@ -51,9 +51,10 @@ is imported (WGT-24); the damaged/reentry qualification remains WGT-U04.
 
 WGT-07 selects the defender before the invader. Transports consume a separate
 count allowance. Other forces use the three population passes; each bucket
-takes its last-listed member first. WGT-08's deliberate project choice is
-ascending **campaign type ID**, independent of worker count and hash-table
-layout. It can select different last-cap-point buckets from FoC.
+takes its last-listed member first. The buckets are walked in the original's
+hash-table order (WGT-08): with few types, the order in which the side's fleets
+first list each type, a type sharing a bucket with an earlier one joining it.
+The walk depends only on the type names and roster order, not on worker count.
 
 WGT-07 walks the remaining members of each type bucket forward into the
 reinforcement pool after selecting initial positive-cost units from its back
@@ -77,7 +78,9 @@ project policy under the no-abort rule, not sourced retail behaviour. A tilted m
 never skipped. Existing yaw-only station placement retains its original path.
 
 Defender placement uses the first defender marker. Ordinary invader placement uses the closest
-attacker marker, retaining the first exact tie (WGT-18). Missing station markers
+attacker marker, retaining the first exact tie (WGT-18). Each side's reinforcement facing is its
+marker's yaw: the defender's first defender marker, and the chosen attacker marker when the
+invader brings a starting force; a side without one, and any third side, keeps facing 0 (WGT-17/18). Missing station markers
 skip the station without a random draw. Missing force markers skip that side's
 initial objects and escorts, preserving their campaign identities. With no
 defender source, the authored attacker sequence is preserved and starts at its

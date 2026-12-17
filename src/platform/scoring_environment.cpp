@@ -224,7 +224,11 @@ void ScoringEnvironment::write(std::ostream& out) const {
         if (const auto* flag = std::get_if<bool>(&value.data)) out << " b " << int(*flag);
         else if (const auto* number = std::get_if<Number>(&value.data)) out << " n " << number->repr;
         else if (const auto* text = std::get_if<std::string>(&value.data)) out << " s " << std::quoted(*text);
-        else out << " z"; // an engine handle or a table never enters the registry (L-55); kept total, read() refuses it
+        else if (const auto* list = std::get_if<lua::ValueList>(&value.data)) {
+            const auto table = lua::encode_global_table(*list);
+            if (table) out << " t " << std::quoted(table->encoded);
+            else out << " z";
+        } else out << " z"; // an engine handle never enters the registry (L-55); kept total, read() refuses it
     }
 }
 
@@ -251,6 +255,12 @@ core::Result<ScoringEnvironment::Globals> ScoringEnvironment::read(std::istream&
             std::string text;
             if (!(in >> std::quoted(text))) return Out::failure(error("invalid scoring global text"));
             value = lua::Value::text(std::move(text));
+        } else if (tag == "t") {
+            lua::GlobalTable table;
+            if (!(in >> std::quoted(table.encoded))) return Out::failure(error("invalid scoring global table"));
+            auto list = lua::decode_global_table(table);
+            if (!list) return Out::failure(error("invalid scoring global table"));
+            value = std::move(*list);
         } else return Out::failure(error("invalid scoring global tag"));
         if (!globals.emplace(std::move(key), std::move(value)).second) return Out::failure(error("duplicate scoring global"));
     }

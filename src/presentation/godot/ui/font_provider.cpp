@@ -132,6 +132,26 @@ Ref<Font> FontProvider::command_font(const model::ResolvedFont& resolved, const 
     return variation;
 }
 
+Ref<Font> FontProvider::gdi_font(const model::ResolvedFont& resolved, const int pixels) {
+    if (resolved.source != model::FaceSource::system || pixels >= 18) return command_font(resolved, pixels);
+    const auto match = model::match_system_face(resolved.face, system_families_);
+    if (!match) return command_font(resolved, pixels);
+    Ref<Font>& slot = gdi_fonts_[resolved.face];
+    if (slot.is_null()) {
+        Ref<SystemFont> font;
+        font.instantiate();
+        PackedStringArray names;
+        names.push_back(String::utf8(match->family.c_str()));
+        font->set_font_names(names);
+        font->set_font_weight(700);
+        font->set_antialiasing(TextServer::FONT_ANTIALIASING_NONE);
+        font->set_hinting(TextServer::HINTING_NORMAL);
+        font->set_subpixel_positioning(TextServer::SUBPIXEL_POSITIONING_DISABLED);
+        slot = font;
+    }
+    return slot;
+}
+
 RetailText FontProvider::retail_text(const model::ResolvedFont& resolved, const int pixels) {
     const auto key = resolved.face + ":retail:" + std::to_string(pixels);
     if (const auto found = retail_texts_.find(key); found != retail_texts_.end()) return found->second;

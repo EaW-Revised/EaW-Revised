@@ -92,9 +92,14 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
     // their types lack the behaviour: docs/behaviour/battle-hint-radar-lua.md). One that became a simulation object at the
     // start (a map object or placed force of the same record) is that object; the others are hidden view-only rows of the
     // script world, referenced inside script::foc::hint_object_namespace by their position in this list. A placement
-    // without a resolved type, or a row-only one without a position, has no object to stand for.
+    // without a resolved type, or a row-only one without a position, has no object to stand for. A force placement (no marker,
+    // one that could have become a unit) with no unit of its record at the start was left out of the battle (another branch's
+    // force, a faction with no player) and is no object either: the original deletes it at the start (BHR-09).
     for (const auto& placement : inputs.placements) {
         if (!(placement.hint_behavior || !placement.hint.empty()) || placement.type.empty()) continue;
+        if (!placement.marker && is_map_object_placement(placement)
+            && std::none_of(start.units.begin(), start.units.end(), [&](const battle::StartUnit& unit) { return unit.record == placement.record; }))
+            continue;
         script::foc::AiHintObject object;
         object.type = type_id(placement.type);
         object.hint = placement.hint;
@@ -237,6 +242,8 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         type.space_evaluator = unit.has_space_evaluator;
         type.initial_state_visible_under_fow = unit.initial_state_visible_under_fow;
         type.last_state_visible_under_fow = unit.last_state_visible_under_fow;
+        // WNO-45: land keeps raw object fog; its LandBehavior lists are not read for this.
+        type.never_fogged = setup.domain == sim::tactical::BattleDomain::space && unit.never_fogged;
         type.tech_level = unit.tech_level;
         type.base_level = unit.base_level;
         type.previous_base_levels = unit.previous_base_levels;
@@ -247,14 +254,21 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         if (unit.targeting_min_attack_distance) type.min_attack_distance = lua(*unit.targeting_min_attack_distance);
         type.named_hero = unit.named_hero; // PE-39
         // WTA-36: the hero the type builds; a company member keeps its own authored hero flag.
+        // HA-03: the same unit type answers whether a plan treats the type as a hero candidate; it needs an object script.
         if (!unit.company_members.empty()) {
             const auto& member = unit.company_members.front();
             const auto* body = tables.find(member.type);
             type.hero = member.named_hero || (body != nullptr && body->special_weapon_in_space);
+            const bool scripted = body != nullptr && !body->lua_script.empty();
+            type.hero_candidate = scripted && (member.named_hero || member.generic_hero);
+            type.special_weapon_candidate = scripted && body->special_weapon_in_space;
         } else {
             const auto* body = unit.members.empty() || unit.members.front().craft_index >= tables.units.size()
                 ? &unit : &tables.units[unit.members.front().craft_index];
             type.hero = body->named_hero || body->special_weapon_in_space;
+            const bool scripted = !body->lua_script.empty();
+            type.hero_candidate = scripted && (body->named_hero || body->generic_hero);
+            type.special_weapon_candidate = scripted && body->special_weapon_in_space;
         }
         if (unit.movement.max_speed) type.max_speed = lua(*unit.movement.max_speed);
         if (unit.footprint.custom_soft_radius) type.soft_radius = lua(*unit.footprint.custom_soft_radius);

@@ -495,7 +495,7 @@ void note_host_work(const Instance& instance, const ::std::int64_t instructions)
 }
 
 Mark Instance::mark() const noexcept {
-    return Mark{staging.commands.size(), staging.presentation.size(), staging.presentation_undo.size(), staging.posts.size(),
+    return Mark{staging.commands.size(), staging.command_extensions.size(), staging.presentation.size(), staging.presentation_undo.size(), staging.posts.size(),
                 staging.timers.size(), random.draws(), command_sequence, post_sequence, timer_sequence, immediate_log.size(),
                 immediate_changed, staging.log.size()};
 }
@@ -543,6 +543,9 @@ void Instance::rebuild_immediate(const ::std::size_t actions) {
 void Instance::rollback(const Mark& mark) {
     rolled_back = true;
     pending_timers -= static_cast<::std::uint32_t>(staging.timers.size() - mark.timers);
+    for (; staging.command_extensions.size() > mark.command_extensions; staging.command_extensions.pop_back())
+        if (const auto index = staging.command_extensions.back(); index < mark.commands)
+            ::std::get<::std::vector<Value>>(staging.commands[index].arguments.back().data).pop_back();
     staging.commands.resize(mark.commands);
     // Coalesced presentation: put back what replacements after the mark overwrote (newest first), then forget the keys of the
     // requests the mark did not yet have.
@@ -791,6 +794,16 @@ core::Result<void> ScriptScheduler::register_method(
     name += ::std::to_string(handle_kind) + "." + ::std::string(method);
     methods.emplace(::std::string(method), static_cast<int>(impl_->shared->bindings.size()));
     impl_->shared->bindings.push_back(detail::BindingEntry{::std::move(name), ::std::move(binding), false});
+    return core::Result<void>::success();
+}
+
+core::Result<void> ScriptScheduler::set_handle_canonicalizer(::std::function<Handle(const Handle&)> canonical) {
+    impl_->invalidate_state();
+    if (!impl_->instances.empty()) {
+        return core::Result<void>::failure(
+            detail::make_error(codes::invalid_request, "the handle canonicalizer is set before the first instance"));
+    }
+    impl_->shared->canonical_handle = ::std::move(canonical);
     return core::Result<void>::success();
 }
 
@@ -1511,9 +1524,16 @@ core::Result<ServiceReport> ScriptScheduler::service(
 }
 
 core::Result<ServiceReport> ScriptScheduler::service_turn(
-    const sim::PartitionExecutor& executor, const ::std::vector<::std::uint64_t>& requested) {
-    impl_->invalidate_state();
+    const sim::PartitionExecutor& executor, const ::std::vector<::std::uint64_t>& requested, const ServiceOptions& options) {
     using Result = core::Result<ServiceReport>;
+    // Only the serial continuation (#9731) means anything to an object turn; any other choice is refused before a state
+    // changes, so a host never believes a pacing or deferral option applied.
+    if (options.early_instance || options.defer_instance || options.host_paced || options.serial_first || options.chain_of
+        || options.begin_chain || options.time_tick) {
+        return Result::failure(detail::make_error(codes::invalid_request,
+            "object turns take only the serial continuation options"));
+    }
+    impl_->invalidate_state();
     if (auto usable = impl_->check_usable(); !usable) return Result::failure(usable.error());
     const auto& config = impl_->shared->config;
     if (config.galactic_clock || config.query_clock || impl_->immediate_host) {
@@ -1558,22 +1578,40 @@ core::Result<ServiceReport> ScriptScheduler::service_turn(
     }
     ::std::vector<::std::int64_t> used(ordered.size());
     ::std::vector<::std::string> failures(sim::tick_partition_count);
+    // What follows an instance's service: the fault policy, the load, the memory settlement. For an instance that suspended on a
+    // serial request (#9731) it runs once, after its serial round.
+    const auto settle_row = [&](const ::std::size_t index) {
+        if (::std::any_of(ordered[index]->staging.diagnostics.begin(), ordered[index]->staging.diagnostics.end(),
+                [&](const auto& diagnostic) { return diagnostic.code != codes::unsupported_api
+                    && diagnostic.code != codes::script_warning
+                    && !(config.preserve_output_on_lua_error && (diagnostic.code == codes::script_error
+                        || diagnostic.code == codes::missing_api)); })) {
+            ordered[index]->outcome = InstanceOutcome::faulted;
+        }
+        used[index] = config.quotas.instructions_per_service - ordered[index]->sandbox->budget()
+            - static_cast<::std::int64_t>(ordered[index]->sandbox->host_work());
+        detail::settle_memory(*ordered[index]);
+    };
+    // The eligibility flags (#9731) are assigned for this turn only and cleared when it ends on any path, early returns and
+    // exceptions included (the same guard as service()).
+    struct SerialFlags {
+        ::std::map<::std::uint64_t, ::std::unique_ptr<detail::Instance>>* instances{};
+        ~SerialFlags() {
+            if (instances) for (auto& entry : *instances) entry.second->serial_enabled = false;
+        }
+    } serial_flags;
+    if (options.serial_continuation) {
+        serial_flags.instances = &impl_->instances;
+        for (detail::Instance* instance : ordered) instance->serial_enabled = options.serial_continuation(instance->id);
+    }
     auto partition_service = [&](const ::std::size_t partition) {
         const sim::PartitionRange range = sim::partition_range(partition, ordered.size());
         try {
             for (::std::size_t index = range.begin; index < range.end; ++index) {
                 core::tick_profile::JobScope instance_job_scope("job.object-instance", ordered[index]->id);
                 detail::service_instance_guarded(*ordered[index], tick, true, time_tick);
-                if (::std::any_of(ordered[index]->staging.diagnostics.begin(), ordered[index]->staging.diagnostics.end(),
-                        [&](const auto& diagnostic) { return diagnostic.code != codes::unsupported_api
-                            && diagnostic.code != codes::script_warning
-                            && !(config.preserve_output_on_lua_error && (diagnostic.code == codes::script_error
-                                || diagnostic.code == codes::missing_api)); })) {
-                    ordered[index]->outcome = InstanceOutcome::faulted;
-                }
-                used[index] = config.quotas.instructions_per_service - ordered[index]->sandbox->budget()
-                    - static_cast<::std::int64_t>(ordered[index]->sandbox->host_work());
-                detail::settle_memory(*ordered[index]);
+                if (ordered[index]->serial) continue;
+                settle_row(index);
             }
         } catch (const ::std::exception& error) {
             failures[partition] = error.what();
@@ -1590,6 +1628,25 @@ core::Result<ServiceReport> ScriptScheduler::service_turn(
     if (!run) {
         impl_->aborted = true;
         return Result::failure(run.error());
+    }
+    // #9731 serial round of the turn: every object instance whose thread suspended on a serial request finishes its service now,
+    // alone, in ascending instance ID (the order of ordered[], never the order the workers arrived in). serial_scope(false) is
+    // issued on every path, an exception included. Everything resolves before the commit, so nothing pending reaches a save.
+    if (options.serial_continuation && ::std::any_of(ordered.begin(), ordered.end(), [](const detail::Instance* instance) {
+            return instance->serial.has_value();
+        })) {
+        struct RoundScope {
+            const ServiceOptions& options;
+            explicit RoundScope(const ServiceOptions& value) : options(value) { if (options.serial_scope) options.serial_scope(true); }
+            ~RoundScope() { if (options.serial_scope) options.serial_scope(false); }
+            RoundScope(const RoundScope&) = delete;
+            RoundScope& operator=(const RoundScope&) = delete;
+        } round_scope(options);
+        for (::std::size_t index = 0; index < ordered.size(); ++index) {
+            if (!ordered[index]->serial) continue;
+            detail::continue_service_guarded(*ordered[index], true);
+            settle_row(index);
+        }
     }
 
     // Serial commit in ascending instance ID, as service() does.

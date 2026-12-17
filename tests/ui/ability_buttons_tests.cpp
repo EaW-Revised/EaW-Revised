@@ -5,13 +5,16 @@
 
 #include "eawr/presentation/ui/ability_buttons.hpp"
 #include "eawr/presentation/ui/key_map.hpp"
+#include "eawr/presentation/ui/land_spread.hpp"
 #include "ui_test_support.hpp"
 
 #include <algorithm>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -276,6 +279,154 @@ void test_hotkeys() {
     expect(hotkey(damaged, "Shift+O") == defend, "a damaged override keeps the default");
 }
 
+void test_land_spread() {
+    namespace tactical = sim::tactical;
+    using Status = ui::AbilityStatus;
+    const auto spread = ui::ability_index("SPREAD_OUT");
+    expect(hotkey({}, "Ctrl+Z") == spread && !ui::ability_targeted(spread), "spread hotkey uses the untargeted button");
+    const std::map<sim::EntityId, sim::EntityId> roots{{11, 10}, {12, 10}, {13, 10}, {21, 20}};
+    const std::map<sim::EntityId, std::vector<sim::EntityId>> members{{10, {11, 12, 13}}, {20, {21}}};
+    const ui::LandSpreadCards cards{roots, members};
+    std::map<sim::EntityId, tactical::TacticalInstance> live;
+    for (const auto& [member, company] : roots) {
+        live[company].entity_id = company;
+        if (member != 13) live[member].entity_id = member;
+    }
+    const auto lookup = [&](sim::EntityId id) {
+        const auto row = live.find(id);
+        return row == live.end() ? nullptr : &row->second;
+    };
+    ui::CommandScheduler scheduler(1);
+    scheduler.present_snapshot(0);
+    const auto allowed = [&](const tactical::TacticalInstance& company) {
+        ui::TacticalIntent pending;
+        pending.verb = ui::TacticalVerb::ability;
+        pending.unit_ability = tactical::AbilityKind::spread_out;
+        pending.units = {company.entity_id};
+        return company.owner == 1 && !scheduler.consumed(pending);
+    };
+    tactical::AbilityTable abilities;
+    for (const sim::EntityId id : {10U, 11U}) {
+        auto& profile = abilities.profiles.emplace_back();
+        profile.type_id = id;
+        live[id].type_id = id;
+        profile.abilities.emplace_back().kind = tactical::AbilityKind::spread_out;
+    }
+    const auto read = [&](sim::EntityId id) { return cards.state(id, lookup, allowed, abilities); };
+    tactical::AbilityStatus ready;
+    ready.kind = tactical::AbilityKind::spread_out;
+    ready.ready = true;
+    auto active = ready;
+    active.active = true;
+    live[10].owner = 1;
+    live[12].abilities.emplace_back().active = true;
+    expect(read(10).status == Status::disabled, "unrelated active slots never mark a company active");
+    live[11].abilities = {active};
+    expect(read(10).status == Status::active, "a member holder counts even when the root has no slot");
+    live[11].abilities.clear();
+    live[10].abilities = {ready};
+    expect(read(10).status == Status::ready && read(11).status == Status::ready, "root-only holder on either card");
+    expect(read(13).status == Status::disabled && read(99).status == Status::disabled, "dead and unmapped cards cannot issue");
+    live[11].abilities = {active};
+    expect(read(10).status == Status::disabled, "a partial switch cannot safely repeat on the whole company");
+    live[11].abilities = {ready};
+    auto& cooling = live[11].abilities.front();
+    cooling.ready = false;
+    cooling.remaining_frames = 1;
+    cooling.total_frames = 4;
+    expect(read(10) == ui::UnitAbilityState{Status::recharging, 0.75}, "a cooling holder prevents activation");
+    cooling = ready;
+    auto& root_slots = abilities.profiles[0].abilities;
+    auto& member_slots = abilities.profiles[1].abilities;
+    expect(read(10).status == Status::ready, "untimed holders can switch on together");
+    member_slots.front().expiration_frames = 30;
+    expect(read(10).status == Status::disabled && read(11).status == Status::disabled,
+        "timed member would leave the untimed root on");
+    live[11].abilities.clear();
+    expect(read(10).status == Status::ready, "an absent spread slot contributes no duration");
+    live[11].abilities = {ready};
+    auto dead = live.extract(11);
+    expect(read(10).status == Status::ready, "a dead timed member contributes no duration");
+    live.insert(std::move(dead));
+    root_slots.front().expiration_frames = 60;
+    expect(read(10).status == Status::ready, "different finite durations eventually both expire");
+    member_slots.front().expiration_frames = 0;
+    expect(read(10).status == Status::disabled, "timed root would leave the untimed member on");
+    // The member publishes an unrelated slot before spread and another spread row after it.
+    auto other = ready;
+    other.kind = tactical::AbilityKind::sprint;
+    live[11].abilities = {other, ready, ready};
+    member_slots.resize(3);
+    member_slots[0].kind = other.kind;
+    member_slots[1].kind = member_slots[2].kind = ready.kind;
+    member_slots[0].expiration_frames = member_slots[2].expiration_frames = 60;
+    expect(read(10).status == Status::disabled, "only the first matching spread row supplies the duration");
+    live[11].abilities = {ready};
+    member_slots.resize(1);
+    member_slots.front().kind = ready.kind;
+    member_slots.front().expiration_frames = 0;
+    root_slots.front().expiration_frames = 0;
+    live[20].abilities = {active};
+    expect(read(21).status == Status::disabled, "a member cannot bypass company control");
+    live[20].owner = 1;
+
+    ui::ReadyAbilities states;
+    const auto refresh = [&] {
+        states.stage({{10, spread, read(10)}, {11, spread, read(11)}, {12, spread, read(12)}, {20, spread, read(20)}});
+    };
+    refresh();
+    ui::AbilityButton button;
+    button.ability = spread;
+    button.units = {11, 12, 10, 20};
+    const auto click = ui::ability_click(button, false, states);
+    const auto intent = click ? cards.intent(*click, states) : std::nullopt;
+    expect(intent && intent->units == std::vector<sim::EntityId>{10} && scheduler.issue(*intent),
+        "mixed group activates only the ready company once");
+    refresh();
+    expect(!ui::ability_click(button, false, states) && click && !cards.intent(*click, states),
+        "pending company suppresses repeated activation and prevents group switch-off");
+    const auto commands = scheduler.take(0);
+    const auto* payload = commands.size() == 1 ? std::get_if<tactical::AbilityPayload>(&commands.front().payload) : nullptr;
+    expect(payload && *payload == tactical::AbilityPayload{tactical::AbilityKind::spread_out, tactical::AbilityAction::activate},
+        "one untargeted spread command");
+    scheduler.present_snapshot(1);
+    member_slots.front().expiration_frames = 30;
+    live[10].abilities = {active};
+    live[11].abilities = {active};
+    live[11].abilities.front().total_frames = 30;
+    live[11].abilities.front().remaining_frames = 15;
+    expect(read(10).status == Status::active, "mixed durations still allow an all-active switch-off");
+    refresh();
+    const auto off = ui::ability_click(button, false, states);
+    const auto stop = off ? cards.intent(*off, states) : std::nullopt;
+    expect(stop && stop->units == std::vector<sim::EntityId>{10, 20}
+        && stop->ability_action == tactical::AbilityAction::deactivate && click && !cards.intent(*click, states),
+        "all actual holders active allows only deactivation, ignoring absent slots and dead members");
+    const std::vector<ui::CardUnit> selection{unit(10, "Company", spread)};
+    const auto layout = ui::layout_unit_cards(selection, 24);
+    expect(ui::ability_bar(layout, selection, states, nullptr).marks.size() == 1, "active company marks the card");
+    if (!off) return;
+    auto invalid = *off;
+    invalid.target = 9;
+    expect(!cards.intent(invalid, states), "no object target");
+    invalid.target = sim::invalid_entity_id;
+    invalid.position.emplace();
+    expect(!cards.intent(invalid, states), "no point target");
+    invalid = *off;
+    invalid.targeted = true;
+    expect(!cards.intent(invalid, states), "no targeting mode");
+    invalid = *off;
+    invalid.kind = ui::AbilityRequest::Kind::autofire_on;
+    expect(!cards.intent(invalid, states), "no autofire");
+    invalid = *off;
+    invalid.ability = hunt;
+    expect(!cards.intent(invalid, states), "other abilities stay outside the land toggle");
+    live.erase(10);
+    refresh();
+    expect(read(11).status == Status::disabled && !cards.intent(*off, states),
+        "a lost root invalidates a stale group deactivation");
+}
+
 // #7186, CU-09, WHE-14: the pointer asks the aimed ability's authored filter, per ability family.
 sim::tactical::SpecialAbilityProfile handler(const sim::tactical::SpecialAbilityKind kind,
                                              const std::uint64_t applicable, const std::uint64_t excluded = 0) {
@@ -354,6 +505,7 @@ int main() {
     test_shared_icon_order();
     test_clicks();
     test_hotkeys();
+    test_land_spread();
     if (test::ui::failures() != 0) {
         std::cerr << test::ui::failures() << " ability button check(s) failed\n";
         return 1;

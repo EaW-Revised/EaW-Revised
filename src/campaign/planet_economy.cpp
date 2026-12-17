@@ -216,13 +216,20 @@ core::Result<gc::EconomyCorruptionState> prepare_corruption_economy(const data::
         item.tech = static_cast<int>(ordinary("Tech_Level", gc::corruption_fixture::one, true).trunc_to_integer());
         item.base_cost = ordinary("Base_Cost_Credits", Fixed{});
         item.uncommon_multiplier = ordinary("Uncommon_Price_Multiplier", Fixed{});
-        // Unverified omission defaults are not applied in tutorial play.
+        // WGEP-104: an omitted tutorial value is unset in the original, so no default is inferred. Tutorial play leaves such an
+        // item out of the market; ordinary play never reads the tutorial values.
         if (result.tutorial || child(node, "Tutorial_Tech_Level") || child(node, "Tutorial_Base_Cost_Credits")) {
             auto tutorial = number(child(node, "Tutorial_Tech_Level")); auto tutorial_cost = number(child(node, "Tutorial_Base_Cost_Credits"));
             if (!tutorial || !tutorial_cost || tutorial.value().raw() % Fixed::scale
-                || tutorial.value().trunc_to_integer() < std::numeric_limits<int>::min() || tutorial.value().trunc_to_integer() > std::numeric_limits<int>::max())
-                return fail<gc::EconomyCorruptionState>("tutorial-item-omission seam: explicit tech/cost required");
-            item.tutorial_tech = static_cast<int>(tutorial.value().trunc_to_integer()); item.tutorial_base_cost = tutorial_cost.value();
+                || tutorial.value().trunc_to_integer() < std::numeric_limits<int>::min() || tutorial.value().trunc_to_integer() > std::numeric_limits<int>::max()) {
+                if (result.tutorial) {
+                    campaign_load_note(notes, "EAWR-LOAD-1210", &node, std::to_string(item.id), "Tutorial_Tech_Level/Tutorial_Base_Cost_Credits",
+                        "skip item", "WGEP-104: tutorial values unset", core::LoadCategory::unknown_degrade, core::LoadAction::skipped_object);
+                    continue;
+                }
+            } else {
+                item.tutorial_tech = static_cast<int>(tutorial.value().trunc_to_integer()); item.tutorial_base_cost = tutorial_cost.value();
+            }
         }
         const auto supported = [&](Fixed value, std::string_view tag, Fixed minimum) {
             const auto bounded = std::clamp(value, minimum, Fixed::from_raw(gc::economy_arithmetic_bound_raw));

@@ -293,6 +293,11 @@ func after_step():
         if not on_screen(press_at):
             if step > mark + 900: finish("no-planet-point")
             return
+        # The planet's garrison stack icon (ground_presence_<planet>) is drawn over the planet's centre, and a click on that icon is
+        # the icon's own (#10450). The planet is picked on its disc, so the click goes just below the icon, as a player's would.
+        var garrison = viewport.find_child("ground_presence_" + fields[0],true,false)
+        if garrison != null and garrison.is_visible_in_tree() and garrison.get_global_rect().has_point(press_at):
+            press_at.y = garrison.get_global_rect().end.y + 3.0
         var t = step - mark
         if t == 1:
             motion(press_at,false)
@@ -401,7 +406,6 @@ class GalacticStockAbilityDragRuntime(unittest.TestCase):
             ET.SubElement(node, "Starting_Forces").text = "%s, %s, %s" % (enemy_faction, prey, enemy_company)
         xml = directory / "mod" / "Data" / "XML"
         xml.mkdir(parents=True)
-        (xml.parent / "MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
         (xml / CAMPAIGN_FILE).write_bytes(ET.tostring(tree, encoding="utf-8"))
         if slot_style:
             # The drop tile's template as a mod re-authors it (g_special_ability); every other component stays shipped.
@@ -445,9 +449,10 @@ class GalacticStockAbilityDragRuntime(unittest.TestCase):
         self.assertGreaterEqual(data[accepted]["choices_accepted"], 1, "the chosen action ran")
 
     def test_stock_droids_steal_by_dragging_to_an_enemy_planet(self):
-        # R2-D2 and C-3PO come with the story, not from a recruiting structure: the staged company stands in orbit.
+        # R2-D2 and C-3PO come with the story, not from a recruiting structure: the staged company stands in orbit alone, not in
+        # the starting ships' fleet (whose stack icon shows no tile, WGCH-153).
         result, data, lines = self.run_case("Sandbox_Origin_Rebel", "Droid_R2D2", ["h_0000"], enemy_faction="Underworld",
-                                            company="Droids_Team")
+                                            company="Droids_Team", lone=True)
         self.check(result, data, lines, "STEAL", "hero_action_modal", "hero_action_hud")
 
     def test_stock_bounty_hunter_drop_on_a_planet_without_an_enemy_hero_says_so(self):
@@ -458,7 +463,7 @@ class GalacticStockAbilityDragRuntime(unittest.TestCase):
         # fleets, whose stack icon carries them all and shows no tile (WGCH-153): which drag offers its tile there is an
         # open retail question.
         result, data, lines = self.run_case("Sandbox_Origin_Rebel", "Generic_Bounty_Hunter_R", ["h_0000"],
-                                            enemy_faction="Empire", enemy_planet="Dathomir", company="Bounty_Hunter_Team_R")
+                                            enemy_faction="Empire", enemy_planet="Dathomir", company="Bounty_Hunter_Team_R", lone=True)
         text = chr(10).join(lines)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("DRAG_STAGE=", text, "the hero must be on the map with an enemy planet to drop on")

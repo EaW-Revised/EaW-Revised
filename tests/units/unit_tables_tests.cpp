@@ -1322,6 +1322,48 @@ int main(const int argc, char** argv) {
             }
         }
     }
+    {
+        // WNO-45: only HIDE_WHEN_FOGGED or TEAM lets fog hide an object; a squadron container stays a team.
+        TempTree tree;
+        auto xml = units_xml("3600", "Never_Fogged_Test");
+        xml.insert(xml.rfind("</Objects>"),
+            "<SpaceUnit Name=\"Fog_Open\"><Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type>"
+            "<SpaceBehavior>TARGETING, REVEAL, SIMPLE_SPACE_LOCOMOTOR</SpaceBehavior></SpaceUnit>"
+            "<SpaceUnit Name=\"Fog_Team\"><Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type>"
+            "<Behavior>SELECTABLE, TEAM</Behavior>"
+            "<SpaceBehavior>TARGETING, REVEAL, SIMPLE_SPACE_LOCOMOTOR</SpaceBehavior></SpaceUnit>");
+        write_fixture(tree.root, xml);
+        const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+        [&] {
+            auto filesystem = eawr::vfs::Vfs::mount(mounts);
+            if (!filesystem) { expect(false, "WNO-45: fog behaviour fixture mounts"); return; }
+            auto catalog = eawr::data::load_catalog(filesystem.value(), eawr::data::Profile::foc);
+            if (!catalog) { expect(false, "WNO-45: fog behaviour catalog loads"); return; }
+            eawr::units::LoadInput input;
+            input.catalog = &catalog.value().catalog;
+            input.filesystem = &filesystem.value();
+            input.model = [&](const std::string_view path) -> const eawr::assets::Model* {
+                static const auto assets = models(0);
+                const auto found = assets.find(std::string(path));
+                return found == assets.end() ? nullptr : &found->second;
+            };
+            input.types = {"Fog_Open", "Fog_Team", "Test_Frigate", "Test_Squadron"};
+            const auto loaded = eawr::units::load_unit_tables(input);
+            const auto never = [&](const char* name) {
+                const auto* unit = loaded ? loaded.value().find(name) : nullptr;
+                return unit != nullptr && unit->never_fogged;
+            };
+            expect(loaded && never("Fog_Open"), "WNO-45: a type without HIDE_WHEN_FOGGED or TEAM is never fogged");
+            expect(loaded && !never("Fog_Team") && !never("Test_Frigate") && !never("Test_Squadron"),
+                "WNO-45: HIDE_WHEN_FOGGED, TEAM and squadron containers stay fog-bound");
+            if (loaded) {
+                auto changed = loaded.value();
+                for (auto& type : changed.units) type.never_fogged = !type.never_fogged;
+                expect(eawr::units::content_identity(changed) == eawr::units::content_identity(loaded.value()),
+                    "WNO-45: the AI fog flag leaves the replay content identity unchanged");
+            }
+        }();
+    }
     synthetic_tables();
     unit_name_index_contracts();
     community_structure_tables();
@@ -1377,6 +1419,7 @@ int main(const int argc, char** argv) {
     living_collision_admission();
     ship_suitability_content();
     height_adjusted_aim();
+    fixed_scatter_radius();
     object_weapon_muzzles();
     presentation_admission();
     priority_rules();

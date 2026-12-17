@@ -180,10 +180,18 @@ template<class Piece, class Convert>
     std::vector<std::uint8_t>& errors, const particles::StepExecutor* executor,
     const Convert& convert) {
     errors.assign(pieces.size(), 0);
+    constexpr auto identity = sim::math::identity_matrix();
     const auto compose = [&](const std::size_t index) {
         auto& piece = pieces[index];
         if (!piece.live || !transforms[*piece.live]) return;
-        auto placed = sim::math::compose(*transforms[*piece.live], piece.local);
+        const auto& ship = *transforms[*piece.live];
+        // Hull surfaces use the ship frame directly. Multiplying by the exact Q24 identity
+        // leaves every raw component unchanged, including the translation and extrema.
+        if (piece.local == identity) {
+            piece.instance.fixed_transform = convert(ship);
+            return;
+        }
+        auto placed = sim::math::compose(ship, piece.local);
         if (!placed) errors[index] = 1;
         else piece.instance.fixed_transform = convert(placed.value());
     };

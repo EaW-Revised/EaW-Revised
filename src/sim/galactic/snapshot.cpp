@@ -156,7 +156,7 @@ GalacticSnapshot::GalacticSnapshot(const std::uint64_t completed_tick, const Gal
             const auto row = std::lower_bound(economy_forecast->planets.begin(), economy_forecast->planets.end(),
                 observation.planet, [](const auto& value, PlanetId id) { return value.planet < id; });
             if (row == economy_forecast->planets.end() || row->planet != observation.planet) continue;
-            admitted.push_back({row->planet, row->basic, {}, {}, {}, {}, {}});
+            admitted.push_back({row->planet, row->basic, {}, {}, {}, {}, {}, {}});
             auto& value = admitted.back();
             if (observation.knowledge.income || observation.knowledge.income_breakdown) value.actual = row->actual;
             if (observation.knowledge.income_breakdown) {
@@ -164,6 +164,7 @@ GalacticSnapshot::GalacticSnapshot(const std::uint64_t completed_tick, const Gal
                 value.breakdown = row->breakdown; // #6680 GIB-04: the same knowledge predicate as the components
             }
             value.siphoned = row->siphoned; // WGSI-11: the view player's own siphon, not an income-knowledge fact
+            value.corruption_cut = row->corruption_cut; // WGUI-192: likewise the view player's own income
         }
         // The full rows move aside for the fog-off reveal view (no copy); the observer-filtered rows stay the published ones.
         unfiltered_income_rows_ = std::make_shared<const std::vector<PlanetIncomeForecast>>(std::move(economy_forecast->planets));

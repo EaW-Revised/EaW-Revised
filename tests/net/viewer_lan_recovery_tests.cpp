@@ -380,7 +380,8 @@ void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int f
                 // Let the two real streams observe EOF before rebuilding the relays.
                 require(drivers[0](contexts[0], {}, clock++)); require(drivers[1](contexts[1], {}, clock++));
                 if (final_window == 8) {
-                    occupied.handle = net::socket::listen("127.0.0.1", host->view().port).handle;
+                    // The host listens on every address. macOS would let a listener on 127.0.0.1 share its port.
+                    occupied.handle = net::socket::listen("0.0.0.0", host->view().port).handle;
                     expect(occupied.handle != net::socket::invalid, "temporarily occupy the repair listener port");
                 }
             }

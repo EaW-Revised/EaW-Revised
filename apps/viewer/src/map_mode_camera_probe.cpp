@@ -54,8 +54,13 @@ void inject_map_ctrl(const bool pressed, const bool echo = false) {
     Input::get_singleton()->parse_input_event(event);
 }
 
+// #5990: a held middle drag is measured from pointer positions, so each injected motion moves on from the last one.
+Vector2 probe_pointer;
+
 void inject_map_button(const MouseButton button, const Vector2 position,
     const bool pressed = true, const bool ctrl = false) {
+    // A wheel notch moves no pointer: the adapter keeps measuring the held drag from the last motion.
+    if (button != MOUSE_BUTTON_WHEEL_UP && button != MOUSE_BUTTON_WHEEL_DOWN) probe_pointer = position;
     Ref<InputEventMouseButton> event;
     event.instantiate();
     event->set_button_index(button);
@@ -66,10 +71,11 @@ void inject_map_button(const MouseButton button, const Vector2 position,
     Input::get_singleton()->parse_input_event(event);
 }
 
-void inject_map_motion(const Vector2 position, const Vector2 relative, const bool ctrl = false) {
+void inject_map_motion(const Vector2 relative, const bool ctrl = false) {
+    probe_pointer += relative;
     Ref<InputEventMouseMotion> event;
     event.instantiate();
-    event->set_position(position);
+    event->set_position(probe_pointer);
     event->set_relative(relative);
     event->set_ctrl_pressed(ctrl);
     Input::get_singleton()->parse_input_event(event);
@@ -265,7 +271,7 @@ void MapMode::State::free_selftest_tick() {
                 eye[0] < bounds.min_x || eye[0] > bounds.max_x
                     || eye[2] < bounds.min_z || eye[2] > bounds.max_z);
         }
-        inject_map_motion(centre, Vector2(24.0F, 12.0F));
+        inject_map_motion(Vector2(24.0F, 12.0F));
         break;
     case 4:
         if (!locked) {
@@ -351,9 +357,9 @@ void MapMode::State::camera_selftest_tick() {
         inject_map_key(KEY_RIGHT, true);
         break;
     case 2:
-        // A declared one-second test step makes the clamp independent of how
+        // A declared ten-second test step makes the clamp independent of how
         // quickly the graphical runner schedules its warmup frames.
-        static_cast<void>(map_camera->step(1.0F));
+        static_cast<void>(map_camera->step(10.0F));
         break;
     case 3: inject_map_key(KEY_RIGHT, false); break;
     case 4:
@@ -365,7 +371,7 @@ void MapMode::State::camera_selftest_tick() {
         inject_map_button(MOUSE_BUTTON_MIDDLE, centre);
         break;
     // A middle drag without Ctrl translates (FoC); left and down, away from the X clamp.
-    case 6: inject_map_motion(centre, Vector2(-20.0F, 20.0F)); break;
+    case 6: inject_map_motion(Vector2(-20.0F, 20.0F)); break;
     case 7:
         map_camera_zoom_mark = map_camera->controller().state().zoom;
         inject_map_button(MOUSE_BUTTON_WHEEL_DOWN, centre);
@@ -487,7 +493,7 @@ void MapMode::State::camera_selftest_tick() {
     // Ctrl + middle-drag right and up: yaw falls and the pitch tilts toward the
     // horizon (#348 owner deviation: FoC land tilts 0 per mouse unit).
     case 42:
-        inject_map_motion(centre, Vector2(8.0F, -40.0F), true);
+        inject_map_motion(Vector2(8.0F, -40.0F), true);
         inject_map_button(MOUSE_BUTTON_WHEEL_DOWN, centre, true, true);
         inject_map_ctrl(true, true);
         break;
@@ -506,7 +512,7 @@ void MapMode::State::camera_selftest_tick() {
             for (int drag = 0; drag < 12; ++drag) {
                 const float before = map_camera->controller().yaw_degrees();
                 const float width = static_cast<float>(map_camera->frame().width);
-                inject_map_motion(centre, Vector2(direction * width, 0.0F), true);
+                inject_map_motion(Vector2(direction * width, 0.0F), true);
                 Input::get_singleton()->flush_buffered_events();
                 static_cast<void>(map_camera->step(0.0F));
                 const float after = map_camera->controller().yaw_degrees();

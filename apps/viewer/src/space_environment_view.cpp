@@ -1,6 +1,8 @@
 #include "eawr/scene/scene.hpp"
 #include "eawr/scene/model_prefetch.hpp"
+#include "eawr/data/tag_trace.hpp"
 #include "space_environment_internal.hpp"
+#include "eawr/presentation/space/frame_instances.hpp"
 #include "space_removed_records.hpp"
 #include "environment_texture.hpp"
 #include "shader_activation_owner.hpp"
@@ -8,6 +10,8 @@
 #include "menu_timeline.hpp"
 #include "settings_store.hpp"
 #include "viewer_light_scale.hpp"
+#include "eawr/assets/asset_name_resolver.hpp"
+#include "eawr/assets/texture_digest.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -83,6 +87,25 @@ struct ReadyScratch final {
     // The placements' models decoded ahead on a reader thread (the steps ask the store in placement order); joined with
     // the rest of the scratch.
     std::unique_ptr<scene::ModelPrefetch> models;
+    // At most one sky image is prepared at a time. Only the continuation
+    // knows about the renderer and the placed model owned by sky_models.
+    bool prepare_sky_image{};
+    std::function<void(std::shared_ptr<const assets::Texture>)> draw_sky;
+    std::future<std::shared_ptr<const assets::Texture>> sky_image;
+    // Destroy the future first. On cancellation LoadJob drops its callbacks (and
+    // joins this task) before releasing the map and its mounted content.
+    std::future<scene::Scene> background;
+
+    scene::BuildInput scene_input(const assets::Map& map, const vfs::Vfs& filesystem,
+                                  const SpaceEnvironment::Options& options) {
+        cache = std::make_unique<scene::VfsAssetCache>(filesystem);
+        scene::BuildInput input;
+        input.map = &map;
+        input.map_sha256 = options.map_sha256;
+        input.catalog = options.catalog;
+        input.access = cache->access();
+        return input;
+    }
 };
 
 bool EnvironmentView::ready(Node3D& host, const assets::Map& map, const vfs::Vfs& filesystem,
@@ -107,6 +130,24 @@ bool EnvironmentView::ready(Node3D& host, const assets::Map& map, const vfs::Vfs
             if (renderer_) renderer_->set_external_upload_backpressure(true);
             return true;
         });
+        const bool overlap = options_.overlap_attract_scene && options_.model_prefetch_solid_state
+            && options_.catalog != nullptr && !data::tag_trace::enabled();
+        scratch->prepare_sky_image = overlap;
+        if (overlap) {
+            enqueue([this, scratch, source = &map, fs = &filesystem] {
+                // Only the data build uses this cache wrapper. The sky has its own.
+                // Keep all material decisions and renderer calls on the load thread.
+                auto input = scratch->scene_input(*source, *fs, options_);
+                try {
+                    scratch->background = std::async(std::launch::async,
+                        [input = std::move(input)] { return scene::build(input); });
+                    MenuTimeline::mark("attract_background_begin");
+                } catch (const std::system_error&) {
+                    scratch->cache.reset(); // no worker available, use the original build below
+                }
+                return true;
+            });
+        }
         for (const bool secondary : {false, true}) {
             enqueue([this, timed, secondary, source = &map, fs = &filesystem, types = &catalog, catalog_loaded,
                      scratch] {
@@ -114,10 +155,62 @@ bool EnvironmentView::ready(Node3D& host, const assets::Map& map, const vfs::Vfs
                 timed([&] { prepare_sky(secondary, *source, *fs, *types, catalog_loaded, *scratch); return true; });
                 return true;
             });
+            if (overlap) {
+                struct PollSky final {
+                    std::shared_ptr<ReadyScratch> scratch;
+                    EnqueueLoadStep enqueue;
+                    bool secondary;
+                    bool operator()() const {
+                        auto& image = scratch->sky_image;
+                        if (!image.valid()) return true;
+                        if (image.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                            enqueue(*this);
+                            wait_load_worker();
+                            return true;
+                        }
+                        MenuTimeline::detail(secondary ? "background secondary sky upload" : "background primary sky upload");
+                        core::load_profile::Scope scope(core::load_profile::Phase::scene_environment);
+                        std::shared_ptr<const assets::Texture> ready;
+                        try {
+                            ready = image.get();
+                        } catch (const std::exception&) {
+                            // A failed hint leaves diagnostics and retry to the normal texture loader.
+                        }
+                        auto draw = std::move(scratch->draw_sky);
+                        draw(std::move(ready));
+                        return true;
+                    }
+                };
+                enqueue(PollSky{scratch, enqueue, secondary});
+            }
+        }
+        if (overlap) {
+            struct PollScene final {
+                std::shared_ptr<ReadyScratch> scratch;
+                EnqueueLoadStep enqueue;
+                bool operator()() const {
+                    if (scratch->background.valid() &&
+                        scratch->background.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                        enqueue(*this);
+                        wait_load_worker();
+                    }
+                    return true;
+                }
+            };
+            enqueue(PollScene{scratch, enqueue});
         }
         enqueue([this, timed, source = &map, fs = &filesystem, catalog_failure, scratch, enqueue] {
             MenuTimeline::detail("background scene build");
-            timed([&] { prepare_scene(*source, *fs, catalog_failure, *scratch); return true; });
+            if (scratch->background.valid()) {
+                try {
+                    scratch->built = scratch->background.get();
+                } catch (const std::exception& error) {
+                    return fail(std::string("background scene worker failed: ") + error.what());
+                }
+                MenuTimeline::mark("attract_background_join");
+            } else {
+                timed([&] { prepare_scene(*source, *fs, catalog_failure, *scratch); return true; });
+            }
             // The models of the placements decode on a reader thread while the steps below run frame by frame.
             if (scratch->cache && !scratch->built.placements.empty()) {
                 try {
@@ -162,7 +255,7 @@ bool EnvironmentView::ready(Node3D& host, const assets::Map& map, const vfs::Vfs
                 if (scratch->built.placements[index].model_path.empty()) continue;
                 enqueue(PlacementStep{prepare_one, scratch, index, enqueue});
             }
-            enqueue([scratch, enqueue] {
+            enqueue([this, scratch, enqueue] {
                 struct PollCleanup final {
                     EnqueueLoadStep enqueue;
                     std::shared_ptr<std::future<void>> future;
@@ -177,7 +270,21 @@ bool EnvironmentView::ready(Node3D& host, const assets::Map& map, const vfs::Vfs
                         return true;
                     }
                 };
-                auto future = std::make_shared<std::future<void>>(std::async(std::launch::async, [scratch] {
+                // Every background surface has been submitted. Upload jobs own their
+                // sources and the renderer can reload from the VFS independently.
+                // Retire this temporary cache before the fleet reaches its peak.
+                if (MenuTimeline::enabled()) {
+                    std::uint64_t bytes{};
+                    for (const auto& entry : textures_) {
+                        const auto& image = entry.second.second;
+                        if (image) for (const auto& mip : image->mips) bytes += mip.bytes.size();
+                    }
+                    MenuTimeline::note("menu_environment_cache", "entries=" + std::to_string(textures_.size())
+                        + " bytes=" + std::to_string(bytes));
+                }
+                auto future = std::make_shared<std::future<void>>(std::async(std::launch::async,
+                    [scratch, images = std::move(textures_)]() mutable {
+                    images.clear();
                     scratch->models.reset();
                     scratch->sky_models.clear();
                     scratch->cache.reset();
@@ -474,7 +581,7 @@ void EnvironmentView::prepare_sky(const bool secondary, const assets::Map& map, 
         }
         const auto [slot, inserted] = sky_models.emplace(role, *model.value());
         static_cast<void>(inserted);
-        const std::vector<space::SceneSurface> surfaces = space::scene_surfaces(slot->second,
+        std::vector<space::SceneSurface> surfaces = space::scene_surfaces(slot->second,
             [this](const std::string_view program) {
                 const scene::AssetAccess access{.exists = [this](const std::string_view path) {
                     return static_cast<bool>(filesystem_->stat(path)); }, .model = {}, .sha256 = {}, .particle_system = {}};
@@ -509,11 +616,56 @@ void EnvironmentView::prepare_sky(const bool secondary, const assets::Map& map, 
                 const float z = std::max(std::abs(mesh.bounds_min.z), std::abs(mesh.bounds_max.z));
                 model_radius = std::max(model_radius, std::sqrt(x * x + y * y + z * z));
             }
-            sky_reach_scale_ = space::sky_reach_factor(model_radius * *scale);
+            sky_reach_scale_ = space::latch_sky_reach(sky_reach_scale_, model_radius * *scale);
         }
-        placed.scale = *scale * *sky_reach_scale_;
+        placed.scale = *scale * sky_reach_scale_.value_or(1.0F);
         placed.transform = space::object_transform(eye_source_, space::sky_orientation_degrees(environment, secondary),
                                                    placed.scale);
+        if (MenuTimeline::enabled()) {
+            for (const auto& surface : surfaces) {
+                MenuTimeline::note("menu_sky_surface", "role=" + role + " mesh=" + surface.mesh_name
+                    + " shader=" + surface.shader + " base=" + surface.base_texture
+                    + " native=" + std::to_string(surface.native_geometry));
+            }
+        }
+        // The first drawable, non-native sky layer has a known base texture.
+        // Keep its CPU preparation off the menu thread while background
+        // placements are built. Never speculate about shader-owned bindings.
+        if (scratch.prepare_sky_image) {
+            int highest = -1;
+            for (const auto& mesh : placed.model->meshes) highest = std::max(highest, scene::mesh_levels(mesh.name).lod);
+            const int lod = scene::selected_mesh_lod(highest, options_.mesh_detail);
+            for (const auto& surface : surfaces) {
+                if (!scene::mesh_lod_selected(scene::mesh_levels(surface.mesh_name), lod)) continue;
+                if (surface.native_geometry || !surface.problem.empty() || surface.billboard != 0) continue;
+                using Route = space::SceneRoute;
+                if (surface.route != Route::meshgloss && surface.route != Route::meshadditive
+                    && surface.route != Route::meshadditive2x && surface.route != Route::meshadditive_vcolor
+                    && surface.route != Route::skydome) continue;
+                const std::string declared = surface.base_texture;
+                if (declared.empty() || textures_.contains(declared)) continue;
+                const auto logical = assets::probe_texture(filesystem, declared);
+                if (logical.empty()) continue;
+                try {
+                    scratch.sky_image = std::async(std::launch::async,
+                        [fs = &filesystem, file = logical]() -> std::shared_ptr<const assets::Texture> {
+                            auto normalized = prepare_environment_image(*fs, file);
+                            if (!normalized) return {};
+                            core::load_profile::Scope hash_scope(core::load_profile::Phase::texture_hash);
+                            normalized.value().content_digest = assets::compute_texture_digest(normalized.value());
+                            return std::make_shared<const assets::Texture>(std::move(normalized.value()));
+                        });
+                } catch (const std::system_error&) {
+                    break;
+                }
+                scratch.draw_sky = [this, placed, declared, file = logical, layers = std::move(surfaces)]
+                    (std::shared_ptr<const assets::Texture> image) {
+                    if (image) textures_.try_emplace(declared, file, std::move(image));
+                    compose_object(placed, layers);
+                };
+                return;
+            }
+        }
         compose_object(placed, surfaces);
     }
 }
@@ -524,14 +676,7 @@ void EnvironmentView::prepare_scene(const assets::Map& map, const vfs::Vfs& file
     if (options_.catalog == nullptr) {
         not_rendered_.push_back("planet and nebula placements: the XML catalog did not load (" + catalog_failure + ")");
     } else {
-        scratch.cache = std::make_unique<scene::VfsAssetCache>(filesystem);
-        scene::VfsAssetCache& cache = *scratch.cache;
-        scene::BuildInput input;
-        input.map = &map;
-        input.map_sha256 = options_.map_sha256;
-        input.catalog = options_.catalog;
-        input.access = cache.access();
-        scratch.built = scene::build(input);
+        scratch.built = scene::build(scratch.scene_input(map, filesystem, options_));
     }
 }
 
@@ -620,9 +765,6 @@ bool EnvironmentView::populate_ready(const assets::Map& map, const EnqueueLoadSt
                 populate_result_->instances = populate_result_->ready_instances();
                 populate_result_->ready_instances = {};
             }
-            populated_ = populate_result_->instances.size();
-            populate_first_ = instances_.size();
-            instances_.insert(instances_.end(), populate_result_->instances.begin(), populate_result_->instances.end());
             return true;
         };
         if (enqueue) enqueue(std::move(publish));
@@ -633,17 +775,10 @@ bool EnvironmentView::populate_ready(const assets::Map& map, const EnqueueLoadSt
 }
 
 std::shared_ptr<const sim::RenderSnapshot> EnvironmentView::make_snapshot() const {
-    if (hidden_instances_.empty()) return std::make_shared<const sim::RenderSnapshot>(0, instances_);
-    // Only environment instances (the range before the populated ones) can be hidden: filter that range and append the
-    // live instances in bulk, so a live unit costs no set lookup per frame.
-    const std::size_t environment = std::min(populate_first_, instances_.size());
-    std::vector<sim::RenderInstance> shown;
-    shown.reserve(instances_.size());
-    for (std::size_t index = 0; index < environment; ++index) {
-        if (!hidden_instances_.contains(index)) shown.push_back(instances_[index]);
-    }
-    shown.insert(shown.end(), instances_.begin() + static_cast<std::ptrdiff_t>(environment), instances_.end());
-    return std::make_shared<const sim::RenderSnapshot>(0, std::move(shown));
+    const std::span<const sim::RenderInstance> population = populate_result_
+        ? std::span<const sim::RenderInstance>(populate_result_->instances) : std::span<const sim::RenderInstance>{};
+    return std::make_shared<const sim::RenderSnapshot>(0,
+        space::frame_instances(instances_, hidden_instances_, population));
 }
 
 bool EnvironmentView::hide_records(const std::span<const std::uint32_t> records) {
@@ -652,10 +787,9 @@ bool EnvironmentView::hide_records(const std::span<const std::uint32_t> records)
         const auto found = record_instances_.find(record);
         if (found == record_instances_.end()) continue;
         for (const std::size_t index : found->second) {
-            // The recorded indices belong to the environment, placed before the populated instances; one at or past
-            // populate_first_ would be a live instance that the next resize replaces, so it is never hidden.
-            assert(index < populate_first_);
-            if (index >= populate_first_) continue;
+            // Record and sky indices always address the stable environment vector.
+            assert(index < instances_.size());
+            if (index >= instances_.size()) continue;
             changed = hidden_instances_.insert(index).second || changed;
         }
     }
@@ -748,7 +882,7 @@ bool EnvironmentView::write_report() const {
         << ", \"size\": " << number(bloom.size) << ", \"rule\": \"docs/rendering.md#bloom\"},\n";
     if (populate_result_ && populate_result_->write_report) populate_result_->write_report(output);
     else output << "  \"populate\": {\"requested\": " << (options_.populate ? "true" : "false")
-                << ", \"composed\": " << populated_ << "},\n";
+                << ", \"composed\": " << (populate_result_ ? populate_result_->instances.size() : 0U) << "},\n";
     if (options_.effects.write_report) options_.effects.write_report(output);
     output << "  \"space\": {\"slice\": " << json(space::environment_scene_id)
         << ", \"catalog_failure\": " << json(catalog_failure_)
@@ -984,6 +1118,8 @@ std::optional<int> EnvironmentView::process(const double delta) {
     // #888 perf trace: the main thread's ms in this frame's snapshot builds and renderer submit.
     using SubmitClock = std::chrono::steady_clock;
     submit_ms_ = 0.0;
+    submit_snapshot_ms_ = 0.0;
+    submit_counts_ = {};
     const auto submit_since = [this](const SubmitClock::time_point start) {
         submit_ms_ += std::chrono::duration<double, std::milli>(SubmitClock::now() - start).count();
     };
@@ -1168,9 +1304,9 @@ std::optional<int> EnvironmentView::process(const double delta) {
         if (hide_records(live.hidden_environment_records)) snapshot_stale_ = true;
         if (live.instances) {
             const auto instances_start = SubmitClock::now();
-            instances_.resize(populate_first_);
-            instances_.insert(instances_.end(), live.instances->begin(), live.instances->end());
-            populated_ = live.instances->size();
+            // Keep the frame's owned vector for camera-only refreshes and stopped
+            // sessions. Avoid copying it into the environment before snapshotting.
+            populate_result_->instances = std::move(*live.instances);
             submit_since(instances_start);
             snapshot_stale_ = true;
         }
@@ -1184,13 +1320,21 @@ std::optional<int> EnvironmentView::process(const double delta) {
     const auto submit_start = SubmitClock::now();
     // #8472: one snapshot per frame, after the camera passes and the live step have changed what it holds.
     if (snapshot_stale_) {
+        const auto snapshot_start = renderer_->submit_timing_enabled() ? SubmitClock::now() : SubmitClock::time_point{};
         snapshot_ = make_snapshot();
+        if (renderer_->submit_timing_enabled())
+            submit_snapshot_ms_ = std::chrono::duration<double, std::milli>(SubmitClock::now() - snapshot_start).count();
         snapshot_stale_ = false;
     }
-    const std::uint64_t sent_before = renderer_->submit_work().transforms_sent;
+    const auto work_before = renderer_->submit_work();
     renderer_->submit(snapshot_);
     submit_since(submit_start);
-    submit_sent_ = renderer_->submit_work().transforms_sent - sent_before;
+    const auto work_after = renderer_->submit_work();
+    submit_sent_ = work_after.transforms_sent - work_before.transforms_sent;
+    if (renderer_->submit_timing_enabled()) {
+        submit_counts_ = {work_after.orders_built - work_before.orders_built,
+            work_after.order_sorts - work_before.order_sorts, work_after.sweeps - work_before.sweeps};
+    }
     if (live.finish) {
         // N1: the join of the unit emitters' last batch and the rest of the particle frame (the submit above did not need them).
         auto owed = std::move(live.finish);
@@ -1379,6 +1523,12 @@ std::optional<presentation::camera::SourceTargetBounds> SpaceEnvironment::live_c
 }
 
 double SpaceEnvironment::live_submit_ms() const { return state_->view ? state_->view->submit_ms() : 0.0; }
+std::array<double, 9> SpaceEnvironment::live_submit_stages() const {
+    return state_->view ? state_->view->submit_stages() : std::array<double, 9>{};
+}
+std::array<std::uint64_t, 3> SpaceEnvironment::live_submit_counts() const {
+    return state_->view ? state_->view->submit_counts() : std::array<std::uint64_t, 3>{};
+}
 
 std::size_t SpaceEnvironment::live_submit_pieces() const {
     return state_->view ? state_->view->submit_pieces() : 0U;

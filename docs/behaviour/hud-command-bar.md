@@ -92,7 +92,10 @@
   **Deviations (named):** (1) a click reaches only the plots of the seat that made it, where retail's
   story click dispatches without a player and so reaches every sub-plot (a named departure from WST-14, kept for
   multiplayer); (2) a forced press goes to the plot owner's seat, where retail presses the local bar whoever owns the
-  plot, and a request from an AI-owned plot is ignored without a diagnostic. **Gaps:** the press state of the
+  plot, and a request from an AI-owned plot is ignored without a diagnostic; (3) a forced press that a seat's click caused in the
+  same step (the click's events and the triggers that follow from them) goes to that seat only, so a filter click never
+  moves a co-op partner's tab (legacy EAWR-10521). A press raised by a script, a timer or a delayed trigger reaches every seat
+  of the plot owner, as before. **Gaps:** the press state of the
   authored controls is not saved (a loaded game shows no filter selected while the script state stays filtered), and a
   forced request not yet drained at save time is lost; story progress itself, flags and Lua edits are saved and the
   click listeners are rebuilt on load. A control that a later Lua edit names gets no button, because the controls are
@@ -238,8 +241,8 @@
   capture dim: a steady state, not a flash; the tactical time panel flashes instead, TM-08). **Banner:** while paused a
   yellow-framed panel at the top centre of the screen reads the text-database entry `TEXT_GAME_PAUSED` ("Game Paused") in the
   pending-message red, with a button under it reading `TEXT_BUTTON_RESUME_GAME`; pressing that button plays again, and the
-  banner goes. It is drawn like the tactical pause banner (TM-09: the same pause shell, component fonts and colour); the map has no
-  Quit Game button under it (the tactical one is a project addition, TP-07). It is a presentation of the host's paused
+  banner goes. It is drawn like the tactical pause banner (TM-09: the same pause shell, component fonts and colour); neither has a
+  Quit Game button under it (TP-07). It is a presentation of the host's paused
   flag: nothing is saved, hashed or replayed, and Resume Game is admitted exactly as the clock button is (where the button is disabled, e.g. a
   closed clock, it takes no press and is drawn grey: a project choice, the original's look there is unverified) and asks for the same pause change (multiplayer
   gating unchanged). **Not the pause key:** in the original the Space key toggles the cinematic view (HUD hidden, letterbox
@@ -773,7 +776,7 @@ The existing publication pass derives the nonempty-route readiness gate, so
 empty coordinator identities do not introduce a per-tick completion scan.
 Command admission is exempt from partitioned tick work: its stable member scan runs once per queued command, never per tick.
 
-Retail shows the HCB-30 tactical research dock in space 1v1, team skirmishes and land battles. This viewer adapter currently wires the dock into space battles only; the neutral ledger seam supports land, but land-battle wiring remains a follow-up (legacy EAWR-4419). It forms a single column flush to the right edge, about 60 reference units below the top at reference height 768. It shows local and allied pending research with percentage complete, retains completed research without a percentage, and removes a completed starbase level-up when its authored completion flag is false. Completed rows appear first, in observed completion order, with pending rows in observed start order; cancelling through the production queue removes its pending row. Completed-row hover uses the usual encyclopedia panel, while left and right clicks are inert. WPR-70 through WPR-77 record the retail capture observations; the initial view opened mid-battle seeds a deterministic ledger order because the snapshot has no historical start timestamp.
+Retail shows the HCB-30 tactical research dock in space 1v1, team skirmishes and land battles. The viewer adapter wires the dock into both space and land battles (legacy EAWR-4419). It forms a single column flush to the right edge, about 60 reference units below the top at reference height 768. It shows local and allied pending research with percentage complete, retains completed research without a percentage, and removes a completed starbase level-up when its authored completion flag is false. Completed rows appear first, in observed completion order, with pending rows in observed start order; cancelling through the production queue removes its pending row. Completed-row hover uses the usual encyclopedia panel, while left and right clicks are inert. WPR-70 through WPR-77 record the retail capture observations; the initial view opened mid-battle seeds a deterministic ledger order because the snapshot has no historical start timestamp.
 
 The captured anchor and 38-reference-unit vertical pitch are presentation policy. The component `Offset` (-19,309) and `Default_Offset` (50,-38) consumer is unknown and these fields are not applied by this dock; identifying that consumer remains follow-up work. Existing authored textures, `Scale`, `Size` icon scale, font and text styling remain changeable through the component catalog.
 

@@ -90,6 +90,7 @@ set(EAWR_SCRIPT_FOC_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/foc/tactical_ai_bindings.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/foc/tactical_presentation_bindings.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/foc/tactical_object_bindings.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/foc/order_blocks.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/foc/tactical_ai_orders.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/foc/tactical_ai_loading.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/foc/ai_equations.cpp"

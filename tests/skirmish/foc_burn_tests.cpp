@@ -178,14 +178,16 @@ std::optional<Run> run(const Battle& battle, std::size_t workers, std::uint64_t 
             // It remains a physical craft, not a squadron container.
             if (squadrons.find_craft(instance.type_id) != nullptr || squadrons.find_squadron(instance.type_id) == nullptr) {
                 rebel_alive.insert(instance.entity_id);
-                if (tick + 1 == wipe_tick) {
+                // AI-24: the Rebels rebuild above the burn goal's force limit within seconds and the goal is
+                // rightly dropped, so the ships they build after the wipe are destroyed as well.
+                if (tick + 1 >= wipe_tick && !structures.contains(instance.type_id)) {
                     const auto* profile = battle.content.durability.find(instance.type_id);
                     if (profile && instance.durability) {
                         // Scripted damage still crosses shields (DG-20).
                         const auto lethal = eawr::sim::math::Fixed::from_raw(profile->max_hull.raw() + profile->max_shields.raw());
                         commands.push_back({{tick + 1, rebel, sequence++}, {instance.entity_id},
                             tactical::DamagePayload{lethal, tactical::hull_target}});
-                        ++out.scripted_victims;
+                        if (tick + 1 == wipe_tick) ++out.scripted_victims;
                     }
                 }
             }

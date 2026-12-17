@@ -76,9 +76,7 @@ core::Result<void> parse_commands(
             std::int64_t x{}, y{}, z{};
             if (!reader.read_u64(created.type) || !reader.read_u32(created.owner)
                 || !reader.read_u32(created.reinforcement)
-                || (created.reinforcement != 0 && created.reinforcement != script_creation_reinforcement
-                    && created.reinforcement != (script_creation_reinforcement | script_creation_kept)
-                    && created.reinforcement != script_creation_faces_origin)
+                || !valid_script_creation_flags(created.reinforcement)
                 || !reader.read_i64(x) || !reader.read_i64(y) || !reader.read_i64(z)
                 || !reader.read_u64(created.identity))
                 return fail<Parsed>(diagnostic_codes::invalid_command, "invalid direct creation payload" + at, logical_path);
@@ -145,10 +143,10 @@ core::Result<void> parse_commands(
             invulnerable.enabled = enabled != 0;
             command.payload = invulnerable;
         } else if (opcode == detail::opcode_script_despawn) {
-            std::uint32_t keep_link{}, despawn_reserved{};
-            if (!reader.read_u32(keep_link) || !reader.read_u32(despawn_reserved) || keep_link > 1 || despawn_reserved != 0)
+            std::uint32_t keep_link{}, flight{};
+            if (!reader.read_u32(keep_link) || !reader.read_u32(flight) || keep_link > 1 || flight > 1 || keep_link > flight)
                 return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-despawn payload" + at, logical_path);
-            command.payload = ScriptDespawnPayload{keep_link != 0};
+            command.payload = ScriptDespawnPayload{keep_link != 0, flight != 0};
         } else if (opcode == detail::opcode_script_teleport) {
             ScriptTeleportPayload teleport;
             if (!reader.read_u64(teleport.target) || teleport.target == invalid_entity_id)
@@ -199,11 +197,24 @@ core::Result<void> parse_commands(
             if (!read_vec3(reader, to_point.position))
                 return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-teleport-position payload" + at, logical_path);
             command.payload = to_point;
+        } else if (opcode == detail::opcode_script_teleport_facing) {
+            ScriptTeleportPositionPayload to_point;
+            std::int64_t x{}, y{}, z{}, w{};
+            if (!read_vec3(reader, to_point.position) || !reader.read_i64(x) || !reader.read_i64(y) || !reader.read_i64(z)
+                || !reader.read_i64(w) || (x == 0 && y == 0 && z == 0 && w == 0))
+                return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-teleport-facing payload" + at, logical_path);
+            to_point.facing = math::Quat{math::Fixed::from_raw(x), math::Fixed::from_raw(y), math::Fixed::from_raw(z), math::Fixed::from_raw(w)};
+            command.payload = to_point;
         } else if (opcode == detail::opcode_script_face_immediate) {
             ScriptFaceImmediatePayload face;
             if (!read_vec3(reader, face.position))
                 return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-face-immediate payload" + at, logical_path);
             command.payload = face;
+        } else if (opcode == detail::opcode_script_poll_creations) {
+            std::uint32_t rounds{}, reserved{};
+            if (!reader.read_u32(rounds) || !reader.read_u32(reserved) || reserved != 0)
+                return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-creation-poll payload" + at, logical_path);
+            command.payload = ScriptPollCreationsPayload{rounds};
         } else if (opcode == detail::opcode_attack_detour) {
             AttackDetourPayload detour;
             if (!read_vec3(reader, detour.point))
@@ -292,6 +303,19 @@ core::Result<void> parse_commands(
             }
             reveal.restore = reveal_reserved == 1;
             command.payload = reveal;
+        } else if (opcode == detail::opcode_script_fog_reveal) {
+            ScriptFogRevealPayload local;
+            std::uint32_t mode{};
+            std::int64_t x{}, y{}, inner{}, outer{};
+            if (!reader.read_u32(local.player) || !reader.read_u32(mode) || !reader.read_u64(local.handle)
+                || !reader.read_i64(x) || !reader.read_i64(y) || !reader.read_i64(inner) || !reader.read_i64(outer) || mode > 1)
+                return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-fog-reveal payload" + at, logical_path);
+            local.undo = mode == 1;
+            local.x = math::Fixed::from_raw(x);
+            local.y = math::Fixed::from_raw(y);
+            local.inner = math::Fixed::from_raw(inner);
+            local.outer = math::Fixed::from_raw(outer);
+            command.payload = local;
         } else if (opcode == detail::opcode_pad_sell) {
             command.payload = PadSellPayload{};
         } else if (opcode == 1) {
@@ -471,6 +495,10 @@ core::Result<void> parse_commands(
             std::int64_t amount{};
             if (!reader.read_i64(amount)) return fail<Parsed>(diagnostic_codes::malformed, "truncated reservation debit" + at, logical_path);
             command.payload = AiReservationDebitPayload{math::Fixed::from_raw(amount)};
+        } else if (opcode == detail::opcode_script_debit) {
+            std::int64_t amount{};
+            if (!reader.read_i64(amount)) return fail<Parsed>(diagnostic_codes::malformed, "truncated script debit" + at, logical_path);
+            command.payload = ScriptDebitPayload{math::Fixed::from_raw(amount)};
         } else if (opcode == detail::opcode_cancel_entry) {
             CancelPayload cancel;
             if (!reader.read_u32(cancel.queue) || !reader.read_u32(cancel.index)
@@ -636,11 +664,15 @@ core::Result<PlayerCommand> decode_command_body(const std::span<const std::uint8
     if (reader.remaining() != 0)
         return fail<PlayerCommand>(diagnostic_codes::malformed, "trailing command body bytes", {});
     auto command = std::move(replay.commands.front());
+    // A land reward cannot be rebound to a player or decoded as ordinary input by stripping CTRL.
+    if (setup.domain == BattleDomain::land && !command.debug && std::holds_alternative<CreditGrantPayload>(command.payload)
+        && (authenticated_player || command.origin != CommandOrigin::engine))
+        return fail<PlayerCommand>(diagnostic_codes::invalid_issuer, "land script rewards cannot be player input", {});
     if (authenticated_player) command.key.player_id = *authenticated_player;
     if (std::holds_alternative<GiftPayload>(command.payload) && !setup.controllers)
         return fail<PlayerCommand>(diagnostic_codes::invalid_command, "gift requires a controller policy", {});
     if (auto shape = detail::validate_command_shape(command, setup.players, "command body", {},
-            setup.domain == BattleDomain::land); !shape)
+            setup.domain == BattleDomain::land, setup.story.has_value(), setup.controllers.has_value()); !shape)
         return core::Result<PlayerCommand>::failure(shape.error());
     if (command.origin != CommandOrigin::ordinary || std::holds_alternative<GiftPayload>(command.payload) || command.debug) {
         if (auto valid = validate_command_provenance(command, setup); !valid)
@@ -653,7 +685,7 @@ core::Result<PlayerCommand> decode_command_body(const std::span<const std::uint8
 }
 core::Result<std::vector<std::uint8_t>> encode_command_body(const PlayerCommand& command, const TacticalSetup& setup) {
     if (auto shape = detail::validate_command_shape(command, setup.players, "command body", {},
-            setup.domain == BattleDomain::land); !shape)
+            setup.domain == BattleDomain::land, setup.story.has_value(), setup.controllers.has_value()); !shape)
         return core::Result<std::vector<std::uint8_t>>::failure(shape.error());
     if (auto provenance = validate_command_provenance(command, setup); !provenance)
         return core::Result<std::vector<std::uint8_t>>::failure(provenance.error());

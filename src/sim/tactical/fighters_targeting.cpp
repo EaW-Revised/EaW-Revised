@@ -100,7 +100,6 @@ core::Result<SquadronTargetCommit> commit_squadron_target(const CombatWorld& wor
     const auto destination = team.formation ? team.formation->attack_target : invalid_entity_id;
     auto tail = finish_squadron_target(world, unit, member, formation, destination, same_cell);
     if (!tail) return core::Result<SquadronTargetCommit>::failure(tail.error());
-    member = std::move(tail).value();
     return core::Result<SquadronTargetCommit>::success(result);
 }
 

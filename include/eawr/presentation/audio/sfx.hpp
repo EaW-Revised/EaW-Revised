@@ -501,7 +501,7 @@ struct MusicFade final {
 // Each event plays its files in order, from where it last stopped, looping.
 class MusicDirector final {
 public:
-    enum class Mode : std::uint8_t { none, ambient, battle, victory, defeat, superweapon };
+    enum class Mode : std::uint8_t { none, ambient, battle, victory, defeat, superweapon, script };
     struct Cue final {
         const MusicEvent* event{};
         std::string file;
@@ -523,6 +523,14 @@ public:
     // track ends and does not loop, the battle playlist continues it (a null `battle_event` goes straight to the
     // playlist). A null or file-less activation event leaves the music alone.
     std::optional<Cue> superweapon(const MusicEvent* activation, const MusicEvent* battle_event);
+    // OPC-21: a script's Play_Music starts `event` in the script mode, again even when it already plays. In that mode neither
+    // shots nor the quiet count pick the music; a result or a super weapon still does. An event without files changes nothing.
+    // A script track that does not loop leaves the music silent until a shot, a result or a resume.
+    std::optional<Cue> script(const MusicEvent* event);
+    // OPC-22: Stop_All_Music. No event plays and no mode holds, so the next shot starts battle music again.
+    void stop() noexcept;
+    // OPC-23: Resume_Mode_Based_Music takes the music back to the faction's ambient list, from any mode.
+    std::optional<Cue> resume(Random& random);
     [[nodiscard]] Mode mode() const noexcept { return mode_; }
 
 private:
@@ -536,6 +544,36 @@ private:
     std::map<const MusicEvent*, std::size_t> next_file_;
     const MusicEvent* superweapon_battle_{};
     bool superweapon_activation_{};
+};
+
+// --- Script audio calls -------------------------------------------------------------------------
+
+// One script audio call other than Play_SFX_Event (docs/behaviour/object-presentation-calls.md), read from the words the script
+// host stages.
+struct ScriptAudioCall final {
+    enum class Kind : std::uint8_t {
+        stop_sfx, play_music, stop_all_music, resume_music, stop_all_speech, master_volume_restore, weather_audio_pause,
+        allow_localized, allow_unit_response, allow_hud, allow_ambient, allow_enemy_sighted
+    };
+    Kind kind{};
+    std::string event;        // the sound or music event named
+    std::uint64_t object{};   // stop_sfx: the object's battle ID
+    double fade_seconds{};    // stop_sfx
+    bool flag{};              // the switches
+};
+
+// Nothing for a name this battle does not know or words that do not read.
+[[nodiscard]] std::optional<ScriptAudioCall> parse_script_audio_call(std::string_view name, std::span<const std::string> words);
+
+// OPC-24: the four voice-over and sound switches, all on when a battle starts. A switched-off class refuses new sounds only.
+struct ScriptSoundSwitches final {
+    bool localized{true};
+    bool unit_response{true};
+    bool hud{true};
+    bool ambient{true};
+    // True for a switch call (the enemy-sighted one is not kept here).
+    bool apply(const ScriptAudioCall& call) noexcept;
+    [[nodiscard]] bool allows(const SfxEvent& event) const noexcept;
 };
 
 } // namespace eawr::presentation::audio

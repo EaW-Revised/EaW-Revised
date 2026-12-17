@@ -207,6 +207,9 @@ inline constexpr float environment_sky_reach = environment_far_plane * 0.95F;
 // The factor (at least 1) that brings a sky of the given world radius out to environment_sky_reach; 1 for a radius that is
 // not positive and finite.
 [[nodiscard]] float sky_reach_factor(float world_radius) noexcept;
+// The factor the skies share: the first one with a positive, finite world radius sets it. A sky that draws nothing leaves it
+// unset, so it does not fix the factor at 1 for a smaller sky that follows.
+[[nodiscard]] std::optional<float> latch_sky_reach(std::optional<float> latched, float world_radius) noexcept;
 
 // Space_Mode supplies the pose and near plane; the environment needs its own
 // far plane to keep the camera-centred sky and distant backdrop in view.

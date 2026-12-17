@@ -477,7 +477,7 @@ core::Result<void> session_detail::Tick::commit_squadron_outcomes(std::vector<co
                 if (state.mode == SquadronMode::idle) state.escorted = invalid_entity_id;
             }
         }
-        kept.push_back(Squadron{container, std::move(outcome.members)});
+        kept.push_back(Squadron{container, std::move(outcome.members), squadron_inputs[index]->company}); // FL-23
     }
     // Containers without craft leave the session. They have no hull, so no event is
     // published; presentation sees them leave the snapshot.
@@ -792,7 +792,7 @@ core::Result<void> session_detail::Tick::hangars() {
                 const auto request = deploy_squad_requests_.find(hangars[index].first);
                 const bool deploying = request != deploy_squad_requests_.end();
                 decisions[index] = service_spawner(profile, hangars[index].second, impl_->setup.seed, frame,
-                    hangars[index].first, intact, arrivals.contains(hangars[index].first) || !unit.state.garrison_enabled || no_controller,
+                    hangars[index].first, intact, arrivals.contains(hangars[index].first) || staging_->departures.contains(hangars[index].first) || !unit.state.garrison_enabled || no_controller,
                     manual, deploying ? std::optional(request->second) : std::nullopt, unit.state.garrison_enabled);
                 if (!decisions[index] && (service_due || deploying) && profile.starbase
                     && (deploying || (!hangars[index].second.ready_to_deploy

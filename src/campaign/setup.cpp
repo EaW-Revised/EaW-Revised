@@ -185,8 +185,29 @@ core::Result<gc::EconomicType> prepare_economic_type(const units::GalacticEconom
     result.reductions = std::move(reductions);
     return core::Result<gc::EconomicType>::success(std::move(result));
 }
+static std::string census_key(std::string text) {
+    for (auto& c : text) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    return text;
+}
+core::Result<CensusIdentities> census_identities(const std::span<const FleetTypeBinding> bindings) {
+    CensusIdentities identities;
+    for (const auto& binding : bindings) {
+        if (!binding.id || !identities.emplace(census_key(binding.original_type), binding.id).second) {
+            core::Diagnostic d; d.code = std::string(gc::diagnostic_codes::invalid_setup); d.severity = core::Severity::error;
+            d.message = "census requires unique nonzero original-type bindings";
+            return core::Result<CensusIdentities>::failure(std::move(d));
+        }
+    }
+    return core::Result<CensusIdentities>::success(std::move(identities));
+}
 core::Result<gc::CensusType> prepare_census_type(const units::GalacticType& type, gc::TypeId id,
     std::span<const FleetTypeBinding> bindings, core::LoadNoteBuffer* notes) {
+    auto identities = census_identities(bindings);
+    if (!identities) return core::Result<gc::CensusType>::failure(identities.error());
+    return prepare_bound_census_type(type, id, identities.value(), notes);
+}
+core::Result<gc::CensusType> prepare_bound_census_type(const units::GalacticType& type, gc::TypeId id,
+    const CensusIdentities& identities, core::LoadNoteBuffer* notes) {
     // WGEP-69: the table resolves variant inheritance; GC ignores tactical overrides.
     const auto authored_population = sim::math::Fixed::from_integer(type.population_value.value_or(sim::math::Fixed{}).trunc_to_integer()).value();
     const auto population = sim::math::Fixed::from_raw(std::clamp(authored_population.raw(), std::int64_t{0}, std::int64_t{1} << 40));
@@ -211,10 +232,7 @@ core::Result<gc::CensusType> prepare_census_type(const units::GalacticType& type
     // WGP-191: resolved galactic type metric, without tactical team-size scaling.
     result.history = gc::HistoryType{type.ai_combat_power.value_or(sim::math::Fixed{}),
         behaves("FLEET") || behaves("SQUADRON"), behaves("TRANSPORT"), behaves("SQUADRON") || behaves("DUMMY_SPACE_FIGHTER_SQUADRON")};
-    const auto normalized = [](std::string text) {
-        for (auto& c : text) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-        return text;
-    };
+    const auto& normalized = census_key;
     // GHUD-S93: retain permission on every bound type, including transports and cargo.
     const auto sale = normalized(type.sellable);
     if (!sale.empty() && sale != "SELLABLE_DEFAULT" && sale != "SELLABLE_ALWAYS" && sale != "SELLABLE_NEVER") {
@@ -227,14 +245,6 @@ core::Result<gc::CensusType> prepare_census_type(const units::GalacticType& type
     result.superweapon = std::any_of(type.category_mask.begin(), type.category_mask.end(),
         [&](const auto& category) { return normalized(category) == "SUPER"; });
     result.authored_price = type.build_cost_credits.value_or(sim::math::Fixed{});
-    std::map<std::string, gc::TypeId> identities;
-    for (const auto& binding : bindings) {
-        if (!binding.id || !identities.emplace(normalized(binding.original_type), binding.id).second) {
-            core::Diagnostic d; d.code = std::string(gc::diagnostic_codes::invalid_setup); d.severity = core::Severity::error;
-            d.message = "census requires unique nonzero original-type bindings";
-            return core::Result<gc::CensusType>::failure(std::move(d));
-        }
-    }
     auto names = type.company_units;
     if (!type.company_transport.empty()) names.push_back(type.company_transport);
     names.insert(names.end(), type.squadron_units.begin(), type.squadron_units.end());
@@ -252,7 +262,7 @@ core::Result<gc::CensusType> prepare_census_type(const units::GalacticType& type
     result.company = std::find(type.behavior.begin(), type.behavior.end(), "DUMMY_GROUND_COMPANY") != type.behavior.end();
     if (result.company) {
         const auto at = identities.find(normalized(type.company_transport));
-        if (at == identities.end() || type.company_units.empty()) {
+        if (at == identities.end()) { // CGS-31: no members is still a company
             campaign_type_note(notes, "EAWR-LOAD-1012", type, "Company_Transport", type.company_transport,
                 "invalid company omitted from creation", "unknown", core::LoadCategory::unknown_degrade, core::LoadAction::skipped_object);
             result.company = false;
@@ -471,26 +481,29 @@ namespace {
 core::Result<void> plan_fiscal_setup(const data::galactic::GalacticData& data, const CampaignSetupOptions& options, const auto* campaign,
     auto& model, auto& fiscal_setup, core::LoadNoteBuffer& notes) {
     const auto* cap = data.constant("Credit_Cap_Per_Planet");
-    if (!cap || !cap->number) return invalid<void>("missing Credit_Cap_Per_Planet", campaign->file);
-    fiscal_setup = gc::FiscalSetup{*cap->number, *options.fiscal_players, {}};
+    // #10518: an omitted constant keeps the code default, here and below.
+    if (cap && !cap->number) return invalid<void>("non-numeric Credit_Cap_Per_Planet", campaign->file);
+    const auto credit_cap = cap ? *cap->number : sim::math::Fixed::from_raw(5000 * sim::math::Fixed::scale);
+    fiscal_setup = gc::FiscalSetup{credit_cap, *options.fiscal_players, {}};
     // WGEP-05: current, intact planet basic income. Destroyed/blocked state,
     // alignment, politics, trade and structure modifiers are separate seams.
     for (const auto& planet : model.value().planets) {
         const auto named = std::find_if(model.value().names.begin(), model.value().names.end(),
             [&](const auto& row) { return row.id == planet.id; });
         const auto* source = data.planet(named->name);
-        if (!source || !source->planet_credit_value)
-            return invalid<void>("missing Planet_Credit_Value for " + named->name, campaign->file);
-        fiscal_setup->planets.push_back({planet.id, *source->planet_credit_value});
+        if (!source) return invalid<void>("missing planet type " + named->name, campaign->file);
+        // WGEP-05: an omitted Planet_Credit_Value keeps the type's constructor default, 0.
+        fiscal_setup->planets.push_back({planet.id, source->planet_credit_value.value_or(sim::math::Fixed{})});
     }
     // Old/synthetic data without the new constant group keeps the legacy slice.
     const auto* maximum_bonus = data.constant("MaxCreditIncomeAlignmentBonus");
     const auto* maximum_penalty = data.constant("MaxCreditIncomeAlignmentPenalty");
     const auto* curve = data.constant("Political_Income_Curve");
     if (maximum_bonus || maximum_penalty || curve) {
-        if (!maximum_bonus || !maximum_bonus->number || !maximum_penalty || !maximum_penalty->number || !curve)
-            return invalid<void>("incomplete WGEP-07/63 income constants", campaign->file);
-        auto points = gc::parse_income_curve(curve->text, true);
+        // WGEP-07/63: each omitted constant keeps the code default on its own: zero maxima, a curve with no points.
+        if ((maximum_bonus && !maximum_bonus->number) || (maximum_penalty && !maximum_penalty->number))
+            return invalid<void>("non-numeric WGEP-07 alignment income constant", campaign->file);
+        auto points = gc::parse_income_curve(curve ? std::string_view{curve->text} : std::string_view{}, true);
         if (!points) return core::Result<void>::failure(points.error());
         if (std::adjacent_find(points.value().begin(), points.value().end(),
             [](const auto& a, const auto& b) { return a.x == b.x; }) != points.value().end()) {
@@ -499,8 +512,8 @@ core::Result<void> plan_fiscal_setup(const data::galactic::GalacticData& data, c
                 core::LoadCategory::unknown_degrade, core::LoadAction::accepted);
         }
         auto& rules = fiscal_setup->contributions.emplace();
-        rules.maximum_alignment_bonus = *maximum_bonus->number;
-        rules.maximum_alignment_penalty = *maximum_penalty->number;
+        if (maximum_bonus) rules.maximum_alignment_bonus = *maximum_bonus->number;
+        if (maximum_penalty) rules.maximum_alignment_penalty = *maximum_penalty->number;
         rules.political_curve = std::move(points.value());
         const auto alignment = [](std::string_view name) -> std::optional<gc::IncomeAlignment> {
             if (key(name) == "NEUTRAL") return gc::IncomeAlignment::neutral;
@@ -932,8 +945,8 @@ core::Result<CampaignSetupPlan> plan_campaign_setup(const data::galactic::Galact
     plan.galaxy_.rules.maximum_fleet_movement_distance = model.value().maximum_movement_distance;
     plan.first_free_ = model.value().next_id;
     const auto* fiscal = data.constant("Fiscal_Cycle_Time_In_Secs");
-    if (!fiscal || !fiscal->number) return invalid<CampaignSetupPlan>("missing Fiscal_Cycle_Time_In_Secs", campaign->file);
-    auto frames = gc::fiscal_cycle_frames(*fiscal->number);
+    if (fiscal && !fiscal->number) return invalid<CampaignSetupPlan>("non-numeric Fiscal_Cycle_Time_In_Secs", campaign->file);
+    auto frames = gc::fiscal_cycle_frames(fiscal ? *fiscal->number : sim::math::Fixed::from_raw(60 * sim::math::Fixed::scale));
     if (!frames) return core::Result<CampaignSetupPlan>::failure(frames.error());
     plan.galaxy_.rules.fiscal_cycle_frames = frames.value();
     plan.galaxy_.fleet_control.emplace();
@@ -998,9 +1011,9 @@ bool campaign_type_creatable(const units::GalacticTypeTable& types, const std::s
         if (!type) return false;
         if (!visiting.insert(key(current)).second) return true; // a cycle adds no unresolved member
         bool ok = true;
-        // A ground company with no authored transport or no members has nothing to create.
+        // A ground company needs its transport; CGS-31: it may list no members.
         if (std::find(type->behavior.begin(), type->behavior.end(), "DUMMY_GROUND_COMPANY") != type->behavior.end()
-            && (type->company_transport.empty() || type->company_units.empty())) ok = false;
+            && type->company_transport.empty()) ok = false;
         for (const auto* names : {&type->company_units, &type->squadron_units})
             for (const auto& member : *names) ok = ok && creatable(member);
         if (!type->company_transport.empty()) ok = ok && creatable(type->company_transport);
@@ -1263,11 +1276,18 @@ core::Result<CampaignRoot> CampaignRoot::create(CampaignSetupPlan plan, const Ca
     const auto object_budget = std::min(services.object_budget, gc::galactic_max_objects);
     std::uint64_t object_count = setup.planets.size() + setup.routes.size();
     bool placement_budget_full{};
-    const auto admit_initial_base = [&](std::string_view name) {
+    // The station chain is data: a starting base fits up to the planet's own maximum station level (never below the stock 5).
+    const auto base_level_fits = [&](gc::PlanetId planet, std::int64_t level) {
+        if (!placement_context) return level <= 5;
+        const auto row = std::find_if(placement_context->production.planets.begin(), placement_context->production.planets.end(),
+            [&](const auto& r) { return r.planet == planet; });
+        return row != placement_context->production.planets.end() && level <= std::max<std::int64_t>(row->maximum_space_level, 5); // stock floor, as the AI query
+    };
+    const auto admit_initial_base = [&](std::string_view name, gc::PlanetId planet) {
         if (!services.stock_starting_forces) return true;
         const auto* source = services.stock_starting_forces->types.find(name);
         if (!source || std::find(source->behavior.begin(), source->behavior.end(), "DUMMY_STAR_BASE") == source->behavior.end()
-            || (source->base_level && *source->base_level >= 1 && *source->base_level <= 5)) return true;
+            || (source->base_level && *source->base_level >= 1 && base_level_fits(planet, *source->base_level))) return true;
         campaign_type_note(&load_buffer, "EAWR-LOAD-1035", *source, "Base_Level",
             std::to_string(source->base_level.value_or(0)), "unsupported initial base placement omitted",
             "unknown", core::LoadCategory::unknown_degrade, core::LoadAction::skipped_placement);
@@ -1329,7 +1349,7 @@ core::Result<CampaignRoot> CampaignRoot::create(CampaignSetupPlan plan, const Ca
                     request.original_type, "later placement omitted after object budget exhausted", core::LoadAction::skipped_placement);
                 continue;
             }
-            if (!admit_initial_base(request.original_type)) continue;
+            if (!admit_initial_base(request.original_type, request.planet)) continue;
             if (placement_context && placement_context->omitted_templates.contains(request.type)) {
                 setup_load_note(load_buffer, "EAWR-LOAD-1034", request.original_type, "Starting_Forces",
                     "invalid composite template", "placement omitted", core::LoadAction::skipped_placement);
@@ -1342,6 +1362,17 @@ core::Result<CampaignRoot> CampaignRoot::create(CampaignSetupPlan plan, const Ca
             if (!placed) return core::Result<CampaignRoot>::failure(placed.error());
             auto frontier = placement_frontier(placed.value(), next, request, setup, plan);
             if (!frontier) return core::Result<CampaignRoot>::failure(frontier.error());
+            if (services.stock_starting_forces && placed.value().next_id == first_free) {
+                // CGS-09: name the record the original would log as an unknown type.
+                const auto* source = services.stock_starting_forces->types.find(request.original_type);
+                if (source && std::none_of(source->behavior.begin(), source->behavior.end(), [](const std::string_view name) {
+                        return name == "DUMMY_GROUND_BASE" || name == "DUMMY_STAR_BASE" || name == "DUMMY_GROUND_STRUCTURE"
+                            || name == "DUMMY_ORBITAL_STRUCTURE" || name == "DUMMY_GROUND_COMPANY"
+                            || name == "DUMMY_SPACE_FIGHTER_SQUADRON" || name == "DUMMY_STARSHIP"; }))
+                    campaign_type_note(&load_buffer, "EAWR-LOAD-1038", *source, "Behavior", "no creation class",
+                        "starting force not created", "unknown type, not created", core::LoadCategory::retail_accepts,
+                        core::LoadAction::skipped_placement);
+            }
             if (!admit_placement(request.type, placed.value(), next)) continue;
             next = frontier.value();
             setup.fleets.insert(setup.fleets.end(), placed.value().fleets.begin(), placed.value().fleets.end());
@@ -1426,7 +1457,7 @@ core::Result<CampaignRoot> CampaignRoot::create(CampaignSetupPlan plan, const Ca
     std::map<gc::PlayerId, std::set<gc::TypeId>> created_originals;
     for (const auto& hero : plan.multiplayer_heroes()) {
         if (placement_context && placement_context->omitted_templates.contains(hero.original_type_id)) continue;
-        if (!admit_initial_base(hero.original_type)) continue;
+        if (!admit_initial_base(hero.original_type, hero.home)) continue;
         const StartingForceRequest context{hero.home, hero.player, hero.original_type_id, hero.original_type, false, {}};
         if (services.home_has_production) {
             auto production = services.home_has_production(hero.home);

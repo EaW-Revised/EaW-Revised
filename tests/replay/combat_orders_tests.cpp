@@ -746,9 +746,10 @@ void test_orders_phase() {
 
 void test_orders_lost_target() {
     // WMV-13 (#719): the shooter (sensors 1500) attacks a bomber 1400 ahead that flies off to
-    // (6000, 0). Once its owner no longer sees the bomber, the shooter flies to where it last saw
-    // it, stops within 40 units of that point in the plane, holds no target and its order becomes a
-    // move; it does not follow the bomber further. 1, 2, 4 and 8 workers end on the same state.
+    // (6000, 0). Once its owner no longer sees the bomber, the shooter flies to its attack slot around
+    // where it last saw it (0.9 x 600 = 540 short of it), stops within 40 units of that slot in the
+    // plane, holds no target and its order becomes a move; it does not follow the bomber further. 1, 2,
+    // 4 and 8 workers end on the same state.
     const auto start = setup({unit(1, shooter_type, 1, at(0, 0)), unit(2, bomber_type, 2, at(1400, 0), true)});
     std::vector<std::string> finals;
     for (const std::size_t workers : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
@@ -779,8 +780,10 @@ void test_orders_lost_target() {
         const auto combat = value.combat_state(1);
         expect(combat && combat->attack_target == 0, "lost target: the shooter holds no target");
         if (last_seen) {
-            expect(planar(shooter.position, *last_seen) <= 40.0 + 1e-3,
-                "lost target: the shooter stops within 40 units of the last seen position");
+            const math::Vec3 slot{math::Fixed::from_raw(last_seen->x.raw() - units(540).raw()), last_seen->y, last_seen->z};
+            expect(planar(shooter.position, slot) <= 42.0,
+                "WMV-13: the shooter stops at its attack slot around the last seen position ("
+                    + std::to_string(planar(shooter.position, slot)) + " from it)");
             expect(planar(shooter.position, state_of(value, 2).position) > 1500.0, "lost target: it does not follow the bomber");
         }
         expect(value.motion_state(1) && value.motion_state(1)->kind == tactical::MotionKind::none, "lost target: the shooter stays put");
@@ -788,6 +791,125 @@ void test_orders_lost_target() {
     }
     expect(std::all_of(finals.begin(), finals.end(), [&](const std::string& hash) { return hash == finals[0]; }),
         "lost target: 1, 2, 4 and 8 workers end on the same state");
+}
+
+void test_orders_unseen_target() {
+    const eawr::sim::InlineExecutor executor;
+    const auto weapon_hit = [](const std::vector<Shot>& shots) {
+        return std::any_of(shots.begin(), shots.end(), [](const auto& shot) {
+            return shot.kind == tactical::CombatEventKind::weapon_fired && shot.shooter == 1 && shot.target == 2;
+        });
+    };
+    const auto dropped = [](const tactical::TacticalSession& value) {
+        const auto combat = value.combat_state(1);
+        const auto order = state_of(value, 1).order;
+        return combat && combat->attack_target == 0 && !combat->direct && order.kind == tactical::OrderKind::move && order.target == 0;
+    };
+
+    // OR-08: the bomber stands 900 ahead, inside the shooter's attack distance (1000) and outside its sight (800). The
+    // order is given up where the shooter stands, and so is every repeat of it.
+    for (const bool repeated : {false, true}) {
+        const std::string label = repeated ? " (repeated order)" : "";
+        auto hidden = orders_session(setup({unit(1, shooter_type, 1, at(0, 0)), unit(2, bomber_type, 2, at(900, 0), true)}), 1000, 800);
+        for (std::uint64_t tick = 0; tick < (repeated ? 500U : 1U); tick += 5)
+            expect(static_cast<bool>(hidden.submit({{tick, 1, tick}, {1}, tactical::AttackPayload{2}})), "unseen target: attack is queued");
+        static_cast<void>(run(hidden, 3));
+        expect(dropped(hidden), "OR-08: an attack on an unseen target in range is dropped at once" + label);
+        const auto shots = run(hidden, 600);
+        expect(dropped(hidden) && !weapon_hit(shots) && planar(state_of(hidden, 1).position, at(0, 0)) < 1.0,
+            "OR-08: the shooter stays where it was and holds no target" + label);
+    }
+
+    // OR-08: out of range (attack distance 600) the shooter flies to its slot, 540 short of the bomber. With sight 500 it
+    // never sees the bomber and gives up there; with sight 800 it sees it on the way, locks it and fires.
+    for (const bool sighted : {false, true}) {
+        auto far = orders_session(setup({unit(1, shooter_type, 1, at(0, 0)), unit(2, bomber_type, 2, at(2000, 0), true)}), 600,
+            sighted ? 800 : 500);
+        expect(static_cast<bool>(far.submit({{0, 1, 0}, {1}, tactical::AttackPayload{2}})), "unseen target: attack is queued");
+        const auto shots = run(far, 1500);
+        const auto gap = planar(state_of(far, 1).position, at(2000, 0));
+        expect(gap > 499.0 && gap < 581.0, "OR-08: the shooter flies to its slot (" + std::to_string(gap) + " from the bomber)");
+        if (sighted) {
+            const auto combat = far.combat_state(1);
+            expect(combat && combat->direct && combat->attack_target == 2 && weapon_hit(shots)
+                    && state_of(far, 1).order.kind == tactical::OrderKind::attack,
+                "OR-12: a target seen on the way is locked and fired at");
+        } else {
+            expect(dropped(far) && !weapon_hit(shots), "OR-08: an unseen target is given up at the slot");
+        }
+    }
+
+    // WMV-13: the shooter holds 900 from the bomber (attack distance 1000). The bomber flies (0, 400) in sight and in range,
+    // then a shorter sight hides it. The shooter's place moved with the bomber: it flies to its old offset, (0, 400), and
+    // not to the bomber's own position.
+    auto offset = orders_session(setup({unit(1, shooter_type, 1, at(0, 0)), unit(2, bomber_type, 2, at(900, 0), true)}), 1000, 990);
+    expect(static_cast<bool>(offset.submit({{0, 1, 0}, {1}, tactical::AttackPayload{2}})), "moved target: attack is queued");
+    expect(static_cast<bool>(offset.submit({{0, 2, 0}, {2}, tactical::MovePayload{at(900, 900)}})), "moved target: move is queued");
+    std::optional<math::Vec3> seen;
+    bool seen_before = false;
+    for (std::uint64_t tick = 0; tick < 2500 && !dropped(offset); ++tick) {
+        const auto stepped = offset.step(executor);
+        expect(static_cast<bool>(stepped), "moved target: step succeeds");
+        if (!stepped) break;
+        for (const auto& instance : stepped.value().snapshot->instances()) {
+            if (instance.entity_id != 2) continue;
+            if (seen_before) seen = state_of(offset, 2).position;
+            seen_before = (instance.visible_to & 1U) != 0U;
+        }
+    }
+    expect(dropped(offset) && seen.has_value(), "moved target: the order is given up once sight is lost");
+    if (seen) {
+        const auto place = state_of(offset, 1).position;
+        const math::Vec3 expected{math::Fixed::from_raw(seen->x.raw() - units(900).raw()), seen->y, seen->z};
+        expect(planar(expected, at(0, 0)) > 100.0, "moved target: the bomber moved in sight after the mapping");
+        expect(planar(place, expected) <= 42.0 && planar(place, *seen) > 800.0,
+            "WMV-13: the shooter stops at its own offset from the last seen position (" + std::to_string(planar(place, expected)) + " off)");
+    }
+}
+
+void test_orders_regained_target() {
+    // OR-08, OR-12: the bomber leaves the shooter's sight (1500) while the shooter is under way and comes back before it
+    // reaches its slot. The order stands, the approach resumes, and the shooter locks the bomber again inside its attack
+    // distance (600). A checkpoint taken while the bomber is hidden continues to the same state.
+    const auto start = [] { return setup({unit(1, shooter_type, 1, at(0, 0)), unit(2, bomber_type, 2, at(1450, 0), true)}); };
+    const eawr::sim::InlineExecutor executor;
+    auto value = orders_session(start(), 600, 1500);
+    expect(static_cast<bool>(value.submit({{0, 1, 0}, {1}, tactical::AttackPayload{2}})), "regained target: attack is queued");
+    expect(static_cast<bool>(value.submit({{0, 2, 0}, {2}, tactical::MovePayload{at(4000, 0)}})), "regained target: move is queued");
+    std::optional<std::uint64_t> lost;
+    std::optional<tactical::TacticalSession> restored;
+    for (std::uint64_t tick = 0; tick < 4000; ++tick) {
+        const auto stepped = value.step(executor);
+        expect(static_cast<bool>(stepped), "regained target: step succeeds");
+        if (!stepped) break;
+        if (restored) {
+            const auto continued = restored->step(executor);
+            expect(static_cast<bool>(continued), "regained target: the restored session steps");
+            if (!continued) break;
+        }
+        if (!lost && tick > 1 && value.combat_state(1)->attack_target == 0) {
+            lost = tick;
+            expect(state_of(value, 1).order.kind == tactical::OrderKind::attack, "OR-08: losing sight drops the lock, not the order");
+            const auto saved = value.save_checkpoint_state();
+            expect(static_cast<bool>(saved), "WMV-13: a checkpoint saves while the target is hidden");
+            if (saved) {
+                restored.emplace(orders_session(start(), 600, 1500));
+                expect(restored->load_checkpoint_state(saved.value()).has_value()
+                        && restored->canonical_state_bytes() == value.canonical_state_bytes(),
+                    "WMV-13: the checkpoint restores the last seen position and the offset");
+            }
+            const tactical::PlayerCommand back{{tick + 1, 2, 1}, {2}, tactical::MovePayload{at(2600, 0)}};
+            expect(static_cast<bool>(value.submit(back)), "regained target: the return is queued");
+            if (restored) expect(static_cast<bool>(restored->submit(back)), "regained target: the restored return is queued");
+        }
+    }
+    const auto combat = value.combat_state(1);
+    const auto distance = planar(state_of(value, 1).position, state_of(value, 2).position);
+    expect(lost.has_value(), "regained target: the shooter loses sight of the bomber and its lock");
+    expect(combat && combat->direct && combat->attack_target == 2 && distance > 400.0 && distance <= 601.0
+            && state_of(value, 1).order.kind == tactical::OrderKind::attack,
+        "OR-12: the shooter closes in and locks the target again (distance " + std::to_string(distance) + ")");
+    expect(restored && restored->state_sha256() == value.state_sha256(), "WMV-13: the restored session ends on the same state");
 }
 
 void test_orders_workers_and_replay() {

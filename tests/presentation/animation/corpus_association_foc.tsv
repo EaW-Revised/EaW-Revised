@@ -2,7 +2,7 @@ eawr.animation-association-foc	1
 view	foc	expansion:corruption/Data	base:GameData/Data
 rule	retail-model-anim-type-table
 row	1	binding	data/art/models/cis_snail_tank_ftk_die_00.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
-row	2	binding	data/art/models/eb_commandcenter_idle_00.ala	binding_failed	data/art/models/eb_commandcenter.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
+row	2	binding	data/art/models/eb_commandcenter_idle_00.ala	binding_failed	data/art/models/eb_commandcenter.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
 row	3	binding	data/art/models/ei_armytrooper_heavy_attack_00.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
 row	4	binding	data/art/models/ei_armytrooper_heavy_attackflinchb_00.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
 row	5	binding	data/art/models/ei_armytrooper_heavy_attackflinchf_00.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
@@ -64,21 +64,21 @@ row	60	binding	data/art/models/ei_armytrooper_heavy_walkmove_01.ala	not_in_foc	-
 row	61	binding	data/art/models/ei_darktroop_three_armed_00.ala	never_loaded	-	the name is not <base>_<TYPE>_NN.ala for any retail type
 row	62	binding	data/art/models/ei_darktroop_three_flying_00.ala	never_loaded	-	the name is not <base>_<TYPE>_NN.ala for any retail type
 row	63	binding	data/art/models/ei_darktroop_three_jetpack_00.ala	never_loaded	-	the name is not <base>_<TYPE>_NN.ala for any retail type
-row	64	binding	data/art/models/ei_darktroop_three_walk_00.ala	binding_failed	data/art/models/ei_darktroop_three.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
-row	65	binding	data/art/models/ei_darktrooper_one_attackflinchb_00.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
-row	66	binding	data/art/models/ei_darktrooper_one_attackflinchf_00.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
-row	67	binding	data/art/models/ei_darktrooper_one_attackflinchf_01.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
-row	68	binding	data/art/models/ei_darktrooper_one_attackflinchl_00.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
-row	69	binding	data/art/models/ei_darktrooper_one_attackflinchl_01.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
-row	70	binding	data/art/models/ei_darktrooper_one_attackflinchr_00.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
-row	71	binding	data/art/models/ei_darktrooper_one_attackflinchr_01.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
-row	72	binding	data/art/models/ei_darktrooper_one_flinchb_00.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
-row	73	binding	data/art/models/ei_darktrooper_one_flinchf_00.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
-row	74	binding	data/art/models/ei_darktrooper_one_flinchf_01.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
-row	75	binding	data/art/models/ei_darktrooper_one_flinchl_00.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
-row	76	binding	data/art/models/ei_darktrooper_one_flinchl_01.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
-row	77	binding	data/art/models/ei_darktrooper_one_flinchr_00.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
-row	78	binding	data/art/models/ei_darktrooper_one_flinchr_01.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
+row	64	binding	data/art/models/ei_darktroop_three_walk_00.ala	binding_failed	data/art/models/ei_darktroop_three.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
+row	65	binding	data/art/models/ei_darktrooper_one_attackflinchb_00.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
+row	66	binding	data/art/models/ei_darktrooper_one_attackflinchf_00.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
+row	67	binding	data/art/models/ei_darktrooper_one_attackflinchf_01.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
+row	68	binding	data/art/models/ei_darktrooper_one_attackflinchl_00.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
+row	69	binding	data/art/models/ei_darktrooper_one_attackflinchl_01.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
+row	70	binding	data/art/models/ei_darktrooper_one_attackflinchr_00.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
+row	71	binding	data/art/models/ei_darktrooper_one_attackflinchr_01.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
+row	72	binding	data/art/models/ei_darktrooper_one_flinchb_00.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
+row	73	binding	data/art/models/ei_darktrooper_one_flinchf_00.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
+row	74	binding	data/art/models/ei_darktrooper_one_flinchf_01.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
+row	75	binding	data/art/models/ei_darktrooper_one_flinchl_00.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
+row	76	binding	data/art/models/ei_darktrooper_one_flinchl_01.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
+row	77	binding	data/art/models/ei_darktrooper_one_flinchr_00.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
+row	78	binding	data/art/models/ei_darktrooper_one_flinchr_01.ala	binding_failed	data/art/models/ei_darktrooper_one.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
 row	79	binding	data/art/models/ei_shocktrooper_attachflinchf_01.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
 row	80	binding	data/art/models/ei_shocktrooper_attack_00.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
 row	81	binding	data/art/models/ei_shocktrooper_attack_01.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
@@ -247,12 +247,12 @@ row	243	binding	data/art/models/neutral_republic_secutor_idle_00.ala	not_in_foc	
 row	244	binding	data/art/models/ni_ewok_bomb_transiotion_01.ala	never_loaded	-	the name is not <base>_<TYPE>_NN.ala for any retail type
 row	245	binding	data/art/models/ni_ewok_bomb_transition_00.ala	never_loaded	-	the name is not <base>_<TYPE>_NN.ala for any retail type
 row	246	binding	data/art/models/ni_mandalorian_fly_00.ala	never_loaded	-	the name is not <base>_<TYPE>_NN.ala for any retail type
-row	247	binding	data/art/models/ni_mustafarian_crouchmove_00.ala	binding_failed	data/art/models/ni_mustafarian.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
-row	248	binding	data/art/models/ni_mustafarian_fl_die_00.ala	binding_failed	data/art/models/ni_mustafarian.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
-row	249	binding	data/art/models/ni_mustafarian_fw_die_00.ala	binding_failed	data/art/models/ni_mustafarian.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
-row	250	binding	data/art/models/ni_mustafarian_talk_01.ala	binding_failed	data/art/models/ni_mustafarian.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
+row	247	binding	data/art/models/ni_mustafarian_crouchmove_00.ala	binding_failed	data/art/models/ni_mustafarian.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
+row	248	binding	data/art/models/ni_mustafarian_fl_die_00.ala	binding_failed	data/art/models/ni_mustafarian.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
+row	249	binding	data/art/models/ni_mustafarian_fw_die_00.ala	binding_failed	data/art/models/ni_mustafarian.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
+row	250	binding	data/art/models/ni_mustafarian_talk_01.ala	binding_failed	data/art/models/ni_mustafarian.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
 row	251	binding	data/art/models/ni_pirateplex_attachflinchf_01.ala	never_loaded	-	the name is not <base>_<TYPE>_NN.ala for any retail type
-row	252	binding	data/art/models/p_kraytdestoyer_detonate_idle_00.ala	binding_failed	data/art/models/p_kraytdestoyer_detonate.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
+row	252	binding	data/art/models/p_kraytdestoyer_detonate_idle_00.ala	binding_failed	data/art/models/p_kraytdestoyer_detonate.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
 row	253	binding	data/art/models/p_kraytdestoyer_detonate_test_00.ala	never_loaded	-	the name is not <base>_<TYPE>_NN.ala for any retail type
 row	254	binding	data/art/models/p_kraytdestoyer_presuperblast__idle_00.ala	never_loaded	-	no FoC model or anim override name is the base of this <base>_<TYPE>_NN name
 row	255	binding	data/art/models/p_kraytdestoyer_presuperblast_idle_00.ala	bound	data/art/models/p_kraytdestoyer_presuperblast.alo	model_stem IDLE index 0
@@ -264,7 +264,7 @@ row	260	model_parse	data/art/models/pe_x_wing_land_cinematic_02.ala	not_in_foc	-
 row	261	model_parse	data/art/models/pe_x_wing_land_cinematic_03.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
 row	262	model_parse	data/art/models/pe_x_wing_land_deploy_00.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
 row	263	model_parse	data/art/models/pe_x_wing_land_undeploy_00.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
-row	264	binding	data/art/models/rb_commandcenter_idle_00.ala	binding_failed	data/art/models/rb_commandcenter.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
+row	264	binding	data/art/models/rb_commandcenter_idle_00.ala	binding_failed	data/art/models/rb_commandcenter.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
 row	265	binding	data/art/models/rb_vehicleturret_attack_00.ala	bound	data/art/models/rb_vehicleturret.alo	model_stem ATTACK index 0
 row	266	binding	data/art/models/rep_at_te_move_endfour_00.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
 row	267	binding	data/art/models/rep_at_te_move_endone_00.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
@@ -299,8 +299,8 @@ row	295	binding	data/art/models/ri_skywalker_fb_release.ala	never_loaded	-	the n
 row	296	binding	data/art/models/rv_aac_hovertank_attack_00.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
 row	297	binding	data/art/models/rv_aac_hovertank_idle_00.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
 row	298	binding	data/art/models/rv_aac_hovertank_move_00.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
-row	299	binding	data/art/models/rv_mdu_rflc_pad_build_00.ala	binding_failed	data/art/models/rv_mdu_rflc.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
-row	300	binding	data/art/models/rv_mdu_rflc_pad_sell_00.ala	binding_failed	data/art/models/rv_mdu_rflc.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
+row	299	binding	data/art/models/rv_mdu_rflc_pad_build_00.ala	binding_failed	data/art/models/rv_mdu_rflc.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
+row	300	binding	data/art/models/rv_mdu_rflc_pad_sell_00.ala	binding_failed	data/art/models/rv_mdu_rflc.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
 row	301	binding	data/art/models/rv_mfalcon_takeoff_00.ala	bound	data/art/models/rv_mfalcon.alo	model_stem TAKEOFF index 0
 row	302	binding	data/art/models/rv_nebulonb_d_death_00.ala	never_loaded	-	the name is not <base>_<TYPE>_NN.ala for any retail type
 row	303	binding	data/art/models/rv_t1b_attack_00.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
@@ -318,7 +318,7 @@ row	314	binding	data/art/models/rv_t3b_v2_desert_die_01.ala	not_in_foc	-	Remake 
 row	315	binding	data/art/models/rv_t3b_v2_die_01.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
 row	316	binding	data/art/models/rv_t3b_v2_green_die_01.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
 row	317	binding	data/art/models/rv_t4btank_attack_00.ala	bound	data/art/models/rv_t4btank.alo	model_stem ATTACK index 0
-row	318	binding	data/art/models/ub_droidworks_open_00.ala	binding_failed	data/art/models/ub_droidworks.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
+row	318	binding	data/art/models/ub_droidworks_open_00.ala	binding_failed	data/art/models/ub_droidworks.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
 row	319	binding	data/art/models/ub_turretmst50_idle00.ala	never_loaded	-	the name is not <base>_<TYPE>_NN.ala for any retail type
 row	320	binding	data/art/models/ub_turretptl05_idle00.ala	never_loaded	-	the name is not <base>_<TYPE>_NN.ala for any retail type
 row	321	binding	data/art/models/ui_ig88_bombtoss_00.ala	bound	data/art/models/ui_ig88.alo	model_stem BOMBTOSS index 0
@@ -334,13 +334,13 @@ row	330	binding	data/art/models/ui_ig88_demolition_00.ala	bound	data/art/models/
 row	331	binding	data/art/models/ui_ig88_fly_00.ala	never_loaded	-	the name is not <base>_<TYPE>_NN.ala for any retail type
 row	332	binding	data/art/models/ui_ig88_land_00.ala	bound	data/art/models/ui_ig88.alo	model_stem LAND index 0
 row	333	binding	data/art/models/ui_ig88_transition_00.ala	never_loaded	-	the name is not <base>_<TYPE>_NN.ala for any retail type
-row	334	binding	data/art/models/ui_tyber_in_jail_deploy_00.ala	binding_failed	data/art/models/ui_tyber_in_jail.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
+row	334	binding	data/art/models/ui_tyber_in_jail_deploy_00.ala	binding_failed	data/art/models/ui_tyber_in_jail.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
 row	335	binding	data/art/models/ui_tyber_in_jail_smashbot.ala	never_loaded	-	the name is not <base>_<TYPE>_NN.ala for any retail type
 row	336	binding	data/art/models/underworld_black_sun_privateer_die_00.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
 row	337	model_match	data/art/models/underworld_hutt_privateer_die_00.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
 row	338	binding	data/art/models/uv_f9tztransport_drclosing_00.ala	never_loaded	-	the name is not <base>_<TYPE>_NN.ala for any retail type
 row	339	binding	data/art/models/uv_f9tztransport_dropening_00.ala	never_loaded	-	the name is not <base>_<TYPE>_NN.ala for any retail type
-row	340	binding	data/art/models/uv_f9tztransport_idle_00.ala	binding_failed	data/art/models/uv_f9tztransport.alo	EAWR-ANIMATION-0002 animation track does not map exactly to model bone name/index
+row	340	binding	data/art/models/uv_f9tztransport_idle_00.ala	binding_failed	data/art/models/uv_f9tztransport.alo	EAWR-ANIMATION-0002 animation does not fit the skeleton: a clip needs one bone more than it has tracks
 row	341	binding	data/art/models/uv_mdu_sensor_sell_00.ala	never_loaded	-	the name is not <base>_<TYPE>_NN.ala for any retail type
 row	342	binding	data/art/models/vv_miid_roik_db_deploy_00.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
 row	343	binding	data/art/models/vv_miid_roik_db_undeploy_00.ala	not_in_foc	-	Remake mod file: absent from the FoC view (FoC-only target)
@@ -361,4 +361,4 @@ total	binding_failed	27
 total	bound	20
 total	never_loaded	53
 total	not_in_foc	256
-receipt	sha256	4f6a9d8da56738ca73c7a3e72d145667e6e739e7fb86206331185ac222df48b7
+receipt	sha256	b2dbfc6d343f75020ae7d2a3e550182be00e5666efb7a5f8fc99cdc728436124

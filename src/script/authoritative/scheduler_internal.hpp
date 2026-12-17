@@ -71,6 +71,7 @@ struct PresentationUndo {
 
 struct Staging {
     std::vector<ScriptCommand> commands;
+    std::vector<std::size_t> command_extensions;                    // the command each BindingContext::extend_command added to, in order
     std::vector<ScriptCommand> presentation;
     std::vector<PresentationSlot> presentation_slots;               // parallel to `presentation`
     std::unordered_map<std::string, std::size_t> presentation_keys; // key -> index of the staged request (lookup only, never iterated)
@@ -86,6 +87,7 @@ struct Staging {
 // Host-side state a failed script call must not leave behind.
 struct Mark {
     std::size_t commands{};
+    std::size_t command_extensions{};
     std::size_t presentation{};
     std::size_t presentation_undo{};
     std::size_t posts{};
@@ -174,8 +176,8 @@ struct Instance {
     std::vector<ImmediateAction> immediate_log;
 
     // #9731 serial continuation; never saved or hashed. `serial_enabled` is assigned on every instance at the start of every
-    // service() that carries the option and cleared when that service ends on any path: it is false everywhere else (service_turn,
-    // the immediate-effect chains, a service without the option). It is the first test of the eligibility check, so an instance that
+    // service() or service_turn() that carries the option and cleared when that call ends on any path: it is false everywhere else
+    // (the immediate-effect chains, a service without the option). It is the first test of the eligibility check, so an instance that
     // never enables it pays one bool load per binding call. `serial_candidate` is the body's hand-over to the wrapper and is
     // published into `serial` only after the call survived `finish`; `serial` set means the instance's partitioned service stopped.
     bool serial_enabled{};
@@ -212,6 +214,8 @@ struct Shared {
     std::vector<std::string> preludes;
     // Handle kind -> method name -> binding index.
     std::map<std::uint32_t, std::map<std::string, int, std::less<>>> methods;
+    // The host's mapping of a handle to the one it gives Lua (set_handle_canonicalizer); empty keeps every handle.
+    std::function<Handle(const Handle&)> canonical_handle;
 };
 
 // The instance running on the calling thread (set with the sandbox scope).

@@ -144,7 +144,8 @@ def ted_bytes() -> bytes:
 def write_fixture_root(root: pathlib.Path, *, idle: bool = False,
                        idle_hidden_frames=IDLE_HIDDEN_FRAMES, effect_start_delay=None,
                        effect_texture=None, mesh_effect: bool = False,
-                       host_mesh: bool = True, mixed_effect: bool = False) -> pathlib.Path:
+                       host_mesh: bool = True, mixed_effect: bool = False,
+                       leave_particles: bool = True) -> pathlib.Path:
     data = root / "GameData" / "Data"
     scene_fixture.write_effect_presence(data, ["BatchMeshGloss.fx"])
     maps, models, textures, xml = (data / "Art" / "Maps", data / "Art" / "Models",
@@ -159,7 +160,8 @@ def write_fixture_root(root: pathlib.Path, *, idle: bool = False,
     if effect_texture is not None:
         options["texture"] = effect_texture
     effect = (mixed_mesh_effect() if mixed_effect else effect_fixture.build_proxy_effect() if mesh_effect else
-              map_effect_fixture.particle_bytes("eawr-attached-spark", (1.0, 0.7, 0.2), **options))
+              map_effect_fixture.particle_bytes("eawr-attached-spark", (1.0, 0.7, 0.2),
+                                                leave_particles=leave_particles, **options))
     if idle:
         (models / IDLE_CLIP_NAME).write_bytes(idle_clip(idle_hidden_frames))
     for name, _, _ in PROXIES:

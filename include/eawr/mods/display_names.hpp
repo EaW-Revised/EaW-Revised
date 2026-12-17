@@ -1,7 +1,7 @@
 #pragma once
 // Display names for installed mods on the Load Game screens (#8999). Game side only: the game never reads the launcher's
 // known-chains.json; the launcher may pass the names it resolved at launch as a small UTF-8 file
-// (--eawr-mod-names-file <path>): {"version":1,"names":{"workshop:<id>":"Name",...}}. Order: modinfo name > launcher-resolved name > folder name > (caller falls back to the id).
+// (--eawr-mod-names-file <path>): {"version":1,"names":{"workshop:<id>":"Name",...}}. Order: modinfo name > launcher-resolved name > mod manager Workshop cache title > folder name > (caller falls back to the id).
 // The launcher caches no Workshop titles on disk today, so there is no step for them.
 #include "eawr/mods/steam/library_folders.hpp"
 #include "eawr/mods/steam/paths.hpp"
@@ -56,6 +56,30 @@ inline constexpr std::size_t max_launcher_names_bytes = 64 * 1024; // a larger a
 [[nodiscard]] inline std::map<std::string, std::string> read_launcher_mod_names_file(const std::string& path_utf8) {
     const auto text = steam::read_text_file(steam::path_from_utf8(path_utf8), max_launcher_names_bytes);
     return text ? parse_launcher_mod_names(*text) : std::map<std::string, std::string>{};
+}
+
+// The mod manager's Workshop details cache (user data of the "EAWR Mods" app: mods/workshop-cache.json): {"<id>":{"title":"..",...},...}.
+// It holds the title of every Workshop mod the manager has listed, mounted or not, so it names the mods a save used that the
+// launcher's per-launch names file (mounted mods only) does not carry (#10337). Keys become "workshop:<id>".
+inline constexpr std::size_t max_workshop_cache_bytes = 16 * 1024 * 1024;
+[[nodiscard]] inline std::map<std::string, std::string> parse_workshop_cache_titles(std::string_view json) {
+    std::map<std::string, std::string> names;
+    if (json.size() > max_workshop_cache_bytes) return names;
+    const auto document = steam::parse_json(json);
+    if (!document || document->kind != steam::JsonValue::Kind::object) return names;
+    for (std::size_t i = 0; i < document->keys.size(); ++i) {
+        const auto& key = document->keys[i];
+        const auto& value = document->values[i];
+        if (key.empty() || key.find_first_not_of("0123456789") != std::string::npos || value.kind != steam::JsonValue::Kind::object) continue;
+        const auto* title = value.member("title");
+        if (!title || title->kind != steam::JsonValue::Kind::string) continue;
+        if (auto name = clean_display_name(title->string); !name.empty()) names.emplace("workshop:" + key, std::move(name));
+    }
+    return names;
+}
+[[nodiscard]] inline std::map<std::string, std::string> read_workshop_cache_file(const std::string& path_utf8) {
+    const auto text = steam::read_text_file(steam::path_from_utf8(path_utf8), max_workshop_cache_bytes);
+    return text ? parse_workshop_cache_titles(*text) : std::map<std::string, std::string>{};
 }
 
 // One mod's name by the fixed order; empty when nothing but the id is known.

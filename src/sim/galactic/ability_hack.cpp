@@ -102,6 +102,7 @@ core::Result<void> GalacticSession::Impl::force_planet_owner(const PlanetId plan
         invalidate_observer_projection();
         --owned_planet_counts[planet.owner];
         ++owned_planet_counts[new_owner];
+        rebind_income_sources(planet_id, planet.owner, new_owner);
         planet.owner = new_owner; dirty[static_cast<std::size_t>(StateSection::planets)] = true;
         invalidate_income_inputs();
         relocate_actor(planet_id, new_owner, planet_id, 0);

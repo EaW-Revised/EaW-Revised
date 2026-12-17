@@ -166,10 +166,10 @@ derive one universal order from the section order here.
   wherever the revealer stands: authored M2 value 0.2, code default 0.5.
   `DesiredSpaceFOWCellSize` is 100 in stock data; normal range's minimum is 10
   (visibility owns its rounding). Overlaps are a boolean union, not multiplied
-  reductions. This describes the shared kernel, not proof that normal skirmish
-  setup activates it: runtime controls show full sensor range through asteroid
-  fields and ion nebulas (visibility V-22, V22-R1..R5). The remake separates skirmish policy from
-  campaign entry; campaign activation remains visibility G-V10. Dynamic rebuilds
+  reductions. Normal skirmish setup does not keep the grid: runtime controls show full
+  sensor range through asteroid fields and ion nebulas (visibility V-22,
+  V22-R1..R5). Battles launched from the campaign keep it (visibility V-22,
+  G-V10). Dynamic rebuilds
   after movement/destruction are U-03.
 
 ### Asteroid damage: every logical frame on affected units
@@ -539,7 +539,7 @@ claim that our land trigger is implemented.
 | WHZ-06 | `src/sim/tactical/pathfind_search_internal.hpp` and `src/sim/tactical/pathfind_sliced.cpp`, configuration/`next_try` match default all-filter moves; custom destination filters are not exposed | same for normal moves | custom filters belong to orders/AI |
 | WHZ-07 | pathfinder `linear_expansion_cost`, `next_try` already implement penalties and filtered hazard bits | same | prerequisite G-2 |
 | WHZ-08 | `src/sim/tactical/fighters_motion.cpp`, `avoid` (WSQ-35) | same interface | prerequisite G-1/G-2 for new map solids |
-| WHZ-09 | Shared dense-cell kernel implemented; activation follows visibility V-22, with campaign entry preserved pending G-V10 | conditional | G-8 | Dense-cell kernel and geometry implemented; normal skirmish activation corrected by visibility V-22 runtime controls. Campaign activation remains G-V10. | M | visibility V-22 / G-V10 |
+| WHZ-09 | Shared dense-cell kernel implemented; activation follows visibility V-22: on in campaign battles, off in skirmish | conditional | G-8 | Dense-cell kernel and geometry implemented; normal skirmish activation corrected by visibility V-22 runtime controls. Campaign activation: debug build and retail battle (visibility V-22). | M | visibility V-22 / G-V10 |
 | WHZ-10 | no per-type asteroid service/layer gates | missing | G-3 |
 | WHZ-11 | no asteroid point-query or scalar gates | missing | G-3 |
 | WHZ-12 | no per-field probability/damage loop | missing | G-3 |

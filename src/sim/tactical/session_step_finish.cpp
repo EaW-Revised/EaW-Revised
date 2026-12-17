@@ -405,7 +405,8 @@ core::Result<void> session_detail::Tick::finalize() {
         held_reveals.push_back({id, arrival.exit});
     }
     auto field = SensorField::build(impl_->setup.players, positions, impl_->sensors, disabled_revealers,
-        bonuses_->command_ledger ? bonuses_->command_ledger->reveal_multipliers : impl_->command_ledger.reveal_multipliers);
+        bonuses_->command_ledger ? bonuses_->command_ledger->reveal_multipliers : impl_->command_ledger.reveal_multipliers,
+        fighters_.value().squadrons.value());
     if (!field) {
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::worker_failure,
             "tick " + std::to_string(tick) + ": " + field.error().message));
@@ -617,8 +618,11 @@ core::Result<void> session_detail::Tick::finalize_fog(const std::vector<UnitStat
             for(std::size_t i=0;i<impl_->setup.players.size();++i) if(current[i]!=impl_->last_fog_multipliers[i]) forced[forced_count++]=impl_->setup.players[i].player_id;
             finalized_->fog_multipliers=current;
         }
+        // V-04: a circle reveals for its owner's allies as the story stance stands now (TL-24).
+        std::vector<Player> scratch;
+        const auto teams = current_players(scratch);
         const auto advanced = fog->advance(tick, true, revealers, executor, flashes,
-            std::span<const PlayerId>(forced.data(),forced_count));
+            std::span<const PlayerId>(forced.data(),forced_count), teams);
         if (!advanced) {
             return core::Result<void>::failure(advanced.error());
         }
@@ -657,7 +661,7 @@ core::Result<void> session_detail::Tick::finalize_visibility(const std::vector<U
             instances[index].visible_to = impl_->visible_to(sensing, cells, positions[index].owner, positions[index].position,
                 positions[index].type_id, positions[index].rotation);
             instances[index].reveal_range = std::binary_search(disabled_revealers.begin(), disabled_revealers.end(), positions[index].entity_id)
-                ? std::nullopt : sensing.reveal_range(positions[index].type_id, positions[index].owner);
+                ? std::nullopt : sensing.reveal_range(positions[index].type_id, positions[index].owner, positions[index].entity_id);
         }
         const auto spun = partition_range(partition, spins.size());
         for (auto index = spun.begin; index < spun.end; ++index) {
@@ -886,6 +890,8 @@ core::Result<void> session_detail::Tick::commit() {
         impl_->construction_stage.commit(impl_->construction);
     }
     impl_->arrivals = std::move(arrivals);
+    impl_->departures = std::move(staging_->departures);
+    if (staging_->pending_creations) impl_->pending_creations = std::move(*staging_->pending_creations);
     impl_->shares = std::move(shares);
     impl_->earners = std::move(earners);
     impl_->fog = std::move(fog);
@@ -918,6 +924,17 @@ core::Result<void> session_detail::Tick::commit() {
         impl_->executed.push_back(std::move(iterator->second));
     }
     impl_->pending.erase(impl_->pending.begin(), due_end);
+    if (impl_->paused_frame_tick_open) {
+        // #10201: the call-ins that ran in this tick's paused frame were recorded ahead of the tick's own commands; the record
+        // keeps strict (tick, player, sequence) order. The debug tally re-reads the whole record.
+        impl_->paused_frame_tick_open = false;
+        const auto first = std::lower_bound(impl_->executed.begin(), impl_->executed.end(), tick,
+            [](const PlayerCommand& command, const std::uint64_t value) { return command.key.tick < value; });
+        std::stable_sort(first, impl_->executed.end(),
+            [](const PlayerCommand& a, const PlayerCommand& b) { return a.key < b.key; });
+        impl_->debug_scanned = 0;
+        impl_->debug_use = {};
+    }
     commit_object_turn();
     ++impl_->completed_tick;
     controller_committed_ = true;
@@ -997,8 +1014,11 @@ core::Result<TacticalTick> session_detail::Tick::finish() {
         deaths.reserve(loss_killers_.size() + despawned_.size());
         for (const auto& [id, entry] : loss_killers_) deaths.emplace_back(id, entry.second);
         // #8670: a script despawn is not a death; the campaign return reads the marker, never a final-blow owner. TL-22: a unit
-        // that hyperspaced away keeping its galactic link carries its own marker, as it survives the battle.
-        for (const auto id : despawned_) deaths.emplace_back(id, departed_.contains(id) ? departed_marker : despawned_marker);
+        // that hyperspaced away carries the marker of its galactic link, kept or cut.
+        for (const auto id : despawned_) {
+            const auto departure = departed_.find(id);
+            deaths.emplace_back(id, departure == departed_.end() ? despawned_marker : departure->second ? departed_marker : unlinked_marker);
+        }
     }
     return core::Result<TacticalTick>::success(TacticalTick{
         impl_->completed_tick,

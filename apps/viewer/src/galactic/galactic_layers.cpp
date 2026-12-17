@@ -5,6 +5,7 @@
 
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/presentation/lighting/lighting.hpp"
+#include "eawr/vfs/vfs.hpp"
 
 #include <godot_cpp/classes/canvas_layer.hpp>
 #include <godot_cpp/classes/color_rect.hpp>
@@ -137,6 +138,21 @@ void fragment() {
         }
         previous = &layer;
         GodotRenderer& target = index == 0 ? *renderer : *layer.renderer;
+        if (filesystem) {
+            // Let the renderer retire verified file-backed uploads before the
+            // checkpoint is restored. Keep generated mip chains intact.
+            target.set_model_loader([files = filesystem](const assets::Source& source) -> std::optional<assets::Model> {
+                auto model = assets::load_model(*files, source.logical_path);
+                if (!model) return std::nullopt;
+                return std::move(model).value();
+            });
+            target.set_texture_loader([files = filesystem](const assets::Source& source) -> std::optional<assets::Texture> {
+                if (source.authored_levels != 0) return std::nullopt;
+                auto texture = assets::load_texture(*files, source.logical_path);
+                if (!texture) return std::nullopt;
+                return std::move(texture).value();
+            });
+        }
         if (content && content->light_angles) {
             GodotRenderer::LightingState state;
             state.sph = lighting::source_to_render(lighting::sph_light_all(content->lighting)).rgb;

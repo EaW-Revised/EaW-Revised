@@ -5,8 +5,10 @@
 #include "eawr/campaign/control.hpp"
 #include "eawr/campaign/galactic_world_immediate_host.hpp"
 #include "eawr/campaign/galactic_story_scripts.hpp"
+#include "eawr/campaign/story_rewards_live.hpp"
 #include "eawr/campaign/auto_resolve_outcome.hpp"
 #include "eawr/campaign/game_session.hpp"
+#include "../../src/campaign/battle_return_internal.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/script/numeric/q24_boundary.hpp"
@@ -1657,6 +1659,88 @@ void retreat_yard_death_still_scored() {
         if (reference.empty()) reference = {hash}; else expect(reference == std::vector<std::string>{hash}, "the retreat clear with a fallen yard is equal on 1/2/4/8 workers");
     }
 }
+// #10023 / WGM-58: the retreating owner of a standing starbase takes it and the planet's space special structures, at any
+// station level, through its fleet at the planet; with no live fleet (only the station, or a fleet lost in the battle) the
+// yards stay and the base follows what the battle returned. An attacker's retreat, a return with no retreat and a defender who does not own the base keep them. The
+// return is built as both tactical return sites build it, applied to a saved and reloaded galaxy and to the original.
+void retreat_living_station() {
+    using eawr::testing::result_diagnostic::take;
+    namespace campaign = eawr::campaign;
+    enum class Case { defender, attacker, no_retreat, allied_base, station_only, fleet_lost };
+    for (const auto which : {Case::defender, Case::attacker, Case::no_retreat, Case::allied_base, Case::station_only, Case::fleet_lost}) {
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto s = setup(); s.planets[1].owner = 2;
+            const gc::PlayerId holder = which == Case::allied_base ? 3 : 2;
+            s.control->planets[1].ground_base = {2, 1}; s.control->planets[1].starbase = {holder, 3};
+            s.player_economy.emplace(); s.fiscal.emplace(); s.fiscal->credit_cap_per_planet = f(1000);
+            for (const auto& player : s.players) {
+                s.player_economy->players.push_back({player.player_id, f(100), f(1000), 0, 5});
+                s.fiscal->players.push_back({player.player_id, true, f(1)});
+            }
+            for (const auto& planet : s.planets) s.fiscal->planets.push_back({planet.id, f(1)});
+            enable_production(s);
+            s.production->planets[1].objects = {{40, 3, 2, f(20), gc::ProductionDomain::ground, gc::ProductionKind::structure},
+                {41, 3, 2, f(30), gc::ProductionDomain::space, gc::ProductionKind::structure},
+                {42, 3, 2, f(30), gc::ProductionDomain::space, gc::ProductionKind::structure}};
+            s.census = gc::PopulationCensus{{{1, f(1), 0}, {2, {}, 0}, {3, f(1), 0}},
+                {{1, 100, false, {}}, {2, 100, false, {}}, {3, 100, false, {}}},
+                {{20, 1, 1, 1, 10, false, false}, {21, 2, 1, 1, 10, false, false}, {22, 1, 2, 3, 11, false, false},
+                 {40, 3, 2, 2, 2, false, false}, {41, 3, 2, 2, 2, false, false}, {42, 3, 2, 2, 2, false, false}}};
+            const auto add_fleet = [&](const gc::FleetId id, const gc::PlayerId owner, const eawr::sim::EntityId member) {
+                s.fleets.push_back({id, owner, 2, {{member, 1}}});
+                auto& objects = s.census->objects;
+                const auto at = std::find_if(objects.begin(), objects.end(), [&](const auto& row) { return row.id > member; });
+                objects.insert(at, {member, 1, owner, 2, id, false, false});
+            };
+            if (which != Case::station_only) add_fleet(12, 2, 23);
+            if (which == Case::attacker) add_fleet(13, 1, 24);
+            qualify_census_roles(*s.census);
+            auto world = take(gc::GalacticSession::create(s));
+            auto reloaded = take(gc::GalacticSession::create(s));
+            take(reloaded.load_checkpoint_state(take(world.save_checkpoint_state())));
+
+            campaign::ConflictRecord conflict; conflict.id = 5; conflict.planet = 2; conflict.invader = 1; conflict.defender = 2;
+            conflict.layer = campaign::BattleLayer::space; conflict.station_owner = holder;
+            campaign::BattleResult result; result.conflict = conflict.id; result.winner = 1;
+            if (which == Case::attacker) { result.winner = 2; result.retreat_player = 1; }
+            else if (which != Case::no_retreat) result.retreat_player = 2;
+            // The retreat destroys the station of a side with no fleet (WR-52), so that battle returns level 0.
+            const bool fleetless = which == Case::station_only || which == Case::fleet_lost;
+            const std::vector<eawr::sim::EntityId> lost = which == Case::fleet_lost ? std::vector<eawr::sim::EntityId>{23}
+                : std::vector<eawr::sim::EntityId>{};
+            const bool fleet = campaign::holds_live_fleet(*world.snapshot(), conflict.planet, result.retreat_player, lost, {});
+            expect(fleet == (which == Case::defender || which == Case::attacker || which == Case::allied_base),
+                "only a surviving fleet of the retreating player at the planet counts");
+            const auto returned = campaign::build_control_battle_return(
+                conflict, result, campaign::resolve_conflict_parties(nullptr, {.admitted = &conflict}), fleetless ? 0 : 3, fleet);
+            const bool leaves = which == Case::defender;
+            const bool base_gone = leaves || fleetless;
+            std::vector<std::string> hashes;
+            for (auto* game : {&world, &reloaded}) {
+                expect(bool(game->apply_control_battle(returned)), "the retreat return applies");
+                const auto& presence = game->snapshot()->control()->planets[1];
+                expect(presence.starbase.level == (base_gone ? 0U : 3U), base_gone
+                    ? "the retreating owner's starbase is removed" : "a base whose owner does not leave stays");
+                expect(presence.ground_base.level == 1, "a space retreat leaves the ground base");
+                std::size_t yards{}, ground{};
+                for (const auto& object : game->snapshot()->production()->planets[1].objects) {
+                    if (object.domain == gc::ProductionDomain::space) ++yards;
+                    else ++ground;
+                }
+                expect(yards == (leaves ? 0U : 2U) && ground == 1, "only the leaving base takes the space special structures");
+                hashes.push_back(take(game->step(executor)).state_hash.get());
+                auto again = take(gc::GalacticSession::create(s));
+                take(again.load_checkpoint_state(take(game->save_checkpoint_state())));
+                expect(take(again.step(executor)).state_hash.get() == take(game->step(executor)).state_hash.get(),
+                    "a save after the retreat return continues equal");
+            }
+            expect(hashes[0] == hashes[1], "a galaxy saved and reloaded before the return ends equal");
+            if (reference.empty()) reference = hashes; else expect(reference == hashes, "the retreat return is equal on 1/2/4/8 workers");
+        }
+    }
+}
 // WGM-70 / GFS-07: political categories follow the real production roster on
 // the next admitted control service, including after restoring saved work.
 void live_special_lifecycle() {
@@ -2072,6 +2156,87 @@ void native_capture_notices() {
             "restored shared sink receives the next new conquest and count exactly once");
         const std::vector<std::string> hashes{tick.state_hash.get(), next.state_hash.get(), future.state_hash.get()};
         if (reference.empty()) reference = hashes; else expect(hashes == reference, "notice publication preserves 1/2/4/8 worker hashes");
+    }
+}
+// WST-42 ENABLE_INVASION: while the story disables invasion of a planet, a human's own landing order there is refused unless
+// the planet is that player's; an AI's order and the invasion a reward or a script orders aren't. The flag is saved.
+void story_disabled_invasion() {
+    using Reason = gc::GalacticRejectReason;
+    struct Case { const char* name; gc::PlayerId owner; bool disabled, ai, units, lands; };
+    const Case cases[] = {
+        {"a fleet, invasion disabled", 3, true, false, false, false},
+        {"one unit, invasion disabled", 3, true, false, true, false},
+        {"a fleet, invasion enabled", 3, false, false, false, true},
+        {"one unit, invasion enabled", 3, false, false, true, true},
+        {"a fleet on the player's own planet", 1, true, false, false, true},
+        {"one unit on the player's own planet", 1, true, false, true, true},
+        {"the AI's fleet, invasion disabled", 3, true, true, false, true},
+    };
+    for (const auto& item : cases) {
+        const std::string label = std::string("ENABLE_INVASION, ") + item.name + ": ";
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            auto s = setup();
+            s.fleets[0].orbit = 2; s.fleets[0].members = {{21, 2}, {31, 2}};
+            if (item.ai) { s.fleets[0].orbit = 1; s.fleets[1].orbit = 2; s.fleets[1].members = {{22, 2}}; }
+            s.planets[1].owner = item.owner; s.control->planets[1].ground_base = {};
+            if (item.owner == 1) s.control->planets[1].ground_base = {1, 1}; // the first tick gives a planet to the owner of its base
+            gc::ObserverSetup o; o.human_observers = {1}; o.solo_reference_human = 1; o.reveal_delay_seconds = f(1); o.automatic_reveal_range = f(1);
+            o.players = {{1, false, false, 0, 0, {}}, {2, false, false, 0, 0, {}}, {3, false, false, 0, 0, {}}};
+            for (const auto& p : s.planets) {
+                o.planets.push_back({p.id, p.owner, p.owner, 0, 0, 0, 0, false, false, false, false, {}});
+                o.planets.back().current_owner = o.planets.back().current_controller = p.owner;
+            }
+            o.types = {{1, false, false, false}, {2, false, false, false}, {3, false, false, false}};
+            for (const auto& player : s.players) for (const auto& p : s.planets) o.records.push_back({player.player_id, p.id, false, 0, 0, 0, {}});
+            s.observer = std::move(o);
+            eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto world = gc::GalacticSession::create(s).value();
+            const auto access = [&] { return world.snapshot()->planet_access()->planets[1]; };
+            const auto generation = world.snapshot()->planet_access()->generation;
+            const auto before = world.state_sha256();
+            if (item.disabled) {
+                expect(world.set_planet_invasion(2, false).value() && !world.set_planet_invasion(2, false).value() && access().invasion_disabled
+                    && world.state_sha256() != before, label + "the flag is set once and is part of the state");
+                expect(world.set_planet_access(2, true, true).value() && access().invasion_disabled && world.set_planet_access(2, false, {}).value()
+                    && access().invasion_disabled, label + "the planet's access restriction and the flag do not touch each other");
+            }
+            expect(!world.set_planet_invasion(99, false), label + "an unknown planet is refused");
+            if (!item.disabled) expect(world.snapshot()->planet_access()->generation == generation, label + "nothing changes");
+            const gc::SeatId sender{item.ai ? 2U : 1U};
+            const gc::FleetId fleet = item.ai ? 11 : 10;
+            if (item.disabled && !item.ai && !item.units && item.owner == 3) {
+                auto requested = gc::GalacticSession::create(s).value();
+                (void)requested.set_planet_invasion(2, false).value();
+                requested.enable_native_invasions(true); requested.enable_conflict_requests(true);
+                const std::array<eawr::sim::EntityId, 1> transport{21};
+                const auto queued = requested.queue_story_invasion(1, 2, transport);
+                expect(queued && queued.value(), label + "the invasion a reward or a script orders joins the queue"
+                    + (queued ? std::string{} : ": " + queued.error().message));
+            }
+            if (item.units) world.submit({{0, sender, 1}, gc::LandUnits{2, {21}}}).value();
+            else world.submit({{0, sender, 1}, gc::LandFleet{fleet, 2}}).value();
+            const auto tick = world.step(executor).value();
+            const bool refused = std::any_of(tick.snapshot->events().begin(), tick.snapshot->events().end(), [&](const auto& event) {
+                return event.kind == gc::GalacticEventKind::command_rejected && event.producer == sender && event.reason == Reason::movement_blocked;
+            });
+            const auto landed = tick.snapshot->control()->planets[1].landed.size();
+            expect(refused != item.lands && landed == (!item.lands ? 0U : item.units || item.ai ? 1U : 2U),
+                label + (item.lands ? "the forces land" : "the order is refused and the forces stay in orbit"));
+            std::vector<std::string> hashes{world.state_sha256(), world.step(executor).value().state_hash.get()};
+            if (reference.empty()) reference = hashes; else expect(reference == hashes, label + "equal on 1/2/4/8 workers");
+            if (!item.disabled || workers != 1) continue;
+            auto game = eawr::campaign::GameSession::create(s).value();
+            auto saved_access = *game.galaxy().snapshot()->planet_access(); saved_access.planets[1].invasion_disabled = true;
+            std::vector<std::uint8_t> encoded; gc::detail::encode_planet_access(encoded, saved_access);
+            game.restore_planet_access(encoded).value();
+            const auto identities = cp::game_identities(s);
+            auto restored = cp::load_game_checkpoint(cp::save_game_checkpoint(game, identities).value(), identities, {}, executor).value();
+            expect(*restored.session.galaxy().snapshot()->planet_access() == saved_access
+                && restored.session.state_sha256() == game.state_sha256(), label + "a save keeps the flag");
+            encoded.back() = 2;
+            expect(!gc::detail::decode_planet_access(encoded), label + "a flag other than 0 and 1 is refused");
+        }
     }
 }
 // #2918: LandFleet arrivals reach the observer's live landed_transports exactly like placement commits.
@@ -2986,6 +3151,77 @@ Create_Thread('main')
         "a same-batch creation and despawn replay in order");
 }
 
+// SSU-06 (#8793): the story's Find_First_Object sees what its own step has spawned and no longer what it has despawned, as a mod's
+// popup spawns a unit and looks it up in the same step.
+void world_script_first_object_sees_own_spawn() {
+    namespace auth = eawr::script::authoritative;
+    namespace campaign = eawr::campaign;
+    const auto take = [](auto result) {
+        if (!result) throw std::runtime_error(result.error().message);
+        return std::move(result).value();
+    };
+    const auto require = [](auto result) { if (!result) throw std::runtime_error(result.error().message); };
+    const eawr::sim::InlineExecutor executor;
+    auto world = take(gc::GalacticSession::create(native_force_fixture()));
+    campaign::GalacticWorldImmediateRules rules;
+    rules.placement = [](const auto&, const auto& view, auto first) {
+        gc::GalacticSession::NativeForcePlacement result; result.next_id = first + 1;
+        result.special_control = view.presence.special_control;
+        result.structures.push_back({first, 1, 1, {}, gc::ProductionDomain::ground, gc::ProductionKind::structure});
+        gc::CensusObject actor; actor.id = first; actor.original_type = actor.current_type = 1;
+        actor.owner = 1; actor.planet = actor.container = 2; actor.combat_role = gc::ActorCombatRole::ordinary;
+        result.originals.push_back(actor);
+        return eawr::core::Result<gc::GalacticSession::NativeForcePlacement>::success(std::move(result));
+    };
+    campaign::add_galactic_despawn_rule(rules);
+    campaign::GalacticStoryPlayers players;
+    players.types = {{"Spawned", 1}, {"Standing", 2}};
+    campaign::add_galactic_story_find_all_rule(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(
+        take(campaign::make_galactic_object_query_catalog(eawr::units::UnitTables{}, players.types))));
+    auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
+    auth::SessionConfig config; config.galactic_clock = true;
+    auth::ModuleManifest modules;
+    require(modules.add("Find.lua", R"LUA(
+function main()
+    local standing = Find_First_Object('Standing')
+    if not standing then error('no world object') end
+    local before = Find_First_Object('Spawned')
+    local count = table.getn(All('Spawned'))
+    local made = Spawn()
+    if made == before then error('not a new object') end
+    if Find_First_Object('spawned') ~= made then error('own spawn not found') end
+    local listed = All('Spawned')
+    if table.getn(listed) ~= count + 1 or listed[1] ~= made then error('own spawn not listed first') end
+    if Find_First_Object('Standing') ~= standing then error('world object lost') end
+    Remove(made)
+    if Find_First_Object('Spawned') ~= before then error('despawned object found') end
+end
+Create_Thread('main')
+)LUA"));
+    auto scripts = take(auth::ScriptScheduler::create(config, std::move(modules)));
+    require(auth::register_galactic_first_object(scripts, {{"Spawned", 1}, {"Standing", 2}}, {},
+        [&world] { return world.snapshot(); }));
+    require(scripts.register_binding("Spawn", [](auth::BindingContext& context, const auth::ValueList&) {
+        auto made = context.apply_immediate("galactic.spawn_unit", {auth::Value{auth::Handle{eawr::script::foc::handle_player, 1}},
+            auth::Value{auth::Handle{eawr::script::foc::handle_game_object, 2}},
+            auth::Value{auth::Handle{eawr::script::foc::handle_type, 1}}});
+        if (!made) return made;
+        return eawr::core::Result<auth::ValueList>::success({std::get<std::vector<auth::Value>>(made.value().front().data).front()});
+    }));
+    require(scripts.register_binding("All", [](auth::BindingContext& context, const auth::ValueList& arguments) {
+        return context.query_immediate("galactic.object_find_all", arguments);
+    }));
+    require(scripts.register_binding("Remove", [](auth::BindingContext& context, const auth::ValueList& arguments) {
+        return context.apply_immediate("galactic.object_despawn", arguments);
+    }));
+    require(scripts.set_immediate_effect_host(host, 1));
+    require(scripts.create_instance(7, "Find.lua"));
+    auth::ServiceOptions options; options.time_tick = 1;
+    const auto report = take(scripts.service(executor, options));
+    expect(report.diagnostics.empty(), "a step's own spawn is found at once"
+        + (report.diagnostics.empty() ? std::string{} : ": " + report.diagnostics.front().message));
+}
+
 // #9050: a Lua binding error raised in a galactic object script names the script and the line of the failing call (the owner's
 // log said only "Find_All_Objects_Of_Type: invalid filter 1"). Log text only: the failure itself and its rollback are unchanged.
 void world_script_error_names_script_and_line() {
@@ -3482,6 +3718,397 @@ void world_script_force_failure_is_atomic() {
 // ordinary error for the calling script, and the session carries on. A batch whose entries no longer fit when it is
 // published (the room changed after the actions were admitted) is refused before the first step, so it leaves no half
 // publication and does not mark the session failed.
+// WST-57: a story script's fleet Move_To and Invade through the story batch's verbs. Planets 1, 2 and 3 lie in a row (1 and 3 are
+// not neighbours); player 1's fleet 10 waits at 1, and player 2's fleet 11 at 3, where player 1 has a potential conflict.
+void world_script_fleet_move_contract() {
+    namespace auth = eawr::script::authoritative;
+    namespace campaign = eawr::campaign;
+    const auto take = [](auto result) {
+        if (!result) throw std::runtime_error(result.error().message);
+        return std::move(result).value();
+    };
+    const auto require = [](auto result) { if (!result) throw std::runtime_error(result.error().message); };
+    const auto object = [](std::uint64_t id) { return auth::Value{auth::Handle{eawr::script::foc::handle_game_object, id}}; };
+    const auto fixture = [] {
+        auto config = native_force_fixture();
+        config.fleets[0].orbit = 1;
+        for (auto& actor : config.census->objects) if (actor.container == 10) actor.planet = 1;
+        for (auto& record : config.observer->records) if (record.player == 1) record.discovered = true;
+        for (auto& row : config.movement->access) if (row.player == 1 && row.planet == 3) row.potential_conflict = true;
+        return config;
+    };
+    const auto fleet = [](const gc::GalacticSession& world, gc::FleetId id) -> std::optional<gc::Fleet> {
+        for (const auto& row : world.snapshot()->fleets()) if (row.id == id) return row;
+        return std::nullopt;
+    };
+    const auto conflict_at = [](const gc::GalacticSession& world, gc::FleetId id, gc::PlanetId planet) {
+        const auto events = world.snapshot()->events();
+        return std::any_of(events.begin(), events.end(), [&](const auto& event) {
+            return event.kind == gc::GalacticEventKind::movement_conflict && event.subject == id && event.value == planet;
+        });
+    };
+    bool pending{};
+    std::vector<std::pair<gc::PlanetId, std::vector<eawr::sim::EntityId>>> invasions;
+    const auto make_host = [&](gc::GalacticSession& world) {
+        campaign::GalacticWorldImmediateRules rules;
+        rules.credit_multipliers.emplace(1, f(1));
+        campaign::add_galactic_despawn_rule(rules);
+        campaign::add_galactic_fleet_move_rules(rules, [&pending] { return pending; },
+            [&invasions](gc::GalacticSession&, gc::PlanetId planet, std::span<const eawr::sim::EntityId> transports) {
+                invasions.push_back({planet, {transports.begin(), transports.end()}});
+                return eawr::core::Result<bool>::success(true);
+            });
+        return campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
+    };
+    // One story service: the verb on a fresh batch, published when it answers.
+    const auto call = [&](auto& host, std::string_view verb, const auth::ValueList& args) {
+        auto batch = take(host->capture());
+        auto answer = batch->apply(verb, args);
+        if (answer) require(host->publish(std::move(batch)));
+        return answer;
+    };
+    const auto finished = [](const auth::ValueList& values) {
+        const auto* flag = values.empty() ? nullptr : std::get_if<bool>(&values.front().data);
+        return flag && *flag;
+    };
+    const auto warning = [](const auth::ValueList& values) {
+        const auto* text = values.size() == 4 ? std::get_if<std::string>(&values[1].data) : nullptr;
+        return text ? *text : std::string();
+    };
+    const auto faults = [](const auto& answer, std::string_view text) {
+        return !answer && answer.error().message.find(text) != std::string::npos;
+    };
+
+    {   // The debug build's argument faults; a dead object answers nothing.
+        auto world = take(gc::GalacticSession::create(fixture()));
+        auto host = make_host(world);
+        expect(faults(call(host, "galactic.story_move", {object(10)}), "Move_To -- invalid number of parameters.  Expected 1, got 0.")
+            && faults(call(host, "galactic.story_move", {object(10), object(3), object(2)}), "Expected 1, got 2.")
+            && faults(call(host, "galactic.story_move", {object(10), object(20)}), "Move_To -- invalid type for parameter 1.  Expected planet.")
+            && faults(call(host, "galactic.story_move", {object(20), object(3)}), "Move_To -- this function is only valid on fleets.")
+            && faults(call(host, "galactic.story_invade", {object(20)}), "Invade -- this function is only valid on fleets."),
+            "WST-57 Move_To and Invade fault like the debug build on a bad argument count, a non-planet or a non-fleet");
+        const auto before = world.canonical_state_bytes();
+        expect(take(call(host, "galactic.story_move", {object(999), object(3)})).empty()
+            && take(call(host, "galactic.story_invade", {object(999)})).empty() && world.canonical_state_bytes() == before,
+            "WST-57 a dead object's Move_To and Invade answer nothing and order nothing");
+        // Already at the destination: finished at set-up, no order.
+        const auto here = take(call(host, "galactic.story_move", {object(10), object(1)}));
+        const auto* handle = here.size() == 1 ? std::get_if<auth::Handle>(&here[0].data) : nullptr;
+        expect(handle && handle->kind == campaign::handle_story_movement && handle->id == 10 && handle->aux == 0
+            && finished(take(call(host, "galactic.story_move_poll", {here[0]}))) && world.canonical_state_bytes() == before,
+            "WST-57 a fleet at its destination answers a finished block and moves nowhere");
+        // WST-133: an AI target stands for its planet; one that names no planet is refused like any non-planet.
+        const auto aim = [](std::uint64_t id) { return auth::Value{auth::Handle{campaign::handle_story_ai_target, id}}; };
+        {
+            auto aimed_world = take(gc::GalacticSession::create(fixture()));
+            auto aimed_host = make_host(aimed_world);
+            const auto aimed = take(call(aimed_host, "galactic.story_move", {object(10), aim(3)}));
+            const auto* aimed_block = aimed.size() == 1 ? std::get_if<auth::Handle>(&aimed[0].data) : nullptr;
+            const auto leaving = fleet(aimed_world, 10);
+            expect(aimed_block && aimed_block->kind == campaign::handle_story_movement && aimed_block->aux == 3
+                && leaving && leaving->motion.transit && leaving->motion.transit->path == std::vector<gc::PlanetId>{1, 2},
+                "WST-131 Move_To takes an AI target and orders the same first hop as for its planet");
+            expect(faults(call(aimed_host, "galactic.story_move", {object(10), aim(20)}), "Move_To -- invalid type for parameter 1.  Expected planet."),
+                "WST-131 an AI target that names no planet is a bad destination");
+        }
+        // No path: planet 3 undiscovered by the human mover.
+        auto hidden = fixture();
+        for (auto& record : hidden.observer->records) if (record.player == 1 && record.planet == 3) record.discovered = false;
+        auto unseen = take(gc::GalacticSession::create(hidden));
+        auto unseen_host = make_host(unseen);
+        const auto lost = take(call(unseen_host, "galactic.story_move", {object(10), object(3)}));
+        const auto* from = lost.size() == 4 ? std::get_if<auth::Handle>(&lost[2].data) : nullptr;
+        const auto* to = lost.size() == 4 ? std::get_if<auth::Handle>(&lost[3].data) : nullptr;
+        expect(warning(lost) == "no_path" && from && from->id == 1 && to && to->id == 3 && std::get<auth::Handle>(lost[0].data).aux == 0
+            && !fleet(unseen, 10)->motion.transit,
+            "WST-57 no path to the destination finishes the block at set-up with the debug build's warning and orders nothing");
+    }
+
+    {   // A fleet spawned earlier in the same step departs: its squadron's fighters are known to the hop's departure.
+        using Placement = gc::GalacticSession::NativeForcePlacement;
+        auto config = fixture();
+        for (auto& row : config.movement->types) if (row.type == 3) row.squadron = true;
+        auto world = take(gc::GalacticSession::create(config));
+        const eawr::sim::InlineExecutor executor;
+        campaign::GalacticWorldImmediateRules rules;
+        rules.credit_multipliers.emplace(1, f(1));
+        rules.placement = [](const auto&, const auto& view, auto first) {
+            Placement result; result.next_id = first + 3; result.special_control = view.presence.special_control;
+            result.fleets.push_back({first, 1, 1, {{first + 1, 3}}});
+            result.contents.push_back({first + 1, {{first + 2, 1}}});
+            for (unsigned i = 0; i < 3; ++i) {
+                gc::CensusObject actor; actor.id = first + i; actor.original_type = actor.current_type = i == 1 ? 3 : 1;
+                actor.owner = 1; actor.planet = 1; actor.container = i == 0 ? 1 : first + i - 1;
+                actor.combat_role = gc::ActorCombatRole::ordinary;
+                result.originals.push_back(actor);
+            }
+            return eawr::core::Result<Placement>::success(std::move(result));
+        };
+        campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), executor);
+        campaign::add_galactic_fleet_move_rules(rules, [] { return false; });
+        auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
+        const auto first = world.next_entity_id();
+        auto batch = take(host->capture());
+        take(batch->apply("galactic.spawn_unit", {auth::Value{auth::Handle{eawr::script::foc::handle_player, 1}}, object(1),
+            auth::Value{auth::Handle{eawr::script::foc::handle_type, 3}}}));
+        // GA-06: the batch knows where the new fleet, its member and an older object are; a dead object is nowhere.
+        const auto place = [&](std::uint64_t id) -> std::int64_t {
+            const auto answer = take(batch->query("galactic.story_object_planet", {object(id)}));
+            const auto* where = answer.size() == 2 ? std::get_if<auth::Handle>(&answer[1].data) : nullptr;
+            return answer.empty() ? -1 : where ? static_cast<std::int64_t>(where->id) : 0;
+        };
+        expect(place(first) == 1 && place(first + 1) == 1 && place(first + 2) == 1 && place(20) == 1 && place(999) == -1,
+            "GA-06 the story batch answers the planet of an object spawned earlier in the same step");
+        const auto moved = take(batch->apply("galactic.story_move", {object(first), object(3)}));
+        expect(place(first) == 0, "GA-06 a fleet that left in the same step is at no planet");
+        const auto* handle = moved.size() == 1 ? std::get_if<auth::Handle>(&moved[0].data) : nullptr;
+        require(host->publish(std::move(batch)));
+        const auto at = fleet(world, first);
+        expect(handle && handle->aux == 3 && at && at->motion.transit && at->motion.transit->path == std::vector<gc::PlanetId>{1, 2},
+            "WST-131 a fleet spawned earlier in the same step, a squadron in it, departs on its first hop");
+    }
+
+    std::vector<std::uint8_t> reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        pending = false;
+        auto world = take(gc::GalacticSession::create(fixture()));
+        auto host = make_host(world);
+        const auto moved = take(call(host, "galactic.story_move", {object(10), object(3)}));
+        const auto* handle = moved.size() == 1 ? std::get_if<auth::Handle>(&moved[0].data) : nullptr;
+        expect(handle && handle->kind == campaign::handle_story_movement && handle->id == 10 && handle->aux == 3,
+            "WST-57 Move_To answers a block naming the fleet and its destination, without a warning");
+        const auto block = moved.at(0);
+        auto at = fleet(world, 10);
+        expect(at && at->motion.transit && at->motion.transit->path == std::vector<gc::PlanetId>{1, 2},
+            "WST-57 Move_To orders the first hop only, to the neighbour on the path");
+        expect(world.native_effects().size() == 1 && world.native_effects().back().kind == gc::NativeEffectKind::fleet,
+            "WST-57 the hop is journaled as one ordinary fleet entry");
+        // Polls while the hop flies hold the block and order nothing.
+        unsigned ticks{};
+        while (fleet(world, 10)->motion.transit && ticks < 2000) {
+            expect(!finished(take(call(host, "galactic.story_move_poll", {block}))), "WST-57 the block holds while its hop flies");
+            require(world.step(executor)); ++ticks;
+        }
+        at = fleet(world, 10);
+        expect(at && at->orbit == 2 && !at->motion.transit && world.native_effects().size() == 1,
+            "WST-57 the fleet arrives at the first hop and nothing else was ordered on the way");
+        // A battle pending anywhere holds the block at the hop; a save taken then resumes the hops.
+        pending = true;
+        expect(!finished(take(call(host, "galactic.story_move_poll", {block}))) && !fleet(world, 10)->motion.transit,
+            "WST-57 a pending battle holds the block: the next hop waits");
+        require(world.step(executor));
+        expect(!finished(take(call(host, "galactic.story_move_poll", {block}))) && !fleet(world, 10)->motion.transit,
+            "WST-57 the block keeps holding while the battle is pending");
+        const auto saved = take(world.save_checkpoint_state());
+        auto restored = take(gc::GalacticSession::from_replay(world.record()));
+        require(restored.load_checkpoint_state(saved));
+        auto restored_host = make_host(restored);
+        pending = false;
+        const auto run_out = [&](gc::GalacticSession& owner, auto& owner_host) {
+            std::vector<std::vector<gc::PlanetId>> legs;
+            bool arrived_in_conflict{};
+            for (unsigned tick = 0; tick < 2000; ++tick) {
+                const auto answer = take(call(owner_host, "galactic.story_move_poll", {block}));
+                if (finished(answer)) break;
+                if (const auto now = fleet(owner, 10); now && now->motion.transit && (legs.empty() || legs.back() != now->motion.transit->path))
+                    legs.push_back(now->motion.transit->path);
+                require(owner.step(executor));
+                arrived_in_conflict = arrived_in_conflict || conflict_at(owner, 10, 3);
+            }
+            return std::pair{legs, arrived_in_conflict};
+        };
+        const auto [legs, arrived_in_conflict] = run_out(world, host);
+        expect(legs == std::vector<std::vector<gc::PlanetId>>{{2, 3}} && fleet(world, 10)->orbit == 3,
+            "WST-57 the battle over, the block orders the next hop and reaches the destination");
+        expect(arrived_in_conflict, "WST-57 arriving at the destination with an enemy in orbit starts the space conflict");
+        expect(!world.native_effects().empty() && world.native_effects().back().kind == gc::NativeEffectKind::orbit_recheck && conflict_at(world, 10, 3),
+            "WST-57 the finished block re-enters the orbit: the journaled orbit test raises the battle there again");
+        const auto [restored_legs, restored_conflict] = run_out(restored, restored_host);
+        expect(restored_legs == legs && restored_conflict && restored.canonical_state_bytes() == world.canonical_state_bytes(),
+            "WST-57 a save taken mid-flight resumes the same hops to the same world");
+        {
+            auto batch = take(host->capture());
+            const auto answered = take(batch->query("galactic.story_move_fleet", {block}));
+            const auto* result = answered.size() == 1 ? std::get_if<auth::Handle>(&answered[0].data) : nullptr;
+            expect(result && result->kind == eawr::script::foc::handle_game_object && result->id == 10, "WST-57 the block's Result is the fleet");
+        }
+        if (reference.empty()) reference = world.canonical_state_bytes();
+        else expect(world.canonical_state_bytes() == reference, "WST-57 the hops are equal on 1/2/4/8 workers");
+    }
+
+    {   // The fleet destroyed mid-flight ends the block, and its Result is nothing.
+        auto world = take(gc::GalacticSession::create(fixture()));
+        auto host = make_host(world);
+        const auto block = take(call(host, "galactic.story_move", {object(10), object(3)})).at(0);
+        const eawr::sim::InlineExecutor executor;
+        require(world.step(executor));
+        for (const auto member : {20U, 21U, 31U}) take(call(host, "galactic.object_despawn", {object(member)}));
+        auto batch = take(host->capture());
+        expect(!fleet(world, 10) && finished(take(batch->apply("galactic.story_move_poll", {block})))
+            && take(batch->query("galactic.story_move_fleet", {block})).empty(),
+            "WST-57 a destroyed fleet finishes its block, whose Result is nothing");
+    }
+
+    {   // Invade: one landing order for all the fleet's transports, at publication; the debug build's warnings otherwise.
+        auto world = take(gc::GalacticSession::create(fixture()));
+        auto host = make_host(world);
+        invasions.clear();
+        const auto own = take(call(host, "galactic.story_invade", {object(10)}));
+        expect(own.size() == 1 && std::get<std::string>(own[0].data).find("not an enemy") != std::string::npos && invasions.empty(),
+            "WST-57 Invade at the owner's own planet is the debug build's warning and orders nothing");
+        auto enemy = fixture(); enemy.fleets[0].orbit = 3;
+        for (auto& actor : enemy.census->objects) if (actor.container == 10) actor.planet = 3;
+        auto hostile = take(gc::GalacticSession::create(enemy));
+        auto hostile_host = make_host(hostile);
+        auto batch = take(hostile_host->capture());
+        expect(take(batch->apply("galactic.story_invade", {object(10)})).empty() && invasions.empty(),
+            "WST-57 Invade orders nothing before its batch publishes");
+        require(hostile_host->publish(std::move(batch)));
+        expect(invasions.size() == 1 && invasions[0].first == 3 && invasions[0].second == std::vector<eawr::sim::EntityId>{21, 31},
+            "WST-57 Invade lands the fleet's transports at its planet with one order");
+        auto bare = enemy; for (auto& type : bare.fleet_control->types) type.transport = false;
+        auto without = take(gc::GalacticSession::create(bare));
+        auto without_host = make_host(without);
+        const auto none = take(call(without_host, "galactic.story_invade", {object(10)}));
+        expect(none.size() == 1 && std::get<std::string>(none[0].data) == "Invade -- fleet contains no land units.  Cannot initiate invasion"
+            && invasions.size() == 1, "WST-57 a fleet without transports is the debug build's warning");
+    }
+
+    {   // Story reward operation 8: Invade is the local player's order. Fleet 10 of player 1 orbits player 2's defended planet 2.
+        using Units = std::vector<eawr::sim::EntityId>;
+        auto config = native_control_fixture();
+        config.planets[1].owner = 2; config.control->planets[1].ground_base = {2, 1};
+        for (auto& row : config.observer->planets) if (row.planet == 2) row.current_owner = row.current_controller = 2;
+        const Units transports{21, 31};
+        const auto members = config.fleets[0].members;
+        struct Told { gc::PlayerId owner{}; gc::PlanetId planet{}; Units transports; bool operator==(const Told&) const = default; };
+        const auto listen = [](gc::GalacticSession& world, std::vector<Told>& told, bool takes) {
+            world.set_landing_story_handler([&told, takes](const gc::GalacticSession::LandingStoryNotice& landing) {
+                Told row{landing.owner, landing.planet, {}};
+                for (const auto& transport : landing.transports) row.transports.push_back(transport.id);
+                told.push_back(std::move(row));
+                return eawr::core::Result<bool>::success(takes);
+            });
+        };
+        const std::vector<Told> heard{{1, 2, transports}};
+        const auto entry = [](std::uint64_t player) {
+            std::vector<std::uint8_t> bytes{8};
+            for (const auto& [value, size] : {std::pair<std::uint64_t, unsigned>{player, 4}, {2, 8}, {2, 4}, {21, 8}, {31, 8}})
+                for (unsigned i = 0; i < size; ++i) bytes.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
+            return bytes;
+        };
+        const auto journaled = [&](const gc::GalacticSession& world, std::uint64_t player) {
+            const auto effects = world.native_effects();
+            return effects.size() == 1 && effects.back().kind == gc::NativeEffectKind::story_reward && effects.back().payload == entry(player);
+        };
+        const auto replays = [&](const gc::GalacticReplay& recording, std::vector<Told>& told, bool takes) -> eawr::core::Result<gc::GalacticSession> {
+            auto replayed = gc::GalacticSession::from_replay(recording);
+            if (!replayed) return replayed;
+            listen(replayed.value(), told, takes);
+            replayed.value().set_native_effect_replayer(gc::NativeEffectKind::story_reward, [](auto& owner, const auto& effect, const auto&) {
+                return campaign::replay_scripted_invasion(owner, effect);
+            });
+            const eawr::sim::InlineExecutor executor;
+            if (auto barrier = replayed.value().replay_native_barrier(executor); !barrier) return eawr::core::Result<gc::GalacticSession>::failure(barrier.error());
+            if (auto done = replayed.value().finish_native_replay(); !done) return eawr::core::Result<gc::GalacticSession>::failure(done.error());
+            return replayed;
+        };
+        const auto recorded = [&](const gc::GalacticSession& world) { return take(gc::parse_replay(take(gc::write_replay(world.record())))); };
+
+        // Nothing lands for another player's fleet, with no local player, without the queue's owner, or when a plot takes over.
+        struct Case { const char* what; std::optional<gc::PlayerId> local; bool queue; bool takes; std::uint64_t written; };
+        for (const auto& row : {Case{"another player's fleet", 2, true, false, 2}, Case{"no local player", std::nullopt, true, false, 0},
+                 Case{"no owner for the queue", 1, false, false, 0}, Case{"a plot takes the landing over", 1, true, true, 1}}) {
+            auto world = take(gc::GalacticSession::create(config));
+            world.enable_native_invasions(row.queue); world.enable_conflict_requests(true);
+            std::vector<Told> told, again;
+            listen(world, told, row.takes);
+            expect(!take(campaign::land_scripted_invasion(world, row.local, 2, transports)) && !world.pending_native_invasion()
+                && world.snapshot()->fleets().size() == config.fleets.size() && fleet(world, 10)->members == members && fleet(world, 10)->orbit == 2,
+                std::string("WST-57 Invade lands nothing and leaves the fleet whole: ") + row.what);
+            expect(told == heard, std::string("WST-118 the plots hear the fleet's landing once: ") + row.what);
+            expect(journaled(world, row.written), std::string("WST-57 the order is journaled as story reward operation 8: ") + row.what);
+            const auto replayed = take(replays(recorded(world), again, row.takes));
+            expect(again == heard && replayed.canonical_state_bytes() == world.canonical_state_bytes(),
+                std::string("WST-57 a replay tells the plots and lands nothing: ") + row.what);
+        }
+
+        // The local player's own fleet: one queued invasion with both transports, the fleet whole, nothing fought or landed yet.
+        std::vector<std::uint8_t> queued_reference;
+        for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto world = take(gc::GalacticSession::create(config));
+            world.enable_native_invasions(true); world.enable_conflict_requests(true);
+            std::vector<Told> told, again;
+            listen(world, told, false);
+            expect(take(campaign::land_scripted_invasion(world, 1, 2, transports)), "WST-57 the local player's Invade queues an invasion");
+            const auto waits = [&](const gc::GalacticSession& owner) {
+                const auto* request = owner.pending_native_invasion();
+                return request && request->state == gc::GalacticSession::NativeInvasion::State::pending && request->invader == 1
+                    && request->defender == 2 && request->fleet == 10 && request->planet == 2 && request->reader_released
+                    && request->transports == std::vector<gc::FleetMember>{{21, 2}, {31, 2}}
+                    && owner.snapshot()->fleets().size() == config.fleets.size() && fleet(owner, 10)->members == members;
+            };
+            expect(waits(world), "WST-57 the invasion waits in the queue with both transports, the fleet whole in orbit");
+            expect(told == heard && journaled(world, 1), "WST-57 the plots hear it once and operation 8 is its only entry");
+            const auto recording = recorded(world);
+            const auto replayed = take(replays(recording, again, false));
+            expect(again == heard && waits(replayed) && replayed.canonical_state_bytes() == world.canonical_state_bytes(),
+                "WST-57 a replay of operation 8 queues the same invasion");
+            auto corrupt = recording, short_count = recording;
+            corrupt.native_effects.back().payload.push_back(0);
+            short_count.native_effects.back().payload[13] = 3;
+            expect(!replays(corrupt, again, false), "WST-57 an operation 8 entry with a trailing byte is refused on replay");
+            expect(!replays(short_count, again, false), "WST-57 an operation 8 entry whose count disagrees with its transports is refused");
+            const auto saved = take(world.save_checkpoint_state());
+            auto restored = take(gc::GalacticSession::from_replay(world.record()));
+            restored.enable_native_invasions(true); restored.enable_conflict_requests(true);
+            require(restored.load_checkpoint_state(saved));
+            expect(waits(restored), "WST-57 a save keeps the queued invasion");
+            require(world.step(executor)); require(restored.step(executor));
+            expect(waits(world) && world.canonical_state_bytes() == restored.canonical_state_bytes(),
+                "WST-57 the invasion waits for the campaign's next admission, from the save as well");
+            // The campaign's admission found no fight: the transports take the surface (WGA-236).
+            const auto request = world.pending_native_invasion()->request;
+            require(world.dispatch_native_invasion(request, 0));
+            const auto landed = world.snapshot()->control()->planets[1].landed;
+            const auto holds = [&](eawr::sim::EntityId id) {
+                return std::any_of(landed.begin(), landed.end(), [&](const auto& force) { return force.id == id && force.owner == 1; });
+            };
+            expect(!world.pending_native_invasion() && !world.native_invasion(request) && holds(21) && holds(31)
+                && fleet(world, 10)->members == std::vector<gc::FleetMember>{{20, 1}},
+                "WST-57 an unfought invasion lands both transports and leaves the ship in orbit");
+            if (queued_reference.empty()) queued_reference = world.canonical_state_bytes();
+            else expect(world.canonical_state_bytes() == queued_reference, "WST-57 the invasion is equal on 1/2/4/8 workers");
+        }
+
+        // WST-43: an order for one transport of the fleet. The plots hear that transport alone, with its whole fleet.
+        for (const bool takes : {false, true}) {
+            auto world = take(gc::GalacticSession::create(config));
+            world.enable_native_invasions(true); world.enable_conflict_requests(true);
+            std::vector<gc::GalacticSession::LandingStoryNotice> told;
+            world.set_landing_story_handler([&](const gc::GalacticSession::LandingStoryNotice& landing) {
+                told.push_back(landing); return eawr::core::Result<bool>::success(takes);
+            });
+            const Units one{31};
+            expect(take(world.queue_story_invasion(1, 2, one)) == !takes, "WST-43 one transport's order is queued unless a plot takes it over");
+            expect(told.size() == 1 && told[0].transports.size() == 1 && told[0].transports[0].id == 31 && told[0].fleet == 10
+                && told[0].direct_members == members.size(), "WST-43/118 the plots hear the ordered transport alone, landing from its whole fleet");
+            const auto* request = world.pending_native_invasion();
+            expect(takes ? !request : request && request->transports == std::vector<gc::FleetMember>{{31, 2}},
+                "WST-43 the queue holds the ordered transport alone");
+            expect(fleet(world, 10)->members == members, "WST-43 the fleet stays whole until the order is served");
+            if (!request) continue;
+            require(world.dispatch_native_invasion(request->request, 0));
+            const auto landed = world.snapshot()->control()->planets[1].landed;
+            // WGS-188: of the three landed before, only the defender's 50 stays.
+            expect(landed.size() == 2 && landed[0].id == 50 && landed[1].id == 31 && landed[1].owner == 1 && fleet(world, 10)->members == std::vector<gc::FleetMember>{{20, 1}, {21, 2}},
+                "WST-43 an unfought order lands its transport and no other");
+        }
+    }
+}
 void world_script_journal_bound_contract() {
     namespace auth = eawr::script::authoritative;
     namespace campaign = eawr::campaign;
@@ -3628,6 +4255,183 @@ void world_script_journal_bound_contract() {
             + ", credits kept " + std::to_string(credits_kept) + ", bytes kept " + std::to_string(bytes_kept));
 }
 
+// WST-98 (legacy #6826): the story scripts' Assemble_Fleet lifts a landed unit into orbit and merges fleets (RGC-177). A lift or a
+// merge is staged in the story batch as an ordered step after the births it may touch, the call answers the fleet the units end
+// up in, and each publishes as the world's own launch or fleet entry, so replay and a checkpoint land on the same world.
+void world_script_lift_contract() {
+    namespace auth = eawr::script::authoritative;
+    namespace campaign = eawr::campaign;
+    using Placement = gc::GalacticSession::NativeForcePlacement;
+    const auto take = [](auto result) {
+        if (!result) throw std::runtime_error(result.error().message);
+        return std::move(result).value();
+    };
+    const auto require = [](auto result) { if (!result) throw std::runtime_error(result.error().message); };
+    const auto object = [](std::uint64_t id) { return auth::Value{auth::Handle{eawr::script::foc::handle_game_object, id}}; };
+    const auto list = [](std::vector<auth::Value> items) { return auth::ValueList{auth::Value{std::move(items)}}; };
+    const auto answer = [](const auth::ValueList& values) -> std::uint64_t {
+        const auto* handle = values.size() == 1 ? std::get_if<auth::Handle>(&values[0].data) : nullptr;
+        return handle ? handle->id : 0;
+    };
+    const auth::Value player{auth::Handle{eawr::script::foc::handle_player, 1}};
+    const auth::Value planet{auth::Handle{eawr::script::foc::handle_game_object, 2}};
+    const auth::Value type{auth::Handle{eawr::script::foc::handle_type, 2}};
+    const auto fleet_of = [](const gc::GalacticSession& world, std::uint64_t unit) -> const gc::Fleet* {
+        for (const auto& fleet : world.snapshot()->fleets())
+            if (std::any_of(fleet.members.begin(), fleet.members.end(), [&](const auto& member) { return member.id == unit; })) return &fleet;
+        return nullptr;
+    };
+    const auto landed = [](const gc::GalacticSession& world, std::uint64_t unit) {
+        const auto& planets = world.snapshot()->control()->planets;
+        return std::any_of(planets.begin(), planets.end(), [&](const auto& row) {
+            return std::any_of(row.landed.begin(), row.landed.end(), [&](const auto& force) { return force.id == unit; });
+        });
+    };
+    // A spawned company lands on the planet's surface as one transport, as the company creator places it (RGC-177).
+    const auto place = [](eawr::sim::EntityId first, const std::vector<Fixed>& special) {
+        Placement result; result.next_id = first + 1; result.special_control = special;
+        result.landed.push_back({first, 2, 1});
+        result.contents.push_back({first, {}});
+        gc::CensusObject actor; actor.id = first; actor.original_type = actor.current_type = 2;
+        actor.owner = 1; actor.planet = actor.container = 2; actor.combat_role = gc::ActorCombatRole::transport;
+        result.originals.push_back(actor);
+        return result;
+    };
+    const auto round_trips = [&](gc::GalacticSession& world, const eawr::sim::PartitionExecutor& executor, std::string_view what) {
+        auto replay = take(gc::GalacticSession::from_replay(world.record()));
+        eawr::script::foc::galactic_ai::NativeActions::bind_economic_replay_owners(replay, [&](const auto&, const auto& snapshot, auto first) {
+            return eawr::core::Result<Placement>::success(place(first, snapshot.control()->planets[1].special_control));
+        });
+        require(replay.replay_native_barrier(executor));
+        expect(replay.canonical_state_bytes() == world.canonical_state_bytes(), std::string(what) + ": the journal replays to the same world");
+        const auto saved = take(world.save_checkpoint_state());
+        auto restored = take(gc::GalacticSession::from_replay(world.record()));
+        require(restored.load_checkpoint_state(saved));
+        expect(restored.canonical_state_bytes() == world.canonical_state_bytes(), std::string(what) + ": a checkpoint round trip lands on the same bytes");
+    };
+    std::vector<std::uint8_t> reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto world = take(gc::GalacticSession::create(native_force_fixture()));
+        std::vector<gc::GalacticSession::NativeActorChange> delivered;
+        world.set_native_actor_changes_handler([&](const auto&, auto changes) {
+            delivered.insert(delivered.end(), changes.begin(), changes.end());
+            return eawr::core::Result<void>::success();
+        });
+        campaign::GalacticWorldImmediateRules rules;
+        rules.credit_multipliers.emplace(1, f(1));
+        rules.ai_players.insert(1);
+        rules.placement = [&](const auto&, const auto& view, auto first) {
+            return eawr::core::Result<Placement>::success(place(first, view.presence.special_control));
+        };
+        campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), executor);
+        campaign::add_galactic_assemble_rule(rules);
+        auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
+
+        // A landed unit is lifted into a new fleet; nothing changes before publication.
+        const auto fleet_id = world.next_entity_id();
+        auto batch = take(host->capture());
+        const auto lifted = answer(take(batch->apply("galactic.assemble_fleet", list({object(51)}))));
+        expect(lifted == fleet_id && landed(world, 51) && !fleet_of(world, 51) && delivered.empty(),
+            "the lift answers the new fleet and changes nothing before publication");
+        const auto effects_before = world.native_effects().size();
+        require(host->publish(std::move(batch)));
+        const auto* fleet = fleet_of(world, 51);
+        expect(fleet && fleet->id == fleet_id && fleet->orbit == 2 && fleet->owner == 1 && !landed(world, 51),
+            "published, the unit is in the answered fleet in orbit of its planet");
+        expect(world.native_effects().size() == effects_before + 1
+            && world.native_effects().back().kind == gc::NativeEffectKind::launch,
+            "the lift is journaled as one ordinary launch");
+        round_trips(world, executor, "a lift");
+
+        // A company spawned earlier in the same step is live for Assemble_Fleet, and its lift follows its creation.
+        const auto company = world.next_entity_id();
+        auto spawned = take(host->capture());
+        const auto made = take(spawned->apply("galactic.spawn_unit", {player, planet, type}));
+        const auto* made_list = made.size() == 1 ? std::get_if<std::vector<auth::Value>>(&made[0].data) : nullptr;
+        expect(made_list && made_list->size() == 1 && answer(*made_list) == company, "the spawn answers the company");
+        const auto second_fleet = answer(take(spawned->apply("galactic.assemble_fleet", list({object(company)}))));
+        expect(second_fleet == company + 1, "the same-step company is lifted into a new fleet");
+        const auto refused_spawn = spawned->apply("galactic.spawn_unit", {player, planet, type});
+        expect(!refused_spawn && refused_spawn.error().message.find("lifted from in the same step") != std::string::npos,
+            "a creation at the planet after a lift in the same step is a named fault");
+        const auto journal_before = world.native_effects().size();
+        require(host->publish(std::move(spawned)));
+        const auto* second = fleet_of(world, company);
+        expect(second && second->id == second_fleet && !landed(world, company), "published, the spawned company is in orbit in its fleet");
+        expect(world.native_effects().size() == journal_before + 2
+            && world.native_effects()[journal_before].kind == gc::NativeEffectKind::magic
+            && world.native_effects()[journal_before + 1].kind == gc::NativeEffectKind::launch,
+            "the creation's magic entry comes before the launch that lifts it");
+        round_trips(world, executor, "a spawn and its lift");
+
+        // A landed unit listed after a unit of a fleet joins that fleet.
+        const auto* in_play = fleet_of(world, 20);
+        const auto in_play_id = in_play ? in_play->id : 0;
+        const auto third = world.next_entity_id();
+        auto joined = take(host->capture());
+        take(joined->apply("galactic.spawn_unit", {player, planet, type}));
+        const auto target = answer(take(joined->apply("galactic.assemble_fleet", list({object(20), object(third)}))));
+        expect(in_play_id && target == in_play_id, "a landed unit listed after a unit of a fleet is lifted into that fleet");
+        require(host->publish(std::move(joined)));
+        const auto* joined_fleet = fleet_of(world, third);
+        expect(joined_fleet && joined_fleet->id == in_play_id, "published, it is a member of that fleet");
+        round_trips(world, executor, "a lift into a fleet in play");
+
+        // RGC-177: units of three fleets at one planet: the later fleets merge into the first, which the call answers; each
+        // merge publishes as the world's own fleet entry.
+        const auto exists = [&](std::uint64_t id) {
+            const auto fleets = world.snapshot()->fleets();
+            return std::any_of(fleets.begin(), fleets.end(), [&](const auto& row) { return row.id == id; });
+        };
+        expect(exists(fleet_id) && exists(second_fleet) && fleet_of(world, 51) && fleet_of(world, 51)->orbit == 2
+            && fleet_of(world, company) && fleet_of(world, company)->orbit == 2 && fleet_of(world, 20) && fleet_of(world, 20)->orbit == 2,
+            "three fleets wait in orbit of one planet");
+        const auto delivered_before = delivered.size();
+        auto merging = take(host->capture());
+        const auto kept = answer(take(merging->apply("galactic.assemble_fleet", list({object(20), object(51), object(company)}))));
+        expect(kept == in_play_id && exists(fleet_id) && exists(second_fleet) && delivered.size() == delivered_before,
+            "the merge answers the first unit's fleet and changes nothing before publication");
+        // Another thread of the same step may still create at the planet after a merge there.
+        const auto after_merge = world.next_entity_id();
+        const auto spawned_after = merging->apply("galactic.spawn_unit", {player, planet, type});
+        expect(spawned_after.has_value(), "a creation at the planet after a merge in the same step is staged");
+        const auto journal_merge = world.native_effects().size();
+        require(host->publish(std::move(merging)));
+        expect(landed(world, after_merge), "published, the company created after the merge is on the surface");
+        expect(fleet_of(world, 51) && fleet_of(world, 51)->id == in_play_id && fleet_of(world, company)
+            && fleet_of(world, company)->id == in_play_id && !exists(fleet_id) && !exists(second_fleet),
+            "published, the later fleets merged into the first and are gone");
+        expect(world.native_effects().size() == journal_merge + 3
+            && world.native_effects()[journal_merge].kind == gc::NativeEffectKind::fleet
+            && world.native_effects()[journal_merge + 1].kind == gc::NativeEffectKind::fleet
+            && world.native_effects()[journal_merge + 2].kind == gc::NativeEffectKind::magic,
+            "each merge is journaled as one ordinary fleet entry, in call order before the later creation");
+        round_trips(world, executor, "merges");
+
+        // A refused assembly gives its lifts and merges back; the rest of the batch publishes.
+        const auto fourth = world.next_entity_id();
+        auto faults = take(host->capture());
+        take(faults->apply("galactic.spawn_unit", {player, planet, type}));
+        const auto dead = faults->apply("galactic.assemble_fleet", list({object(fourth), object(20), object(999)}));
+        expect(!dead && dead.error().message.find("dead object") != std::string::npos,
+            "a dead object after a lift and a merge is the debug build's error");
+        const auto apart = faults->apply("galactic.assemble_fleet", list({object(20), object(22)}));
+        expect(!apart && apart.error().message.find("same planet") != std::string::npos,
+            "units at different planets are the debug build's error");
+        expect(!answer(take(faults->apply("galactic.assemble_fleet", list({planet}))))
+            && answer(take(faults->apply("galactic.assemble_fleet", list({planet, object(20)})))) == in_play_id,
+            "a planet takes no part: alone the call answers nothing, beside a unit it is skipped");
+        const auto journal_faults = world.native_effects().size();
+        require(host->publish(std::move(faults)));
+        expect(landed(world, fourth) && exists(in_play_id) && fleet_of(world, 20) && fleet_of(world, 20)->id == in_play_id
+            && world.native_effects().size() == journal_faults + 1 && world.native_effects().back().kind == gc::NativeEffectKind::magic,
+            "the refused lift and merge were given back: only the spawn publishes, the company stays landed and the fleet stays");
+        if (reference.empty()) reference = world.canonical_state_bytes();
+        expect(world.canonical_state_bytes() == reference, "the lifts agree across worker counts");
+    }
+}
+
 // A Spawn_Unit the AI could not take is refused before the world changes. The AI runtime supplies a dry run of what its
 // actor-change handler does with the births (`birth_probe`); a failure is an ordinary script error on the batch's private copy,
 // the batch goes on, and nothing of the refused creation publishes.
@@ -3686,7 +4490,15 @@ void world_script_birth_probe_contract() {
 
     the_ai_refuses = false;
     auto accepted = take(host->capture());
+    const auto valid = [&](std::uint64_t id) {
+        const auto answer = take(accepted->query("galactic.story_object_valid", {auth::Value{auth::Handle{eawr::script::foc::handle_game_object, id}}}));
+        const auto* flag = answer.size() == 1 ? std::get_if<bool>(&answer[0].data) : nullptr;
+        return flag && *flag;
+    };
+    const auto born = world.next_entity_id();
+    expect(!valid(born) && valid(2) && valid(20), "GA-15 the story batch knows a planet and an actor, and no object before it is created");
     require(accepted->apply("galactic.spawn_unit", {player, planet, type}));
+    expect(valid(born), "GA-15 an object created earlier in the same step is valid before the step publishes");
     require(host->publish(std::move(accepted)));
     const auto after_accept = world.snapshot()->actor_records().size();
     expect(probes == 2 && after_accept == actors_before + 1,
@@ -4029,6 +4841,116 @@ Create_Thread('main')
     expect(std::any_of(bad_report.diagnostics.begin(), bad_report.diagnostics.end(), [](const auto& row) {
         return row.message.find("Game_Message requires exactly one text key") != std::string::npos;
     }), "Game_Message without a text key is a named script fault");
+}
+
+// #6819: a galactic script's Is_Ally / Is_Enemy read the stance table, its Make_Ally / Make_Enemy write one direction of it
+// (seen by the same script step), a tactical return restores the start and the journal reconstructs all of it.
+void world_script_player_stance_contract() {
+    namespace auth = eawr::script::authoritative;
+    namespace campaign = eawr::campaign;
+    const auto take = [](auto result) {
+        if (!result) throw std::runtime_error(result.error().message);
+        return std::move(result).value();
+    };
+    const auto require = [](auto result) { if (!result) throw std::runtime_error(result.error().message); };
+    std::vector<std::uint8_t> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto world = take(gc::GalacticSession::create(native_force_fixture()));
+        campaign::GalacticStoryPlayers players;
+        players.players = {{1, "Rebel", "Normal", true}, {2, "Empire", "Normal", false}};
+        auto host = campaign::make_galactic_world_immediate_host(world, {}, 32);
+        auth::SessionConfig config; config.galactic_clock = true;
+        auth::ModuleManifest modules;
+        require(modules.add("Stance.lua", R"LUA(
+function main()
+    local a, b = One(), Two()
+    local function check(ok, what) if not ok then error(what) end end
+    check(a.Is_Ally(a) and not a.Is_Enemy(a), 'self')
+    check(a.Is_Enemy(b) and b.Is_Enemy(a) and not a.Is_Ally(b), 'start')
+    a.Make_Ally(b)
+    check(a.Is_Ally(b) and not a.Is_Enemy(b), 'ally in the same step')
+    check(b.Is_Enemy(a) and not b.Is_Ally(a), 'one direction')
+    b.Make_Ally(a)
+    b.Make_Enemy(a)
+    check(b.Is_Enemy(a) and not b.Is_Ally(a), 'enemy again')
+    check(not a.Is_Ally(nil), 'a bad argument answers false')
+    Game_Message('DONE')
+end
+Create_Thread('main')
+)LUA"));
+        auto scripts = take(auth::ScriptScheduler::create(config, std::move(modules)));
+        require(campaign::register_galactic_object_bindings(scripts, players));
+        for (const auto& [name, id] : {std::pair{"One", 1}, std::pair{"Two", 2}})
+            require(scripts.register_binding(name, [id](auth::BindingContext&, const auth::ValueList&) {
+                return eawr::core::Result<auth::ValueList>::success({auth::Value{auth::Handle{eawr::script::foc::handle_player,
+                    static_cast<std::uint64_t>(id)}}});
+            }));
+        require(scripts.set_immediate_effect_host(host, 1));
+        require(scripts.create_instance(7, "Stance.lua"));
+        auth::ServiceOptions options; options.time_tick = 1;
+        const auto report = take(scripts.service(executor, options));
+        expect(std::any_of(report.diagnostics.begin(), report.diagnostics.end(), [](const auto& row) {
+            return row.message.find("Game_Message presentation is unavailable") != std::string::npos;
+        }), "the stance script runs to its end");
+        const auto read = [&](gc::PlayerId player, gc::PlayerId other) {
+            return campaign::read_player_stance(*world.snapshot(), player, other).value();
+        };
+        expect(read(1, 2).allied && !read(1, 2).enemy && !read(2, 1).allied && read(2, 1).enemy,
+            "the published world holds both directed stances");
+        const auto replayed_equal = [&] {
+            auto replayed = take(gc::GalacticSession::from_replay(world.record()));
+            require(replayed.replay_native_barrier(executor));
+            return replayed.canonical_state_bytes() == world.canonical_state_bytes();
+        };
+        expect(replayed_equal(), "the journal reconstructs the script's stances");
+        {   // A save taken after the script's writes loads: stances, the enemy rows battle detection reads and the state agree.
+            const auto saved = take(world.save_checkpoint_state());
+            auto restored = take(gc::GalacticSession::from_replay(world.record()));
+            require(restored.load_checkpoint_state(saved));
+            const auto stance = campaign::read_player_stance(*restored.snapshot(), 1, 2).value();
+            expect(stance.allied && !stance.enemy, "a restored world holds the script's stance");
+            expect(restored.snapshot()->production()->nested_creation == world.snapshot()->production()->nested_creation,
+                "a restored world holds the enemy rows battle detection reads");
+            expect(restored.canonical_state_bytes() == world.canonical_state_bytes(), "the restored state is the saved one");
+            // Only the enemy flags may differ from the setup: a save whose other creation inputs differ is refused.
+            auto other = native_force_fixture(); other.production->nested_creation->types.front().skips_combat = true;
+            auto refused = take(gc::GalacticSession::create(other));
+            expect(!refused.load_checkpoint_state(saved), "differing creation inputs are still refused");
+        }
+        require(world.reset_player_stances());
+        expect(!read(1, 2).allied && read(1, 2).enemy && !read(2, 1).allied && read(2, 1).enemy,
+            "a tactical return restores the starting stances");
+        expect(replayed_equal(), "the journal reconstructs the reset");
+        const auto bytes = world.canonical_state_bytes();
+        if (reference.empty()) reference = bytes;
+        expect(bytes == reference, "stance scripts agree across worker counts");
+    }
+}
+
+// #6819: the agreed capture a joiner or a recovery starts from carries a changed stance and loads to the same state hash.
+void stance_join_base_contract() {
+    const auto take = [](auto result) {
+        if (!result) throw std::runtime_error(result.error().message);
+        return std::move(result).value();
+    };
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        const auto config = native_force_fixture();
+        auto game = take(eawr::campaign::GameSession::create(config));
+        auto& galaxy = const_cast<gc::GalacticSession&>(game.galaxy()); // stands in for the script host's journalled write
+        expect(bool(galaxy.set_player_stance(1, 2, gc::GalacticSession::PlayerStance::neutral)), "the stance write is accepted");
+        take(game.step(executor));
+        const auto identities = cp::game_identities(config);
+        const auto base = take(cp::capture_game_agreement(game, identities));
+        auto joined = cp::load_game_checkpoint(base.bytes, identities, {}, executor);
+        expect(bool(joined), joined ? std::string{"the join base loads"} : joined.error().message);
+        if (!joined) continue;
+        auto& session = joined.value().session;
+        expect(session.galaxy().canonical_state_bytes() == game.galaxy().canonical_state_bytes(), "the joiner holds the same state");
+        expect(take(session.step(executor)).state_hash.get() == take(game.step(executor)).state_hash.get(),
+            "the joiner steps to the same state hash");
+    }
 }
 
 // GOL-17: EvaluatePerception answers the mounted equations from the completed world, equally on 1, 2, 4 and 8 workers.
@@ -5110,6 +6032,20 @@ void selected_units_invade_defended_ground() {
             noncombat.control->planets[1].landed = {{50, 3, 2}};
             expect(!gc::surface_defended_against(*noncombat.control, 1, 2, &*noncombat.movement),
                 "noncombat enemy occupation does not defend a landing");
+            // CGS-31 / WGS-186/188: an enemy's empty company transport defends nothing but keeps the planet: an undefended
+            // invasion retains the defender's transports and control reads the first linked one.
+            auto held = noncombat; held.planets[1].owner = 2; held.control->planets[1].landed = {{50, 2, 2}};
+            auto held_world = gc::GalacticSession::create(held).value();
+            held_world.enable_conflict_requests(true);
+            expect(bool(held_world.submit({{0, gc::SeatId{1}, 1}, gc::LandFleet{10, 2}})), "landing beside an empty transport submitted");
+            (void)held_world.step(pool).value();
+            const auto after = held_world.step(pool).value().snapshot;
+            expect(!conflict_of(*after) && after->control()->planets[1].landed.front() == gc::SurfaceForce{50, 2, 2}
+                && after->planets()[1].owner == 2, "the invader lands beside it and does not take the planet");
+            const auto held_bytes = held_world.canonical_state_bytes();
+            static std::vector<std::uint8_t> held_reference;
+            if (workers == 1 && !whole) held_reference = held_bytes;
+            else if (!whole) expect(held_bytes == held_reference, "landing beside an empty transport is equal on 1/2/4/8 workers");
             auto landing_world = gc::GalacticSession::create(noncombat).value();
             landing_world.enable_conflict_requests(true);
             gc::CommandPayload payload = whole ? gc::CommandPayload{gc::LandFleet{10, 2}}
@@ -5427,13 +6363,13 @@ int main(int argc, const char* const argv[]) {
         if (argc == 2 && std::string_view(argv[1]) == "--installed") { installed(); return galactic_test::failures == 0 ? 0 : 1; }
         if (argc == 2 && std::string_view(argv[1]) == "--protection") { protection_lifecycle(); adapter(); transitions(); return galactic_test::failures == 0 ? 0 : 1; }
         if (argc == 2 && std::string_view(argv[1]) == "--space-return-specials") {
-            space_return_special_structures(); retreat_yard_death_still_scored(); return galactic_test::failures == 0 ? 0 : 1;
+            space_return_special_structures(); retreat_yard_death_still_scored(); retreat_living_station(); return galactic_test::failures == 0 ? 0 : 1;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--capture-build-list") {
             capture_build_and_ground_views(); return galactic_test::failures == 0 ? 0 : 1;
         }
-        selected_landing_commands(); ground_layout_commands(); load_guard_contracts(); authored_mixed_surface_owners(); native_view_reuse_is_exact(); native_invasion_cash_reconciliation(); native_finish_orbit_reconciliation(); native_production_reconciliation(); native_force_reconciliation(); world_immediate_host_contract(); world_script_despawn_contract(); script_despawn_leaves_no_dangling_rows(); script_despawn_removes_emptied_company_transport(); script_batch_despawn_removes_emptied_company_transports(); world_script_despawn_is_atomic(); world_script_force_failure_is_atomic(); world_script_journal_bound_contract(); world_script_birth_probe_contract(); world_script_sale_contract(); world_script_object_order_contract(); object_host_is_human_and_game_message(); world_script_perception_diagnostic(); world_script_perception_contract(); orbital_stand_in_leaves_by_script_contract(); wide_galactic_lua_handles(); independent_native_barrier(); world_script_error_names_script_and_line(); script_despawn_takes_dead_rows_of_emptied_transport();
-        native_control_reconciliation(); native_action_barrier_control(); capture_build_and_ground_views(); surface_roster_paths(); landfleet_observer_roster(); captured_planet_observer_facts(); payload_ground_capability(); initial_control_provider(); control_and_outcome_extensions(); landed_census_checkpoint(); categories(); live_special_categories(); live_special_lifecycle(); space_only_conquest(); alignment_strength(); transitions(); replay_checkpoint_and_hooks(); political_fiscal_deadline(); station_production_presence(); first_capture_rewards(); signed_capture_rewards(); capture_structure_cleanup(); ground_structure_base_level(); hostile_landing_refreshes_ground_base_level(); tactical_built_persistence(); native_capture_notices(); landing_admission_and_result(); selected_units_invade_defended_ground(); child_battle_control(); adapter();
+        selected_landing_commands(); ground_layout_commands(); load_guard_contracts(); authored_mixed_surface_owners(); native_view_reuse_is_exact(); native_invasion_cash_reconciliation(); native_finish_orbit_reconciliation(); native_production_reconciliation(); native_force_reconciliation(); world_immediate_host_contract(); world_script_despawn_contract(); script_despawn_leaves_no_dangling_rows(); script_despawn_removes_emptied_company_transport(); script_batch_despawn_removes_emptied_company_transports(); world_script_despawn_is_atomic(); world_script_force_failure_is_atomic(); world_script_lift_contract(); world_script_fleet_move_contract(); world_script_journal_bound_contract(); world_script_birth_probe_contract(); world_script_sale_contract(); world_script_object_order_contract(); world_script_first_object_sees_own_spawn(); object_host_is_human_and_game_message(); world_script_player_stance_contract(); stance_join_base_contract(); world_script_perception_diagnostic(); world_script_perception_contract(); orbital_stand_in_leaves_by_script_contract(); wide_galactic_lua_handles(); independent_native_barrier(); world_script_error_names_script_and_line(); script_despawn_takes_dead_rows_of_emptied_transport();
+        native_control_reconciliation(); native_action_barrier_control(); capture_build_and_ground_views(); surface_roster_paths(); landfleet_observer_roster(); story_disabled_invasion(); captured_planet_observer_facts(); payload_ground_capability(); initial_control_provider(); control_and_outcome_extensions(); landed_census_checkpoint(); categories(); live_special_categories(); live_special_lifecycle(); space_only_conquest(); alignment_strength(); transitions(); replay_checkpoint_and_hooks(); political_fiscal_deadline(); station_production_presence(); first_capture_rewards(); signed_capture_rewards(); capture_structure_cleanup(); ground_structure_base_level(); hostile_landing_refreshes_ground_base_level(); tactical_built_persistence(); native_capture_notices(); landing_admission_and_result(); selected_units_invade_defended_ground(); child_battle_control(); adapter();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures == 0 ? 0 : 1;
 }

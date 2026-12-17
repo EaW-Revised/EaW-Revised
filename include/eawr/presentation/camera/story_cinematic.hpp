@@ -78,6 +78,10 @@ public:
     // tick). The cinematic's own clock restarts at 0.
     void transition_to_tactical(double now, double seconds, const std::array<double, 3>& eye, const std::array<double, 3>& target);
 
+    // OPC-20: Scroll_Camera_To under a cinematic. Both tracks start over: the look-at goes from where it is to `target` (or onto
+    // the attached `object`), one tick for every `step` units and at least one, and the camera keeps its offset from it.
+    void scroll_to(double now, const std::array<double, 3>& target, std::optional<std::uint64_t> object, double step);
+
     // The pose at battle tick `now` (a tick may be fractional). Moves the clock; the clock never runs backwards. The pose of the
     // frame is cached: the next transition starts from it.
     [[nodiscard]] std::optional<StoryPose> pose(double now, const StoryAttachmentReader& reader);

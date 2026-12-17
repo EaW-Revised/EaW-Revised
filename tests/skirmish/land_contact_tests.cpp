@@ -323,6 +323,19 @@ void terrain_and_dynamic_inputs() {
     expect(movement.contacts()[0].kind == LandContactKind::terrain && movement.contacts()[0].installed,
         "terrain resolves through an accepted L4 temporary route");
     expect(movement.squads()[0].path == saved.squads[0].path, "terrain temporary path preserves the base order");
+    LandPathRequest recovery;
+    recovery.entity = saved.squads[0].object;
+    recovery.start = movement.squads()[0].position;
+    recovery.end = saved.squads[0].path.nodes.back();
+    recovery.mask = saved.members[0].mask;
+    recovery.radius = saved.members[0].profile.radius;
+    const auto smoothed = plan(field, recovery);
+    recovery.smooth = false;
+    const auto cells = plan(field, recovery);
+    expect(smoothed.status == LandPathStatus::found && smoothed.nodes.size() < cells.nodes.size(),
+        "the ordinary route shortcuts cells around the obstacle");
+    expect(movement.squads()[0].temporary_path.nodes == cells.nodes,
+        "terrain recovery keeps every cell of the detour");
     saved = seed(field, false, 1);
     saved.squads[0].position.x = Fixed::from_raw(std::numeric_limits<std::int64_t>::min());
     LandContact bad_terrain; bad_terrain.first = 1000;

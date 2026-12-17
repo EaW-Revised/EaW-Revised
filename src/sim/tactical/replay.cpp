@@ -176,6 +176,21 @@ core::Result<void> validate_command_provenance(const PlayerCommand& command, con
     // DC-4 #8372: a debug command is refused unless the battle's agreed setup permits debug commands.
     if (command.debug && !setup.debug_permitted)
         return fail<void>(diagnostic_codes::invalid_command, "debug commands are not permitted in this battle", {});
+    if (setup.domain == BattleDomain::land && std::holds_alternative<ScriptCreateObjectPayload>(command.payload)
+        && (!command.debug || !local_land_console_permitted(setup, command.key.player_id)))
+        return fail<void>(diagnostic_codes::invalid_command, "land spawn requires a local debug skirmish", {});
+    // The bridge records object rewards with the existing engine tail even without controllers.
+    // Shape validation still requires a positive capped grant, a commandable player and no units.
+    if (setup.domain == BattleDomain::land && std::holds_alternative<CreditGrantPayload>(command.payload)
+        && !command.debug && command.origin == CommandOrigin::engine && command.issuing_seat.value == 0
+        && !setup.campaign && !setup.controllers && !setup.departure_policy && !setup.story && !setup.native_scene
+        && !setup.attract_pool && !(setup.skirmish && setup.skirmish->campaign_origin))
+        return core::Result<void>::success();
+    // Land has no ordinary credit order. Apply the same restriction at submission and replay load.
+    if (setup.domain == BattleDomain::land && (std::holds_alternative<CreditGrantPayload>(command.payload)
+            || std::holds_alternative<BattleCheatPayload>(command.payload))
+        && (!command.debug || !local_land_console_permitted(setup, command.key.player_id)))
+        return fail<void>(diagnostic_codes::invalid_command, "land credit and battle cheat orders require a standalone debug skirmish", {});
     if (std::holds_alternative<BattleControlPayload>(command.payload)
         && (command.origin != CommandOrigin::engine || !setup.controllers)) return invalid();
     if (std::holds_alternative<GiftPayload>(command.payload)) {
@@ -206,17 +221,20 @@ core::Result<void> detail::apply_battle_control_policy(TacticalSetup& setup, con
         return invalid();
     auto next = *setup.controllers;
     const auto owner = command.key.player_id;
-    const auto departed = std::find_if(next.seats.begin(), next.seats.end(), [&](const auto& row) {
-        return row.seat == change->departed && row.player == owner && row.kind == SeatKind::human && row.active;
+    // One boundary shape for both directions: the named human seat's row flips. An active seat departs; an inactive one
+    // takes its side back from the AI (or from the co-op mates who kept it).
+    const auto named = std::find_if(next.seats.begin(), next.seats.end(), [&](const auto& row) {
+        return row.seat == change->departed && row.player == owner && row.kind == SeatKind::human;
     });
-    if (departed == next.seats.end()) return invalid();
+    if (named == next.seats.end()) return invalid();
+    const bool returning = !named->active;
     const auto count = std::count_if(next.seats.begin(), next.seats.end(), [&](const auto& row) { return row.player == owner; });
     if (change->policy.seats.size() != static_cast<std::size_t>(count)) return invalid();
     std::size_t index{};
     for (auto& row : next.seats) if (row.player == owner) {
         const auto& proposed = change->policy.seats[index++];
         if (proposed.seat != row.seat || proposed.player != owner || proposed.kind != row.kind
-            || (row.kind == SeatKind::human && proposed.active != (row.active && row.seat != change->departed)))
+            || (row.kind == SeatKind::human && proposed.active != (row.seat == change->departed ? returning : row.active)))
             return invalid();
         row.active = proposed.active;
     }
@@ -227,6 +245,7 @@ core::Result<void> detail::apply_battle_control_policy(TacticalSetup& setup, con
     validation.controllers = next; validation.units.clear(); validation.squadrons.clear();
     if (auto valid = validate_controllers(validation); !valid) return valid;
     const bool humans = faction->mode == FactionController::humans;
+    if (returning && !humans) return invalid();
     const auto active_ai = std::count_if(next.seats.begin(), next.seats.end(), [&](const auto& row) {
         return row.player == owner && row.kind == SeatKind::ai && row.active;
     });
@@ -612,7 +631,7 @@ core::Result<void> validate_replay(const TacticalReplay& replay) {
         }
         if (auto provenance = validate_command_provenance(command, replay.setup); !provenance) return provenance;
         const auto shape = detail::validate_command_shape(command, replay.setup.players, label, path,
-            replay.setup.domain == BattleDomain::land);
+            replay.setup.domain == BattleDomain::land, replay.setup.story.has_value(), replay.setup.controllers.has_value());
         if (!shape) {
             return shape;
         }
@@ -624,6 +643,18 @@ core::Result<void> validate_replay(const TacticalReplay& replay) {
             cancel != nullptr && cancel->entry_id != 0 && !replay.setup.queue_identities) {
             return fail<void>(diagnostic_codes::invalid_command, label + ": cancel entry requires QIDS extension", path);
         }
+    }
+    // #10201: a paused-frame key names a reinforcement call-in of the replay (a space battle's, never a debug command).
+    for (std::size_t index = 0; index < replay.paused_frame.size(); ++index) {
+        const auto& key = replay.paused_frame[index];
+        const auto label = "paused-frame key " + std::to_string(index);
+        if (index != 0 && !(replay.paused_frame[index - 1] < key))
+            return fail<void>(diagnostic_codes::order, label + " does not strictly follow the previous key", path);
+        const auto named = std::lower_bound(replay.commands.begin(), replay.commands.end(), key,
+            [](const PlayerCommand& command, const CommandKey& value) { return command.key < value; });
+        if (replay.setup.domain != BattleDomain::space || named == replay.commands.end() || named->key != key
+            || named->debug || !std::holds_alternative<ReinforcePayload>(named->payload))
+            return fail<void>(diagnostic_codes::invalid_command, label + " names no reinforcement call-in of a space battle", path);
     }
     // #3644: object-turn uses are applied by the world at the seam, so a record names a unit and a real ability.
     for (std::size_t index = 0; index < replay.object_turns.size(); ++index) {

@@ -203,6 +203,8 @@ void unbound_sampler_contracts() {
         {&legacy::mesh_heat::family, "DistortionTexture", legacy::UnboundSampler::white},
         {&legacy::bump_colorize::mesh_family, "NormalTexture", legacy::UnboundSampler::black_opaque},
         {&legacy::bump_colorize::rskin_family, "NormalTexture", legacy::UnboundSampler::black_opaque},
+        {&legacy::mesh_bump_spec_glow_colorize::family, "NormalTexture", legacy::UnboundSampler::black_opaque},
+        {&legacy::mesh_bump_spec_glow_colorize::family, "SpecularTexture", legacy::UnboundSampler::black_opaque},
         {&legacy::mesh_shield::family, "WaveTexture", legacy::UnboundSampler::black_opaque},
         {&legacy::mesh_shield::family, "DistortionTexture", legacy::UnboundSampler::black_opaque},
     };

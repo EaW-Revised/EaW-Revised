@@ -1,4 +1,5 @@
 #include "galactic_ai_runtime.hpp"
+#include "eawr/campaign/story_rewards_live.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "galactic_ai_usability.hpp"
 #include "galactic_ai_lane_inbox.hpp"
@@ -2759,6 +2760,18 @@ core::Result<std::vector<ga::PlayerSelection>> select_live_galactic_ai_players(
     return core::Result<std::vector<ga::PlayerSelection>>::success(std::move(selected));
 }
 
+std::vector<std::string> mounted_galactic_ai_required_xml(const vfs::Vfs& files) {
+    // The game keeps no fixed list of AI files: it reads the AI XML its mounted view holds. A stock name of the closure that no
+    // mounted archive or folder holds (a mod whose manifest leaves out the expansion's Config archive, #10403) is simply not
+    // part of the closure; one that is mounted but unreadable still refuses the start when it is read.
+    std::vector<std::string> paths;
+    for (auto& path : ga::required_xml()) {
+        if (const auto mounted = files.stat(path); !mounted && mounted.error().code == vfs::diagnostic_codes::not_found) continue;
+        paths.push_back(std::move(path));
+    }
+    return paths;
+}
+
 core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galactic_ai_runtime(
     const vfs::Vfs& files, const data::Catalog& catalog, const data::galactic::GalacticData& data,
     const units::GalacticTypeTable& types, const CampaignSetupPlan& plan, std::vector<ga::PlayerSelection> selected,
@@ -2797,9 +2810,9 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
             return text;
         };
         phase.emplace("prep.ai_runtime.lifecycle_xml");
-        for (const auto& path : ga::required_xml()) out->lifecycle.xml.emplace(path, read(path));
+        out->lifecycle.xml_paths = mounted_galactic_ai_required_xml(files);
+        for (const auto& path : out->lifecycle.xml_paths) out->lifecycle.xml.emplace(path, read(path));
         // The selected mode closure includes authored None and its templates.
-        out->lifecycle.xml_paths = ga::required_xml();
         for (const auto& asset : require(files.enumerate("data/xml/ai/players", ".xml"))) {
             if (!out->lifecycle.xml.contains(asset.canonical_path)) {
                 out->lifecycle.xml.emplace(asset.canonical_path, read(asset.canonical_path));
@@ -2844,6 +2857,14 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
             out->story_players.types.emplace_back(type.name, id);
             if (const auto* galactic_type = types.find(type.name); galactic_type && galactic_type->build_cost_credits)
                 out->story_players.type_build_costs.emplace(id, *galactic_type->build_cost_credits);
+            if (type.starbase && type.original)
+                out->story_players.starbases.emplace(id, GalacticStoryPlayers::Starbase{
+                    type.next_base, type.original->base_level.value_or(0)});
+        }
+        for (const auto& binding : plan.player_bindings()) {
+            const auto first = out->content->initial_starbase_types.find(binding.player.player_id);
+            if (first != out->content->initial_starbase_types.end())
+                out->story_players.first_starbases.emplace(ai::upper_case(binding.faction), first->second);
         }
         {
             // The scripts follow the plots: a campaign whose plots cannot be listed here simply runs none. Loaded before the object
@@ -2894,6 +2915,9 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
             // header names a stand-in type per number): the same unplaced list serves Find_Object_Type, Is_Valid and the query.
             assign_unplaced_object_types(catalog, floor, out->story_players);
         }
+        for (const auto* list : {&out->story_players.types, &out->story_players.unplaced_types})
+            for (const auto& [name, id] : *list)
+                if (const auto* type = types.find(name); type && type->tech_level) out->story_players.type_tech_levels.emplace(id, *type->tech_level);
         phase.emplace("prep.ai_runtime.story_scripts");
         out->story_players.campaign_name = std::string(plan.campaign_name());
         out->story_players.local_player = plan.solo_reference_human();
@@ -2969,7 +2993,7 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
         // GA-10/12/13: the campaign facts the story scripts' world reads use (the same values the AI's perception reads).
         for (auto& story_player : out->story_players.players)
             for (const auto& facts : perception.players)
-                if (facts.player == story_player.id) story_player.neutral = facts.neutral;
+                if (facts.player == story_player.id) { story_player.neutral = facts.neutral; story_player.ai = facts.ai; }
         for (const auto& force : perception.force_types) {
             out->story_players.type_combat_ratings.emplace(force.type, force.power);
             out->story_players.type_reach.emplace(force.type, GalacticStoryPlayers::TypeReach{force.max_attack_distance, force.min_attack_distance});
@@ -2980,8 +3004,11 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
         if (out->story_scripts && out->story_scripts->uses_perception())
             out->story_players.perception = out->object_scripts && out->object_scripts->perception() ? out->object_scripts->perception()
                 : require(GalacticObjectPerception::load(files));
-        if (out->story_players.perception || (out->object_scripts && out->object_scripts->perception()))
-            out->story_players.script_world = std::make_shared<const GalacticScriptWorld>(perception); // GOL-17
+        if (out->story_players.perception || (out->object_scripts && out->object_scripts->perception())) {
+            auto script_world = std::make_shared<const GalacticScriptWorld>(perception); // GOL-17
+            script_world->use_evaluators(out->content->ai, out->modules);             // GOL-22
+            out->story_players.script_world = std::move(script_world);
+        }
         phase.emplace("prep.ai_runtime.route_z_adjust");
         for (const auto& location : plan.locations()) if (location.planet) {
             // CGS-22: a planet type with no loadable base is skipped (noted once by space-entry preparation) and keeps the
@@ -2995,6 +3022,10 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
                 out->route_z_adjust.emplace(location.planet->id, *z);
             } else out->route_z_adjust.emplace(location.planet->id, ai::Real{}); // WGA-257: shared original-type constructor default
         }
+        out->story_players.route_z_adjust = out->route_z_adjust;
+        out->story_players.maximum_fleet_distance = perception.maximum_fleet_distance;
+        out->story_players.threat_tolerances = {loaded.constants.low_threat_tolerance, loaded.constants.medium_threat_tolerance,
+            loaded.constants.high_threat_tolerance};
         phase.emplace("prep.ai_runtime.fingerprint");
         std::string fingerprint = "eawr-galactic-runtime-content-v4";
         // The same bytes, also cut into named groups so a mismatch can be compared group by group.
@@ -3392,6 +3423,40 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
             if (game.story_engine() && (game.galactic_scripts()->object_scheduler()
                     || (runtime->setup->story_scripts && runtime->setup->story_scripts->runs_scripts())))
                 if (auto linked = game.connect_story_link(runtime->story_link); !linked) return linked;
+            // GA-24: the script lookups read this campaign's budgets (Variable_Self.BudgetAllocation).
+            if (const auto& script_world = runtime->setup->story_players.script_world) {
+                std::vector<sim::galactic::PlayerId> players;
+                for (const auto& player : runtime->setup->perception.players) players.push_back(player.player);
+                struct Reader final : GalacticScriptWorld::BudgetReader {
+                    std::weak_ptr<Runtime> runtime;
+                    std::vector<sim::galactic::PlayerId> players;
+                    [[nodiscard]] std::optional<GalacticScriptWorld::Budgets> read() const override {
+                        const auto owner = runtime.lock();
+                        if (!owner) return std::nullopt;
+                        return script_budgets(owner->billing_view, *owner->funding, players);
+                    }
+                };
+                auto reader = std::make_shared<Reader>();
+                reader->runtime = runtime; reader->players = players;
+                script_world->use_budgets(std::move(reader), std::move(players));
+                // GOL-22: evaluator scripts read the GlobalValue registry the world scripts read.
+                struct Globals final : GalacticScriptWorld::GlobalReader {
+                    std::weak_ptr<Runtime> runtime;
+                    [[nodiscard]] std::optional<auth::Value> read(const std::string& key) const override {
+                        const auto owner = runtime.lock();
+                        if (!owner) return std::nullopt;
+                        if (owner->story_globals.active()) {
+                            const auto found = owner->story_globals.values().find(key);
+                            if (found == owner->story_globals.values().end()) return std::nullopt;
+                            return ai::Engine::global_value_of(found->second);
+                        }
+                        return owner->engine->global_value(key);
+                    }
+                };
+                auto globals = std::make_shared<Globals>();
+                globals->runtime = runtime;
+                script_world->use_globals(std::move(globals));
+            }
             if (runtime->setup->story_scripts && runtime->setup->story_scripts->runs_scripts()) {
                 game.bind_story_scripts(runtime->setup->story_scripts);
                 // #9324: the scoring script stays resident in the story scheduler for the campaign (fresh or restored).
@@ -3678,8 +3743,7 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                 runtime->battle = [weak, battle = std::move(battle)](const GalacticAiBattleFacts& facts) -> core::Result<void> {
                     const auto owner = weak.lock(); if (!owner) return absent<void>("space-conflict perception owner");
                     if (auto handled = battle(facts); !handled) return handled;
-                    if (facts.kind == GalacticAiBattleKind::returned && facts.conflict.layer == BattleLayer::space)
-                        owner->world->space_conflict_ended(facts.conflict.planet, facts.synchronization_tick);
+                    record_galactic_ai_conflict(*owner->world, facts);
                     return core::Result<void>::success();
                 };
                 runtime->actions->bind_owner_change_sink([weak](auto planet, std::uint64_t frame) {
@@ -3735,6 +3799,13 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                             make_galactic_world_immediate_host(game.galactic_scripts()->parent_world(), [&] {
                                     auto rules = runtime->world_immediate_rules();
                                     add_galactic_despawn_rule(rules); // #7132: the story scripts' game-object Despawn
+                                    add_galactic_assemble_rule(rules);
+                                    if (const auto& catalog = runtime->setup->story_players.object_query_catalog)
+                                        add_galactic_story_find_all_rule(rules, catalog); // SSU-06: this step's spawns are listed
+                                    const auto& players = runtime->setup->story_players; // WST-57: the player `Find_Player("local")` names orders Invade
+                                    add_galactic_fleet_move_rules(rules, game.native_conflict_readers().global,
+                                        [local = players.shared_local_player ? players.shared_local_player : players.local_player](auto& world,
+                                            const auto planet, const auto transports) { return land_scripted_invasion(world, local, planet, transports); });
                                     return rules;
                                 }(), runtime->setup->immediate_requests),
                             runtime->setup->story_scripts->immediate_instance_limit()); !bound)

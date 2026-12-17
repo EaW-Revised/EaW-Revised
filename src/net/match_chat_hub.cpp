@@ -15,6 +15,18 @@ namespace {
 // Local "left the game" lines kept for display; bounded like the service history (our choice, not a retail value).
 constexpr std::size_t system_line_limit = 32;
 constexpr std::size_t cheat_line_limit = 64;
+
+std::string cause_of(const ChatPostResult result, const MatchChatService& service) {
+    switch (result) {
+    case ChatPostResult::too_long: return "cause=too-long";
+    case ChatPostResult::rate_limited: return "cause=rate-limited";
+    case ChatPostResult::not_allowed: return "cause=spectator-allies";
+    case ChatPostResult::send_failed: return "cause=transport code=" + service.last_send_error() + " host=" + std::to_string(service.host());
+    case ChatPostResult::sent:
+    case ChatPostResult::empty: break;
+    }
+    return {};
+}
 } // namespace
 
 class MatchChatHub::Impl {
@@ -46,6 +58,7 @@ public:
         if (received.from < departed.size() && departed[received.from]) { ++extra_refused; dirty = true; publish_locked(); return core::Result<void>::success(); }
         // Chat never ends a match: the service already counts peer-caused refusals and returns success; anything else
         // (a local bug, no transport) is counted here and swallowed.
+        service.elect(departed);
         if (!service.receive(received, total)) ++extra_refused;
         dirty = true;
         publish_locked();
@@ -102,6 +115,8 @@ public:
     std::deque<CheatLine> cheats;
     std::deque<std::pair<std::string, ChatChannel>> outbox;
     std::vector<ChatPostResult> notices;
+    std::vector<std::string> refusals;
+    void refused(std::string cause) { if (!cause.empty() && refusals.size() < outbox_limit) refusals.push_back(std::move(cause)); }
     std::uint64_t extra_refused{};
     bool attached{};
     bool local_only{}; // a replay watcher's window: shows the local lines, posts nothing
@@ -177,12 +192,16 @@ void MatchChatHub::pump(const std::uint64_t now_ms) {
     const std::lock_guard lock(impl_->mutex);
     const auto now = impl_->match_now(now_ms);
     if (impl_->attached) {
+        const auto orderer = impl_->service.host();
+        impl_->service.elect(impl_->departed); // no-op without a transport (a local-only hub)
+        impl_->dirty = impl_->dirty || impl_->service.host() != orderer; // it may have published kept lines
         while (!impl_->outbox.empty()) {
             auto [text, channel] = std::move(impl_->outbox.front());
             impl_->outbox.pop_front();
             const auto result = impl_->service.post(text, channel, now);
             if (result != ChatPostResult::sent) {
                 if (impl_->notices.size() < notice_limit) impl_->notices.push_back(result);
+                impl_->refused(cause_of(result, impl_->service));
             }
             impl_->dirty = true;
         }
@@ -247,7 +266,11 @@ void MatchChatHub::announce_cheat(const PeerIndex seat, const std::uint64_t id, 
 
 bool MatchChatHub::submit(std::string text, const ChatChannel channel) {
     const std::lock_guard lock(impl_->mutex);
-    if (impl_->local_only || impl_->outbox.size() >= outbox_limit) return false;
+    if (impl_->local_only) { impl_->refused("cause=local-only"); return false; }
+    if (impl_->outbox.size() >= outbox_limit) {
+        impl_->refused("cause=queue-full queued=" + std::to_string(impl_->outbox.size()) + " attached=" + (impl_->attached ? "1" : "0"));
+        return false;
+    }
     impl_->outbox.emplace_back(std::move(text), channel);
     return true;
 }
@@ -255,6 +278,16 @@ bool MatchChatHub::submit(std::string text, const ChatChannel channel) {
 std::shared_ptr<const ChatSnapshot> MatchChatHub::snapshot() const {
     const std::lock_guard lock(impl_->mutex);
     return impl_->published;
+}
+
+PeerIndex MatchChatHub::orderer() const {
+    const std::lock_guard lock(impl_->mutex);
+    return impl_->service.host();
+}
+
+std::vector<std::string> MatchChatHub::take_refusals() {
+    const std::lock_guard lock(impl_->mutex);
+    return std::exchange(impl_->refusals, {});
 }
 
 std::vector<ChatPostResult> MatchChatHub::take_notices() {

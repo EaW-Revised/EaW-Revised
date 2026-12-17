@@ -357,7 +357,7 @@ const BattleUnit* inspect_click(const std::span<const BattleUnit> units, const s
     return found != units.end() && found->allied_inspectable ? &*found : nullptr;
 }
 
-RightClick right_click(const OrderMode mode, const BattleUnit* over, const bool over_selected) noexcept {
+RightClick right_click(const OrderMode mode, const BattleUnit* over, const bool over_selected, const bool face_drag) noexcept {
     switch (mode) {
     case OrderMode::waypoint: return RightClick::disarm;
     case OrderMode::attack:
@@ -369,6 +369,9 @@ RightClick right_click(const OrderMode mode, const BattleUnit* over, const bool 
     case OrderMode::none:
         break;
     }
+    // #10195: a face drag (press on a selected ship, in space, compass range) released over the selected ship is still the
+    // turn in place; the release target only rules out a plain click.
+    if (face_drag && over != nullptr && over->own && over_selected) return RightClick::order;
     if (over != nullptr && ((over->own && over_selected) || (!over->own && !over->hostile))) return RightClick::nothing;
     return RightClick::order;
 }

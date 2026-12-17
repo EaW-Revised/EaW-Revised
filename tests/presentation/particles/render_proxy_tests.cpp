@@ -194,6 +194,12 @@ void test_proxy_mesh_binding(){
     track.samples={{{0,0,0},{1,1,1},{0,0,0,1},true},
                    {{4,0,0},{1,1,1},{0,0,0,1},true}};
     clip.tracks.push_back(track);
+    // UA-14: every bone but the first has a track; these two hold their bind pose (proxy sits at z = 2).
+    for(const float z:{2.0F,0.0F}){
+        eawr::assets::AnimationTrack still=track;
+        still.samples={{{0,0,z},{1,1,1},{0,0,0,1},true},{{0,0,z},{1,1,1},{0,0,0,1},true}};
+        clip.tracks.push_back(still);
+    }
     auto player=playback::Player::create(host,&clip);
     expect(bool(player),"small owner animation binds to proxy host");
     if(!player)return;

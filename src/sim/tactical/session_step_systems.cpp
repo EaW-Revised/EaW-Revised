@@ -913,8 +913,15 @@ core::Result<void> session_detail::CombatPhases::commit_survivors() {
     context_.surviving_.emplace();
     auto& survivors = context_.surviving_.value().survivors.emplace();
     std::vector<TacticalInstance> surviving_instances;
-    survivors.reserve(inputs.size());
-    surviving_instances.reserve(inputs.size());
+    // A normal systems pass keeps the ascending-ID inputs and its matching instances intact.
+    // Keep the original journal when filtering deaths or when same-tick births may need the
+    // input fallback in survivor_flyout after retreat or pad removal.
+    const bool rebuild = !context_.born_entity_ids_.empty() || std::any_of(serviced.begin(), serviced.end(),
+        [](const ServiceOutcome& result) { return result.unit_destroyed; });
+    if (rebuild) {
+        survivors.reserve(inputs.size());
+        surviving_instances.reserve(inputs.size());
+    }
     auto& capture_candidates = context_.surviving_.value().capture_candidates.emplace(0);
     {
         core::tick_profile::Scope pads_scope("serial.tactical.commit_survivors.pads");
@@ -940,6 +947,7 @@ core::Result<void> session_detail::CombatPhases::commit_survivors() {
             }
             tick_work.level_matrix_builds += inputs[index].matrix_builds;
             tick_work.banked_matrix_builds += inputs[index].banked_matrix_builds;
+            if (!rebuild) continue;
             if (serviced[index].unit_destroyed) {
                 killed.push_back(inputs[index].state);
                 continue;
@@ -947,7 +955,8 @@ core::Result<void> session_detail::CombatPhases::commit_survivors() {
             survivors.push_back(std::move(inputs[index]));
             surviving_instances.push_back(std::move(instances[index]));
         }
-        instances = std::move(surviving_instances);
+        if (rebuild) instances = std::move(surviving_instances);
+        else survivors.swap(inputs);
     }
 
     return core::Result<void>::success();

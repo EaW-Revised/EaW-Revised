@@ -74,11 +74,20 @@ struct EffectRegistry::Instance final {
         for (std::size_t index = 0; index < plans.size(); ++index) {
             if (!plans[index].drawable) continue;
             const auto count = cpu.emitter_capacities()[index].reserved;
-            streams[index].vertices.reserve(count * (plans[index].triangles ? 3U : 4U));
-            streams[index].indices.reserve(count * (plans[index].triangles ? 3U : 6U));
             if (plans[index].sort_particles || plans[index].legacy_slot_order)
                 streams[index].sorted_particles.reserve(count);
             if (bucket_particles) particle_buckets[index].reserve(count);
+        }
+    }
+
+    void reserve_geometry(const std::size_t index, const bool rows) {
+        const auto count = cpu.emitter_capacities()[index].reserved;
+        auto& stream = streams[index];
+        if (rows) {
+            stream.rows.reserve(count);
+        } else {
+            stream.vertices.reserve(count * (plans[index].triangles ? 3U : 4U));
+            stream.indices.reserve(count * (plans[index].triangles ? 3U : 6U));
         }
     }
 
@@ -88,15 +97,22 @@ struct EffectRegistry::Instance final {
     LayoutTelemetry* telemetry{};
     bool leave_particles{};
     std::vector<EmitterRenderPlan> plans;
-    std::vector<std::uint64_t> resources;
+    // A row-capable backend chooses the representation once at resource creation.
+    // Keep that choice and the empty-span state with the id for each generation.
+    struct Resource final {
+        std::uint64_t id{};
+        bool rows{};
+        bool empty{};
+        bool terminal{};
+        bool reserve_on_build{};
+    };
+    std::vector<Resource> resources;
     CpuSystem cpu;
     // One stream per plan, kept between frames so a grown stream allocates nothing (#439); the
     // batched calls build them on the executor and upload them afterwards (#638).
     std::vector<VertexStream> streams;
     // Dense worker-produced render set; the caller commits it in authored plan order.
     std::vector<std::size_t> render_active;
-    std::vector<bool> backend_empty;
-    std::vector<bool> backend_terminal;
     // Disjoint instance-local scratch: one scan replaces one full-system scan
     // per drawable emitter. Pointers keep particle bits and input order intact.
     std::vector<std::vector<const Particle*>> particle_buckets;
@@ -110,12 +126,25 @@ struct EffectRegistry::Instance final {
     bool skipped{};
     bool frame_known{}, mesh_known{}, dynamic_known{};
     EmitterFrame frame_set{};
+
+    // The instance's existing step/follow job owns its CPU state. Leave frame_dirty set until
+    // publication so a moved frame still participates in clean-present and retry decisions.
+    void apply_frame() {
+        if (!frame_dirty) return;
+        cpu.set_origin(frame_set.origin);
+        cpu.set_basis(frame_set.basis);
+    }
+
     MeshFrame mesh_set{};
     float dynamic_size{}, dynamic_energy{};
     std::uint64_t built_environment{~std::uint64_t{0}};
     bool visible{true};
     bool prepared{true};
     bool pending_upload{};
+    // Only the most recent deferred sample can ever reach the backend. Its live
+    // particles remain available up to the next advance, present or release.
+    struct PendingGeometry { CameraFrame camera; float brightness; };
+    std::optional<PendingGeometry> pending_geometry;
     bool stepped{};
     bool deferred{};
     bool updated{};
@@ -268,7 +297,9 @@ EffectRegistry::FrameUploads::~FrameUploads() {
 
 core::Result<void> EffectRegistry::commit_pending_uploads() {
     batch_.clear();
-    for (const auto& instance : instances_) {
+    for (const auto& entry : instances_) {
+        const auto& instance = entry.owner;
+        if (!instance) continue;
         if (instance->pending_upload) batch_.push_back(instance.get());
     }
     auto outcome = [this]() -> core::Result<void> {
@@ -288,6 +319,7 @@ core::Result<void> EffectRegistry::commit_pending_uploads() {
             pack_pending(*instance);
         } catch (...) {
             instance->pending_upload = false;
+            instance->pending_geometry.reset();
             instance->dirty = true;
             continue;
         }
@@ -297,8 +329,31 @@ core::Result<void> EffectRegistry::commit_pending_uploads() {
     return outcome;
 }
 
+// This intermediate sample turned out to be the last one. Use the original
+// camera and brightness. Detail and dynamic size setters call materialize_pending
+// before they can change the particles used to build these streams.
+void EffectRegistry::count_pending_geometry(Instance& instance) {
+    instance.pending_geometry.reset();
+    work_.streams_built += instance.plans.size();
+    work_.particle_bucket_visits += instance.bucket_visits;
+    work_.stream_particle_visits += instance.stream_visits;
+}
+
+void EffectRegistry::materialize_pending(Instance& instance) {
+    if (const auto& pending = instance.pending_geometry) {
+        build_streams(instance, pending->camera, pending->brightness, nullptr);
+        count_pending_geometry(instance);
+    }
+}
+
 void EffectRegistry::pack_pending(Instance& instance) const {
     instance.packing_ms = 0;
+    if (const auto& pending = instance.pending_geometry) {
+        // The outermost scope has closed. build_streams also packs at this point.
+        // Leave the marker in place until the ordered commit, including on retry.
+        build_streams(instance, pending->camera, pending->brightness, nullptr);
+        return;
+    }
     // build() returned early for an instance that was not prepared, and an exhausted instance's
     // streams were reset after its last build: neither has bytes to pack. (An eager pass packed the
     // exhausted stream before the reset; the commit's update(empty) takes the backend's empty path
@@ -306,14 +361,15 @@ void EffectRegistry::pack_pending(Instance& instance) const {
     if (!instance.prepared) return;
     for (const std::size_t index : instance.render_active) {
         const VertexStream& stream = instance.streams[index];
-        if (instance.resources[index] == 0U || !stream.has_geometry()) continue;
+        if (instance.resources[index].id == 0U || !stream.has_geometry()) continue;
         Measure timer(measure_ ? &instance.packing_ms : nullptr);
-        backend_->prepare_emitter(instance.resources[index], stream);
+        backend_->prepare_emitter(instance.resources[index].id, stream);
     }
 }
 
 void EffectRegistry::finish_pending(Instance& instance) noexcept {
     instance.pending_upload = false;
+    if (instance.pending_geometry) count_pending_geometry(instance);
     if (measure_) {
         auto& stages = instance.measured_on_main ? timings_.main_stages_ms : timings_.worker_stages_ms;
         stages[4] += instance.packing_ms;
@@ -326,9 +382,12 @@ void EffectRegistry::finish_pending(Instance& instance) noexcept {
 }
 
 void EffectRegistry::abandon_pending_uploads() noexcept {
-    for (const auto& instance : instances_) {
+    for (const auto& entry : instances_) {
+        const auto& instance = entry.owner;
+        if (!instance) continue;
         if (!instance->pending_upload) continue;
         instance->pending_upload = false;
+        instance->pending_geometry.reset();
         instance->dirty = true;
     }
 }
@@ -347,7 +406,7 @@ void EffectRegistry::set_stream_bucketing_default(const bool on) noexcept {
 
 EffectRegistry::~EffectRegistry() {
     static_cast<void>(finish_advance_all());
-    while (!instances_.empty()) static_cast<void>(release(instances_.back()->handle));
+    while (!instances_.empty()) static_cast<void>(release(instances_.back().handle));
     evict_idle();
 }
 
@@ -362,7 +421,7 @@ void EffectRegistry::evict_idle() noexcept {
 
 void EffectRegistry::write_admission_report(std::ostream& output) const {
     output << "{\"eligible\":" << admission_.eligible << ",\"admitted\":" << admission_.admitted
-        << ",\"refused\":" << admission_.refused << ",\"wanted_live_including_drains\":" << instances_.size()
+        << ",\"refused\":" << admission_.refused << ",\"wanted_live_including_drains\":" << live_effects()
         << ",\"reused\":" << admission_.reused << ",\"evicted\":" << admission_.evicted
         << ",\"cpu_allocations\":" << admission_.allocations << ",\"cpu_live_payload_bytes\":" << admission_.live_bytes
         << ",\"cpu_idle_payload_bytes\":" << admission_.idle_bytes << ",\"cpu_high_water_payload_bytes\":" << admission_.high_water_bytes
@@ -382,7 +441,9 @@ void EffectRegistry::write_admission_report(std::ostream& output) const {
         << ",\"backend\":" << admission_.allocation_failure_stages[2]
         << ",\"publication\":" << admission_.allocation_failure_stages[3] << "},\"emitters\":[";
     bool first = true;
-    for (const auto& instance : instances_) {
+    for (const auto& entry : instances_) {
+        const auto& instance = entry.owner;
+        if (!instance) continue;
         const auto capacities = instance->cpu.emitter_capacities();
         for (std::size_t index = 0; index < capacities.size(); ++index) {
             const auto& capacity = capacities[index];
@@ -402,7 +463,9 @@ void EffectRegistry::write_admission_report(std::ostream& output) const {
         for (std::size_t index = 0; index < layout->capacities.size(); ++index) {
             const auto& capacity = layout->capacities[index];
             std::size_t live{}, dropped = layout->retired_dropped[index], owners{};
-            for (const auto& instance : instances_) if (instance->telemetry == layout.get()) {
+            for (const auto& entry : instances_) {
+                const auto& instance = entry.owner;
+                if (!instance || instance->telemetry != layout.get()) continue;
                 ++owners;
                 for (const auto& particle : instance->cpu.particles()) if (particle.emitter_index == index) ++live;
                 const auto extra = instance->cpu.emitter_dropped(index);
@@ -429,8 +492,8 @@ EffectRegistry::Admission EffectRegistry::spawn_authored(
     std::size_t requested{};
     auto stage = AdmissionStage::cpu;
     const auto discard = [&] {
-        if (instance) for (const auto resource : instance->resources) if (resource != 0) {
-            backend_->destroy_emitter(resource); --live_resources_;
+        if (instance) for (const auto& resource : instance->resources) if (resource.id != 0) {
+            backend_->destroy_emitter(resource.id); --live_resources_;
         }
         budget_->release(ResourceKind::cpu_effect, charged);
         instance.reset(); charged = 0;
@@ -482,7 +545,7 @@ EffectRegistry::Admission EffectRegistry::spawn_authored(
         // Publication cannot allocate once backend ownership has been acquired.
         if (instances_.size() == instances_.capacity())
             instances_.reserve(instances_.size() < instances_.max_size() / 2 ? (instances_.size() + 1) * 2 : instances_.max_size());
-        const auto owners = idle_.size() + instances_.size() + 1;
+        const auto owners = idle_.size() + live_effects() + 1;
         if (idle_.capacity() < owners)
             idle_.reserve(owners < idle_.max_size() / 2 ? owners * 2 : idle_.max_size());
         const auto reusable = std::find_if(idle_.begin(), idle_.end(), [&](const auto& entry) {
@@ -497,13 +560,12 @@ EffectRegistry::Admission EffectRegistry::spawn_authored(
             instance->cpu.reset(seed);
             instance->handle = next_handle_++;
             instance->brightness = 1; instance->visible = instance->prepared = instance->backend_visible = true;
+            instance->pending_geometry.reset();
             instance->pending_upload = instance->stepped = instance->deferred = instance->updated = instance->was_rendered = instance->exhausted = false;
             instance->accumulated = 0; instance->render_active.clear();
             instance->dirty = true; instance->frame_dirty = false; instance->skipped = false;
             instance->frame_known = instance->mesh_known = instance->dynamic_known = false;
             instance->built_environment = ~std::uint64_t{0};
-            std::fill(instance->backend_empty.begin(), instance->backend_empty.end(), false);
-            std::fill(instance->backend_terminal.begin(), instance->backend_terminal.end(), false);
             for (auto& stream : instance->streams) stream.clear();
             for (auto& bucket : instance->particle_buckets) bucket.clear();
         } else {
@@ -555,6 +617,10 @@ EffectRegistry::Admission EffectRegistry::spawn_authored(
             charged = wanted;
             if (fail_stage == AdmissionStage::cpu) throw std::bad_alloc{};
             instance = std::make_unique<Instance>(next_handle_++, *system, seed, capacity.value().total, std::move(mesh));
+            // Budgeted instances can change backend format when reused. Keep their
+            // original up-front quad reservation and payload accounting.
+            for (std::size_t index = 0; index < instance->plans.size(); ++index)
+                if (instance->plans[index].drawable) instance->reserve_geometry(index, false);
             ++admission_.allocations;
             std::size_t actual = instance->cpu.reserved_memory_bytes();
             std::size_t reserved{};
@@ -578,9 +644,7 @@ EffectRegistry::Admission EffectRegistry::spawn_authored(
                 if (!plans.empty()) instance->admitted_definition = system;
             }
             instance->charged_bytes = charged;
-            instance->resources.assign(instance->plans.size(), 0U);
-            instance->backend_empty.assign(instance->plans.size(), false);
-            instance->backend_terminal.assign(instance->plans.size(), false);
+            instance->resources.resize(instance->plans.size());
             const auto layout = std::find_if(layout_telemetry_.begin(), layout_telemetry_.end(), [&](const auto& entry) {
                 return entry->definition == system && entry->capacities.size() == capacity.value().emitters.size()
                     && std::equal(entry->capacities.begin(), entry->capacities.end(), capacity.value().emitters.begin(),
@@ -603,13 +667,14 @@ EffectRegistry::Admission EffectRegistry::spawn_authored(
             // The registry builds rows for an instanced resource (build()), so it may take one.
             const auto resource = backend_->create_row_emitter(instance->plans[index]);
             if (resource == 0) return refuse(Refusal::allocation_failed, "effect backend allocation failed");
-            instance->resources[index] = resource; ++live_resources_;
+            instance->resources[index] = {resource, backend_->instanced(resource)}; ++live_resources_;
         }
         if (fail_stage == AdmissionStage::backend) throw std::bad_alloc{};
         const auto handle = instance->handle;
         stage = AdmissionStage::publication;
         if (fail_stage == AdmissionStage::publication) throw std::bad_alloc{};
-        instances_.push_back(std::move(instance));
+        instances_.push_back({handle, 0, std::move(instance)});
+        index_slot(instances_.size() - 1);
         admission_.live_bytes += charged;
         admission_.high_water_bytes = std::max(admission_.high_water_bytes, admission_.live_bytes + admission_.idle_bytes);
         ++admission_.admitted; if (reused) ++admission_.reused;
@@ -622,13 +687,32 @@ EffectRegistry::Admission EffectRegistry::spawn_authored(
     }
 }
 
-// Handles only grow (spawn appends next_handle_++) and release erases in place, so instances_ is
-// sorted by handle: a lookup is a binary search, not a scan (#439: presented per running effect
-// every drawn frame).
+void EffectRegistry::index_slot(const std::size_t position) noexcept {
+    if (position >= std::numeric_limits<std::uint32_t>::max()) return;
+    auto& bucket = lookup_[instances_[position].handle % lookup_slots];
+    bucket.newest = static_cast<std::uint32_t>(position);
+    if (!bucket.oldest_plus_one) bucket.oldest_plus_one = bucket.newest + 1U;
+}
+
+// Keep handle validation in contiguous slots. A cache entry is only a hint: the tail
+// can shrink, and an expired position can later hold a different generation.
+std::size_t EffectRegistry::slot_index(const EffectHandle handle) const noexcept {
+    const auto bucket = lookup_[handle % lookup_slots];
+    std::size_t index = bucket.newest;
+    if (bucket.oldest_plus_one && (index >= instances_.size() || instances_[index].handle != handle))
+        index = bucket.oldest_plus_one - 1U;
+    if (index >= instances_.size() || instances_[index].handle != handle) {
+        const auto found = std::lower_bound(instances_.begin(), instances_.end(), handle,
+            [](const LiveSlot& entry, const EffectHandle wanted) { return entry.handle < wanted; });
+        if (found == instances_.end() || found->handle != handle) return instances_.size();
+        index = static_cast<std::size_t>(found - instances_.begin());
+    }
+    return instances_[index].owner ? index : instances_.size();
+}
+
 EffectRegistry::Instance* EffectRegistry::find(const EffectHandle handle) const noexcept {
-    const auto found = std::lower_bound(instances_.begin(), instances_.end(), handle,
-        [](const auto& instance, const EffectHandle wanted) { return instance->handle < wanted; });
-    return found != instances_.end() && (*found)->handle == handle ? found->get() : nullptr;
+    const auto index = slot_index(handle);
+    return index == instances_.size() ? nullptr : instances_[index].owner.get();
 }
 
 core::Diagnostic EffectRegistry::unknown(const EffectHandle handle) {
@@ -711,9 +795,7 @@ core::Result<EffectHandle> EffectRegistry::spawn_impl(
     const auto backend_start=measure_?TimingClock::now():TimingClock::time_point{};
     if(measure_)timings_.spawn_cpu_ms+=std::chrono::duration<double,std::milli>(backend_start-spawn_start).count();
     Measure backend_time(measure_?&timings_.spawn_backend_ms:nullptr);
-    instance->resources.assign(instance->plans.size(), 0U);
-    instance->backend_empty.assign(instance->plans.size(), false);
-    instance->backend_terminal.assign(instance->plans.size(), false);
+    instance->resources.resize(instance->plans.size());
     for (std::size_t index = 0; index < instance->plans.size(); ++index) {
         EmitterRenderPlan& plan = instance->plans[index];
         if (!plan.drawable) continue;
@@ -733,11 +815,15 @@ core::Result<EffectHandle> EffectRegistry::spawn_impl(
                 {}, {}, {}, {}});
             continue;
         }
-        instance->resources[index] = resource;
+        instance->resources[index] = {resource, backend_->instanced(resource)};
+        // These instances own a single generation. Reserve only the representation
+        // the backend actually accepted, on the worker that first builds it.
+        instance->resources[index].reserve_on_build = true;
         ++live_resources_;
     }
     const EffectHandle handle = instance->handle;
-    instances_.push_back(std::move(instance));
+    instances_.push_back({handle, 0, std::move(instance)});
+    index_slot(instances_.size() - 1);
     return core::Result<EffectHandle>::success(handle);
 }
 
@@ -752,12 +838,15 @@ core::Result<void> EffectRegistry::set_frame(const EffectHandle handle, const Em
         return core::Result<void>::failure(std::move(diagnostic));
     }
     if (!instance->frame_known || !same_emitter_frame(instance->frame_set, frame)) {
-        instance->frame_known = true;
         instance->frame_set = frame;
         instance->frame_dirty = true;
+        // The first origin establishes the velocity baseline even if several placements precede
+        // the first step. Later writes change only the endpoint used by the next step or follow.
+        if (!instance->frame_known) {
+            instance->frame_known = true;
+            instance->apply_frame();
+        }
     }
-    instance->cpu.set_origin(frame.origin);
-    instance->cpu.set_basis(frame.basis);
     return core::Result<void>::success();
 }
 
@@ -784,11 +873,17 @@ core::Result<void> EffectRegistry::set_detail(ParticleDetail detail) {
     detail.global = std::clamp(detail.global, 0.0F, 1.0F);
     detail.local = std::clamp(detail.local, 0.0F, 1.0F);
     if (detail == detail_) return core::Result<void>::success();
-    detail_ = detail;
-    for (const auto& instance : instances_) {
+    // Complete any pending builds before changing a single instance's draw eligibility.
+    if (upload_scopes_ != 0) {
+        for (const auto& entry : instances_) if (entry.owner) materialize_pending(*entry.owner);
+    }
+    for (const auto& entry : instances_) {
+        const auto& instance = entry.owner;
+        if (!instance) continue;
         instance->dirty = true;
         static_cast<void>(instance->cpu.set_detail(detail));
     }
+    detail_ = detail;
     return core::Result<void>::success();
 }
 
@@ -810,6 +905,7 @@ core::Result<void> EffectRegistry::set_dynamic(const EffectHandle handle, const 
     Instance* const instance = find(handle);
     if (!instance) return core::Result<void>::failure(unknown(handle));
     if (!instance->dynamic_known || !same_bits(instance->dynamic_size, size) || !same_bits(instance->dynamic_energy, energy)) {
+        materialize_pending(*instance);
         instance->dynamic_known = true;
         instance->dynamic_size = size;
         instance->dynamic_energy = energy;
@@ -860,6 +956,7 @@ core::Result<void> EffectRegistry::present(const EffectHandle handle, const Came
     instance->step_ms = instance->build_ms = 0;
     bool skipped = false;
     { Measure timer(measure_?&instance->build_ms:nullptr);
+      instance->apply_frame();
       const std::size_t moved = instance->cpu.follow_emitter();
       if (clean_present_ && moved == 0 && follow_only(*instance)) skipped = true;
       else build(*instance, camera, nullptr); }
@@ -879,19 +976,33 @@ core::Result<void> EffectRegistry::advance_all(const std::span<const EffectHandl
 }
 
 core::Result<void> EffectRegistry::advance_all(const std::span<const EffectHandle> handles,
-    const std::span<const float> delta_seconds, const CameraFrame& camera, std::vector<EffectFrameStats>& stats) {
+    const std::span<const float> delta_seconds, const CameraFrame& camera, std::vector<EffectFrameStats>& stats,
+    const std::span<const std::uint8_t> intermediate, const std::span<const std::uint8_t> lifecycle_only) {
+    if (!lifecycle_only.empty() && lifecycle_only.size() != handles.size()) {
+        core::Diagnostic diagnostic{std::string(diagnostic_codes::batch), core::Severity::error,
+            "the lifecycle mask needs one entry per effect", {}, {}, {}, {}};
+        diagnostics_.push_back(diagnostic);
+        return core::Result<void>::failure(std::move(diagnostic));
+    }
+    if (!intermediate.empty() && intermediate.size() != handles.size()) {
+        core::Diagnostic diagnostic{std::string(diagnostic_codes::batch), core::Severity::error,
+            "the intermediate mask needs one entry per effect", {}, {}, {}, {}};
+        diagnostics_.push_back(diagnostic);
+        return core::Result<void>::failure(std::move(diagnostic));
+    }
     if (delta_seconds.size() != handles.size()) {
         core::Diagnostic diagnostic{std::string(diagnostic_codes::batch), core::Severity::error,
             "the particle batch needs one delta per effect", {}, {}, {}, {}};
         diagnostics_.push_back(diagnostic);
         return core::Result<void>::failure(std::move(diagnostic));
     }
-    return advance_batch(handles, 0.0F, delta_seconds, camera, stats);
+    return advance_batch(handles, 0.0F, delta_seconds, camera, stats, intermediate, lifecycle_only);
 }
 
 core::Result<void> EffectRegistry::advance_batch(const std::span<const EffectHandle> handles,
     const float uniform_delta, const std::span<const float> deltas, const CameraFrame& camera,
-    std::vector<EffectFrameStats>& stats) {
+    std::vector<EffectFrameStats>& stats, const std::span<const std::uint8_t> intermediate,
+    const std::span<const std::uint8_t> lifecycle_only) {
     if (diagnostic_inert.load(std::memory_order_relaxed)) {
         stats.assign(handles.size(), EffectFrameStats{});
         return core::Result<void>::success();
@@ -905,11 +1016,17 @@ core::Result<void> EffectRegistry::advance_batch(const std::span<const EffectHan
         std::span<const float> deltas;
         const CameraFrame& camera;
         std::vector<EffectFrameStats>& stats;
+        std::span<const std::uint8_t> intermediate;
+        std::span<const std::uint8_t> lifecycle_only;
     };
-    const Inputs inputs{uniform_delta, deltas, camera, stats};
+    const Inputs inputs{uniform_delta, deltas, camera, stats,
+        upload_scopes_ && !stream_hashes_ ? intermediate : std::span<const std::uint8_t>{},
+        !stream_hashes_ ? lifecycle_only : std::span<const std::uint8_t>{}};
     auto ran = run_batch([this, &inputs](const std::size_t index) {
         advance_task(*batch_[index], inputs.deltas.empty() ? inputs.uniform_delta : inputs.deltas[index], inputs.camera,
-            inputs.stats[index], measure_ && std::this_thread::get_id() == measurement_caller_);
+            inputs.stats[index], measure_ && std::this_thread::get_id() == measurement_caller_,
+            !inputs.intermediate.empty() && inputs.intermediate[index] != 0,
+            !inputs.lifecycle_only.empty() && inputs.lifecycle_only[index] != 0);
     }, [this](const std::size_t index) {
         Instance* const instance = batch_[index];
         if(measure_){timings_.batch_step_cpu_ms+=instance->step_ms;timings_.batch_build_cpu_ms+=instance->build_ms;}
@@ -919,7 +1036,7 @@ core::Result<void> EffectRegistry::advance_batch(const std::span<const EffectHan
 }
 
 void EffectRegistry::advance_task(Instance& instance, const float delta, const CameraFrame& camera,
-    EffectFrameStats& slot, const bool on_caller) const {
+    EffectFrameStats& slot, const bool on_caller, const bool intermediate, const bool lifecycle_only) const {
     // The slot keeps its per-emitter vector's storage; every field starts over.
     std::vector<EmitterFrameStats> emitters = std::move(slot.emitters);
     emitters.clear();
@@ -929,7 +1046,7 @@ void EffectRegistry::advance_task(Instance& instance, const float delta, const C
     instance.cpu.measure_phases(measure_);
     instance.step_ms=instance.build_ms=0.0;
     { Measure timer(measure_?&instance.step_ms:nullptr); step(instance, delta, slot); }
-    { Measure timer(measure_?&instance.build_ms:nullptr); build(instance, camera, &slot); }
+    { Measure timer(measure_?&instance.build_ms:nullptr); build(instance, camera, &slot, intermediate, lifecycle_only); }
 }
 
 core::Result<bool> EffectRegistry::begin_advance_all(const std::span<const EffectHandle> handles,
@@ -1029,6 +1146,7 @@ core::Result<void> EffectRegistry::present_all(const std::span<const EffectHandl
         instance.step_ms=instance.build_ms=0.0;
         Measure timer(measure_?&instance.build_ms:nullptr);
         instance.skipped = false;
+        instance.apply_frame();
         const std::size_t moved = instance.cpu.follow_emitter();
         // The frame moved but nothing lives in it: the streams of the last build still stand.
         if (clean_present_ && moved == 0 && follow_only(instance)) {
@@ -1053,23 +1171,32 @@ core::Result<void> EffectRegistry::present_all(const std::span<const EffectHandl
 core::Result<void> EffectRegistry::resolve(const std::span<const EffectHandle> handles) {
     batch_.clear();
     batch_.reserve(handles.size());
+    EffectHandle repeated{};
+    bool has_repeat = false;
+    // A stamp makes a failed or completed batch obsolete without revisiting every
+    // effect. Only the owner touches the slots, before the worker callbacks begin.
+    if (++resolve_batch_ == 0) {
+        for (auto& slot : instances_) slot.resolved_batch = 0;
+        ++resolve_batch_;
+    }
     for (const EffectHandle handle : handles) {
-        Instance* const instance = find(handle);
-        if (instance == nullptr) {
+        const auto index = slot_index(handle);
+        if (index == instances_.size()) {
             batch_.clear();
             return core::Result<void>::failure(unknown(handle));
         }
-        batch_.push_back(instance);
+        auto& slot = instances_[index];
+        if (slot.resolved_batch == resolve_batch_ && (!has_repeat || handle < repeated)) {
+            repeated = handle;
+            has_repeat = true;
+        }
+        slot.resolved_batch = resolve_batch_;
+        batch_.push_back(slot.owner.get());
     }
-    // Two tasks on one instance would race: a repeated handle fails the batch before any step.
-    sorted_.assign(batch_.begin(), batch_.end());
-    std::sort(sorted_.begin(), sorted_.end(), [](const Instance* left, const Instance* right) {
-        return left->handle < right->handle;
-    });
-    const auto repeated = std::adjacent_find(sorted_.begin(), sorted_.end());
-    if (repeated != sorted_.end()) {
+    // Keep the smallest duplicate and let any unknown handle take precedence.
+    if (has_repeat) {
         core::Diagnostic diagnostic{std::string(diagnostic_codes::batch), core::Severity::error,
-            "effect handle " + std::to_string((*repeated)->handle) + " appears twice in one batch", {}, {}, {}, {}};
+            "effect handle " + std::to_string(repeated) + " appears twice in one batch", {}, {}, {}, {}};
         diagnostics_.push_back(diagnostic);
         batch_.clear();
         return core::Result<void>::failure(std::move(diagnostic));
@@ -1144,6 +1271,9 @@ void EffectRegistry::set_stream_hashes(const bool on) noexcept { stream_hashes_ 
 const RegistryWorkCounts& EffectRegistry::work() const noexcept { return work_; }
 
 void EffectRegistry::step(Instance& instance, const float delta_seconds, EffectFrameStats& stats) const {
+    // Even a zero-delta build can clear frame_dirty. A paused present must still see the new
+    // endpoint in the CPU system, and an offscreen group may follow instead of advancing.
+    instance.apply_frame();
     instance.stepped = false;
     instance.deferred = false;
     if (!culling_.enabled) {
@@ -1171,7 +1301,12 @@ void EffectRegistry::step(Instance& instance, const float delta_seconds, EffectF
     instance.stepped = true;
 }
 
-void EffectRegistry::build(Instance& instance, const CameraFrame& camera, EffectFrameStats* const stats) const {
+void EffectRegistry::build(Instance& instance, const CameraFrame& camera, EffectFrameStats* const output,
+                           const bool intermediate, const bool lifecycle_only) const {
+    // All owners need lifecycle results. Only diagnostic consumers need a per-plan
+    // vector and a second bounds reduction over the finished streams.
+    auto* const stats = lifecycle_only ? nullptr : output;
+    instance.pending_geometry.reset();
     instance.bucket_visits = instance.stream_visits = 0;
     instance.stream_timing = {};
     instance.packing_ms = 0;
@@ -1180,18 +1315,35 @@ void EffectRegistry::build(Instance& instance, const CameraFrame& camera, Effect
     const ParticleBounds bounds = particle_bounds(instance.plans, live);
     instance.visible = intersects(bounds, culling_);
     instance.prepared = !culling_.enabled || (instance.visible && !instance.cpu.finished());
-    const bool hash = stats != nullptr && stream_hashes_;
-    if (stats != nullptr) {
-        stats->particles = live.size();
-        stats->elapsed_seconds = instance.cpu.presentation_time();
-        stats->deferred_seconds = instance.accumulated;
-        stats->detached = instance.cpu.detached();
-        stats->finished = instance.cpu.finished();
-        stats->hash = hash && instance.prepared ? 0xcbf29ce484222325ULL : 0U;
-        stats->emitters.resize(instance.plans.size());
-        for (const Particle& particle : live) {
-            if (particle.emitter_index < stats->emitters.size()) ++stats->emitters[particle.emitter_index].particles;
+    if (output != nullptr) {
+        output->particles = live.size();
+        output->elapsed_seconds = instance.cpu.presentation_time();
+        output->deferred_seconds = instance.accumulated;
+        output->detached = instance.cpu.detached();
+        output->finished = instance.cpu.finished();
+        // The next CPU step needs the render-admission bit, even on a frame
+        // nobody draws. One guaranteed primitive proves it without sorting or
+        // writing any vertices. Ambiguous cases retain the exact full builder.
+        if (intermediate && instance.prepared && !instance.exhausted) {
+            for (const Particle& particle : live) {
+                const auto index = particle.emitter_index;
+                if (index >= instance.plans.size()) continue;
+                const auto& resource = instance.resources[index];
+                const auto& plan = instance.plans[index];
+                if (resource.id == 0 || (!detail_.heat && plan.phase == DrawPhase::heat)) continue;
+                if (guarantees_geometry(plan, particle, camera, resource.rows)) {
+                    instance.pending_geometry.emplace(Instance::PendingGeometry{camera, instance.brightness});
+                    return;
+                }
+            }
         }
+    }
+    if (stats != nullptr) {
+        stats->hash = stream_hashes_ && instance.prepared ? 0xcbf29ce484222325ULL : 0U;
+        stats->emitters.resize(instance.plans.size());
+        // The CPU already tracks all live slots per emitter, including particles masked from drawing.
+        for (std::size_t index = 0; index < stats->emitters.size(); ++index)
+            stats->emitters[index].particles = instance.cpu.emitter_live(index);
     }
     if (!instance.prepared) {
         // Finished/empty groups still retire their last submission. Camera or
@@ -1210,6 +1362,13 @@ void EffectRegistry::build(Instance& instance, const CameraFrame& camera, Effect
         }
         return;
     }
+    build_streams(instance, camera, instance.brightness, stats);
+}
+
+void EffectRegistry::build_streams(Instance& instance, const CameraFrame& camera, const float brightness,
+                                   EffectFrameStats* const stats) const {
+    const auto live = instance.cpu.particles();
+    instance.bucket_visits = instance.stream_visits = 0;
     if (instance.bucket_particles) {
         for (auto& bucket : instance.particle_buckets) bucket.clear();
         for (const Particle& particle : live) {
@@ -1225,50 +1384,35 @@ void EffectRegistry::build(Instance& instance, const CameraFrame& camera, Effect
         VertexStream& stream = instance.streams[index];
         stream.clear();
         // PS-34: heat phase admission is independent of the ordinary slot mask.
-        if (instance.plans[index].drawable && (detail_.heat || instance.plans[index].phase != DrawPhase::heat)) {
-            // An instanced backend resource takes one row per particle (same particles, order and skips) instead of quads.
-            const bool rows = backend_->instanced(instance.resources[index]);
+        const auto& plan = instance.plans[index];
+        if (!live.empty() && plan.drawable && (detail_.heat || plan.phase != DrawPhase::heat)) {
+            auto& resource = instance.resources[index];
+            const bool rows = resource.rows;
+            if (resource.reserve_on_build) {
+                instance.reserve_geometry(index, rows);
+                resource.reserve_on_build = false;
+            }
+            auto* const timing = measure_ ? &instance.stream_timing : nullptr;
             if (instance.bucket_particles) {
                 const auto& selected = instance.particle_buckets[index];
                 instance.stream_visits += selected.size();
-                if (rows) build_rows_subset(instance.plans[index], selected, camera, stream, measure_ ? &instance.stream_timing : nullptr);
-                else build_stream_subset(instance.plans[index], selected, camera, stream, measure_ ? &instance.stream_timing : nullptr);
+                if (!selected.empty()) {
+                    if (rows) build_rows_subset(plan, selected, camera, stream, timing, brightness);
+                    else build_stream_subset(plan, selected, camera, stream, timing, brightness);
+                }
             } else {
                 instance.stream_visits += live.size();
-                if (rows) build_rows(instance.plans[index], live, camera, stream, measure_ ? &instance.stream_timing : nullptr);
-                else build_stream(instance.plans[index], live, camera, stream, measure_ ? &instance.stream_timing : nullptr);
+                if (rows) build_rows(plan, live, camera, stream, timing, brightness);
+                else build_stream(plan, live, camera, stream, timing, brightness);
             }
         }
-        if (instance.brightness != 1.0F) {
-            // PS-23/BP-45: byte channels receive brightness independently.
-            // Out-of-range caller brightness saturates as a presentation safety policy.
-            const auto channel=[&](const float value){return
-                std::clamp(std::trunc(value*255*instance.brightness),0.0F,255.0F)/255;};
-            for (ParticleVertex& vertex : stream.vertices) {
-                vertex.color = {channel(vertex.color.x),channel(vertex.color.y),channel(vertex.color.z),channel(vertex.color.w)};
-            }
-            for (InstanceRow& row : stream.rows) {
-                row.color = {channel(row.color.x),channel(row.color.y),channel(row.color.z),channel(row.color.w)};
-            }
-        }
-        // Instanced rows: their stats, at the same place in the hash chain as a quad stream's.
-        float rows_maximum_alpha = 0.0F;
-        const bool rows_hashed = stats != nullptr && hash && !stream.rows.empty();
-        std::uint64_t rows_emitter_hash = 0;
-        if (stats != nullptr && !stream.rows.empty()) {
-            for (const InstanceRow& row : stream.rows) rows_maximum_alpha = std::max(rows_maximum_alpha, row.color.w);
-            if (rows_hashed) {
-                rows_emitter_hash = stream_hash(stream);
-                stats->hash = stream_hash(stream, stats->hash);
-            }
-        }
-        if (instance.resources[index] != 0U && stream.has_geometry()) {
+        if (instance.resources[index].id != 0U && stream.has_geometry()) {
             instance.render_active.push_back(index);
             // Inside a deferred-upload scope only the last build of the frame is committed, so its
             // bytes are packed once at the scope's exit (commit_pending_uploads), not in every pass.
             if (upload_scopes_ == 0) {
                 Measure timer(measure_ ? &instance.packing_ms : nullptr);
-                backend_->prepare_emitter(instance.resources[index], stream);
+                backend_->prepare_emitter(instance.resources[index].id, stream);
             }
         }
         // Only terminal CPU lifecycles relinquish reusable stream capacity.
@@ -1279,20 +1423,15 @@ void EffectRegistry::build(Instance& instance, const CameraFrame& camera, Effect
             stream.axis_max_sine_error = 0;
         }
         if (stats == nullptr) continue;
-        const bool drawn = instance.resources[index] != 0U;
+        const bool drawn = instance.resources[index].id != 0U;
         EmitterFrameStats& emitter = stats->emitters[index];
         emitter.axis_samples = stream.axis_samples;
         emitter.axis_max_sine_error = stream.axis_max_sine_error;
         emitter.axis_reversed = stream.axis_reversed;
         emitter.quads = stream.quads + stream.instanced_rows; // an instanced row is one quad
         emitter.triangles = stream.triangles;
-        for (const ParticleVertex& vertex : stream.vertices) {
-            emitter.maximum_alpha = std::max(emitter.maximum_alpha, vertex.color.w);
-        }
-        emitter.maximum_alpha = std::max(emitter.maximum_alpha, rows_maximum_alpha);
-        if (rows_hashed) {
-            emitter.hash = rows_emitter_hash;
-        } else if (hash) {
+        emitter.maximum_alpha = stream.maximum_alpha;
+        if (stream_hashes_) {
             emitter.hash = stream_hash(stream);
             stats->hash = stream_hash(stream, stats->hash);
         }
@@ -1331,7 +1470,7 @@ bool EffectRegistry::follow_only(const Instance& instance) const noexcept {
 
 void EffectRegistry::upload(Instance& instance, const bool stepped, const bool hashed) {
     Measure commit_time(measure_?&timings_.commit_ms:nullptr);
-    // Every upload follows a build of the state and environment as they stand now.
+    // A pending upload prevents a clean present until the final geometry is committed.
     instance.dirty = instance.frame_dirty = false;
     instance.built_environment = environment_;
     work_.particle_bucket_visits += instance.bucket_visits;
@@ -1351,14 +1490,29 @@ void EffectRegistry::upload(Instance& instance, const bool stepped, const bool h
     if (stepped && instance.deferred) ++work_.updates_deferred;
     if (stepped) { if (instance.stepped) ++work_.steps; }
     else ++work_.presents;
+    if (instance.pending_geometry) {
+        // PS-38 requires a successful submission for the next update. Do not
+        // consult render_active here: those entries belong to an older sample.
+        instance.was_rendered = true;
+        instance.pending_upload = true;
+        return;
+    }
     if (instance.prepared) {
         work_.streams_built += instance.plans.size();
         if (hashed) work_.streams_hashed += instance.plans.size();
     }
     // Preserve the logical render-admission feedback between catch-up samples.
     // Delaying the backend submission must not change PS-38 CPU update admission.
-    if (instance.prepared) for (const auto index : instance.render_active) {
-        if (instance.streams[index].has_geometry()) instance.was_rendered = true;
+    if (instance.prepared && !instance.render_active.empty()) {
+        // build_streams records only nonempty uploads, then clears the
+        // geometry of an exhausted system. A hidden present leaves the
+        // previous admission latched until the next step consumes it.
+        if (!instance.exhausted) instance.was_rendered = true;
+        else {
+            for (const auto index : instance.render_active) {
+                if (instance.streams[index].has_geometry()) instance.was_rendered = true;
+            }
+        }
     }
     if (upload_scopes_ != 0) {
         instance.pending_upload = true;
@@ -1371,49 +1525,61 @@ void EffectRegistry::commit_upload(Instance& instance) {
     // Workers establish empty streams; only this ordered main-thread commit
     // changes residency. Notify once per empty span and once on a later
     // terminal upgrade, including groups outside render preparation.
-    if (instance.prepared || instance.cpu.particles().empty()) {
+    // A prepared, nonexhausted build lists every drawable stream in
+    // increasing plan order. Walk its gaps without touching vertex buffers.
+    // Culled builds can retain an earlier list, exhausted ones reset streams.
+    const bool active_exact = instance.prepared && !instance.exhausted;
+    if ((instance.prepared || instance.cpu.particles().empty())
+        && (!active_exact || instance.render_active.size() != instance.resources.size())) {
+        std::size_t active{};
         for (std::size_t index = 0; index < instance.resources.size(); ++index) {
-            if (instance.resources[index] == 0U
-                || (instance.backend_empty[index] && (!instance.exhausted || instance.backend_terminal[index]))
-                || instance.streams[index].has_geometry()) continue;
-            backend_->empty_emitter(instance.resources[index], instance.exhausted);
-            instance.backend_empty[index] = true;
-            instance.backend_terminal[index] = instance.exhausted;
+            if (active_exact && active < instance.render_active.size() && instance.render_active[active] == index) {
+                ++active;
+                continue;
+            }
+            auto& resource = instance.resources[index];
+            if (resource.id == 0U || (resource.empty && (!instance.exhausted || resource.terminal))
+                || (!active_exact && instance.streams[index].has_geometry())) continue;
+            backend_->empty_emitter(resource.id, instance.exhausted);
+            resource.empty = true;
+            resource.terminal = instance.exhausted;
         }
     }
     // PS-39: hide retained geometry when culled; re-entry rebuilds it before
     // restoring visibility. Backend calls remain in caller order.
     if (!instance.prepared) {
         if (instance.backend_visible) {
-            for (const auto resource : instance.resources) if (resource != 0U) backend_->set_emitter_visible(resource, false);
+            for (const auto& resource : instance.resources)
+                if (resource.id != 0U) backend_->set_emitter_visible(resource.id, false);
             instance.backend_visible = false;
         }
         return;
     }
     for (const std::size_t index : instance.render_active) {
         const std::uint64_t deferred = backend_->deferred_updates();
-        backend_->update_emitter(instance.resources[index], instance.streams[index]);
+        auto& resource = instance.resources[index];
+        backend_->update_emitter(resource.id, instance.streams[index]);
         // Held back by a retry backoff: the next present builds and submits this instance again.
         if (backend_->deferred_updates() != deferred) instance.dirty = true;
-        instance.backend_empty[index] = false;
-        instance.backend_terminal[index] = false;
-        if (!instance.backend_visible) backend_->set_emitter_visible(instance.resources[index], true);
-        if (instance.streams[index].has_geometry()) instance.was_rendered = true;
+        resource.empty = resource.terminal = false;
+        if (!instance.backend_visible) backend_->set_emitter_visible(resource.id, true);
+        if (!instance.was_rendered && (active_exact || instance.streams[index].has_geometry()))
+            instance.was_rendered = true;
         ++work_.uploads;
     }
     instance.backend_visible = true;
 }
 
 core::Result<void> EffectRegistry::release(const EffectHandle handle) {
-    const auto found = std::lower_bound(instances_.begin(), instances_.end(), handle,
-        [](const auto& instance, const EffectHandle wanted) { return instance->handle < wanted; });
-    if (found == instances_.end() || (*found)->handle != handle) return core::Result<void>::failure(unknown(handle));
-    for (const std::uint64_t resource : (*found)->resources) {
-        if (resource == 0U) continue;
-        backend_->destroy_emitter(resource);
+    const auto position = slot_index(handle);
+    if (position == instances_.size()) return core::Result<void>::failure(unknown(handle));
+    auto& slot = instances_[position];
+    auto& instance = *slot.owner;
+    for (const auto& resource : instance.resources) {
+        if (resource.id == 0U) continue;
+        backend_->destroy_emitter(resource.id);
         --live_resources_;
     }
-    auto& instance = **found;
     if (instance.telemetry) {
         ++instance.telemetry->released;
         for (std::size_t index = 0; index < instance.telemetry->retired_dropped.size(); ++index) {
@@ -1421,17 +1587,31 @@ core::Result<void> EffectRegistry::release(const EffectHandle handle) {
             total += std::min(instance.cpu.emitter_dropped(index), std::numeric_limits<std::size_t>::max() - total);
         }
     }
-    std::fill(instance.resources.begin(), instance.resources.end(), 0U);
+    std::fill(instance.resources.begin(), instance.resources.end(), Instance::Resource{});
     if (instance.charged_bytes != 0 || instance.admitted_definition) {
         admission_.live_bytes -= instance.charged_bytes;
         if (instance.admitted_definition) {
             admission_.idle_bytes += instance.charged_bytes;
-            idle_.push_back(std::move(*found));
+            idle_.push_back(std::move(slot.owner));
         } else {
             budget_->release(ResourceKind::cpu_effect, instance.charged_bytes);
         }
     }
-    instances_.erase(found);
+    // Release the payload immediately. Moving every later owner on every retirement
+    // is quadratic during a burst. Trim free tail slots (including during teardown)
+    // and compact only once a quarter of the vector is vacant. Live objects stay put.
+    slot.owner.reset();
+    ++retired_slots_;
+    while (!instances_.empty() && !instances_.back().owner) {
+        instances_.pop_back();
+        --retired_slots_;
+    }
+    if (retired_slots_ > instances_.size() / 4) {
+        std::erase_if(instances_, [](const LiveSlot& entry) { return !entry.owner; });
+        lookup_.fill({});
+        for (std::size_t index = 0; index < instances_.size(); ++index) index_slot(index);
+        retired_slots_ = 0;
+    }
     return core::Result<void>::success();
 }
 
@@ -1475,7 +1655,7 @@ std::span<const EmitterCapacity> EffectRegistry::emitter_capacities(const Effect
     return instance ? instance->cpu.emitter_capacities() : std::span<const EmitterCapacity>{};
 }
 
-std::size_t EffectRegistry::live_effects() const noexcept { return instances_.size(); }
+std::size_t EffectRegistry::live_effects() const noexcept { return instances_.size() - retired_slots_; }
 std::size_t EffectRegistry::live_backend_resources() const noexcept { return live_resources_; }
 bool EffectRegistry::exhausted(const EffectHandle handle) const noexcept {
     const auto* instance = find(handle);

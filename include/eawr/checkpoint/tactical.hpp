@@ -48,7 +48,9 @@ struct Seat {
 [[nodiscard]] std::vector<Seat> default_seats(const sim::tactical::TacticalSetup& setup);
 
 inline constexpr std::uint16_t child_log_section_version = 1;
-inline constexpr std::uint16_t child_state_section_version = 8; // Combined campaign and Skirmish continuation with retained squadron hardpoints and the station ship ledger (#3956), section 11
+// Child state version 9: an order's last-seen record also keeps the unit's own place from its target (WMV-13).
+// Child state version 10: script fog reveals (V-25, FogOfWar.Reveal) follow the fog archive's full-reveal players.
+inline constexpr std::uint16_t child_state_section_version = 11; // Combined campaign and Skirmish continuation with retained squadron hardpoints and the station ship ledger (#3956), section 11
 // Version 9: a formation squad is one collision body (container class, jiggle, own terrain refusal, contact speeds); soldier detours removed.
 // Version 10 (Q2 PR2): corner speed and start gate retain the squad's first-corner heading,
 // the splice-anchor flag and the profile's move-start angle and minimum turn speed fraction.
@@ -70,7 +72,12 @@ inline constexpr std::uint16_t child_state_section_version = 8; // Combined camp
 // (0 the first projectile type, 1 the second); a record is the default one only when that is 0 too.
 // Version 21 (land jump flight, WLAB-16, #7084): each ability motion record carries the jump phase (0 none, 1 waiting, 2 flying, 3
 // coming down) where the pending flag was, and ends with the frames waited, the planar speed and the flying body's position.
-inline constexpr std::uint16_t land_state_section_version = 21;
+// Version 22 (landing transport, LR5-19, #6219): each landing record drops its finalize frame and carries the handler state
+// instead: the phase (0 waiting, 1 landing, 2 unloading, 3 departing), the frame the phase began, the unload timer's expiry, the
+// number of groups deployed and the objects still pending completion (a u64 count and the ids, ascending).
+// Version 23 (LP-14): each pending path search stores its pass's starting work count after its statistics.
+// Version 24 (LR5-11, coordinator-reserved): each counted unload group takes its size from its first authored entry.
+inline constexpr std::uint16_t land_state_section_version = 24;
 // Section 22 (DC-4 #8372): u32 tag 1, u64 command count, u64 first tick, u64 last tick, u32 last inner opcode. Written only by a
 // battle that used debug commands, so a clean save has no such section; a load checks it against the battle's own log.
 inline constexpr std::uint16_t battle_debug_section_version = 1;

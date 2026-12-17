@@ -2,6 +2,7 @@
 
 #include "eawr/data/retail_values.hpp"
 #include "eawr/campaign/pending_retreat.hpp"
+#include "eawr/data/ui/shell_anchors.hpp"
 #include "eawr/presentation/ui/layout.hpp"
 
 #include <array>
@@ -32,11 +33,62 @@ namespace eawr::viewer::galactic {
         result.y = back.y + back.height + gap;
     return result;
 }
-
+// #10375: the "Stay out" button of a join prompt hangs centred between the two join buttons, under everything the shell
+// draws (its frame and centre portraits). Without an authored stacked gap, a quarter of the button height.
+[[nodiscard]] inline presentation::ui::PixelRect stay_out_button_rect(const presentation::ui::PixelRect& left,
+    const presentation::ui::PixelRect& right, const presentation::ui::PixelRect& source, const double layout_bottom,
+    const double authored_gap) {
+    const auto gap = authored_gap > 0 ? authored_gap : source.height * 0.25;
+    const auto centre = ((left.x + left.width / 2) + (right.x + right.width / 2)) / 2;
+    return {centre - source.width / 2, layout_bottom + gap, source.width, source.height};
+}
+// #10375: some shells bake their button art into the backdrop (the FoC join shell does). "Stay out" then draws the piece of
+// that backdrop which frames a join button: the button rect grown by the inset it has from the backdrop's nearer side edge
+// (the frame abuts that edge). Returns the backdrop triangles cut to that piece, texture coordinates interpolated, moved by
+// (dx, dy). Empty when the backdrop gives no inset.
+[[nodiscard]] inline std::vector<data::ui::ShellTriangle> button_frame_art(const std::vector<data::ui::ShellTriangle>& backdrop,
+    const data::ui::ReferenceRect& back, const data::ui::ReferenceRect& button, const float dx, const float dy) {
+    const float inset = std::min(button.x - back.x, back.right() - button.right());
+    std::vector<data::ui::ShellTriangle> result;
+    if (!(inset > 0.0F)) return result;
+    // Each edge keeps the side where sign * (coordinate - limit) >= 0.
+    struct Edge { bool vertical; float limit; float sign; };
+    const std::array<Edge, 4> edges{{{false, button.x - inset, 1.0F}, {false, button.right() + inset, -1.0F},
+        {true, button.y - inset, 1.0F}, {true, button.top() + inset, -1.0F}}};
+    for (const auto& triangle : backdrop) {
+        std::vector<data::ui::ShellVertex> polygon(triangle.vertices.begin(), triangle.vertices.end());
+        for (const auto& edge : edges) {
+            std::vector<data::ui::ShellVertex> kept;
+            const auto distance = [&](const data::ui::ShellVertex& v) {
+                return edge.sign * ((edge.vertical ? v.position.y : v.position.x) - edge.limit);
+            };
+            for (std::size_t index = 0; index < polygon.size(); ++index) {
+                const auto& a = polygon[index];
+                const auto& b = polygon[(index + 1) % polygon.size()];
+                const float from = distance(a), to = distance(b);
+                if (from >= 0.0F) kept.push_back(a);
+                if ((from >= 0.0F) == (to >= 0.0F)) continue;
+                const float t = from / (from - to);
+                auto cut = a;
+                cut.position = {a.position.x + (b.position.x - a.position.x) * t, a.position.y + (b.position.y - a.position.y) * t};
+                cut.uv = {a.uv.x + (b.uv.x - a.uv.x) * t, a.uv.y + (b.uv.y - a.uv.y) * t};
+                kept.push_back(cut);
+            }
+            polygon = std::move(kept);
+        }
+        for (std::size_t index = 2; index < polygon.size(); ++index) {
+            auto piece = triangle;
+            piece.vertices = {polygon[0], polygon[index - 1], polygon[index]};
+            for (auto& vertex : piece.vertices) { vertex.position.x += dx; vertex.position.y += dy; }
+            result.push_back(std::move(piece));
+        }
+    }
+    return result;
+}
 enum class BattleDialogPhase { hidden, choice, progress, summary };
 // join_first / join_second: the local seat joins the player team (the default side) or the other side (D11). stay_out: the
-// third button, which toggles the local seat between staying on the galaxy (the default, no battle player) and spectating
-// (#9635); the session command carries the target state.
+// third button, "Stay out": the local seat stays on the galaxy (the default, no battle player). #10375: watching
+// is not a prompt choice; the galaxy's "Watch battle" button offers it to a seat that stays out while the battle runs.
 enum class BattleChoice { fight, auto_resolve, retreat, continue_galaxy, invade, join_first, join_second, stay_out };
 // #8802: why a press on the Begin / Auto-Resolve prompt would do nothing. `none` means the press is accepted for dispatch.
 // The prompt shows the reason in its own text (battle_refusal_text_key) and the vote trace logs it (battle_refusal_name).
@@ -251,12 +303,18 @@ inline std::string battle_join_caption(const BattleDialogView& view, std::size_t
     return text("TEXT_EAWR_BATTLE_JOIN") + " " + view.join_sides[side < 2 ? side : 0].name;
 }
 // The caption of the third join button.
-inline std::string battle_stay_out_caption(const std::function<std::string(std::string_view)>& text, bool spectating = false) {
-    return text(spectating ? "TEXT_EAWR_SPECTATING" : "TEXT_EAWR_STAY_OUT");
+inline std::string battle_stay_out_caption(const std::function<std::string(std::string_view)>& text) {
+    return text("TEXT_EAWR_STAY_OUT"); // #10375: the button is the action "Stay out" in every state
 }
-// The tooltip of that button: what a press does from the current state (#9635).
-inline std::string battle_stay_out_tooltip(const std::function<std::string(std::string_view)>& text, bool spectating = false) {
-    return text(spectating ? "TEXT_EAWR_SPECTATING_TIP" : "TEXT_EAWR_STAY_OUT_TIP");
+// The tooltip of that button: what a press does (#9635, #10375).
+inline std::string battle_stay_out_tooltip(const std::function<std::string(std::string_view)>& text) {
+    return text("TEXT_EAWR_STAY_OUT_TIP");
+}
+// #10375: a join prompt the seat no longer needs: it pressed "Stay out" for this battle, or its
+// agreed choice is already to watch (a seat that rejoins, or switched to the galaxy map from its battle view).
+[[nodiscard]] inline bool battle_join_prompt_dismissed(const BattleDialogView& view, std::uint64_t dismissed_conflict) noexcept {
+    return view.join && view.phase == BattleDialogPhase::choice
+        && (view.join_spectating || (dismissed_conflict && dismissed_conflict == view.conflict));
 }
 // D11: a join button is live while the seat's join is open and nothing was sent yet. #9966: after the timeout only the
 // third button (stay out / spectate) is live; joining a fighting side is refused by the session too.

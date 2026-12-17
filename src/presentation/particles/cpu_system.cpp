@@ -14,6 +14,7 @@ namespace eawr::presentation::particles {
 namespace {
 
 constexpr float pi=3.14159265358979323846F;
+constexpr std::uint8_t acceleration_modifier=1U, inward_modifier=2U, wind_modifier=4U;
 
 class PhaseTimer final {
 public:
@@ -124,18 +125,24 @@ float sample_track(const ScalarTrack& track,const float time,const float fallbac
 std::uint8_t color_byte(const float value){
     return static_cast<std::uint8_t>(saturated(value)*255.0F);
 }
-std::array<std::uint8_t,32> legacy_color_cache(const ScalarTrack& track){
+bool varying_track(const ScalarTrack& track){
+    // Check interior keys too: a pulse often starts and ends at the same value.
+    return track.keys.size()>1&&std::any_of(track.keys.begin()+1,track.keys.end(),
+        [&](const ScalarKey& key){return key.value!=track.keys.front().value;});
+}
+using ColorCache=std::array<std::array<std::uint8_t,4>,32>;
+void legacy_color_cache(const ScalarTrack& track,ColorCache& cache,const std::size_t channel){
     // PS-53: authored byte interpolation is quantized at each i/32 sample.
-    std::array<std::uint8_t,32> cache{};
     for(std::size_t i=0;i<cache.size();++i){
+        auto& sample=cache[i][channel];
         const float age=static_cast<float>(i)/32.0F;
-        if(track.keys.empty()){cache[i]=255;continue;}
+        if(track.keys.empty()){sample=255;continue;}
         const auto next=std::find_if(track.keys.begin()+1,track.keys.end(),
             [&](const ScalarKey& key){return age<=key.time;});
         if(age<=track.keys.front().time||track.keys.size()==1){
-            cache[i]=color_byte(track.keys.front().value);continue;
+            sample=color_byte(track.keys.front().value);continue;
         }
-        if(next==track.keys.end()){cache[i]=color_byte(track.keys.back().value);continue;}
+        if(next==track.keys.end()){sample=color_byte(track.keys.back().value);continue;}
         const auto& previous=*(next-1);
         const float width=next->time-previous.time;
         float weight=width>0?saturated((age-previous.time)/width):0.0F;
@@ -145,19 +152,29 @@ std::array<std::uint8_t,32> legacy_color_cache(const ScalarTrack& track){
         const float last=static_cast<float>(color_byte(next->value));
         const float t=width>0?(age-previous.time)/width:1.0F;
         const float value=first+(last-first)*(track.interpolation==Interpolation::linear?t:weight);
-        cache[i]=static_cast<std::uint8_t>(std::clamp(value,0.0F,255.0F));
+        sample=static_cast<std::uint8_t>(std::clamp(value,0.0F,255.0F));
     }
-    return cache;
 }
-float cached_color(const std::array<std::uint8_t,32>& cache,const float relative){
-    // PS-53: the first lookup interval holds sample zero; the last holds 31/32.
+Color cached_color(const ColorCache& cache,const float relative,const Color& offset){
+    // PS-53: share the age lookup, but truncate each interpolated byte before its own offset.
     const float position=saturated(relative)*31.0F;
     const auto index=static_cast<std::size_t>(position);
-    if(index==0)return static_cast<float>(cache.front());
-    if(index>=31)return static_cast<float>(cache.back());
+    const auto channel=[](const float value,const float variation){
+        return std::clamp(value+variation,0.0F,255.0F)/255;
+    };
+    if(index==0||index>=31){
+        const auto& held=index==0?cache.front():cache.back();
+        return {channel(held[0],offset.x),channel(held[1],offset.y),
+                channel(held[2],offset.z),channel(held[3],offset.w)};
+    }
+    const auto& first=cache[index];
+    const auto& last=cache[index+1];
     const float weight=position-static_cast<float>(index);
-    return std::trunc(static_cast<float>(cache[index])*(1.0F-weight)
-        +static_cast<float>(cache[index+1])*weight);
+    const auto sample=[&](const std::size_t i){
+        return std::trunc(static_cast<float>(first[i])*(1.0F-weight)+static_cast<float>(last[i])*weight);
+    };
+    return {channel(sample(0),offset.x),channel(sample(1),offset.y),
+            channel(sample(2),offset.z),channel(sample(3),offset.w)};
 }
 bool has(const EmitterDefinition& emitter,const std::uint32_t id){return std::find(emitter.modifier_ids.begin(),emitter.modifier_ids.end(),id)!=emitter.modifier_ids.end();}
 void saturating_add(std::size_t& target,const std::size_t value){
@@ -243,9 +260,18 @@ CpuSystem::CpuSystem(SystemDefinition definition,const std::uint32_t seed,const 
             finite(emitter)&&emitter.particles_per_interval>0.0F&&emitter.spawn_interval>0.0F&&mesh_count_fits;
         emitters_.push_back({emitter.start_delay,valid&&(emitter.creator_id==34||mesh)&&
             (mesh||emitter.parent_emitter==EmitterDefinition::no_parent)});
+        auto& state=emitters_.back();
+        state.texture_grid=std::max(1,static_cast<int>(std::sqrt(static_cast<double>(emitter.texture_size))));
+        state.motion_modifiers=static_cast<std::uint8_t>((has(emitter,10)?acceleration_modifier:0U)
+            |(has(emitter,11)?inward_modifier:0U)|(has(emitter,54)?wind_modifier:0U));
+        state.color_modifier=has(emitter,53);
+        state.animated_size=varying_track(emitter.size);
+        state.animated_uv=state.texture_grid>1&&varying_track(emitter.uv_index);
         if(valid&&definition_.version==AloParticleVersion::legacy_v1){
-            emitters_.back().color_cache={legacy_color_cache(emitter.red),legacy_color_cache(emitter.green),
-                legacy_color_cache(emitter.blue),legacy_color_cache(emitter.alpha)};
+            legacy_color_cache(emitter.red,state.color_cache,0);
+            legacy_color_cache(emitter.green,state.color_cache,1);
+            legacy_color_cache(emitter.blue,state.color_cache,2);
+            legacy_color_cache(emitter.alpha,state.color_cache,3);
         }
     }
     for(std::size_t index=0;index<definition_.emitters.size();++index){
@@ -544,7 +570,7 @@ void CpuSystem::initialize_particle(Particle& particle,const EmitterDefinition& 
     if(emitter.size_variation>0)particle.size_scale+=random(-emitter.size_variation,emitter.size_variation);
     particle.rotation_direction=emitter.random_rotation_direction&&random(0,1)<0.5F?-1.0F:1.0F;
     if(emitter.random_rotation&&definition_.version!=AloParticleVersion::legacy_v1){particle.rotation=emitter.random_rotation_average;if(emitter.random_rotation_variation>0)particle.rotation+=random(-emitter.random_rotation_variation,emitter.random_rotation_variation)*particle.rotation;particle.rotation*=particle.rotation_direction;}
-    if(has(emitter,53)){
+    if(emitters_[emitter_index].color_modifier){
         if(definition_.version==AloParticleVersion::legacy_v1){
             // PS-23: integer byte offsets; alpha has its own signed draw even with RGB locked.
             const auto limit=[](float variation){return static_cast<std::uint32_t>(
@@ -585,25 +611,24 @@ void CpuSystem::initialize_particle(Particle& particle,const EmitterDefinition& 
 void CpuSystem::update_particle(Particle& particle,const EmitterDefinition& emitter,const float delta){
     const float lifetime=particle.death_time-particle.spawn_time;
     const float relative=lifetime>0?saturated((time_-particle.spawn_time)/lifetime):1.0F;
+    const auto& state=emitters_[particle.emitter_index];
     if(definition_.version==AloParticleVersion::legacy_v1){
-        const auto& cache=emitters_[particle.emitter_index].color_cache;
-        const auto channel=[&](const std::size_t index,const float offset){
-            return std::clamp(cached_color(cache[index],relative)+offset,0.0F,255.0F)/255;
-        };
-        particle.color={channel(0,particle.color_offset.x),channel(1,particle.color_offset.y),
-            channel(2,particle.color_offset.z),channel(3,particle.color_offset.w)};
+        particle.color=cached_color(state.color_cache,relative,particle.color_offset);
     }else{
         particle.color={sample_track(emitter.red,relative,1),sample_track(emitter.green,relative,1),sample_track(emitter.blue,relative,1),sample_track(emitter.alpha,relative,1)};
-        if(has(emitter,53)){particle.color.x=saturated(particle.color.x+particle.color_offset.x);particle.color.y=saturated(particle.color.y+particle.color_offset.y);particle.color.z=saturated(particle.color.z+particle.color_offset.z);particle.color.w=saturated(particle.color.w+particle.color_offset.w);}
+        if(state.color_modifier){particle.color.x=saturated(particle.color.x+particle.color_offset.x);particle.color.y=saturated(particle.color.y+particle.color_offset.y);particle.color.z=saturated(particle.color.z+particle.color_offset.z);particle.color.w=saturated(particle.color.w+particle.color_offset.w);}
     }
-    particle.size=std::max(0.0F,particle.size_scale*sample_track(emitter.size,relative,1)*dynamic_size_);
-    // PS-30: integer square root, including nonsquare authored frame counts.
-    const int grid=std::max(1,static_cast<int>(std::sqrt(static_cast<double>(emitter.texture_size))));
-    const int uv=safe_truncated_index(sample_track(emitter.uv_index,relative,0));
-    // An index past the last cell keeps its column and wraps its row, as the original's wrap-addressed
-    // sampler does for a row offset beyond the texture: a one-frame texture whose UV track holds 2 draws
-    // the whole sprite, not the clamped edge row (#9401: p_blink_small_green's round glow drew as a dim box).
-    particle.texcoords={static_cast<float>(uv%grid)/grid,static_cast<float>((uv/grid)%grid)/grid,1.0F/grid,1.0F/grid};
+    // Birth samples every fixed size (including its random scale); set_dynamic refreshes
+    // every live slot when the size multiplier changes. Residual birth steps can reuse it.
+    if(delta==0||state.animated_size)
+        particle.size=std::max(0.0F,particle.size_scale*sample_track(emitter.size,relative,1)*dynamic_size_);
+    // PS-30: a single cell always wraps to the initial full-sprite UVs, even for
+    // out-of-range keys (#9401). Larger grids keep a fixed cell until the slot dies.
+    const int grid=state.texture_grid;
+    if(state.animated_uv||(delta==0&&grid>1)){
+        const int uv=safe_truncated_index(sample_track(emitter.uv_index,relative,0));
+        particle.texcoords={static_cast<float>(uv%grid)/grid,static_cast<float>((uv/grid)%grid)/grid,1.0F/grid,1.0F/grid};
+    }
     if(definition_.version==AloParticleVersion::legacy_v1){
         if((emitter.initial_rotation_only&&delta==0)||(!emitter.initial_rotation_only&&delta>0)){
             // PS-29: turns, fresh variation, accumulated angle and mirrored 256-bin orientation.
@@ -668,16 +693,17 @@ void CpuSystem::move_particle(Particle& particle,const EmitterDefinition& emitte
     particle.previous_position=particle.position;
     // PS-24/PS-25: the bulk path gates the complete acceleration block;
     // births and wind/collision updates use the ordinary per-particle path.
+    const auto modifiers=emitters_[particle.emitter_index].motion_modifiers;
     const bool simple=!birth&&emitter.wind_response==0&&emitter.killer_id!=21;
     const bool accelerate=!simple||std::abs(emitter.gravity)>0.01F||dot(emitter.acceleration,emitter.acceleration)>0.01F;
     particle.acceleration={};
     if(accelerate){
-        if(has(emitter,10))particle.acceleration=emitter.acceleration_local?transformed(basis_,emitter.acceleration):emitter.acceleration;
+        if((modifiers&acceleration_modifier)!=0)particle.acceleration=emitter.acceleration_local?transformed(basis_,emitter.acceleration):emitter.acceleration;
         particle.acceleration.z-=emitter.gravity;
-        if(has(emitter,11)&&(!simple||std::abs(emitter.inward_acceleration)>0.01F))
+        if((modifiers&inward_modifier)!=0&&(!simple||std::abs(emitter.inward_acceleration)>0.01F))
             particle.acceleration+=normalized(particle.position-origin_)*emitter.inward_acceleration;
     }
-    if(has(emitter,54))particle.acceleration+=wind_*emitter.wind_response;
+    if((modifiers&wind_modifier)!=0)particle.acceleration+=wind_*emitter.wind_response;
     particle.velocity+=particle.acceleration*delta;
     particle.motion_velocity=particle.velocity+particle.radial_velocity;
     if(emitter.inherit_emitter_motion&&emitter.parent_emitter==EmitterDefinition::no_parent)
@@ -945,8 +971,8 @@ void CpuSystem::step_segment(const float delta_seconds,AdvanceStats& stats,const
     std::size_t write{};
     {
     PhaseTimer timer(measure_phases_ ? &phase_ms_[1] : nullptr);
-    for(std::size_t read=0;read<particles_.size();++read){auto particle=particles_[read];const auto& emitter=definition_.emitters[particle.emitter_index];
-        if(frozen(particle.emitter_index)){particles_[write++]=particle;continue;}
+    for(std::size_t read=0;read<particles_.size();++read){auto& particle=particles_[read];const auto& emitter=definition_.emitters[particle.emitter_index];
+        if(frozen(particle.emitter_index)){if(write!=read)particles_[write]=particle;++write;continue;}
         if(time_>=particle.death_time||(detail_.local>0.7F&&emitter.killer_id==21&&particle.position.z<0)){
             emitters_[particle.emitter_index].free_slots.push_back(particle.draw_slot);
             --emitters_[particle.emitter_index].live;
@@ -957,7 +983,8 @@ void CpuSystem::step_segment(const float delta_seconds,AdvanceStats& stats,const
         // with an object-space acceleration rotated once by the current basis, moves it from there.
         update_particle(particle,emitter,delta_seconds);if(emitter.translater_id==26)follow(particle,motion);
         move_particle(particle,emitter,delta_seconds);
-        particles_[write++]=particle;
+        if(write!=read)particles_[write]=particle;
+        ++write;
     }
     particles_.resize(write);
     }

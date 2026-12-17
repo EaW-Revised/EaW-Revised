@@ -57,7 +57,7 @@ cp::GalacticAiLaneInbox::Entry battle(std::uint64_t tick, gc::PlayerId player, b
     cp::ConflictForce force; force.id = 60 + player; force.owner = player; force.parent = 50 + player; facts.conflict.forces = {force};
     if (returned) {
         cp::BattleResult result; result.conflict = facts.conflict.id; result.winner = player; result.retreat_player = player;
-        result.forces = {{force.id, cp::ForceDisposition::retreated}};
+        result.forces = {{force.id, cp::ForceDisposition::retreated}, {force.id + 1, cp::ForceDisposition::despawned}};
         facts.result = result;
     }
     facts.fleets = {50 + static_cast<eawr::sim::EntityId>(player)};
@@ -327,6 +327,13 @@ void story_globals_split() {
     auto deleted = set("AI_Only", auth::Value{});
     store.commit(deleted);
     expect(!store.values().contains("AI_Only"), "a story delete removes the key");
+    // L-55: a table is kept as its values and saved with the store.
+    const auth::ValueList list{auth::Value::text("alpha"), auth::Value{auth::ValueList{auth::Value{Number(2)}}}};
+    auto table_write = set("Hosts", auth::Value{list});
+    store.commit(table_write);
+    const auto* kept = std::get_if<auth::GlobalTable>(&store.values().at("Hosts"));
+    expect(table_write.load_notes.empty() && kept && auth::decode_global_table(*kept), "a table write is stored");
+    expect(!auth::decode_global_table(auth::GlobalTable{"junk"}), "bytes that are no table are refused");
     std::vector<std::uint8_t> stored; store.encode(stored);
     cp::GalacticStoryGlobals reloaded;
     const auto used = reloaded.restore_prefix(stored);
@@ -791,6 +798,27 @@ void billing_view_isolates_fiscal_refusal() {
     expect(once.first(2, fault) && !once.first(2, fault) && once.first(3, fault) && once.first(2, other) && !once.first(2, other),
         "a refusal is said once per player and refusal");
 }
+// GA-24: a script's budget read never follows the live funding once the AI published its budget: the lane may be changing it.
+void script_budgets_follow_the_publication() {
+    using Fixed = eawr::sim::math::Fixed;
+    const auto share = [](std::int64_t tenths) { gc::funding::Ledger ledger; ledger.categories[7].share = Fixed::from_raw(tenths * Fixed::scale / 10); return ledger; };
+    const std::array<gc::PlayerId, 2> players{1, 2};
+    eawr::script::foc::ai::GalacticFunding live;
+    gc::funding::State state; state[1] = share(2);
+    expect(static_cast<bool>(live.restore(std::move(state))), "the live funding loads");
+    cp::GalacticAiBillingView view;
+    const auto first = cp::script_budgets(view, live, players);
+    expect(first.size() == 1 && first.at(1) == *live.ledger(1), "before the first publication a script reads the AI's budget");
+    cp::GalacticAiBillingPublication shown; shown.ledgers = {{1, share(5)}};
+    cp::GalacticAiBillingPublication later; later.visible_at = 30; later.ledgers = {{1, share(9)}};
+    view.capture(shown);
+    expect(static_cast<bool>(view.publish_due(0)), "the budget is published");
+    view.capture(later);
+    expect(static_cast<bool>(view.publish_due(29)) && cp::script_budgets(view, live, players).at(1) == share(5),
+        "then it reads the published budget, not the live one and not a window that is not visible yet");
+    expect(static_cast<bool>(view.publish_due(30)) && cp::script_budgets(view, live, players).at(1) == share(9),
+        "and the next window's budget from its tick on");
+}
 // Async step 3b: a window finished and not adopted is saved as its own tagged block after the stage losses, and only while one waits.
 void finished_window_save() {
     using Fixed = eawr::sim::math::Fixed;
@@ -859,6 +887,7 @@ int case_galactic_ai_lane_inbox_tests() {
         type_switch_save();
         billing_view_visibility_and_save();
         billing_view_isolates_fiscal_refusal();
+        script_budgets_follow_the_publication();
         story_globals_split();
         stage_losses_reconcile();
         stage_loss_rebirth_after_readmission();

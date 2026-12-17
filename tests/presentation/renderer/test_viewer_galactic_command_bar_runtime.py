@@ -100,7 +100,7 @@ func _process(_delta):
                 self.assertTrue(bar["ground_enabled"])
                 self.assertEqual(bar["technology_visible"], faction != "underworld")
                 self.assertEqual(bar["pips"], 10)
-                self.assertEqual(bar["cycle"], "Day 1")
+                self.assertEqual(bar["cycle"], "Day: 1")
                 self.assertEqual(bar["account"], "12422")
                 self.assertEqual(bar["current_pip"], 0)
                 controls = {control["name"]: control for control in bar["controls"]}
@@ -207,10 +207,14 @@ func _process(_delta):
         self.assertGreater(clock["fiscal_end"], clock["fiscal_start"])
         # WGEP-59: live campaign setup initializes the first fiscal window.
         self.assertEqual(clock["fiscal_cycle"], 1)
-        self.assertEqual(bar["cycle"], "Day 1")
+        self.assertEqual(bar["cycle"], "Day: 1")
         self.assertEqual(bar["current_pip"], 0)
 
-    def test_double_mouse_key_toggle_submits_one_pause_and_speed_commands(self):
+    def test_mouse_clock_presses_each_submit_one_command(self):
+        # #10286: the clock presses are made by mouse and each one is one command. Since #7973 a press acts on what the pause
+        # button shows (the request in flight), so a second press in the same frame would reverse the first; the steps below
+        # wait on wall time for the session's answer. The Space key is not pressed here: without saved settings it starts the
+        # cinematic tour instead of pausing.
         initial, _ = self.capture(1, "accessible")
         hit_points = {control["name"]: [control["hit_rect"][0] + control["hit_rect"][2] / 2,
             control["hit_rect"][1] + control["hit_rect"][3] / 2]
@@ -220,6 +224,11 @@ func _process(_delta):
         driver = directory / "input.gd"
         driver.write_text('''extends SceneTree
 var frame = 0
+var resumed_at = 0
+var forwarded_at = 0
+var forward_released = false
+var paused_at = 0
+var pause_released = false
 var hit_points = JSON.parse_string(''' + repr(json.dumps(hit_points)) + ''')
 func _initialize():
     call_deferred("_start")
@@ -245,29 +254,31 @@ func click(name, down):
     event.position = position
     event.global_position = position
     Input.parse_input_event(event)
-func space_key():
-    for down in [true, false]:
-        var event = InputEventKey.new()
-        event.keycode = KEY_SPACE
-        event.pressed = down
-        Input.parse_input_event(event)
 func _process(_delta):
     frame += 1
+    var now = Time.get_ticks_msec()
     if frame == 20: click("b_space_tab", true)
     if frame == 21: click("b_space_tab", false)
     if frame == 25: click("b_planet_tab", true)
     if frame == 26: click("b_planet_tab", false)
+    # The session answers a press some ticks later; every step after the first waits for wall time, not frames.
     if frame == 30: click("b_play_pause", true)
     if frame == 31:
         click("b_play_pause", false)
-        space_key()
-    if frame == 50: click("b_fast_forward", true)
-    if frame == 51: click("b_fast_forward", false)
-    if frame == 70: click("b_play_pause", true)
-    if frame == 71:
+        resumed_at = now
+    if resumed_at > 0 and forwarded_at == 0 and now - resumed_at > 2500:
+        click("b_fast_forward", true)
+        forwarded_at = now
+    if forwarded_at > 0 and not forward_released and now - forwarded_at > 100:
+        click("b_fast_forward", false)
+        forward_released = true
+    if forward_released and paused_at == 0 and now - forwarded_at > 2500:
+        click("b_play_pause", true)
+        paused_at = now
+    if paused_at > 0 and not pause_released and now - paused_at > 100:
         click("b_play_pause", false)
-        space_key()
-    if frame == 120:
+        pause_released = true
+    if paused_at > 0 and now - paused_at > 4000:
         current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
         quit()
     return false
@@ -286,9 +297,10 @@ func _process(_delta):
         self.assertEqual(result.returncode, 0, data.get("failure") or result.stdout + result.stderr)
         for name in ["b_space_tab", "b_planet_tab", "b_play_pause", "b_fast_forward"]:
             self.assertIn("HUD_PRESS " + name, result.stdout + result.stderr)
-        self.assertEqual(data["live_session"]["submitted_orders"], 4)
+        # Setup pause: 1x and pause (2). Then resume (3), fast forward (4), and the pause: 1x (5) and pause (6) (TM-05).
+        self.assertEqual(data["live_session"]["submitted_orders"], 6)
         self.assertEqual(data["live_session"]["pause_depth"], 1)
-        self.assertEqual(data["live_session"]["strategic_speed_raw"], 2 * (1 << 24))
+        self.assertEqual(data["live_session"]["strategic_speed_raw"], 1 << 24)
         self.assertFalse(data["command_bar"]["space_tab"])
         self.assertEqual(data["map_input"]["selected"], initial["map_input"]["selected"])
         self.assertEqual(data["map_input"]["selection_invalidations"], 0)

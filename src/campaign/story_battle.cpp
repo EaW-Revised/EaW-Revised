@@ -1,6 +1,7 @@
 #include "story_battle.hpp"
 
 #include "checkpoint_fields_internal.hpp"
+#include "../script/foc/mode_time.hpp"
 #include "../script/foc/story_plot_bindings.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
 #include "eawr/script/numeric/q24_boundary.hpp"
@@ -215,11 +216,10 @@ public:
         auto options = inner_->before_service(executor, world, tick, scripts);
         if (!options) return options;
         if (auto served = serve(world, tick, scripts); !served) return Result::failure(served.error());
-        // The story script's threads run every tick, like the galactic story scripts; the host paces everything else.
-        if (auto paced = std::move(options.value().host_paced))
-            options.value().host_paced = [paced = std::move(paced)](std::uint64_t instance) {
-                return instance != foc::story_battle_instance && paced(instance);
-            };
+        // L-29: the story script's threads run only on its pumps (serve); its calls still arrive every tick (WST-16).
+        options.value().host_paced = [paced = std::move(options.value().host_paced)](std::uint64_t instance) {
+            return instance == foc::story_battle_instance || (paced && paced(instance));
+        };
         if (auto deferred = std::move(options.value().defer_instance))
             options.value().defer_instance = [deferred = std::move(deferred)](std::uint64_t instance) {
                 return instance != foc::story_battle_instance && deferred(instance);
@@ -264,13 +264,67 @@ public:
     }
 
 private:
-    // One story service per battle tick: the decided battle (WST-115), the mode time, the rewards, then the script calls the
-    // triggers asked for (WST-20), delivered before this tick's service.
+    // WST-39: whether `player` has no object left that counts. A ship still flying in or out counts, one in the reinforcement
+    // pool does not. A space battle has no base structures and no indigenous spawners, so those two are gone from the start.
+    class Forces final : public st::ForceQuery {
+    public:
+        explicit Forces(const tt::TacticalSession& world) : world_(world) {}
+        [[nodiscard]] bool gone(const tt::PlayerId player, const st::Destruction what, std::string_view) const override {
+            if (what == st::Destruction::all_structures || what == st::Destruction::all_spawners) return true;
+            return tt::story_force_gone(world_.victory(), world_.units(), player);
+        }
+    private:
+        const tt::TacticalSession& world_;
+    };
+
+    static core::Result<void> post_call(auth::ScriptScheduler& scripts, std::uint64_t& sequence, std::string name,
+        std::optional<std::string> argument = std::nullopt) {
+        auth::ScriptEvent event;
+        event.key = {scripts.completed_tick() + 1, foc::producer_foc_story, foc::story_battle_instance, sequence++};
+        event.target = foc::story_battle_instance;
+        event.kind = auth::ScriptEvent::Kind::call;
+        event.name = std::move(name);
+        if (argument) event.arguments.push_back(auth::Value::text(std::move(*argument)));
+        return scripts.submit_event(std::move(event));
+    }
+
+    // L-29: the battle's story script is paced like the other engine-serviced scripts. Its threads run on a pump when it has a
+    // numeric `ServiceRate` (0.2 in the story library) and either no numeric `LastService` (its first service) or the battle's
+    // elapsed seconds minus `LastService` strictly greater than the rate; the pump stamps `LastService`.
+    core::Result<void> pump_story(const tt::TacticalSession& world, auth::ScriptScheduler& scripts, std::uint64_t& sequence) {
+        auto rate = scripts.read_global(foc::story_battle_instance, "ServiceRate");
+        if (!rate) return core::Result<void>::failure(rate.error());
+        auto last = scripts.read_global(foc::story_battle_instance, "LastService");
+        if (!last) return core::Result<void>::failure(last.error());
+        const auto* seconds = rate.value() ? std::get_if<script::numeric::LuaNumber>(&rate.value()->data) : nullptr;
+        if (seconds == nullptr) return core::Result<void>::success();
+        const auto* since = last.value() ? std::get_if<script::numeric::LuaNumber>(&last.value()->data) : nullptr;
+        const script::numeric::LuaNumber now = foc::tactical_ai_detail::mode_seconds(world.completed_tick());
+        if (since != nullptr && !(*seconds < now - *since)) return core::Result<void>::success();
+        auth::ScriptEvent pump;
+        pump.key = {scripts.completed_tick() + 1, foc::producer_foc_story, foc::story_battle_instance, sequence++};
+        pump.target = foc::story_battle_instance;
+        pump.kind = auth::ScriptEvent::Kind::pump;
+        if (auto posted = scripts.submit_event(std::move(pump)); !posted) return posted;
+        auth::ScriptEvent stamp;
+        stamp.key = {scripts.completed_tick() + 1, foc::producer_foc_story, foc::story_battle_instance, sequence++};
+        stamp.target = foc::story_battle_instance;
+        stamp.kind = auth::ScriptEvent::Kind::assign;
+        stamp.name = "LastService";
+        stamp.parameter = auth::Value::number(now);
+        return scripts.submit_event(std::move(stamp));
+    }
+
+    // One story service per battle tick, in the original's order: the calls the battle's events asked for since the last
+    // service (the decided battle, WST-115, among them) and Escape (WST-122), then the script's pump (L-29), then the plot's
+    // own service at the mode time, its rewards and the trigger calls it asked for (WST-20). All reach the script in this
+    // tick's script service.
     core::Result<void> serve(const tt::TacticalSession& world, const tt::TacticalTick& tick, auth::ScriptScheduler& scripts) {
         auto& state = *state_;
         auto& engine = *state.engine;
-        // WST-53: the plot's first service follows the script's start (Base_Definitions and main run in the battle's first
-        // script service), as in the galactic story host, so the state machine is running when the first trigger arrives.
+        // WST-53: the plot's first service follows the script's start (Base_Definitions and the creation of main, in the
+        // battle's first script service), so the script's first pump, which comes first in that service, has entered the
+        // state machine's first state when the first trigger arrives.
         if (scripts.completed_tick() == 0) return core::Result<void>::success();
         // OA-05: a held arrival whose story script is not running (none named, or it failed) is released, so the attacker's
         // fleet cannot stay hidden for a gap of ours.
@@ -288,34 +342,27 @@ private:
                 if (auto told = engine.notify(std::nullopt, won); !told) return told;
             }
         }
+        const auto running = scripts.instances();
+        const bool scripted = !state.module.empty()
+            && std::binary_search(running.begin(), running.end(), foc::story_battle_instance);
+        std::uint64_t sequence = 2;
+        const auto deliver = [&](const std::vector<st::ScriptCall>& calls) -> core::Result<void> {
+            if (!scripted) return core::Result<void>::success();
+            for (const auto& call : calls)
+                if (auto posted = post_call(scripts, sequence, "Story_Event_Trigger", call.event); !posted) return posted;
+            return core::Result<void>::success();
+        };
+        const bool escape = std::exchange(state.escape_pending, false);
+        if (scripted && escape)
+            if (auto posted = post_call(scripts, sequence, "Story_Handle_Esc"); !posted) return posted;
+        if (auto delivered = deliver(engine.take_script_calls()); !delivered) return delivered;
+        if (scripted) if (auto pumped = pump_story(world, scripts, sequence); !pumped) return pumped;
         auto time = Fixed::from_ratio(static_cast<std::int64_t>(world.completed_tick()), 30);
         if (!time) return core::Result<void>::failure(time.error());
         if (auto served = engine.service(time.value(), false); !served) return served;
+        if (auto served = engine.service_destroyed(Forces(world)); !served) return served;
         if (auto applied = apply_rewards(state); !applied) return applied;
-        const auto calls = engine.take_script_calls();
-        const bool escape = std::exchange(state.escape_pending, false);
-        if ((calls.empty() && !escape) || state.module.empty()) return core::Result<void>::success();
-        const auto running = scripts.instances();
-        if (!std::binary_search(running.begin(), running.end(), foc::story_battle_instance)) return core::Result<void>::success();
-        std::uint64_t sequence = 2;
-        if (escape) { // WST-122: the script's Story_Handle_Esc, before this tick's trigger calls
-            auth::ScriptEvent event;
-            event.key = {scripts.completed_tick() + 1, foc::producer_foc_story, foc::story_battle_instance, sequence++};
-            event.target = foc::story_battle_instance;
-            event.kind = auth::ScriptEvent::Kind::call;
-            event.name = "Story_Handle_Esc";
-            if (auto posted = scripts.submit_event(std::move(event)); !posted) return posted;
-        }
-        for (const auto& call : calls) {
-            auth::ScriptEvent event;
-            event.key = {scripts.completed_tick() + 1, foc::producer_foc_story, foc::story_battle_instance, sequence++};
-            event.target = foc::story_battle_instance;
-            event.kind = auth::ScriptEvent::Kind::call;
-            event.name = "Story_Event_Trigger";
-            event.arguments.push_back(auth::Value::text(call.event));
-            if (auto posted = scripts.submit_event(std::move(event)); !posted) return posted;
-        }
-        return core::Result<void>::success();
+        return deliver(engine.take_script_calls());
     }
 
     std::shared_ptr<RuntimeState> state_;

@@ -25,16 +25,28 @@ bool known_planet(const GalacticSetup& setup, PlanetId id) {
         [](const auto& row, auto key) { return row.id < key; });
     return at != setup.planets.end() && at->id == id;
 }
+// GA-17: a script's Make_Ally / Make_Enemy writes one directed relation row's enemy flag, so that flag alone may differ from the
+// authored inputs; a player's own row has no writer.
+bool nested_creation_matches(const std::optional<NestedCreationSetup>& state, const std::optional<NestedCreationSetup>& authored) {
+    if (!state || !authored) return !state && !authored;
+    return state->fleet_type == authored->fleet_type && state->squadron_type == authored->squadron_type
+        && state->types == authored->types
+        && std::equal(state->relations.begin(), state->relations.end(), authored->relations.begin(), authored->relations.end(),
+            [](const auto& row, const auto& start) {
+                return row.player == start.player && row.other == start.other
+                    && (row.enemy == start.enemy || row.player != row.other);
+            });
+}
 constexpr std::int64_t player_scalar_bound = std::int64_t{1} << 48;
 
 } // namespace
 
 Problem production_problem(const GalacticSetup& setup, const ProductionSetup& state) {
     const auto& authored = *setup.production;
-    // Authored registries never change after setup (no writer exists), so the restored copy must equal the setup's.
+    // Authored registries never change after setup (only the stance writes above exist), so the restored copy must match the setup's.
     if (state.maximum_human_queue != authored.maximum_human_queue) return "restored production queue limit differs from setup";
     if (state.technology_types != authored.technology_types) return "restored technology registry differs from setup";
-    if (state.nested_creation != authored.nested_creation) return "restored nested creation inputs differ from setup";
+    if (!nested_creation_matches(state.nested_creation, authored.nested_creation)) return "restored nested creation inputs differ from setup";
     if (state.fleet_blockers.has_value() != authored.fleet_blockers.has_value())
         return "restored fleet blocker declarations differ from setup";
     if (state.fleet_blockers && (state.fleet_blockers->size() > galactic_max_objects
@@ -49,7 +61,8 @@ Problem production_problem(const GalacticSetup& setup, const ProductionSetup& st
         if (row.population_used.raw() < 0 || row.population_used.raw() > player_scalar_bound
             || !strictly_ascending(row.counts, [](const auto& count) { return count.type; })
             || !strictly_ascending(row.locked, [](auto id) { return id; })
-            || !strictly_ascending(row.unlocked, [](auto id) { return id; }))
+            || !strictly_ascending(row.unlocked, [](auto id) { return id; })
+            || !strictly_ascending(row.disabled, [](auto id) { return id; }))
             return "restored player census or lock table is unordered or out of range";
         for (const auto& count : row.counts)
             if (count.type == 0 || count.owned > galactic_max_objects || count.historical > galactic_max_commands)
@@ -63,8 +76,8 @@ Problem production_problem(const GalacticSetup& setup, const ProductionSetup& st
         if (row.offers.rows() != original.offers.rows()) return "restored production offers differ from setup";
         if (!listed_or_none(setup, row.target_owner) || !listed_or_none(setup, row.starbase_owner)
             || !listed_or_none(setup, row.ground_occupier) || !listed_or_none(setup, row.orbit_occupier)
-            || row.ground_level < 0 || row.ground_level > 5 || row.space_level < 0 || row.space_level > 5
-            || row.maximum_space_level < 0 || row.maximum_space_level > 5 || row.ground_slots < 0 || row.space_slots < 0
+            || row.ground_level < 0 || row.ground_level > 5 || row.space_level < 0
+            || row.maximum_space_level < 0 || row.ground_slots < 0 || row.space_slots < 0
             || row.landed_transports < 0 || row.maximum_ground_forces < 0)
             return "restored production planet gates are out of range";
         if (!strictly_ascending(row.objects, [](const auto& object) { return object.id; }))
@@ -116,6 +129,13 @@ Problem income_problem(const GalacticSetup& setup, const IncomeState& state, con
         earliest = std::min(earliest, row.first_expired_frame);
     }
     if (earliest != blocker_next_expiry) return "restored income blocker expiry differs from its rows";
+    // WGEP-10: searched by (planet, source).
+    if (state.withdrawn.size() > galactic_max_objects
+        || !strictly_ascending(state.withdrawn, [](const auto& row) { return std::pair{row.planet, row.source}; }))
+        return "restored withdrawn income sources are unordered or duplicated";
+    if (std::any_of(state.withdrawn.begin(), state.withdrawn.end(),
+            [&](const auto& row) { return !row.source || !known_planet(setup, row.planet); }))
+        return "restored withdrawn income source has no source or no planet";
     return std::nullopt;
 }
 

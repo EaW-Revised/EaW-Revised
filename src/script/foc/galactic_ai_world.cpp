@@ -98,6 +98,8 @@ void GalacticWorld::memory_inventory(diagnostics::GcMemory& m) const {
         m.row(prefix + ".visibility", s.visibility, s.flags, s.hints, s.visibility_index);
         m.row(prefix + ".space_conflicts", s.space_conflicts);
         m.row(prefix + ".conversions", s.conversions);
+        m.row(prefix + ".ground_conflicts", s.ground_conflicts);
+        m.row(prefix + ".conflict_roles", s.conflict_roles);
         m.row(prefix + ".tokens", s.late_token_ids, s.late_tokens);
     }
     m.row("gc.perception.shared_tokens", token_ids_, tokens_);
@@ -1318,9 +1320,30 @@ std::vector<Target> GalacticWorld::new_targets(const Engine& engine) const {
 bool GalacticWorld::target_alive(const Target& target) const { return target.object != 0 && planet(target.object) != nullptr; }
 bool GalacticWorld::target_matches(tactical::PlayerId owner, const std::set<std::string>& flags, const Target* target) const {
     const auto* row = target ? planet(target->object) : nullptr; if (!row) return false;
-    const auto* other = player(row->planet.owner);
+    const auto holder = perceived_owner(owner, *row);
+    if (holder == owner) return flags.contains("FRIENDLY");
+    const auto* other = player(holder);
     if (!other || other->neutral) return flags.contains("NEUTRAL");
-    return flags.contains(allied(owner, other->player) ? "FRIENDLY" : "ENEMY");
+    return !allied(owner, holder) && flags.contains("ENEMY");
+}
+// WGA-258: the owner the player's AI perceives, the target of the planet's political control. With the AI's galactic fog on,
+// a planet whose owner is hidden answers the remembered one.
+tactical::PlayerId GalacticWorld::perceived_owner(tactical::PlayerId owner, const PlanetRow& row) const {
+    if (!bound().snapshot_ || !bound().snapshot_->observer()) return row.planet.owner;
+    if (setup_.uses_fog) {
+        const auto reads = sequential_reads();
+        static const std::vector<std::string> path{"VARIABLE_TARGET", "TARGETPLAYERID"};
+        static const std::vector<Binding> no_bindings;
+        PlayerAi who; who.player = owner;
+        const auto context = goal_context(who, nullptr);
+        auto& mine = shard(owner);
+        const auto token = intern_token(mine, path);
+        const auto seen = read(GalacticQueryKey{owner, context.enemy, context.human, row.planet.id, token_of(mine, token).tokens,
+            no_bindings, token}, ReadMode::read_only);
+        return seen ? static_cast<tactical::PlayerId>(truncate(*seen)) : row.planet.owner;
+    }
+    const auto* facts = find_row(bound().snapshot_->observer()->planets, row.planet.id, [](const auto& at) { return at.planet; });
+    return facts ? facts->target_owner : row.planet.owner;
 }
 std::optional<galactic::PlanetId> GalacticWorld::containing_planet(sim::EntityId object) const {
     const auto containing = bound().reader_.containing(object);

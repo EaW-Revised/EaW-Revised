@@ -6,6 +6,7 @@
 #include "viewer_path.hpp"
 #include "viewer_load_notes.hpp"
 #include "menu_timeline.hpp"
+#include "gpu_memory_trace.hpp"
 
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/data/xml.hpp"
@@ -401,7 +402,8 @@ struct AttractRunner::State final {
             << "  \"audio_events\": {\"refused\": " << status.audio_events_refused
             << ", \"admitted\": " << status.audio_events_admitted
             << ", \"started\": " << status.audio_events_started
-            << ", \"deaths_2d_refused\": " << status.audio_deaths_2d_refused << "},\n"
+            << ", \"deaths_2d_refused\": " << status.audio_deaths_2d_refused
+            << ", \"sample_loads\": " << status.audio_sample_loads << "},\n"
             << "  \"buses_muted\": {\"during\": " << buses_during << ", \"after\": " << buses_after << "},\n"
             << "  \"session_freed\": " << (freed ? "true" : "false") << ",\n"
             << "  \"failure\": " << json(failure) << "\n}\n";
@@ -590,6 +592,9 @@ void AttractRunner::process(const double delta, const bool dialog_active, const 
         state.host->show();
         MenuTimeline::mark("attract_visible");
         MenuTimeline::report("attract_visible");
+        // The texture upload phase counts pool lookups too. Record actual uploads and
+        // reuse after the visibility mark, only when collecting the menu timeline.
+        if (MenuTimeline::enabled()) gpu_memory_trace.sample("attract_visible");
         return;
     }
     if (std::isfinite(delta)) state.reveal_elapsed += std::max(0.0, delta);

@@ -125,7 +125,9 @@ std::uint16_t opcode_of(const CommandPayload& payload) noexcept {
                           },
                           [](const DebugSetPlanetOwner&) { return session_opcodes::debug_set_planet_owner; },
                           [](const DebugSetFleetOrbit&) { return session_opcodes::debug_set_fleet_orbit; },
-                          [](const TacticalLayerCommand& command) { return std::uint16_t{command.opcode}; },
+                          [](const TacticalLayerCommand& command) {
+                              return static_cast<std::uint16_t>(command.opcode | (command.paused ? tactical_paused_flag : 0U));
+                          },
                           [](const CreateFleet&) { return galactic_opcodes::create_fleet; },
                           [](const AddFleetMembers&) { return galactic_opcodes::add_members; },
                           [](const RemoveFleetMembers&) { return galactic_opcodes::remove_members; },
@@ -697,9 +699,10 @@ std::optional<CommandPayload> decode_payload(
         return std::nullopt;
     }
     case CommandLayer::tactical: {
-        if (opcode == 0 || opcode > 0xffU) return std::nullopt;
+        if ((opcode & 0xffU) == 0 || opcode > (0xffU | tactical_paused_flag)) return std::nullopt;
         TacticalLayerCommand command;
-        command.opcode = static_cast<std::uint8_t>(opcode);
+        command.opcode = static_cast<std::uint8_t>(opcode & 0xffU);
+        command.paused = (opcode & tactical_paused_flag) != 0;
         if (!reader.read_u64(command.conflict)) return std::nullopt;
         command.body.assign(bytes.begin() + 8, bytes.end());
         return CommandPayload{command};

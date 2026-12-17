@@ -284,10 +284,10 @@ ordinary ions. Their temporary engine disable follows EN-08 and EN-09.
   history keeps linear lead. The captured muzzle origin and member selection remain separate
   upstream inputs, so circular-lead parity alone does not establish ordinary battle parity.
 - **WWP-52** (debug build, EWW-09; space-damage DG-24) Scatter uses the type's
-  `Targeting_Fire_Inaccuracy_Fixed_Radius` when it sets one; else a radius of the spatial distance
+  `Targeting_Fire_Inaccuracy_Fixed_Radius` when it sets one (space-damage DG-24: a cube of twice the radius); else a radius of the spatial distance
   times its `Targeting_Fire_Inaccuracy` row for the target (doubled in space) over its
-  `Targeting_Max_Attack_Distance`. No M2 unit authors either tag, so no M2
-  unit weapon scatters. Whether its draw is a cube as in DG-24 or a sphere is **unverified**; the fighters' `Fire_Inaccuracy_Distance` rows are hardpoint data and are
+  `Targeting_Max_Attack_Distance`. In space the Broadside, the Marauder and the Underworld defense satellite author the
+  fixed radius; the draw is the cube of DG-24. The fighters' `Fire_Inaccuracy_Distance` rows are hardpoint data and are
   not read for it. A laser flies at the scattered point; a missile keeps the scatter as its offset.
 - **WWP-53** (debug build, EWW-09; space-weapon-fire W-09) `Fires_Forward` yes: the shot leaves along
   the unit's facing, with no cone test. Otherwise the fired-at point must lie within

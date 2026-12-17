@@ -303,6 +303,29 @@ void test_player_reveal_numeric_boundaries() {
     expect(floored && floored.value().reveal_range(10, 1) == units(10), "WBR-01: negative aggregate floors without overflowing multiplication");
 }
 
+// V-03/WSQ-05a: a craft that is its own squadron is a team of one and reveals the team's circle; the same type
+// inside a larger squadron does not, and a craft that reveals farther than its team keeps its own range.
+void test_team_of_one_reveal() {
+    const std::vector<tactical::Player> players{{1, 0, 1, 1}, {2, 1, 2, 1}};
+    tactical::SensorProfile quiet{10, {}};
+    quiet.reveals = false;
+    quiet.team_of_one_range = units(800);
+    tactical::SensorProfile far{11, units(1000)};
+    far.team_of_one_range = units(800);
+    const std::vector<tactical::SensorProfile> sensors{quiet, far};
+    const std::vector<tactical::UnitState> sources{unit(1, 10, 1, at(0, 0)), unit(3, 10, 1, at(5000, 0)), unit(4, 11, 1, at(-5000, 0))};
+    const std::vector<tactical::Squadron> squadrons{{1, {1}}, {2, {3}}, {4, {4}}};
+    const auto made = tactical::SensorField::build(players, sources, sensors, {}, {}, squadrons);
+    expect(static_cast<bool>(made), "V-03: the team-of-one field builds");
+    if (!made) return;
+    const auto& field = made.value();
+    expect(field.reveal_range(10, 1, 1) == units(800), "V-03: a craft alone reveals its team's range");
+    expect(!field.reveal_range(10, 1, 3), "V-03: a squadron member takes no team-of-one range");
+    expect(field.reveal_range(11, 1, 4) == units(1000), "V-03: a wider own range wins over the team's");
+    expect(field.visible_to(2, at(800, 0)) == 0b11, "V-03: the team of one marks the enemy inside its circle");
+    expect(field.visible_to(2, at(5000, 0)) == 0b10, "V-03: the squadron member marks nothing");
+}
+
 // --- Oracle fixture ------------------------------------------------------------------------
 
 [[nodiscard]] std::vector<std::uint8_t> read_bytes(const std::string& path) {
@@ -484,6 +507,7 @@ int main(const int argc, char** argv) {
     test_index_rejects_bad_ids();
     test_team_sharing_and_sensor_table();
     test_player_reveal_numeric_boundaries();
+    test_team_of_one_reveal();
     test_visibility_fixture(argv[1]);
     test_session_visibility_across_workers();
     if (failures != 0) {

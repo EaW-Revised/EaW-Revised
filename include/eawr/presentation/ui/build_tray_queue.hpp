@@ -58,6 +58,25 @@ struct QueueItem final {
 [[nodiscard]] std::optional<std::size_t> queue_cancel_target(std::span<const QueueKey> now,
     std::span<const std::uint64_t> shown_build_ids, std::uint64_t player);
 
+// GBT-21: where the "+N" item starts: the queue index of its first hidden entry in the queue as it is NOW, or none when
+// the queue fits `slots` items (no "+N" then).
+[[nodiscard]] std::optional<std::size_t> queue_overflow_first(std::span<const QueueKey> now,
+    std::size_t slots = queue_strip_slots);
+
+// What stands behind "+N": the hidden entries counted per type, in the order each type first appears. Empty without "+N".
+struct QueueOverflowCount final {
+    std::uint64_t type{};
+    std::size_t count{};
+    friend bool operator==(const QueueOverflowCount&, const QueueOverflowCount&) = default;
+};
+[[nodiscard]] std::vector<QueueOverflowCount> queue_overflow_counts(std::span<const QueueKey> now,
+    std::size_t slots = queue_strip_slots);
+
+// GBT-21: the entry a right-click on "+N" removes: the LAST entry of the queue as it is NOW, only while "+N" still exists
+// and `player` built that entry (never another player's, and a stale click after the overflow is gone does nothing).
+[[nodiscard]] std::optional<std::size_t> queue_overflow_cancel_target(std::span<const QueueKey> now,
+    std::uint64_t player, std::size_t slots = queue_strip_slots);
+
 // GBT-19: the horizontal places of the 7 + 7 slots over a tray from `left` to `right`, pixels. `centre_gap` stays free in
 // the middle for the tray's handle, `side_pad` at each end. An entry is `native` (the bar's own entry size) or, when the
 // pitch is narrower, the pitch less `slot_gap`; `scale` is that size over `native` (never above 1).
@@ -69,14 +88,35 @@ struct QueueStripRow final {
 [[nodiscard]] std::optional<QueueStripRow> queue_strip_row(float left, float right, float centre_gap, float side_pad,
     float slot_gap, float native);
 
-// GBT-23: the bar's queue lights. Cell i is what the bar paints directly under queue place i, one place pitch wide, at
-// most 32 units deep and never past the top of the build cards. `centres` are one lane's authored queue places (shell
-// units, left to right). The seven cells keep the end cells at the ends and repeat the middle ones. Empty when the places
-// are not level or there is no room under them.
+// GBT-23: the bar's queue lights. A lane's authored cell i is what the bar paints directly under queue place i, one place
+// pitch wide, at most 32 units deep and never past the top of the build cards. `centres` are one lane's authored queue
+// places (shell units, left to right). Empty when the places are not level or there is no room under them.
 struct QueuePlace final {
     float x{}, y{};
 };
-[[nodiscard]] std::vector<presentation::ui::ShellRect> queue_light_cells(std::span<const QueuePlace> centres, float card_top);
+[[nodiscard]] std::vector<presentation::ui::ShellRect> queue_authored_light_cells(std::span<const QueuePlace> centres, float card_top);
+
+// How well one authored cell matches its own mirror image: what is left of the colour difference (relative to the lamp
+// window's brightness, 0 = identical) at the best small sideways shift, and that shift as a share of the cell width.
+struct QueueLightFit final {
+    float shape{}, shift{};
+};
+inline constexpr float queue_light_shape_limit = 0.30F, queue_light_shift_limit = 0.12F;
+// `rgb`: the cell's picture, `width` x `height` x 3 floats (premultiplied colour, row 0 on top). The lamp window is the
+// middle 60% of the cell, the shift is looked for within 18% of its width.
+[[nodiscard]] QueueLightFit queue_light_fit(std::span<const float> rgb, int width, int height);
+
+// One of a lane's seven light cells: the authored cell to draw and whether it is drawn flipped left to right.
+struct QueueLightCell final {
+    presentation::ui::ShellRect rect;
+    bool mirrored{};
+};
+// The seven cells of five authored ones (`fits` one per authored cell, the middle three count): 0 .. k, k mirrored, k,
+// k+1 .. 4, so that every join is either authored or two identical pixel columns meeting. k is the middle cell that best
+// matches its mirror image; it is mirrored only when it passes the limits above, otherwise repeated plain. Any other count
+// of cells has no mirror: its middle cells repeat in order. Empty when `authored` is empty.
+[[nodiscard]] std::vector<QueueLightCell> queue_light_sequence(std::span<const presentation::ui::ShellRect> authored,
+    std::span<const QueueLightFit> fits);
 
 // The shell point (units, y up) a mesh shows the texture coordinate (u, v) at; none when no triangle maps it.
 [[nodiscard]] std::optional<std::pair<float, float>> shell_point_at_uv(std::span<const data::ui::ShellTriangle> triangles,

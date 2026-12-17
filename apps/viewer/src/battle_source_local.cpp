@@ -6,6 +6,8 @@
 #include "menu_timeline.hpp"
 #include "eawr/scene/model_prefetch.hpp"
 #include "eawr/units/simulation_model.hpp"
+#include "eawr/units/placement_index.hpp"
+#include "eawr/data/tag_trace.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "eawr/platform/saved_games.hpp"
 #include "eawr/platform/live_ai.hpp"
@@ -40,12 +42,42 @@ namespace {
     return missing;
 }
 
+// A map can name a type the default production, squadron or script closure already reaches. Adding
+// every placement as a root would reorder that closure and change the match identity. Determine the
+// very same missing roots, using the default obstacle winners for hazard classification as before.
+struct AttractPlan final {
+    skirmish::StartInputs inputs;
+    std::set<std::string> missing;
+};
+
+[[nodiscard]] std::optional<AttractPlan> plan_attract(const skirmish::Fixture& fixture, const vfs::Vfs& filesystem,
+    const data::Catalog& catalog, std::span<const std::string> names, const std::atomic<bool>* cancel) {
+    // Diagnostic tag tracing needs the original loader visits. Keep the original stages on any
+    // failed probe too, so the authoritative loader owns failure ordering and diagnostics.
+    // If the ordinary roots should suffice, skip the probe and keep the original post-load
+    // check. Even an unexpected miss still gets its extended pass in stage 2.
+    if (data::tag_trace::enabled() || units::default_map_roots_cover(catalog, names)) return std::nullopt;
+    units::LoadInput request;
+    request.catalog = &catalog;
+    request.filesystem = &filesystem;
+    request.space_map = fixture.map;
+    request.cancel = cancel;
+    auto index = units::load_space_placement_index(std::move(request));
+    if (!index) return std::nullopt;
+    auto inputs = skirmish::read_start_inputs(fixture, filesystem, catalog, index.value());
+    if (!inputs) return std::nullopt;
+    auto missing = missing_placed_types(inputs.value(), index.value());
+    inputs.value().tables = nullptr; // rebound to the complete tables in the next stage
+    return AttractPlan{std::move(inputs).value(), std::move(missing)};
+}
+
 // What the attract preparation's stages 1-3 read from the options, copied on the main thread when the stages are built:
 // the stages may run on the load worker, which must not read the view's options.
 struct AttractInputs final {
     std::string map;
     std::uint64_t seed{};
     std::vector<std::pair<std::uint32_t, std::string>> ai;
+    std::vector<std::string> placement_names;
     std::vector<std::filesystem::path> model_volumes;
 };
 
@@ -126,6 +158,7 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
         inputs.map = options_.skirmish.map.value_or(std::string{});
         inputs.seed = options_.skirmish.seed.value_or(0U);
         inputs.ai = options_.attract_ai;
+        inputs.placement_names = options_.attract_placement_names;
         inputs.model_volumes = options_.model_volumes;
         local->attract = std::move(inputs);
     }
@@ -189,6 +222,13 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
                 return false;
             }
             fixture = std::move(selected).value();
+            if (auto plan = plan_attract(fixture, filesystem, catalog, local->attract->placement_names, channel->cancel.get())) {
+                // All dependencies have been planned. The temporary index has already been released.
+                local->inputs = std::move(plan->inputs);
+                local->tables = load_attract_tables(*local->attract, *channel, filesystem, catalog, failure,
+                    fixture.map, plan->missing, "tables");
+                return local->tables.has_value();
+            }
         }
         if (kind == LocalStartKind::selected && !local->prepared) {
             auto result = [&]() {
@@ -215,16 +255,17 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
     // 2: the start inputs (and, for a demo map, the tables of the types its placed forces name).
     stages.push_back([&filesystem, &catalog, attract, destroyed_planet, local, channel](std::string& failure) -> bool {
         auto& tables = local->tables;
+        const bool planned = attract && local->inputs.has_value();
         if (local->prepared) {
             local->inputs = std::move(local->prepared->inputs);
-        } else {
+        } else if (!planned) {
             auto inputs = skirmish::read_start_inputs(local->fixture, filesystem, catalog, *tables);
             if (!inputs) { failure = "live session start inputs: " + core::format_diagnostic(inputs.error()); return false; }
             local->inputs = std::move(inputs).value();
         }
         local->inputs->tables = &*tables;
         if (destroyed_planet) local->inputs->destroyed_planet_backdrop = true;
-        if (attract) {
+        if (attract && !planned) {
             const auto missing = missing_placed_types(*local->inputs, *tables);
             if (!missing.empty()) {
                 auto extended = load_attract_tables(*local->attract, *channel, filesystem, catalog, failure, local->fixture.map, missing, "placed");

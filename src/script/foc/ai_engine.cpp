@@ -168,7 +168,12 @@ std::optional<authoritative::Value> Engine::global_value(const std::string& name
     return global_value_of(found->second);
 }
 authoritative::Value Engine::global_value_of(const GlobalScalar& scalar) {
-    return std::visit([](const auto& value) { return authoritative::Value{value}; }, scalar);
+    return std::visit([](const auto& value) {
+        if constexpr (std::is_same_v<std::decay_t<decltype(value)>, authoritative::GlobalTable>)
+            // Every stored table was encoded or validated on load.
+            return authoritative::decode_global_table(value).value_or(authoritative::Value{});
+        else return authoritative::Value{value};
+    }, scalar);
 }
 void Engine::replace_globals(GlobalValues values) {
     if (values == globals_) return;
@@ -322,7 +327,7 @@ std::string Engine::goal_type_name(const std::uint64_t plan_id) const {
 
 // FH-13 with EX-02: the AI player's own moving objects, except squadron members, star bases and
 // the units a TaskForce holds.
-bool Engine::in_freestore(const ViewUnit& unit, tactical::PlayerId player) const {
+bool Engine::in_freestore(const ViewUnit& unit, tactical::PlayerId player, const bool held_offered) const {
     if (unit.owner != player || unit.craft || unit.ai_excluded) return false; // TL-08: Prevent_AI_Usage(true) removes it
     // EX-13: arrival registers the ship with AI freestore, even after its plan times out.
     if (host_->ai_world->available() && host_->ai_world->arriving(unit.id)) return false;
@@ -336,7 +341,7 @@ bool Engine::in_freestore(const ViewUnit& unit, tactical::PlayerId player) const
     // count: the lock is filed under the owner at commit time (and, after a restore, under the owner at that time),
     // so a unit that changed owner since is still held.
     if (order_locked(unit.id)) return false;
-    return ai == nullptr || !ai->assigned.contains(unit.id);
+    return ai == nullptr || held_offered || !ai->assigned.contains(unit.id);
 }
 
 bool Engine::order_locked(sim::EntityId unit) const {

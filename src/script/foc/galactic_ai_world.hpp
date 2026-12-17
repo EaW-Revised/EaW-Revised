@@ -367,6 +367,13 @@ struct GalacticPlanetStamp {
     galactic::PlanetId planet{};
     std::uint64_t frame{};
 };
+// WGA-517: one player evaluator's frame of the last conflict it took part in. Roles keep the original's save order.
+enum class GalacticConflictRole : std::uint32_t { space_defender, space_attacker, ground_defender, ground_attacker };
+struct GalacticRoleStamp {
+    tactical::PlayerId player{};
+    GalacticConflictRole role{};
+    std::uint64_t frame{};
+};
 struct GalacticPerceptionState {
     // F archives these value records with its versioned manager state.
     std::vector<GalacticCachedValue> cache;
@@ -375,6 +382,8 @@ struct GalacticPerceptionState {
     std::vector<GalacticHint> hints;
     std::vector<GalacticPlanetStamp> space_conflicts;
     std::vector<GalacticPlanetStamp> conversions;
+    std::vector<GalacticPlanetStamp> ground_conflicts;
+    std::vector<GalacticRoleStamp> conflict_roles;
 };
 struct GalacticPerceptionWork {
     std::uint64_t prepared_planets{}, prepared_objects{}, prepared_routes{}, producer_offers{};
@@ -615,7 +624,9 @@ public:
     // defensive structures. Category zero requests the unfiltered total.
     [[nodiscard]] std::optional<Real> target_enemy_force(const Context&, galactic::ProductionDomain,
         std::uint64_t category = 0) const;
+    // WGA-515: the owner half of the planet filter; Engine::target_matches adds AI usability.
     [[nodiscard]] bool target_matches(tactical::PlayerId, const std::set<std::string>&, const Target*) const override;
+    [[nodiscard]] const std::shared_ptr<const galactic::GalacticSnapshot>& completed_world() const noexcept { return bound().snapshot_; }
     [[nodiscard]] std::vector<Target> targets(const Engine&, const PlayerAi&) const override;
     [[nodiscard]] std::vector<Target> new_targets(const Engine&) const override;
     [[nodiscard]] bool target_alive(const Target&) const override;
@@ -721,6 +732,9 @@ public:
     // WGA-65: refresh existing bindings on gain AND loss, before recording hidden.
     void visibility_changed(tactical::PlayerId, galactic::PlanetId, bool visible, std::uint32_t mask = 0);
     void space_conflict_ended(galactic::PlanetId, std::uint64_t synchronized_frame);
+    void ground_conflict_ended(galactic::PlanetId, std::uint64_t synchronized_frame);
+    // WGA-517: a conflict started; the defending and invading players' evaluators keep the frame.
+    void conflict_began(tactical::PlayerId defender, tactical::PlayerId invader, bool ground, std::uint64_t synchronized_frame);
     // WGA-513: the planet's owner changed at this synchronized frame.
     void planet_converted(galactic::PlanetId, std::uint64_t synchronized_frame);
 
@@ -762,6 +776,7 @@ private:
     [[nodiscard]] const PlanetRow* planet(galactic::PlanetId) const;
     [[nodiscard]] const GalacticPlayerFacts* player(tactical::PlayerId) const;
     [[nodiscard]] bool allied(tactical::PlayerId, tactical::PlayerId) const;
+    [[nodiscard]] tactical::PlayerId perceived_owner(tactical::PlayerId, const PlanetRow&) const;
     enum class ReadMode { ordinary, read_only, archived };
     [[nodiscard]] std::optional<Real> lookup(const Context&, const Lookup&, const std::vector<Binding>&, ReadMode mode = ReadMode::ordinary) const;
     [[nodiscard]] std::optional<Real> uncached(const GalacticQueryKey&, ReadMode mode = ReadMode::ordinary) const;
@@ -950,6 +965,8 @@ private:
         std::vector<GalacticHint> hints;
         std::vector<GalacticPlanetStamp> space_conflicts;
         std::vector<GalacticPlanetStamp> conversions;
+        std::vector<GalacticPlanetStamp> ground_conflicts;
+        std::vector<GalacticRoleStamp> conflict_roles;
         std::map<std::tuple<tactical::PlayerId, galactic::PlanetId, std::uint32_t>, std::size_t> visibility_index;
         // Tokens first interned during a pass: the shared table below is only written while the world is loaded.
         std::map<std::vector<std::string>, std::uint64_t> late_token_ids;

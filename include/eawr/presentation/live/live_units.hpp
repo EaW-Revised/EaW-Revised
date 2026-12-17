@@ -81,15 +81,18 @@ struct LiveUnitPose {
                                                           bool reveal = false,
                                                           std::span<const sim::EntityId> fading = {});
 
-// The same interpolation with tick-cached visibility and a reusable output buffer. Independent
-// pose arithmetic may run on the viewer executor; every task writes one preallocated pose.
+// The same interpolation with tick-cached visibility and a reusable output buffer. Both ID lists
+// ascend. Each task on the viewer executor writes a disjoint block of preallocated poses.
+// An optional ascending list of requested IDs restricts interpolation to a subset, even under
+// reveal. The empty list requests the ordinary full frame. Repeated IDs produce one pose.
 // Small frames stay inline. False means the executor failed; no partial frame may be drawn.
 [[nodiscard]] bool interpolate_visible_units(const sim::tactical::TacticalSnapshot& previous,
                                              const sim::tactical::TacticalSnapshot& latest,
                                              double alpha, std::span<const sim::EntityId> visible,
                                              bool reveal, std::span<const sim::EntityId> fading,
                                              std::vector<LiveUnitPose>& poses,
-                                             const particles::StepExecutor* executor = nullptr);
+                                             const particles::StepExecutor* executor = nullptr,
+                                             std::span<const sim::EntityId> requested = {});
 
 // #447 (docs/behaviour/space-fighter-deaths.md): the craft of `latest` spinning away that
 // `viewer` sees, in ascending ID, with the snapshot's roll, pitch and yaw. One also spinning in

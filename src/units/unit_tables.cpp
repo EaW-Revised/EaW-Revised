@@ -1,15 +1,17 @@
 #include "unit_tables_decode.hpp"
+#include "eawr/units/placement_index.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/units/script_type_names.hpp"
 #include "eawr/core/load_profile.hpp"
+#include "eawr/core/text.hpp"
 
 #include <algorithm>
 #include <cassert>
 
 namespace eawr::units::unit_tables_detail {
 
-Loader::Loader(const LoadInput& input, UnitTables& tables, Report& report)
-        : input_(input), tables_(tables), report_(report) {
+Loader::Loader(const LoadInput& input, UnitTables& tables, Report& report, const bool placement_index)
+        : input_(input), tables_(tables), report_(report), placement_index_(placement_index) {
         for (const auto& file : input.catalog->registry_files()) {
             if (file.source && file.input_sha256) xml_digests_.emplace(file.source->logical_path, *file.input_sha256);
         }
@@ -69,6 +71,7 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
             return true;
         };
         if (!drain()) return;
+        if (!land_release_roots_.empty()) name_land_release_roots();
         // SSU-09: the projectiles the ordinary closure reaches (what the lookup-only types add comes after them).
         const auto ordinary_projectile_count = projectile_ids_.size();
         // SSU-09: a type the mounted scripts name to Find_Object_Type is found even when nothing else reaches it. Load
@@ -125,6 +128,12 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
                 tables_.script_named.end());
         }
         core::load_profile::count(core::load_profile::Counter::queue_final, queue_.size());
+        if (placement_index_) {
+            // The first table's membership is now final, including invalid squadron omissions and
+            // script lookups. Preserve its obstacle winners before any new placed types are admitted.
+            for (const auto& id : obstacle_ids_) load_obstacle(id);
+            return;
+        }
         {
             core::load_profile::Scope projectile_scope(core::load_profile::Phase::unit_projectile_load);
             for (const auto& id : projectile_ids_) load_projectile(id);
@@ -399,7 +408,7 @@ void UnitTables::rebuild_unit_name_index() {
     unit_names.built_for = units.size();
 }
 
-core::Result<UnitTables> load_unit_tables(const LoadInput& input) {
+static core::Result<UnitTables> load_tables(const LoadInput& input, const bool placement_index) {
     if (input.catalog == nullptr || input.filesystem == nullptr) {
         core::Diagnostic diagnostic;
         diagnostic.code = std::string(diagnostic_codes::missing_input);
@@ -449,12 +458,16 @@ core::Result<UnitTables> load_unit_tables(const LoadInput& input) {
             if (seen.insert(lower(name)).second) obstacles.push_back(name);
         }
     }
-    Loader(input, tables, report).run(types, obstacles);
+    Loader(input, tables, report, placement_index).run(types, obstacles);
     if (input.cancel != nullptr && input.cancel->load(std::memory_order_acquire)) {
         core::Diagnostic diagnostic;
         diagnostic.code = std::string(diagnostic_codes::missing_input);
         diagnostic.message = "unit tables load cancelled";
         return core::Result<UnitTables>::failure(std::move(diagnostic));
+    }
+    if (placement_index) {
+        tables.rebuild_unit_name_index();
+        return core::Result<UnitTables>::success(std::move(tables));
     }
     for (auto& unit : tables.units) {
         // WAB-36: a named target handler is resolved when activated; an unresolved row
@@ -501,6 +514,47 @@ core::Result<UnitTables> load_unit_tables(const LoadInput& input) {
     for (auto& [path, file] : report.inputs) tables.inputs.push_back(std::move(file));
     tables.rebuild_unit_name_index();
     return core::Result<UnitTables>::success(std::move(tables));
+}
+
+core::Result<UnitTables> load_unit_tables(const LoadInput& input) {
+    return load_tables(input, false);
+}
+
+bool default_map_roots_cover(const data::Catalog& catalog, const std::span<const std::string> names) {
+    // WBP-01 / WHZ-50/51: the ordinary map load already queues damageable hulls. Space props
+    // are never placed forces. Squadrons can be rejected for malformed membership, and some
+    // markers double as reinforcement points, so leave both to the full membership probe.
+    Report discard;
+    std::set<std::string> seen;
+    for (const auto& name : names) {
+        if (!seen.insert(lower(name)).second) continue;
+        auto object = resolve(catalog, name, data::Category::game_object, name, "placed type", discard);
+        if (!object) return false;
+        const auto& type = object->effective.type_name;
+        if (core::is_space_prop_element(type)) continue;
+        if (iequals(type, "Marker") || iequals(type, "Squadron") || has_behavior(*object, "MARKER")
+            || boolean(object->text("Is_Marker")).value_or(false)) return false;
+        const auto hull = object->fixed("Tactical_Health", discard, false);
+        if (!hull || hull->raw() <= 0 || !boolean(object->text("Collidable_By_Projectile_Living")).value_or(false))
+            return false;
+    }
+    return true;
+}
+
+core::Result<UnitTables> load_space_placement_index(LoadInput input) {
+    if (input.domain != sim::tactical::BattleDomain::space || input.campaign_scene) {
+        core::Diagnostic diagnostic;
+        diagnostic.code = std::string(diagnostic_codes::missing_input);
+        diagnostic.message = "placement planning requires a standalone space battle";
+        return core::Result<UnitTables>::failure(std::move(diagnostic));
+    }
+    // No model lookups, prefetch offers, file digests or cache writes on the planning path.
+    input.model = {};
+    input.model_hint = {};
+    input.model_taken = {};
+    input.model_skipped = {};
+    input.digest = {};
+    return load_tables(input, true);
 }
 
 std::string_view to_string(const UnitKind kind) noexcept {

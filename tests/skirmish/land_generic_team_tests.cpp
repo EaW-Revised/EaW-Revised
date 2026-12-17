@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <iostream>
+#include <span>
 
 namespace {
 using namespace eawr;
@@ -115,6 +116,126 @@ std::vector<std::uint8_t> save(const TacticalSession& session) {
     return take(checkpoint::save_tactical_checkpoint(session, session.pending_commands(),
         checkpoint::default_seats(session.record().setup), checkpoint::tactical_identities(session.record().setup.content_identity)));
 }
+
+// Exercise the ordinary step in isolation, just before the last member finishes braking.
+void arrival_guards(Field& field, const LandMovement::Checkpoint& braking) {
+    sim::InlineExecutor serial;
+    const auto step = [&](LandMovement::Checkpoint state, std::span<const LandPadBody> pads = {}) {
+        auto moving = LandMovement::from_checkpoint(std::move(state), pads).value();
+        must(moving.step(field.occupancy, serial, Fixed::from_ratio(1, logical_frames_per_second).value()));
+        return moving.checkpoint();
+    };
+    expect(step(braking).squads[0].order == LandMoveOrder::reached, "LC-83 control settles on this step");
+    auto signalled = braking;
+    signalled.members[0].gates.stop_point = true;
+    expect(step(signalled).squads[0].order == LandMoveOrder::following, "a partial stop signal keeps its normal gate");
+
+    auto displaced = braking;
+    displaced.members[1].position = at(199, 60);
+    expect(step(displaced).squads[0].order == LandMoveOrder::following,
+        "an exhausted sibling tracker away from the destination cannot release the path");
+    auto& sibling = displaced.members[1];
+    --sibling.next_node;
+    sibling.speed = sibling.speed_limit();
+    sibling.state = LandWalkState::moving;
+    expect(step(displaced).members[1].position == at(200, 60), "the last step reaches the destination on open ground");
+    const LandPadBody pad{100, at(202, 60), {}, whole(1), whole(1)};
+    const auto blocked = step(displaced, {&pad, 1});
+    expect(blocked.squads[0].order == LandMoveOrder::following && blocked.members[1].speed == Fixed{}
+        && blocked.members[1].state == LandWalkState::stopping && blocked.members[1].position == sibling.position
+        && blocked.members[1].next_node == sibling.next_node, "pair veto rolls back the final step and keeps the base path");
+
+    auto temporary = braking;
+    LandContact owner;
+    owner.first = owner.route_actor = temporary.members[0].object;
+    owner.state = LandContactState::resolving;
+    owner.search = LandContactSearch::installed;
+    owner.installed = owner.search_succeeded = true;
+    temporary.contacts = {owner};
+    auto& team = temporary.squads[0];
+    team.temporary_first = owner.first;
+    team.temporary_path = team.path;
+    team.temporary_next = team.path.nodes.size();
+    temporary.members[0].temporary_next = temporary.members[1].temporary_next = team.temporary_next;
+    const auto held = step(temporary);
+    expect(held.squads[0].order == LandMoveOrder::following && held.squads[0].path == team.path
+        && held.squads[0].temporary_first == owner.first, "a completed temporary route still belongs to its contact");
+}
+
+void transition_arrival() {
+    auto field = make_field(std::vector<std::string>(24, std::string(32, '.')));
+    auto tables = content(field, true, 2);
+    auto& profile = tables.land.companies.front().members.front().locomotion;
+    profile.walk_transition = true; profile.start_clock = true; profile.start_clip_ticks = 2;
+    auto initial = setup(2);
+    initial.units[1].position = {whole(60), whole(300), {}};
+    const auto run = [&](const sim::PartitionExecutor& executor, bool resume) {
+        auto session = take(TacticalSession::create(initial, tables));
+        const auto roster = session.land_movement()->members();
+        testing::require(roster.size() >= 2 && roster[0].squad == 0 && roster[1].squad == 0
+            && session.land_movement()->squads()[0].generic_team, "LC-83 needs two members in the first generic team");
+        const auto restore = [&] {
+            const auto bytes = save(session);
+            auto loaded = take(checkpoint::load_tactical_checkpoint(bytes, checkpoint::tactical_identities(initial.content_identity),
+                [&](const TacticalReplay& replay) { return TacticalSession::from_replay(replay, tables); }, executor));
+            expect(loaded.work.resimulated_ticks == 0 && save(loaded.session) == bytes, "LC-83 restores the exact arrival state");
+            session = std::move(loaded.session);
+        };
+        const auto step = [&] { expect(take(session.step(executor)).diagnostics.empty(), "LC-83 accepts the move"); };
+        must(session.submit({{0, 1, 1}, {1}, MovePayload{{whole(200), whole(60), {}}}}));
+        const auto end = at(200, 60);
+        bool started = false, leader_braked = false, waited = false, braking = false;
+        LandMovement::Checkpoint last_brake;
+        for (int tick = 0; tick < 200; ++tick) {
+            step();
+            const auto& movement = *session.land_movement();
+            const auto& team = movement.squads()[0];
+            const auto& leader = movement.members()[0];
+            const auto& slow = movement.members()[1];
+            if (team.order == LandMoveOrder::reached) break;
+            started |= leader.state == LandWalkState::starting && leader.transition_frame > Fixed{}
+                && leader.position == at(60, 60) && leader.speed == Fixed{};
+            leader_braked |= leader.position == end && leader.state == LandWalkState::stopping && leader.speed > Fixed{};
+            if (leader.position != end || leader.speed != Fixed{}) continue;
+            expect(team.order == LandMoveOrder::following && !team.path.nodes.empty()
+                && leader.next_node == team.path.nodes.size() && leader.state == LandWalkState::stopping,
+                "the settled leader waits for its sibling");
+            waited |= slow.next_node < team.path.nodes.size() && slow.speed > Fixed{};
+            if (slow.position == end && slow.state == LandWalkState::stopping && slow.speed > Fixed{}) {
+                testing::require(slow.next_node == team.path.nodes.size() && !team.path.nodes.empty()
+                    && team.formation == 0 && !team.temporary_first, "both trackers finished the ordinary path before release");
+                if (!resume) last_brake = movement.checkpoint();
+                if (resume && !braking) restore();
+                braking = true;
+            }
+        }
+        testing::require(started && leader_braked && waited && braking,
+            "LC-83 observes the start clock, leader braking, slower sibling and final braking");
+        const auto& team = session.land_movement()->squads()[0];
+        const auto members = session.land_movement()->members();
+        expect(team.order == LandMoveOrder::reached && team.path.nodes.empty() && team.next_node == 0
+            && members[0].position == end && members[1].position == end && members[0].next_node == 0 && members[1].next_node == 0
+            && members[0].speed == Fixed{} && members[1].speed == Fixed{} && members[1].state == LandWalkState::stopped
+            && members[0].state == LandWalkState::stopping && members[0].gates == LandMotionGates{},
+            "LC-83 clears every tracker at rest without completing the leader's walk transition");
+        if (resume) restore();
+        else arrival_guards(field, last_brake);
+        step();
+        expect(session.land_movement()->squads()[0].order == LandMoveOrder::reached
+            && session.land_movement()->members()[0].state == LandWalkState::stopping, "arrival stays settled");
+        must(session.submit({{session.completed_tick(), 1, 2}, {1}, MovePayload{{whole(300), whole(60), {}}}}));
+        for (int tick = 0; tick < 30 && session.land_movement()->squads()[0].order != LandMoveOrder::following; ++tick) step();
+        const auto& restarted = session.land_movement()->members()[0];
+        expect(restarted.state == LandWalkState::moving && restarted.position.x > end.x && restarted.transition_frame == Fixed{},
+            "the replacement path moves immediately without a new start hold");
+        return save(session);
+    };
+    sim::InlineExecutor serial;
+    const auto baseline = run(serial, false);
+    test_support::ReverseOrderExecutor reverse(8);
+    expect(run(reverse, true) == baseline, "LC-83 continuation agrees after restores during braking and after release");
+}
+
 std::vector<std::uint8_t> session_run(const TacticalSetup& initial, const TacticalContent& tables,
     const sim::PartitionExecutor& executor, bool restore) {
     auto session = take(TacticalSession::create(initial, tables));
@@ -141,6 +262,182 @@ std::vector<std::uint8_t> session_run(const TacticalSetup& initial, const Tactic
         "generic session members physically move");
     return save(session);
 }
+// WPR-51 / LC-14: the wrapper and its one physical member deliberately share a type. Buy while moving,
+// retain the first tier alongside a combined tier, then deploy another copy from the same producer.
+void paid_speed() {
+    auto field = make_field(std::vector<std::string>(48, std::string(64, '.')));
+    auto tables = content(field, false, 1);
+    auto& binding = tables.land.companies.front();
+    binding.company.direct_object = true;
+    binding.company.members.front().create_team = false;
+    binding.members.front().type = binding.type;
+    binding.members.front().locomotion.acceleration = whole(4000);
+    binding.company.population_value = 1;
+    binding.company.landing.present = true;
+    binding.company.landing.type = "synthetic-transport";
+    auto& rules = tables.land.reinforcement;
+    rules.enabled = true; rules.use_points = false; rules.base_capacity = 4;
+    rules.caps = {{1, 4}, {2, 4}}; rules.delay_frames = 2; rules.unload_frames = 3;
+    auto initial = setup(2);
+    initial.units[1].position = {whole(60), whole(300), {}};
+    UnitState producer;
+    producer.entity_id = 3; producer.type_id = 21; producer.owner = 1;
+    producer.position = {whole(60), whole(600), {}};
+    initial.units.push_back(producer);
+    tables.land.point_objects = {producer.type_id};
+    auto& economy = tables.economy;
+    economy.players = {{1, whole(1000), 0}, {2, whole(1000), 0}};
+    StationMenu menu;
+    menu.station = producer.type_id; menu.faction = 1;
+    constexpr TypeId first = 41, combined = 42;
+    for (const auto type : {binding.type, first, combined}) {
+        BuildOption option;
+        option.type = type; option.available = true;
+        option.kind = type == binding.type ? BuildKind::unit : BuildKind::upgrade;
+        option.queue = type == binding.type ? BuildQueue::units : BuildQueue::upgrades;
+        option.price = whole(100); option.build_frames = option.ai_build_frames = 10;
+        if (type == combined) option.requirements.prerequisites = {first};
+        menu.options.push_back(option);
+        if (type == binding.type) continue;
+        UpgradeProfile upgrade;
+        upgrade.type = type;
+        UpgradeBonus bonus;
+        bonus.applicable = {binding.type}; bonus.stacking_category = 3;
+        bonus.percentages[5] = Fixed::from_ratio(1, type == first ? 8 : 4).value();
+        if (type == combined) bonus.percentages[1] = Fixed::from_ratio(1, 4).value();
+        upgrade.bonuses.push_back(bonus);
+        economy.upgrades.push_back(upgrade);
+    }
+    economy.menus = {menu};
+    const auto run = [&](const sim::PartitionExecutor& executor, bool resume) {
+        auto session = take(TacticalSession::create(initial, tables));
+        must(session.submit({{0, 1, 1}, {1}, MovePayload{{whole(1100), whole(60), {}}}}));
+        must(session.submit({{0, 2, 1}, {2}, MovePayload{{whole(1100), whole(300), {}}}}));
+        must(session.submit({{2, 1, 2}, {3}, BuyPayload{first}}));
+        must(session.submit({{16, 1, 3}, {3}, BuyPayload{combined}}));
+        must(session.submit({{30, 1, 4}, {3}, BuyPayload{binding.type}}));
+        must(session.submit({{50, 1, 5}, {}, ReinforcePayload{binding.type, {whole(500), whole(600), {}}}}));
+        for (int tick = 0; tick < 80; ++tick) {
+            expect(take(session.step(executor)).diagnostics.empty(), "paid speed orders accepted");
+            const auto members = session.land_movement()->members();
+            const auto cap = whole(tick < 12 ? 80 : tick < 26 ? 90 : 100);
+            expect(members.size() >= 2 && members[0].speed_limit() == cap && members[1].speed_limit() == whole(80),
+                "completion changes one team's cap at the purchase boundary");
+            if (tick == 24 || tick == 45 || tick == 79)
+                expect(members[0].speed == cap && members[1].speed == whole(80)
+                    && members[0].position.x > members[1].position.x, "the running order uses the winning tier once");
+            if (tick >= 60) expect(members.size() == 3 && members.back().speed_limit() == whole(100),
+                "a later deployment inherits the combined tier");
+            if (resume && (tick == 12 || tick == 24 || tick == 45 || tick == 60)) {
+                const auto bytes = save(session);
+                auto restored = take(checkpoint::load_tactical_checkpoint(bytes, checkpoint::tactical_identities(initial.content_identity),
+                    [&](const TacticalReplay& replay) { return TacticalSession::from_replay(replay, tables); }, executor));
+                expect(restored.work.resimulated_ticks == 0 && save(restored.session) == bytes
+                    && restored.session.land_movement()->state() == session.land_movement()->state(),
+                    "direct restore reconstructs effective limits and the moving roster");
+                session = std::move(restored.session);
+            }
+        }
+        return save(session);
+    };
+    sim::InlineExecutor serial;
+    const auto baseline = run(serial, false);
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter executor(workers);
+        expect(run(executor, true) == baseline, "paid speed and arrivals agree across worker counts");
+    }
+    test_support::ReverseOrderExecutor reverse(8);
+    expect(run(reverse, true) == baseline, "paid speed agrees across reversed partitions");
+}
+
+void direct_production() {
+    const sim::InlineExecutor serial;
+    auto field = make_field(std::vector<std::string>(48, std::string(64, '.')));
+    auto tables = content(field, false, 1);
+    auto& binding = tables.land.companies.front();
+    const auto type = binding.type;
+    binding.company.direct_object = true;
+    binding.company.members.front().create_team = false;
+    binding.members.front().type = type;
+    binding.company.population_value = 1;
+    binding.company.landing.present = true;
+    binding.company.landing.type = "synthetic-transport";
+    auto& rules = tables.land.reinforcement;
+    rules.enabled = true; rules.use_points = false; rules.base_capacity = 4;
+    rules.caps = {{1, 4}, {2, 4}}; rules.delay_frames = 2; rules.unload_frames = 3;
+    auto initial = setup(2);
+    UnitState producer;
+    producer.entity_id = 3; producer.type_id = 21; producer.owner = 1;
+    producer.position = {whole(60), whole(600), {}};
+    initial.units.push_back(producer);
+    tables.land.point_objects = {producer.type_id};
+    tables.economy.players = {{1, whole(1000), 0}, {2, whole(1000), 0}};
+    BuildOption option;
+    option.type = type; option.available = true; option.price = whole(100);
+    option.build_frames = option.ai_build_frames = 10;
+    option.requirements.current_player = 2;
+    StationMenu menu;
+    menu.station = producer.type_id; menu.faction = 1; menu.options = {option};
+    tables.economy.menus = {menu};
+    auto session = take(TacticalSession::create(initial, tables));
+    const auto counts = [&] { return session.production_counts(1, type); };
+    expect(counts().owned_player == 1 && counts().current_player == 1 && !counts().lifetime_player
+        && session.build_allowed(1, 3, type) && session.ownership_census_matches_recount_for_testing(serial),
+        "one direct start leaves one purchase under the cap, with both live rows still counted");
+    must(session.submit({{0, 1, 1}, {3}, BuyPayload{type}}));
+    take(session.step(serial));
+    expect(counts().current_player == 2 && counts().queued_player == 1 && counts().owned_player == 1
+        && !session.build_allowed(1, 3, type), "a second copy survives queue validation and reserves the last slot");
+    must(session.submit({{1, 1, 2}, {3}, BuyPayload{type}}));
+    const auto denied = take(session.step(serial));
+    const auto events = denied.snapshot->events();
+    expect(std::find(events.begin(), events.end(), Event{1, EventKind::order_rejected, 1, 2, 3,
+        OrderKind::buy, RejectReason::cannot_produce}) != events.end() && counts().queued_player == 1,
+        "a third copy is refused without displacing the second");
+    must(session.submit({{12, 1, 3}, {}, ReinforcePayload{type, {whole(500), whole(600), {}}}}));
+    for (int tick = 2; tick <= 20; ++tick) {
+        take(session.step(serial));
+        expect(counts().current_player == 2, "one slot passes from queue through pool and transport to deployment");
+        if (tick != 17 && tick != 20) continue;
+        const auto flights = session.land_landings();
+        expect(tick == 17 ? flights.size() == 1 && flights.front().deployed.size() == 2 : flights.empty(),
+            "the first group stays locked through the hold before handoff");
+        const auto deployed = [&] {
+            const auto count = counts();
+            return count.owned_player == 2 && count.current_player == 2 && count.lifetime_player == 1
+                && !count.queued_player && !session.build_allowed(1, 3, type)
+                && session.ownership_census_matches_recount_for_testing(serial);
+        };
+        expect(deployed(), "each direct pair contributes once while locked and after handoff");
+        const auto bytes = save(session);
+        auto loaded = take(checkpoint::load_tactical_checkpoint(bytes, checkpoint::tactical_identities(initial.content_identity),
+            [&](const TacticalReplay& replay) { return TacticalSession::from_replay(replay, tables); }, serial));
+        session = std::move(loaded.session);
+        expect(!loaded.work.resimulated_ticks && save(session) == bytes && deployed(),
+            "an immediate resume rebuilds both direct pairs without changing checkpoint bytes");
+    }
+
+    // A uses X as its body while X is also independently purchasable.
+    auto other = binding;
+    other.type = 31; other.company.id = "synthetic-other"; other.company.direct_object = false;
+    tables.land.companies.push_back(other);
+    initial.units[1].owner = 1;
+    initial.units[1].type_id = other.type;
+    auto mixed = take(TacticalSession::create(initial, tables));
+    expect(mixed.production_counts(1, type).owned_player == 2 && mixed.production_counts(1, other.type).owned_player == 1
+        && !mixed.build_allowed(1, 3, type), "the separate A/X body still consumes its own X slot");
+    tables.land.companies.back().company.direct_object = true;
+    initial.first_free_entity_id = 4;
+    initial.units[1].purchase_type = type;
+    auto split = take(TacticalSession::create(initial, tables));
+    expect(split.production_counts(1, type).owned_player == 3 && !split.production_counts(1, other.type).owned_player,
+        "a split direct root and body keep both rows under a common purchase override");
+    tables.land.companies.front().company.direct_object = false;
+    auto ordinary = take(TacticalSession::create(initial, tables));
+    expect(ordinary.production_counts(1, type).owned_player == 4,
+        "an ordinary self-listed company keeps both rows even when their raw types agree");
+}
+
 void session_contracts() {
     auto field = make_field(std::vector<std::string>(128, std::string(128, '.')));
     auto tables = content(field, true);
@@ -240,6 +537,10 @@ void spawn_rows_layout() {
 }
 }
 int main() {
-    try { independent_motion(); session_contracts(); spawn_rows_layout(); stress(); return checks.finish(); }
+    try {
+        independent_motion(); transition_arrival(); paid_speed(); direct_production();
+        session_contracts(); spawn_rows_layout(); stress();
+        return checks.finish();
+    }
     catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
 }

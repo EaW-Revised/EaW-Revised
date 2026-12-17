@@ -223,6 +223,7 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
     const auto head = [this, run, &filesystem, &catalog, &live, shaders]() {
     identity_quads_.clear(); // report views borrow the style strings refreshed below
     prepare_waypoints(filesystem, shaders);
+    highlights_->prepare(filesystem, catalog, shaders);
     settings_ = ui::world_ui_settings(filesystem);
     unresolved_.insert(unresolved_.end(), settings_.diagnostics.begin(), settings_.diagnostics.end());
     // WU-51/52: resolve text and fonts once; the reticle pass only selects a cached name.

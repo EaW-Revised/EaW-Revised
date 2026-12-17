@@ -113,7 +113,7 @@ playback::Pose bind_pose(const assets::Model& model) {
 }
 playback::Pose animated_pose(const assets::Model& model, const assets::Animation& animation, const float time,
     const playback::PlaybackMode mode = playback::PlaybackMode::loop) {
-    const auto player = playback::Player::create(model, &animation);
+    const auto player = playback::Player::create(model, &animation, playback::Binding::track_names);
     if (!player) { expect(false, "animated player creates"); return {}; }
     const auto pose = player.value().sample({time, mode, 0.0F});
     if (!pose) { expect(false, "animated pose samples"); return {}; }
@@ -559,9 +559,72 @@ void test_determinism_and_unchanged_inputs() {
     expect(fingerprint(model) == model_before && fingerprint(animation) == animation_before, "inputs: model and animation unchanged");
 }
 
+void test_procedural_batches() {
+    assets::Model model;
+    model.bones = {bone("root", -1), bone("turret", 0, {3.75F, -2.0F, 0.0F}),
+        bone("barrel", 1, {1.5F, 2.0F, 0.0F}), bone("muzzle", 2, {2.0F, 0.0F, -1.0F}),
+        bone("sibling", 0, {0.0F, 0.0F, 1.0F})};
+    auto player = playback::Player::create(model);
+    auto other = playback::Player::create(model);
+    expect(player && other, "procedural batch: bind real players");
+    if (!player || !other) return;
+    auto sampled = player.value().sample({});
+    expect(static_cast<bool>(sampled), "procedural batch: sample base pose");
+    if (!sampled) return;
+    auto& base = sampled.value();
+    base.bones[3].visible = false;
+    auto yaw = playback::Player::identity_matrix();
+    yaw[0] = yaw[5] = 0.6F; yaw[1] = 0.8F; yaw[4] = -0.8F;
+    auto pitch = playback::Player::identity_matrix();
+    pitch[0] = pitch[10] = 0.8F; pitch[2] = -0.6F; pitch[8] = 0.6F; pitch[1] = -0.0F;
+    auto invalid = pitch;
+    invalid[15] = std::numeric_limits<float>::quiet_NaN();
+    const auto same = [](const playback::Pose& a, const playback::Pose& b) {
+        const auto equal = [](const playback::Matrix& x, const playback::Matrix& y) {
+            return std::memcmp(x.data(), y.data(), x.size() * sizeof(float)) == 0;
+        };
+        if (a.bones.size() != b.bones.size() || a.sampled_time_seconds != b.sampled_time_seconds) return false;
+        for (std::size_t i = 0; i < a.bones.size(); ++i) {
+            const auto& x = a.bones[i];
+            const auto& y = b.bones[i];
+            if (!equal(x.local_asset, y.local_asset) || !equal(x.model_asset, y.model_asset)
+                || !equal(x.skin_asset, y.skin_asset) || x.visible != y.visible) return false;
+        }
+        return true;
+    };
+    // Visit a child before its parent and repeat edits on both. Compare every
+    // successful prefix, including the state left behind by a rejected edit.
+    using Edit = std::pair<std::size_t, playback::Matrix>;
+    const std::array edits{Edit{2, pitch}, Edit{4, yaw}, Edit{1, yaw}, Edit{2, yaw}, Edit{1, pitch}};
+    for (std::size_t count = 0; count <= edits.size(); ++count) {
+        auto serial = base;
+        auto batched = base;
+        const auto* storage = batched.bones.data();
+        {
+            playback::detail::BoneTransformBatch changes(player.value(), batched);
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto& [index, transform] = edits[i];
+                expect(static_cast<bool>(player.value().apply_bone_transform(serial, index, transform)),
+                    "procedural batch: serial edit accepted");
+                expect(static_cast<bool>(changes.apply(index, transform)), "procedural batch: edit accepted");
+            }
+            expect(!changes.apply(1, invalid) && !changes.apply(99, yaw), "procedural batch: reject invalid edits");
+        }
+        expect(same(serial, batched) && storage == batched.bones.data() && player.value().sampled(batched),
+            "procedural batch: serial local, model and skin bytes with stable visibility and storage");
+    }
+    auto foreign = base;
+    {
+        playback::detail::BoneTransformBatch changes(other.value(), foreign);
+        expect(!changes.apply(1, yaw), "procedural batch: reject a foreign pose");
+    }
+    expect(same(base, foreign), "procedural batch: foreign pose untouched");
+}
+
 } // namespace
 
 int main() {
+    test_procedural_batches();
     {
         assets::Model model;
         model.bones = {bone("root", -1), bone("turret", 0, {4.0F, 0.0F, 0.0F}),

@@ -31,7 +31,6 @@ class CampaignHologramMovies(unittest.TestCase):
         ET.SubElement(faction, "SpeechEvent_Tactical_Intro_Space_Attacker").text = "EAWR_TOAST_SPEECH"
         ET.SubElement(faction, "Tactical_Intro_Command_Bar_Movie_Name").text = "EAWR_TOAST_MOVIE"
         ET.ElementTree(factions).write(xml / "Factions.xml", encoding="utf-8")
-        (xml.parent / "MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>")
         speech = xml.parent / "Audio/Speech/English"
         speech.mkdir(parents=True)
         with wave.open(str(speech / "toast.wav"), "wb") as stream:

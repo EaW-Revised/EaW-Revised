@@ -58,7 +58,30 @@ core::Result<Fixed> distance(Vec3 a, Vec3 b) {
         || !sim::math::try_subtract(a.z, b.z, d.z)) return fail<Fixed>("marker distance overflow");
     return sim::math::length(d);
 }
-// WGT-07/08: stable type-identifier buckets, last-listed member first. This load-time
+// WGT-08: a population bucket's key is the name CRC of the type the fleet member represents (the original type when the
+// battle deploys another).
+std::uint32_t bucket_key(const SpaceEntryType& type) {
+    return static_cast<std::uint32_t>(type.purchase_type ? type.purchase_type : battle::type_id(type.tactical));
+}
+// WGT-08: the side's population buckets, its members that may enter space other than transports, in the order the split
+// walks them.
+std::vector<gc::TypeId> bucket_walk(const std::vector<const ConflictForce*>& roster, const ConflictRecord& record,
+                                    const SpaceEntryInputs& input, const gc::PlayerId owner) {
+    std::vector<gc::TypeId> listed;
+    std::vector<std::uint32_t> keys;
+    for (const auto* row : roster) {
+        if (row->owner != owner || row->id == record.station || row->role == ForceRole::escort) continue;
+        const auto* type = type_of(input, row->type);
+        if (!type || !type->space_allowed || type->transport) continue;
+        if (std::find(listed.begin(), listed.end(), row->type) != listed.end()) continue;
+        listed.push_back(row->type);
+        keys.push_back(bucket_key(*type));
+    }
+    std::vector<gc::TypeId> walk;
+    for (const auto index : population_bucket_order(keys)) walk.push_back(listed[index]);
+    return walk;
+}
+// WGT-07/08: type buckets walked in the original's order, last-listed member first. This load-time
 // pass is serial because each admission consumes the same population budget.
 core::Result<std::vector<sim::EntityId>> select_initial_force_ids(const ConflictRecord& record,
     const SpaceEntryInputs& input, const SpaceEntrySide& side, std::vector<std::string>& notes) {
@@ -125,7 +148,11 @@ core::Result<std::vector<sim::EntityId>> select_initial_force_ids(const Conflict
     const auto take = [&](auto& bucket) {
         selected.push_back(bucket.back()->id); bucket.pop_back();
     };
-    for (auto& [id, bucket] : buckets) {
+    // A superweapon's type keeps its place in the walk but has no members here.
+    const auto walk = bucket_walk(roster, record, input, side.player);
+    for (const auto id : walk) {
+        auto& bucket = buckets[id];
+        if (bucket.empty()) continue;
         const auto population = population_of(*type_of(input, id));
         if (population < Fixed::from_raw(Fixed::scale)) while (!bucket.empty()) take(bucket);
         else if (population <= cap) { take(bucket); cap = sim::math::subtract(cap, population).value(); }
@@ -134,7 +161,8 @@ core::Result<std::vector<sim::EntityId>> select_initial_force_ids(const Conflict
     for (const auto& [id, bucket] : buckets) { (void)id; remaining += bucket.size(); }
     if (remaining) {
         Fixed used{};
-        for (auto& [id, bucket] : buckets) {
+        for (const auto id : walk) {
+            auto& bucket = buckets[id];
             if (bucket.empty()) continue;
             const auto population = population_of(*type_of(input, id));
             // Round the exact rational once. Quantizing size/remaining before multiplying
@@ -155,13 +183,61 @@ core::Result<std::vector<sim::EntityId>> select_initial_force_ids(const Conflict
         }
         if (!sim::math::try_subtract(cap, used, cap)) return fail<std::vector<sim::EntityId>>("population budget overflow");
     }
-    for (auto& [id, bucket] : buckets) {
+    for (const auto id : walk) {
+        auto& bucket = buckets[id];
         const auto population = population_of(*type_of(input, id));
         while (!bucket.empty() && population <= cap) { take(bucket); cap = sim::math::subtract(cap, population).value(); }
     }
     return core::Result<std::vector<sim::EntityId>>::success(std::move(selected));
 }
+
+// WGT-08: the bucket a key falls in before the table mask. The key, widened as a signed value, is mixed with 0xDEADBEEF;
+// its low 31 bits then take one Park-Miller step (multiplier 16807, in Schrage's form with 127773 and 2836).
+std::size_t population_bucket_hash(const std::uint32_t key) {
+    const auto widened = static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(key))) ^ 0xdeadbeefULL;
+    const auto value = static_cast<std::int64_t>(widened & 0x7fffffffULL);
+    auto mixed = 16807 * (value % 127773) - 2836 * (value / 127773);
+    if (mixed < 0) mixed += 0x7fffffff;
+    return static_cast<std::size_t>(mixed);
+}
 } // namespace
+
+// WGT-08 (debug build; retail bench 2026-12-07, Underworld M09): the original keeps the buckets in a hash table and walks
+// them in its list order. The table starts with 8 buckets and grows eightfold (twofold from 512) before a key would make
+// the keys outnumber the buckets; a growth regroups the list in its current order. A key whose bucket is empty goes to
+// the end of the list; one whose bucket holds keys joins them, the bucket kept in ascending order of the keys read as
+// signed 32-bit values. A key listed again (two types with one name CRC) walks with the first.
+std::vector<std::size_t> population_bucket_order(const std::span<const std::uint32_t> keys) {
+    std::vector<std::size_t> walk;
+    std::size_t buckets = 8;
+    std::size_t distinct{};
+    const auto ordered = [&](const std::size_t a, const std::size_t b) {
+        return static_cast<std::int32_t>(keys[a]) < static_cast<std::int32_t>(keys[b]);
+    };
+    const auto place = [&](std::vector<std::size_t>& list, const std::size_t index) {
+        const auto bucket = population_bucket_hash(keys[index]) & (buckets - 1);
+        std::optional<std::size_t> low, high;
+        for (std::size_t at = 0; at < list.size(); ++at)
+            if ((population_bucket_hash(keys[list[at]]) & (buckets - 1)) == bucket) { if (!low) low = at; high = at; }
+        if (!low) { list.push_back(index); return; }
+        for (auto at = *high;; --at) {
+            if (!ordered(index, list[at])) { list.insert(list.begin() + static_cast<std::ptrdiff_t>(at + 1), index); return; }
+            if (at == *low) { list.insert(list.begin() + static_cast<std::ptrdiff_t>(at), index); return; }
+        }
+    };
+    for (std::size_t index = 0; index < keys.size(); ++index) {
+        const bool repeated = std::any_of(walk.begin(), walk.end(), [&](const auto at) { return keys[at] == keys[index]; });
+        if (!repeated && distinct + 1 > buckets) {
+            buckets = buckets < 512 ? buckets * 8 : buckets * 2;
+            std::vector<std::size_t> regrouped;
+            for (const auto at : walk) place(regrouped, at);
+            walk = std::move(regrouped);
+        }
+        place(walk, index);
+        if (!repeated) ++distinct;
+    }
+    return walk;
+}
 
 namespace {
 // The phases share only this preparation transaction. Inputs remain immutable;
@@ -436,6 +512,8 @@ core::Result<void> SpaceEntryPreparation::deploy_initial_forces() {
                     ? (source ? ForceRole::deployed : ForceRole::retained) : ForceRole::reinforcement;
         }
         if (!source) continue;
+        // WGT-17/18: the defender's first marker always sets its facing; the chosen attacker marker only with a starting force.
+        if (owner == record.defender || !initial.empty()) plan.reinforcement_facing.emplace_back(owner, source->orientation_degrees->z);
         for (const auto id : initial) {
             const auto force = std::find_if(record.forces.begin(), record.forces.end(), [id](const auto& f) { return f.id == id; });
             const auto* type = type_of(input, force->type);
@@ -483,6 +561,13 @@ core::Result<void> SpaceEntryPreparation::order_reinforcements() {
             if (force->owner != owner || force->role != ForceRole::reinforcement || force->carrier) continue;
             if (type_of(input, force->type)->transport) plan.reserve_order.push_back(force->id);
             else leftovers[force->type].push_back(force->id);
+        }
+        // The buckets in the split's walk (WGT-08); a type outside it follows in identifier order.
+        for (const auto type : bucket_walk(source_roster, record, input, owner)) {
+            const auto found = leftovers.find(type);
+            if (found == leftovers.end()) continue;
+            plan.reserve_order.insert(plan.reserve_order.end(), found->second.begin(), found->second.end());
+            leftovers.erase(found);
         }
         for (const auto& [type, ids] : leftovers) {
             (void)type;
@@ -1202,6 +1287,7 @@ core::Result<ConflictEntry> build_space_entry(const ConflictRecord& record, cons
         for (auto& squadron : entry.start.setup.squadrons) {
             squadron.container = translate(squadron.container);
             for (auto& member : squadron.members) member = translate(member);
+            if (squadron.company) squadron.company = translate(squadron.company);
         }
         for (auto& launch : entry.start.launches) launch.spawner = translate(launch.spawner);
         for (const auto& modifier : prefix_scene.value().start.units)

@@ -43,8 +43,18 @@ void GalacticMode::State::service_planet_hover() {
     const auto pointer = hud->get_viewport()->get_mouse_position();
     const auto* control = hud->get_viewport()->gui_get_hovered_control();
     galactic_view::ObjectId hovered{};
-    if (encyclopedia_admitted() && !dragged_fleet) for (const auto& [id, label] : planet_labels) {
-        if (label == control && label->is_visible_in_tree()) { hovered = id; break; }
+    if (encyclopedia_admitted() && !dragged_fleet) {
+        // #10311: the native hover is stale after a camera pan under a still pointer; re-test the label rectangles.
+        bool other_control = control != nullptr;
+        std::vector<galactic_view::PlanetHoverCandidate> candidates;
+        candidates.reserve(planet_labels.size());
+        for (const auto& [id, label] : planet_labels) {
+            if (label == control) other_control = false;
+            if (!label->is_visible_in_tree()) continue;
+            const auto rect = label->get_global_rect();
+            candidates.push_back({id, rect.position.x, rect.position.y, rect.size.x, rect.size.y});
+        }
+        hovered = galactic_view::planet_hover_under_pointer(candidates, pointer.x, pointer.y, other_control);
     }
     // #10014: the debug ID line of a hovered, discovered planet: `#<id> <name> (<faction>)`, the name `spawn ... planet` takes.
     std::string debug_line;
@@ -209,7 +219,11 @@ void GalacticMode::State::service_planet_hover() {
         const auto ink = style->color(ui::Field::text_color).value_or(ui::Rgba8{255,255,255,255});
         node->add_theme_color_override("font_color", Color(ink.r / 255.0F, ink.g / 255.0F, ink.b / 255.0F, 1));
         node->set_horizontal_alignment(align);
-        if (wrap) node->set_autowrap_mode(TextServer::AUTOWRAP_WORD_SMART);
+        if (wrap) {
+            node->set_autowrap_mode(TextServer::AUTOWRAP_WORD_SMART);
+            // #7829: the height is measured without line spacing, so the label adds none.
+            node->add_theme_constant_override("line_spacing", 0);
+        }
         node->set_position(rect.position); node->set_size(rect.size); planet_hover_tooltip->add_child(node);
         return node;
     };
@@ -308,7 +322,7 @@ void GalacticMode::State::service_hero_tooltip() {
         hero_tooltip->hide();
     }
     hero_hover_planet = planet; hero_hover_kind = kind;
-    for (auto& cell : hero_tooltip_cells) { cell.frame->hide(); cell.icon->hide(); cell.type = 0; }
+    for (auto& cell : hero_tooltip_cells) { cell.frame->hide(); cell.icon->hide(); cell.type = 0; cell.stealth = false; }
     if (!key || now - hero_hover_since < active_tooltip_delay_ms()) { hero_tooltip->hide(); return; }
     const auto facts = hud_facts.find(planet);
     const auto* component = command_catalog.find("tooltip_icon");
@@ -319,8 +333,8 @@ void GalacticMode::State::service_hero_tooltip() {
         return galactic_view::hero_side(appearance->faction, route_styles->good_faction, route_styles->evil_faction,
             route_styles->corrupt_faction);
     };
-    const auto types = galactic_view::hero_tooltip_types(facts->second.hero_tips, kind, side_of);
-    const auto grid = galactic_view::tooltip_icon_slots(types.size());
+    const auto heroes = galactic_view::hero_tooltip_heroes(facts->second.hero_tips, kind, side_of);
+    const auto grid = galactic_view::tooltip_icon_slots(heroes.size());
     if (grid.slots.empty()) { hero_tooltip->hide(); return; }
     const float scale = static_cast<float>(command_bar->placement().scale);
     constexpr float cell_units = 44.0F;
@@ -330,12 +344,13 @@ void GalacticMode::State::service_hero_tooltip() {
     const auto blank = blanks.empty() ? Ref<Texture2D>{} : command_texture(blanks.front());
     std::size_t shown{};
     for (std::size_t item = 0; item < grid.slots.size(); ++item) {
-        const auto name = production_names.find(types[item]);
+        const auto name = production_names.find(heroes[item].type);
         const auto art = name == production_names.end() ? production_art.end() : production_art.find(name->second);
         const auto texture = art == production_art.end() ? Ref<Texture2D>{} : command_texture(art->second.icon);
         if (texture.is_null()) continue;
         auto& cell = hero_tooltip_cells[item];
-        cell.type = types[item];
+        cell.type = heroes[item].type;
+        cell.stealth = heroes[item].stealth;
         cell.icon->set_texture(texture);
         const Vector2 icon_size = texture->get_size() * scale * authored_scale;
         cell.icon->set_size(icon_size);
@@ -345,6 +360,8 @@ void GalacticMode::State::service_hero_tooltip() {
         const Vector2 centre(3.0F * scale + (static_cast<float>(grid.slots[item].column) + 0.5F) * cell_size,
             3.0F * scale + (static_cast<float>(grid.slots[item].row) + 0.5F) * cell_size);
         cell.icon->set_position(centre - icon_size * 0.5F);
+        // GHUD-S102: the same button setup as the planet-view cells: the stealth canvas centred on the portrait at its scale.
+        place_unit_stealth_mark(*cell.icon, cell.stealth, icon_size * 0.5F, scale * authored_scale);
         cell.frame->set_position(centre - frame_size * 0.5F);
         cell.frame->show(); cell.icon->show();
         ++shown;

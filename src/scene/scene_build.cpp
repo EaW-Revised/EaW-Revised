@@ -163,19 +163,22 @@ struct FactionColour final {
     return owner;
 }
 
-void resolve_team_colour(Placement& placement, const assets::Placement& source,
-                         const std::vector<FactionColour>& factions) {
+void resolve_team_colour(Placement& placement, const assets::Placement& source, const data::Catalog& catalog,
+                         std::optional<std::vector<FactionColour>>& factions) {
     placement.owner_player = decode_owner(source);
     if (!placement.owner_player) {
         placement.team_colour_status = std::string(team_colour_status_order[1]);
         return;
     }
+    // Synthetic live placements have no TED owner. Avoid a full catalog walk
+    // per ship while keeping a single shared table for authored owners.
+    if (!factions) factions = faction_colours(catalog);
     const std::int32_t index = *placement.owner_player;
-    if (index < 0 || static_cast<std::size_t>(index) >= factions.size()) {
+    if (index < 0 || static_cast<std::size_t>(index) >= factions->size()) {
         placement.team_colour_status = std::string(team_colour_status_order[2]);
         return;
     }
-    const FactionColour& faction = factions[static_cast<std::size_t>(index)];
+    const FactionColour& faction = (*factions)[static_cast<std::size_t>(index)];
     placement.owner_faction = faction.id;
     placement.team_colour = faction.rgb;
     placement.team_colour_status = std::string(faction.status);
@@ -413,7 +416,7 @@ PreparedScene prepare(const BuildInput& input) {
                      });
     if (input.extra_placements) for (const assets::Placement& extra : *input.extra_placements) ordered.push_back(&extra);
 
-    const std::vector<FactionColour> factions = faction_colours(*input.catalog);
+    std::optional<std::vector<FactionColour>> factions;
     scene.placements.resize(ordered.size());
     for (std::size_t index = 0; index < ordered.size(); ++index) {
         const assets::Placement& source = *ordered[index];
@@ -424,7 +427,7 @@ PreparedScene prepare(const BuildInput& input) {
         placement.record_ordinal = source.key.record_ordinal;
         placement.serialized_object_id = source.serialized_object_id;
         placement.type_crc = source.type_crc;
-        resolve_team_colour(placement, source, factions);
+        resolve_team_colour(placement, source, *input.catalog, factions);
         resolve_object(placement, source, map.kind, *input.catalog, input.access, prepared.models, input.live_objects);
     }
     return prepared;
@@ -453,7 +456,7 @@ void finalize_placement(Placement& placement, const assets::Placement& source) {
                            placement.issues.end());
 }
 
-Scene finish(PreparedScene prepared) {
+void assign_assets(PreparedScene& prepared) {
     Scene& scene = prepared.scene;
     const auto& models = prepared.models;
     // Stable asset IDs: the distinct loaded model paths in byte order, so an
@@ -476,7 +479,19 @@ Scene finish(PreparedScene prepared) {
         const auto found = ids.find(placement.model_path);
         if (found != ids.end()) placement.asset_id = found->second;
     }
+}
 
+PreparedScene prepare_serial(const BuildInput& input) {
+    auto prepared = prepare(input);
+    for (std::size_t index = 0; index < prepared.ordered.size(); ++index) {
+        finalize_placement(prepared.scene.placements[index], *prepared.ordered[index]);
+    }
+    return prepared;
+}
+
+Scene finish(PreparedScene prepared) {
+    assign_assets(prepared);
+    Scene& scene = prepared.scene;
     const std::string text = canonical_text(scene);
     scene.scene_sha256 = sim::sha256_hex(std::span<const std::uint8_t>(
         reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
@@ -492,11 +507,15 @@ core::Diagnostic invalid_worker_diagnostic() {
 Scene build(const BuildInput& input) {
     core::load_profile::Scope scope(core::load_profile::Phase::scene_build);
     if (input.map == nullptr || input.catalog == nullptr) return {};
-    auto prepared = prepare(input);
-    for (std::size_t index = 0; index < prepared.ordered.size(); ++index) {
-        finalize_placement(prepared.scene.placements[index], *prepared.ordered[index]);
-    }
-    return finish(std::move(prepared));
+    return finish(prepare_serial(input));
+}
+
+std::vector<Placement> build_placements(const BuildInput& input) {
+    core::load_profile::Scope scope(core::load_profile::Phase::scene_build);
+    if (input.map == nullptr || input.catalog == nullptr) return {};
+    auto prepared = prepare_serial(input);
+    assign_assets(prepared);
+    return std::move(prepared.scene.placements);
 }
 
 core::Result<BuildResult> build(const BuildInput& input, const sim::PartitionExecutor& executor) {

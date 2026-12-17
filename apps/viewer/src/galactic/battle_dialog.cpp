@@ -22,6 +22,19 @@ void scroll_changed(double value, int64_t address, int64_t side) {
 void disabled_press_changed(Ref<InputEvent> event, int64_t address, int64_t choice) {
     reinterpret_cast<BattleDialog*>(address)->disabled_press(std::move(event), choice);
 }
+void veil_button(BaseButton& button, const bool shown) {
+    static const NodePath veil_path("join_closed_veil");
+    auto* veil = Object::cast_to<ColorRect>(button.get_node_or_null(veil_path));
+    if (!veil) {
+        veil = memnew(ColorRect);
+        veil->set_name("join_closed_veil");
+        veil->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+        veil->set_color(Color(0.10F, 0.10F, 0.10F, 0.62F));
+        button.add_child(veil);
+        veil->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
+    }
+    veil->set_visible(shown);
+}
 std::string phase_name(BattleDialogPhase phase) {
     switch (phase) {
     case BattleDialogPhase::hidden: return "hidden";
@@ -55,19 +68,9 @@ BattleDialog::~BattleDialog() {
     // The owning State tears down before its parent node.
     if (root_) memdelete(root_);
 }
-bool BattleDialog::visible() const { return view_.phase != viewer::galactic::BattleDialogPhase::hidden; }
-std::optional<presentation::ui::PixelRect> BattleDialog::watch_rect() const {
-    const auto find = [](const BuiltPendingBattleHud& hud) -> std::optional<presentation::ui::PixelRect> {
-        for (const auto& gadget : hud.gadgets)
-            if (gadget.id == "fight" || gadget.id == "auto") return gadget.rect;
-        return {};
-    };
-    if (pending_ && size_ == root_->get_size()) if (auto rect = find(*pending_)) return rect;
-    if (!style_.pending) return {};
-    auto temporary = style_.pending(root_->get_size(), false, false, false);
-    const auto rect = find(temporary);
-    if (temporary.frame) memdelete(temporary.frame);
-    return rect;
+bool BattleDialog::visible() const {
+    return view_.phase != viewer::galactic::BattleDialogPhase::hidden
+        && !viewer::galactic::battle_join_prompt_dismissed(view_, dismissed_conflict_);
 }
 bool BattleDialog::blocks_world(Vector2 point) const {
     if (!visible() || !root_->is_visible_in_tree()) return false;
@@ -82,6 +85,12 @@ bool BattleDialog::blocks_world(Vector2 point) const {
 }
 std::vector<BuiltGadget>& BattleDialog::gadgets() { return pending_ ? pending_->gadgets : dialog_->gadgets; }
 const std::vector<BuiltGadget>& BattleDialog::gadgets() const { return pending_ ? pending_->gadgets : dialog_->gadgets; }
+void BattleDialog::restart() {
+    view_ = {};
+    submitted_ = false; scroll_ = {}; listed_at_ = -1; dismissed_conflict_ = 0;
+    pressed_refusal_ = viewer::galactic::BattleClickRefusal::none;
+    root_->hide();
+}
 void BattleDialog::present(viewer::galactic::BattleDialogView view) {
     // DEV-43: a solo prompt's Retreat button follows the local tweak; changing it in Options shows on the next frame.
     if (!view.pending_multiplayer) {
@@ -167,7 +176,8 @@ void BattleDialog::caption(BuiltGadget& gadget, std::string_view value) {
 }
 void BattleDialog::activate(viewer::galactic::BattleChoice choice, bool pointer_choice) {
     using namespace viewer::galactic;
-    const bool join_choice = choice == BattleChoice::join_first || choice == BattleChoice::join_second || choice == BattleChoice::stay_out;
+    const bool bystander_choice = choice == BattleChoice::stay_out;
+    const bool join_choice = choice == BattleChoice::join_first || choice == BattleChoice::join_second || bystander_choice;
     // A passive prompt (#8353) is view only and never involved: it answers nothing.
     const bool allowed = (join_choice && battle_join_enabled(view_, submitted_, choice)) || (view_.involved && !view_.passive && !join_choice && ((view_.phase == BattleDialogPhase::choice && view_.choice_ready &&
         ((choice == BattleChoice::fight && view_.fight_allowed && view_.tactical_available) ||
@@ -178,7 +188,7 @@ void BattleDialog::activate(viewer::galactic::BattleChoice choice, bool pointer_
             || (choice == BattleChoice::invade && !view_.auto_resolved && view_.won && view_.invasion_fleet && view_.invasion_planet)))));
     if (!allowed || submitted_ || (!dialog_ && !pending_)) {
         // #8802: a dead press on the prompt says why, and the vote trace logs it.
-        const bool timed_out = join_choice && view_.join && view_.join_closed && choice != BattleChoice::stay_out;
+        const bool timed_out = join_choice && view_.join && view_.join_closed && !bystander_choice;
         const auto reason = join_choice ? (view_.join ? (timed_out ? BattleClickRefusal::timeout_passed
                                                                    : submitted_ ? BattleClickRefusal::already_sent : BattleClickRefusal::unavailable)
                                                        : BattleClickRefusal::none)
@@ -204,8 +214,10 @@ void BattleDialog::activate(viewer::galactic::BattleChoice choice, bool pointer_
     else if (pending_choice) {
         if (pointer_choice && style_.pending_click_sound)
             style_.pending_click_sound(single_button, choice == BattleChoice::fight || choice == BattleChoice::join_first
-                || choice == BattleChoice::stay_out);
+                || bystander_choice);
         if (single_player && view_.conflict == id && view_.phase == BattleDialogPhase::choice) root_->hide();
+        // #10375: "Stay out" closes the prompt for the rest of this battle.
+        if (bystander_choice && view_.join && view_.conflict == id) { dismissed_conflict_ = id; root_->hide(); }
     }
 }
 void BattleDialog::disabled_press(Ref<InputEvent> event, int64_t choice) {
@@ -213,9 +225,10 @@ void BattleDialog::disabled_press(Ref<InputEvent> event, int64_t choice) {
     Ref<InputEventMouseButton> mouse = event;
     if (mouse.is_null() || !mouse->is_pressed() || mouse->get_button_index() != MOUSE_BUTTON_LEFT) return;
     const auto first = static_cast<BattleChoice>(choice);
-    const auto wanted = first == BattleChoice::stay_out ? BattleChoice::stay_out
+    const bool bystander = first == BattleChoice::stay_out;
+    const auto wanted = bystander ? first
         : view_.join ? (first == BattleChoice::fight ? BattleChoice::join_first : BattleChoice::join_second) : first;
-    const std::string_view id = first == BattleChoice::stay_out ? "stay_out" : first == BattleChoice::fight ? "fight" : "auto";
+    const std::string_view id = bystander ? "stay_out" : first == BattleChoice::fight ? "fight" : "auto";
     for (auto& gadget : gadgets()) {
         if (gadget.id != id) continue;
         // An enabled button emits `pressed` itself and reaches activate() through its relay.
@@ -269,8 +282,9 @@ void BattleDialog::rebuild() {
             picture->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
             picture->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
             picture->set_stretch_mode(TextureRect::STRETCH_KEEP_ASPECT_CENTERED);
-            picture->set_position(Vector2(size_.x * .78F, size_.y * .02F));
-            picture->set_size(Vector2(size_.x * .15F, size_.y * .17F));
+            const Vector2 area = dialog_->frame->get_size();
+            picture->set_position(Vector2(area.x * .78F, area.y * .02F));
+            picture->set_size(Vector2(area.x * .15F, area.y * .17F));
             picture->set_texture(style_.texture(view_.picture));
         }
     }
@@ -285,7 +299,11 @@ void BattleDialog::rebuild() {
         if (gadget.class_name == "PETROGLYPH_DIALOG_IMAGE") {
             auto* image = memnew(TextureRect);
             image->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
-            image->set_stretch_mode(TextureRect::STRETCH_KEEP_ASPECT_CENTERED);
+            // WBF-45b: the results screen's images fill their authored rectangles.
+            if (view_.phase != BattleDialogPhase::summary)
+                image->set_stretch_mode(TextureRect::STRETCH_KEEP_ASPECT_CENTERED);
+            else if (gadget.id == "IDC_RIGHT_ARROW1" || gadget.id == "IDC_RIGHT_ARROW2")
+                image->set_texture(style_.texture("i_tree_arrow_right.tga"));
             image->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
             image->set_position(Vector2(static_cast<float>(gadget.rect.x), static_cast<float>(gadget.rect.y))
                 - dialog_->frame->get_position());
@@ -393,14 +411,23 @@ void BattleDialog::refresh() {
             }
             continue;
         }
+        if (id == "stay_out_caption") {
+            control->set_visible(view_.join && !view_.join_waiting);
+            caption(gadget, battle_stay_out_caption(style_.text));
+            control->set_modulate(battle_join_enabled(view_, submitted_, BattleChoice::stay_out)
+                ? Color(1, 1, 1, 1) : Color(0.55F, 0.55F, 0.55F, 1.0F));
+            continue;
+        }
         if (id == "stay_out") {
             control->set_visible(view_.join && !view_.join_waiting);
             if (auto* button = Object::cast_to<EawrHudButton>(control)) {
-                button->set_special_disabled(!battle_join_enabled(view_, submitted_));
-                const String caption = String::utf8(battle_stay_out_caption(style_.text, view_.join_spectating).c_str());
+                button->set_special_disabled(!battle_join_enabled(view_, submitted_, BattleChoice::stay_out));
+                const String caption = String::utf8(battle_stay_out_caption(style_.text).c_str());
                 button->set_kit_text(caption);
                 button->set_meta("battle_caption", caption);
-                button->set_tooltip_text(String::utf8(battle_stay_out_tooltip(style_.text, view_.join_spectating).c_str()));
+                button->set_tooltip_text(String::utf8(battle_stay_out_tooltip(style_.text).c_str()));
+                // The shell's button art has no disabled state of its own: the join buttons' dark veil.
+                if (!button->has_kit_face()) veil_button(*button, !battle_join_enabled(view_, submitted_, BattleChoice::stay_out));
             }
             continue;
         }
@@ -427,17 +454,7 @@ void BattleDialog::refresh() {
                 else button->set_disabled(off);
                 // The shell authors no disabled art for these two buttons, so a timed-out prompt greys them with a dark veil
                 // (never over the hit rect's input: the veil ignores the pointer, and a disabled button shows no hover).
-                static const NodePath veil_path("join_closed_veil");
-                auto* veil = Object::cast_to<ColorRect>(button->get_node_or_null(veil_path));
-                if (!veil) {
-                    veil = memnew(ColorRect);
-                    veil->set_name("join_closed_veil");
-                    veil->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-                    veil->set_color(Color(0.10F, 0.10F, 0.10F, 0.62F));
-                    button->add_child(veil);
-                    veil->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
-                }
-                veil->set_visible(view_.join_closed && off);
+                veil_button(*button, view_.join_closed && off);
             }
             else if (id == "fight") button->set_disabled(submitted_ || !view_.choice_ready || !view_.fight_allowed || !view_.tactical_available);
             if (id == "auto" && !view_.join) button->set_disabled(!battle_auto_enabled(view_, submitted_));
