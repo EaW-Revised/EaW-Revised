@@ -1581,7 +1581,7 @@ void console_research_arrivals(Scene scene, TypeId first, TypeId second) {
         state.economy.menus.front().station_producer = replace;
         take(session.step(serial));
         state.economy.menus.front().station_producer = true;
-        const auto& held = session.ledgers().front().completed;
+        const auto held = session.ledgers().front().completed;
         expect(replace ? held.size() == 1 && held.front().object == object && held.front().station == 4 : held.empty(),
             "spawn-only service rebinds the same object or withdraws it when no producer remains");
         check_research_arrivals(session, first_new, 2, !replace);
@@ -1650,7 +1650,7 @@ void research_and_arrivals(const std::shared_ptr<const LandTerrain>& terrain) {
         // Entity 7 is alive and hostile. Tick 12 has no queue, capture or command work.
         ledger.completed.front().station = 7;
         take(session.step(executor));
-        const auto& held = session.ledgers().front().completed;
+        const auto held = session.ledgers().front().completed;
         expect(held.size() == 1 && held.front().object == object && held.front().station == 4,
             "a live hostile holder wakes an idle frame and moves the original research to its producer");
     }

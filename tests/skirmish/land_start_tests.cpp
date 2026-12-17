@@ -484,7 +484,7 @@ void income_research(const skirmish::Fixture& fixture, skirmish::LandStartInputs
         auto exact = take(TacticalSession::create(setup, content));
         expect(exact.submit({{0, 1, 1}, {1}, BuyPayload{type_id("Dual")}}).has_value(), "submit owner-only yield");
         for (int frame = 0; frame <= 30; ++frame) take(exact.step(serial));
-        const auto& held = exact.ledgers()[0].completed;
+        const auto held = exact.ledgers()[0].completed;
         expect(held.size() == 1 && held.front().income_modifiers.size() == 1
             && held.front().income_modifiers.front().attached == std::vector<sim::EntityId>{1},
             "an exact-owner modifier excludes the allied mine and every unrelated source");

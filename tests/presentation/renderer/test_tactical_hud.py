@@ -143,7 +143,7 @@ class TacticalHudStructure(unittest.TestCase):
         self.assertIn('state.command_texture(rollover.front(), "Resume rollover")', rollover)
         self.assertNotIn("true", rollover)  # Do not silence a named missing asset.
         overlay = (UI / "battle_overlay.cpp").read_text(encoding="utf-8")
-        self.assertIn("if (style_.pause_rollover.is_valid()) resume_->set_rollover(style_.pause_rollover);", overlay)
+        self.assertIn("if (style_.pause_rollover.is_valid()) resume_->set_rollover(style_.pause_rollover, style_.pause_rollover_swap);", overlay)
 
     def test_the_hud_is_wired_into_the_map_mode_the_gallery_and_the_build(self):
         build = source_text("apps/viewer/CMakeLists.txt")

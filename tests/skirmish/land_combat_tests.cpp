@@ -286,7 +286,7 @@ void research_impacts() {
         EntityId held{};
         for (int tick = 0; tick < 100 && session.unit_state(3); ++tick) {
             take(session.step(executor));
-            const auto& sources = session.ledgers().front().completed;
+            const auto sources = session.ledgers().front().completed;
             if (tick == 1 && sources.size() == 1) held = sources.front().object;
         }
         const auto& account = session.ledgers().front();

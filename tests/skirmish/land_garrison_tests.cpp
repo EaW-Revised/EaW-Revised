@@ -1052,7 +1052,7 @@ void resident_production_contract(const ResidentExit exit) {
             && session.build_allowed(3, producer.entity_id, research.type);
     };
     const auto retained = [&] {
-        const auto& queues = session.ledgers().front().queues;
+        const auto queues = session.ledgers().front().queues;
         return owned() && queues[0].empty() && queues[1].size() == 1 && queues[1].front().type == research.type;
     };
     expect(owned(), "the live wrapper occupies one slot before boarding");
