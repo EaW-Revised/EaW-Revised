@@ -93,6 +93,26 @@ def require_start_stub(directory: Path) -> Path:
     return stub
 
 
+# The Steam stand-in (apps/launcher/src/steam_start.cpp): the kit program Revised Launcher may put in place of the game's Forces of
+# Corruption entry. The launcher looks for exactly this name at the kit root and offers the choice only when the file carries the
+# mark below (it never installs a program it cannot recognise as the stand-in).
+STEAM_STAND_IN = "eawr_steam_start.exe"
+STEAM_STAND_IN_MARK = b"EAWR-STEAM-STANDIN"
+
+
+def has_steam_stand_in_mark(data: bytes) -> bool:
+    return STEAM_STAND_IN_MARK in data
+
+
+def require_steam_stand_in(directory: Path) -> Path:
+    stand_in = directory / STEAM_STAND_IN
+    if not stand_in.is_file():
+        raise FileNotFoundError(f"Steam stand-in missing: {stand_in}")
+    if not has_steam_stand_in_mark(stand_in.read_bytes()):
+        raise ValueError(f"{stand_in} does not carry the stand-in mark the launcher checks")
+    return stand_in
+
+
 def load_check_helper(service: Path) -> Path:
     return service.with_name("eawr_loadcheck" + service.suffix)
 

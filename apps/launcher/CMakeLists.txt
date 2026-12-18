@@ -93,9 +93,14 @@ if(MSVC)
 endif()
 eawr_target_project_warnings(eawr_mods_start)
 
-# The opt-in stand-in for the game's Forces of Corruption entry (Steam launch, src/steam_start.cpp). A prototype:
-# tools/release does not package it, so no player kit holds it.
+# The opt-in stand-in for the game's Forces of Corruption entry (Steam launch, src/steam_start.cpp). The Windows player kit
+# ships it as eawr_steam_start.exe beside EAWR.exe (tools/release/package_release.py, signed like the other kit exes); Revised
+# Launcher shows "Start EAWR from Steam" only when the kit holds it. It has no symbol-retention row above on purpose: no
+# private PDB is kept for it.
 add_executable(eawr_steam_start WIN32 src/steam_start.cpp)
 target_link_libraries(eawr_steam_start PRIVATE eawr_launcher_core)
 set_target_properties(eawr_steam_start PROPERTIES MSVC_RUNTIME_LIBRARY "${EAWR_LAUNCHER_RUNTIME}")
 eawr_target_project_warnings(eawr_steam_start)
+# The kit builds name only eawr_mods_start (the command line of the old Windows route has no room for another target), so building
+# the Revised Launcher stub builds the stand-in beside it.
+add_dependencies(eawr_mods_start eawr_steam_start)

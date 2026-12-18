@@ -4,6 +4,7 @@
   "sign": [
     "EAWR.exe",
     "Revised Launcher.exe",
+    "eawr_steam_start.exe",
     "eawr_loadcheck.exe",
     "eawr_mods_service.exe",
     "uninstall.exe",
@@ -16,6 +17,7 @@
   "required_in_player": [
     "EAWR.exe",
     "Revised Launcher.exe",
+    "eawr_steam_start.exe",
     "eawr_loadcheck.exe",
     "eawr_mods_service.exe",
     "project/bin/libeawr_viewer.*.dll"

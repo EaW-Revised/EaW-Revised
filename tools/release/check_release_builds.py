@@ -33,6 +33,11 @@ MANIFESTS = ("update-manifest.json", LINUX_MANIFEST)
 # The files that must carry an identity: the viewer extension, the mods service and its helper, the headless tool.
 CARRIERS = re.compile(r"(?:libeawr_viewer\.[^/]*\.(?:dll|so|dylib)|(?:eawr_mods_service|eawr_loadcheck|sim_headless)(?:\.exe)?)$")
 SQUASHFS_MAGIC = b"hsqs"
+# The Windows player kit holds the Steam stand-in (apps/launcher/src/steam_start.cpp) at its root; Revised Launcher hides
+# "Start EAWR from Steam" when the kit lacks it. The stand-in embeds no build identity, so only its presence and mark are checked.
+WINDOWS_PLAYER = re.compile(r"-windows-x64-player\.zip$")
+STAND_IN = "eawr_steam_start.exe"
+STAND_IN_MARK = b"EAWR-STEAM-STANDIN"
 
 
 def identities(data: bytes) -> set[str]:
@@ -89,6 +94,17 @@ def archive_files(path: Path):
                 yield name, file.read_bytes()
 
 
+def stand_in_problem(path: Path) -> str | None:
+    """Why a Windows player zip has no usable Steam stand-in (a file named eawr_steam_start.exe, with its mark, at the kit root)."""
+    with zipfile.ZipFile(path) as archive:
+        roots = [name for name in archive.namelist() if name.count("/") == 1 and name.endswith("/" + STAND_IN)]
+        if not roots:
+            return f"{path.name}: the Steam stand-in {STAND_IN} is missing from the player kit"
+        if STAND_IN_MARK not in archive.read(roots[0]):
+            return f"{path.name}: {STAND_IN} does not carry the stand-in mark the launcher checks"
+    return None
+
+
 def check(release: Path) -> tuple[list[str], list[str]]:
     """(one line for each archive, problems). No problems means one build for the whole release."""
     lines, problems, builds = [], [], {}
@@ -96,6 +112,10 @@ def check(release: Path) -> tuple[list[str], list[str]]:
     if not archives:
         problems.append(f"no release archives in {release}")
     for path in archives:
+        if path.suffix == ".zip" and WINDOWS_PLAYER.search(path.name):
+            problem = stand_in_problem(path)
+            if problem:
+                problems.append(problem)
         found, carriers = set(), 0
         for name, data in archive_files(path):
             carriers += 1

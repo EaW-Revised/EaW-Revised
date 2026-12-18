@@ -368,10 +368,11 @@ void stage_losses_reconcile() {
         "the stage loss reaches the freestore at once");
     losses.record(100, {900, 3}); losses.record(101, {900, 4}); losses.record(102, {900, 5});
     expect(losses.size() == 3, "each stage loss is filed under the slice that holds it");
-    // Negative control: without the set the world's change of a dropped actor is refused, as before.
-    const auto refused = apply(store, {change(Kind::changed, 100)});
-    expect(!refused && refused.error().message.find("retained changed actor") != std::string::npos,
-        "without the set a change of an actor the AI dropped is refused (the #6337 failure)");
+    // Without the set the freestore itself admits a located actor it was told is lost, when the world's change of it arrives (a refused
+    // order that left the stage's loss standing); an actor it never held still refuses (below). The copy keeps the store for the set's cases.
+    auto without_set = store.clone();
+    expect(static_cast<bool>(apply(without_set, {change(Kind::changed, 100)})) && without_set.facts(100) && !without_set.was_lost(100),
+        "without the set a change of an actor the AI dropped admits it again (the #6337 loss is corrected in the freestore)");
     const auto still = [](const Source& source) { return source.virtual_tick != 4; }; // slice 4 of batch 900 has applied
     // (b) the slice still waits: the world's change is ignored, the entry stays, and the world's later `lost` settles it.
     const auto ignored = losses.reconcile(std::vector<Change>{change(Kind::changed, 100)}, still, no_held);
@@ -468,7 +469,7 @@ void stage_losses_reconcile() {
     bounded.record(5, {12, 2});
     expect(bounded.size() == 3 && bounded.entries().contains(5) && bounded.entries().contains(4), "a kept record evicts the oldest again");
 }
-// #8765: the stage lost an actor (the loss is recorded), a later change of it re-admitted it into the AI freestore (the async
+// #8765: the stage lost an actor (the loss is recorded), a later change of it re-admitted it into the AI freestore (since the refused-order correction the freestore admits a located actor it was told is lost; formerly the async
 // missing-birth admission), then the world's refused-loss change arrives. The rewrite used to turn that change into a second birth, which
 // met the actor the freestore held and stopped the campaign ("fresh actor constructor rather than a repeated birth"). With the freestore's
 // held test the change stays an ordinary change; an actor the AI really lacks is still born again, and a real repeated birth still refuses.
@@ -496,8 +497,8 @@ void stage_loss_rebirth_after_readmission() {
     // 700 is admitted again by a later change (a missing-birth admission of the async lane); 701 stays gone.
     std::vector<ga::FreestoreFacts> admitted; std::vector<eawr::sim::EntityId> ignored;
     expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(store, std::vector<Change>{change(Kind::changed, 700)}, reader, executor, true,
-            &admitted, &ignored)) && store.facts(700) && !store.facts(701) && admitted.size() == 1,
-        "the lane re-admits 700 after the stage loss");
+            &admitted, &ignored)) && store.facts(700) && !store.facts(701) && admitted.empty() && ignored.empty(),
+        "the lane re-admits 700 after the stage loss (an actor told as lost is not a masked missing birth: not counted)");
     const auto held = [&store](eawr::sim::EntityId actor) { return store.facts(actor) != nullptr; };
     // Without the held test (the old behaviour) the refused-loss change becomes a second birth and the apply refuses it.
     const auto old_rewrite = losses.reconciled(std::vector<Change>{change(Kind::changed, 700)}, applied_slice, no_held);

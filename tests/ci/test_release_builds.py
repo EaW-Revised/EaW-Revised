@@ -16,8 +16,10 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/release"))
 import check_release_builds as builds  # noqa: E402
+import launcher_artifact  # noqa: E402
 
 ONE, OTHER = "a" * 40, "b" * 40
+STAND_IN = b"MZ stand-in EAWR-STEAM-STANDIN-1"
 
 
 def binary(commit: str, label: str = "1.2.3", extra: str = "") -> bytes:
@@ -38,11 +40,13 @@ class ReleaseBuildsTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
 
-    def release(self, windows: bytes, linux: bytes, build_id: str = ONE) -> Path:
+    def release(self, windows: bytes, linux: bytes, build_id: str = ONE, stand_in: bytes | None = STAND_IN) -> Path:
         with zipfile.ZipFile(self.root / "game-windows-x64-player.zip", "w") as archive:
             archive.writestr("game/project/bin/libeawr_viewer.windows.template_release.x86_64.dll", windows)
             archive.writestr("game/eawr_mods_service.exe", windows)
             archive.writestr("game/README.txt", "no identity here")
+            if stand_in is not None:
+                archive.writestr("game/eawr_steam_start.exe", stand_in)
         with zipfile.ZipFile(self.root / "game-linux-x64-developer.zip", "w") as archive:
             archive.writestr("game/bin/sim_headless", linux)
         self.manifest(builds.MANIFESTS[0], build_id)
@@ -60,6 +64,28 @@ class ReleaseBuildsTest(unittest.TestCase):
         self.assertEqual(problems, [])
         self.assertEqual(len(lines), 2)
         self.assertEqual(self.run_main(), 0)
+
+    def test_a_windows_player_without_the_steam_stand_in_fails(self):
+        _, problems = builds.check(self.release(binary(ONE), binary(ONE), stand_in=None))
+        self.assertEqual(problems, ["game-windows-x64-player.zip: the Steam stand-in eawr_steam_start.exe is missing from the player kit"])
+        self.assertEqual(self.run_main(), 1)
+
+    def test_a_stand_in_without_its_mark_or_not_at_the_kit_root_fails(self):
+        _, problems = builds.check(self.release(binary(ONE), binary(ONE), stand_in=b"MZ some other program"))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("does not carry the stand-in mark", problems[0])
+        self.release(binary(ONE), binary(ONE), stand_in=None)
+        with zipfile.ZipFile(self.root / "game-windows-x64-player.zip", "a") as archive:
+            archive.writestr("game/project/eawr_steam_start.exe", STAND_IN)
+        self.assertIn("is missing from the player kit", builds.check(self.root)[1][0])
+
+    def test_only_the_windows_player_needs_the_stand_in(self):
+        # The developer zip and the Linux archives carry none; the stand-in names stay in step with the packager.
+        self.assertEqual((builds.STAND_IN, builds.STAND_IN_MARK), (launcher_artifact.STEAM_STAND_IN, launcher_artifact.STEAM_STAND_IN_MARK))
+        self.release(binary(ONE), binary(ONE))
+        with zipfile.ZipFile(self.root / "game-windows-x64-developer.zip", "w") as archive:
+            archive.writestr("game/bin/sim_headless.exe", binary(ONE))
+        self.assertEqual(builds.check(self.root)[1], [])
 
     def test_two_commits_of_one_version_fail(self):
         _, problems = builds.check(self.release(binary(ONE), binary(OTHER)))

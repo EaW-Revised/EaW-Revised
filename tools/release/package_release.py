@@ -448,6 +448,9 @@ def build_player(stem: str, spec: dict, out: Path, godot: Path, launcher: Option
         launcher_files: frozenset[str] = frozenset()
         if with_mods_manager:
             shutil.copyfile(launcher_artifact.require_start_stub(launcher.parent), folder / "Revised Launcher.exe")
+            if not debug:
+                # The Steam stand-in beside the launcher exes: Revised Launcher offers "Start EAWR from Steam" only when the kit holds it.
+                shutil.copyfile(launcher_artifact.require_steam_stand_in(launcher.parent), folder / launcher_artifact.STEAM_STAND_IN)
             launcher_artifact.install_manager(folder, mods_service, manager_artifact, launcher_pin)
             # The pinned launcher artifact (SHA-256 checked against config/launcher-pin.json) may ship its own images,
             # e.g. launcher/revised-logo.png since 0.1.41: exactly its files are exempt from the suffix rule below.

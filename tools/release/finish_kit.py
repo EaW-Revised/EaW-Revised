@@ -55,7 +55,11 @@ ID_RE = re.compile(rb"\d+\.\d+\.\d+[0-9A-Za-z.-]*\+([0-9a-f]{40})")
 # Rebuilt for every kit but embed no build identity (the launcher stubs and the Bink helper), so only their names can be pinned.
 # The movie decoder package (third_party/ffmpeg/README.md) is built apart from the kit, also without a PDB link.
 MOVIE_DECODER = {f"project/bin/{name}" for name in ("eawr_movie.dll", "avcodec-eawr-62.dll", "avformat-eawr-62.dll", "avutil-eawr-60.dll")}
-IDENTITYLESS = {"EAWR.exe", "Revised Launcher.exe", "project/common/eawr_bink_helper.exe"} | MOVIE_DECODER
+# The Steam stand-in (apps/launcher/src/steam_start.cpp) joins the launcher stubs: Revised Launcher offers "Start EAWR from Steam"
+# only when the kit holds it, with its mark inside. A reference kit cut before it existed does not list it.
+STAND_IN = "eawr_steam_start.exe"
+STAND_IN_MARK = b"EAWR-STEAM-STANDIN"
+IDENTITYLESS = {"EAWR.exe", "Revised Launcher.exe", STAND_IN, "project/common/eawr_bink_helper.exe"} | MOVIE_DECODER
 PDB_WARN_ONLY = {"eawr_loadcheck.exe", "eawr_mods_service.exe", "project/common/eawr_bink_helper.exe"} | MOVIE_DECODER
 
 
@@ -203,6 +207,16 @@ def compare_layout(top, ref, allow, binary_allow=(), manifest_files=()):
             "reference_unlisted": unlisted, "reference_missing": missing,
             "changed_binaries": [f for f in changed if f.lower().endswith((".exe", ".dll"))],
             "pinned_binaries_changed": pinned}
+
+
+def stand_in_problem(top):
+    """Why the finished kit has no usable Steam stand-in at its root (None when it has one)."""
+    path = Path(top) / STAND_IN
+    if not path.is_file():
+        return f"the Steam stand-in {STAND_IN} is missing from the kit"
+    if STAND_IN_MARK not in path.read_bytes():
+        return f"{STAND_IN} does not carry the stand-in mark the launcher checks"
+    return None
 
 
 def describe_identityless(top):
@@ -582,7 +596,11 @@ def main():
     # layout diff
     allow = BUILTIN_ALLOW + a.allow_diff
     reviewed_files = json.loads((payload / "tools/release/revised-layer-manifest.json").read_text(encoding="utf-8"))["files"]
-    manifest_files = {"Revised/" + name for name in reviewed_files}
+    # Expected additions against any reference: the reviewed layer's files and the Steam stand-in (older references lack it).
+    manifest_files = {"Revised/" + name for name in reviewed_files} | {STAND_IN}
+    problem = stand_in_problem(top)
+    if problem:
+        fail("stand-in: " + problem)
     layouts = []
     for ref in a.reference:
         if not ref.is_dir():
