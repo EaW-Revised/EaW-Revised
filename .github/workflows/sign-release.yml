@@ -23,6 +23,11 @@ on:
         description: Release mode - SHA-256 of the dropped SHA256SUMS.txt (the maintainer computes it before the drop)
         required: false
         type: string
+      installer:
+        description: Release mode - also build and sign the Windows installer (only on the owner's word)
+        required: false
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -110,6 +115,13 @@ jobs:
           set -euo pipefail
           python3 tools/release/sign_release.py finish "$DROP_ROOT/inbox/$TAG" --signed "$DROP_ROOT/work/$TAG/signed" \
             --out "$DROP_ROOT/outbox/$TAG"
+
+      - name: Installer
+        if: ${{ inputs.mode == 'release' && inputs.installer }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/release/sign_release.py installer "$DROP_ROOT/inbox/$TAG" --final "$DROP_ROOT/outbox/$TAG"
 
       - name: Verify
         if: ${{ inputs.mode == 'release' }}
