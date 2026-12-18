@@ -230,7 +230,7 @@ job object (the manager and its helpers, never a game) and EAWR starts the manag
 
 Test hooks: `EAWR_WATCHDOG_PROMPT_AFTER_MS` and `EAWR_WATCHDOG_AUTO_END_AFTER_PROMPT_MS` shorten the two waits.
 
-## Starting from the Steam library (prototype, not packaged)
+## Starting from the Steam library
 
 `eawr_steam_start.exe` (`src/steam_start.cpp`) can take the place of the game's Forces of Corruption entry,
 `runme2.exe` at the install root, which Steam starts for that Play choice. Revised Launcher does the swap, off by
@@ -247,8 +247,9 @@ game files" puts the original back.
 When Steam started it, the viewer loads the player's own `corruption\steam_api64.dll` (named by the stand-in in
 `EAWR_STEAM_API`, only with `SteamAppId=32470`), initialises it and calls nothing else
 (`apps/viewer/src/steam_library.cpp`). The named file is loaded only when, with links and junctions resolved, it is
-that file inside the game folder the viewer was started with; anything else is refused with one log line. EAWR ships no Steamworks header or binary. The release tools do not package
-the stand-in; that needs the owner's decision.
+that file inside the game folder the viewer was started with; anything else is refused with one log line. EAWR ships no Steamworks header or binary. The Windows player kit carries the stand-in as
+`eawr_steam_start.exe` beside `EAWR.exe` (signed like the other kit programs); Revised Launcher offers the choice only
+when the kit holds it, and the release checks fail a Windows player kit without it.
 
 ## Linux: `eawr` and the AppImage
 

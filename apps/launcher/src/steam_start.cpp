@@ -2,7 +2,8 @@
 // entry (runme2.exe at the install root, which Steam starts for that Play choice). It opens Revised Launcher (EAWR.exe
 // --mods), whose Play starts the game, or starts the kept original game when EAWR is gone or the start carries mod
 // arguments. Steam's environment and overlay reach the game through ordinary process inheritance: the launcher and the
-// game are children of this process, which waits for the launcher. Opt-in prototype: not part of any player package.
+// game are children of this process, which waits for the launcher. Opt-in: the Windows player kit carries it, Revised
+// Launcher puts it in place only when the player asks.
 
 #include "launch_plan.hpp"
 #include "paths.hpp"

@@ -63,7 +63,7 @@ engine, launcher and library files must be byte-equal to the reference. `--allow
 dll, engine or launcher file (`--allow-binary-diff` names those explicitly); every pattern used, every hidden name and every file
 whose bytes differ is recorded in the `finish` section. Name-specific patterns are refused too: an `--allow-diff` pattern that matches any exe, dll, `.pck`/`.so`, engine, launcher, `project/bin` or
 `Revised` file in the kit or a reference is rejected (`--allow-binary-diff '*'` as well). Three rebuilt files cannot carry the build identity
-(`EAWR.exe`, `Revised Launcher.exe`, the Bink helper); finish records their SHA-256 and whatever identities they embed under
+(`EAWR.exe`, `Revised Launcher.exe`, `eawr_steam_start.exe`, the Bink helper); finish records their SHA-256 and whatever identities they embed under
 `identityless_binaries`, so the exemption is visible, but their bytes are not compared with anything beyond the name. Pass
 `--expect-base <commit or ref>` to refuse a kit cut from anything else.
 

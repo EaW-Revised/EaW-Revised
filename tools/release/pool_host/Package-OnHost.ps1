@@ -42,7 +42,7 @@ if ($NoSymbols -and $Public) { throw '-NoSymbols is for owner test kits and cann
 $tools = 'sim_headless','sim_bench','path_bench','asset_scan','asset_validate','xml_scan','scene_scan','sky_scan','unit_scan','script_smoke','hud_movie_prepare'
 # Every expected binary must be in the build tree before anything is staged.
 $expected = @(); foreach ($t in $tools) { $expected += "$t.exe", "$t.pdb" }
-if ($Kind -eq 'release') { $expected += 'EAWR.exe', 'Revised Launcher.exe', 'eawr_mods_service.exe', 'eawr_loadcheck.exe', 'EAWR.pdb' }
+if ($Kind -eq 'release') { $expected += 'EAWR.exe', 'Revised Launcher.exe', 'eawr_steam_start.exe', 'eawr_mods_service.exe', 'eawr_loadcheck.exe', 'EAWR.pdb' }
 $buildApps = Join-Path $buildSrc 'apps'
 if (-not (Test-Path -LiteralPath $buildApps -PathType Container)) { throw "build tree has no apps folder: $buildApps" }
 foreach ($file in $expected) {
@@ -92,10 +92,12 @@ foreach ($t in $tools) { $null = Copy-Built $t '.exe'; $null = Copy-Built $t '.p
 if ($Kind -eq 'release') {
     $launcher = Copy-Built 'EAWR' '.exe'
     $start = Copy-Built 'Revised Launcher' '.exe'
+    $standIn = Copy-Built 'eawr_steam_start' '.exe'
     $service = Copy-Built 'eawr_mods_service' '.exe'
     $loadcheck = Copy-Built 'eawr_loadcheck' '.exe'
     $null = Copy-Built 'EAWR' '.pdb'
     if ((Split-Path $launcher) -ne (Split-Path $start)) { throw 'launcher and mods start stub are not side by side' }
+    if ((Split-Path $launcher) -ne (Split-Path $standIn)) { throw 'launcher and Steam stand-in are not side by side' }
     if ((Split-Path $service) -ne (Split-Path $loadcheck)) { throw 'mods service and load check are not side by side' }
 } else {
     # The Debug archive carries the Release launcher and manager binaries (same bytes as the player zip).
