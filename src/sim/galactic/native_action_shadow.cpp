@@ -826,8 +826,11 @@ core::Result<GalacticSession::NativeFleetReceipt> GalacticSession::NativeActionS
         && !std::holds_alternative<SetFleetPathfinder>(payload)
         && !std::holds_alternative<MoveFleet>(payload))
         return invalid<NativeFleetReceipt>("native fleet layer requires a fleet command");
-    if (!data_->player || (!data_->tail && !data_->prelude && data_->player != player) || data_->work.requests >= data_->max_requests || encode_payload(payload).size() > galactic_replay_max_payload - 38
-        || decode_payload(layer_of(payload), opcode_of(payload), encode_payload(payload)) != std::optional(payload))
+    if (!data_->player || (!data_->tail && !data_->prelude && data_->player != player) || data_->work.requests >= data_->max_requests)
+        return invalid<NativeFleetReceipt>("invalid native fleet layer request or exhausted budget");
+    if (const auto encoded = encode_payload(payload);
+        encoded.size() > galactic_replay_max_payload - 38
+        || decode_payload(layer_of(payload), opcode_of(payload), encoded) != std::optional(payload))
         return invalid<NativeFleetReceipt>("invalid native fleet layer request or exhausted budget");
     const auto receipt = fleet_rows(player, payload, pending_local_conflict);
     if (!receipt) return core::Result<NativeFleetReceipt>::success({false, 0, GalacticRejectReason::inactive_seat});
