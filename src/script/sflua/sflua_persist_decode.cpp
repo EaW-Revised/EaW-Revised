@@ -438,12 +438,12 @@ static void remap_binding_indices(IrGraph& graph, const RestoreContext& context)
             if (object.kind != kind_prototype) continue;
             auto found = chunks.find(object.text);
             if (found == chunks.end()) {
-                const ::std::string* bytes = context.module_source(object.text);
-                if (bytes == nullptr) {
+                const ScriptText* script = context.module_source(object.text);
+                if (script == nullptr) {
                     error = "module is not in the session manifest: " + object.text.substr(1);
                     return nullptr;
                 }
-                if (sandbox->load_source(*bytes, object.text) != 0) {
+                if (sandbox->load_script(*script, object.text) != 0) {
                     error = "module does not compile: " + object.text.substr(1);
                     return nullptr;
                 }

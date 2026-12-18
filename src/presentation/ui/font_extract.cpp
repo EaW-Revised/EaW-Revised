@@ -36,7 +36,7 @@ constexpr std::size_t max_face_bytes = 4U * 1024U * 1024U;
 constexpr std::string_view manifest_name = "fonts.json";
 constexpr std::string_view manifest_schema = "eawr-font-cache/1";
 
-// SHA-256 of the executable -> label. Only these builds extract without the opt-in.
+// SHA-256 of the executable -> label. Any other program extracts without the opt-in only when it holds the pinned faces.
 constexpr std::array<KnownFontBuild, 1> known_builds{{
     {"07daeeaec9d1e751383b1db3f5847b6c66f68785440a6c52c87b85f723d018a4",
      "FoC Steam x64 (corruption/StarWarsG.exe, 12,428,800 bytes, file version 1.0.0.0)"},
@@ -377,10 +377,18 @@ fs::path locate_foc_executable(const fs::path& game_root) {
         const fs::path corruption = lower(game_root.filename().string()) == "corruption"
                                         ? game_root
                                         : child(game_root, "corruption");
-        if (corruption.empty()) return {};
-        const fs::path executable = child(corruption, "StarWarsG.exe");
         std::error_code error;
-        return !executable.empty() && fs::is_regular_file(executable, error) ? executable : fs::path{};
+        if (!corruption.empty()) {
+            const fs::path executable = child(corruption, "StarWarsG.exe");
+            return !executable.empty() && fs::is_regular_file(executable, error) ? executable : fs::path{};
+        }
+        // The disc and GOG editions: the Forces of Corruption folder itself, or GOG's root.
+        for (const fs::path& folder : {game_root, child(game_root, "EAWX")}) {
+            if (folder.empty()) continue;
+            const fs::path executable = child(folder, "swfoc.exe");
+            if (!executable.empty() && fs::is_regular_file(executable, error)) return executable;
+        }
+        return {};
     } catch (const std::exception&) {
         return {};
     }
@@ -391,7 +399,7 @@ FontExtractResult ensure_font_cache(const fs::path& game_root, const fs::path& c
     const fs::path executable = locate_foc_executable(game_root);
     if (executable.empty()) {
         return fail(FontExtractFailure::unreadable,
-                    "No corruption/StarWarsG.exe under " + game_root.string()
+                    "No Forces of Corruption program (corruption/StarWarsG.exe, or swfoc.exe of the disc or GOG edition) under " + game_root.string()
                         + ". EAWR supports Forces of Corruption only; choose the folder that holds GameData and corruption.");
     }
     std::string data;
@@ -411,24 +419,27 @@ FontExtractResult ensure_font_cache(const fs::path& game_root, const fs::path& c
     }
     const bool pinned_build = !label.empty();
     result.build = std::string(label);
-    if (!pinned_build && !allow_unknown_build) {
-        std::string known;
-        for (const KnownFontBuild& build : policy.builds) known += (known.empty() ? "" : "; ") + std::string(build.label);
-        return fail(FontExtractFailure::unknown_build,
-                    "This Forces of Corruption build is not one EAWR has verified (" + executable.string() + ", sha256 "
-                        + result.executable_sha256 + ", " + std::to_string(data.size()) + " bytes). EAWR verifies: " + known
-                        + ". Use the Steam edition of Forces of Corruption, or start with --eawr-allow-unknown-build to try "
-                          "extracting the fonts from this build anyway.");
-    }
-    if (cache_is_valid(cache_directory, result.executable_sha256, pinned_build, policy)) {
+    // Without the opt-in any other program must hold the pinned faces, as the disc and GOG editions do.
+    const bool pinned_only = pinned_build || !allow_unknown_build;
+    if (cache_is_valid(cache_directory, result.executable_sha256, pinned_only, policy)) {
         result.status = FontExtractStatus::cached;
         return result;
     }
     const Scan scan = scan_faces(data);
-    Selection selection = select_faces(scan, pinned_build, policy);
+    Selection selection = select_faces(scan, pinned_only, policy);
+    if (!selection.error.empty() && !pinned_build && !allow_unknown_build) {
+        std::string known;
+        for (const KnownFontBuild& build : policy.builds) known += (known.empty() ? "" : "; ") + std::string(build.label);
+        return fail(FontExtractFailure::unknown_build,
+                    "This Forces of Corruption build is not one EAWR has verified (" + executable.string() + ", sha256 "
+                        + result.executable_sha256 + ", " + std::to_string(data.size()) + " bytes), and it does not hold the same "
+                          "fonts: " + selection.error + ". EAWR verifies: " + known
+                        + ". Use the Steam, GOG or 2007 disc edition of Forces of Corruption, or start with "
+                          "--eawr-allow-unknown-build to try extracting the fonts from this build anyway.");
+    }
     if (!selection.error.empty()) return fail(FontExtractFailure::faces, "Cannot extract the EmpireAtWar fonts: " + selection.error);
     result.warnings = std::move(selection.warnings);
-    if (!pinned_build) {
+    if (!pinned_only) {
         result.warnings.insert(result.warnings.begin(), "unknown executable (sha256 " + result.executable_sha256
                                                             + "); extracted because of --eawr-allow-unknown-build");
     }

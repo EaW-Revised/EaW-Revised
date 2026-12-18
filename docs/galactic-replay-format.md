@@ -103,6 +103,8 @@ unchanged and `next` non-zero rewinds the entity counter into the range the AI l
 decision; the counter may then only come back up to exactly the value it left (a later reservation above that
 value, or a second rewind before it returns, is refused). The world's own allocations never run between the
 rewind and the return. A recording therefore replays the same identities as the live run.
+A creation readmitted under a rewind (`production`, `magic`) writes its own entry before the return, so replay
+has allocated its identities when it checks the returned value.
 
 ## Header: 96 bytes
 

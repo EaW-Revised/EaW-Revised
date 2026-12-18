@@ -32,6 +32,7 @@ var segments := []
 var current_texture := 0
 var seen_layer := false
 var skipped := false
+var stalled := false
 var done := false
 var started := 0
 func has_layer(node: Node) -> bool:
@@ -69,12 +70,17 @@ func audio_process() -> void:
         key.keycode = KEY_ESCAPE
         key.pressed = true
         Input.parse_input_event(key)
+    # FES-16: hold the main thread once, 2 s into the first movie, as a busy first start does.
+    var stall := int(OS.get_environment("EAWR_MOVIE_PROBE_STALL_MS"))
+    if stall > 0 and not stalled and segments.size() == 1 and Time.get_ticks_msec() - int(segments[0]["start_ms"]) >= 2000:
+        stalled = true
+        OS.delay_msec(stall)
     # --eawr-skip-intros: no startup layer may ever appear; settle for 8 s on the menu, then report.
     var settle_only := OS.get_environment("EAWR_MOVIE_PROBE_NONE") == "1"
     if (seen_layer and not layer) or Time.get_ticks_msec() - started > 90000 or (settle_only and Time.get_ticks_msec() - started > 8000):
         done = true
         var file := FileAccess.open(OS.get_environment("EAWR_MOVIE_PROBE") + ".audio.json", FileAccess.WRITE)
-        file.store_string(JSON.stringify({"segments": segments, "bus": bus, "layer_gone": seen_layer and not layer, "skipped": skipped, "seen_layer": seen_layer}))
+        file.store_string(JSON.stringify({"segments": segments, "bus": bus, "layer_gone": seen_layer and not layer, "skipped": skipped, "stalled": stalled, "seen_layer": seen_layer}))
         file.close()
 func _process(_delta: float) -> void:
     if audio_mode:
@@ -226,8 +232,52 @@ class StartupMoviesGpu(unittest.TestCase):
                 first = fields.get("Logo1")
                 self.assertIsNotNone(first, lines)
                 self.assertEqual(first["complete"], "false", first)
-                # Escape at 1.5 s: at most the 0.8 s front-load and the 0.5 s output buffer were handed on.
+                # Escape at 1.5 s: at most Bink's front-load and the decoder's read-ahead (about 1.7 s) were handed on.
                 self.assertLess(float(first["pushed_seconds"]), 3.5, first)
+
+    def test_movie_audio_survives_main_thread_stall(self):
+        """FES-16: a 1.2 s stall of the main thread during Logo1 leaves no gap in its sound."""
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from window_close import close_windows_of
+        output = Path(tempfile.mkdtemp(prefix="startup-movie-stall-"))
+        project = output / "project"
+        shutil.copytree(ROOT / "apps/viewer/project", project)
+        (project / "movie_probe.gd").write_text(PROBE, encoding="utf-8")
+        with (project / "project.godot").open("a", encoding="utf-8") as config:
+            config.write('\n[autoload]\nMovieProbe="*res://movie_probe.gd"\n')
+        prefix = output / "stall"
+        command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--path", str(project), "--windowed",
+                   "--resolution", "1600x900", "--log-file", str(prefix) + ".engine.log", "--",
+                   "--eawr-front-end", "--eawr-game-root", os.environ["EAWR_EAW_GAME_ROOT"],
+                   "--eawr-report", str(prefix) + ".report.json"]
+        env = dict(os.environ, EAWR_MOVIE_PROBE=str(prefix), EAWR_MOVIE_PROBE_AUDIO="1", EAWR_MOVIE_PROBE_STALL_MS="1200")
+        log_path = Path(str(prefix) + ".log")
+        with open(log_path, "w", encoding="utf-8") as log:
+            proc = subprocess.Popen(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
+            result = Path(str(prefix) + ".audio.json")
+            try:
+                deadline = time.monotonic() + 240
+                while time.monotonic() < deadline and proc.poll() is None and not result.exists():
+                    time.sleep(.2)
+                time.sleep(1)
+                self.assertTrue(result.exists(), "probe result missing")
+            finally:
+                close_windows_of(proc.pid)
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        info = json.loads(result.read_text(encoding="utf-8"))
+        lines = [line for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                 if line.startswith("EAWR startup movie audio: Logo1")]
+        print(f"EAWR startup movie stall: {info} {lines}")
+        self.assertTrue(info["stalled"], info)
+        self.assertEqual(len(lines), 1, lines)
+        row = dict(part.split("=", 1) for part in lines[0].split(": ", 1)[1].split()[1:])
+        self.assertEqual(row["complete"], "true", row)
+        # When the main thread fed the sound, 0.75 s already left 33 skips on Windows and 99 on a Mac.
+        self.assertLessEqual(int(row["skips"]), 2, row)
 
     def test_movie_follows_master_volume(self):
         """#10059: the startup movie is heard at the master slider (saved before the first frame), whatever the other sliders say."""

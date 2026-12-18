@@ -2100,8 +2100,11 @@ void BattleAudio::present_combat_audio(const LiveSessionView& live, const LiveSe
                 // WRB-12: the deflecting unit's block sound, in place of any detonation sound.
                 const auto seen = last_seen_.find(event.target);
                 const auto type = types_.find(seen->second.type);
-                if (type != types_.end() && type->second.redirect_block != nullptr) {
-                    play(type->second.redirect_block, seen->second.position, false, "redirect_block",
+                const bool absorbed = (event.outcome & tactical::hit_outcome_absorbed) != 0U;
+                const auto* sound = type == types_.end() ? nullptr
+                    : absorbed ? type->second.absorb : type->second.redirect_block;
+                if (sound != nullptr) {
+                    play(sound, seen->second.position, false, absorbed ? "absorb" : "redirect_block",
                         sim::invalid_entity_id, event.target);
                 }
                 continue;

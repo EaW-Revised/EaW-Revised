@@ -437,7 +437,7 @@ public:
 
     [[nodiscard]] bool allied(const PlayerId left, const PlayerId right) const;
 
-    // WRB-05, WRB-06, WRB-13: the enabled Redirect_Blaster handlers of `defender` that react to a shot from `attacker`,
+    // WRB-05, WRB-06, WRB-13, WABS-01: the enabled Redirect_Blaster and Absorb_Blaster handlers of `defender` that react to a shot from `attacker`,
     // in authored order. A handler is enabled when an Enable_Ability of a completed upgrade names it for the defender's
     // type (held by the defender's owner, or by an ally when the upgrade affects all allies); otherwise the owner's named
     // lock of that type and ability decides, and without one its authored Initially_Enabled (true when absent).

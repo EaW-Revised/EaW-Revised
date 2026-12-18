@@ -385,6 +385,7 @@ int main() {
     resolution();
     environment_reference_ledger();
     oversize_record();
+    map_rules();
     if (failures == 0) std::cout << "map tests passed\n";
     return failures == 0 ? 0 : 1;
 }

@@ -9,6 +9,7 @@
 #include <string>
 #include <optional>
 #include "../support/env.hpp"
+#include "eawr/script/script_text.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "../support/result.hpp"
 // WGA-284..299: economy readers consume immutable completed inputs.
@@ -764,7 +765,10 @@ void script_world_lookups() {
         "<Nested>Function_Yards.Evaluate + Variable_Self.PlanetsControlledUnnormalized</Nested>"
         "<Defended>Variable_Self.SpaceDefendedPlanets</Defended>"
         "<Hinted>Variable_Target.StoryTrigger {Parameter_Trigger=\"X\"}</Hinted>"
-        "<Share>Variable_Self.BudgetAllocation {Parameter_Category=7}</Share></Equations>"; }
+        "<Share>Variable_Self.BudgetAllocation {Parameter_Category=7}</Share>"
+        "<One>Variable_Self.StructureCount {Parameter_Type=\"TYPE100\"}</One>"
+        "<Repeated>Function_Yards.Evaluate + Function_Yards.Evaluate + Function_One.Evaluate + Variable_Self.StructureCount "
+        "{Parameter_Type=\"TYPE100\",Parameter_Type=\"TYPE200\"}</Repeated></Equations>"; }
     eawr::vfs::MountSpec mount; mount.layer_id = "script"; mount.data_root = root;
     const auto files = must(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
     const auto equations = must(eawr::campaign::GalacticObjectPerception::load(files));
@@ -778,6 +782,14 @@ void script_world_lookups() {
     };
     expect(ask("Yards", {}) == real(5), "script StructureCount is the AI's value");
     expect(ask("Nested", {}) == real(7), "a script's nested function reads through the same view");
+    // IB2: a lookup an evaluation repeats, in itself or in a function, answers as before and is paid for once; other bindings are
+    // another lookup.
+    const auto one = ask("One", {});
+    const auto paid_one = visited;
+    const auto repeated = ask("Repeated", {});
+    expect(one && one != real(5) && repeated == real(5) + real(5) + *one + real(5),
+        "repeated lookups answer as each asked alone");
+    expect(visited - paid_one == 2 * view->planets().size(), "each distinct lookup of an evaluation is charged once");
     expect(!ask("Hinted", 10U) && !why.empty(), "story flags belong to a campaign's store and stay unavailable");
     script_and_ai_agree_on_stealth(*equations);
     expect(!ask("Share", {}), "GA-24 without the AI's budgets BudgetAllocation is unavailable");
@@ -890,7 +902,7 @@ std::string contracts(unsigned workers) {
     const auto bytes = must(foc::galactic_ai::encode_funding_state(funding.state()));
     ai::GalacticFunding loaded; must(loaded.restore(must(foc::galactic_ai::decode_funding_state(bytes))));
     expect(loaded.state() == funding.state() && must(foc::galactic_ai::encode_funding_state(loaded.state())) == bytes, "funding v4 exact saved rate and timeline");
-    auto invalid = loaded.state(); invalid.timeline = 6; expect(!loaded.restore(invalid), "out of range retained timeline rejected atomically");
+    auto invalid = loaded.state(); invalid.timeline = -1; expect(!loaded.restore(invalid), "out of range retained timeline rejected atomically");
     ai::GalacticFunding empty; must(empty.set_timeline(2));
     const auto empty_bytes = must(foc::galactic_ai::encode_funding_state(empty.state()));
     const auto empty_saved = must(foc::galactic_ai::decode_funding_state(empty_bytes));
@@ -1167,10 +1179,10 @@ void installed() {
     expect(perception_order == registered, "installed perception carries complete registration order");
     ga::LifecycleSetup lifecycle; for (const auto& path : ga::required_xml()) lifecycle.xml.emplace(path, read(filesystem, path));
     const auto ai_data = must(ga::load_data(lifecycle));
-    std::map<std::string, std::string> evaluator_modules;
+    eawr::script::ScriptModules evaluator_modules;
     for (const auto& asset : must(filesystem.enumerate("data/scripts", ".lua")))
         if (asset.canonical_path.starts_with("data/scripts/library/") || asset.canonical_path.starts_with("data/scripts/evaluators/"))
-            evaluator_modules.emplace(asset.canonical_path, read(filesystem, asset.canonical_path));
+            evaluator_modules.emplace(asset.canonical_path, must(eawr::script::read_script(filesystem, asset.canonical_path)));
     gc::PlayerId empire{}; for (const auto& player : prepared->players) if (ai::upper_case(player.faction) == "EMPIRE") empire = player.player;
     expect(empire != 0, "installed Empire player present"); std::string baseline;
     for (const auto workers : {1U, 2U, 4U, 8U}) {

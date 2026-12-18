@@ -102,6 +102,13 @@ GalaxyResult run_tech(const ParseResult& parsed, const GalaxyFacts& facts) {
     // No level: one above the current level.
     const auto level = parsed.values[0].number.value_or(row->tech + 1);
     if (level < 0) return bad_argument();
+    if (level > facts.maximum_tech) {
+        GalaxyResult refused;
+        refused.refused = true;
+        refused.key = "TEXT_EAWR_CONSOLE_GC_TECH_LIMIT";
+        refused.text = std::to_string(facts.maximum_tech);
+        return refused;
+    }
     return queued("TEXT_EAWR_CONSOLE_GC_TECH", "tech " + std::to_string(level) + " " + player_name(facts, player),
         {gc::encode_debug_verb(gc::DebugTechArgs{player, level})});
 }

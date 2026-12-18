@@ -27,6 +27,7 @@ struct SkirmishSaveCamera final {
     std::array<float, 3> target{};
     float zoom{};
     float yaw_degrees{};
+    float fov_degrees{}; // CAMIN-FOV-1: the wheel's field of view; 0 keeps the camera's default
     friend bool operator==(const SkirmishSaveCamera&, const SkirmishSaveCamera&) = default;
 };
 
@@ -37,7 +38,7 @@ struct SkirmishSaveHints final {
     friend bool operator==(const SkirmishSaveHints&, const SkirmishSaveHints&) = default;
 };
 
-inline constexpr std::array<std::uint8_t, 8> skirmish_save_hints_magic{'E', 'A', 'W', 'R', 'S', 'K', 'H', 2};
+inline constexpr std::array<std::uint8_t, 8> skirmish_save_hints_magic{'E', 'A', 'W', 'R', 'S', 'K', 'H', 3};
 inline constexpr std::size_t skirmish_save_hints_label_limit = 256;
 
 [[nodiscard]] inline std::vector<std::uint8_t> encode_skirmish_save_hints(const SkirmishSaveHints& hints) {
@@ -48,7 +49,7 @@ inline constexpr std::size_t skirmish_save_hints_label_limit = 256;
     put(hints.camera ? 1U : 0U);
     if (hints.camera) {
         for (const float value : {hints.camera->target[0], hints.camera->target[1], hints.camera->target[2],
-                                  hints.camera->zoom, hints.camera->yaw_degrees}) {
+                                  hints.camera->zoom, hints.camera->yaw_degrees, hints.camera->fov_degrees}) {
             put(std::bit_cast<std::uint32_t>(value));
         }
     }
@@ -67,7 +68,7 @@ inline constexpr std::size_t skirmish_save_hints_label_limit = 256;
         if (bytes[index] != skirmish_save_hints_magic[index]) return std::nullopt;
     }
     const auto version = bytes[7];
-    if (version != 1 && version != 2) return std::nullopt;
+    if (version < 1 || version > 3) return std::nullopt;
     const auto take = [&](std::uint32_t& value) {
         if (bytes.size() - at < 4U) return false;
         value = 0;
@@ -78,20 +79,21 @@ inline constexpr std::size_t skirmish_save_hints_label_limit = 256;
     if (!take(flags) || (flags & ~1U) != 0U) return std::nullopt;
     SkirmishSaveHints hints;
     if ((flags & 1U) != 0U) {
-        std::array<float, 5> values{};
-        for (float& value : values) {
+        std::array<float, 6> values{};
+        for (std::size_t index = 0; index < (version < 3 ? 5U : 6U); ++index) {
+            float& value = values[index];
             std::uint32_t raw{};
             if (!take(raw)) return std::nullopt;
             value = std::bit_cast<float>(raw);
             if (!std::isfinite(value)) return std::nullopt;
         }
-        hints.camera = SkirmishSaveCamera{{values[0], values[1], values[2]}, values[3], values[4]};
+        hints.camera = SkirmishSaveCamera{{values[0], values[1], values[2]}, values[3], values[4], values[5]};
     }
     std::uint32_t size{};
     if (!take(size) || size > skirmish_save_hints_label_limit || bytes.size() - at < size) return std::nullopt;
     hints.label.assign(bytes.begin() + static_cast<std::ptrdiff_t>(at), bytes.begin() + static_cast<std::ptrdiff_t>(at + size));
     at += size;
-    if (version == 2) {
+    if (version >= 2) {
         if (!take(size) || bytes.size() - at != size) return std::nullopt;
         hints.scoring.assign(bytes.begin() + static_cast<std::ptrdiff_t>(at), bytes.end());
         at += size;

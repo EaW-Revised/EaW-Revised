@@ -858,6 +858,7 @@ void GalacticMode::State::raise_story_click(const std::string& component) {
     private:
         State& state_;
     } effects(*this);
+    if (!story_click_gate.allows(component)) return; // WST-136: the plots do not hear a click the story switched off
     command_presses.raise_from_action(authored_controls, component, effects);
 }
 
@@ -1140,6 +1141,13 @@ const galactic_view::PlanetView* GalacticMode::State::picked_planet(const float 
     return best;
 }
 
+bool GalacticMode::State::merge_home_fleets(const std::uint32_t planet) {
+    if (!game || !galaxy || tactical || !displayed_snapshot) return false;
+    auto orders = galactic_view::home_fleet_merges(*displayed_snapshot, galaxy->local.player, planet);
+    for (auto& order : orders) game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, std::move(order), {}});
+    return !orders.empty();
+}
+
 void GalacticMode::State::apply_camera() {
     const auto measured = measure_frame(FramePhase::camera);
     // #9053: during a window drag the camera and the layer SubViewports keep their size; they take the settled one.
@@ -1155,6 +1163,9 @@ void GalacticMode::State::apply_camera() {
     if (const auto flights = seat_flight().zoom_flights(); flights != cued_zoom_flights) {
         cued_zoom_flights = flights;
         if (audio) audio->ui_sound(galactic_view::planet_zoom_cue);
+        // WGM-217: zooming into a planet merges the local fleets of its first orbit slot, whichever input started the zoom.
+        if (seat_flight().state() == galactic_view::CameraState::inward)
+            static_cast<void>(merge_home_fleets(seat_flight().planet()));
     }
     seat_camera() = seat_flight().pose();
     if (tour && tour_allowed()) seat_camera() = tour_camera(); // #6291: the galactic tour owns the camera while it plays (the flight is untouched)
@@ -2470,6 +2481,12 @@ std::optional<int> GalacticMode::process(const double delta) {
         } else {
             state.game->advance_to(state.options.simulation_ticks);
             if (state.game->completed_tick() < state.options.simulation_ticks) return std::nullopt;
+            // WGM-217: a capture focused on a planet shows it as opened, so its first orbit slot merges once, one tick later.
+            if (state.options.focus_planet != 0 && !state.focus_merged && state.displayed_snapshot) {
+                state.focus_merged = true;
+                if (state.merge_home_fleets(state.options.focus_planet)) ++state.options.simulation_ticks;
+                return std::nullopt;
+            }
         }
     }
     // The capture focus is an explicit selection intent. A named campaign's
@@ -3005,6 +3022,7 @@ struct GalaxyConsoleLink final : presentation::console::GalaxyLink {
         const auto& snapshot = *state.published_snapshot;
         out.me = state.galaxy->local.player;
         out.permitted = state.game->debug_permitted();
+        out.maximum_tech = state.game->supported_tech_level();
         out.reveal = state.options.galactic_reveal;
         out.debug_ids = state.debug_ids_on;
         out.victory_pending = snapshot.victory() && snapshot.victory()->pending.has_value();

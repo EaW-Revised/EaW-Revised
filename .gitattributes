@@ -16,6 +16,7 @@ third_party/shader_runtime/*.json text eol=lf
 third_party/shader_runtime/*.hpp text eol=lf
 third_party/shader_runtime/*.md text eol=lf
 third_party/shader_runtime/licenses/* text eol=lf whitespace=-blank-at-eol,-space-before-tab
+third_party/ffmpeg/* text eol=lf
 # The publish scan reviews the Lua XPM by its committed SHA-256 on every platform.
 third_party/lua/etc/lua.xpm text eol=lf
 # The P1-12 readiness report records the SHA-256 of the committed plan bytes.

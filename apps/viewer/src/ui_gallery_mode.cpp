@@ -1,4 +1,5 @@
 #include "revised_layer.hpp"
+#include "eawr/mods/game_layout.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "viewer_profile_arguments.hpp"
 #include "ui_gallery_internal.hpp"
@@ -48,8 +49,9 @@ bool UiGalleryMode::State::load() {
     }
     // The project targets FoC: the expansion over the base game, and a mod
     // (its folder or its Data folder) over both when one is given.
-    const std::filesystem::path expansion = options.game_root / "corruption" / "Data";
-    const std::filesystem::path base = options.game_root / "GameData" / "Data";
+    const auto folders = mods::game_folders(options.game_root);
+    const std::filesystem::path expansion = folders.expansion / "Data";
+    const std::filesystem::path base = folders.base / "Data";
     if (!std::filesystem::is_directory(expansion) || !std::filesystem::is_directory(base)) {
         failure = "the game root needs corruption/Data and GameData/Data (FoC)";
         return false;

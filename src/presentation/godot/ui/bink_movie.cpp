@@ -147,6 +147,11 @@ struct BinkWorker::State {
     std::condition_variable wake;
     BinkFrame ready;
     bool pending{true}, decoding{}, has_frame{}, failed{}, stopping{};
+    // Read-ahead mode only.
+    bool ahead{};
+    ReadAhead read_ahead;
+    std::deque<BinkFrame> queue;
+    std::size_t queued_bytes{};
     std::shared_ptr<std::atomic_bool> cancelled{std::make_shared<std::atomic_bool>(false)};
 };
 BinkWorker::BinkWorker(Factory factory, PrepareFrame prepare_frame) : state_(std::make_shared<State>()) {
@@ -155,6 +160,12 @@ BinkWorker::BinkWorker(Factory factory, PrepareFrame prepare_frame) : state_(std
     thread_ = std::thread([state = state_, factory = std::move(factory), prepare_frame = std::move(prepare_frame)]() mutable {
         run(std::move(state), std::move(factory), std::move(prepare_frame));
     });
+}
+BinkWorker::BinkWorker(Factory factory, ReadAhead read_ahead) : state_(std::make_shared<State>()) {
+    (void)reaper();
+    state_->ahead = true;
+    state_->read_ahead = std::move(read_ahead);
+    thread_ = std::thread([state = state_, factory = std::move(factory)]() mutable { run_ahead(std::move(state), std::move(factory)); });
 }
 BinkWorker::~BinkWorker() {
     {
@@ -169,13 +180,22 @@ BinkWorker::~BinkWorker() {
 void BinkWorker::request() {
     {
         std::lock_guard lock(state_->mutex);
-        if (state_->failed || state_->stopping || state_->pending || state_->decoding || state_->has_frame) return;
+        if (state_->ahead || state_->failed || state_->stopping || state_->pending || state_->decoding || state_->has_frame) return;
         state_->pending = true;
     }
     state_->wake.notify_one();
 }
 bool BinkWorker::take(BinkFrame& frame) {
-    std::lock_guard lock(state_->mutex);
+    std::unique_lock lock(state_->mutex);
+    if (state_->ahead) {
+        if (state_->queue.empty()) return false;
+        frame = std::move(state_->queue.front());
+        state_->queue.pop_front();
+        state_->queued_bytes -= std::min(state_->queued_bytes, frame.rgba.size());
+        lock.unlock();
+        state_->wake.notify_one();
+        return true;
+    }
     if (!state_->has_frame) return false;
     frame = std::move(state_->ready);
     state_->has_frame = false;
@@ -184,6 +204,51 @@ bool BinkWorker::take(BinkFrame& frame) {
 bool BinkWorker::failed() const {
     std::lock_guard lock(state_->mutex);
     return state_->failed;
+}
+void BinkWorker::run_ahead(std::shared_ptr<State> state, Factory factory) {
+    const ReadAhead& ahead = state->read_ahead; // set before the thread starts, never changed
+    try {
+        auto decoder = factory(state->cancelled);
+        if (!decoder) {
+            std::lock_guard lock(state->mutex);
+            state->failed = true;
+            return;
+        }
+        std::uint32_t decoded = 0, total = 0;
+        const auto room = [&] {
+            return (total == 0 || decoded < total) && state->queue.size() < std::max<std::size_t>(1, ahead.frames)
+                && (state->queue.empty() || state->queued_bytes < ahead.bytes);
+        };
+        for (;;) {
+            bool decode = false;
+            {
+                std::unique_lock lock(state->mutex);
+                state->wake.wait_for(lock, ahead.idle_period, [&] { return state->stopping || room(); });
+                if (state->stopping) return;
+                decode = room();
+            }
+            if (ahead.idle) ahead.idle();
+            if (!decode) continue;
+            BinkFrame frame;
+            if (!decoder->next(frame)) {
+                std::lock_guard lock(state->mutex);
+                state->failed = true;
+                return;
+            }
+            ++decoded;
+            total = frame.total_frames;
+            if (ahead.decoded) ahead.decoded(frame);
+            {
+                std::lock_guard lock(state->mutex);
+                if (state->stopping) return;
+                state->queued_bytes += frame.rgba.size();
+                state->queue.push_back(std::move(frame));
+            }
+        }
+    } catch (...) {
+        std::lock_guard lock(state->mutex);
+        state->failed = true;
+    }
 }
 void BinkWorker::run(std::shared_ptr<State> state, Factory factory, PrepareFrame prepare_frame) {
     try {

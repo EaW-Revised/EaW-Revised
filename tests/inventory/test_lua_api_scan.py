@@ -213,11 +213,11 @@ class FixtureScanTests(unittest.TestCase):
         self.assertEqual(self.result["profiles"][0]["story_scripts_not_in_a_campaign_plot"], 1)
 
     def test_stubbed_story_function_is_critical_at_start(self):
-        row = self.rows[("galactic_story", "global", "Find_Path")]
+        row = self.rows[("galactic_story", "global", "Find_Nearest")]
         self.assertEqual(row["status"], "stub-raises-unbound")
         self.assertEqual((row["severity"], row["timing"]), ("critical", "start"))
         # the AI host binds it
-        self.assertNotIn(("galactic_ai", "global", "Find_Path"), self.rows)
+        self.assertNotIn(("galactic_ai", "global", "Find_Nearest"), self.rows)
         # the story host binds its planet list now (GA-08)
         self.assertNotIn(("galactic_story", "global", "FindPlanet.Get_All_Planets"), self.rows)
 

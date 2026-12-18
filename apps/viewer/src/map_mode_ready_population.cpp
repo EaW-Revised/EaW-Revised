@@ -129,6 +129,7 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
                 source.config.target_y = -camera[2];
                 source.config.zoom = camera[3];
                 source.config.yaw_degrees = camera[4];
+                source.config.field_of_view = camera[5];
             }
         }
     }

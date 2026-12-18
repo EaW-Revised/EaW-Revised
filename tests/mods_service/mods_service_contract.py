@@ -114,6 +114,8 @@ def normalise(data: bytes) -> bytes:
     # Only service-owned timing and native-root-dependent cache keys are volatile.
     # Raw types, duration and key transitions are asserted in loadcheck_contract.py.
     data = re.sub(rb'"elapsed_ms":\d+', b'"elapsed_ms":0', data)
+    # Whether this computer has a Steam installation with the patch archives.
+    data = re.sub(rb'"steam_patch":(?:true|false)', b'"steam_patch":false', data)
     return re.sub(rb'"chain_fingerprint":"[0-9a-f]{64}"', b'"chain_fingerprint":"' + b'0' * 64 + b'"', data)
 
 
@@ -200,7 +202,7 @@ class ServiceContract(unittest.TestCase):
 
     def assert_hello_result(self, result: dict) -> None:
         self.assertEqual(result["protocol"], {"major": 1, "minor": SERVICE_MINOR})
-        self.assertEqual(result["capabilities"], ["chain.check", "chain.resolve", "conflicts.overview", "conflicts.page", "copy.list", "copy.read", "copy.strings", "files.page", "game.find", "hello", "loadcheck.cancel", "loadcheck.result", "loadcheck.start", "loadnotes.read", "mods.changes", "mods.discover", "mods.startup", "patch.copy", "profile.delete", "profile.list", "profile.load", "profile.locks", "profile.save", "records.cancel", "records.get", "records.index", "settings.set_builtin_layer", "shutdown"])
+        self.assertEqual(result["capabilities"], ["chain.check", "chain.resolve", "conflicts.overview", "conflicts.page", "copy.list", "copy.read", "copy.strings", "files.page", "game.find", "gamedata.report", "hello", "loadcheck.cancel", "loadcheck.result", "loadcheck.start", "loadnotes.read", "mods.changes", "mods.discover", "mods.startup", "patch.copy", "profile.delete", "profile.list", "profile.load", "profile.locks", "profile.save", "records.cancel", "records.get", "records.index", "settings.set_builtin_layer", "shutdown"])
         self.assertEqual(result["capabilities"], sorted(result["capabilities"]))
         self.assertRegex(result["service_version"], r"^\d+\.\d+\.\d+(\.[1-9]\d{0,2})?$")  # a hotfix has a 4th part
         # The one release version (config/release-version.json) is what the service reports.
@@ -1127,6 +1129,20 @@ class ServiceContract(unittest.TestCase):
                 client.close(); self.assertEqual(client.wait(), 0)
                 alias.rmdir()
 
+    def test_mods_folder_of_a_gog_install(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = pathlib.Path(temporary).resolve()
+            game = base / "game"
+            for folder, program in (("GameData", "sweaw.exe"), ("EAWX", "swfoc.exe")):
+                (game / folder / "Data").mkdir(parents=True)
+                (game / folder / program).write_bytes(b"")
+            messages, code, stderr = run(to_bytes([wire(hello()), wire(request(2, "game.find", hint=str(game))), wire(request(3, "shutdown"))]),
+                                         "--user-data", str(base / "user"))
+            self.assertEqual(code, 0, stderr)
+            found = next(message for message in messages if message.get("id") == 2)["result"]
+            self.assertEqual(pathlib.Path(found["root"]), game)
+            self.assertEqual(pathlib.Path(found["mods_folder"]), game / "EAWX" / "Mods", "named although it does not exist yet")
+
     def test_model_methods(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = pathlib.Path(temporary).resolve()
@@ -1170,6 +1186,8 @@ class ServiceContract(unittest.TestCase):
                 service.kill()
             results = {msg["id"]: msg for msg in messages}
             self.assertEqual(pathlib.Path(results[2]["result"]["root"]), game)
+            self.assertEqual(pathlib.Path(results[2]["result"]["mods_folder"]), game / "corruption" / "Mods")
+            self.assertIsNone(results[13]["result"]["mods_folder"])
             self.assertEqual(len(results[3]["result"]["records"]), 1)
             self.assertIsInstance(results[3]["result"]["next_cursor"], str)
             self.assertIsNone(results[15]["result"]["next_cursor"])
@@ -1257,6 +1275,28 @@ class ServiceContract(unittest.TestCase):
             finally:
                 service.close()
                 service.kill()
+
+    def test_mods_folder_of_the_gog_edition(self):
+        """GOG keeps Forces of Corruption in EAWX. A leftover corruption folder without a game does not hide the mods there."""
+        for leftover in (False, True):
+            with self.subTest(leftover=leftover), tempfile.TemporaryDirectory() as temporary:
+                base = pathlib.Path(temporary).resolve()
+                game, user = base / "game", base / "user"
+                (game / "GameData" / "Data").mkdir(parents=True)
+                (game / "EAWX" / "Data").mkdir(parents=True)
+                (game / "EAWX" / "swfoc.exe").write_bytes(b"MZ")
+                (game / "goggame-1421404887.info").write_bytes(b"{}")
+                mod = game / "EAWX" / "Mods" / "Leaf"
+                write_state(mod / "Data" / "file.txt", "x")
+                if leftover:
+                    write_state(game / "corruption" / "Mods" / "Stray" / "Data" / "file.txt", "x")
+                replies, code, stderr = run(to_bytes([wire(hello()), wire(request(2, "game.find", hint=str(game))),
+                    wire(request(3, "mods.discover", steam_roots=[], steam_libraries=[], manual_folders=[], walk_trees=False)),
+                    wire(request(4, "shutdown"))]), "--user-data", str(user))
+                self.assertEqual(code, 0, stderr)
+                found = {reply.get("id"): reply for reply in replies}
+                self.assertEqual(found[2]["result"]["root"], str(game), found[2])
+                self.assertEqual([record["key"] for record in found[3]["result"]["records"]], ["mods:Leaf"])
 
     def test_player_order_transcripts(self):
         with tempfile.TemporaryDirectory() as temporary:

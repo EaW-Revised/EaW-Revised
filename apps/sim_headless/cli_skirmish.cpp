@@ -284,9 +284,23 @@ int run_ai_battle(const Options& options, const LoadedTables& loaded,
     std::map<tactical::TypeId, std::string> probe_names;
     std::map<tactical::TypeId, std::size_t> probe_baseline;
     if (!options.probe_carriers.empty()) for (const auto& unit : tables.units) probe_names.emplace(eawr::assets::object_type_crc(unit.id), unit.id);
+    std::uint64_t probe_absorbed{}, probe_healed{}; // hits on a probe carrier a handler cancelled, and healed it
+    std::set<eawr::sim::EntityId> probe_ids;
     for (std::uint64_t tick = 0; tick < options.ticks; ++tick) {
         auto result = session.value().step(executor);
         if (!result) return fail(result.error());
+        if (!probe_names.empty()) {
+            for (const auto& instance : result.value().world.snapshot->instances())
+                for (const auto& type : options.probe_carriers)
+                    if (instance.type_id == eawr::assets::object_type_crc(type)) probe_ids.insert(instance.entity_id);
+            for (const auto& event : result.value().world.snapshot->combat_events()) {
+                if (event.kind != tactical::CombatEventKind::projectile_hit || !probe_ids.contains(event.target)) continue;
+                if ((event.outcome & tactical::hit_outcome_redirected) != 0U) ++probe_absorbed;
+                if ((event.outcome & tactical::hit_outcome_absorbed) != 0U) ++probe_healed;
+            }
+            if (tick + 1 == options.ticks) std::cerr << "PROBE cancelled hits " << probe_absorbed
+                << ", healed by absorb " << probe_healed << '\n';
+        }
         if (!probe_names.empty() && (tick == 0 || tick + 1 == 31 || (tick + 1) % 300 == 0 || tick + 1 == options.ticks)) {
             std::map<tactical::TypeId, std::size_t> counts;
             for (const auto& instance : result.value().world.snapshot->instances()) ++counts[instance.type_id];

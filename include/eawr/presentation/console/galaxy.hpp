@@ -63,6 +63,7 @@ struct GalaxyFacts {
     std::string empty_faction_label{"Empty"};
     PlayerWords words;                      // the words of a player's label and of the balance listing
     bool victory_pending{};                 // a winner is already pending
+    std::int64_t maximum_tech{5};           // #10793: the highest tech level this galaxy supports
 };
 
 // The names a galaxy offers its commands: `me`, `p<N>` and the faction names; `here` and the planets; the creatable types;

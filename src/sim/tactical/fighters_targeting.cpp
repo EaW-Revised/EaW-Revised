@@ -41,6 +41,13 @@ core::Result<SquadronTargetCommit> commit_squadron_target(const CombatWorld& wor
         if (result.shared) {
             team.target = selected;
             team.target_hardpoint = member.direct ? member.attack_hardpoint : attack_hull;
+            // WSQ-65: an autonomous find carries the target's best hardpoint as the finding craft sees it.
+            if (!member.direct) {
+                if (const auto* found = world.find(selected)) {
+                    if (const auto* best = best_hardpoint(world.table, unit.profile, *found, unit.position, unit.priority_override))
+                        team.target_hardpoint = best->hardpoint;
+                }
+            }
             for (auto* recipient : roster) {
                 recipient->attack_target = selected;
                 recipient->attack_hardpoint = team.target_hardpoint;

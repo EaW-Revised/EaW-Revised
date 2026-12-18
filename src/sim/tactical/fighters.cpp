@@ -16,8 +16,15 @@
 #include "fighters_algorithms.hpp"
 
 namespace eawr::sim::tactical {
-math::Fixed formation_member_minimum(const SquadronProfile* profile, const math::Fixed craft_minimum) noexcept {
-    return profile != nullptr ? profile->formation_min_speed : craft_minimum;
+math::Fixed formation_member_minimum(const SquadronTable& table, const SquadronProfile* profile,
+    const math::Fixed craft_minimum) noexcept {
+    if (profile == nullptr) return craft_minimum;
+    std::optional<math::Fixed> largest;
+    for (const auto type : profile->members) {
+        if (const auto* craft = table.find_craft(type); craft != nullptr && (!largest || craft->min_speed > *largest))
+            largest = craft->min_speed;
+    }
+    return largest.value_or(craft_minimum);
 }
 
 using namespace fighters_detail;

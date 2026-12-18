@@ -3,11 +3,13 @@
 #include "../../src/sim/tactical/combat_internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -809,6 +811,27 @@ void bind_frame_errors() {
     expect(frames && frames.value().size() == 2 && frames.value()[1].rows[0][3].raw() == raw(1) &&
                frames.value()[1].rows[1][3].raw() == raw(1) && frames.value()[1].rows[0][0].raw() == -Fixed::scale,
            "frames compose root to bone");
+
+    // GDR-30: two files of the game's Jedi cruiser that differ by rounding give the same frames. Any other model keeps its values.
+    const auto framed = [](const float turn, const float place, const char* path, const eawr::vfs::AssetOrigin origin, const char* layer) {
+        auto ship = model(path, {bone("A", -1, {place, 0, 0}), bone("B", 0, {1, 0, 0})});
+        ship.bones[0].relative_transform[1] = turn;
+        ship.source.origin = origin;
+        ship.source.layer_id = layer;
+        auto built = eawr::units::bind_frames(ship);
+        expect(static_cast<bool>(built), "GDR-30: the frames build");
+        return built ? std::move(built).value() : std::vector<eawr::sim::math::Mat3x4>{};
+    };
+    const auto archive = eawr::vfs::AssetOrigin::archive;
+    const auto* cruiser = "data/art/models/nv_jedicruiser.alo";
+    const auto first = framed(0.258819F, -35.0120F, cruiser, archive, "base");
+    expect(first == framed(0.258829F, -35.0121F, cruiser, archive, "base"), "GDR-30: both files give the same frames");
+    expect(!first.empty() && first[0].rows[0][1].raw() == 2120 * (Fixed::scale / 8192) && first[0].rows[0][3].raw() == -17926 * (Fixed::scale / 512),
+        "GDR-30: directions go to 1/8192 and positions to 1/512");
+    for (const auto& [path, origin, layer] : {std::tuple{"data/art/models/other.alo", archive, "base"},
+             std::tuple{cruiser, archive, "some_mod"}, std::tuple{cruiser, eawr::vfs::AssetOrigin::loose, "base"}})
+        expect(framed(0.258819F, -35.0120F, path, origin, layer) != framed(0.258829F, -35.0121F, path, origin, layer),
+            "GDR-30: another model, a mod's and a loose file keep their own values");
 }
 
 // #71 collision footprint: each axis of the union box starts from its own bounds, so an X-wide

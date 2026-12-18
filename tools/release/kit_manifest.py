@@ -95,6 +95,7 @@ PAYLOAD_OPTIONAL = (
     "tools/release/cut_kit.py", "tools/release/host_package.py",
     "tools/release/pool_host/Package-OnHost.ps1",
     "config/release-version.json",
+    "tools/ffmpeg_package/package.py", "third_party/ffmpeg/lock.json",
 )
 # What finish_kit extracts from the kit commit to run its checks from.
 PAYLOAD_TREES = ("tools", "apps/viewer/tools", "config", "LICENSE", "THIRD_PARTY_NOTICES.md",

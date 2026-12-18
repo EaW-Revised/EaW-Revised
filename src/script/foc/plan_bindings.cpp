@@ -1107,10 +1107,10 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
     // L-54 forms/ranges; GR-01: all GameRandom forms draw on the instance's own
     // seeded stream (fidelity list: the retail synchronized generator is shared by the game).
     const Binding game_random = [](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
-        if (arguments.size() > 2) return fail("GameRandom expects zero, one or two numbers");
+        const std::size_t count = std::min<std::size_t>(arguments.size(), 2); // RGC-195: later arguments are not read
         std::int32_t a = 0, b = 65535;
         bool invalid = false;
-        for (std::size_t index = 0; index < arguments.size(); ++index) {
+        for (std::size_t index = 0; index < count; ++index) {
             const auto* value = std::get_if<LuaNumber>(&arguments[index].data);
             if (value == nullptr) {
                 context.report(authoritative::codes::invalid_request, "GameRandom expects numbers");
@@ -1120,7 +1120,7 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
             // Out-of-int32 numeric bounds follow LuaNumber's INT32_MIN conversion;
             // its use for this API is inferred, not an independently observed L-54 rule.
             const auto bound = value == nullptr ? 0 : static_cast<std::int32_t>(*value);
-            if (arguments.size() == 2 && index == 0) a = bound;
+            if (count == 2 && index == 0) a = bound;
             else b = bound;
         }
         const std::int64_t lo = std::min(a, b), hi = std::max(a, b);

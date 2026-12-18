@@ -50,5 +50,29 @@ class PackageCrossTests(unittest.TestCase):
                  patch.object(module.subprocess, 'run') as run:
                 self.assertEqual(module.main(argv), 1)
                 run.assert_not_called()
+
+    def test_the_movie_decoder_package_reaches_the_windows_packager(self):
+        sha = 'a' * 40
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            for name in ('EAWR.exe', 'eawr_mods_service.exe'):
+                (root / 'apps').mkdir(exist_ok=True)
+                (root / 'apps' / name).touch()
+            argv = ['--sha', sha, '--version', '0.3.3c', '--build-dir', temporary, '--engine-dir', temporary,
+                    '--launcher-artifact', 'launcher.zip', '--out', 'unused', '--symbol-store', 'unused-symbols',
+                    '--linux-import-godot', 'godot']
+            for extra, expected in (([], False), (['--movie-decoder', 'decoder-windows'], True)):
+                with self.subTest(extra=extra), patch.object(module.subprocess, 'check_output', return_value=sha), \
+                     patch.object(module.launcher_artifact, 'read_pin'), patch.object(module.launcher_artifact, 'verify_local'), \
+                     patch.object(module.kit_engine, 'stage_engine'), \
+                     patch.object(module.host_package, 'release_file_lines', return_value=[]), \
+                     patch.object(module.subprocess, 'run') as run:
+                    self.assertEqual(module.main(argv + extra), 0)
+                command = run.call_args.args[0]
+                self.assertEqual('--movie-decoder' in command, expected)
+                if expected:
+                    self.assertEqual(command[command.index('--movie-decoder') + 1], 'decoder-windows')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1,4 +1,5 @@
 #include "game_session_impl.hpp"
+#include "eawr/battle/start.hpp"
 #include "eawr/campaign/debug_console_verbs.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "game_session_diagnostic.hpp"
@@ -205,17 +206,45 @@ core::Result<void> GameSession::stage_battle(ConflictRecord record, const tactic
     ScriptRequirement requirement) {
     std::optional<gc_profile::Scope> scripts_phase; // #9640: diagnostic counters only
     scripts_phase.emplace(gc_profile::Phase::be_stage_scripts);
+    // WST-35: a starting space battle is told to the plots; the tactical plots they name load with it. An auto-resolved
+    // battle starts no tactical mode and raises nothing.
+    const bool idle = impl_->story_engine && !impl_->child && !impl_->staged;
+    if (idle) {
+        impl_->story_engine->clear_battle_plots();
+        // WST-50: multiplayer tactical battles load no story.
+        if (record.layer == BattleLayer::space && !record.corruption_mission && !impl_->world().multiplayer()) {
+            galactic::story::TacticalNotice started;
+            started.kind = galactic::story::Tactical::space_started;
+            const auto name = impl_->story_planets.find(record.planet);
+            if (name != impl_->story_planets.end()) started.planet = name->second;
+            if (auto told = impl_->story_notice({std::nullopt, std::move(started), 0, 0, record.planet}); !told) return told;
+            if (!impl_->story_engine->state().battle_plots.empty()) record.tactical.story = tactical::StoryBattleSetup{};
+        }
+    }
     // #10600: the scripts prepare the battle AI from the record's controller policy, as a restore does, so it is derived first.
     auto prepared = record;
     impl_->derive_controllers(prepared);
     auto scripts = impl_->scripts_for(prepared, requirement);
     scripts_phase.reset();
-    if (!scripts) return core::Result<void>::failure(scripts.error());
-    return stage_battle(std::move(record), content, std::move(scripts).value());
+    // A battle that does not stage leaves no plot list behind.
+    if (!scripts) {
+        if (idle) impl_->story_engine->clear_battle_plots();
+        return core::Result<void>::failure(scripts.error());
+    }
+    auto staged = stage_battle(std::move(record), content, std::move(scripts).value());
+    if (!staged && idle) impl_->story_engine->clear_battle_plots();
+    return staged;
 }
 core::Result<void> GameSession::stage_battle(ConflictRecord record, const tactical::TacticalContent& content,
     authoritative::ScriptScheduler scripts) {
     const gc_profile::Scope stage_scope(gc_profile::Phase::be_stage);
+    // WST-41: the battle takes the named-ability locks the campaign's plots have set by now.
+    if (impl_->story_engine && record.tactical.campaign) {
+        auto& locks = record.tactical.campaign->ability_locks;
+        locks.clear();
+        for (const auto& row : impl_->story_engine->state().ability_locks)
+            locks.push_back({row.player, battle::type_id(row.type), row.ability, row.locked});
+    }
     if (auto allowed = impl_->tactical_selection(record, true, true); !allowed)
         return core::Result<void>::failure(allowed.error());
     if (impl_->failure || impl_->child || impl_->staged || record.id == 0 || impl_->ended.contains(record.id))
@@ -1663,7 +1692,8 @@ core::Result<void> GameSession::reconcile_child_return(StepContext& tick_context
         if (!written) { impl.failure = written.error(); return core::Result<void>::failure(*impl.failure); }
     }
     auto planned = context.corruption_mission ? core::Result<TacticalReturnPlan>::success({*out.result, {}, {}, {}, {}})
-        : plan_tactical_return(context, *out.result, *impl.world().snapshot());
+        : plan_tactical_return(context, *out.result, *impl.world().snapshot(),
+            impl.child->session.world().outcome()->condition == sim::tactical::VictoryCondition::story_forced);
     if (!planned) { impl.failure = planned.error(); return core::Result<void>::failure(*impl.failure); }
     out.result = planned.value().result;
     if (impl.hero_resolver && !context.corruption_mission) for (std::size_t i = 0; i < context.forces.size(); ++i) {
@@ -1711,7 +1741,7 @@ core::Result<void> GameSession::reconcile_child_return(StepContext& tick_context
         const auto& conflict = impl.child->conflict;
         const auto weapon = std::find_if(conflict.forces.begin(), conflict.forces.end(), [&](const auto& force) { return force.id == conflict.superweapon; });
         if (weapon != conflict.forces.end()) {
-            const auto loser = out.result->winner == conflict.invader ? conflict.defender : conflict.invader;
+            const auto loser = beaten_side(conflict, out.result->winner);
             reconciled = impl.world().apply_superweapon_victory_return(weapon->owner, out.result->winner, loser, return_weapon_killed);
         }
     }
@@ -1742,7 +1772,7 @@ core::Result<void> GameSession::reconcile_child_return(StepContext& tick_context
     if (!reconciled) { impl.failure = reconciled.error(); return core::Result<void>::failure(*impl.failure); }
     if (!context.corruption_mission) out.result->invasion_offers = tactical_invasion_offers(context, *out.result, *impl.world().snapshot());
     if (!context.corruption_mission) if (auto noticed = impl.battle_story(context.planet, context.layer, out.result->winner,
-        out.result->winner == context.invader ? context.defender : context.invader); !noticed) {
+        beaten_side(context, out.result->winner)); !noticed) {
         impl.failure = noticed.error(); return core::Result<void>::failure(*impl.failure);
     }
     if (auto noticed = impl.battle_notice(GalacticAiBattleKind::returned, context, &*out.result); !noticed) {
@@ -2072,14 +2102,14 @@ core::Result<void> GameSession::step_galaxy(StepContext& tick_context, const sim
                 out.diagnostics.push_back(notice.diagnostic);
                 // Use only the existing presentation feed. Native story_notice
                 // also notifies the plot engine and marks world output published.
-                std::set<galactic::PlayerId> recipients;
-                for (const auto& seat : hosted.value().world.snapshot->seats())
-                    if (seat.active && seat.kind == galactic::SeatKind::human && seat.player) recipients.insert(seat.player);
-                for (const auto player : recipients) {
+                // Screen text reaches every seat (WST-135), so one request serves all human players.
+                for (const auto& seat : hosted.value().world.snapshot->seats()) {
+                    if (!seat.active || seat.kind != galactic::SeatKind::human || !seat.player) continue;
                     galactic::story::ConsumerRequest text;
                     text.consumer = galactic::story::Consumer::text; text.reward_name = "SCREEN_TEXT";
                     text.parameters = {notice.text, "15"};
-                    impl.story_presentation.push_back({player, std::move(text)});
+                    impl.story_presentation.push_back({seat.player, std::move(text)});
+                    break;
                 }
             }
         }
@@ -2702,7 +2732,7 @@ core::Result<void> GameSession::load_checkpoint_state(std::span<const std::uint8
             || child.has_value() != impl_->timelines->child.has_value())
             throw Invalid("inconsistent direct game barrier");
         const auto valid_timeline = [&](const ModeTimelineSnapshot& row, SessionMode mode) {
-            return row.mode.mode == mode && row.completed_tick <= impl_->tick && row.value >= 0 && row.value <= 5
+            return row.mode.mode == mode && row.completed_tick <= impl_->tick && row.value >= 0 // #10793: mods pass 5
                 && (mode == SessionMode::galaxy ? row.mode.conflict == 0 : row.mode.conflict != 0);
         };
         if (!valid_timeline(impl_->timelines->galaxy, SessionMode::galaxy)
@@ -3112,7 +3142,7 @@ core::Result<std::optional<BattleCheckpoint>> GameSession::save_battle_checkpoin
 core::Result<void> GameSession::restore_battle_checkpoint(const BattleCheckpoint& saved,
     const tactical::TacticalReplay& log, const std::uint64_t completed,
     const sim::PartitionExecutor& executor) {
-    if (saved.timeline < 0 || saved.timeline > 5) return fail<void>("WGA-378: invalid saved child timeline");
+    if (saved.timeline < 0) return fail<void>("WGA-378: invalid saved child timeline");
     if (!impl_->child || impl_->child->session.completed_tick() != 0 || completed < impl_->tick
         || completed > galactic::galactic_max_ticks
         || completed - impl_->tick < saved.scripts.completed_tick || log.setup != impl_->child->conflict.tactical)

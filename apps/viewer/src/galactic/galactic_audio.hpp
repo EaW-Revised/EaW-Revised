@@ -42,6 +42,8 @@ public:
     void tactical();
     // WGP-107: the campaign end's first movie continuation stops active music and speech; no strategic music follows.
     void campaign_end_stop();
+    // OPC-22: a script stops the music at once and no mode holds; speech goes on.
+    void stop_music();
     void battle_summary(std::uint64_t conflict, bool visible, bool won);
     // DEV-43: true while the prompt's own battle-pending / battle-load music is the current music mode.
     [[nodiscard]] bool prompt_music() const noexcept {

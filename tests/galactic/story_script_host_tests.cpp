@@ -23,6 +23,8 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -673,7 +675,8 @@ void scoring_live_event(const std::filesystem::path& root) {
         "  if StringCompare(mode, \"GALACTIC\") then GlobalValue.Set(\"GAL_MARK\", 1); CampaignGame = 1 end\n"
         "end\n"
         "function Reset_Tactical_Stats() N = N + 1; GlobalValue.Set(\"RESET_COUNT\", N); GlobalValue.Set(\"RESET_OUT\", GlobalValue.Get(\"RESET_SRC\") + 1); GlobalValue.Set(\"RESET_GAL\", CampaignGame)\n"
-        "  if N == 2 then Letter_Box_In(0) end end\n";
+        "  if N == 2 then Letter_Box_In(0) end end\n"
+        "function Galactic_Neutralized_Event(victim, killer) GlobalValue.Set(\"KILLER_TYPE\", killer.Get_Type() == victim and 1 or 0) end\n";
     const auto fixture = scoring_fixture(root, "live-event", std::string(scoring_constants), module);
     cpn::GalacticStoryPlayers players;
     players.campaign_name = "Test_Campaign";
@@ -738,6 +741,13 @@ void scoring_live_event(const std::filesystem::path& root) {
     expect(std::any_of(second_report.commands.begin(), second_report.commands.end(), [](const auto& command) {
         return command.verb != auth::global_value_command; }), "a command of the reset that is not a GlobalValue write reaches the service report");
     expect(writes(call(scripts, "No_Such_Handler")).empty(), "a handler the module does not define writes nothing");
+    {
+        // WGCH-94: the neutralizer outlives its unit as a handle that answers its type.
+        take(cpn::submit_galactic_scoring_call(scripts, *fixture.content, "Galactic_Neutralized_Event",
+            {auth::Value{auth::Handle{eawr::script::foc::handle_type, 70}},
+                auth::Value{auth::Handle{cpn::handle_story_neutralizer, 1, 70}}}, sequence));
+        expect(number(writes(serve(scripts)), "KILLER_TYPE") == lua(1), "the neutralizer handle answers Get_Type");
+    }
     expect(number(writes(call(scripts, "Reset_Tactical_Stats")), "RESET_COUNT") == lua(3), "and the instance is still alive after it");
 
     // A save taken after the first reset, restored into a scheduler made the same way: the second reset counts on from the saved state.
@@ -1191,8 +1201,31 @@ end
         auto run = run_scripted(root, "seeded", "function main() Free = GameRandom.Free_Random(1, 30000) Game = GameRandom(1, 30000) end\n", false, seed);
         return std::pair(integer_global(run, "Free"), integer_global(run, "Game"));
     };
-    expect(seeded(1).first == seeded(2).first && seeded(1).second != seeded(2).second,
-        "RGC-197 the free stream has a fixed seed: it does not follow the game seed, the game stream does");
+    expect(seeded(1).first != seeded(2).first && seeded(1).second != seeded(2).second && seeded(1) == seeded(1),
+        "RGC-197a each game seed rolls its own free and game numbers, and the same seed repeats them");
+
+    // RGC-195: only the first two arguments are read.
+    for (const bool multiplayer : {false, true}) {
+        auto extra = run_scripted(root, "extra_arguments", R"LUA(
+function main()
+    Two = GameRandom(500, 750)
+    Free_Two = GameRandom.Free_Random(500, 750)
+    Done = true
+end
+)LUA", multiplayer);
+        auto more = run_scripted(root, "extra_arguments", R"LUA(
+function main()
+    Two = GameRandom(500, 750, 9000, "x")
+    Free_Two = GameRandom.Free_Random(500, 750, 9000)
+    Done = true
+end
+)LUA", multiplayer);
+        expect(flag_global(more, "Done") && count_code(more.first, auth::codes::script_error) == 0
+                && count_code(more.first, auth::codes::invalid_request) == 0
+                && integer_global(more, "Two") == integer_global(extra, "Two")
+                && integer_global(more, "Free_Two") == integer_global(extra, "Free_Two"),
+            "RGC-195 GameRandom and Free_Random with more than two arguments use the first two");
+    }
 }
 
 // RGC-190, #4434: a list lives in the script's state, so it is saved, restored, and equal on every worker count.
@@ -1684,25 +1717,37 @@ end
 function F1() Find_Player("Copper").Set_Tech_Level(-1) end
 function F2() Find_Player("Copper").Set_Tech_Level(1.5) end
 function F3() Find_Player("Copper").Set_Tech_Level("two") end
-function F4() Find_Player("Copper").Lock_Tech(nil) end
-function F5() Find_Player("Copper").Unlock_Tech(5) end
-function F6() Find_Player("Copper").Lock_Tech(Find_Player("Indigo")) end
-function F7() Find_Player("Copper").Set_Tech_Level() end
-function F8() Find_Player("Copper").Unlock_Tech(Find_Object_Type("Absent_Type")) end
+function F4() Find_Player("Copper").Set_Tech_Level() end
 function main()
-    for i = 1, 8 do Create_Thread("F" .. i) end
+    for i = 1, 4 do Create_Thread("F" .. i) end
     coroutine.yield(true)
     Alive = true
 end
 )LUA", false, 4242, eawr::sim::InlineExecutor{}, players, reader);
     std::size_t named{};
     for (const auto& row : bad.first.diagnostics)
-        for (const auto* api : {"Set_Tech_Level", "Lock_Tech", "Unlock_Tech"})
-            if (row.message.find(api) != std::string::npos) { ++named; break; }
-    expect(named >= 8 && effect_lines(bad.first).empty(), "each bad argument is a fault named by its call and stages nothing");
+        if (row.message.find("Set_Tech_Level") != std::string::npos) ++named;
+    expect(named >= 4 && effect_lines(bad.first).empty(), "each bad argument is a fault named by its call and stages nothing");
     auth::ServiceOptions options; options.time_tick = 2;
     static_cast<void>(take(bad.scripts.service(eawr::sim::InlineExecutor{}, options)));
     expect(flag_global(bad, "Alive"), "the main thread runs on after the faulty threads");
+
+    // WST-126a: a bad Lock_Tech / Unlock_Tech is reported and sets the script's exit flag; the calling thread runs on to its yield.
+    int bad_case = 0;
+    for (const std::string call : {"Lock_Tech(nil)", "Unlock_Tech(5)", "Lock_Tech(Find_Player(\"Indigo\"))",
+             "Unlock_Tech(Find_Object_Type(\"Absent_Type\"))", "Lock_Tech()"}) {
+        auto exiting = run_scripted(root, "effects_exit_" + std::to_string(bad_case++),
+            "function main()\n    local player = Find_Player(\"Copper\")\n    player." + call
+                + "\n    player.Unlock_Tech(Find_Object_Type(\"Hero_Probe\"))\n    coroutine.yield(true)\n"
+                  "    player.Lock_Tech(Find_Object_Type(\"Hero_Probe\"))\nend\n",
+            false, 4242, eawr::sim::InlineExecutor{}, players, reader);
+        expect(effect_lines(exiting.first) == std::vector<std::string>{"UNLOCK_TECH|1|Hero_Probe||"}
+                && count_code(exiting.first, auth::codes::invalid_request) == 1 && count_code(exiting.first, auth::codes::script_error) == 0,
+            "WST-126a " + call + " is one report and the following statements still run");
+        auth::ServiceOptions later; later.time_tick = 2;
+        expect(effect_lines(take(exiting.scripts.service(eawr::sim::InlineExecutor{}, later))).empty(),
+            "WST-126a " + call + " ends the script after that thread");
+    }
 
     // No economy published: the read is a named fault, not a made-up zero.
     auto none = run_scripted(root, "effects_no_economy", R"LUA(
@@ -1886,6 +1931,7 @@ end
 struct SpawnLog {
     std::vector<std::string> actions;
     std::uint64_t next{500};
+    std::uint64_t first_object{}; // what Find_First_Object's batch query answers
     bool null_creation{};
     bool ai_owner{true};
     bool missing_actor{};
@@ -1936,8 +1982,22 @@ struct SpawnState final : auth::ImmediateEffectState {
         return eawr::core::Result<auth::ValueList>::success({});
     }
     eawr::core::Result<auth::ValueList> query(std::string_view name, const auth::ValueList& args) const override {
+        if (name == "galactic.story_object_removed") {
+            const auto row = "galactic.object_despawn:1/" + std::to_string(std::get<auth::Handle>(args.at(0).data).id);
+            return eawr::core::Result<auth::ValueList>::success(
+                {auth::Value{std::find(log->actions.begin(), log->actions.end(), row) != log->actions.end()}});
+        }
+        if (name == "galactic.first_object_of_type" && log->first_object)
+            return eawr::core::Result<auth::ValueList>::success({auth::Value{auth::Handle{1, log->first_object}}});
         if (name == "galactic.story_object_valid")
             return eawr::core::Result<auth::ValueList>::success({auth::Value{std::get<auth::Handle>(args.at(0).data).id >= 500}});
+        // GOL-09: the batch's facts of a unit this step created: owner 1, planet 9, container 800, current and original type 70.
+        if (name == "galactic.story_object_facts") {
+            if (std::get<auth::Handle>(args.at(0).data).id != 500) return eawr::core::Result<auth::ValueList>::success({});
+            auth::ValueList facts;
+            for (const std::uint64_t number : {1U, 9U, 800U, 70U, 70U}) facts.push_back(auth::Value{auth::Handle{1, number}});
+            return eawr::core::Result<auth::ValueList>::success(std::move(facts));
+        }
         if (name == "galactic.story_move_fleet")
             return eawr::core::Result<auth::ValueList>::success({auth::Value{auth::Handle{1, std::get<auth::Handle>(args.at(0).data).id}}});
         if (name == "galactic.story_object_planet")
@@ -1954,12 +2014,65 @@ struct SpawnState final : auth::ImmediateEffectState {
 };
 struct SpawnHost final : auth::ImmediateEffectHost {
     std::shared_ptr<SpawnLog> log;
+    std::function<void()> published; // what a world publication sets off inside the service
     explicit SpawnHost(std::shared_ptr<SpawnLog> shared) : log(std::move(shared)) {}
     eawr::core::Result<std::unique_ptr<auth::ImmediateEffectState>> capture() const override {
         return eawr::core::Result<std::unique_ptr<auth::ImmediateEffectState>>::success(std::make_unique<SpawnState>(log));
     }
-    eawr::core::Result<void> publish(std::unique_ptr<auth::ImmediateEffectState>) override { return eawr::core::Result<void>::success(); }
+    eawr::core::Result<void> publish(std::unique_ptr<auth::ImmediateEffectState>) override {
+        if (published) published();
+        return eawr::core::Result<void>::success();
+    }
 };
+
+// #8793: a publication can set off a scoring call while its service is still running (a script's Activate_Ability answered at
+// once by an AI seat). The call is keyed to that very tick; a save taken at the barrier must load, and the call runs once.
+void event_submitted_during_publication_survives_save() {
+    auth::SessionConfig config; config.galactic_clock = true;
+    auth::ModuleManifest modules;
+    take(modules.add("Late.lua", "Ran = 0\nfunction Late() Ran = Ran + 1 end\n"
+        "function main() Spawn_Unit(Find_Object_Type('Hero_Probe'), Planet(), Player()) end\nCreate_Thread('main')\n"));
+    cpn::GalacticStoryPlayers players{}; players.types = {{"Hero_Probe", 70}};
+    auto log = std::make_shared<SpawnLog>();
+    const auto make = [&](const std::shared_ptr<SpawnHost>& host) {
+        auto scripts = take(auth::ScriptScheduler::create(config, modules));
+        take(cpn::register_galactic_object_bindings(scripts, players, std::make_shared<cpn::GalacticStoryLink>()));
+        take(scripts.register_binding("Planet", [](auth::BindingContext&, const auth::ValueList&) {
+            return eawr::core::Result<auth::ValueList>::success({auth::Value{auth::Handle{1, 9}}});
+        }));
+        take(scripts.register_binding("Player", [](auth::BindingContext&, const auth::ValueList&) {
+            return eawr::core::Result<auth::ValueList>::success({auth::Value{auth::Handle{2, 1}}});
+        }));
+        take(scripts.set_immediate_effect_host(host, 1));
+        return scripts;
+    };
+    auto host = std::make_shared<SpawnHost>(log);
+    auto scripts = make(host);
+    take(scripts.create_instance(41, "Late.lua"));
+    bool submitted{};
+    host->published = [&] {
+        if (std::exchange(submitted, true)) return;
+        auth::ScriptEvent event;
+        event.key = {scripts.completed_tick() + 1, auth::galactic_story_call_producer, 41, 1};
+        event.target = 41; event.kind = auth::ScriptEvent::Kind::call; event.name = "Late";
+        take(scripts.submit_event(std::move(event)));
+    };
+    auth::ServiceOptions options; options.time_tick = 1;
+    static_cast<void>(take(scripts.service(eawr::sim::InlineExecutor{}, options)));
+    expect(submitted, "the publication ran inside the service");
+    const auto saved = take(scripts.save());
+    auto restored = make(std::make_shared<SpawnHost>(log));
+    const auto loaded = restored.load(saved);
+    expect(loaded.has_value(), "a save with a call submitted during publication loads");
+    if (!loaded) return;
+    for (std::uint64_t frame = 2; frame <= 3; ++frame) {
+        options.time_tick = frame;
+        static_cast<void>(take(restored.service(eawr::sim::InlineExecutor{}, options)));
+    }
+    const auto ran = take(restored.read_global(41, "Ran"));
+    expect(ran && std::get<eawr::script::numeric::LuaNumber>(ran->data) == eawr::script::numeric::LuaNumber(1),
+        "and the call runs exactly once");
+}
 
 void object_global_values(const std::filesystem::path& root) {
     const auto data = root / "object_globals" / "loose";
@@ -2002,6 +2115,33 @@ end
         && *std::get_if<bool>(&done->data), "object scripts can write and read their staged GlobalValue");
     expect(seen && std::get_if<bool>(&seen->data) && *std::get_if<bool>(&seen->data),
         "object scripts can read the campaign registry");
+}
+
+// WST-126a in the object-script host: the report, the exit flag, and the rest of the call still runs.
+void object_bad_tech_type() {
+    auth::SessionConfig config; config.galactic_clock = true;
+    cpn::GalacticStoryPlayers players;
+    players.players = {{1, "Copper", "Normal"}};
+    players.types = {{"Hero_Probe", 70}};
+    for (const std::string method : {"Lock_Tech", "Unlock_Tech"}) {
+        auth::ModuleManifest modules;
+        take(modules.add("Tech.lua", "function main()\n    Player()." + method + "(nil)\n    Player()." + method
+            + "(Kind())\nend\nCreate_Thread('main')\n"));
+        auto scripts = take(auth::ScriptScheduler::create(config, std::move(modules)));
+        take(cpn::register_galactic_object_bindings(scripts, players));
+        for (const auto& [name, kind, id] : {std::tuple{"Player", eawr::script::foc::handle_player, 1},
+                 std::tuple{"Kind", eawr::script::foc::handle_type, 70}})
+            take(scripts.register_binding(name, [kind = kind, id = id](auth::BindingContext&, const auth::ValueList&) {
+                return eawr::core::Result<auth::ValueList>::success(
+                    {auth::Value{auth::Handle{kind, static_cast<std::uint64_t>(id)}}});
+            }));
+        take(scripts.create_instance(7, "Tech.lua"));
+        auth::ServiceOptions options; options.time_tick = 1;
+        const auto report = take(scripts.service(eawr::sim::InlineExecutor{}, options));
+        expect(effect_lines(report).size() == 1 && count_code(report, auth::codes::invalid_request) == 1
+                && count_code(report, auth::codes::script_error) == 0,
+            "WST-126a object scripts: " + method + "(nil) is reported and the next statement still runs");
+    }
 }
 
 void object_registration_order(const std::filesystem::path& root) {
@@ -2491,7 +2631,8 @@ cpn::GalacticStoryPlayers spawn_roster() {
 
 Scripted run_spawn(const std::filesystem::path& root, const std::string& name, const std::string& body,
     const std::shared_ptr<SpawnLog>& log, const eawr::sim::PartitionExecutor& executor = eawr::sim::InlineExecutor{},
-    std::shared_ptr<const eawr::sim::galactic::GalacticSnapshot> world = {}) {
+    std::shared_ptr<const eawr::sim::galactic::GalacticSnapshot> world = {},
+    std::shared_ptr<const cpn::GalacticObjectQueryCatalog> catalog = {}) {
     const auto data = root / name / "loose";
     std::filesystem::remove_all(root / name);
     write(data / "scripts" / "story" / "Rand_Script.lua", body);
@@ -2499,7 +2640,9 @@ Scripted run_spawn(const std::filesystem::path& root, const std::string& name, c
     const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
     auto subs = std::vector<st::SubPlotDef>{sub("R.xml", "Rand_Script", {})};
     auto content = take(cpn::GalacticStoryScripts::load(files, subs));
-    auto scripts = take(cpn::create_galactic_story_scheduler(*content, story_config(4242), true, spawn_roster(),
+    auto roster = spawn_roster();
+    roster.object_query_catalog = std::move(catalog);
+    auto scripts = take(cpn::create_galactic_story_scheduler(*content, story_config(4242), true, roster,
         world ? auth::GalacticSnapshotReader([world] { return world; }) : auth::GalacticSnapshotReader{}));
     if (log) take(scripts.set_immediate_effect_host(std::make_shared<SpawnHost>(log), 16));
     std::vector<std::string> notes;
@@ -2552,6 +2695,43 @@ end
         auto bare = run_spawn(root, "valid_bare", "function main() Invalid = FindPlanet(\"Planet_Probe\").Is_Valid() == false end", nullptr,
             eawr::sim::InlineExecutor{}, galaxy);
         expect(bare.first.diagnostics.empty() && flag_global(bare, "Invalid"), "GA-15 a host without a story batch answers from the completed world alone");
+    }
+
+    // #10714 / GOL-09: every method a script calls next answers a unit spawned in the same step, on every worker count.
+    {
+        namespace gc = eawr::sim::galactic;
+        gc::SyntheticGalaxyOptions shape; shape.players = 2; shape.planets = 2;
+        const auto galaxy = take(gc::GalacticSession::create(gc::synthetic_galaxy(shape))).snapshot();
+        cpn::GalacticObjectQueryCatalog vocabulary;
+        vocabulary.categories.emplace("CORVETTE", 4);
+        vocabulary.properties.emplace("BIG", 2);
+        vocabulary.types.emplace(70, cpn::GalacticObjectQueryType{70, "Hero_Probe", 4, 2, true});
+        const auto catalog = std::make_shared<const cpn::GalacticObjectQueryCatalog>(std::move(vocabulary));
+        for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto run = run_spawn(root, "spawn_methods_" + std::to_string(workers), R"LUA(
+function main()
+    local unit = Spawn_Unit(Find_Object_Type("Hero_Probe"), FindPlanet("Planet_Probe"), Find_Player("Copper"))[1]
+    Category = unit.Is_Category("Corvette")
+    Property = unit.Has_Property("Big")
+    Typed = unit.Get_Type() == Find_Object_Type("Hero_Probe") and unit.Get_Game_Scoring_Type() == Find_Object_Type("Hero_Probe")
+    Owned = unit.Get_Owner() == Find_Player("Copper")
+    Parent = unit.Get_Parent_Object()
+end
+)LUA", std::make_shared<SpawnLog>(), executor, galaxy, catalog);
+            expect(run.first.diagnostics.empty() && flag_global(run, "Category") && flag_global(run, "Property")
+                && flag_global(run, "Typed") && flag_global(run, "Owned") && handle_id(run, "Parent") == 800,
+                "GOL-09 the methods answer a unit of the same step, case " + std::to_string(workers));
+        }
+    }
+
+    // OPC-22: a story script's Stop_All_Music stages one request; with an argument it warns and stages nothing.
+    {
+        auto run = run_spawn(root, "stop_music", "function main() Stop_All_Music() Stop_All_Music(1) Done = true end", nullptr);
+        const auto stops = std::count_if(run.first.commands.begin(), run.first.commands.end(),
+            [](const auto& command) { return command.verb == cpn::verb_stop_all_music; });
+        expect(flag_global(run, "Done") && stops == 1 && count_code(run.first, auth::codes::script_warning) == 1,
+            "OPC-22 Stop_All_Music is bound for galactic story scripts");
     }
 
     // Spawn_Unit + Prevent_AI_Usage: the native action sees (player, planet, type); the script gets a one-element table.
@@ -2806,6 +2986,7 @@ void story_world_reads(const std::filesystem::path& root) {
     players.planets = {{"Probe_Planet", ids[0]}, {"Other_Planet", ids[1]}};
     players.type_combat_ratings.emplace(70, Number(125));
     players.type_tech_levels.emplace(70, 2);
+    players.type_base_levels.emplace(70, 2);
     players.type_build_costs.emplace(70, take(eawr::sim::math::Fixed::from_decimal("600")));
     players.type_reach.emplace(70, cpn::GalacticStoryPlayers::TypeReach{Number(400), Number(25)});
     // Planet type identities: two planets of one authored type, the third of another (the identities Find_Object_Type answers).
@@ -2858,6 +3039,8 @@ function main()
     BuildCost = Find_Object_Type("Probe_Ship").Get_Build_Cost()
     ScoringType = ship.Get_Game_Scoring_Type() == ship.Get_Type() and planets[1].Get_Game_Scoring_Type() == planets[1].Get_Type()
     EventAlert = Script.Debug_Should_Issue_Event_Alert()
+    BaseLevels = Find_Object_Type("Probe_Ship").Get_Base_Level() == 2 and Find_Object_Type("Probe_Planet").Get_Base_Level() == 0
+    OwnerArgFails = not pcall(planets[1].Change_Owner)
     ShipLocationIsFirst = ship.Get_Planet_Location() == planets[1]
     PlanetLocationNone = planets[1].Get_Planet_Location() == nil
     ShipOwnerIndigo = ship.Get_Owner() == Find_Player("Indigo")
@@ -2903,6 +3086,13 @@ end
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
         const eawr::platform::ThreadWorkerAdapter executor(workers);
         auto run = run_scripted(root, "reads_" + std::to_string(workers), body, false, 4242, executor, players, [&] { return published; });
+        // GA-15: a unit of the completed world is invalid as soon as this step despawns it (a mod's transfer loop relies on it).
+        auto removal_log = std::make_shared<SpawnLog>();
+        for (const auto& actor : published->actor_records()) if (actor.original_type == 70) removal_log->first_object = actor.id;
+        auto removed = run_spawn(root, "despawn_valid_" + std::to_string(workers), "function main() local ship = Find_First_Object(\"Hero_Probe\") "
+            "Before = ship.Is_Valid() ship.Despawn() After = not ship.Is_Valid() end", removal_log, executor, published);
+        expect(removed.first.diagnostics.empty() && flag_global(removed, "Before") && flag_global(removed, "After"),
+            "GA-15 an object despawned earlier in the same step is no longer valid");
         const auto text = take(run.scripts.read_global(run.instance, "OwnerFaction"));
         const std::string expected = owner_of(ids.front()) == 1 ? "COPPER" : "INDIGO";
         expect(flag_global(run, "Done"), "the world-read script runs to its end");
@@ -2929,6 +3119,8 @@ end
         expect(integer_global(run, "BuildCost") == 600, "Type.Get_Build_Cost answers the authored credit cost (RGC-125)");
         expect(flag_global(run, "ScoringType"), "Get_Game_Scoring_Type answers a galactic object's original type (WGP-117)");
         expect(!flag_global(run, "EventAlert"), "the event pump's debug question answers false");
+        expect(flag_global(run, "BaseLevels"), "Type.Get_Base_Level answers the authored level, 0 without one (SSU-01)");
+        expect(flag_global(run, "OwnerArgFails"), "Change_Owner checks its argument count first (TL-12)");
         expect(flag_global(run, "ObjectsValid"), "a live unit, a passenger and a planet are valid objects (GA-15)");
         expect(flag_global(run, "ParentChain"),
             "a passenger's parent is its carrier, a unit nothing holds is parented to its planet, a planet has no parent (GA-16)");
@@ -3550,6 +3742,11 @@ function main()
     Near = Best(copper, "Worth", "Enemy", "Any", 1, home, 100)
     Nearer = Best(copper, "Worth", "Enemy", "Any", 1, home, 99)
     Unlimited = Best(copper, "Worth", "Enemy", "Any", 1, home, 0)
+    local goal = FindPlanet("Planet_3")
+    local path = Find_Path(copper, home, goal)
+    PathEnds = path[1] == home and path[table.getn(path)] == goal
+    PathOfTarget = table.getn(Find_Path(copper, home, Kept)) == table.getn(path)
+    Span = home.Get_Distance(goal) == goal.Get_Distance(home) and home.Get_Distance(home) == 0 and ship.Get_Distance(Kept) >= 0
     Done = true
     while true do
         coroutine.yield(true)
@@ -3589,6 +3786,9 @@ end
         is("Near", 2, "the distance is inclusive and measured from the source");
         is("Nearer", 0, "a planet beyond the distance is rejected");
         is("Unlimited", 3, "a distance of zero is no limit");
+        expect(flag_global(run, "PathEnds") && flag_global(run, "PathOfTarget"),
+            "Find_Path answers the AI's route as planets from the source to the destination, which may be an AI target (GA-02, WGA-465)");
+        expect(flag_global(run, "Span"), "Get_Distance measures between planets, objects and AI targets (GA-21)");
         const auto hash = take(run.scripts.state_hash());
         if (reference.empty()) reference = hash;
         expect(hash == reference, "WST-133 the search agrees across worker counts");
@@ -3660,6 +3860,25 @@ end
     for (std::size_t index = 0; index < std::min(bad.size(), refused.first.diagnostics.size()); ++index)
         expect(refused.first.diagnostics[index].message.find("FindTarget -- " + bad[index].second) != std::string::npos,
             "WST-133 the warning reads: " + bad[index].second + " (got: " + refused.first.diagnostics[index].message + ")");
+
+    auto unrouted = run_scripted(root, "unrouted", "function main() local home = FindPlanet(\"Planet_1\") Nothing = Find_Path(Find_Player(\"Indigo\"), home, home) == nil "
+        "and Find_Path(Find_Player(\"Copper\"), home) == nil Done = true end", false, 4242, eawr::sim::InlineExecutor{}, galaxy.players, [&] { return galaxy.snapshot; });
+    expect(flag_global(unrouted, "Done") && flag_global(unrouted, "Nothing") && count_code(unrouted.first, auth::codes::script_warning) == 2,
+        "Find_Path refuses a player without an AI and a wrong argument count with a warning (GA-02)");
+
+    // TR's custom campaigns call Find_Path for the human faction, whose campaign assigns it SandboxHuman (WGA-02).
+    auto human = galaxy.players;
+    for (auto& row : human.players) if (row.faction == "Indigo") { row.ai = false; row.human = true; row.ai_player = true; }
+    auto custom = run_scripted(root, "human_path", "function main() local me = Find_Player(\"Indigo\") local home = FindPlanet(\"Planet_1\") "
+        "local goal = FindPlanet(\"Planet_3\") local path = Find_Path(me, home, goal) local hops = table.getn(path) "
+        "Ends = path[1] == home and path[hops] == goal Done = true end", false, 4242, eawr::sim::InlineExecutor{}, human, [&] { return galaxy.snapshot; });
+    expect(flag_global(custom, "Done") && flag_global(custom, "Ends") && custom.first.diagnostics.empty(),
+        "GA-02 Find_Path answers for a human who holds an AI player");
+
+    auto searching = run_scripted(root, "human_target", std::string(target_helpers) + "function main() Found = Best(Find_Player(\"Indigo\"), \"Worth\", \"Enemy\", \"Any\", 1) end",
+        false, 4242, eawr::sim::InlineExecutor{}, human, [&] { return galaxy.snapshot; });
+    expect(integer_global(searching, "Found") == 5 && searching.first.diagnostics.empty(),
+        "WST-133 FindTarget answers for a human who holds an AI player with the best enemy planet");
 
     // An equation that does not evaluate for a planet skips the planet; our report names it.
     auto poorer = galaxy.players; poorer.planet_base_income.erase(3);
@@ -3745,10 +3964,12 @@ int case_galactic_story_script_host_tests(int argc, char** argv) {
         story_money_and_despawn(root / "money");
         object_binding_primitives();
         object_perception_unavailable();
+        event_submitted_during_publication_survives_save();
         object_sale_bindings();
         object_type_reach_bindings();
         object_global_values(root);
         object_registration_order(root);
+        object_bad_tech_type();
         object_script_error_message(root);
         object_start_time_bindings(root);
         object_particle_attach(root);

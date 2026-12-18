@@ -733,6 +733,49 @@ void test_free_garrison_replenishment() {
         expect(world.squadrons().size() == 2, "FL-14: another full set replenishes after repeated depletion");
     }
 }
+void test_garrison_upgrade_replenishment() {
+    // WSL-38: players 1 to 3 are one team, so an all-allies addition reaches the buyer three times.
+    for (const bool all_allies : {false, true}) {
+        std::vector<std::string> hashes;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            auto initial = free_garrison_setup();
+            initial.units.insert(initial.units.begin() + 1, {2, 40, 1, {}, m::identity_quat(), {}});
+            initial.units[1].garrison_enabled = false;
+            auto rules = economy();
+            for (auto& menu : rules.menus) menu.options.push_back(option(95, t::BuildKind::upgrade, t::BuildQueue::upgrades, 2));
+            t::UpgradeProfile garrison; garrison.type = 95;
+            garrison.garrison = {{{31}, all_allies}};
+            rules.upgrades.push_back(garrison);
+            auto made = t::TacticalSession::create(initial, {}, free_garrison_health(), free_garrison_motion(),
+                std::nullopt, {}, {}, {}, rules);
+            expect(static_cast<bool>(made), "WSL-38: garrison upgrade fixture creates"); if (!made) return;
+            auto world = std::move(made).value();
+            expect(static_cast<bool>(world.submit({{100, 1, 0}, {7, 9}, t::DamagePayload{whole(10000)}})), "WSL-38: loss submits");
+            expect(static_cast<bool>(world.submit(buy(200, 1, 1, 2, 95))), "WSL-38: upgrade bought while waiting");
+            eawr::platform::ThreadWorkerAdapter executor(workers);
+            while (world.completed_tick() < 1100) {
+                const auto tick = world.completed_tick();
+                if (workers != 1) world.scramble_storage_for_testing();
+                const auto step = world.step(executor);
+                expect(static_cast<bool>(step), "WSL-38: refill steps"); if (!step) return;
+                const auto hash = world.state_sha256();
+                if (workers == 1) hashes.push_back(hash);
+                else expect(hash == hashes[tick], "WSL-38: every tick agrees on 1/2/4/8 and shuffled storage");
+                if (tick == 690) expect(world.squadrons().empty(), "WSL-38: completion spawns nothing by itself");
+            }
+            std::size_t base{}, added{};
+            const auto units = world.units();
+            for (const auto& squadron : world.squadrons()) {
+                const auto container = std::find_if(units.begin(), units.end(),
+                    [&](const auto& unit) { return unit.entity_id == squadron.container; });
+                if (container == units.end()) continue;
+                if (container->type_id == 30) ++base;
+                if (container->type_id == 31) ++added;
+            }
+            expect(base == 2 && added == (all_allies ? 3U : 1U), "WSL-38: the refill appends the held upgrade's squadrons");
+        }
+    }
+}
 void test_free_garrison_timer_order() {
     const t::TacticalSnapshot plain(0, {}, {}, {});
     const t::TacticalSnapshot decorated(0, {}, {}, {}, {}, {}, std::nullopt,

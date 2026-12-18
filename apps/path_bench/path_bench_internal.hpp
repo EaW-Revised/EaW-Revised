@@ -75,7 +75,7 @@ struct Content {
     skirmish::SessionContent content;
     tactical::VictoryRules victory;
     foc::AiSetup ai;
-    std::map<std::string, std::string> modules;
+    eawr::script::ScriptModules modules;
     std::map<tactical::TypeId, Fixed> heights; // Layer_Z_Adjust per unit-table type (SK-05)
 };
 [[nodiscard]] std::uint64_t clock_ticks() noexcept;

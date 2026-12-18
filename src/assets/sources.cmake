@@ -11,6 +11,7 @@ set(EAWR_ASSETS_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/map.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/map_decode.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/map_references.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/map_rules.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/mega_texture.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/model.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/model_facts.cpp"

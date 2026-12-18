@@ -68,16 +68,17 @@ struct Outcome {
     std::string digest, trail;
 };
 
-Outcome run(const std::size_t workers, const std::filesystem::path& root, const bool replaying) {
+// `plotless`: a campaign with no story plot, so no story engine; the script effects still reach the world.
+Outcome run(const std::size_t workers, const std::filesystem::path& root, const bool replaying, const bool plotless = false) {
     gc::SyntheticGalaxyOptions shape; shape.players = 2; shape.planets = 4;
     auto setup = gc::synthetic_galaxy(shape);
     const auto whole = [](std::int64_t n) { return take(eawr::sim::math::Fixed::from_integer(n)); };
     setup.player_economy = gc::PlayerEconomySetup{{{1, whole(700), whole(10000), 2, 5}, {2, whole(900), whole(10000), 4, 5}}};
-    const auto folder = root / ((replaying ? "r" : "w") + std::to_string(workers));
+    const auto folder = root / ((plotless ? "p" : replaying ? "r" : "w") + std::to_string(workers));
     std::filesystem::remove_all(folder);
     write(folder / "loose" / "scripts" / "story" / "Effects_Good.lua", std::string(good_script));
     write(folder / "loose" / "scripts" / "story" / "Effects_Declined.lua", std::string(declined_script));
-    eawr::vfs::MountSpec mount; mount.layer_id = std::string(replaying ? "effects-replay-" : "effects-") + std::to_string(workers); mount.data_root = folder / "loose";
+    eawr::vfs::MountSpec mount; mount.layer_id = std::string(plotless ? "effects-plotless-" : replaying ? "effects-replay-" : "effects-") + std::to_string(workers); mount.data_root = folder / "loose";
     const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
     const auto subs = plots();
     const auto content = take(cpn::GalacticStoryScripts::load(files, subs));
@@ -103,10 +104,11 @@ Outcome run(const std::size_t workers, const std::filesystem::path& root, const 
 
     const eawr::platform::ThreadWorkerAdapter executor(workers);
     auto game = take(cpn::GameSession::create(setup));
-    take(game.install_story(config, {{1, "plot.xml"}}, subs));
+    if (!plotless) take(game.install_story(config, {{1, "plot.xml"}}, subs));
     take(game.install_galactic_scripts(std::move(ai), std::move(story)));
     game.bind_story_scripts(content);
     take(game.connect_story_link(link));
+    expect((game.story_engine() == nullptr) == plotless, "only a campaign with plots has a story engine");
     std::vector<std::string> applied;
     game.set_story_rewards([&applied](gc::GalacticSession&, const st::Triggered& record, const eawr::sim::PartitionExecutor&)
             -> eawr::core::Result<cpn::GameSession::StoryRewardOutcome> {
@@ -149,6 +151,23 @@ Outcome run(const std::size_t workers, const std::filesystem::path& root, const 
     for (const auto& line : applied) out.trail += line + ";";
     out.trail += std::to_string(declines);
     return out;
+}
+
+// CS-04: the searches that change how a campaign runs read a script's code, not its comments, which are no part of its identity.
+void comments_name_nothing(const std::filesystem::path& root) {
+    const auto load = [&](const std::string& name, const std::string_view added) {
+        const auto folder = root / name;
+        std::filesystem::remove_all(folder);
+        write(folder / "loose" / "scripts" / "story" / "Effects_Good.lua", std::string(good_script) + std::string(added));
+        write(folder / "loose" / "scripts" / "story" / "Effects_Declined.lua", std::string(declined_script));
+        eawr::vfs::MountSpec mount; mount.layer_id = name; mount.data_root = folder / "loose";
+        const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+        return take(cpn::GalacticStoryScripts::load(files, plots()));
+    };
+    const auto plain = load("comment-none", "");
+    const auto commented = load("comment-named", "\n-- Spawn_Unit\n");
+    expect(!commented->uses_immediate_effects() && commented->fingerprint() == plain->fingerprint(), "a comment names nothing");
+    expect(load("code-named", "\nSpawner = Spawn_Unit\n")->uses_immediate_effects(), "code that names it does");
 }
 
 // #9324 (review r3): the scoring script's reset reaches the session. A campaign with a scoring script and no plot Lua, one land
@@ -249,7 +268,9 @@ int case_galactic_story_player_effects_tests(int argc, char** argv) {
         Outcome reference;
         bool first = true;
         scoring_reset_applied(root);
+        comments_name_nothing(root);
         run(1, root, true);
+        run(1, root, false, true);
         for (const auto workers : eawr::platform::determinism_worker_counts()) {
             const auto result = run(workers, root, false);
             if (first) { reference = result; first = false; continue; }

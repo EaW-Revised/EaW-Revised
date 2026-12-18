@@ -22,8 +22,12 @@ Bytes payment(const gc::GalacticSession::NativeProductionNotice& notice, const g
     for (unsigned i = 0; i < 4; ++i) out.push_back(static_cast<std::uint8_t>(result.payer >> (i * 8)));
     word(out, raw(result.amount)); return out;
 }
-Bytes magic(const ActionRequest& request, std::span<const sim::EntityId> actors) {
-    auto out = words({request.player, request.target, request.type, actors.size()}); for (auto actor : actors) word(out, actor); return out;
+// The top bit of the actor count marks a creation that reports to the story (RGC-91).
+constexpr std::uint64_t magic_announces = std::uint64_t{1} << 63;
+Bytes magic(const ActionRequest& request, std::span<const sim::EntityId> actors, bool announces) {
+    auto out = words({request.player, request.target, request.type, actors.size() | (announces ? magic_announces : 0)});
+    for (auto actor : actors) word(out, actor);
+    return out;
 }
 Bytes cash(gc::PlayerId player, sim::math::Fixed amount, sim::math::Fixed multiplier, sim::math::Fixed actual) { return words({player, raw(amount), raw(multiplier), raw(actual)}); }
 Bytes finish(sim::EntityId build, bool salvage, sim::math::Fixed multiplier) { return words({build, salvage, raw(multiplier)}); }
@@ -87,10 +91,16 @@ void NativeActions::bind_economic_replay_owners(gc::GalacticSession& world, Plac
     world.set_native_effect_replayer(gc::NativeEffectKind::magic, [placement = std::move(placement)](auto& parent, const auto& effect, const auto&) {
         return checked([&]() -> core::Result<void> {
             Reader reader(effect.payload); ActionRequest request; request.kind = ActionKind::magic;
-            request.player = reader.player(); request.target = reader.word(); request.type = reader.word(); const auto count = reader.word();
+            request.player = reader.player(); request.target = reader.word(); request.type = reader.word(); const auto tagged = reader.word();
+            const bool announces = (tagged & economic_replay::magic_announces) != 0;
+            const auto count = tagged & ~economic_replay::magic_announces;
             if (!placement || count > gc::galactic_max_objects || count > reader.bytes.size() / 8) return core::Result<void>::failure(error("economic magic owner/actor list missing"));
             std::vector<sim::EntityId> expected; for (std::uint64_t i = 0; i < count; ++i) expected.push_back(reader.word()); reader.end();
-            const auto made = parent.create_native_force({request.player, request.target, request.type, {}}, [&](const auto& snapshot, auto next) { return placement(request, snapshot, next); });
+            const auto made = parent.create_native_force({request.player, request.target, request.type, {}}, [&](const auto& snapshot, auto next) {
+                auto placed = placement(request, snapshot, next);
+                if (placed) placed.value().announce_construction = announces;
+                return placed;
+            });
             if (!made) return core::Result<void>::failure(made.error());
             if (made.value() != expected) return core::Result<void>::failure(error("economic magic actor identities diverged"));
             return core::Result<void>::success();

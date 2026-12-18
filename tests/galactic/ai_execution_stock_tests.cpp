@@ -1,6 +1,7 @@
 // Insert before the anonymous namespace; this is fixture setup only.
 
 #include "../support/env.hpp"
+#include "eawr/script/script_text.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "../support/result.hpp"
 #include "galactic_support.hpp"
@@ -1133,10 +1134,6 @@ function ReadCounts() Count = FreeStore.Get_Object_Count() end
 std::optional<std::string> game_root() {
     return eawr::testing::game_root();
 }
-std::string read(const eawr::vfs::Vfs& filesystem, std::string_view path) {
-    const auto bytes = filesystem.open(path).value();
-    return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-}
 std::string installed_immediate(const cp::CampaignSetupServices& live, const gc::GalacticSetup& setup,
     gc::PlayerId player, gc::PlanetId planet, gc::TypeId type, const eawr::sim::PartitionExecutor& executor) {
     auto world = take(gc::GalacticSession::create(setup));
@@ -1462,7 +1459,7 @@ void installed() {
         for (const auto path : {"data/scripts/freestore/galacticfreestore.lua", "data/scripts/freestore/galacticherofreestore.lua",
             "data/scripts/library/pgcommands.lua", "data/scripts/library/pgbasedefinitions.lua", "data/scripts/library/pgbase.lua",
             "data/scripts/library/pgdebug.lua", "data/scripts/library/pgaicommands.lua"})
-            expect(static_cast<bool>(manifest.add(path, read(filesystem, path))), "unmodified installed stock freestore closure mounts");
+            expect(static_cast<bool>(manifest.add(path, eawr::script::read_script(filesystem, path).value())), "unmodified installed stock freestore closure mounts");
         auth::SessionConfig config; config.seed = 42; config.galactic_clock = true;
         config.script_directories = {"data/scripts/library/", "data/scripts/freestore/"};
         auto scripts = auth::ScriptScheduler::create(config, std::move(manifest)).value();

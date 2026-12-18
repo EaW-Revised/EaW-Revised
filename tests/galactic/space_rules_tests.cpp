@@ -838,8 +838,8 @@ void installed() {
     const auto root = game_root();
     if (!root) { eawr::testing::skip_installed("SKIPPED: campaign space rules require EAWR_EAW_GAME_ROOT\n", 0, std::cout); return; }
     std::vector<vfs::MountSpec> mounts;
-    for (const auto* folder : {"corruption", "GameData"}) {
-        auto manifest = vfs::resolve_manifest_mount(folder, std::filesystem::path(*root) / folder / "Data");
+    for (const auto& [layer, folder] : {std::pair{"expansion", "corruption"}, std::pair{"base", "GameData"}}) {
+        auto manifest = vfs::resolve_manifest_mount(layer, std::filesystem::path(*root) / folder / "Data");
         expect(static_cast<bool>(manifest), "installed manifest"); if (!manifest) return;
         mounts.push_back(manifest.value().mount);
     }

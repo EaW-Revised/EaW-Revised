@@ -307,6 +307,7 @@ private:
         const audio::SfxEvent* self_destruct_start{};
         // WRB-12: a Redirect_Blaster handler's SFXEvent_Activate, played where it deflects a shot.
         const audio::SfxEvent* redirect_block{};
+        const audio::SfxEvent* absorb{}; // WABS-05: an Absorb_Blaster handler's SFXEvent_Activate, when it healed
     };
     // BA-50 faction data; SND-26 owner policy only requests the local seat's on/off cues.
     struct Toggle final {

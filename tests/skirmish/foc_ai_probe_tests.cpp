@@ -1,4 +1,5 @@
 #include "foc_ai_fixtures.hpp"
+#include "eawr/script/script_text.hpp"
 #include "eawr/skirmish/start.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/platform/live_session.hpp"
@@ -38,18 +39,15 @@ void progressive_random_probe(const std::filesystem::path& root, const Content& 
     auto filesystem = eawr::vfs::Vfs::mount(specs);
     if (!filesystem) { expect(false, "L-54: evaluator VFS mounts"); return; }
     const std::string path = "Data/Scripts/Evaluators/progressiverandom.lua";
-    const auto bytes = filesystem.value().open(path);
-    if (!bytes) { expect(false, "L-54: installed progressive evaluator loads"); return; }
-    std::string source(bytes.value().size(), '\0');
-    std::transform(bytes.value().begin(), bytes.value().end(), source.begin(),
-        [](std::byte value) { return static_cast<char>(value); });
+    auto source = eawr::script::read_script(filesystem.value(), path);
+    if (!source) { expect(false, "L-54: installed progressive evaluator loads"); return; }
     auto modules = content.modules;
     const auto canonical = auth::ModuleManifest::normalise(path);
     const auto admitted = std::find_if(modules.begin(), modules.end(), [&](const auto& entry) {
         return auth::ModuleManifest::normalise(entry.first) == canonical;
     });
-    if (admitted == modules.end()) modules.emplace(path, std::move(source));
-    else expect(admitted->second == source, "L-54: the admitted evaluator preserves the installed VFS winner");
+    if (admitted == modules.end()) modules.emplace(path, std::move(source).value());
+    else expect(admitted->second == source.value(), "L-54: the admitted evaluator preserves the installed VFS winner");
     auto setup = content.ai;
     setup.xml.clear();
     setup.freestore_module = "Data/Scripts/Test/RandomProbe.lua";

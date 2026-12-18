@@ -1,5 +1,6 @@
 #include "galactic_ai_runtime.hpp"
 #include "eawr/campaign/story_rewards_live.hpp"
+#include "eawr/script/program_identity.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "galactic_ai_usability.hpp"
 #include "galactic_ai_lane_inbox.hpp"
@@ -2841,7 +2842,7 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
             const auto& path = asset.canonical_path;
             if (path.starts_with("data/scripts/library/") || path.starts_with("data/scripts/freestore/")
                 || path.starts_with("data/scripts/evaluators/")
-                || ai::galactic_goals::plan_directory_index(path)) out->modules.emplace(path, read(path));
+                || ai::galactic_goals::plan_directory_index(path)) out->modules.emplace(path, require(script::read_script(files, path)));
         }
         out->multiplayer = plan.mode() == CampaignSetupMode::multiplayer;
         // WST-91/92: all loaded factions, all registered players, and only the recorded canonical observer.
@@ -2852,9 +2853,16 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
             out->story_players.players.push_back({binding.player.player_id, binding.faction,
                 story_selection == out->lifecycle.players.end() ? "Normal" : story_selection->difficulty,
                 story_player_human(plan, binding.player.player_id), false, binding.display_name});
+            // WGS-136: the last complete pair for the faction wins; a name that is no authored type leaves it without one.
+            if (const auto* campaign = data.campaign(plan.campaign_name()); campaign && binding.active)
+                for (const auto& control : campaign->ai_player_control)
+                    if (ai::upper_case(control.faction) == ai::upper_case(binding.faction))
+                        out->story_players.players.back().ai_player = loaded.players.contains(ai::upper_case(control.name));
         }
         for (const auto& [id, type] : out->content->types) {
             out->story_players.types.emplace_back(type.name, id);
+            const auto base_level = type.original && type.original->base_level ? *type.original->base_level : 0;
+            if (base_level > 0) out->story_players.type_base_levels.emplace(id, static_cast<std::uint32_t>(base_level));
             if (const auto* galactic_type = types.find(type.name); galactic_type && galactic_type->build_cost_credits)
                 out->story_players.type_build_costs.emplace(id, *galactic_type->build_cost_credits);
             if (type.starbase && type.original)
@@ -3027,7 +3035,7 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
         out->story_players.threat_tolerances = {loaded.constants.low_threat_tolerance, loaded.constants.medium_threat_tolerance,
             loaded.constants.high_threat_tolerance};
         phase.emplace("prep.ai_runtime.fingerprint");
-        std::string fingerprint = "eawr-galactic-runtime-content-v4";
+        std::string fingerprint = "eawr-galactic-runtime-content-v5";
         // The same bytes, also cut into named groups so a mismatch can be compared group by group.
         std::vector<std::pair<std::string, std::string>> groups;
         const auto group = [&](std::string_view name) { groups.emplace_back(std::string(name), std::string()); };
@@ -3053,7 +3061,11 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
         group("lifecycle-xml");
         for (const auto& [path, bytes] : out->lifecycle.xml) { field(path); field(bytes); }
         group("ai-modules");
-        for (const auto& [path, bytes] : out->modules) { field(path); field(bytes); }
+        for (const auto& [path, script] : out->modules) {
+            const auto program = script::program_digest(script);
+            field(path);
+            field(std::string_view(reinterpret_cast<const char*>(program.data()), program.size()));
+        }
         group("story-scripts");
         field(out->story_scripts->fingerprint());
         if (!out->object_scripts->types().empty()) {
@@ -3420,8 +3432,9 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                     game.story_plot_applier()); // bound to the session's heap state, not to the movable handle
             }
             // WST-37/55/56: world scripts commit plot edits, events and flags in command order.
-            if (game.story_engine() && (game.galactic_scripts()->object_scheduler()
-                    || (runtime->setup->story_scripts && runtime->setup->story_scripts->runs_scripts())))
+            // A campaign without a story plot links too: the script commands that write the world need no plot engine.
+            if (game.galactic_scripts()->object_scheduler()
+                    || (runtime->setup->story_scripts && runtime->setup->story_scripts->runs_scripts()))
                 if (auto linked = game.connect_story_link(runtime->story_link); !linked) return linked;
             // GA-24: the script lookups read this campaign's budgets (Variable_Self.BudgetAllocation).
             if (const auto& script_world = runtime->setup->story_players.script_world) {
@@ -3800,6 +3813,8 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                                     auto rules = runtime->world_immediate_rules();
                                     add_galactic_despawn_rule(rules); // #7132: the story scripts' game-object Despawn
                                     add_galactic_assemble_rule(rules);
+                                    add_galactic_activate_ability_rule(rules); // WGCH-223
+                                    add_galactic_owner_rule(rules);
                                     if (const auto& catalog = runtime->setup->story_players.object_query_catalog)
                                         add_galactic_story_find_all_rule(rules, catalog); // SSU-06: this step's spawns are listed
                                     const auto& players = runtime->setup->story_players; // WST-57: the player `Find_Player("local")` names orders Invade

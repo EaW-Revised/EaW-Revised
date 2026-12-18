@@ -53,8 +53,10 @@ BINARY_PROBES = ("a.exe", "dir/a.exe", "a.dll", "project/bin/a.dll", "a.pck", "a
 ID_RE = re.compile(rb"\d+\.\d+\.\d+[0-9A-Za-z.-]*\+([0-9a-f]{40})")
 # Linked without a PDB link in every kit so far (0.3.2n loadcheck too): reported, not a failure. Everything else must link one.
 # Rebuilt for every kit but embed no build identity (the launcher stubs and the Bink helper), so only their names can be pinned.
-IDENTITYLESS = {"EAWR.exe", "Revised Launcher.exe", "project/common/eawr_bink_helper.exe"}
-PDB_WARN_ONLY = {"eawr_loadcheck.exe", "eawr_mods_service.exe", "project/common/eawr_bink_helper.exe"}
+# The movie decoder package (third_party/ffmpeg/README.md) is built apart from the kit, also without a PDB link.
+MOVIE_DECODER = {f"project/bin/{name}" for name in ("eawr_movie.dll", "avcodec-eawr-62.dll", "avformat-eawr-62.dll", "avutil-eawr-60.dll")}
+IDENTITYLESS = {"EAWR.exe", "Revised Launcher.exe", "project/common/eawr_bink_helper.exe"} | MOVIE_DECODER
+PDB_WARN_ONLY = {"eawr_loadcheck.exe", "eawr_mods_service.exe", "project/common/eawr_bink_helper.exe"} | MOVIE_DECODER
 
 
 def sha256_file(p):

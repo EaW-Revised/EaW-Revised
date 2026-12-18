@@ -72,7 +72,7 @@ constexpr float full_turn_degrees = 360.0F;
 } // namespace
 
 core::Result<void> validate(const Constants& constants) {
-    const std::array<float, 25> scalars{
+    const std::array<float, 26> scalars{
         constants.distance_min, constants.distance_max, constants.distance_default,
         constants.distance_per_mouse_unit, constants.distance_smooth_time,
         constants.pitch_min, constants.pitch_max, constants.pitch_default,
@@ -81,7 +81,7 @@ core::Result<void> validate(const Constants& constants) {
         constants.yaw_min, constants.yaw_max, constants.yaw_default,
         constants.yaw_per_mouse_unit,
         constants.fov_min, constants.fov_max, constants.fov_default,
-        constants.fov_per_mouse_unit,
+        constants.fov_per_mouse_unit, constants.fov_smooth_time,
         constants.near_clip, constants.far_clip,
         constants.tactical_min_scroll_speed, constants.tactical_max_scroll_speed,
         constants.push_scroll_speed_modifier,
@@ -293,6 +293,19 @@ core::Result<float> apply_zoom_step(
     return clamp_zoom(current.value() + step * detents);
 }
 
+core::Result<float> apply_fov_step(
+    const Constants& constants, const float fov_degrees, const float detents) {
+    if (auto valid = validate(constants); !valid) {
+        return core::Result<float>::failure(valid.error());
+    }
+    const float updated = fov_degrees + constants.fov_per_mouse_unit * detents;
+    if (!finite(updated)) {
+        return core::Result<float>::failure(failure(diagnostic_codes::invalid_request,
+            "field of view and wheel detents must be finite"));
+    }
+    return core::Result<float>::success(std::clamp(updated, constants.fov_min, constants.fov_max));
+}
+
 core::Result<PanDisplacement> apply_pan(
     const Constants& constants, const State& state, const PanInput& input,
     const float delta_seconds) {
@@ -478,6 +491,22 @@ core::Result<float> smooth_toward(
     return core::Result<float>::success(lerp(current, target, blend));
 }
 
+core::Result<std::array<float, 3>> view_target(
+    const std::span<const float, 3> pivot, const std::span<const float, 3> eye, const float distance,
+    const float pitch_degrees, const float yaw_degrees) {
+    using Position = std::array<float, 3>;
+    // Below this the pivot no longer gives a usable direction; the reach only has to be long against float spacing.
+    constexpr float nearest_pivot = 1.0F;
+    constexpr float reach = 100.0F;
+    if (distance >= nearest_pivot) return core::Result<Position>::success(Position{pivot[0], pivot[1], pivot[2]});
+    // The unit eye offset is the view direction reversed.
+    const std::array<float, 3> origin{};
+    auto back = eye_position(origin, 1.0F, pitch_degrees, yaw_degrees);
+    if (!back) return core::Result<Position>::failure(back.error());
+    return core::Result<Position>::success(Position{eye[0] - back.value()[0] * reach,
+        eye[1] - back.value()[1] * reach, eye[2] - back.value()[2] * reach});
+}
+
 core::Result<std::array<float, 3>> eye_position(
     const std::span<const float, 3> target, const float distance,
     const float pitch_degrees, const float yaw_degrees) {
@@ -487,9 +516,8 @@ core::Result<std::array<float, 3>> eye_position(
         return core::Result<Position>::failure(failure(diagnostic_codes::invalid_request,
             "eye position needs a finite target, distance and angles"));
     }
-    // Distance is an unchecked decimal in the data and a mod authors a negative one (Alliance Rebellion's Space_Mode
-    // camera: Distance_Default -500, Distance_Min -5000): the same offset arithmetic then puts the eye on the far side of
-    // the target. Unverified against the debug build: the retail reading of the sign beyond this arithmetic.
+    // CAMIN-NEG-1: distance is a signed decimal in the data and mods author negative ones; the offset keeps the sign,
+    // which puts the eye past the target. view_target keeps the view direction there.
     const float pitch = pitch_degrees * degrees_to_radians;
     const float yaw = yaw_degrees * degrees_to_radians;
     const float horizontal = distance * std::cos(pitch);

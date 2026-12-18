@@ -283,7 +283,7 @@ struct Scene {
     std::optional<tactical::VictoryRules> victory;
     std::optional<tactical::TacticalSetup> setup;
     std::optional<foc::AiSetup> ai;
-    std::map<std::string, std::string> modules;
+    eawr::script::ScriptModules modules;
     std::unique_ptr<eawr::platform::BattleScoring> scoring;
 };
 
@@ -694,15 +694,17 @@ int save_fixture(const std::string& replay_path, const std::string& save_path, c
     // battle save, keeps its hints, and its battle still loads.
     namespace viewer = eawr::viewer;
     viewer::SkirmishSaveHints hints;
-    hints.camera = viewer::SkirmishSaveCamera{{12.5F, -3.0F, 400.25F}, 0.75F, 45.0F};
+    hints.camera = viewer::SkirmishSaveCamera{{12.5F, -3.0F, 400.25F}, 0.75F, 45.0F, 35.0F};
     hints.label = "Kuat";
     hints.scoring = "saved scoring";
     const auto hint_bytes = viewer::encode_skirmish_save_hints(hints);
     expect(viewer::decode_skirmish_save_hints(hint_bytes) == hints, "the skirmish save hints round-trip");
     auto legacy_hints = hints;
     legacy_hints.scoring.clear();
+    legacy_hints.camera->fov_degrees = 0.0F;
     auto legacy = viewer::encode_skirmish_save_hints(legacy_hints);
     legacy.resize(legacy.size() - 4U);
+    legacy.erase(legacy.begin() + 32, legacy.begin() + 36); // version 1 kept no field of view
     legacy[7] = 1;
     expect(viewer::decode_skirmish_save_hints(legacy) == legacy_hints, "version 1 hints remain readable");
     expect(viewer::decode_skirmish_save_hints(viewer::encode_skirmish_save_hints({})) == viewer::SkirmishSaveHints{},
@@ -711,7 +713,7 @@ int save_fixture(const std::string& replay_path, const std::string& save_path, c
     damaged.pop_back();
     expect(!viewer::decode_skirmish_save_hints(damaged), "truncated hints decode to nothing");
     auto foreign = hint_bytes;
-    foreign[7] = 3;
+    foreign[7] = 4;
     expect(!viewer::decode_skirmish_save_hints(foreign), "hints of another version decode to nothing");
 
     const auto directory = std::filesystem::temp_directory_path() / "eawr-skirmish-save-files";

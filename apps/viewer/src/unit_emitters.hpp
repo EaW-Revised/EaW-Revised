@@ -265,6 +265,7 @@ private:
         bool elapsed_clock{}; // PS-42: projectile proxies share the drawn pose's elapsed clock.
         std::optional<std::uint32_t> idle_bone{};  // as Wanted::idle_bone; `local` then follows the clip
         std::optional<std::size_t> build_mesh_bone{};
+        bool attack_clip{}; // BP-78: started while an attack clip posed the unit; drains when the clip hides it or ends
         std::optional<float> applied_brightness{};  // last successful write to this handle
     };
     // One started emitter: the unit, the proxy, the session tick whose state started it, the
@@ -341,6 +342,7 @@ private:
         // BP-77: the last plan's sampled visibility and the pad whose
         // visibility governs the residual particles after the child leaves.
         std::vector<std::uint8_t> build_visibility;
+        bool attack_clip{}; // BP-78: the plan was made on an attack clip's pose
         sim::EntityId build_parent{};
         // True once update() has made `running` match `wanted`; cleared by every change that can break
         // the match (a replan, stop_all, a released emitter), so a quiet ship skips the walk.

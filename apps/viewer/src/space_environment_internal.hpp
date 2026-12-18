@@ -311,6 +311,8 @@ public:
     // TSC-04: the player's camera put at its farthest zoom; its frame is where a story cinematic hands back to. Empty
     // without an interactive camera.
     [[nodiscard]] std::optional<tactical::TacticalFrame> hand_back_frame();
+    // The interactive camera's pivot (render space); empty without one.
+    [[nodiscard]] std::optional<std::array<float, 3>> camera_pivot() const;
     [[nodiscard]] std::optional<presentation::camera::SourceTargetBounds> camera_bounds() const;
     void overview_key();
     void movie(bool on, const std::array<float, 3>& target);

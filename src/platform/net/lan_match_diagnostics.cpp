@@ -164,6 +164,7 @@ void TcpLanMatch::set_failure(const core::Diagnostic& diagnostic, bool terminal)
         {
             const std::lock_guard lock(mutex_);
             view_.phase = LanPhase::ended; view_.reason = reason; view_.message.clear();
+            view_.edition_hint = reason == LanReason::identity && lan_identity_names_game_data(diagnostic.message);
             view_.diagnostic_code = diagnostic.code.starts_with("EAWR-NET-1") ? diagnostic.code : std::string{}; view_.start_enabled = view_.accept_enabled = false;
             if (io_->monitor && io_->monitor->frozen() && io_->monitor->report()) {
                 const auto& report = *io_->monitor->report();

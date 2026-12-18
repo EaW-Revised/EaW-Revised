@@ -94,6 +94,8 @@ struct Hit {
     bool bypass_take_damage_mode{}; // explicit internal delivery bypass, not a damage category
     // TL-03: the target's per-unit Lua Make_Invulnerable flag; blocks combat and environment damage like DG-40.
     bool target_script_invulnerable{};
+    // DG-40: an ability's own damage is not a projectile but is combat damage all the same; invulnerability blocks it.
+    bool ability_damage{};
     // SCK-01: the target's per-unit Lua Set_Cannot_Be_Killed flag; a hit that would destroy the unit leaves its hull at what
     // it was before the hit (at least 1).
     bool target_cannot_be_killed{};

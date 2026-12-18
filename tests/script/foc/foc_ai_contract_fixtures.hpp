@@ -60,6 +60,9 @@ struct EngineContractAccess {
     static void maintain(Engine& engine, PlayerAi& player);
     static PlayerAi& active_desire_fixture(Engine& engine, const GoalType& goal,
         const GoalType& competitor, bool removable, bool proposals);
+    // GS-31: a player with no active goal and one proposed goal of the first PlanDef on `object`, its selection not yet
+    // reserved, the player's draws from `seed`.
+    static PlayerAi& candidate_fixture(Engine& engine, const GoalType& goal, sim::EntityId object, std::uint32_t seed);
     static void contrast_fixture(Engine& engine, PlayerAi& player);
     static bool contrast(Engine& engine, PlayerAi& player);
     static void retain_pad(Engine& engine, std::uint64_t pad);
@@ -139,6 +142,7 @@ struct EngineContractAccess {
     static void interleaved_native_fixture(Engine& engine);
     static void stage_movement_queries(Engine& engine);
     static void clear_movement_queries(Engine& engine);
+    static std::size_t queued_events(const Engine& engine);
     static void depart_positioning_plan(Engine& engine, tactical::PlayerId id);
     static core::Result<void> attach(Engine& engine, PlayerAi& player, Goal& goal,
         authoritative::ScriptScheduler& scripts, std::uint64_t& sequence);
@@ -381,6 +385,7 @@ void selection_contrast_cover();
 void selection_escort_contrast();
 void reserve_escort_contrast();
 void running_escort_contrast();
+void activation_failure_holds();
 void station_barrier_expiry();
 void shared_station_perception();
 void campaign_defender_fallback();

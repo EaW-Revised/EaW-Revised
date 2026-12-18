@@ -9,7 +9,9 @@
 #include "eawr/sim/galactic/observer.hpp"
 #include "eawr/sim/galactic/fleet_intelligence.hpp"
 
+#include "eawr/campaign/debug_console_live.hpp"
 #include "eawr/campaign/game_session.hpp"
+#include "eawr/sim/galactic/debug_console.hpp"
 #include "eawr/campaign/synthetic.hpp"
 #include "eawr/platform/campaign_service_configuration.hpp"
 #include "eawr/platform/live_game_session.hpp"
@@ -180,6 +182,9 @@ public:
         for (auto& row : held_rebases) inbox_[row.first].push_back(std::move(row.second));
         held_rebases.clear(); hold_rebases = false;
     }
+    // #10791: this peer's input-delay votes never arrive (it leaves before casting them); how many were lost.
+    std::optional<net::PeerIndex> drop_timing_vote_from;
+    unsigned dropped_timing_votes{};
     bool trace{};
     std::vector<Delivery> delivered;
 };
@@ -188,6 +193,10 @@ public:
     PipeTransport(Pipes& pipes, const net::PeerIndex self) : pipes_(&pipes), self_(self) {}
     eawr::core::Result<void> send(const net::PeerIndex to, const std::span<const std::uint8_t> frame) override {
         const std::lock_guard lock(pipes_->mutex);
+        if (pipes_->drop_timing_vote_from == self_ && !frame.empty() && frame.front() == net::timing_ready_kind) {
+            ++pipes_->dropped_timing_votes;
+            return eawr::core::Result<void>::success();
+        }
         if (pipes_->drop_on_commit && frame.size() == 139 && frame.front() == net::gc_recovery_proof_kind
             && frame[25] == static_cast<std::uint8_t>(net::GalacticRecoveryStage::commit)) {
             pipes_->open_[*pipes_->drop_on_commit] = false; pipes_->drop_on_commit.reset();
@@ -470,6 +479,49 @@ void agreed_commands_and_digests(const std::array<std::size_t, 2> workers) {
     expect(same, label + "both peers executed the same commands in the same order");
 }
 
+// #10793: the owner's chain in a two-player galactic session: the console's tech steps up to 6. The sixth level is refused on
+// both peers and the campaign runs on, with equal hashes at different worker counts.
+void console_tech_past_maximum() {
+    auto setup = versus_setup(2);
+    const auto f = [](std::int64_t value) { return math::Fixed::from_integer(value).value(); };
+    setup.player_economy = galactic::PlayerEconomySetup{{{1, f(0), f(100), 1, 5}, {2, f(0), f(100), 1, 5}}};
+    setup.production = galactic::ProductionSetup{5, {{1, true, false, true, f(50), f(0), {}, {}, {}, {}},
+        {2, true, false, true, f(50), f(0), {}, {}, {}, {}}}, {}, {}, {}};
+    setup.rules.maximum_fleet_movement_distance = f(10000);
+    setup.rules.fiscal_cycle_frames = 3;
+    setup.fleet_control = galactic::FleetControlSetup{{}, {{1000, false, true, false}, {1001, false, true, false}, {1002, false, true, false}}, {}};
+    setup.fiscal = galactic::FiscalSetup{f(2500), {{1, true, f(1)}, {2, true, f(1)}}, {}};
+    for (const auto& planet : setup.planets) {
+        setup.fiscal->planets.push_back({planet.id, f(10)});
+        galactic::PlanetProduction production; production.planet = planet.id;
+        production.target_owner = 1; production.starbase_owner = 1; production.ground_occupier = 1;
+        setup.production->planets.push_back(production);
+    }
+    const auto humans = human_seats(setup);
+    auto first = require(eawr::campaign::GameSession::create(setup));
+    auto second = require(eawr::campaign::GameSession::create(setup));
+    expect(bool(eawr::campaign::bind_debug_console_verbs(first, {})), "#10793: the first peer binds the verbs");
+    expect(bool(eawr::campaign::bind_debug_console_verbs(second, {})), "#10793: the second peer binds the verbs");
+    const eawr::platform::ThreadWorkerAdapter a_executor(1), b_executor(8);
+    net::GalacticSessionAdapter a(first, a_executor), b(second, b_executor);
+    for (std::uint64_t tick = 0; tick < 40; ++tick) {
+        std::vector<net::SeatInput> inputs;
+        if (tick % 5 == 0 && tick < 25) {
+            const eawr::sim::SeatCommandKey key{tick, humans[1], tick / 5 + 1};
+            const auto command = galactic::encode_debug_verb(galactic::DebugTechArgs{2, static_cast<std::int64_t>(tick / 5) + 2});
+            inputs.push_back({key, require(net::encode_galactic_input(key, command))});
+        }
+        expect(bool(a.install(inputs)) && bool(b.install(inputs)), "#10793: both peers admit the agreed inputs");
+        const auto one = require(a.step()).state_sha256;
+        const auto two = require(b.step()).state_sha256;
+        expect(one == two, "#10793: equal hashes on both peers at tick " + std::to_string(tick));
+    }
+    for (const auto* game : {&first, &second}) {
+        const auto account = game->galaxy().snapshot()->player_economy()->players[1];
+        expect(account.current_tech == 5 && account.maximum_tech == 5, "#10793: tech stops at the supported maximum");
+    }
+}
+
 void raid_commands_and_digests() {
     for (const bool refused : {false, true}) {
         auto setup = raid_test::setup();
@@ -607,6 +659,7 @@ void netdiag_reports_waits() {
     Pair pair(versus_setup(), {2, 2}, LiveGameSession::Pacing::driven, 3000, 2, net::max_session_ticks,
         net::GalacticClockPolicy::limited, [&](viewer::GalacticLanOptions& options, const net::PeerIndex peer) {
             if (peer != 0) return;
+            options.slow_step_ms = 0; // #10791: every completed tick writes its slow-step line, so the line is seen here
             options.link_route = [&route_gone](net::PeerIndex) {
                 return route_gone.load() ? eawr::presentation::ui::NetRouteInfo{}
                     : eawr::presentation::ui::NetRouteInfo{eawr::presentation::ui::NetRoute::relay_cloudflare, true};
@@ -617,6 +670,13 @@ void netdiag_reports_waits() {
             };
         });
     expect(pair.run_to(10), "both peers run to tick 10");
+    {
+        const std::lock_guard lock(log_mutex);
+        const auto slow = std::find_if(lines.begin(), lines.end(), [](const std::string& line) {
+            return line.find("event=slow-step") != std::string::npos; });
+        expect(slow != lines.end() && slow->find(" ms=") != std::string::npos && slow->find(" cpu=") != std::string::npos
+            && slow->find(" phases=") != std::string::npos, "a slow step names its time, CPU share and phases");
+    }
     // The second peer stays at tick 10 while the first wants more.
     pair.lives[0]->advance_to(60);
     expect(until([&] { return logged("stall-start"); }, 15s), "a wait of a second or more logs stall-start");
@@ -3316,10 +3376,9 @@ void controller_wire_and_peer_gates() {
             "static transport admission does not consult a local child publication");
         // The adapter consumes a sealed batch, after transport arrival order is canonicalized.
         std::sort(inputs.begin(), inputs.end(), [](const auto& x, const auto& y) { return x.key < y.key; });
-        require(a.install(inputs));
+        expect(bool(a.install(inputs)) && bool(b.install(inputs)), "#10793: both peers admit the agreed inputs");
         std::reverse(inputs.begin(), inputs.end());
         std::sort(inputs.begin(), inputs.end(), [](const auto& x, const auto& y) { return x.key < y.key; });
-        require(b.install(inputs));
         const auto a_tick = require(a.step()), b_tick = require(b.step());
         expect(a_tick.state_sha256 == b_tick.state_sha256 && a.canonical_state() == b.canonical_state()
             && require(a.canonical_input()) == require(b.canonical_input()),
@@ -3517,10 +3576,9 @@ void controller_console_commands(const bool cheats) {
         verb({}, tactical::BattleCheatPayload{tactical::BattleCheatKind::remove_type, 0, root->type_id});
         constexpr std::int64_t sent_console_commands = 2 + 7; // money and spawn above, the seven verbs here (victory and endbattle end the child)
         std::sort(inputs.begin(), inputs.end(), [](const auto& x, const auto& y) { return x.key < y.key; });
-        require(a.install(inputs));
+        expect(bool(a.install(inputs)) && bool(b.install(inputs)), "#10793: both peers admit the agreed inputs");
         std::reverse(inputs.begin(), inputs.end());
         std::sort(inputs.begin(), inputs.end(), [](const auto& x, const auto& y) { return x.key < y.key; });
-        require(b.install(inputs));
         const auto a_tick = require(a.step()), b_tick = require(b.step());
         expect(a_tick.state_sha256 == b_tick.state_sha256 && a.canonical_state() == b.canonical_state()
             && require(a.canonical_input()) == require(b.canonical_input()),
@@ -5911,6 +5969,79 @@ void adaptive_coop_recovery_across_a_delay_change() {
     }
 }
 
+// #10791: the joiner leaves while the host is still agreeing an input-delay change with it: right after the start (the owner's
+// report) and during a battle later on. The departure used to wait for the joiner's vote and the vote for the departed joiner,
+// so the host stood still until the vote expired (EAWR-NET-0903). The host goes on and the joiner's faction goes to the AI.
+void adaptive_leave_before_the_vote(const std::array<std::size_t, 2> workers, const bool in_battle) {
+    const std::string label = std::string("#10791 leave before the vote") + (in_battle ? " in a battle" : " at the start")
+        + ", workers " + std::to_string(workers[0]) + "/" + std::to_string(workers[1]) + ": ";
+    auto initial = in_battle ? multiplayer_child_setup(3) : policy_setup();
+    if (in_battle) {
+        initial.seat_control.emplace();
+        initial.seat_control->teams = {{1, {1}, false}, {2, {2}, false}};
+        for (const auto& player : initial.players)
+            initial.seat_control->controllers.push_back({player.player_id,
+                player.player_id <= 2 ? galactic::FactionControl::human : galactic::FactionControl::ai, galactic::FactionControl::ai, {}, {}});
+    }
+    std::atomic<std::uint64_t> rtt{330};
+    Pair pair(initial, workers, LiveGameSession::Pacing::driven, 3000, 0, net::max_session_ticks, net::GalacticClockPolicy::limited,
+        [&rtt](viewer::GalacticLanOptions& options, net::PeerIndex) {
+            options.adaptive_timing = true;
+            options.adaptive_rtt_ms = [&rtt](net::PeerIndex) { return std::optional<std::uint64_t>{rtt.load()}; };
+            options.completeness_timeout_ms = 5000;
+        });
+    // At the start the very first proposal (tick 8) goes unanswered; in a battle the link first turns slow later on.
+    const auto lose_votes = [&pair] {
+        const std::lock_guard lock(pair.pipes.mutex);
+        pair.pipes.drop_timing_vote_from = 1;
+    };
+    if (!in_battle) lose_votes();
+    if (in_battle) {
+        const auto services = child_services(initial, false, true, 450, true);
+        const auto configure = [services](auto& options) { options.services = services; };
+        pair.start(0, configure); pair.start(1, configure);
+    } else {
+        pair.start(0); pair.start(1);
+    }
+    std::uint64_t left_at = 11;
+    if (in_battle) {
+        expect(pair.run_to(10), label + "the vote is reached");
+        const auto pending = pair.lives[1]->frame().pending_conflict;
+        expect(bool(pending), label + "both humans are asked");
+        if (!pending) return;
+        const auto conflict = pending->conflict.id;
+        pair.order(1, galactic::BattleChoice{conflict, true});
+        expect(pair.run_to(20) && pair.lives[1]->frame().battle, label + "Fight opens the battle");
+        for (const std::uint32_t peer : {0U, 1U}) pair.order(peer, galactic::BattleViewReady{conflict});
+        expect(pair.run_to(80), label + "the battle runs with both players");
+        lose_votes();
+        rtt = 2000;
+        left_at = 100;
+    }
+    expect(pair.run_to(left_at), label + "both peers run up to the leave");
+    expect(until([&pair] {
+        const std::lock_guard lock(pair.pipes.mutex);
+        return pair.pipes.dropped_timing_votes > 0;
+    }, 10s), label + "a delay change was waiting for the joiner's vote");
+    pair.lives[1]->stop();
+    {
+        const std::lock_guard lock(pair.pipes.mutex);
+        pair.pipes.open_[1] = false;
+    }
+    const auto until_tick = left_at + 200;
+    pair.lives[0]->advance_to(until_tick);
+    const bool reached = pair.lives[0]->wait_for(until_tick, 30s);
+    expect(reached && !pair.lives[0]->failure(), label + "the host goes on alone"
+        + (pair.lives[0]->failure() ? ": " + pair.lives[0]->failure()->message : std::string()));
+    if (!reached || pair.lives[0]->failure()) return;
+    expect(pair.matches[0]->view().phase == viewer::GalacticLanPhase::departed, label + "the leave is agreed");
+    const auto frame = pair.lives[0]->frame();
+    expect(frame.latest && frame.latest->seat_control()
+        && frame.latest->seat_control()->control.controllers[1].kind == galactic::FactionControl::ai,
+        label + "the joiner's faction is AI-controlled");
+    if (in_battle) expect(frame.battle && frame.battle->completed_tick() > 20, label + "the battle runs on");
+}
+
 // Proposals are rare: a stable link proposes once (to leave the offered delay), then stays on the agreed delay.
 void adaptive_coop_proposals_are_rare() {
     std::mutex log_mutex;
@@ -7303,6 +7434,10 @@ int main(int argc, char** argv) {
             adaptive_coop_save_retries_over_a_proposal();
             adaptive_coop_recovery_across_a_delay_change();
             adaptive_return_after_removal_publishes();
+            for (const auto& workers : {std::array<std::size_t, 2>{1, 4}, {8, 2}}) {
+                adaptive_leave_before_the_vote(workers, false);
+                adaptive_leave_before_the_vote(workers, true);
+            }
             return galactic_test::checker.finish();
         }
         if (argc == 2 && std::string_view(argv[1]) == "--netdiag") {
@@ -7313,6 +7448,7 @@ int main(int argc, char** argv) {
             raid_commands_and_digests();
             return galactic_test::checker.finish();
         }
+        console_tech_past_maximum();
         default_hash_window_contracts();
         live_recovery_protocol_contracts();
         controller_wire_and_peer_gates();

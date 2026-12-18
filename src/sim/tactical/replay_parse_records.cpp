@@ -273,7 +273,17 @@ core::Result<void> parse_commands(
             std::uint32_t word{}, player{};
             if (!reader.read_u32(word) || !reader.read_u32(player) || (word & ~0x1FFU) != 0)
                 return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-story payload" + at, logical_path);
-            command.payload = ScriptStoryPayload{static_cast<StoryCommand>(word & 0xFFU), player, (word & 0x100U) != 0};
+            ScriptStoryPayload story{static_cast<StoryCommand>(word & 0xFFU), player, (word & 0x100U) != 0, 0, {}};
+            if (story.action == StoryCommand::ability_lock) {
+                std::uint32_t size{};
+                if (!reader.read_u64(story.type) || !reader.read_u32(size) || size == 0 || size > 256)
+                    return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-story lock payload" + at, logical_path);
+                std::vector<std::uint8_t> name(size);
+                if (!reader.read_bytes(name))
+                    return fail<Parsed>(diagnostic_codes::invalid_command, "truncated script-story lock payload" + at, logical_path);
+                story.ability.assign(name.begin(), name.end());
+            }
+            command.payload = std::move(story);
         } else if (opcode == detail::opcode_script_recharge) {
             std::uint32_t word{}, frames{};
             if (!reader.read_u32(word) || !reader.read_u32(frames) || (word & ~0x1FFU) != 0)

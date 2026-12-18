@@ -266,9 +266,10 @@ std::optional<Reply> LoadCheck::start(std::uint64_t id, const J& params) {
     const auto user = service_.model.user_data;
     const auto build = service_.info().engine_build;
     const auto revised = revised_layer_root(service_.model);
+    const auto game_files = game_file_arguments(service_.model, prepared->profile);
     state_->profile_id = prepared->profile.id;
     state_->cancelled = false; state_->request = id; state_->running = true;
-    state_->worker = std::thread([this, id, prepared = std::move(*prepared), game, user, build, revised] {
+    state_->worker = std::thread([this, id, prepared = std::move(*prepared), game, user, build, revised, game_files] {
         std::string response;
         fs::path scratch, files_path;
         try {
@@ -307,6 +308,7 @@ std::optional<Reply> LoadCheck::start(std::uint64_t id, const J& params) {
             auto command = quote(helper) + L" " + quote(scratch) + L" " + quote(user) + L" " + quote(report_path) + L" " + quote(game)
                 + L" " + quote(mods::steam::path_from_utf8(key)) + L" " + quote(files_path);
             if (!revised.empty()) command += L" " + quote(revised);
+            for (const auto& argument : game_files) command += L" " + quote(argument);
             const auto started = std::chrono::steady_clock::now();
             if (!CreateProcessW(helper.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &startup.StartupInfo, &child)) throw std::runtime_error("cannot start load check helper");
             process.value = child.hProcess; thread.value = child.hThread;
@@ -322,6 +324,7 @@ std::optional<Reply> LoadCheck::start(std::uint64_t id, const J& params) {
             std::vector<std::string> arguments{scratch.string(), user.string(), report_path.string(), game.string(), key,
                 files_path.string()};
             if (!revised.empty()) arguments.push_back(revised.string());
+            for (const auto& argument : game_files) arguments.push_back(argument.string());
             auto child = posix_child::spawn(helper.string(), arguments, false);
             { std::lock_guard lock(state_->mutex);
                 state_->job = child.pid;

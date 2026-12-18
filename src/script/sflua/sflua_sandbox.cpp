@@ -4,13 +4,17 @@
 // object with a destructor alive across the raising call; their scratch
 // storage lives in the Sandbox.
 
+#include "eawr/core/sha256.hpp"
+
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <new>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -21,6 +25,10 @@
 
 #include "sflua_metering.hpp"
 #include "sflua_sandbox_internal.hpp"
+
+EAWR_SFLUA_BEGIN
+#include "lmem.h"
+EAWR_SFLUA_END
 
 namespace eawr::script::EAWR_SFLUA_NAMESPACE {
 
@@ -63,6 +71,34 @@ void raise_fault(Sandbox::Impl& sandbox, lua_State* state, SandboxFault fault);
     sandbox.identities.emplace(gcvalue(value), identity);
     setobj2t(luaH_setnum_upstream(state, sandbox.anchors, static_cast<int>(identity)), value);
     return identity;
+}
+
+::std::uint64_t prototype_items(const Proto& prototype) noexcept {
+    return logical_size::prototype_instruction * static_cast<::std::uint64_t>(prototype.sizecode) +
+        logical_size::prototype_constant * static_cast<::std::uint64_t>(prototype.sizek) +
+        logical_size::prototype_child * static_cast<::std::uint64_t>(prototype.sizep);
+}
+
+// A prototype and all nested ones, in one fixed order.
+template <class Visit>
+void each_prototype(const Proto* root, const Visit& visit) {
+    for (::std::vector<const Proto*> pending{root}; !pending.empty();) {
+        const Proto* prototype = pending.back();
+        pending.pop_back();
+        visit(*prototype);
+        pending.insert(pending.end(), prototype->p, prototype->p + prototype->sizep);
+    }
+}
+
+// What loading this program costs: its main function, and each prototype with its items and string constants.
+::std::uint64_t program_size(const Proto* root) {
+    ::std::uint64_t bytes = logical_size::closure;
+    each_prototype(root, [&](const Proto& prototype) {
+        bytes += logical_size::prototype + prototype_items(prototype);
+        for (int index = 0; index < prototype.sizek; ++index)
+            if (ttisstring(&prototype.k[index])) bytes += logical_size::string + tsvalue(&prototype.k[index])->tsv.len;
+    });
+    return bytes;
 }
 
 // Logical memory: scripts create objects through the interposed upstream
@@ -247,17 +283,9 @@ void sandbox_before_prototype_item(lua_State* state, Proto* const*) {
     }
 }
 
-void sandbox_before_prototype_item(lua_State* state, const LocVar*) {
-    if (Sandbox::Impl* sandbox = active_for(state); sandbox != nullptr) {
-        charge_memory(*sandbox, state, logical_size::prototype_local);
-    }
-}
-
-void sandbox_before_prototype_item(lua_State* state, TString* const*) {
-    if (Sandbox::Impl* sandbox = active_for(state); sandbox != nullptr) {
-        charge_memory(*sandbox, state, logical_size::prototype_upvalue_name);
-    }
-}
+// Debug records: compiled scripts have none, so they do not count.
+void sandbox_before_prototype_item(lua_State*, const LocVar*) {}
+void sandbox_before_prototype_item(lua_State*, TString* const*) {}
 
 // luaV_concat (upstream/lvm.cpp) sizes its buffer for the whole result and
 // copies the operands into it before it creates the result string.
@@ -475,6 +503,152 @@ int Sandbox::load_source(::std::string_view bytes, ::std::string_view chunk_name
     --impl_->identity_suspended;
     if (status == 0) record_prototypes(*impl_, clvalue(state->top - 1)->l.p);
     return status;
+}
+
+namespace {
+
+// Debug records differ between a script's source and its compiled form, and error texts and the memory account would
+// differ with them (CS-05). A session module keeps none: its line tables move to the host's side, its names go.
+void strip_debug(Sandbox::Impl& sandbox, lua_State* state, Proto* root) {
+    for (::std::vector<Proto*> pending{root}; !pending.empty();) {
+        Proto* prototype = pending.back();
+        pending.pop_back();
+        sandbox.prototype_lines.insert_or_assign(prototype,
+            ::std::vector<int>(prototype->lineinfo, prototype->lineinfo + prototype->sizelineinfo));
+        luaM_freearray(state, prototype->lineinfo, prototype->sizelineinfo, int);
+        prototype->lineinfo = nullptr;
+        prototype->sizelineinfo = 0;
+        luaM_freearray(state, prototype->locvars, prototype->sizelocvars, struct LocVar);
+        prototype->locvars = nullptr;
+        prototype->sizelocvars = 0;
+        luaM_freearray(state, prototype->upvalues, prototype->sizeupvalues, TString*);
+        prototype->upvalues = nullptr;
+        prototype->sizeupvalues = 0;
+        pending.insert(pending.end(), prototype->p, prototype->p + prototype->sizep);
+    }
+}
+
+// "chunk:line" of the first Lua frame from the running one down; empty when it has no line.
+::std::string line_site(const Sandbox::Impl& sandbox, const lua_State* state) {
+    for (const CallInfo* frame = state->ci; frame > state->base_ci; --frame) {
+        if ((frame->state & CI_C) != 0) continue;
+        const Proto* prototype = clvalue(frame->base - 1)->l.p;
+        const Instruction* next = (frame->state & CI_HASFRAME) != 0 ? *frame->u.l.pc : frame->u.l.savedpc;
+        const auto pc = next - prototype->code - 1;
+        if (pc < 0 || pc >= prototype->sizecode) return {};
+        int line = 0;
+        if (prototype->lineinfo != nullptr) {
+            line = prototype->lineinfo[pc];
+        } else if (const auto found = sandbox.prototype_lines.find(prototype);
+                   found != sandbox.prototype_lines.end() && static_cast<::std::size_t>(pc) < found->second.size()) {
+            line = found->second[static_cast<::std::size_t>(pc)];
+        }
+        if (line <= 0) return {};
+        char chunk[LUA_IDSIZE];
+        luaO_chunkid(chunk, getstr(prototype->source), LUA_IDSIZE);
+        return ::std::string(chunk) + ":" + ::std::to_string(line);
+    }
+    return {};
+}
+
+const void* message_on_top(const lua_State* state) noexcept {
+    return state->top > state->base && ttisstring(state->top - 1) ? static_cast<const void*>(tsvalue(state->top - 1)) : nullptr;
+}
+
+// Whether the running function is the coroutine.wrap function over `inner`, which raises an error that left that
+// coroutine again in its caller.
+bool wraps(const lua_State* state, const lua_State* inner) {
+    if (state->ci <= state->base_ci || !ttisfunction(state->ci->base - 1)) return false;
+    const Closure* running = clvalue(state->ci->base - 1);
+    return running->c.isC != 0 && running->c.nupvalues == 1 && ttisthread(&running->c.upvalue[0])
+        && thvalue(&running->c.upvalue[0]) == inner;
+}
+
+} // namespace
+
+void sandbox_before_throw(lua_State* state, int errcode) {
+    Sandbox::Impl* sandbox = active_for(state);
+    if (sandbox == nullptr || errcode != LUA_ERRRUN) return;
+    const void* message = message_on_top(state);
+    // An error that coroutine.wrap raises again with the same text keeps its first place. Equal texts raised apart, as
+    // by two threads that fail alike, each have their own.
+    if (message != nullptr && message == sandbox->error_message && wraps(state, sandbox->error_thread)) {
+        sandbox->error_thread = state;
+        return;
+    }
+    sandbox->error_message = message;
+    sandbox->error_thread = state;
+    sandbox->error_site = line_site(*sandbox, state);
+}
+
+::std::string Sandbox::located_error(lua_State* thread, ::std::string text) const {
+    const void* message = message_on_top(thread);
+    const ::std::string& site = impl_->error_site;
+    if (message == nullptr || message != impl_->error_message || thread != impl_->error_thread || site.empty()) return text;
+    // A runtime error names its chunk with line 0: put the line there. Other texts get it at the end.
+    const ::std::string unlined = site.substr(0, site.rfind(':')) + ":0: ";
+    if (const auto at = text.find(unlined); at != ::std::string::npos) return text.replace(at, unlined.size(), site + ": ");
+    return text + " (at " + site + ")";
+}
+
+::std::string Sandbox::call_site(lua_State* thread) const {
+    const ::std::string site = line_site(*impl_, thread);
+    return site.empty() ? site : " (at " + site + ")";
+}
+
+int Sandbox::load_script(const ScriptText& script, ::std::string_view chunk_name) {
+    const auto native = native_chunk(script, chunk_name);
+    if (!native && script.compiled()) return load_source(script.bytes(), chunk_name); // refused
+    const ::std::string_view bytes = native ? ::std::string_view(*native) : ::std::string_view(script.bytes());
+    lua_State* state = impl_->state;
+    const ::std::string name(chunk_name);
+    ++impl_->identity_suspended;
+    ++impl_->memory_suspended;
+    const int status = luaL_loadbuffer(state, bytes.data(), bytes.size(), name.c_str());
+    --impl_->memory_suspended;
+    --impl_->identity_suspended;
+    if (status != 0) return status;
+    Proto* root = clvalue(state->top - 1)->l.p;
+    record_prototypes(*impl_, root);
+    strip_debug(*impl_, state, root);
+    // Counted as a host call, so that a fault is recorded and not raised through this function.
+    ++impl_->host_calls;
+    charge_memory(*impl_, state, program_size(root));
+    --impl_->host_calls;
+    return 0;
+}
+
+::std::optional<::std::array<::std::uint8_t, 32>> Sandbox::program_sha256(const ScriptText& script) {
+    const ::std::unique_ptr<Sandbox> sandbox = open(SandboxLimits{});
+    if (sandbox == nullptr) throw ::std::bad_alloc();
+    const Scope scope(*sandbox);
+    if (sandbox->load_script(script, "@") != 0) return ::std::nullopt;
+    ::std::vector<::std::uint8_t> out;
+    const auto number = [&](::std::uint64_t value) {
+        for (unsigned shift = 0; shift < 64; shift += 8) out.push_back(static_cast<::std::uint8_t>(value >> shift));
+    };
+    each_prototype(clvalue(sandbox->state()->top - 1)->l.p, [&](const Proto& prototype) {
+        for (const int value : {static_cast<int>(prototype.numparams), static_cast<int>(prototype.is_vararg),
+                 static_cast<int>(prototype.maxstacksize), static_cast<int>(prototype.nups), prototype.sizecode, prototype.sizek, prototype.sizep})
+            number(static_cast<::std::uint64_t>(value));
+        for (int index = 0; index < prototype.sizecode; ++index) number(prototype.code[index]);
+        for (int index = 0; index < prototype.sizek; ++index) {
+            const TObject* constant = &prototype.k[index];
+            number(static_cast<::std::uint64_t>(ttype(constant)));
+            if (ttisnumber(constant)) {
+                ::std::uint64_t bits{};
+                static_assert(sizeof(lua_Number) == sizeof(bits));
+                ::std::memcpy(&bits, &nvalue(constant), sizeof(bits));
+                number(bits);
+            }
+            if (!ttisstring(constant)) continue;
+            const TString* text = tsvalue(constant);
+            number(text->tsv.len);
+            const auto* first = reinterpret_cast<const ::std::uint8_t*>(getstr(text));
+            out.insert(out.end(), first, first + text->tsv.len);
+        }
+    });
+    return core::sha256(out);
 }
 
 void Sandbox::freeze_table(int index) {

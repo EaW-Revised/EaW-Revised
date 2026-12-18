@@ -132,6 +132,30 @@ void disc_layout(const fs::path& scratch) {
     expect(is(at(joined), GameEdition::disc, scratch / "joined", joined, scratch / "joined" / "GameData", false), "disc: both games under one root is not split");
 }
 
+bool folders(const fs::path& root, const fs::path& expansion, const fs::path& base) {
+    const GameFolders found = game_folders(root);
+    return found.expansion == expansion && found.base == base;
+}
+
+// GE-07: what the programs mount for a root that was chosen before.
+void folders_of_a_root(const fs::path& scratch) {
+    const fs::path steam_root = steam(scratch / "folders-steam");
+    gog(steam_root);
+    expect(folders(steam_root, steam_root / "corruption", steam_root / "GameData"), "a Steam root keeps its folders as they are");
+    const fs::path gold = gog(scratch / "folders-gog");
+    const auto real = [](const fs::path& path) { return fs::weakly_canonical(path); };
+    expect(folders(gold, real(gold / "EAWX"), real(gold / "GameData")), "a GOG root");
+    const fs::path base = disc_base(scratch / "folders-a" / "eaw");
+    const fs::path expansion = disc_expansion(scratch / "folders-b" / "foc");
+    expect(folders(expansion, expansion, expansion / "GameData"), "a disc game whose base game is not known");
+    set_split_base(base / "GameData");
+    expect(folders(expansion, real(expansion), real(base / "GameData")), "a disc game with the base folder it was given");
+    expect(folders(steam_root, steam_root / "corruption", steam_root / "GameData"), "a Steam root ignores that folder");
+    set_split_base({});
+    for (const fs::path& root : {fs::path(), scratch / "missing", base})
+        expect(folders(root, root / "corruption", root / "GameData"), "nothing fits: the Steam names");
+}
+
 void nothing_there(const fs::path& scratch) {
     expect(at({}).problem == LayoutProblem::not_a_folder, "no folder");
     expect(at(scratch / "missing").problem == LayoutProblem::not_a_folder, "a folder that does not exist");
@@ -153,6 +177,7 @@ int main() {
     steam_layout(scratch);
     gog_layout(scratch);
     disc_layout(scratch);
+    folders_of_a_root(scratch);
     nothing_there(scratch);
     eawr::testing::remove_temp_directory(scratch);
     return checker.finish();

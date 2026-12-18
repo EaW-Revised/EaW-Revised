@@ -136,15 +136,20 @@ std::size_t compare_with_upstream(const std::vector<std::string>& patterns, cons
                                   const std::string& label) {
     const std::string prelude = "patterns = " + lua_list(patterns) + "\nsubjects = " + lua_list(subjects) + "\n";
     const std::string code = prelude + std::string(differential_body);
-    const std::string upstream = eawr::script::numeric::test::p0_run(code + "\nreturn out\n");
+    std::string upstream = eawr::script::numeric::test::p0_run(code + "\nreturn out\n");
+    // A session module keeps no line numbers (CS-05), so its error texts carry no position: take the P0 run's out.
+    for (std::size_t at = 0; (at = upstream.find("test:", at)) != std::string::npos;) {
+        std::size_t end = at + 5;
+        while (end < upstream.size() && std::isdigit(static_cast<unsigned char>(upstream[end])) != 0) ++end;
+        if (end > at + 5 && upstream.compare(end, 2, ": ") == 0) upstream.erase(at, end + 2 - at);
+        else at = end;
+    }
     Session session = script_session(code + "\nTest_Report(out)\n", roomy_config());
     const std::string error = run_script(session, 1);
     expect(error.empty(), label + ": sandbox run: " + error);
     expect(session.commands.size() == 1, label + ": one report");
     if (session.commands.size() != 1) return 0;
-    // Error positions name the chunk: "test" in the P0 run, the module here.
-    std::string sandbox = session.commands[0].substr(std::string_view("1#0 report ").size());
-    for (std::size_t at = 0; (at = sandbox.find("MAIN.LUA:", at)) != std::string::npos;) sandbox.replace(at, 9, "test:");
+    const std::string sandbox = session.commands[0].substr(std::string_view("1#0 report ").size());
     expect(upstream.rfind("error: ", 0) != 0, label + ": upstream run: " + upstream.substr(0, 200));
     if (sandbox != upstream) {
         std::size_t line = 1;

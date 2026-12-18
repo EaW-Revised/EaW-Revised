@@ -333,6 +333,8 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
                 if (const auto id = identity(name, source.name + " Required_Orbiting_Units")) row.required_orbiting.push_back(*id);
             row.required_planets = source.required_planets;
             script::foc::AiType type; type.type_id = binding.id; type.name = row.name;
+            type.affiliations.emplace(); // WST-127
+            for (const auto& faction : source.affiliation) type.affiliations->push_back(ai::upper_case(faction));
             const auto* tactical_type = vocabulary.find(source.name);
             if (!tactical_type) throw std::runtime_error("selection type lacks tactical behavior flags");
             type.targeting = tactical_type->targeting; type.unit_ai = tactical_type->unit_ai;

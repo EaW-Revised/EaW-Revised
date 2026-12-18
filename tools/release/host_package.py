@@ -40,6 +40,7 @@ SHA_NAME = "sha256.json"
 RECEIPT_SCHEMA = "eawr-host-receipt/1"
 RECEIPT_LINE = "EAWR-HOST-RECEIPT "
 LAYER_NAME = "revised.zip"
+MOVIE_DECODER_NAME = "movie-decoder.zip"
 FIXED_INPUTS = ("launcher.zip", PLAN_NAME)
 DEBUG_INPUTS = ("release-launcher.exe", "release-mods-start.exe", "release-mods-service.exe", "release-loadcheck.exe")
 
@@ -113,6 +114,8 @@ def expected_names(inputs: Path, plan: dict, debug: bool) -> set[str]:
     names = set(FIXED_INPUTS) | set(engine_names(plan))
     if (inputs / LAYER_NAME).exists():
         names.add(LAYER_NAME)
+    if (inputs / MOVIE_DECODER_NAME).exists():
+        names.add(MOVIE_DECODER_NAME)
     if debug:
         names.update(DEBUG_INPUTS)
     return names
@@ -154,15 +157,22 @@ def unsafe_entry(entry: zipfile.ZipInfo) -> bool:
 
 
 def extract_layer(inputs: Path) -> Path | None:
-    archive = inputs / LAYER_NAME
+    return extract_archive(inputs / LAYER_NAME, inputs / "revised-layer", "Revised layer")
+
+
+def extract_movie_decoder(inputs: Path) -> Path | None:
+    """The movie decoder package of the cut; the packager verifies its content against the tree's third_party/ffmpeg/lock.json."""
+    return extract_archive(inputs / MOVIE_DECODER_NAME, inputs / "movie-decoder", "movie decoder")
+
+
+def extract_archive(archive: Path, root: Path, kind: str) -> Path | None:
     if not archive.is_file():
         return None
-    root = inputs / "revised-layer"
     if root.exists():
         shutil.rmtree(root)
     with zipfile.ZipFile(archive) as z:
         if any(unsafe_entry(entry) for entry in z.infolist()):
-            raise HostPackageError("unsafe Revised layer archive entry")
+            raise HostPackageError(f"unsafe {kind} archive entry")
         z.extractall(root)
     return root
 
@@ -240,7 +250,7 @@ def toolchain(build_dir: Path | None = None) -> dict:
 def packager_command(packager, *, expect_identity: str, build_dir, version: str, out, symbol_store, godot, launcher,
                      mods_service, launcher_artifact, revised_layer=None, allow_missing_revised_layer=False,
                      public=False, no_symbols=False, debug=False, python=None, linux_import_godot=None,
-                     notes_file=None) -> list[str]:
+                     notes_file=None, movie_decoder=None) -> list[str]:
     """The one command line of the player packager. The routes differ in where they find the built binaries, how they stage
     the tree and which runner runs the engine; none of them builds this line itself."""
     if no_symbols and public:
@@ -251,6 +261,8 @@ def packager_command(packager, *, expect_identity: str, build_dir, version: str,
                "--launcher-artifact", str(launcher_artifact)]
     if revised_layer:
         command += ["--revised-layer", str(revised_layer)]
+    if movie_decoder:
+        command += ["--movie-decoder", str(movie_decoder)]
     if linux_import_godot:
         command += ["--linux-import-godot", str(linux_import_godot)]
     if notes_file:
@@ -263,7 +275,8 @@ def packager_command(packager, *, expect_identity: str, build_dir, version: str,
 
 
 def linux_player_command(packager, *, expect_identity: str, build_dir, version: str, out, linux_engine, linux_viewer,
-                         revised_layer=None, allow_missing_revised_layer=False, public=False, python=None) -> list[str]:
+                         revised_layer=None, allow_missing_revised_layer=False, public=False, python=None,
+                         movie_decoder=None) -> list[str]:
     """The Linux x64 player's packager line: the patched Linux engine file, the separately built Linux viewer extension
     (the native Linux viewer leg), no launcher, no symbols, no mods manager (they are Windows only)."""
     command = [python or sys.executable, str(packager), "--expect-identity", expect_identity, "--build-dir", str(build_dir),
@@ -271,6 +284,8 @@ def linux_player_command(packager, *, expect_identity: str, build_dir, version: 
                "--linux-viewer", str(linux_viewer)]
     if revised_layer:
         command += ["--revised-layer", str(revised_layer)]
+    if movie_decoder:
+        command += ["--movie-decoder", str(movie_decoder)]
     for flag, enabled in (("--allow-missing-revised-layer", allow_missing_revised_layer), ("--public", public)):
         if enabled:
             command.append(flag)
@@ -310,7 +325,7 @@ def package(args) -> int:
         symbol_store=args.symbol_store, godot=args.godot, launcher=args.launcher, mods_service=args.mods_service,
         launcher_artifact=args.launcher_artifact, revised_layer=args.revised_layer,
         allow_missing_revised_layer=args.allow_missing_revised_layer, public=args.public, no_symbols=args.no_symbols,
-        debug=args.debug, notes_file=tree_notes_file(args.tree, args.notes_file) if args.notes_file else None)
+        debug=args.debug, movie_decoder=args.movie_decoder, notes_file=tree_notes_file(args.tree, args.notes_file) if args.notes_file else None)
     print("python " + " ".join(command[1:]), flush=True)
     return run_packager(command, args.out)
 
@@ -324,6 +339,7 @@ def verify(args) -> int:
         raise HostPackageError("the plan was made for a different kit commit")
     seen = check_inputs(inputs, plan, debug=args.debug)
     extract_layer(inputs)
+    extract_movie_decoder(inputs)
     if args.engine_kit:
         engine_kit = Path(args.engine_kit)
         if engine_kit.exists():
@@ -389,6 +405,7 @@ def main(argv=None) -> int:
     for name in ("build-dir", "version", "out", "symbol-store", "godot", "launcher", "mods-service", "launcher-artifact"):
         pack.add_argument("--" + name, required=True)
     pack.add_argument("--revised-layer")
+    pack.add_argument("--movie-decoder")
     pack.add_argument("--notes-file", help="release notes for the update manifest: a path inside --tree")
     for flag in ("allow-missing-revised-layer", "public", "no-symbols", "debug"):
         pack.add_argument("--" + flag, action="store_true")

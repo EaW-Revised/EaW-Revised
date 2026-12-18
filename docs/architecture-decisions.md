@@ -293,8 +293,8 @@ seats; a seat that rejoins keeps its choice, and the battle's end returns everyo
 co-op partner of a fighting faction is not such a seat: it always joins the battle. Joining one of the two
 sides is one decision that never changes (owner rules D11-D13 as amended) (legacy EAWR-8082), and it
 closes at the tactical start (when every fighter's battle view is loaded or the readiness deadline
-passed) or at the join deadline, whichever comes first: the prompt then shows the two side buttons
-disabled and keeps "Stay out". Each seat decides for itself with a
+passed) or at the join deadline, whichever comes first: only staying out is left then, so the prompt
+closes by itself and "Watch battle" shows once the battle runs (owner 12-17) (legacy EAWR-10803). Each seat decides for itself with a
 conflict-scoped session command (the join side, stay out or spectate); nothing waits for the join
 deadline. A room without the readiness gate (test harnesses) closes the same window at the tick
 that starts the tactical child; a battle with no human fighter (nothing to load) keeps the window

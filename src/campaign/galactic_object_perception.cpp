@@ -25,6 +25,20 @@ std::string join(const std::vector<std::string>& tokens) {
     return text;
 }
 
+// What the AI's own code answered in this evaluation, by lookup and bindings.
+using LookupAnswers = std::map<std::string, ai::Real>;
+
+// The lookup's tokens and every binding, each closed by a separator no name or number holds.
+std::string answer_key(const ai::Lookup& lookup, const std::vector<ai::Binding>& bindings) {
+    std::string key = join(lookup.tokens);
+    for (const auto& binding : bindings) {
+        key += '\n' + binding.parameter + '\n';
+        if (const auto* text = std::get_if<std::string>(&binding.value)) key += "s" + *text;
+        else key += "n" + std::to_string(std::get<ai::Real>(binding.value).repr);
+    }
+    return key;
+}
+
 // The lookups an object script's equations may ask (GOL-17), read from the completed world with no fog of war: an
 // object script runs for the owner of the object it is attached to.
 struct WorldResolver final : ai::LookupResolver {
@@ -41,12 +55,17 @@ struct WorldResolver final : ai::LookupResolver {
     const std::map<gc::PlanetId, std::string>* planet_types;
     const GalacticScriptView* script;
     unsigned depth;
+    // One evaluation reads one completed world for one player and planet, so a function shares what its caller already asked.
+    LookupAnswers own_answers;
+    LookupAnswers& answers;
     WorldResolver(const ai::EquationSet& set, const gc::GalacticSnapshot& world, gc::PlayerId who, std::optional<gc::PlanetId> at,
         std::uint64_t world_seed, std::string& reason, std::uint64_t& work, const std::map<gc::PlanetId, ai::Real>* incomes,
         const std::map<std::string, gc::TypeId, std::less<>>* types, std::uint32_t fps,
-        const std::map<gc::PlanetId, std::string>* names, const GalacticScriptView* general, unsigned nesting = 0)
+        const std::map<gc::PlanetId, std::string>* names, const GalacticScriptView* general, unsigned nesting = 0,
+        LookupAnswers* shared = nullptr)
         : equations(set), snapshot(world), player(who), target(at), seed(world_seed), why(reason), visited(work),
-          base_income(incomes), type_ids(types), logical_fps(fps), planet_types(names), script(general), depth(nesting) {}
+          base_income(incomes), type_ids(types), logical_fps(fps), planet_types(names), script(general), depth(nesting),
+          answers(shared ? *shared : own_answers) {}
 
     // WGA-288: Variable_Self.HasUnit counts the player's original owned object identities throughout the galaxy; a positive
     // complete-only parameter excludes production, otherwise matching queued production adds to the count. The requested count
@@ -155,7 +174,7 @@ struct WorldResolver final : ai::LookupResolver {
             ai::AiRandom random;
             random.set_seed(static_cast<std::uint32_t>(seed) + (player + 1U) * 0x83U + 0x12345678U + ai::crc32(nested->name));
             WorldResolver inner(equations, snapshot, player, target, seed, why, visited, base_income, type_ids, logical_fps,
-                planet_types, script, depth + 1);
+                planet_types, script, depth + 1, &answers);
             return ai::run(*nested, inner, random);
         }
         if (tokens.size() == 2 && tokens[0] == "VARIABLE_SELF" && tokens[1] == "HASUNIT") return has_unit(bindings);
@@ -208,11 +227,20 @@ struct WorldResolver final : ai::LookupResolver {
             return found->second;
         }
         // Every other lookup is the AI's own (GOL-17). It reads the whole completed world, counted as one visit per planet.
+        // An equation that asks the same one again takes the answer it got, and pays for it once; an evaluator script is run
+        // each time it is asked.
         if (script) {
             std::string refused;
+            const bool repeatable = !tokens.empty() && !tokens.front().starts_with("SCRIPT_");
+            const auto key = repeatable ? answer_key(lookup, bindings) : std::string{};
+            if (repeatable)
+                if (const auto found = answers.find(key); found != answers.end()) return found->second;
             visited += snapshot.planets().size();
             const ScriptReads reads(*this);
-            if (auto value = script->world.lookup(script->snapshot, player, target, lookup, bindings, refused, &reads)) return value;
+            if (auto value = script->world.lookup(script->snapshot, player, target, lookup, bindings, refused, &reads)) {
+                if (repeatable) answers.emplace(key, *value);
+                return value;
+            }
             if (!refused.empty()) { why = "lookup " + join(tokens) + ": " + refused; return {}; }
         }
         why = "lookup " + join(tokens) + " is not available to scripts";
@@ -248,7 +276,7 @@ std::optional<script::authoritative::Value> GalacticScriptWorld::global_value(co
     return globals_ ? globals_->read(name) : std::nullopt;
 }
 
-void GalacticScriptWorld::use_evaluators(const script::foc::AiContent& content, std::map<std::string, std::string> modules) const {
+void GalacticScriptWorld::use_evaluators(const script::foc::AiContent& content, script::ScriptModules modules) const {
     // A host of its own, with no goal system: nothing in it reads an AI lane.
     auto host = std::make_shared<script::foc::detail::Host>();
     host->setup.seed = setup_->seed;

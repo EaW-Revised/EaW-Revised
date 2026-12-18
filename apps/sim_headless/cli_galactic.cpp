@@ -120,7 +120,7 @@ constexpr std::string_view usage =
     "--galactic <campaign.json> [--game-root <install>] [--ticks <n>] [--workers <n|hardware>] "
     "with at least one of --hash-out <file.csv>, --replay-out <file>, --census-out <file.json>, or "
     "--galactic <installed campaign name> --game-root <install> [--mod-root <leaf;parent;...>] [--ticks <n>] [--play <n> [--play-buy <structure type>]] "
-    "[--live <n> [--live-galactic-frames <n>] --live-ai on [--live-goals <n>] [--live-perception <equation>] [--gc-tick-trace <file.jsonl>] [--live-fingerprint on]] "
+    "[--live <n> [--live-galactic-frames <n>] [--live-battle-limit <n>] --live-ai on [--live-goals <n>] [--live-perception <equation>] [--gc-tick-trace <file.jsonl>] [--live-fingerprint on]] "
     "[--seed <n>] [--workers <n|hardware>] [--census-out <report.json>] [--lobby-prepare on] "
     "(staged start from installed data; lobby timing accepts auto for the largest hostable campaign)";
 
@@ -137,6 +137,7 @@ struct GalacticOptions {
     std::string play_buy; // --play-buy <type>: with --play, buy this structure and report the credits per fiscal cycle before and after
     std::uint64_t live_ticks{};
     std::uint64_t live_galactic_frames{};
+    std::uint64_t live_battle_limit{9000}; // --live-battle-limit (0 = any)
     bool live_ai{};
     bool lobby_prepare{};
     bool live_ai_given{};
@@ -148,6 +149,7 @@ struct GalacticOptions {
     bool fingerprint{}; // --live-fingerprint on: one SHA-256 of the live run's end state, for A/B equality of two builds (#6933)
     std::optional<std::uint64_t> seed;
     std::string save_loop_directory;
+    std::optional<std::size_t> hero_choice{};
     std::uint64_t save_every{5}, save_from{5}; // --live-save-every / --live-save-from: the save loop's stride and first tick
     std::uint64_t goals_every{}; // --live-goals: print the native AI's goals every n ticks (0 = off)
     std::size_t workers{1};
@@ -204,10 +206,18 @@ struct GalacticOptions {
                 || options.live_galactic_frames > galactic::galactic_max_ticks) {
                 return std::nullopt;
             }
+        } else if (argument == "--live-battle-limit") {
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), options.live_battle_limit);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size()) return std::nullopt;
         } else if (argument == "--live-ai") {
             if (value != "on" && value != "off") return std::nullopt;
             options.live_ai = value == "on";
             options.live_ai_given = true;
+        } else if (argument == "--live-choose") {
+            std::size_t parsed{};
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size()) return std::nullopt;
+            options.hero_choice = parsed;
         } else if (argument == "--live-save-loop") {
             options.save_loop_directory = value;
         } else if (argument == "--live-save-every" || argument == "--live-save-from") {
@@ -521,10 +531,12 @@ int run_galactic(const int argc, const char* const argv[]) {
         request.play_buy = options->play_buy;
         request.live_ticks = options->live_ticks;
         request.live_galactic_frames = options->live_galactic_frames;
+        request.live_battle_limit = options->live_battle_limit;
         request.live_ai = options->live_ai;
         request.lobby_prepare = options->lobby_prepare;
         request.goals_every = options->goals_every;
         request.save_loop_directory = options->save_loop_directory;
+        request.hero_choice = options->hero_choice;
         request.save_every = options->save_every; request.save_from = options->save_from;
         request.fingerprint = options->fingerprint;
         request.perception_trace = options->perception_trace;

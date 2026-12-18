@@ -122,6 +122,10 @@ namespace {
 
 } // namespace
 
+void MapMode::stop_story_music() {
+    if (state_->battle_audio) state_->battle_audio->script_audio({0, "Stop_All_Music", {}});
+}
+
 void MapMode::close_requested() {
     if (state_->space && state_->live_session) state_->space->close();
     if (state_->land_population && state_->live_session) {

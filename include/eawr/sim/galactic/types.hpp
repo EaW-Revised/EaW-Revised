@@ -1401,6 +1401,20 @@ struct GalacticSetup {
     friend bool operator==(const GalacticSetup&, const GalacticSetup&) = default;
 };
 
+// #10793: the engine's own highest tech level (the debug build's PLAYER_MAX_TECH_LEVEL).
+inline constexpr std::int64_t engine_maximum_tech_level = 5;
+
+// #10793: the highest tech level this galaxy supports: the engine's, or higher where the campaign (or the agreed custom
+// setup) gives a player more. It comes from the agreed setup, so every peer, save load and replay has the same answer.
+[[nodiscard]] inline std::int64_t supported_tech_level(const GalacticSetup& setup) noexcept {
+    std::int64_t level = engine_maximum_tech_level;
+    if (setup.player_economy) for (const auto& row : setup.player_economy->players) {
+        level = level < row.current_tech ? row.current_tech : level;
+        level = level < row.maximum_tech ? row.maximum_tech : level;
+    }
+    return level;
+}
+
 // Galactic session ticks are bounded so a replay's tick count always fits its limits: about 38
 // days of galactic time at 30 frames a second.
 inline constexpr std::uint64_t galactic_max_ticks = 100'000'000;

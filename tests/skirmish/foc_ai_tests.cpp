@@ -17,7 +17,7 @@
 //                                     a stand-in freestore fires BUZZ_DROIDS through the Lua calls (WAB-70..76)
 //   foc_ai_tests --vengeance [ticks]            the Underworld AI's Vengeance frigates against the same fleet:
 //                                     a stand-in freestore switches SELF_DESTRUCT on through the Lua calls (WSD-01..09)
-//   foc_ai_tests --underworld-stock [ticks]       the same fleets under the stock Underworld plans alone: the
+//   foc_ai_tests --underworld-stock [ticks [seed]] the same fleets under the stock Underworld plans alone: the
 //                                     plans' own Target_In_Range handler activates BUZZ_DROIDS (EX-46)
 //   foc_ai_tests --interceptor [ticks]          the Underworld AI's Interceptor IV frigates against the same fleet:
 //                                     a stand-in freestore switches FULL_SALVO on through the Lua calls (WAB-80..83)
@@ -124,7 +124,11 @@ int main(int argc, char** argv) {
         // WAB-70..76: the Underworld AI fires buzz droids from its StarVipers; the world,
         // the script commands and a headless replay of the record agree on 1/2/4/8 workers.
         const std::uint64_t ticks = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 3600;
-        auto content = load(*root, false, true);
+        // EX-46: at seed 6 a StarViper in a stock plan meets the Rebel fleet before tick 2250. The fixture's own seed had its one
+        // use only while pass 2 re-selected failed goals, which the original does not do (GS-31).
+        std::optional<std::uint64_t> battle_seed;
+        if (stock) battle_seed = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 6;
+        auto content = load(*root, false, true, {}, false, battle_seed);
         if (!content) return 1;
         // In this short M2 engagement the stock Underworld plans (move, scout, destroy-unit, area
         // sweep) reach no BUZZ_DROIDS call, so a stand-in freestore asks every StarViper squadron

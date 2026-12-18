@@ -3,6 +3,7 @@
 // layer's row-by-row update. The Godot half (drawing, the pointer) runs in the viewer
 // (tests/presentation/renderer/test_tactical_hud.py and test_battle_input.py).
 
+#include "eawr/presentation/camera/controller.hpp"
 #include "eawr/presentation/ui/minimap.hpp"
 #include "eawr/presentation/ui/faction_colour.hpp"
 #include "eawr/presentation/ui/flash_wave.hpp"
@@ -485,6 +486,152 @@ void test_skirmish_footprint_before_after() {
             }
         }
     }
+}
+
+// CAMIN-NEG-1: a mod's signed Space_Mode distance (-200..4000) takes the eye through the pivot. Neither the view nor
+// the minimap's camera outline may turn around, by zoom or by the wheel, and the eye keeps the signed distance.
+void test_signed_distance_never_flips() {
+    namespace camera = eawr::presentation::camera;
+    camera::Constants c;
+    c.distance_min = -200.0F;
+    c.distance_max = 4000.0F;
+    c.distance_default = 1000.0F;
+    c.distance_per_mouse_unit = 200.0F;
+    c.pitch_min = -90.0F;
+    c.pitch_max = 90.0F;
+    c.pitch_default = 50.0F;
+    c.pitch_when_zoomed_in = 50.0F;
+    c.pitch_zoom_begin_fraction = -1.0F;
+    c.yaw_min = -1000.0F;
+    c.yaw_max = 1000.0F;
+    c.fov_min = 55.0F;
+    c.fov_max = 55.0F;
+    c.fov_default = 55.0F;
+    c.near_clip = 1.0F;
+    c.far_clip = 200000.0F;
+    const camera::SourceTargetBounds bounds{-6100.0F, 6100.0F, -6100.0F, 6100.0F, "map", "synthetic", "rectangle"};
+    const std::array<float, 3> pivot{250.0F, 0.0F, -400.0F};
+    const float radians = 3.14159265358979323846F / 180.0F;
+
+    const auto check = [&](const camera::BoundedTacticalController& controller, const float yaw) {
+        const camera::TacticalFrame& frame = controller.frame();
+        const float distance = controller.state().distance;
+        const float pitch = controller.state().pitch_degrees * radians;
+        const std::array<float, 3> back{std::cos(pitch) * std::sin(yaw * radians), std::sin(pitch),
+            std::cos(pitch) * std::cos(yaw * radians)};
+        std::array<float, 3> forward{};
+        float length = 0.0F;
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            forward[axis] = frame.target[axis] - frame.eye[axis];
+            length += forward[axis] * forward[axis];
+            expect(near(frame.eye[axis], pivot[axis] + distance * back[axis], 0.01),
+                "the eye stands at the signed distance from the pivot");
+        }
+        length = std::sqrt(length);
+        float along = 0.0F;
+        for (std::size_t axis = 0; axis < 3; ++axis) along -= forward[axis] * back[axis];
+        expect(length > 0.0F && along / length > 0.9999F, "the view keeps the direction of its yaw and pitch");
+
+        const presentation::FixedCamera shown{.width = frame.width, .height = frame.height,
+            .vertical_fov_degrees = frame.vertical_fov_degrees, .near_plane = frame.near_plane,
+            .far_plane = frame.far_plane, .eye = frame.eye, .target = frame.target, .up = frame.up};
+        const auto ground = ui::minimap_ground_corners(shown, 0.0);
+        expect(ground.has_value(), "the outline exists at every zoom");
+        if (!ground) return;
+        // Source XY: the screen's right and the view's forward on the map plane at this yaw.
+        const double right_x = std::cos(yaw * radians), right_y = std::sin(yaw * radians);
+        const double ahead_x = -std::sin(yaw * radians), ahead_y = std::cos(yaw * radians);
+        const auto span = [&](const std::size_t from, const std::size_t to, const double x, const double y) {
+            return ((*ground)[to][0] - (*ground)[from][0]) * x + ((*ground)[to][1] - (*ground)[from][1]) * y;
+        };
+        expect(span(0, 1, right_x, right_y) > 0.0 && span(3, 2, right_x, right_y) > 0.0,
+            "the outline's left corners stay on the left");
+        expect(span(3, 0, ahead_x, ahead_y) > 0.0 && span(2, 1, ahead_x, ahead_y) > 0.0,
+            "the outline's far edge stays ahead of its near edge");
+    };
+
+    for (const float yaw : {0.0F, 37.0F}) {
+        for (const float distance : {4000.0F, 1000.0F, 200.0F, 10.0F, 2.0F, 1.0F, 0.5F, 0.0F, -0.5F, -10.0F, -200.0F}) {
+            const float zoom = (distance - c.distance_min) / (c.distance_max - c.distance_min);
+            const auto made = camera::BoundedTacticalController::create(c, bounds, pivot, zoom, yaw, 1280, 720);
+            expect(made.has_value(), "the AotR camera creates at every distance");
+            if (made) check(made.value(), yaw);
+        }
+        auto made = camera::BoundedTacticalController::create(c, bounds, pivot, 1.0F, yaw, 1280, 720);
+        expect(made.has_value(), "the AotR camera creates zoomed out");
+        if (!made) continue;
+        auto controller = made.value();
+        for (const float detents : {-1.0F, 1.0F}) {
+            for (int step = 0; step < 100; ++step) {
+                camera::TacticalStep input;
+                input.wheel_detents = step < 25 ? detents : 0.0F;
+                input.delta_seconds = 1.0F / 30.0F;
+                expect(controller.advance(input).has_value(), "the wheel step is taken");
+                check(controller, yaw);
+            }
+            expect(near(controller.state().distance, detents < 0.0F ? -200.0 : 4000.0, 0.5),
+                "the wheel reaches the authored limit");
+        }
+    }
+}
+
+// CAMIN-FOV-1: the wheel turns the field of view by Fov_Per_Mouse_Unit beside the dolly, inside Fov_Min..Fov_Max; a
+// camera that authors 0 (unmodded) keeps its angle.
+void test_wheel_turns_the_field_of_view() {
+    namespace camera = eawr::presentation::camera;
+    camera::Constants c;
+    c.distance_min = -200.0F;
+    c.distance_max = 4000.0F;
+    c.distance_default = 1000.0F;
+    c.distance_per_mouse_unit = 200.0F;
+    c.pitch_min = -90.0F;
+    c.pitch_max = 90.0F;
+    c.pitch_default = 50.0F;
+    c.pitch_zoom_begin_fraction = -1.0F;
+    c.yaw_min = -1000.0F;
+    c.yaw_max = 1000.0F;
+    c.fov_min = 25.0F;
+    c.fov_max = 75.0F;
+    c.fov_default = 55.0F;
+    c.fov_per_mouse_unit = 5.0F;
+    c.near_clip = 1.0F;
+    c.far_clip = 200000.0F;
+    const camera::SourceTargetBounds bounds{-6100.0F, 6100.0F, -6100.0F, 6100.0F, "map", "synthetic", "rectangle"};
+    const auto wheel = [](camera::BoundedTacticalController& controller, const float detents) {
+        camera::TacticalStep input;
+        input.wheel_detents = detents;
+        input.delta_seconds = 1.0F / 30.0F;
+        expect(controller.advance(input).has_value(), "the wheel step is taken");
+    };
+    const auto at = [](const camera::BoundedTacticalController& controller, const double distance, const double fov) {
+        const float angle = controller.state().fov_degrees;
+        const auto vertical = camera::vertical_fov_degrees(angle);
+        return near(controller.state().distance, distance, 0.5) && near(angle, fov, 0.001) && vertical
+            && near(controller.frame().vertical_fov_degrees, vertical.value(), 0.001);
+    };
+    auto made = camera::BoundedTacticalController::create(c, bounds, {0.0F, 0.0F, 0.0F}, 1.0F, 0.0F, 1280, 720);
+    expect(made.has_value(), "the AotR camera creates");
+    if (!made) return;
+    auto controller = made.value();
+    expect(at(controller, 4000.0, 55.0), "it starts at Fov_Default");
+    wheel(controller, -1.0F);
+    expect(at(controller, 3800.0, 50.0), "one notch in dollies 200 and narrows 5 degrees");
+    for (int notch = 0; notch < 7; ++notch) wheel(controller, -1.0F);
+    expect(at(controller, 2400.0, 25.0), "the angle stops at Fov_Min while the dolly goes on");
+    wheel(controller, 1.0F);
+    expect(at(controller, 2600.0, 30.0), "a notch out widens it again");
+    for (int notch = 0; notch < 20; ++notch) wheel(controller, 1.0F);
+    expect(at(controller, 4000.0, 75.0), "wheeling out past Distance_Max widens to Fov_Max");
+    expect(controller.set_field_of_view(10.0F).has_value() && at(controller, 4000.0, 25.0),
+        "a restored angle is clamped to the authored range");
+
+    c.fov_per_mouse_unit = 0.0F;
+    auto fixed = camera::BoundedTacticalController::create(c, bounds, {0.0F, 0.0F, 0.0F}, 1.0F, 0.0F, 1280, 720);
+    expect(fixed.has_value(), "a camera that authors no FOV step creates");
+    if (!fixed) return;
+    auto still = fixed.value();
+    wheel(still, -3.0F);
+    expect(at(still, 3400.0, 55.0), "without a FOV step the wheel only dollies");
 }
 
 void test_guide() {
@@ -1050,6 +1197,8 @@ void minimap_squadron_preparation() {
 } // namespace
 
 int main() {
+    test_signed_distance_never_flips();
+    test_wheel_turns_the_field_of_view();
     minimap_frame_types();
     minimap_ordered_membership();
     minimap_squadron_preparation();

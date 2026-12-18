@@ -21,6 +21,28 @@ struct GalacticSession::NativeActionShadow::Data {
         std::shared_ptr<const std::vector<Fleet>> orbit;
         std::shared_ptr<const std::vector<MovementContents>> contents;
     };
+    // A script's planet owner change as later creations of its batch see the planet: the site the ordered commit
+    // (story_planet_faction, WST-42) leaves behind.
+    static void give_location(Location& location, const PlayerId next) {
+        const auto previous = location.planet.owner;
+        if (previous == next) return;
+        location.planet.owner = next;
+        auto& presence = location.presence;
+        presence.ground_base = {}; presence.starbase = {}; presence.production_owner = {};
+        presence.special_control.clear(); presence.transition_modifiers.clear();
+        presence.built_structures.clear(); presence.ground_layout.clear();
+        std::erase_if(presence.landed, [&](const auto& force) { return force.owner == previous; });
+        auto& production = location.production;
+        production.target_owner = next; production.starbase_owner = 0; production.starbase_type = 0;
+        production.ground_level = 0; production.space_level = 0;
+        production.landed_transports = static_cast<std::int64_t>(presence.landed.size());
+        std::erase_if(production.objects, [](const auto& object) { return object.kind == ProductionKind::structure; });
+        auto orbit = std::make_shared<std::vector<Fleet>>(*location.orbit);
+        std::erase_if(*orbit, [&](const auto& fleet) { return fleet.owner == previous; });
+        location.orbit = std::move(orbit);
+    }
+    std::map<PlanetId, PlayerId> script_owners;
+    std::set<std::pair<PlanetId, PlayerId>> script_departed; // previous owners whose forces this batch has sent away
     using Force = NativeActionShadow::Force;
     using FleetRequest = NativeActionShadow::FleetRequest;
     using ControlRequest = NativeActionShadow::ControlRequest;
@@ -36,12 +58,12 @@ struct GalacticSession::NativeActionShadow::Data {
     // Private script-batch tombstones. They are not actor-change notifications.
     std::set<EntityId> script_removed;
     struct ScriptStep {
-        enum class Kind { force, cash, journal, despawn, launch, fleet } kind{};
+        enum class Kind { force, cash, journal, despawn, launch, fleet, owner } kind{};
         std::size_t force{};
         PlayerId player{};
         math::Fixed actual{};
         NativeEffectKind effect{};
-        std::vector<std::uint8_t> payload;
+        std::vector<std::uint8_t> payload, departure;
         EntityId actor{};
         FleetId target{};
         NativeFleetReceipt receipt;

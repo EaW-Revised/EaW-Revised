@@ -281,6 +281,7 @@ private:
         std::array<space::Vec3d, 3> beam_origins{};
         std::array<std::optional<std::uint32_t>, 3> beam_bones{};
         std::string leech_effect;
+        std::string laser_owner_particle;  // WSPL-14: attached anew on every frame of the beam
         // WLD-12: LASER_DEFENSE's beam: texture, width, colour, how many logical frames it stays, and the
         // model-space bind points of its Bone_Names (the beam starts at the one nearest the shot).
         struct DefenceLook final {
@@ -418,6 +419,7 @@ private:
     std::array<HeroBeamLook, 2> hero_beams_;
     std::map<sim::tactical::TypeId, HeroBeamLook> leech_beams_;
     std::map<sim::EntityId, particles::EffectHandle> leech_effects_;
+    std::map<sim::EntityId, std::uint64_t> laser_particle_ticks_; // the last tick a beam attached its particle (WSPL-14)
     // #6554 (WSPL-06, WSPL-09): the point a SUPER_LASER beam keeps for use after its target is gone, twice the
     // owner-to-target offset from the owner. The sim keeps none (a presentation point), so the viewer computes it while
     // the target lives and draws a continuing beam to it. A session restored mid-continuation has none, and that beam
@@ -427,6 +429,7 @@ private:
     std::set<std::uint64_t> laser_continuation_ticks_; // the distinct sim ticks a continuing beam was drawn on
     std::uint64_t laser_beams_before_fire_{};   // SUPER_LASER beams drawn while aiming or playing the clip: stays zero (WSPL-04)
     std::uint64_t leech_beams_drawn_{};
+    std::uint64_t laser_beam_tiles_{}, laser_particles_{};
     std::array<std::string, 4> move_particles_; // move, double click, attack move, guard
     float move_scale_{1.0F};
     std::map<sim::EntityId, particles::EffectHandle> energy_owner_effects_;

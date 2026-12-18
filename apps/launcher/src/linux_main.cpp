@@ -47,6 +47,8 @@ fs::path own_directory() {
 const char* const kUsage =
     "eawr [options]\n\n"
     "  --game-root <folder>    use this Forces of Corruption folder (the one holding GameData and corruption)\n"
+    "  --game-data <which>     the game files to use: installed, shared (play with disc and GOG players) or steam-patch\n"
+    "  --steam-patches <path>  the folder of your Steam game, when EAWR does not find it for steam-patch (remembered)\n"
     "  --choose-game           ask which installation to use even if one is saved\n"
     "  --godot <exe>           use this Godot 4.7.2 runtime instead of the bundled one\n"
     "  --project <folder>      use this game project folder instead of the bundled one\n"

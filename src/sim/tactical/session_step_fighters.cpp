@@ -905,6 +905,26 @@ core::Result<void> session_detail::Tick::hangars() {
         respawns.erase(respawns.begin());
     }
 
+    // WSL-38: what the player's held upgrades add to a replacement, in completion order. Read-only in the phase below.
+    const auto append_garrison_upgrades = [&](const PlayerId player, std::vector<TypeId>& pending) {
+        for (const auto& account : staging_->ledgers.value()) {
+            if (account.player != player) continue;
+            for (const auto& held : account.completed) {
+                const auto* upgrade = impl_->economy.upgrade(held.type);
+                if (upgrade == nullptr) continue;
+                for (const auto& addition : upgrade->garrison) {
+                    // The holder gets the list once per ally (itself included), and allies get nothing.
+                    const auto copies = !addition.all_allies ? 1 : std::count_if(impl_->snapshot_players.begin(),
+                        impl_->snapshot_players.end(), [&](const auto& other) {
+                            return !other.neutral && impl_->allied(player, other.player_id);
+                        });
+                    for (std::ptrdiff_t copy = 0; copy < copies; ++copy)
+                        pending.insert(pending.end(), addition.units.begin(), addition.units.end());
+                }
+            }
+        }
+    };
+
     // FL-14: player timers mature after object/hangar service. A queue made
     // ready this frame is available only to a subsequent due hangar pass.
     if (!garrisons.empty()) {
@@ -915,6 +935,7 @@ core::Result<void> session_detail::Tick::hangars() {
                     auto& state = garrisons[index];
                     if (state.due_frame && *state.due_frame <= frame) {
                         state.pending = state.setup.templates;
+                        append_garrison_upgrades(state.setup.player, state.pending);
                         state.due_frame.reset();
                     }
                 }

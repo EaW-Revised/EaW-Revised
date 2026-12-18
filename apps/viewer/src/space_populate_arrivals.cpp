@@ -1949,12 +1949,13 @@ GodotRenderer::ProxyResult SpacePopulation::append_model_proxies(GodotRenderer& 
     if (ships.empty()) return {};
     if (!composed_ || !scene_ || recipe_ship >= live_decisions_.size() || !live_decisions_[recipe_ship]
         || !(options_.placed_ships[recipe_ship].projectile_slot || options_.placed_ships[recipe_ship].launch_slot
-            || options_.placed_ships[recipe_ship].death_clone))
+            || options_.placed_ships[recipe_ship].death_clone || options_.placed_ships[recipe_ship].breakoff))
         return {Outcome::invalid_recipe, 0, "model_recipe_unavailable"};
     for (const auto& ship : ships) {
         const auto& recipe = options_.placed_ships[recipe_ship];
         if (ship.object_id != recipe.object_id || ship.projectile_slot != recipe.projectile_slot
-            || ship.launch_slot != recipe.launch_slot || ship.death_clone != recipe.death_clone)
+            || ship.launch_slot != recipe.launch_slot || ship.death_clone != recipe.death_clone
+            || ship.breakoff != recipe.breakoff)
             return {Outcome::invalid_recipe, 0, "model_recipe_mismatch"};
     }
     const auto first_ship = options_.placed_ships.size();

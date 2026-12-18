@@ -30,7 +30,7 @@ struct GalacticAiRuntimeSetup {
     script::foc::ai::GalacticPerceptionSetup perception;
     std::shared_ptr<const script::foc::ai::GalacticSelectionContent> content;
     script::foc::ai::galactic_goals::PlanCatalog plans;
-    std::map<std::string, std::string> modules;
+    script::ScriptModules modules;
     // WST-53: the sub-plot scripts of this campaign's plots (null when the plots name none); part of the content identity.
     std::shared_ptr<const GalacticStoryScripts> story_scripts;
     std::shared_ptr<const GalacticObjectScripts> object_scripts;

@@ -18,7 +18,45 @@ except ImportError:
 @unittest.skipUnless(support.RUNTIME and support.GAME_ROOT, "requires GPU viewer and installed FoC")
 class GalacticFleetDragRuntime(unittest.TestCase):
     def capture(self, fixture="fleet-drag", focused=True):
-        return fleets.GalacticFleetRuntime.capture(self, fixture, focused)
+        """The start layout, read in the same 1280x720 SubViewport the drag drivers push their events into.
+
+        A plain capture follows the OS window, which a host's screen can shrink below --resolution (1028x720 on a
+        1024-wide desktop). The centred HUD then sits elsewhere, and points read from it miss their controls.
+        """
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-fleet-layout-"))
+        report, driver = directory / "report.json", directory / "driver.gd"
+        driver.write_text('''extends SceneTree
+var frame = 0
+var elapsed = 0.0
+func _initialize():
+    var viewport = SubViewport.new()
+    viewport.size = Vector2i(1280, 720)
+    viewport.handle_input_locally = true
+    viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+    root.add_child(viewport)
+    viewport.add_child(load(ProjectSettings.get_setting("application/run/main_scene")).instantiate())
+    current_scene = viewport
+func _process(delta):
+    elapsed += delta
+    if elapsed < 1.5: return false
+    frame += 1
+    if frame == 28:
+        current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+        quit()
+    return false
+''', encoding="utf-8")
+        extra = ["--eawr-galactic-focus", "101", "--eawr-galactic-flight-ms", "750"] if focused else []
+        result = subprocess.run([os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720",
+            "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(driver), "--",
+            "--eawr-galactic", "synthetic", "--eawr-galactic-hud-fixture", fixture,
+            "--eawr-galactic-paused", "yes", "--eawr-game-root", support.GAME_ROOT,
+            "--eawr-report", str(report), *extra],
+            cwd=support.ROOT, capture_output=True, text=True, timeout=300, check=False)
+        (directory / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual((data["camera"]["width"], data["camera"]["height"]), (1280, 720))
+        return data, None
 
     @unittest.skipUnless(os.environ.get("EAWR_REMAKE_MOD_ROOT"), "requires the Remake workshop item")
     def test_override_only_start_preloads_default_departure_model(self):
@@ -213,7 +251,8 @@ func _process(delta):
         return [camera["width"] / 2 + dot(offset, right) * scale, camera["height"] / 2 - dot(offset, up) * scale]
 
     def native_drag(self, action, fixture=None, ctrl=False, save_order=False, paused=False):
-        focused = action not in {"world", "radar", "hidden-radar", "world-slot", "enemy-world"}
+        focused = action not in {"world", "radar", "second-radar", "hidden-radar", "world-slot", "enemy-world",
+                                 "map-empty-world"}
         if fixture is None:
             fixture = "fleet-drag-slot" if action in {"first-fleet-radar", "second-fleet-radar"} else "fleet-drag"
         initial, _ = self.capture(fixture, focused=focused)
@@ -252,7 +291,8 @@ func _process(delta):
         if action == "empty-world":
             target = [1260, 20]
         if not focused:
-            badge = next(row for row in initial["fleet_hud"]["presence"] if row["owner"] == 1 and row["fleet"] == 601)
+            badge = next(row for row in initial["fleet_hud"]["presence"] if row["owner"] == 1
+                         and row["fleet"] == (602 if action == "second-radar" else 601))
             # Alpha's overview icon starts offscreen. Native previous/next
             # navigation centres Alpha; the driver then drags the live icon
             # from its drawn rect (checked on-screen below).
@@ -270,6 +310,8 @@ func _process(delta):
                 x, y, w, h = radar["rect"]
                 px, py, _ = planet["position"]
                 target = [x + w / 2 + px / 380 * w / 2, y + h / 2 - py / 460 * h / 2]
+            if action == "map-empty-world":
+                target = [1260, 20]
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-fleet-drag-"))
         report, capture, band, driver, probe, slots, route = [directory / name for name in
             ["report.json", "capture.png", "band.png", "driver.gd", "badge.json", "slots.json", "route.json"]]
@@ -677,6 +719,8 @@ var viewport: SubViewport
 var start = Vector2.ZERO
 var target = Vector2.ZERO
 var samples = []
+var awaited_member = -1
+var deadline = 0.0
 func _initialize():
     viewport = SubViewport.new()
     viewport.size = Vector2i(1280, 720)
@@ -699,6 +743,10 @@ func pointer(point, down, motion):
     event.position = point
     event.global_position = point
     viewport.push_input(event, true)
+func wait_for_member(member):
+    # A drop is an order: the slot changes when the session thread has run it, not after a number of rendered frames.
+    awaited_member = member
+    deadline = elapsed + 60.0
 func sample(phase):
     var slot = current_scene.find_child("q1_0000", true, false)
     samples.append({"phase": phase, "visible": slot.is_visible_in_tree(),
@@ -707,6 +755,10 @@ func sample(phase):
 func _process(delta):
     elapsed += delta
     if elapsed < 1.5: return false
+    if awaited_member >= 0:
+        var member = current_scene.find_child("q1_0000", true, false).get_meta("pathfinder_member", -1)
+        if member != awaited_member and elapsed < deadline: return false
+        awaited_member = -1
     frame += 1
     if frame == 25:
         sample("empty")
@@ -716,7 +768,9 @@ func _process(delta):
     if frame == 30: pointer(start, true, false)
     if frame == 32: pointer(start + Vector2(24, 0), true, true)
     if frame == 34: pointer(target, true, true)
-    if frame == 36: pointer(target, false, false)
+    if frame == 36:
+        pointer(target, false, false)
+        wait_for_member(7001)
     if frame == 65:
         sample("filled")
         start = target
@@ -725,7 +779,9 @@ func _process(delta):
     if frame == 70: pointer(start, true, false)
     if frame == 72: pointer(start + Vector2(24, 0), true, true)
     if frame == 74: pointer(target, true, true)
-    if frame == 76: pointer(target, false, false)
+    if frame == 76:
+        pointer(target, false, false)
+        wait_for_member(0)
     if frame == 110:
         sample("clear")
         var file = FileAccess.open(%s, FileAccess.WRITE)
@@ -765,31 +821,35 @@ func _process(delta):
                        if row["name"].startswith("q1_") and row["visible"] and row.get("group") == big)
         self.assertEqual(current["rect"], original["rect"])
 
-    def test_visible_member_radar_drop_moves_the_whole_fleet(self):
-        data = self.native_drag("member-radar")
-        drag = data["fleet_hud"]["drag"]
-        self.assertEqual((drag["orders"], drag["last_kind"], drag["last_source"], drag["last_destination"]), (1, 0, 601, 102))
-        moved = next(row for row in data["fleets"] if row["fleet"] == 601)
-        self.assertTrue((moved["transit"] and moved["destination"] == 102) or moved["planet"] == 102)
-
-    def test_merged_slot_group_drag_moves_the_whole_card(self):
-        # WGEP-40/#2917: slot 0 shows fleets 601 and 605 together; the third
-        # button is 605's own group, the first is 601's. #3072: dragging any of
-        # them takes the whole card: the other fleet merges into the dragged
-        # one first, then that one stack moves.
-        for action, fleet, other in [("second-fleet-radar", 605, 601), ("first-fleet-radar", 601, 605)]:
-            with self.subTest(action=action):
-                data = self.native_drag(action)
+    def test_unit_cell_released_off_the_planet_orders_nothing(self):
+        """GHUD-S103: one cell of a fleet with several ships, its Ctrl type-stack and a merged card's cell."""
+        for action, ctrl in [("member-radar", False), ("member-radar", True), ("second-member-radar", False),
+                             ("second-fleet-radar", False)]:
+            with self.subTest(action=action, ctrl=ctrl):
+                data = self.native_drag(action, ctrl=ctrl)
                 drag = data["fleet_hud"]["drag"]
-                self.assertEqual((drag["orders"], drag["last_kind"], drag["last_source"], drag["last_destination"]),
-                                 (1, 0, fleet, 102))
-                self.assertEqual(data["live_session"]["submitted_orders"], 2, "one merge, then one move")
-                moved = next(row for row in data["fleets"] if row["fleet"] == fleet)
-                self.assertTrue((moved["transit"] and moved["destination"] == 102) or moved["planet"] == 102)
-                self.assertFalse(any(row["fleet"] == other for row in data["fleets"]), "merged fleet is gone")
-                slot0 = [card for card in data["fleet_hud"]["cards"] if card["local"] and card["slot"] == 0
-                         and card["planet"] == 101]
-                self.assertEqual(slot0, [], "nothing of the card stays behind")
+                self.assertGreaterEqual(drag["begins"], 1, "the cell was lifted")
+                self.assertEqual(drag["orders"], 0)
+                self.assertEqual(data["live_session"]["submitted_orders"], 0)
+                self.assertEqual(sum(card["count"] for card in data["fleet_hud"]["cards"] if card["local"]), 4
+                                 if action != "second-fleet-radar" else
+                                 sum(card["count"] for card in self.capture("fleet-drag-slot")[0]["fleet_hud"]["cards"]
+                                     if card["local"]))
+                self.assertFalse(any(row["transit"] for row in data["fleets"] if row["fleet"] in {601, 602, 605}))
+                held = data["held_route_samples"][-1]
+                self.assertEqual((held["path"], held["segments"]), ([], 0), "a held cell draws no hyperspace band")
+
+    def test_merged_slot_stack_drag_moves_every_fleet_of_the_slot(self):
+        # WGEP-40/#2917: slot 0 shows fleets 601 and 605 together. #3072: dragging the slot's map icon
+        # takes the whole stack: the other fleet merges into the dragged one first, then it moves.
+        data = self.native_drag("radar", fixture="fleet-drag-slot")
+        drag = data["fleet_hud"]["drag"]
+        self.assertEqual((drag["orders"], drag["last_kind"], drag["last_destination"]), (1, 0, 102))
+        self.assertEqual(data["live_session"]["submitted_orders"], 2, "one merge, then one move")
+        fleets = [row for row in data["fleets"] if row["fleet"] in {601, 605}]
+        self.assertEqual(len(fleets), 1, "the merged fleet is gone")
+        self.assertEqual(fleets[0]["fleet"], drag["last_source"])
+        self.assertTrue((fleets[0]["transit"] and fleets[0]["destination"] == 102) or fleets[0]["planet"] == 102)
 
     def test_world_drag_shows_empty_slots_and_drops_into_one(self):
         # #3072: hovering a planet during a drag shows its empty local stack
@@ -842,7 +902,7 @@ func _process(delta):
     def test_route_preview_hops_equal_the_released_simulation_path(self):
         # GHUD-S80: a bent two-hop route proves this is the movement search,
         # rather than a straight pointer/source-to-destination decoration.
-        for action in ["world", "member-radar"]:
+        for action in ["world", "radar"]:
             with self.subTest(action=action):
                 data = self.native_drag(action, fixture="fleet-route-hops")
                 before, held = data["held_route_samples"]
@@ -854,7 +914,7 @@ func _process(delta):
                 self.assertEqual(data["fleet_hud"]["drag"]["route_preview"]["segments"], 0)
 
     def test_route_preview_clears_for_a_blocked_intermediate_system(self):
-        data = self.native_drag("member-radar", fixture="fleet-route-blocked")
+        data = self.native_drag("radar", fixture="fleet-route-blocked")
         before, held = data["held_route_samples"]
         self.assertEqual(held["path"], [])
         self.assertEqual(held["segments"], 0)
@@ -862,13 +922,15 @@ func _process(delta):
         self.assertEqual(data["fleet_hud"]["drag"]["orders"], 0)
 
     def test_route_preview_unknown_and_empty_destinations_have_no_planet_path(self):
-        for action in ["hidden-radar", "empty-world"]:
+        # GHUD-S103: a held unit cell ("empty-world") draws no band; a whole stack held over empty space
+        # ("map-empty-world", dragged by its map icon) draws the straight pointer guide.
+        for action in ["hidden-radar", "empty-world", "map-empty-world"]:
             with self.subTest(action=action):
                 data = self.native_drag(action)
                 held = data["held_route_samples"][-1]
                 self.assertEqual(held["path"], [])
-                self.assertEqual(held["segments"], 1 if action == "empty-world" else 0)
-                self.assertEqual(held["pointer_guide"], action == "empty-world")
+                self.assertEqual(held["segments"], 1 if action == "map-empty-world" else 0)
+                self.assertEqual(held["pointer_guide"], action == "map-empty-world")
                 self.assertEqual(data["fleet_hud"]["drag"]["orders"], 0)
 
 

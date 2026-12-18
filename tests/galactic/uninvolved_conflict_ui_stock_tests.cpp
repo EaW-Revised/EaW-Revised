@@ -161,6 +161,8 @@ int run(std::uint64_t frames) {
 }
 }
 int case_galactic_uninvolved_conflict_ui_tests(int argc, char** argv) {
-    try { return run(argc > 1 ? std::stoull(argv[1]) : 12500); }
+    // The window ends just past the original's first AI-vs-AI capture, 862 game s on stock Equal Footing (WGA-496), which
+    // implies an AI-vs-AI conflict by then; 27000 frames are 900 game s.
+    try { return run(argc > 1 ? std::stoull(argv[1]) : 27000); }
     catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
 }

@@ -252,6 +252,18 @@ std::vector<std::string> movie_chain(World world, const std::size_t workers) {
     return trail;
 }
 
+// WST-49: story pauses nest, and an unpause never takes a pending conflict's own level.
+void pause_levels(const World& world) {
+    auto galaxy = take(gc::GalacticSession::create(world.setup));
+    const auto depth = [&] { return galaxy.clock().pause_depth; };
+    expect(take(galaxy.story_set_pause(true, false)) && take(galaxy.story_set_pause(true, false)) && depth() == 2,
+        "two story pauses nest");
+    expect(take(galaxy.story_set_pause(false, false)) && depth() == 1, "one unpause leaves the outer pause");
+    expect(!take(galaxy.story_set_pause(false, true)) && depth() == 1, "a pending battle's level is not the story's to take");
+    expect(take(galaxy.story_set_pause(false, false)) && depth() == 0 && !take(galaxy.story_set_pause(false, false)),
+        "with no level left an unpause does nothing");
+}
+
 void run(const std::filesystem::path& root) {
     const World world(root / "paying");
     std::vector<std::string> reference;
@@ -260,6 +272,7 @@ void run(const std::filesystem::path& root) {
         if (reference.empty()) reference = trail;
         else expect(trail == reference, "every step's digest is equal on " + std::to_string(workers) + " workers");
     }
+    pause_levels(world);
     live_paused_story(world);
     pause_press_after_skipped_redraws(world);
     std::vector<std::string> movies;

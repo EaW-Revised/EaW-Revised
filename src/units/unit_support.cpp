@@ -8,12 +8,14 @@
 #include "eawr/scene/scene.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cassert>
 #include <cstddef>
 #include <functional>
 #include <iterator>
 #include <system_error>
+#include <tuple>
 #include <unordered_map>
 
 namespace eawr::units {
@@ -719,8 +721,24 @@ std::optional<CollisionBounds> collision_bounds(
     return result;
 }
 
+bool rounded_model(const assets::Source& source) {
+    const auto name = std::string_view(source.logical_path).substr(source.logical_path.find_last_of('/') + 1);
+    return source.origin == vfs::AssetOrigin::archive && (source.layer_id == "base" || source.layer_id == "expansion")
+        && (iequals(name, "nv_jedicruiser.alo") || iequals(name, "rv_gargantuan.alo"));
+}
+
+core::Result<Fixed> bone_value(const assets::Bone& bone, const std::size_t row, const std::size_t column, const bool rounded) {
+    auto value = scene::fixed_from_binary32(bone.relative_transform[row * 4 + column]);
+    if (!value || !rounded) return value;
+    const std::int64_t step = Fixed::scale / (column == 3 ? 512 : 8192);
+    const auto raw = value.value().raw();
+    const auto steps = ((raw < 0 ? -raw : raw) + step / 2) / step * step;
+    return core::Result<Fixed>::success(Fixed::from_raw(raw < 0 ? -steps : steps));
+}
+
 void append_collision_meshes(const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames,
     const sim::math::Mat3x4& base, const std::uint32_t hardpoint, std::vector<CollisionMesh>& out) {
+    const bool rounded = rounded_model(model.source);
     for (const auto& mesh : model.meshes) {
         if (!mesh.collidable) continue;
         CollisionMesh entry;
@@ -788,8 +806,12 @@ void append_collision_meshes(const assets::Model& model, const std::vector<sim::
                 if (a >= placed.size() || b >= placed.size() || c >= placed.size()) continue;
                 IndexedCollisionTriangles::Indices corners{};
                 std::size_t corner = 0;
-                for (const auto source_index : {a, b, c}) {
-                    const auto& point = placed[source_index];
+                std::array<Vec3, 3> points{placed[a], placed[b], placed[c]};
+                // GDR-30: the hit test takes both faces of a triangle, so the order of its corners has no effect on play.
+                if (rounded) std::sort(points.begin(), points.end(), [](const Vec3& left, const Vec3& right) {
+                    return std::tuple(left.x.raw(), left.y.raw(), left.z.raw()) < std::tuple(right.x.raw(), right.y.raw(), right.z.raw());
+                });
+                for (const auto& point : points) {
                     const std::array key{point.x.raw(), point.y.raw(), point.z.raw()};
                     const auto [at, inserted] = vertex_index.try_emplace(key, static_cast<std::uint32_t>(vertices.size()));
                     if (inserted) vertices.push_back(point);
@@ -818,6 +840,7 @@ std::optional<std::vector<std::vector<Vec3>>> clip_pose_points(const assets::Mod
     const std::vector<std::uint32_t>& wanted) {
     using sim::math::Mat3x4;
     const std::size_t count = model.bones.size();
+    const bool rounded = rounded_model(model.source);
     if (!assets::clip_fits_skeleton(model, clip)) return std::nullopt;
     std::vector<const assets::AnimationTrack*> track_of_bone(count, nullptr);
     for (std::size_t index = 1; index < count; ++index) track_of_bone[index] = &clip.tracks[index - 1U];
@@ -862,7 +885,7 @@ std::optional<std::vector<std::vector<Vec3>>> clip_pose_points(const assets::Mod
             } else {
                 for (std::size_t row = 0; row < 3; ++row) {
                     for (std::size_t column = 0; column < 4; ++column) {
-                        const auto value = scene::fixed_from_binary32(bone.relative_transform[row * 4 + column]);
+                        const auto value = bone_value(bone, row, column, rounded);
                         if (!value) { failed = true; return nullptr; }
                         local.rows[row][column] = value.value();
                     }
@@ -1258,6 +1281,7 @@ core::Result<std::vector<sim::math::Mat3x4>> bind_frames(const assets::Model& mo
         return diagnostic;
     };
     const std::size_t count = model.bones.size();
+    const bool rounded = detail::rounded_model(model.source);
     std::vector<std::optional<sim::math::Mat3x4>> frames(count);
     std::vector<bool> visiting(count, false);
     std::function<std::optional<core::Diagnostic>(std::size_t)> build = [&](const std::size_t index)
@@ -1269,7 +1293,7 @@ core::Result<std::vector<sim::math::Mat3x4>> bind_frames(const assets::Model& mo
         sim::math::Mat3x4 local;
         for (std::size_t row = 0; row < 3; ++row) {
             for (std::size_t column = 0; column < 4; ++column) {
-                auto value = scene::fixed_from_binary32(bone.relative_transform[row * 4 + column]);
+                auto value = detail::bone_value(bone, row, column, rounded);
                 if (!value) return failure("bone " + bone.name + " transform is not representable in Q24");
                 local.rows[row][column] = value.value();
             }

@@ -40,6 +40,16 @@
   4.0 command-bar XML (Scale 0.125 on `b_filters0..3`), viewer reports of the drawn and hit
   rectangles at 1920x1080 (stock hit/art 1.00, Remake filters 0.45 before the change), the
   synthetic contracts in `galactic_planet_hud_contracts`.
+  Inside the hit rectangle the pointer takes only the shell mesh's triangles, moved with it
+  (legacy EAWR-10766). The help button's mesh (`b_droid_help`, stock and Remake 4.0) is L-shaped:
+  the button and the area above it under the droid. Its bounding rectangle also covers most of
+  the story-arc button beside it, which answered only on its right third. No other button mesh
+  of the galactic shell differs from its rectangle. The help button draws the same hover,
+  pressed and disabled layers as every other command button. Evidence: the shell models'
+  vertices (X); the original picks by a ray against the mesh (debug build, `ui-layer.md` 1.3).
+  Retail capture (stock galactic map, 1280x720, highest preset): the help button lights on hover
+  over the button and over the mesh's upper area under the droid, with the same tooltip at both;
+  a click in the upper area opens the droid log; the story-arc button lights by itself.
 
 - **HCB-67:** The galactic command bar also builds mod-authored filter buttons: a
   `Button` component in a `Filter_*` group other than `Filter_Tab_*`. The control is placed
@@ -87,7 +97,8 @@
   so a direct story event raised inside it is not excluded. **Loop safety:** because a forced press raises no click,
   forced presses cannot feed each other; the session still executes at most `max_gui_clicks_per_tick` (8) `GuiClick`
   commands per seat per tick (a safety cap for human bursts and for a rule switched to raise) and reports the rest as a
-  diagnostic, and the HUD hands at most the same number of forced presses to a drain. Nothing aborts the match.
+  diagnostic. Forced presses are not under that cap: every one runs, as the original runs every reward, up to a runaway
+  bound of 4096 a drain. Nothing aborts the match.
   **Forced press of the play/pause control (legacy EAWR-7826):** the session applies it itself at the agreed tick on every peer (paused to resume, running to pause, the same nested-counter rule as a human press) and hands the HUD no press for it. A mod's filter script presses that control twice (a brief unpause so its scripts run, then the re-pause); no seat command carries it, so the seats' human pause debounce neither meets nor restarts on it, and no client can send an exemption.
   **Deviations (named):** (1) a click reaches only the plots of the seat that made it, where retail's
   story click dispatches without a player and so reaches every sub-plot (a named departure from WST-14, kept for
@@ -140,7 +151,7 @@
   owner format 7 and later), stay outside the state digest like the holocron goals, are applied in a native replay too, and a loaded
   game republishes the restored list to the HUD. **Screen text:** `SCREEN_TEXT` (1 text id; 2 seconds, default 5, -1 until
   removed; 4 any text removes the line with that id instead of showing it; 5 teletype, 6 colour, 7 style word) is a
-  local request: the HUD keeps at most 16 lines, resolves the id through the text database and shows a missing id as
+  local request: every seat's HUD gets it whoever owns the plot (WST-135), keeps at most 128 lines, resolves the id through the text database and shows a missing id as
   itself. **Unverified (debug build not read, WST-U10):** the objective counter's start value (1 is used), the display
   text frozen at add time (the HUD resolves the id when it draws, so a language change shows at once), whether a removal
   with several lines of one id removes the first (used) or all, the variable fill of parameter 3, and the look of the
@@ -241,7 +252,9 @@
   capture dim: a steady state, not a flash; the tactical time panel flashes instead, TM-08). **Banner:** while paused a
   yellow-framed panel at the top centre of the screen reads the text-database entry `TEXT_GAME_PAUSED` ("Game Paused") in the
   pending-message red, with a button under it reading `TEXT_BUTTON_RESUME_GAME`; pressing that button plays again, and the
-  banner goes. It is drawn like the tactical pause banner (TM-09: the same pause shell, component fonts and colour); neither has a
+  banner goes. While a battle prompt is up (side choice, fight choice, waiting for the sides, auto-resolve progress, summary)
+  the banner and its button are hidden, also over the player's own pause; they return when the prompt closes and the galaxy is
+  still paused (owner 2026-12-17) (legacy EAWR-10797). It is drawn like the tactical pause banner (TM-09: the same pause shell, component fonts and colour); neither has a
   Quit Game button under it (TP-07). It is a presentation of the host's paused
   flag: nothing is saved, hashed or replayed, and Resume Game is admitted exactly as the clock button is (where the button is disabled, e.g. a
   closed clock, it takes no press and is drawn grey: a project choice, the original's look there is unverified) and asks for the same pause change (multiplayer

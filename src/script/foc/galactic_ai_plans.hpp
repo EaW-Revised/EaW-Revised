@@ -58,7 +58,7 @@ struct PlanCatalog {
 // it out avoids registering unrelated-mode plans. The caller retains the frozen module inventory for require() helpers.
 using PlanAdmission = std::function<bool(const PlanDefinitionData&)>;
 [[nodiscard]] core::Result<PlanCatalog> load_plan_catalog(const AiSetup&,
-    const std::map<std::string, std::string>& modules, const PlanAdmission& admits = {});
+    const ScriptModules& modules, const PlanAdmission& admits = {});
 
 // Allocation-only registration view of the loaded stock definitions. Raw team
 // declarations still need the composed selector; no selected forces or valid

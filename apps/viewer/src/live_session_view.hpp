@@ -1179,6 +1179,7 @@ private:
     std::map<std::pair<sim::tactical::PlayerId, sim::tactical::TypeId>, std::set<sim::EntityId>> slotless_hits_;
     // #8799: godot.log bookkeeping for units without a drawn slot.
     UndrawnLiveLog undrawn_log_;
+    void bind_debris(sim::EntityId entity, std::size_t ship);
     void note_slotless(sim::EntityId entity, sim::tactical::TypeId type, sim::tactical::PlayerId owner);
     void note_growth_failed(const std::string& type_name, sim::EntityId entity);
     void note_undrawn(const std::string& type_name, UndrawnRow row, sim::EntityId entity, const std::string& detail);
@@ -1521,6 +1522,8 @@ private:
     void plan_hangar_warm_for(const units::UnitType& type, sim::tactical::PlayerId owner, std::uint32_t tech);
     [[nodiscard]] std::optional<std::size_t> hangar_recipe_slot(sim::tactical::PlayerId owner, const std::string& craft) const;
     [[nodiscard]] bool append_recipe_copy(BattleScene& population, GodotRenderer& renderer, std::size_t recipe_index);
+    void adopt_composed_slots(std::span<const BattleScene::PlacedUnit> composed);
+    [[nodiscard]] bool takes_projectile_slot(std::size_t ship) const;
     // `selected` is the arrival plan the source chose; the slots below only add to it.
     void prepare_launch_slots(const vfs::Vfs& filesystem, const data::Catalog& catalog,
                               std::optional<battle::ArrivalPlan> selected);

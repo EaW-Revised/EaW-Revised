@@ -65,11 +65,12 @@ enum class GroundHeight : std::uint8_t {
         return core::Result<void>::success();
     }
     const auto& frame = controller.tactical_frame();
-    const auto under_target = ground.at(frame.target[0], -frame.target[2]);
+    const auto& pivot = controller.pivot();
+    const auto under_target = ground.at(pivot[0], -pivot[2]);
     if (!under_target) return core::Result<void>::failure(invalid("terrain ground has no height at the target"));
-    float height = mode == GroundHeight::keep ? frame.target[1] : *under_target;
+    float height = mode == GroundHeight::keep ? pivot[1] : *under_target;
     if (mode == GroundHeight::ease) {
-        const float current = frame.target[1];
+        const float current = pivot[1];
         auto eased = presentation::camera::smooth_toward(current, *under_target,
             *under_target > current ? constants.location_height_up_smooth_time
                                     : constants.location_height_down_smooth_time, seconds);
@@ -476,7 +477,6 @@ core::Result<presentation::camera::LoadedConstants> resolve_map_constants(
 std::string_view map_override_inert_reason(const std::string_view tag, const bool use_splines) {
     if (tag == "Distance_Default") return "the map config's initial zoom sets the starting distance";
     if (tag == "Yaw_Default") return "the map config's initial yaw_degrees sets the starting and reset yaw";
-    if (tag == "Fov_Per_Mouse_Unit") return "no map camera action changes the field of view";
     if (use_splines && (tag == "Pitch_Min" || tag == "Pitch_Max" || tag == "Pitch_Default"
             || tag == "Pitch_Per_Zoom_Unit" || tag == "Pitch_When_Zoomed_In"
             || tag == "Pitch_Zoom_Begin_Fraction")) {
@@ -649,6 +649,9 @@ core::Result<void> MapCameraBridge::activate(
         {config.target_x, config.target_height, -config.target_y},
         config.zoom, config.yaw_degrees, width, height);
     if (!created) return core::Result<void>::failure(created.error());
+    if (config.field_of_view > 0.0F) {
+        if (auto turned = created.value().set_field_of_view(config.field_of_view); !turned) return turned;
+    }
     if (auto grounded = follow_ground(created.value(), constants, ground_, 0.0F, GroundHeight::snap); !grounded) {
         return grounded;
     }
@@ -825,7 +828,7 @@ core::Result<void> MapCameraBridge::step(const float seconds) {
         .translate_y = consumed.translate_y,
         .resets = consumed.reset_requests,
         .view_resets = consumed.view_reset_requests,
-        .target_before = controller_->frame().target,
+        .target_before = controller_->pivot(),
         .target_after = {},
         .zoom_before = controller_->state().zoom,
         .zoom_after = {},
@@ -841,7 +844,7 @@ core::Result<void> MapCameraBridge::step(const float seconds) {
             && consumed.rotate_units == 0.0F && consumed.orbit_pitch_units == 0.0F
             && consumed.translate_x == 0.0F && consumed.translate_y == 0.0F
             && consumed.reset_requests == 0U && consumed.view_reset_requests == 0U) return;
-        entry.target_after = controller_->frame().target;
+        entry.target_after = controller_->pivot();
         entry.zoom_after = controller_->state().zoom;
         entry.yaw_after = controller_->yaw_degrees();
         entry.pitch_after = controller_->state().pitch_degrees;
@@ -858,11 +861,14 @@ core::Result<void> MapCameraBridge::step(const float seconds) {
         const auto& current = controller_->tactical_frame();
         const std::array<float, 3> target = full
             ? std::array<float, 3>{config_.target_x, config_.target_height, -config_.target_y}
-            : current.target;
+            : controller_->pivot();
         auto reset = presentation::camera::BoundedTacticalController::create(
             constants_, config_.bounds, target,
             config_.zoom, config_.yaw_degrees, current.width, current.height);
         if (!reset) return core::Result<void>::failure(reset.error());
+        if (config_.field_of_view > 0.0F) {
+            if (auto turned = reset.value().set_field_of_view(config_.field_of_view); !turned) return turned;
+        }
         if (auto grounded = follow_ground(reset.value(), constants_, ground_, 0.0F,
                 full ? GroundHeight::snap : GroundHeight::keep); !grounded) {
             return grounded;
@@ -912,8 +918,8 @@ core::Result<void> MapCameraBridge::step(const float seconds) {
         && consumed.pan_x == 0.0F && consumed.pan_y == 0.0F
         && consumed.drag_x == 0.0F && consumed.drag_y == 0.0F
         && consumed.translate_x == 0.0F && consumed.translate_y == 0.0F;
-    const bool target_moved = next.frame().target[0] != controller_->frame().target[0]
-        || next.frame().target[2] != controller_->frame().target[2];
+    const bool target_moved = next.pivot()[0] != controller_->pivot()[0]
+        || next.pivot()[2] != controller_->pivot()[2];
     bool focus_held = target_moved ? false : focus_held_;
     if (focus_preserving_step && !target_moved && follows_ground()) {
         // Keep the existing focus through orbit and zoom. Raising the target

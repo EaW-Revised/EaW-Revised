@@ -103,7 +103,7 @@ static core::Result<DataIdentity> read_data_identity_impl(const vfs::Vfs& filesy
             identity.notes.push_back(std::move(note));
         };
         if (!script::authoritative::ModuleManifest::normalise(script.canonical_path)) { skip("invalid-path"); continue; }
-        auto source = filesystem.open(script.canonical_path);
+        auto source = eawr::script::read_script(filesystem, script.canonical_path);
         if (!source) {
             // Only a real open error leaves the file out. A sealed-content failure (the bytes or the path differ from
             // what the room agreed) is our own multiplayer safety check: it still fails the read, as before.
@@ -115,10 +115,10 @@ static core::Result<DataIdentity> read_data_identity_impl(const vfs::Vfs& filesy
             skip("unreadable");
             continue;
         }
-        const std::string text(reinterpret_cast<const char*>(source.value().data()), source.value().size());
-        if (auto added = manifest.add(script.canonical_path, text); !added) { skip("duplicate-module"); continue; }
+        const std::string& text = source.value().bytes();
+        if (auto added = manifest.add(script.canonical_path, source.value()); !added) { skip("duplicate-module"); continue; }
         if (consumed_inputs) consumed_inputs->push_back({script.canonical_path, script.source_id, script.layer_id,
-            core::sha256_hex(std::span(reinterpret_cast<const std::uint8_t*>(source.value().data()), source.value().size()))});
+            core::sha256_hex(std::span(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()))});
     }
     if (hash_content) {
         identity.script_manifest_digest = manifest.digest();

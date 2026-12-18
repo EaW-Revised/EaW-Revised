@@ -18,6 +18,7 @@
 #include "galactic_ai_funding.hpp"
 #include "galactic_ai_goal_state.hpp"
 #include "galactic_ai_world.hpp"
+#include "eawr/script/script_text.hpp"
 #include "eawr/script/foc/galactic_ai_state.hpp"
 #include "tactical_ai_internal.hpp"
 #include "eawr/script/numeric/q24_boundary.hpp"
@@ -227,6 +228,24 @@ void mounted_properties_equation() {
     unknown.xml[path] = "<Equations><Desire_Props>(Variable_Target.HardPointHealth {Parameter_Property_Flags = GameObjectPropertiesType[Unknown_Name]} > 0)</Desire_Props></Equations>";
     expect(!a::include_mounted_ai_files(unknown).empty() && !unknown.xml.contains(path),
         "an unknown properties name still skips the file with a diagnostic");
+}
+// AI-54: a template naming an equation nothing defines (Yoden's budgets) is rejected with a line, and the player that lists it
+// still starts; it is never a startup refusal.
+void rejected_template() {
+    auto setup = fixture();
+    auto& player = setup.xml.at("data/xml/ai/players/fixture.xml");
+    player.replace(player.find("Default A B C"), 13, "Default A B C Broken");
+    setup.xml.at("data/xml/ai/templates/fixture.xml").insert(setup.xml.at("data/xml/ai/templates/fixture.xml").rfind("</"),
+        "<Broken><Priority>1</Priority><Budget><Offensive>NobodyWroteThis</Offensive></Budget></Broken>");
+    const auto data = must(a::load_data(setup));
+    expect(!data.templates.contains("BROKEN") && data.templates.contains("DEFAULT"), "only the broken template is dropped");
+    const auto lines = a::unresolved_goal_equations(data, setup.players);
+    expect(std::any_of(lines.begin(), lines.end(), [](const std::string& line) {
+        return line.find("template rejected: BROKEN") != std::string::npos
+            && (line.find("NobodyWroteThis") != std::string::npos || line.find("NOBODYWROTETHIS") != std::string::npos);
+    }), "the rejection is a startup diagnostic naming the template and the equation");
+    const auto created = a::Manager::create(setup, {std::make_shared<Queries>(), {}, {}, std::make_shared<Services>(), {}, {}, {}});
+    expect(static_cast<bool>(created), "the player starts without it: " + (created ? std::string() : created.error().message));
 }
 // CGS-26: the real start path (Manager::create) accepts a selected level its player type authors no adjustment for: a partial table
 // and a type with no adjustments at all both start, and the player keeps the level it was selected at.
@@ -956,7 +975,7 @@ void installed_loading() {
     const auto root = game_root();
     if (!root || root->empty()) throw std::runtime_error("installed galactic AI loading requires EAWR_EAW_GAME_ROOT; unavailable data is not success");
     std::vector<vfs::MountSpec> mounts;
-    for (const auto folder : {"corruption", "GameData"}) mounts.push_back(must(vfs::resolve_manifest_mount(folder, std::filesystem::path(*root) / folder / "Data")).mount);
+    for (const auto& [layer, folder] : {std::pair{"expansion", "corruption"}, std::pair{"base", "GameData"}}) mounts.push_back(must(vfs::resolve_manifest_mount(layer, std::filesystem::path(*root) / folder / "Data")).mount);
     auto files = must(vfs::Vfs::mount(mounts));
     const auto read = [&](std::string_view path) {
         const auto bytes = must(files.open(path));
@@ -999,7 +1018,7 @@ void installed_loading() {
     // Supporting loading proof: actual stock chunk/Base_Definitions through the
     // production FoC bindings. This does not claim live freestore action coverage.
     auth::ModuleManifest manifest;
-    for (const auto path : {"Data/Scripts/FreeStore/GalacticFreeStore.lua", "Data/Scripts/FreeStore/GalacticHeroFreeStore.lua", "Data/Scripts/Library/PGCommands.lua", "Data/Scripts/Library/PGBaseDefinitions.lua", "Data/Scripts/Library/PGBase.lua", "Data/Scripts/Library/PGDebug.lua", "Data/Scripts/Library/PGAICommands.lua"}) must(manifest.add(path, read(path)));
+    for (const auto path : {"Data/Scripts/FreeStore/GalacticFreeStore.lua", "Data/Scripts/FreeStore/GalacticHeroFreeStore.lua", "Data/Scripts/Library/PGCommands.lua", "Data/Scripts/Library/PGBaseDefinitions.lua", "Data/Scripts/Library/PGBase.lua", "Data/Scripts/Library/PGDebug.lua", "Data/Scripts/Library/PGAICommands.lua"}) must(manifest.add(path, must(eawr::script::read_script(files, path))));
     std::string reference;
     for (const auto workers : {1U, 2U, 4U, 8U}) {
         auth::SessionConfig config; config.galactic_clock = true; config.tick_duration = {1, 30}; config.script_directories = {"Data/Scripts/Library/", "Data/Scripts/FreeStore/"};
@@ -1078,7 +1097,7 @@ void player_type_replacement() {
     }
 }
 int main(int argc, char** argv) {
-    try { if (argc > 1 && std::string_view(argv[1]) == "--bounded") bounded_diagnostics(argc > 2 ? static_cast<std::size_t>(std::stoul(argv[2])) : 1); else if (argc > 1 && std::string_view(argv[1]) == "--state") contributor_state(); else if (argc > 1) installed_loading(); else { mounted_equation_files(); mounted_space_equation_and_unresolved_entries(); mounted_properties_equation(); mounted_template_files(); sparse_difficulty_levels(); mounted_validation_work(); category_width(); cadence(); virtual_window(); phase_rollback(); native_retirement_state(); startup_window_state(); configured_cadence(); templates(); template_failure_consumers(); restore(); reversal_funding(); equal_funding_write(); worker_equality(); player_type_replacement(); } }
+    try { if (argc > 1 && std::string_view(argv[1]) == "--bounded") bounded_diagnostics(argc > 2 ? static_cast<std::size_t>(std::stoul(argv[2])) : 1); else if (argc > 1 && std::string_view(argv[1]) == "--state") contributor_state(); else if (argc > 1) installed_loading(); else { mounted_equation_files(); mounted_space_equation_and_unresolved_entries(); mounted_properties_equation(); mounted_template_files(); rejected_template(); sparse_difficulty_levels(); mounted_validation_work(); category_width(); cadence(); virtual_window(); phase_rollback(); native_retirement_state(); startup_window_state(); configured_cadence(); templates(); template_failure_consumers(); restore(); reversal_funding(); equal_funding_write(); worker_equality(); player_type_replacement(); } }
     catch (const std::exception& error) { ++failures; std::cerr << error.what() << '\n'; }
     return failures ? 1 : 0;
 }

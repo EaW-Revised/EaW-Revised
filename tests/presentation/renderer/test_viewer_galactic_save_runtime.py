@@ -468,6 +468,51 @@ func finish(error):
         self.assertIn("Save not found", refused["failure"])
         self.assertEqual(refused["status"], "failed")
 
+    def test_quick_load_without_a_quick_save_does_nothing(self):
+        """WGS-59: no quick-save file, no menu, no mod check and no error."""
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-noquick-"))
+        trace = directory / "trace.json"
+        driver = '''extends SceneTree
+var elapsed = 0.0
+var phase = 0
+var instance
+func _initialize():
+    instance = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
+    root.add_child(instance)
+    current_scene = instance
+func key(code):
+    for pressed in [true, false]:
+        var event = InputEventKey.new()
+        event.keycode = code
+        event.pressed = pressed
+        Input.parse_input_event(event)
+func finish(error):
+    var out = FileAccess.open(TRACE, FileAccess.WRITE)
+    out.store_string(JSON.stringify({"error": error}))
+    out.close()
+    current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+    quit(0 if error == "" else 2)
+func _process(delta):
+    elapsed += delta
+    var menu = instance.find_child("GalacticSaveMenu", true, false)
+    if phase == 0 and elapsed > 3.0:
+        key(KEY_F5); phase = 1; elapsed = 0.0
+    elif phase == 1 and elapsed > 3.0:
+        if menu != null and menu.visible:
+            finish("quick load without a quick save opened the menu")
+        else:
+            finish("")
+    return false
+'''.replace("TRACE", json.dumps(str(trace).replace("\\", "/")))
+        result, report = self.run_viewer(directory, driver, [
+            "--eawr-galactic", "Sandbox_Equal_Footing_Empire", "--eawr-galactic-paused", "yes",
+            "--eawr-galactic-save-dir", str(directory / "saves")])
+        self.assertEqual(result.returncode, 0, report.get("failure") or result.stdout + result.stderr)
+        self.assertEqual(json.loads(trace.read_text(encoding="utf-8"))["error"], "")
+        self.assertEqual(report["save_controls"]["modal_admissions"], 0)
+        self.assertFalse(report["save_controls"]["visible"])
+        self.assertEqual(report["failure"], "")
+
     def test_player_save_load_and_corrupt_refusal(self):
         self.roundtrip()
 

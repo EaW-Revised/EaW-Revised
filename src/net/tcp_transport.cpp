@@ -991,6 +991,12 @@ core::Result<void> TcpTransport::send(PeerIndex to, std::span<const std::uint8_t
     bytes.insert(bytes.end(), frame.begin(), frame.end()); impl_->queue(std::move(bytes));
     return core::Result<void>::success();
 }
+core::Result<void> TcpTransport::send_busy(const PeerIndex to, const std::span<const std::uint8_t> frame) {
+    auto sent = send(to, frame);
+    // send only queues. The pump also keeps the link's keepalives going, which a blocked owner sends none of.
+    if (mesh_) mesh_->pump(); else impl_->pump();
+    return sent;
+}
 std::optional<Received> TcpTransport::poll() {
     if (staging_retiring_) {
         staging_retiring_->pump();

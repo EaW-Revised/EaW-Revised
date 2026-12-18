@@ -96,21 +96,30 @@ enum class CommandMenuAction { none, story_summary, options, cinematic_camera };
 
 struct CommandButtonGeometry final {
     data::ui::ReferenceRect art, hit;
+    std::vector<std::array<float, 2>> mesh; // the hit mesh's triangles in shell units; empty: the whole of `hit`
 };
 
 // HCB-66: Scale resizes the artwork (texture size times Scale, centred on the bone origin plus Icon_Offset). The hit
 // rectangle is the shell mesh rectangle moved by the same offset and never scaled: a mod that draws hi-res textures
 // authors a small Scale (0.125 for Remake 4.0's filter buttons) to bring them back to the mesh size, so scaling the mesh
 // too leaves a click area a fraction of the drawn button (legacy #6757). Composite tabs keep their mesh rectangle where it is.
+// Inside that rectangle only the mesh's triangles answer (moved the same way): the droid help mesh is L-shaped and its
+// rectangle covers most of the story button beside it (legacy #10766).
 [[nodiscard]] inline CommandButtonGeometry command_button_geometry(const data::ui::ShellAnchor& anchor,
-    data::ui::Vec2 offset, float width, float height, float scale, bool composite_tab = false) noexcept {
+    data::ui::Vec2 offset, float width, float height, float scale, bool composite_tab = false) {
     const auto origin = anchor.origin.value_or(assets::Vec2f{
         anchor.rect.x + anchor.rect.width * 0.5F, anchor.rect.y + anchor.rect.height * 0.5F});
     width *= scale; height *= scale;
     const data::ui::ReferenceRect hit{anchor.rect.x + offset.x, anchor.rect.y + offset.y,
          anchor.rect.width, anchor.rect.height};
+    const data::ui::Vec2 moved = composite_tab ? data::ui::Vec2{} : offset;
+    std::vector<std::array<float, 2>> mesh;
+    mesh.reserve(anchor.triangles.size() * 3);
+    for (const auto& triangle : anchor.triangles)
+        for (const auto& vertex : triangle.vertices)
+            mesh.push_back({vertex.position.x + moved.x, vertex.position.y + moved.y});
     return {{origin.x + offset.x - width * 0.5F, origin.y + offset.y - height * 0.5F, width, height},
-        composite_tab ? anchor.rect : hit};
+        composite_tab ? anchor.rect : hit, std::move(mesh)};
 }
 
 // Each retained layer uses its own texture dimensions, centred on the button artwork (#8366: the one icon rule,

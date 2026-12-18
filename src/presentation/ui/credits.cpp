@@ -157,6 +157,14 @@ std::vector<CreditsLine> credits_lines(const data::ui::TextDatabase& database) {
     return lines;
 }
 
+void append_decoder_notice(std::vector<CreditsLine>& lines) {
+    lines.push_back({"", false});
+    lines.push_back({"FFmpeg", true});
+    lines.push_back({"This software uses libraries from the FFmpeg project under the LGPLv2.1", false});
+    lines.push_back({"Licence: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html", false});
+    lines.push_back({"Source: https://ffmpeg.org/ (the copy used comes with this game)", false});
+}
+
 CreditsRoll::CreditsRoll(const CreditsStyle& style, const std::size_t line_count,
                          const std::array<float, credits_logo_count>& logo_heights, const float screen_height)
     : style_(style), line_count_(line_count), logo_heights_(logo_heights),

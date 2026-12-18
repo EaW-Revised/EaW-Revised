@@ -1,6 +1,6 @@
 {
  "comment": "Existing findings of tools/inventory/xml_literal_check.py, each with its ticket. May only shrink: fix the site (read the XML, or mark `// xml-fallback: <Tag>`) and delete the entry. ticket \"false-positive\" needs a reason.",
- "max_entries": 57,
+ "max_entries": 60,
  "entries": [
   {
    "file": "src/presentation/godot/ui/minimap_view.cpp",
@@ -358,10 +358,31 @@
    "ticket": "false-positive",
    "rule": "WGC-01",
    "reason": "retail absent-tag value, debug-build read WGC-01 (docs/behaviour/walks/game-constants-defaults.md), not a copy of the stock XML value"
+  },
+  {
+   "file": "src/data/game_data_rules.cpp",
+   "text": "if (auto* shot = ability_entry(*defenders, \"ION_CANNON_SHOT\")) set(*shot, \"Recharge_Seconds\", \"25.0\");",
+   "ticket": "false-positive",
+   "rule": "GDR-07",
+   "reason": "value of a game data rule (docs/game-data-rules.md): the 2007 files do not hold it, so there is no XML to read it from"
+  },
+  {
+   "file": "src/data/game_data_rules.cpp",
+   "text": "set(*luke, \"Projectile_Damage\", \"10.0\");",
+   "ticket": "false-positive",
+   "rule": "GDR-09",
+   "reason": "value of a game data rule (docs/game-data-rules.md): the 2007 files do not hold it, so there is no XML to read it from"
+  },
+  {
+   "file": "src/data/game_data_rules.cpp",
+   "text": "set(own.root, \"Scale_Factor\", \"0.25\");",
+   "ticket": "false-positive",
+   "rule": "GDR-10",
+   "reason": "value of a game data rule (docs/game-data-rules.md): the 2007 files do not hold it, so there is no XML to read it from"
   }
  ],
  "growth_override": {
-  "ticket": 9080,
-  "reason": "F1 (#9080): the 11 unit_motion.cpp fallback lines now carry retail's absent-tag values (debug-build read WGC-01, docs/behaviour/walks/game-constants-defaults.md) instead of stock copies, so their text, literals and ticket changed; two lines of only 1 values are no findings any more and leave the list (13 -> 11 entries)."
+  "ticket": 10348,
+  "reason": "Three values of the rules that bring the 2007 game data to the current release (GDR-07, GDR-09, GDR-10, docs/game-data-rules.md). They are in no file of those editions."
  }
 }

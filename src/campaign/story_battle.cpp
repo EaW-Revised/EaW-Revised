@@ -3,6 +3,7 @@
 #include "checkpoint_fields_internal.hpp"
 #include "../script/foc/mode_time.hpp"
 #include "../script/foc/story_plot_bindings.hpp"
+#include "eawr/battle/start.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
 #include "eawr/script/numeric/q24_boundary.hpp"
 #include "eawr/sim/world.hpp"
@@ -80,6 +81,10 @@ struct StoryBattleRuntime::State {
     void world(tt::StoryCommand action, tt::PlayerId player, bool flag) {
         command(foc::verb_story_world, {number(spec.owner), number(static_cast<std::int64_t>(action)), number(player), number(flag ? 1 : 0)});
     }
+    void ability_lock(std::string unit, std::string ability, tt::PlayerId player, bool locked) {
+        command(foc::verb_story_world, {number(spec.owner), number(static_cast<std::int64_t>(tt::StoryCommand::ability_lock)),
+            number(player), number(locked ? 1 : 0), auth::Value::text(std::move(unit)), auth::Value::text(std::move(ability))});
+    }
     void presentation(const st::Triggered& record) {
         auth::ValueList arguments{auth::Value::text(record.reward_type)};
         for (const auto& slot : record.reward_params) arguments.push_back(auth::Value::text(slot.empty() ? std::string{} : slot.front()));
@@ -102,6 +107,14 @@ core::Result<void> speech_done(RuntimeState& state, const st::SpeechLine& line) 
 core::Result<void> apply_rewards(RuntimeState& state, const unsigned depth) {
     auto& engine = *state.engine;
     for (auto& record : engine.take_triggered()) {
+        // WST-41: the engine keeps the plot owner's lock list; the running battle takes the same change.
+        if ((record.reward_type == "NEW_POWER_FOR_ALL" || record.reward_type == "REMOVE_POWER_FROM_ALL") && record.refusal.empty()) {
+            const auto unit = token(record, 0);
+            const auto ability = token(record, 1);
+            if (!unit.empty() && !ability.empty())
+                state.ability_lock(st::upper(unit), st::upper(ability), record.owner, record.reward_type == "REMOVE_POWER_FROM_ALL");
+            continue;
+        }
         if (record.engine_applied) continue;
         if (!record.refusal.empty()) { state.note(record.reward_type + ": " + record.refusal); continue; }
         const auto& type = record.reward_type;
@@ -182,7 +195,7 @@ public:
             Writer out;
             const auto& story = state_->engine->state();
             out(std::string(save_tag), inner.value(), story, story.edits, story.ai_flags, story.counters, story.speech,
-                state_->victory_noticed);
+                story.ability_locks, state_->victory_noticed);
             return Result::success(std::move(out.bytes));
         } catch (const std::exception& error) { return Result::failure(problem(error.what())); }
     }
@@ -197,7 +210,7 @@ public:
             std::string tag;
             in(tag);
             if (tag != save_tag) return core::Result<void>::failure(problem("the saved battle is not a story battle of this build"));
-            in(inner, story, story.edits, story.ai_flags, story.counters, story.speech, noticed);
+            in(inner, story, story.edits, story.ai_flags, story.counters, story.speech, story.ability_locks, noticed);
             if (in.remaining()) return core::Result<void>::failure(problem("trailing bytes in the saved story battle"));
         } catch (const std::exception& error) { return core::Result<void>::failure(problem(error.what())); }
         if (inner) if (auto restored = inner_->restore_native(*inner, world, scripts); !restored) return restored;
@@ -250,7 +263,8 @@ public:
                 const auto* object = command.arguments.size() > 1 ? std::get_if<std::string>(&command.arguments[1].data) : nullptr;
                 if (name) {
                     st::TextNotice notice{st::Text::ai_notification, *name, object ? std::optional<std::string>(*object) : std::nullopt};
-                    if (auto told = state_->engine->notify(state_->spec.owner, notice); !told) return told;
+                    // WST-55: Story_Event names no player, so the plot of whichever player holds the event hears it.
+                    if (auto told = state_->engine->notify(std::nullopt, notice); !told) return told;
                 }
                 continue;
             }
@@ -377,7 +391,14 @@ StoryBattleRuntime::~StoryBattleRuntime() = default;
 core::Result<std::shared_ptr<StoryBattleRuntime>> StoryBattleRuntime::create(Spec spec) {
     using Result = core::Result<std::shared_ptr<StoryBattleRuntime>>;
     auto state = std::make_shared<State>();
-    for (auto& sub : spec.subplots) sub.owner = spec.owner;
+    // WST-35: a plot a STORY_SPACE_TACTICAL event asked for keeps its asking player; a mission's plot, loaded without an
+    // owner, is the local player's (WST-50).
+    std::vector<st::PlotRecord> plots{{spec.owner, spec.plot}};
+    for (auto& sub : spec.subplots) {
+        if (sub.owner == 0) sub.owner = spec.owner;
+        if (std::none_of(plots.begin(), plots.end(), [&](const auto& plot) { return plot.owner == sub.owner; }))
+            plots.push_back({sub.owner, spec.plot});
+    }
     for (const auto& sub : spec.subplots) {
         if (sub.script.empty()) continue;
         std::string path = std::string(story_directory) + std::string(trimmed(sub.script));
@@ -388,7 +409,7 @@ core::Result<std::shared_ptr<StoryBattleRuntime>> StoryBattleRuntime::create(Spe
         else state->note(sub.name + ": a second story script in one battle is not run");
     }
     spec.config.tactical_plot = true; // WST-34
-    auto created = st::Engine::create(spec.config, {{spec.owner, spec.plot}}, spec.subplots);
+    auto created = st::Engine::create(spec.config, std::move(plots), spec.subplots);
     if (!created) return Result::failure(created.error());
     state->engine.emplace(std::move(created).value());
     for (const auto& [name, value] : spec.flags) state->engine->set_flag(name, value);
@@ -428,10 +449,21 @@ core::Result<std::shared_ptr<auth::ScriptEngine>> StoryBattleRuntime::wrap(auth:
             return exact ? std::optional<std::int64_t>(exact.value()) : std::nullopt;
         };
         const auto issuer = value(0), action = value(1), player = value(2), flag = value(3);
-        if (!issuer || !action || !player || !flag || *issuer <= 0 || *action < 1 || *action > 5 || *player < 0)
+        if (!issuer || !action || !player || !flag || *issuer <= 0 || *action < 1 || *action > 6 || *player < 0)
             return core::Result<auth::TacticalOrder>::failure(problem("invalid story world command"));
-        return core::Result<auth::TacticalOrder>::success({static_cast<tt::PlayerId>(*issuer), {},
-            tt::ScriptStoryPayload{static_cast<tt::StoryCommand>(*action), static_cast<tt::PlayerId>(*player), *flag != 0}});
+        tt::ScriptStoryPayload story{static_cast<tt::StoryCommand>(*action), static_cast<tt::PlayerId>(*player), *flag != 0, 0, {}};
+        if (story.action == tt::StoryCommand::ability_lock) {
+            const auto text = [&](std::size_t index) {
+                const auto* found = index < command.arguments.size() ? std::get_if<std::string>(&command.arguments[index].data) : nullptr;
+                return found ? *found : std::string{};
+            };
+            const auto unit = text(4);
+            story.ability = text(5);
+            if (unit.empty() || story.ability.empty())
+                return core::Result<auth::TacticalOrder>::failure(problem("invalid story ability lock command"));
+            story.type = battle::type_id(unit);
+        }
+        return core::Result<auth::TacticalOrder>::success({static_cast<tt::PlayerId>(*issuer), {}, std::move(story)});
     };
     if (auto added = session.register_verb(foc::verb_story_world, std::move(translate)); !added) return Result::failure(added.error());
     if (auto added = session.register_presentation_verb(verb_story_presentation); !added) return Result::failure(added.error());

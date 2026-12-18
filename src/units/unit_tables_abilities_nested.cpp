@@ -374,10 +374,10 @@ bool Loader::load_special_ability(UnitType& unit, const std::string& name, const
         load_special_corrupt(unit, special, child_text);
         load_special_laser_defense(unit, special, child_text);
         load_special_redirect(unit, special, child_text);
-        // WRB-01: no object class is tested (debug build), so every space object with its own body takes the handler,
+        // WRB-01, WABS-01: no object class is tested (debug build), so every space object with its own body takes the handler,
         // whatever its element (a GenericHeroUnit ship, a mod's station or transport). A carried hero has no body and
         // is never hit. Land content still takes SpaceUnit and UniqueUnit only.
-        if (special_kind != sim::tactical::SpecialAbilityKind::redirect_blaster || iequals(unit.xml_type, "SpaceUnit")
+        if (!sim::tactical::takes_blaster_damage(special_kind) || iequals(unit.xml_type, "SpaceUnit")
             || iequals(unit.xml_type, "UniqueUnit")
             || (input_.domain == sim::tactical::BattleDomain::space && !unit.model.empty()))
             unit.special_abilities.push_back(std::move(special));
@@ -437,6 +437,30 @@ void Loader::load_land_weapon_swap(Object& object, UnitType& unit) {
     }
 }
 
+// WSL-38: the squadrons a held upgrade adds to its owner's free garrison. Apply_To_All_Allies defaults to No. The
+// listed types join the closure, so the station can launch them.
+void Loader::load_garrison_upgrade(UnitType& unit, const AbilityFields& child_text) {
+    if (!sim::tactical::automatic_ability_style(
+            sim::tactical::special_activation_style(child_text("Activation_Style")), input_.domain, true)) return;
+    Production::GarrisonUpgrade garrison;
+    const auto allies = child_text("Apply_To_All_Allies");
+    if (!allies.empty()) {
+        const auto parsed = boolean(allies);
+        if (!parsed) report_.missing(unit.id, "Apply_To_All_Allies", allies, "not a boolean");
+        else garrison.all_allies = *parsed;
+    }
+    for (const auto& name : tokens(child_text("Additional_Garrison_Units"))) {
+        const auto* definition = input_.catalog->find(name, data::Category::game_object);
+        if (definition == nullptr) {
+            report_.missing(unit.id, "Additional_Garrison_Units", name, "no such game object; it is not added");
+            continue;
+        }
+        garrison.units.push_back(definition->id);
+        production_ids_.push_back(definition->id);
+    }
+    if (!garrison.units.empty()) unit.production.garrison_upgrades.push_back(std::move(garrison));
+}
+
 void Loader::load_nested_abilities(Object& object, UnitType& unit) {
     for (const auto* abilities : object.ability_lists("Abilities")) {
         for (const auto& node : abilities->children) {
@@ -457,6 +481,8 @@ void Loader::load_nested_abilities(Object& object, UnitType& unit) {
                 && iequals(child_text("Activation_Style"), "Ground_Automatic")) {
                 ++unit.ground_only_abilities;
             }
+            if (input_.domain == sim::tactical::BattleDomain::space
+                && iequals(node.name, "Garrison_Upgrade_Ability")) load_garrison_upgrade(unit, child_text);
             load_bounty_ability(unit, child_text);
             load_cluster_bomb_ability(unit, name, child_text);
             load_buzz_droids_ability(unit, name, child_text);

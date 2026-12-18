@@ -677,6 +677,10 @@ class LanLobbyGraphical(unittest.TestCase):
         arguments = ["--eawr-lan-name", "Solo", "--eawr-lan-fake", "joined",
                      "--eawr-lan-game", "Fleet night|Kessel|TYPE_A|1/2|10.0.0.5:47624|Rex",
                      "--eawr-lan-player", "Echo|3"]
+        # No online service: without this file the run takes the shipped public service and lists its real rooms.
+        settings = self.directory / (name + ".cfg")
+        settings.write_text("eawr-settings 1\nnetwork.online_host=\nnetwork.online_unconfigured=1\n", encoding="utf-8")
+        arguments += ["--eawr-settings-file", str(settings)]
         for step in ("wait:game:Fleet night@30", "chat:LAN only", "snapshot",
                      "source:online", "snapshot", "shot:private-online-empty",
                      "source:lan", "snapshot", "shot:private-online-return-lan", "join:Fleet night", "snapshot"):
@@ -689,7 +693,7 @@ class LanLobbyGraphical(unittest.TestCase):
         self.assertIn("Solo: LAN only", lan["chat"])
         self.assertEqual(online["games"], [])
         self.assertEqual(online["players"], ["Solo"])
-        self.assertEqual(online["chat"], [])
+        self.assertEqual(online["chat"], ["Set the online service in Network Options first."])  # the notice, no LAN line
         self.assertEqual(online["status"], "Set the online service in Network Options first.")
         self.assertEqual(returned["players"], ["Solo", "Echo"])
         self.assertEqual(returned["chat"], [])
@@ -1810,7 +1814,7 @@ class LanLobbyGraphical(unittest.TestCase):
         report = self.run_clicks(name, steps, saves, "separate")
         restoring = report["snapshots"][-1]["pointer"]
         self.assertTrue(restoring["restoring"], restoring)
-        self.assertRegex(restoring["summary_first"], r"^Restoring saved game\.\.\. please wait \(2:\d\d\)$")
+        self.assertRegex(restoring["summary_first"], r"^Restoring: step 1 of 4 \(2:\d\d\)$")
         self.assertEqual(restoring["problem"], "", "a restore in progress is not a refusal")
         self.assertEqual(restoring["panel_button"], "Apply saved seats / Retry")
         self.assertTrue(restoring["panel_button_disabled"], "Apply waits while the restore runs")

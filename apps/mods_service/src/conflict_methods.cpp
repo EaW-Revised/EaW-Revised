@@ -5,6 +5,7 @@
 #include "eawr/core/sha256.hpp"
 #include "eawr/data/ui/text_database.hpp"
 #include "eawr/mods/conflicts.hpp"
+#include "eawr/mods/game_layout.hpp"
 
 #include <algorithm>
 #include <array>
@@ -529,7 +530,7 @@ Reply method_patch_copy(Service& service, const J& params) {
     if (!dry_run && profile_block_for(model.user_data, profile).blocked())
         return Reply::fail(kProfileLocked, "profile \"" + profile + "\" is running and its patch mod cannot be changed");
     if (model.game_root.empty()) return invalid("no game folder: call game.find first");
-    const auto mods_folder = model.discovery.mods_folder.value_or(model.game_root / "corruption" / "Mods");
+    const auto mods_folder = model.discovery.mods_folder.value_or(mods::game_folders(model.game_root).expansion / "Mods");
     const auto folder = patch_folder(mods_folder, profile, files->profile_name);
     if (!folder) return invalid("no free name for the patch mod");
 

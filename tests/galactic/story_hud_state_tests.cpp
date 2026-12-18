@@ -1,4 +1,5 @@
 #include "galactic/story_hud_state.hpp"
+#include "galactic/story_click_gate.hpp"
 #include "galactic/story_gui_properties.hpp"
 #include "galactic/story_text_layout.hpp"
 #include "galactic/story_text_state.hpp"
@@ -224,6 +225,53 @@ int case_galactic_story_hud_state_tests() {
         assert(other.incomplete && other.gui_state.size() == 1);
         assert(std::get<st::ConsumerRequest>(other.gui_state.front().event.payload).parameters[1] == "other");
         assert(feed.after(got.through, 1).gui_state.empty());
+        // A forced press survives the window too, however far ahead of the reader it is.
+        assert(got.forced_clicks.size() == 1 && feed.after(got.through, 1).forced_clicks.empty());
+        std::vector<st::PresentationEvent> burst{{1, st::ConsumerRequest{st::Consumer::gui, "FORCE_CLICK_GUI", {"first"}}}};
+        for (int i = 0; i < 300; ++i) burst.push_back({1, flash("filler")});
+        feed.publish(burst, [](st::Player) -> const st::GoalsState* { return nullptr; });
+        const auto late = feed.after(got.through, 1);
+        assert(late.incomplete && late.forced_clicks.size() == 1);
+    }
+    {
+        // WST-136: a selection screen switches its locked choices off in its first burst, far longer than the window.
+        // A late reader's gate must still refuse them, or a click on a locked choice reaches the script.
+        eawr::platform::LiveStoryFeed feed;
+        std::vector<st::PresentationEvent> batch;
+        const auto gate_request = [&](const std::string& reward, const std::string& kind, const std::string& name) {
+            batch.push_back({1, st::ConsumerRequest{st::Consumer::gui, reward, {kind, name}}});
+        };
+        gate_request("DISABLE_EVENT", "Tutorial_Click_Gui", "locked");
+        gate_request("DISABLE_EVENT", "TUTORIAL_CLICK_GUI", "reopened");
+        batch.push_back({1, st::ConsumerRequest{st::Consumer::gui, "FORCE_CLICK_GUI", {"locked_mark"}}});
+        gate_request("ENABLE_EVENT", "TUTORIAL_CLICK_GUI", "reopened");
+        for (int i = 0; i < 300; ++i) batch.push_back({1, flash("filler")});
+        feed.publish(batch, [](st::Player) -> const st::GoalsState* { return nullptr; });
+        const auto read = [&](const std::uint64_t cursor, StoryClickGate& gate) {
+            const auto got = feed.after(cursor, 1);
+            assert(got.incomplete);
+            for (const auto& row : got.forced_clicks) {
+                const auto& request = std::get<st::ConsumerRequest>(row.event.payload);
+                if (request.reward_name != "FORCE_CLICK_GUI")
+                    gate.apply(request.reward_name == "ENABLE_EVENT", request.parameters[0], request.parameters[1]);
+            }
+            return got.forced_clicks.size();
+        };
+        StoryClickGate gate;
+        assert(read(0, gate) == 4);
+        assert(!gate.allows("locked") && gate.allows("reopened") && gate.allows("open"));
+        assert(feed.after(0, 2).forced_clicks.empty());
+        // Everything off, then one component on again: the earlier switches are gone.
+        const auto before = feed.through();
+        gate_request("DISABLE_EVENT", "TUTORIAL_ALL", "");
+        gate_request("ENABLE_EVENT", "TUTORIAL_CLICK_GUI", "open");
+        for (int i = 0; i < 300; ++i) batch.push_back({1, flash("filler")});
+        feed.publish(batch, [](st::Player) -> const st::GoalsState* { return nullptr; });
+        assert(read(before, gate) == 2);
+        assert(gate.allows("open") && !gate.allows("locked") && !gate.allows("reopened"));
+        StoryClickGate fresh;
+        assert(read(0, fresh) == 3); // the one forced press and the two switches that still count
+        assert(fresh.allows("open") && !fresh.allows("locked"));
     }
     {
         // A disabled shell is hidden; re-enabling does not show it. A later
@@ -305,6 +353,28 @@ int case_galactic_story_hud_state_tests() {
         assert(!view.letterbox_on() && !view.letterbox_visible());
     }
     {
+        // WST-135: a screen text another player's plot asked for reaches the local reader; its other requests do not.
+        using st::Consumer;
+        eawr::platform::LiveStoryFeed feed;
+        std::vector<st::PresentationEvent> batch;
+        batch.push_back({7, st::ConsumerRequest{Consumer::text, "SCREEN_TEXT", {"TEXT_PANEL", "-1"}}});
+        batch.push_back({7, st::ConsumerRequest{Consumer::gui, "FLASH_GUI", {"b"}}});
+        feed.publish(batch, [](st::Player) { return static_cast<const st::GoalsState*>(nullptr); });
+        const auto got = feed.after(0, 1);
+        assert(got.events.size() == 1 && got.events[0].event.owner == 7);
+        StoryTextState view;
+        assert(view.apply(got.events[0].event) && view.lines().size() == 1 && view.lines()[0].text_id == "TEXT_PANEL");
+        assert(feed.after(0, 7).events.size() == 2 && feed.after(0, std::nullopt).events.empty() && feed.after(got.through, 1).events.empty());
+        // Another player's plot also takes its line off again, and shows its command-bar movie.
+        batch.push_back({7, st::ConsumerRequest{Consumer::text, "SCREEN_TEXT", {"TEXT_PANEL", "", "", "remove"}}});
+        batch.push_back({7, st::ConsumerRequest{Consumer::movie, "COMMANDBAR_MOVIE", {"Speaker_Loop", "0"}}});
+        feed.publish(batch, [](st::Player) { return static_cast<const st::GoalsState*>(nullptr); });
+        const auto later = feed.after(got.through, 1);
+        assert(later.events.size() == 2 && view.apply(later.events[0].event) && view.lines().empty());
+        const auto* movie = std::get_if<st::ConsumerRequest>(&later.events[1].event.payload);
+        assert(movie && movie->consumer == Consumer::movie);
+    }
+    {
         // SCREEN_TEXT: defaults, until-removed, the removal form, colour and style, and the bound.
         using st::Consumer;
         StoryTextState view;
@@ -321,9 +391,15 @@ int case_galactic_story_hud_state_tests() {
         assert(view.lines().size() == 2 && view.lines()[0].text_id == "TEXT_A" && view.lines()[1].seconds_left < 0.0); // C ended, B stays
         view.advance(10.0);
         assert(view.lines().size() == 1 && view.lines()[0].text_id == "TEXT_B");
+        // WST-48: a time that is no number (a script's nil) or is zero never shows a line, and still replaces the old one;
+        // only -1 is kept, and a leading number counts.
+        assert(text({"TEXT_NIL", "nil"}) && text({"TEXT_ZERO", "0"}) && text({"TEXT_MINUS", "-2"}) && view.lines().size() == 1);
+        assert(text({"TEXT_B", "nil"}) && view.lines().empty());
+        assert(text({"TEXT_D", "3s", "", "", "nil"}) && view.lines()[0].seconds_left == 3.0 && !view.lines()[0].teletype);
+        assert(text({"TEXT_D", "", "", "remove"}) && view.lines().empty());
         assert(text({"TEXT_B", "", "", "remove", "", "", ""}) && view.lines().empty()); // the removal form shows nothing
         assert(text({"", "3"}) && view.lines().empty()); // no text id: nothing
-        for (int i = 0; i < 50; ++i) text({"TEXT_" + std::to_string(i), "-1"});
+        for (int i = 0; i < 200; ++i) text({"TEXT_" + std::to_string(i), "-1"});
         assert(view.lines().size() == StoryTextState::max_lines);
         assert(!view.apply({1, st::ConsumerRequest{Consumer::gui, "FLASH_GUI", {"b"}}}) && !view.apply({1, st::SoundRequest{"x"}}));
     }

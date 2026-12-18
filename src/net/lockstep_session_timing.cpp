@@ -133,22 +133,42 @@ core::Result<void> LockstepSession::acknowledge_timing() {
     return broadcast_timing(ready);
 }
 
+void LockstepSession::drop_orphaned_timing(bool receive_drained) {
+    if (!receive_drained || !encode_departure_ || !timing_ || timing_->retained || agreement_) return;
+    bool orphaned = false;
+    for (PeerIndex peer = 0; peer < seats_.size(); ++peer) {
+        if (peer == self_ || !timing_voter(peer)) continue;
+        // With another survivor the vote stays: that peer may already have every vote and apply the change. A closed
+        // pair the room mesh owns is decided there, and an excluded seat stops voting.
+        if (transport_->link(peer) != LinkState::closed || (mesh_ && mesh_->owns_closed_link(peer))) return;
+        orphaned = orphaned || !timing_->ready[peer];
+    }
+    if (!orphaned) return; // Every vote is in: the change is agreed and applies as usual.
+    // The departure waits for this vote and the vote waits for the departed seat, so neither would ever end. The delay
+    // stays as it is. The departed seat may have sealed input at the proposed delay, so keep that horizon until it passes.
+    retained_delay_ = std::max(options_.input_delay, timing_->event.delay);
+    retain_until_ = adapter_->completed_tick() + sealed_input_horizon(retained_delay_);
+    timing_.reset();
+}
+
 core::Result<void> LockstepSession::advance_timing() {
     if (!options_.adaptive_timing) return core::Result<void>::success();
     const auto tick = adapter_->completed_tick();
     if (timing_) {
         if (auto acknowledged = acknowledge_timing(); !acknowledged) return acknowledged;
         bool ready = timing_->proposed;
+        std::vector<PeerIndex> unready;
         for (PeerIndex peer = 0; peer < seats_.size(); ++peer) {
             if (!timing_voter(peer)) continue;
             if (held_ && held_->target == peer && timing_->retained) continue;
             if (peer != self_ && transport_->link(peer) == LinkState::closed && !encode_departure_)
                 return refused<void>(timing_errors::agreement, "timing voter stream closed");
             ready = ready && timing_->ready[peer];
+            if (peer != self_ && !timing_->ready[peer]) unready.push_back(peer);
         }
         if (!ready && mesh_ && mesh_->running() && mesh_->state() != MeshLossState::settling)
             timing_->since_ms = last_now_.value_or(0);
-        if (!ready && last_now_.value_or(0) - timing_->since_ms >= options_.completeness_timeout_ms) {
+        if (!ready && last_now_.value_or(0) - wait_start(timing_->since_ms, unready) >= options_.completeness_timeout_ms) {
             // A slow vote on open streams is not a lost peer: keep the current delay, keep the agreement and
             // wait on (hold_on_expiry), up to max_deferrals expiries. A voter stream that is not open, a pending
             // departure or the last deferral fails closed as before: letting one peer drop the agreement alone

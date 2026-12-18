@@ -508,6 +508,59 @@ void separate_mesh(std::uint32_t count, bool coop, bool ability_triage, unsigned
             "a pause and resume pair is never refused");
     }
     for (auto& match : matches) match->cancel();
+    // #10816: the match objects are reused for the next game, so cancel() ends the finished match's chat.
+    expect(net::ActiveMatchChat::current() == nullptr, "#10816: no chat is published after the match ends");
+    if (coop || ability_triage || workers != 1) return;
+    // #10816: a second game on the same objects (host and joiners) starts with an empty chat.
+    stage = "second game on the same matches";
+    const ChatHubs finished = hubs;
+    expect(!finished.front()->snapshot()->lines.empty(), "the first game's chat had lines");
+    worlds.clear();
+    for (std::uint32_t peer = 0; peer < count; ++peer) worlds.push_back(require(tactical::TacticalSession::create(initial, rules)));
+    matches[0]->host(0);
+    for (std::uint32_t peer = 1; peer < count; ++peer)
+        matches[peer]->join("127.0.0.1:" + std::to_string(matches[0]->view().port));
+    const auto again = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    const auto wait_again = [&](const auto& predicate) {
+        while (!predicate()) {
+            expect(std::chrono::steady_clock::now() < again, "second game deadline");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    wait_again([&] {
+        for (auto& match : matches) match->pump_setup(selected);
+        return std::all_of(matches.begin(), matches.end(), [](const auto& match) { return match->view().connected; });
+    });
+    matches[0]->start(selected);
+    expect(matches[0]->take_start().has_value(), "second game hands over");
+    for (auto& context : contexts) context.advance_allowed = false;
+    drivers.assign(count, {});
+    hubs.assign(count, nullptr);
+    drivers[0] = keep_chat_hub(matches[0]->driver(initial), hubs[0]);
+    wait_again([&] {
+        ++now;
+        for (std::uint32_t peer = 0; peer < count; ++peer) {
+            if (drivers[peer]) require(drivers[peer](contexts[peer], {}, now));
+            else {
+                matches[peer]->pump_setup(selected);
+                if (matches[peer]->view().accept_enabled) matches[peer]->accept();
+                if (matches[peer]->take_start()) drivers[peer] = keep_chat_hub(matches[peer]->driver(initial), hubs[peer]);
+            }
+        }
+        return std::all_of(drivers.begin(), drivers.end(), [](const auto& driver) { return !!driver; });
+    });
+    // The chat is attached when the drive commits the match, a few drive steps after the handover.
+    for (auto& context : contexts) context.advance_allowed = true;
+    wait_again([&] {
+        ++now;
+        for (std::uint32_t peer = 0; peer < count; ++peer) require(drivers[peer](contexts[peer], {}, now));
+        return std::all_of(hubs.begin(), hubs.end(), [](const auto& hub) { return !!hub; });
+    });
+    for (std::uint32_t peer = 0; peer < count; ++peer) {
+        expect(hubs[peer] && hubs[peer] != finished[peer], "#10816: peer " + std::to_string(peer) + " has a new chat");
+        expect(hubs[peer]->snapshot()->lines.empty(), "#10816: peer " + std::to_string(peer) + " starts the next game with no lines");
+    }
+    for (auto& match : matches) match->cancel();
 }
 
 void shared_builder_matches_former_live_encoding() {

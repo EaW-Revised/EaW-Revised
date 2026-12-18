@@ -64,11 +64,9 @@ is tagged `v<version>-rc<N>` (`v0.3.6-rc1`, N from 1 to 999) with the release ve
 `vX.Y.Z.W` (W from 1 to 999) on top of a stable release branch, cherry-picks only: the release version there is `X.Y.Z.W`,
 it has no `-rc` or `-preview` form, and its update manifest is on the stable channel. The launcher executables' file and product versions are generated from the same
 version. The launcher pin (`config/launcher-pin.json`) is a separate
-product and keeps its own version. The last published release is v0.3.5.
-The published release includes the portable player download with its double-click launcher,
-a debug download, playable space skirmish, LAN and online multiplayer and a partially working Galactic Conquest. The galactic AI is on by default
-in live campaigns; `--eawr-galactic-ai off` switches it off. Keep a candidate local until the
-owner approves the public sync.
+product and keeps its own version. A stable release is tagged `v<version>` (`v0.3.15`; `check-tag` accepts it while `config/release-version.json` says `0.3.15`), its label is the
+bare version, and its update manifest is on the stable channel with the release notes in `notes` (`sign_release.py finish --notes-file`).
+Keep a candidate local until the owner approves the public sync.
 
 ## Preview releases
 
@@ -106,6 +104,16 @@ fresh-user checks → approval/publication. Pool core/viewer work should use sep
 delta-qualification risk at T0+30 minutes; candidate bytes must exist by T0+120 for
 final checks. Cold public CI plus cold hosted builds can exceed three hours and is
 not the planned fast route. No gate is removed to meet a clock.
+
+### The Linux files run beside the Windows ones
+
+Start the Linux build (native build, online viewer, AppImage, `update-manifest-linux.json`) at the moment the Windows cut starts, from the
+commit the Windows binaries name (the kit commit `cut_kit.py` prints as `kit_sha`, which carries `tools/release/kit-label.txt`), so
+publishing waits only for the signing approval. The remote build scripts pass that label to CMake themselves. The build host's lock can be
+held for hours by a queued GitHub CI run of an outside pull request: look at `build.owner` in its lock folder and at `gh run list --status
+queued` before starting, and cancel those runs (they are validated on our side). `upload_release.py` and `check_release_builds.py` read the
+AppImage with `unsquashfs`, or on Linux with the AppImage's own `--appimage-extract` when the tool is missing; on Windows install squashfs-tools
+or run the check on the Linux host.
 
 ### Pool assets are the primary publication route
 
@@ -240,6 +248,12 @@ To check a Windows download, open PowerShell in its folder and run
 `Get-FileHash .\eaw-revised-<version>-windows-x64-player.zip` (use your downloaded file's name).
 The Hash must match that file's line in the appropriate checksum file; ignore letter case.
 For Linux, run `sha256sum -c SHA256SUMS-linux-x64.txt` beside the downloaded Linux files.
+
+A release whose players carry the movie decoder (`--movie-decoder`) also ends with this line:
+
+> This software uses libraries from the FFmpeg project under the LGPLv2.1. Licence:
+> <https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html> Source: <https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz>
+> (also in the download, under `sources/`).
 
 There is no separate Linux player zip download (owner 12-07, from v0.3.13 and v0.3.14-preview.1): the AppImage is the Linux player. `package_release.py --platform linux-x64 --godot ...` still writes `eaw-revised-<version>-linux-x64-player.zip`, because `linux_appimage.py` packs the AppImage from it and the Linux player gate runs on it, but that zip is a build intermediate: do not upload it, and `package_release.py` leaves it out of `SHA256SUMS.txt` (also with `--sums-only`).
 
@@ -435,6 +449,9 @@ For a public package, add `local_inputs.revised_layer` pointing to a zip whose r
 `Data/Audio` and `Data/XML` directories, and set `public` to `true`. The selected host verifies the transfer and safely
 extracts it; the packager checks the extracted files against the reviewed manifest. A pre-staged `revised_layer`
 path relative to the host base is also supported.
+For the [movie decoder](../third_party/ffmpeg/README.md), add `local_inputs.movie_decoder` pointing to a zip of the Windows
+package folder (`cut_kit.py --movie-decoder <folder>` makes it). The host checks its hash and unpacks it; the packager verifies
+the content against `third_party/ffmpeg/lock.json`. A public package without it is made with a warning.
 
 For a Linux cross-build, `linux_cross_build.py --ref <sha> --host <cross-host> --kit --no-test` builds the kit targets,
 relay viewer and private symbols under the normal VM admission and slot queue. On the source checkout that owns those
@@ -525,6 +542,57 @@ Exit codes: 0 done, 2 usage, 3 a check refused, 4 a `gh` call failed, 5 created 
   the Godot licence texts for it).
 - **No graphical test results.** GPU tests are not run on the hosted runners.
 
+## Windows installer
+
+A per-user setup program offered beside the portable player zip, which stays. **It is not published without the owner's
+word**: the signing workflow builds it only when `installer` is ticked, and `upload_release.py` uploads it only when the
+release folder holds it, and then only a setup that is named for the tag, listed in `SHA256SUMS.txt` with its SHA-256 and
+signed; any other `*-setup.exe` in the folder (a local unsigned build, a leftover) refuses the upload (exit 3).
+
+```sh
+# unsigned, for testing, from any Windows player zip (needs NSIS 3.08 or newer: `makensis`, Windows or Linux)
+python tools/release/build_installer.py eaw-revised-<tag>-windows-x64-player.zip --out <dir> [--makensis <exe>]
+
+# signed, on the signing host, after `finish` (the workflow's Installer step)
+python tools/release/sign_release.py installer <unsigned release dir> --final <final dir>
+```
+
+The second command builds the setup from the **final, signed** player zip, so the programs inside it are the signed ones,
+signs the uninstaller while NSIS builds it and then the setup file, adds the setup to the final `SHA256SUMS.txt` and notes
+it in `signing-receipt.json`; `verify` checks it like the other signed files. The signing host needs the `nsis` package
+(`tools/release/signing_host/setup-signing-host.sh` installs and checks it; a host set up earlier needs
+`apt-get install nsis` once).
+
+| | |
+|---|---|
+| File | `eaw-revised-<tag>-windows-x64-setup.exe` |
+| Tool | NSIS (zlib/libpng licence), zlib compression only, script `tools/release/installer/eawr-setup.nsi` |
+| Version | the release version, as `Revised Launcher.exe` carries it |
+| Folder | `%LOCALAPPDATA%\Programs\EaW Revised`, no administrator rights (`/D=<folder>` for another empty folder; the path may be at most 259 - 40 - the longest file path of the zip characters, 146 for v0.3.15, so that `updates\versions\<version>\` still fits Windows' 260) |
+| Contents | exactly the files of the player zip, plus `uninstall.exe` |
+| Shortcuts | Start menu `EaW Revised`; desktop `EaW Revised` only when ticked (`/DESKTOP` with `/S`) |
+| Entry | Apps and features / Add or remove programs, per user |
+
+- **Updates.** The install folder is an ordinary player folder: the launcher downloads newer versions into `updates\`
+  inside it, as in an unzipped copy. The version shown in Apps and features stays the one the setup installed.
+- **Running setup again** (newer or older) removes the files the previous setup wrote and writes its own; `updates\` and
+  the shortcuts stay, and the launcher still starts the newest version it has.
+- **Uninstall** removes the files setup wrote, `updates\` and the shortcuts. Settings, saved games, replays, profiles
+  (`%APPDATA%\Godot\app_userdata\EAWR Viewer` and `EAWR Mods`) and mods in the game folder stay. A box that is not
+  ticked by default removes those two user data folders too (`/REMOVEDATA` with `/S`); mods are never removed. A file
+  someone else put into the install folder stays, and then so does the folder.
+- **Whose folder it is.** Setup writes `eawr-setup.marker` next to `uninstall.exe` and an `InstallLocation` value in its
+  HKCU Apps and features entry. It runs a folder's `uninstall.exe` (to replace the previous files) only when the marker
+  and an entry naming that very folder are both there; any other folder that holds files, such as another program's with
+  its own `uninstall.exe`, is refused with exit code 3 and left alone. The entry names one folder, and an account has one
+  entry: while an installation is registered and its folder still holds `uninstall.exe` and the marker, setup into any
+  other folder (`/D=`) is refused with exit code 3 and a message naming the registered folder. Remove the first
+  installation, or install over it by choosing its folder.
+- **A portable copy** on the same PC is not touched: setup refuses to write into a folder that holds other files. The two
+  have their own folders, their own `updates\` and update channel, and their own shortcuts, and share the per-user data:
+  settings, saved games, profiles. Removing that data at uninstall therefore also removes it for the portable copy.
+- While the game or the launcher runs from the install folder, setup and uninstall ask to close it (silent: exit code 2).
+
 ## Code signing
 
 Windows executables are signed with Azure Artifact Signing (Authenticode, SHA-256, RFC 3161 timestamp). A release is
@@ -566,6 +634,7 @@ The details of each step follow.
    `runtime.json`, the folder `SHA256SUMS`, `update-manifest.json` (its `signature` stays `""`) and `SHA256SUMS.txt`.
    `verify` proves the final set. Without the `SIGNING_*` account variables `sign` is a dry run that signs nothing.
    `finish --notes-file <release body>` puts the release notes into the final `update-manifest.json` (see "Release notes in the update manifest").
+   `installer`, only when asked for, builds and signs the Windows installer from that final set (see "Windows installer").
 4. The maintainer fetches the result and runs `python tools/release/sign_release.py verify <release dir> --final <final dir> --subject <name>`
    (and the fresh-user gate on the signed bytes), uploads the final archives to the draft, and the rest of the recipe applies unchanged.
 

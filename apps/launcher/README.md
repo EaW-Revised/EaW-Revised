@@ -230,6 +230,26 @@ job object (the manager and its helpers, never a game) and EAWR starts the manag
 
 Test hooks: `EAWR_WATCHDOG_PROMPT_AFTER_MS` and `EAWR_WATCHDOG_AUTO_END_AFTER_PROMPT_MS` shorten the two waits.
 
+## Starting from the Steam library (prototype, not packaged)
+
+`eawr_steam_start.exe` (`src/steam_start.cpp`) can take the place of the game's Forces of Corruption entry,
+`runme2.exe` at the install root, which Steam starts for that Play choice. Revised Launcher does the swap, off by
+default: it keeps the original as `runme2.eawr-original.exe` and writes `runme2.eawr.json` (`{"eawr":"<path of
+EAWR.exe>"}`). The stand-in then starts `EAWR.exe --mods --game-root <that folder>`, which opens Revised Launcher,
+and waits. The launcher and the game it starts are children of the process Steam started, with Steam's environment
+(`SteamAppId`) and the library path inherited, so Steam's overlay, playtime and friend status apply to the game; the
+"playing" status lasts as long as the launcher stays open. It starts the kept original instead when EAWR is gone or the
+start carries `STEAMMOD=` / `MODPATH=`. Steam's other arguments follow `--game-root` unchanged; EAWR skips what it does not
+know and writes one line about it to `launcher.log`. A file that carries the stand-in's mark is never started, so a
+stand-in kept by mistake as the original ends in a message, not in a chain of processes. Steam's "Verify integrity of
+game files" puts the original back.
+
+When Steam started it, the viewer loads the player's own `corruption\steam_api64.dll` (named by the stand-in in
+`EAWR_STEAM_API`, only with `SteamAppId=32470`), initialises it and calls nothing else
+(`apps/viewer/src/steam_library.cpp`). The named file is loaded only when, with links and junctions resolved, it is
+that file inside the game folder the viewer was started with; anything else is refused with one log line. EAWR ships no Steamworks header or binary. The release tools do not package
+the stand-in; that needs the owner's decision.
+
 ## Linux: `eawr` and the AppImage
 
 `eawr` (target `eawr_launcher` on Linux) is the same launcher: `launcher_flow`, `install_discovery`, `instance` and

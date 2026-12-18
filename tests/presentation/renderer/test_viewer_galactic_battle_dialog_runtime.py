@@ -171,6 +171,54 @@ class GalacticBattleDialogRuntime(unittest.TestCase):
                             self.assertEqual(image.size, resolution)
                     print("Pending retreat captures:", resolution, directory)
 
+    def test_retreat_hangs_where_stay_out_does(self):
+        """#10801: the battle prompt's Retreat and the join prompt's "Stay out" share one place under the shell, with the
+        stock HUD art and, on a mod host, the mod's, at 16:9 and 16:10. The pictures are all taken before the check."""
+        mod_root = os.environ.get("EAWR_REMAKE_MOD_ROOT")
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-retreat-place-"))
+        driver = directory / "driver.gd"
+        rects = {}
+        for mod in (None, mod_root) if mod_root else (None,):
+            for resolution in ((1280, 720), (1920, 1080), (1680, 1050)):
+                for fixture, name in (("battle-retreat", "pending_retreat"), ("battle-join", "stay_out")):
+                    key = (bool(mod), resolution, name)
+                    tag = "%s-%sx%s-%s" % ("mod" if mod else "stock", *resolution, name)
+                    report = directory / (tag + ".json")
+                    driver.write_text('''extends SceneTree
+var started = 0.0
+func _initialize():
+    var instance = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
+    root.add_child(instance)
+    current_scene = instance
+func _process(delta):
+    started += delta
+    var button = root.find_child("%s", true, false)
+    if (button == null or not button.is_visible_in_tree()) and started < 120.0: return false
+    if started < 1.5: return false
+    root.get_texture().get_image().save_png(%s)
+    current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+    quit()
+    return false
+''' % (name, json.dumps(str(directory / (tag + ".png")).replace("\\", "/"))), encoding="utf-8")
+                    command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "%sx%s" % resolution,
+                               "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(driver), "--",
+                               "--eawr-galactic", "synthetic", "--eawr-galactic-hud-fixture", fixture,
+                               "--eawr-game-root", support.GAME_ROOT, "--eawr-galactic-paused", "yes",
+                               "--eawr-report", str(report)]
+                    if mod:
+                        command += ["--eawr-mod-root", mod]
+                    result = subprocess.run(command, cwd=support.ROOT, capture_output=True, text=True, timeout=300)
+                    (directory / (tag + ".log")).write_text(result.stdout + result.stderr, encoding="utf-8")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    dialog = json.loads(report.read_text(encoding="utf-8"))["battle_dialog"]
+                    rects[key] = next(row for row in dialog["controls"] if row["name"] == name)["rect"]
+        print("Retreat placement captures:", directory, rects)
+        for (mod, resolution, name), rect in rects.items():
+            if name == "pending_retreat":
+                with self.subTest(mod=mod, resolution=resolution):
+                    for got, wanted in zip(rect, rects[(mod, resolution, "stay_out")]):
+                        self.assertAlmostEqual(got, wanted, delta=1.0)
+
     def test_pending_retreat_click_issues_exactly_one_order(self):
         # #9634: a real press and release on the enabled button dispatches exactly one retreat (the repeat
         # press is latched in dispatch_battle_choice, covered by the dialog model tests). The disabled button never dispatches.

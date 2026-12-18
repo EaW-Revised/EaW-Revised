@@ -386,6 +386,23 @@ void Loader::load_special_redirect(UnitType& unit, sim::tactical::SpecialAbility
         }
         special.redirect_activate_sfx = child_text("SFXEvent_Activate");
     }
+    if (special_kind == sim::tactical::SpecialAbilityKind::absorb_blaster) {
+        // WABS-02: Validate_Data reports a value outside its range and clears it to zero. The amount has no
+        // upper bound there; ours saturates at the largest health.
+        const auto read_range = [&](const std::string_view tag, const std::int64_t whole_max, const bool saturate) {
+            const auto value = child_text(tag);
+            const auto parsed = real(unit.id, tag, value);
+            if (!parsed) return Fixed{};
+            const auto limit = whole_max * Fixed::scale;
+            if (parsed->raw() >= 0 && parsed->raw() <= limit) return *parsed;
+            report_.missing(unit.id, std::string(tag), value, "outside the authored range");
+            return saturate && parsed->raw() > limit ? Fixed::from_raw(limit) : Fixed{};
+        };
+        special.absorb_chance = read_range("Absorb_Chance", 1, false);
+        special.absorb_percentage = read_range("Damage_Absorb_Percentage", 1, false);
+        special.absorb_amount = read_range("Damage_Absorb_Amount", sim::tactical::max_durability_health, true);
+        special.absorb_activate_sfx = child_text("SFXEvent_Activate");
+    }
 }
 
 } // namespace eawr::units::unit_tables_detail

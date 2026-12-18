@@ -2,6 +2,16 @@
 
 # HUD movies (G12)
 
+## Decoder library, 2026-12-14
+
+A package with the movie decoder (FFmpeg 8.1.4, Bink parts only;
+[README](../../third_party/ffmpeg/README.md)) plays the HUD movies, the startup movies and the credits on Windows,
+Linux and macOS from the player's own files. The viewer tries it first, then the DLL helper described next,
+then the converted cache; the order, the limits and the colour conversion are HMV-01 to HMV-04 in
+[movie-decoding.md](../behaviour/movie-decoding.md). Without the library everything below applies unchanged.
+`EAWR_BINK_TRACE=1` works with both decoders. This supersedes the 2026-09-26 decision below not to ship FFmpeg:
+its duties are met by separate shared libraries with the licence, the build options and the source archive in each package.
+
 ## Runtime playback and validation, 2026-10-30
 
 The viewer can play Bink 1 HUD movies using the player's installed `bink2w64.dll`
@@ -48,9 +58,11 @@ reported installation inspection found three copies of `bink2w64.dll` and no
 `binkw32.dll` within three directory levels. A remote isolated probe confirmed
 that one installed `bink2w64.dll` can decode Bink 1 portrait and non-alpha
 movies; that does not establish compatibility with every version of the DLL.
-Malformed input also caused native crashes and timeouts, so the decoder must run
-in a bounded child process, not in the viewer. The bundled-FFmpeg conversion
-alternative remains under consideration if that route cannot be delivered.
+Malformed input also caused native crashes and timeouts, so the player's DLL must
+run in a bounded child process, not in the viewer. The movie decoder library that
+is now asked first (HMV-03 in [movie-decoding.md](../behaviour/movie-decoding.md))
+runs inside the viewer, on the movie's own thread: damaged movies end there with an
+error, and the checks and limits are HMV-04.
 
 The conversion decision and implementation described below document the fallback
 that preceded the direct playback implementation.
@@ -101,10 +113,10 @@ independently open its `Movie_File` through the same VFS. Keep `Alpha` and
 | Route | Licence and distribution obligations | Decision |
 |---|---|---|
 | Godot built-in VideoStreamTheora | Godot is MIT; libtheora is BSD-style. Retain Godot's and its third-party copyright and licence notices, as the viewer already must. Plays Theora in Ogg, not Bink. | Plays the converted cache. |
-| FFmpeg's open Bink 1 decoder, dynamically linked | The decoder source is LGPL-2.1-or-later. An LGPL-only FFmpeg build lets the application code stay MIT. Distributing it means shipping the licence and notices, the matching library source and build information, and allowing the LGPL parts to be replaced and relinked. Avoid `--enable-gpl` and `--enable-nonfree` builds. | Viable, with packaging and compliance work on every release. |
+| FFmpeg's open Bink 1 decoder, dynamically linked | The decoder source is LGPL-2.1-or-later. An LGPL-only FFmpeg build is compatible with the application code, which is GPL-3.0-or-later, like the rest of the project. Distributing it means shipping the licence and notices, the matching library source and build information, and allowing the LGPL parts to be replaced and relinked. Avoid `--enable-gpl` and `--enable-nonfree` builds. | Viable, with packaging and compliance work on every release. |
 | FFmpeg statically linked | LGPL permits it only with a way to relink against a modified library (object files or equivalent), plus source and notices. A GPL-enabled build makes the distributed combination GPL; nonfree builds may not be redistributable. | Unnecessary obligations. |
 | RAD Bink SDK | Proprietary, licensed per product and platform; the retail DLL grants no right to redistribute or integrate the SDK. | Not downloaded, linked or bundled. |
-| User-side FFmpeg conversion | The player supplies and runs an independent FFmpeg; our script starts it as a separate process with an argument list and links nothing. We distribute no FFmpeg, so no library redistribution duty arises for this MIT project. The source and converted files stay on the player's machine. Bundling FFmpeg later needs a new review of that exact build. | **Selected**: the least obligation. |
+| User-side FFmpeg conversion | The player supplies and runs an independent FFmpeg; our script starts it as a separate process with an argument list and links nothing. We distribute no FFmpeg, so no library redistribution duty arises for this project. The source and converted files stay on the player's machine. Bundling FFmpeg later needs a new review of that exact build. | **Selected**: the least obligation. |
 
 Sources checked 2026-09-26: [FFmpeg Bink decoder licence header](https://raw.githubusercontent.com/FFmpeg/FFmpeg/master/libavcodec/bink.c),
 [FFmpeg licensing/checklist](https://ffmpeg.org/legal.html),

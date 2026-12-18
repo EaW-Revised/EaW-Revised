@@ -1,4 +1,5 @@
 #include "galactic_support.hpp"
+#include "../../src/campaign/story_battle.hpp"
 #include "game_session_loopback.hpp"
 
 #include "eawr/campaign/game_session.hpp"
@@ -384,6 +385,108 @@ void tactical_nesting() {
         if (reference.empty()) reference = hashes;
         else expect(hashes == reference, std::to_string(workers) + " workers: enter, fight and return hashes agree");
     }
+}
+
+// WST-41: a lock a galactic plot set is in the setup of the next battle the session stages.
+void story_locks_reach_the_battle() {
+    namespace st = galactic::story;
+    const eawr::sim::InlineExecutor executor;
+    const auto setup = eawr::campaign::build_synthetic_campaign(coop_campaign()).value();
+    auto game = GameSession::create(setup).value();
+    st::EventDef lock;
+    lock.name = "UNLOCK"; lock.type = "STORY_ELAPSED"; lock.params[0] = {"0"};
+    lock.reward_type = "NEW_POWER_FOR_ALL"; lock.reward_params[0] = {"Ace"}; lock.reward_params[1] = {"Heal"};
+    st::SubPlotDef plot; plot.name = "P.xml"; plot.owner = 1; plot.active = true; plot.events = {lock};
+    expect(bool(game.install_story({}, {{1, "p.xml"}}, {plot})), "the lock plot installs");
+    for (int i = 0; i < 3; ++i) expect(bool(game.step(executor)), "the galaxy steps");
+    auto conflict = conflict_record(setup);
+    conflict.tactical.campaign.emplace();
+    for (const tactical::PlayerId player : {1U, 2U}) {
+        tactical::EconomyPlayer account; account.player = player; account.population_cap = 10;
+        account.credit_cap = math::Fixed::from_integer(1000).value(); account.ai = player == 2;
+        conflict.tactical.campaign->players.push_back(account);
+    }
+    auto content = battle_content(conflict);
+    content.economy.campaign = true; content.economy.players = conflict.tactical.campaign->players;
+    const auto staged = game.stage_battle(conflict, content, eawr::campaign::ScriptRequirement::none);
+    expect(bool(staged), "the battle stages");
+    if (!staged) { std::cerr << staged.error().code << ": " << staged.error().message << '\n'; return; }
+    expect(bool(game.step(executor)) && game.battle(), "the battle is entered");
+    const auto recorded = game.battle_record();
+    expect(recorded && recorded->setup.campaign && recorded->setup.campaign->ability_locks.size() == 1
+            && recorded->setup.campaign->ability_locks.front().player == 1
+            && recorded->setup.campaign->ability_locks.front().ability == "HEAL"
+            && !recorded->setup.campaign->ability_locks.front().locked,
+        "WST-41: the staged battle gets the plot's unlock");
+}
+
+// WST-35: a space battle loads the plot a STORY_SPACE_TACTICAL event names, keeps it over a save inside the battle, and
+// drops it when the battle ends or does not stage.
+void space_battle_loads_its_plot() {
+    namespace st = galactic::story;
+    const eawr::sim::InlineExecutor executor;
+    const auto setup = eawr::campaign::build_synthetic_campaign(coop_campaign()).value();
+    const auto record = conflict_record(setup);
+    const auto content = battle_content(record);
+    st::EventDef space;
+    space.name = "SPACE"; space.type = "STORY_SPACE_TACTICAL"; space.params[0] = {"Generic_Space.xml"}; space.perpetual = true;
+    st::SubPlotDef galaxy_plot; galaxy_plot.name = "G.xml"; galaxy_plot.owner = 1; galaxy_plot.active = true;
+    galaxy_plot.events = {space};
+    st::EventDef inside; inside.name = "INSIDE"; inside.type = "STORY_AI_NOTIFICATION";
+    st::SubPlotDef battle_plot; battle_plot.name = "B.xml"; battle_plot.active = true; battle_plot.events = {inside};
+    const auto install = [&](GameSession& game) {
+        expect(bool(game.install_story({}, {{1, "g.xml"}}, {galaxy_plot})), "the galaxy plot installs");
+        game.set_story_missions({{"GENERIC_SPACE.XML", {battle_plot}}});
+    };
+    const auto asked = [](const GameSession& game) { return game.story_engine()->state().battle_plots.size(); };
+    auto game = GameSession::create(setup).value();
+    install(game);
+    auto unsupported = record;
+    unsupported.seats.insert(unsupported.seats.end() - 1, campaign::BattleSeat{{3}, 3});
+    expect(!game.stage_battle(unsupported, content, eawr::campaign::ScriptRequirement::none) && asked(game) == 0,
+        "a battle that does not stage leaves no plot behind");
+    expect(bool(game.stage_battle(record, content, eawr::campaign::ScriptRequirement::none)), "the battle stages");
+    expect(bool(game.step(executor)) && game.battle(), "the battle is entered");
+    if (!game.battle()) return;
+    expect(asked(game) == 1 && game.conflict()->tactical.story.has_value(), "the starting battle asks for the plot");
+    const auto hooks = game.story_battle_hooks(*game.conflict());
+    expect(hooks && hooks.value().has_value(), "the named plot loads into the battle");
+    const auto saved = game.save_checkpoint_state();
+    expect(bool(saved), "a save inside the battle");
+    if (saved) {
+        auto loaded = GameSession::create(setup).value();
+        install(loaded);
+        loaded.set_conflict_service({}, [content](const campaign::ConflictRecord&) {
+            return eawr::core::Result<tactical::TacticalContent>::success(content);
+        }, {}, eawr::campaign::ScriptRequirement::none);
+        const auto restored = loaded.load_checkpoint_state(saved.value());
+        expect(bool(restored), "the save loads");
+        if (!restored) std::cerr << restored.error().code << ": " << restored.error().message << '\n';
+        expect(restored && asked(loaded) == 1 && loaded.battle() && loaded.conflict()->tactical.story.has_value(),
+            "the loaded game is in the battle and holds its plot");
+        expect(restored && loaded.state_sha256() == game.state_sha256(), "the loaded game has the saved state");
+    }
+    const auto defender = std::find_if(record.forces.begin(), record.forces.end(), [](const auto& force) { return force.owner == 2; })->id;
+    expect(bool(game.submit({{1, {1}, 1},
+               tactical_input(record, {{0, 1, 1}, {defender}, tactical::DamagePayload{math::Fixed::from_integer(1000).value()}})})),
+        "the defender is destroyed");
+    while (game.mode() == campaign::SessionMode::battle && game.completed_tick() < 20) expect(bool(game.step(executor)), "the battle steps");
+    expect(game.mode() == campaign::SessionMode::galaxy && asked(game) == 0, "the battle's end drops the plot");
+}
+
+void battle_plots_keep_their_player() {
+    namespace st = galactic::story;
+    campaign::StoryBattleRuntime::Spec spec;
+    spec.owner = 1;
+    st::SubPlotDef mission; mission.name = "MISSION.XML"; mission.active = true;
+    st::SubPlotDef asked; asked.name = "GENERIC.XML"; asked.active = true; asked.owner = 2;
+    spec.subplots = {mission, asked};
+    const auto runtime = campaign::StoryBattleRuntime::create(std::move(spec));
+    expect(bool(runtime), "a battle story with two players' plots is created");
+    if (!runtime) return;
+    const auto& plots = runtime.value()->engine().definitions();
+    expect(plots.size() == 2 && plots[0].owner == 1 && plots[1].owner == 2,
+        "WST-35: a mission plot is the local player's; an asked plot keeps the player who asked");
 }
 
 void campaign_battle_debug_permission() {
@@ -792,6 +895,9 @@ int case_galactic_game_session_tests() {
     allocator_extension();
     auto_resolve_seam();
     tactical_nesting();
+    story_locks_reach_the_battle();
+    space_battle_loads_its_plot();
+    battle_plots_keep_their_player();
     campaign_battle_debug_permission();
     multiplayer_boolean_pause_and_child();
     battle_context_hash();

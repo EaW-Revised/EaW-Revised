@@ -945,6 +945,8 @@ void Engine::maintain_category(PlayerAi& player, const std::string& category, st
         if (!proposable(player, player.functions[goal.function]) || like_kept(goal)) break;
         if (goal.potential && !test_valid(player, goal)) {
             register_activation(player, goal, false);
+            // GS-31: a failed check stays failed for the pass, so a pass 2 draw fails without a new selection.
+            pool.front().potential->valid = false;
             break;
         }
         pool.erase(pool.begin());

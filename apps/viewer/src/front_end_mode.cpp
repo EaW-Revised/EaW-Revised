@@ -26,6 +26,7 @@
 #include "skirmish_setup_mode.hpp"
 #include "viewer_path.hpp"
 #include "bink_child.hpp"
+#include "movie_library.hpp"
 #include <godot_cpp/classes/video_stream_player.hpp>
 #include "ui/movie_player.hpp"
 #include "viewer_mounted_mods.hpp"
@@ -68,6 +69,7 @@
 #include <godot_cpp/classes/input_event_key.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/item_list.hpp>
+#include <godot_cpp/classes/v_scroll_bar.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/scene_tree.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
@@ -85,6 +87,8 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <memory>
+#include <mutex>
 #include <fstream>
 #include <map>
 #include <set>
@@ -292,49 +296,27 @@ private:
 // (out/pw/9022-movie-audio/volume-query.md) found no slider reaching Bink's driver, so this is the owner's
 // observed rule, not a verified retail mixer path (FES-16).
 constexpr const char* startup_movie_bus = audio_buses::movie_bus_name;
-class StartupMovieAudio final {
+// FES-16: the decoded sound of one startup movie, shared by the movie's decoder thread (which adds each frame's samples as
+// it decodes and tops the output up) and the main thread (which starts the output with the first picture and stops it).
+// Every step holds the mutex, so the output has one writer at a time; close() ends the decoder's part for good.
+class StartupSoundFeed final {
 public:
-    StartupMovieAudio(Node& parent, std::string name, const std::uint32_t rate, const std::uint32_t channels)
-        : name_(std::move(name)), rate_(rate), channels_(channels) {
-        // The saved levels reach the buses before the startup sequence (viewer_host_ready), so the first
-        // frame already plays at the configured master; a run without them uses the default levels.
-        (void)audio_buses::open_movie_bus();
-        generator_.instantiate();
-        generator_->set_mix_rate(static_cast<float>(rate));
-        generator_->set_buffer_length(0.5F);
-        player_ = memnew(AudioStreamPlayer);
-        player_->set_bus(startup_movie_bus);
-        player_->set_stream(generator_);
-        parent.add_child(player_);
-    }
-    ~StartupMovieAudio() {
-        UtilityFunctions::print("EAWR startup movie audio: ", text(name_), " rate=", static_cast<int64_t>(rate_),
-                                " channels=", static_cast<int64_t>(channels_),
-                                " pushed_seconds=", static_cast<double>(pushed_) / static_cast<double>(rate_),
-                                " peak=", static_cast<int64_t>(peak_), " skips=", static_cast<int64_t>(skips_),
-                                " complete=", complete_);
-        // Skip, end and mode exit all come here: the sound stops with the picture.
-        player_->stop();
-        player_->queue_free();
-    }
-    StartupMovieAudio(const StartupMovieAudio&) = delete;
-    StartupMovieAudio& operator=(const StartupMovieAudio&) = delete;
     void add(const BinkFrame& frame) {
-        (void)movie_audio::append_stereo(frame.pcm, channels_, pending_);
+        std::lock_guard lock(mutex_);
+        if (closed_) return;
+        (void)movie_audio::append_stereo(frame.pcm, frame.audio_channels, pending_);
         peak_ = std::max(peak_, movie_audio::peak(frame.pcm));
+        push_locked();
     }
-    // Starts the output on the first call, then tops its buffer up from the decoded samples.
-    void feed() {
-        if (playback_.is_null()) {
-            player_->play();
-            playback_ = player_->get_stream_playback();
-            if (playback_.is_null()) return;
-            // The engine's playback keeps only a plain pointer to its generator, and the sound thread still reads it while
-            // it fades the sound out after stop(). Without this reference the generator could be gone by then, and a
-            // garbage sample rate there makes the sound thread loop for ever and freezes the game at its next sound.
-            playback_->set_meta("generator", generator_);
-            capacity_ = static_cast<std::uint64_t>(std::max<int32_t>(0, playback_->get_frames_available()));
-        }
+    void pump() { std::lock_guard lock(mutex_); push_locked(); }
+    void start(Ref<AudioStreamGeneratorPlayback> playback) { std::lock_guard lock(mutex_); if (!closed_) { playback_ = playback; push_locked(); } }
+    void close() { std::lock_guard lock(mutex_); closed_ = true; playback_.unref(); }
+    [[nodiscard]] bool empty() const { std::lock_guard lock(mutex_); return pending_.size() == read_; }
+    [[nodiscard]] std::uint64_t pushed() const { std::lock_guard lock(mutex_); return pushed_; }
+    [[nodiscard]] std::uint32_t peak() const { std::lock_guard lock(mutex_); return peak_; }
+private:
+    void push_locked() {
+        if (closed_ || playback_.is_null()) return;
         const std::size_t waiting = (pending_.size() - read_) / 2;
         const auto room = static_cast<std::size_t>(std::max<int32_t>(0, playback_->get_frames_available()));
         const std::size_t count = std::min(waiting, room);
@@ -349,26 +331,84 @@ public:
         if (read_ == pending_.size()) { pending_.clear(); read_ = 0; }
         else if (read_ > pending_.size() / 2) { pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(read_)); read_ = 0; }
     }
+    mutable std::mutex mutex_;
+    Ref<AudioStreamGeneratorPlayback> playback_;
+    std::vector<float> pending_;
+    std::size_t read_{};
+    std::uint64_t pushed_{};
+    std::uint32_t peak_{};
+    bool closed_{};
+};
+
+// FES-16: how far a startup movie's decoder runs ahead of its picture (about 1 s of 800x600 frames), on top of the sound
+// Bink itself puts in the first frame.
+constexpr std::size_t startup_read_ahead_frames = 48;
+constexpr std::size_t startup_read_ahead_bytes = std::size_t{64} << 20;
+
+class StartupMovieAudio final {
+public:
+    StartupMovieAudio(Node& parent, std::string name, const std::uint32_t rate, const std::uint32_t channels,
+                      std::shared_ptr<StartupSoundFeed> feed)
+        : name_(std::move(name)), rate_(rate), channels_(channels), feed_(std::move(feed)) {
+        // The saved levels reach the buses before the startup sequence (viewer_host_ready), so the first
+        // frame already plays at the configured master; a run without them uses the default levels.
+        (void)audio_buses::open_movie_bus();
+        generator_.instantiate();
+        generator_->set_mix_rate(static_cast<float>(rate));
+        // Room for all the sound decoded ahead: Bink's own lead and the decoder's read-ahead (startup_read_ahead).
+        generator_->set_buffer_length(2.0F);
+        player_ = memnew(AudioStreamPlayer);
+        player_->set_bus(startup_movie_bus);
+        player_->set_stream(generator_);
+        parent.add_child(player_);
+    }
+    ~StartupMovieAudio() {
+        UtilityFunctions::print("EAWR startup movie audio: ", text(name_), " rate=", static_cast<int64_t>(rate_),
+                                " channels=", static_cast<int64_t>(channels_),
+                                " pushed_seconds=", static_cast<double>(feed_->pushed()) / static_cast<double>(rate_),
+                                " peak=", static_cast<int64_t>(feed_->peak()), " skips=", static_cast<int64_t>(skips_),
+                                " complete=", complete_);
+        // The decoder thread stops feeding before the output stops. Skip, end and mode exit all come here: the sound stops
+        // with the picture.
+        feed_->close();
+        player_->stop();
+        player_->queue_free();
+    }
+    StartupMovieAudio(const StartupMovieAudio&) = delete;
+    StartupMovieAudio& operator=(const StartupMovieAudio&) = delete;
+    // Starts the output with the first picture; from then on the decoder thread keeps it topped up.
+    void start() {
+        if (playback_.is_valid()) return;
+        player_->play();
+        playback_ = player_->get_stream_playback();
+        if (playback_.is_null()) return;
+        // The engine's playback keeps only a plain pointer to its generator, and the sound thread still reads it while
+        // it fades the sound out after stop(). Without this reference the generator could be gone by then, and a
+        // garbage sample rate there makes the sound thread loop for ever and freezes the game at its next sound.
+        playback_->set_meta("generator", generator_);
+        capacity_ = static_cast<std::uint64_t>(std::max<int32_t>(0, playback_->get_frames_available()));
+        feed_->start(playback_);
+    }
+    void pump() { if (playback_.is_valid()) feed_->pump(); }
     [[nodiscard]] std::uint64_t queued() const {
         if (playback_.is_null()) return 0;
         const auto room = static_cast<std::uint64_t>(std::max<int32_t>(0, playback_->get_frames_available()));
         return capacity_ > room ? capacity_ - room : 0;
     }
     [[nodiscard]] double seconds() const {
-        return movie_audio::audio_seconds(pushed_, queued(), rate_, AudioServer::get_singleton()->get_output_latency());
+        return movie_audio::audio_seconds(feed_->pushed(), queued(), rate_, AudioServer::get_singleton()->get_output_latency());
     }
-    [[nodiscard]] bool drained() const { return pending_.size() == read_ && queued() == 0; }
+    [[nodiscard]] bool drained() const { return feed_->empty() && queued() == 0; }
     // Underruns while the movie was still delivering samples (the tail after it is silence by design).
     void last_frame_shown() { if (playback_.is_valid()) skips_ = playback_->get_skips(); complete_ = true; }
 private:
     std::string name_;
-    std::uint32_t rate_{}, channels_{}, peak_{};
+    std::uint32_t rate_{}, channels_{};
+    std::shared_ptr<StartupSoundFeed> feed_;
     Ref<AudioStreamGenerator> generator_;
     Ref<AudioStreamGeneratorPlayback> playback_;
     AudioStreamPlayer* player_{};
-    std::vector<float> pending_;
-    std::size_t read_{};
-    std::uint64_t pushed_{}, capacity_{}, skips_{};
+    std::uint64_t capacity_{}, skips_{};
     bool complete_{};
 };
 
@@ -507,12 +547,18 @@ struct FrontEndMode::State final {
     Ref<ImageTexture> startup_texture;
     std::unique_ptr<BinkWorker> startup_worker;
     std::unique_ptr<StartupMovieAudio> startup_audio;
+    std::shared_ptr<StartupSoundFeed> startup_feed;
     BinkFrame startup_held;
     std::uint32_t startup_frames{}, startup_total{}, startup_taken{}, startup_numerator{}, startup_denominator{};
     double startup_elapsed{};
     bool startup_has_held{}, startup_audio_noted{};
     bool startup_active{};
-    // Without the Bink decoder (the Windows player's helper), the movie cache's converted entry plays instead, silently.
+    // One log line per decoded startup movie: its longest main-thread frame and the longest step of the menu battle's
+    // load behind it (FES-16: a frame longer than the sound decoded ahead leaves a gap).
+    std::string startup_stats_name;
+    std::uint64_t startup_last_usec{}, startup_longest_usec{};
+    double startup_longest_preload{};
+    // When no decoder plays the movie (HMV-03), the movie cache's converted entry plays instead, silently.
     VideoStreamPlayer* startup_cached{};
     [[nodiscard]] bool startup_play_cached(std::string_view name);
     void startup_next();
@@ -670,6 +716,7 @@ struct FrontEndMode::State final {
 
 void FrontEndMode::State::startup_finish() {
     startup_audio.reset();
+    if (startup_feed) { startup_feed->close(); startup_feed.reset(); }
     startup_worker.reset();
     startup_cached = nullptr; // freed with the startup layer
     startup_active = false;
@@ -693,8 +740,14 @@ bool FrontEndMode::State::startup_play_cached(const std::string_view name) {
 }
 
 void FrontEndMode::State::startup_next() {
+    if (!startup_stats_name.empty())
+        UtilityFunctions::print("EAWR startup movie frames: ", text(startup_stats_name), " shown=", static_cast<int64_t>(startup_frames),
+                                " longest_frame_ms=", static_cast<int64_t>(startup_longest_usec / 1000),
+                                " longest_battle_load_ms=", static_cast<int64_t>(startup_longest_preload * 1000.0));
+    startup_stats_name.clear(); startup_longest_usec = 0; startup_longest_preload = 0;
     if (startup_cached) { startup_cached->queue_free(); startup_cached = nullptr; }
     startup_audio.reset();
+    if (startup_feed) { startup_feed->close(); startup_feed.reset(); }
     startup_worker.reset(); startup_texture.unref(); startup_frames = 0; startup_total = 0; startup_taken = 0;
     startup_numerator = 0; startup_denominator = 0; startup_elapsed = 0;
     startup_held = {}; startup_has_held = false; startup_audio_noted = false;
@@ -713,16 +766,24 @@ void FrontEndMode::State::startup_next() {
             startup_sequence.advance(); continue;
         }
         startup_sequence.set_cannot_skip(definition.value().cannot_skip);
-        const auto helper = ViewerPath{utf8(ProjectSettings::get_singleton()->globalize_path("res://common/eawr_bink_helper.exe"))}.native();
-        if (std::error_code missing; !std::filesystem::is_regular_file(helper, missing)) {
+        auto decoder = hud_bink_factory(options.game_root);
+        if (!decoder) {
             if (startup_play_cached(name)) return;
-            UtilityFunctions::printerr("EAWR startup movie unavailable without the Bink decoder or a movie cache entry: ", text(name));
+            UtilityFunctions::printerr("EAWR startup movie unavailable without a movie decoder or a movie cache entry: ", text(name));
             startup_sequence.advance(); continue;
         }
-        const auto game_root = options.game_root;
-        startup_worker = std::make_unique<BinkWorker>([helper, game_root, bytes = std::move(source).value()](std::shared_ptr<std::atomic_bool> cancelled) mutable {
-            return open_bink_child(helper, game_root, std::move(bytes), std::move(cancelled));
-        });
+        // The decoder thread feeds the sound itself, so a busy main thread (the menu battle loads behind the movies)
+        // cannot starve it; the picture follows the sound as before.
+        startup_feed = std::make_shared<StartupSoundFeed>();
+        BinkWorker::ReadAhead ahead;
+        ahead.frames = startup_read_ahead_frames;
+        ahead.bytes = startup_read_ahead_bytes;
+        ahead.decoded = [feed = startup_feed](const BinkFrame& frame) { feed->add(frame); };
+        ahead.idle = [feed = startup_feed] { feed->pump(); };
+        startup_worker = std::make_unique<BinkWorker>([decoder = std::move(decoder), bytes = std::move(source).value()](std::shared_ptr<std::atomic_bool> cancelled) mutable {
+            return decoder(std::move(bytes), std::move(cancelled));
+        }, std::move(ahead));
+        startup_stats_name = std::string(name);
         return;
     }
     startup_finish();
@@ -748,9 +809,9 @@ void FrontEndMode::State::startup_process(const double delta) {
         startup_picture->set_position(Vector2(static_cast<float>(rect.x), static_cast<float>(rect.y)));
         startup_picture->set_size(Vector2(static_cast<float>(rect.width), static_cast<float>(rect.height)));
     }
-    // #9022: one decoded frame waits here while the worker decodes the next; its sound is queued
-    // as soon as it is decoded (Bink front-loads about 0.8 s into the first frame), and the picture
-    // follows the audio clock.
+    // #9022, FES-16: one decoded frame waits here while the worker decodes ahead on its own and queues each frame's sound
+    // as soon as it is decoded (Bink front-loads part of a second into the first frame); the picture follows the audio
+    // clock.
     if (!startup_has_held) {
         BinkFrame frame;
         if (startup_worker->take(frame)) {
@@ -760,22 +821,28 @@ void FrontEndMode::State::startup_process(const double delta) {
             }
             if (frame.audio_rate != 0 && !startup_audio)
                 startup_audio = std::make_unique<StartupMovieAudio>(*startup_layer, std::string(startup_sequence.current()),
-                                                                    frame.audio_rate, frame.audio_channels);
-            if (startup_audio) startup_audio->add(frame);
+                                                                    frame.audio_rate, frame.audio_channels, startup_feed);
             startup_total = frame.total_frames;
             startup_numerator = frame.rate_numerator; startup_denominator = frame.rate_denominator;
             startup_held = std::move(frame); startup_has_held = true;
-            if (++startup_taken < startup_total) startup_worker->request();
+            ++startup_taken;
         } else if (startup_worker->failed()) {
+            if (startup_taken == 0 && startup_play_cached(startup_sequence.current())) { startup_worker.reset(); return; }
             UtilityFunctions::printerr("EAWR startup movie could not be decoded: ", text(startup_sequence.current()));
             startup_sequence.advance(); startup_next();
             return;
         }
     }
     if (startup_frames != 0) startup_elapsed += delta;
-    if (startup_audio && startup_frames != 0) startup_audio->feed();
+    if (startup_audio && startup_frames != 0) startup_audio->pump();
     const double clock = movie_audio::clock(startup_audio != nullptr, startup_audio ? startup_audio->seconds() : 0.0,
                                             startup_elapsed);
+    // After a stall of the main thread the picture goes straight to the frame that is due; the frames in between were heard.
+    if (startup_has_held && startup_frames != 0) {
+        const auto due = movie_audio::due_frames(clock, startup_numerator, startup_denominator, startup_total);
+        BinkFrame next;
+        while (due > startup_frames + 1 && startup_worker->take(next)) { startup_held = std::move(next); ++startup_frames; ++startup_taken; }
+    }
     if (startup_has_held && (startup_frames == 0
             || movie_audio::due_frames(clock, startup_numerator, startup_denominator, startup_total) > startup_frames)) {
         const BinkFrame& frame = startup_held;
@@ -786,7 +853,7 @@ void FrontEndMode::State::startup_process(const double delta) {
         else startup_texture->update(image);
         startup_held = {}; startup_has_held = false;
         // The sound starts with the first picture.
-        if (++startup_frames == 1 && startup_audio) startup_audio->feed();
+        if (++startup_frames == 1 && startup_audio) startup_audio->start();
         if (startup_frames == startup_total && startup_audio) startup_audio->last_frame_shown();
     }
     if (startup_total != 0 && startup_frames == startup_total
@@ -1146,6 +1213,11 @@ void FrontEndMode::State::apply_rule(Entry& entry, const std::string_view dialog
         break;
     case model::GadgetKind::hint:
         entry.control->hide();
+        // #10811 (FES-18): the list only shows text. The original hands a press to every gadget under the pointer, so a
+        // hint list laid over buttons (a mod's layout) takes nothing from them.
+        entry.control->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+        if (auto* list = Object::cast_to<ItemList>(entry.control))
+            list->get_v_scroll_bar()->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
         break;
     default:
         break;
@@ -1250,12 +1322,14 @@ void FrontEndMode::State::show_screen() {
     }
     case model::FrontEndScreen::credits: {
         // FES-08, MNU-07: the credits roll over the menus' place; its end or a skip pops back to the menu that
-        // opened it. The front end keeps no movie cache, so the roll plays over the plain backdrop.
+        // opened it. The front end keeps no movie cache: without a movie decoder the roll plays over the plain backdrop.
         CreditsContext context;
         context.filesystem = resources.filesystem;
         context.fonts = resources.fonts;
         context.language = options.language;
         context.viewport_size = host->get_viewport()->get_visible_rect().size;
+        context.movie_decoder = hud_bink_factory(options.game_root);
+        context.decoder_notice = MovieLibrary::installed() != nullptr;
         credits_screen = memnew(EawrCreditsScreen);
         credits_id = static_cast<int64_t>(credits_screen->get_instance_id());
         if (!credits_screen->show(*host, context)) {
@@ -1956,7 +2030,7 @@ std::optional<int> FrontEndMode::State::run_credits_test() {
         if (nav.current() != S::credits || credits_screen == nullptr || credits_screen->elapsed() < 3.0) return false;
         UtilityFunctions::print("EAWR front end credits ", label, ": lines ", static_cast<int64_t>(credits_screen->line_count()),
                                 "; rolling ", credits_screen->rolling(), "; moved ", credits_screen->scroll_moved(),
-                                "; movie ", credits_screen->movie_player() != nullptr);
+                                "; movie ", credits_screen->movie_playing());
         capture(label);
         click(host->get_viewport()->get_visible_rect().size * 0.5F);
         return true;
@@ -2577,7 +2651,14 @@ bool FrontEndMode::owns_frame() const {
 std::optional<int> FrontEndMode::process() {
     State& state = *state_;
     if (state.startup_active) {
+        // The longest frame by the wall clock (the engine caps the frame time it reports).
+        const auto preload_start = Time::get_singleton()->get_ticks_usec();
+        if (state.startup_frames != 0 && state.startup_last_usec != 0)
+            state.startup_longest_usec = std::max(state.startup_longest_usec, preload_start - state.startup_last_usec);
+        state.startup_last_usec = preload_start;
         state.preload_attract();
+        state.startup_longest_preload = std::max(state.startup_longest_preload,
+            static_cast<double>(Time::get_singleton()->get_ticks_usec() - preload_start) / 1e6);
         state.startup_process(state.host->get_process_delta_time());
         return std::nullopt;
     }

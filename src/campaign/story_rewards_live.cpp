@@ -34,8 +34,9 @@ constexpr std::uint8_t op_black_market = 5; // uint32 player, uint32 item id (it
 constexpr std::uint8_t op_planet_access = 6; // uint32 player (unused), uint64 planet, uint8 operation (0 reveal, 1 restrict, 2 invasion enabled), uint8 flag
 constexpr std::uint8_t op_invade = 7; // uint32 player, uint64 planet, uint64 transport (WST-43 INVADE_PLANET)
 constexpr std::uint8_t op_invade_fleet = 8; // uint32 player, uint64 planet, uint32 count, count uint64 transports (WST-57 Invade)
-// 9 and 10 are the planet site operations of Change_Owner. Every number is a case label of Rewards::replay's one switch, so
-// using a number twice does not compile.
+constexpr std::uint8_t op_planet_site = 9;       // uint32 new owner player, uint64 planet: site and owner only (GA-25)
+constexpr std::uint8_t op_planet_departure = 10; // uint32 old owner player, uint64 planet: that owner's forces leave
+// Every number is a case label of Rewards::replay's one switch, so using a number twice does not compile.
 constexpr std::uint8_t op_buildable_switch = 11; // uint32 player, uint64 type, uint8 disabled (WST-40)
 
 template<class T> core::Result<T> failure(std::string message) {
@@ -386,6 +387,9 @@ core::Result<Outcome> Rewards::tech(gc::GalacticSession& world, const st::Trigge
     if (!player) return declined("no active player of faction " + std::string(token(record, 0)));
     const auto level = integer(token(record, 1));
     if (!level || *level < 0) return declined("level " + std::string(token(record, 1)) + " is not a non-negative number");
+    const auto supported = gc::supported_tech_level(world.setup());
+    if (*level > supported) return declined("level " + std::to_string(*level) + " is past the highest supported tech level "
+        + std::to_string(supported));
     const auto snapshot = world.snapshot();
     const gc::GalacticPlayerEconomy* account = nullptr;
     if (const auto& economy = snapshot->player_economy())
@@ -526,9 +530,8 @@ core::Result<Outcome> Rewards::planet_faction(gc::GalacticSession& world, const 
     auto changed = world.set_planet_faction(planet->second, *owner);
     if (!changed) return core::Result<Outcome>::failure(changed.error());
     if (!changed.value()) return declined("the galaxy cannot give the planet away now: no political control for it, or a native barrier is open (WST-42)");
-    std::vector<std::uint8_t> bytes{op_planet_faction};
-    put(bytes, *owner, 4); put(bytes, planet->second, 8);
-    if (auto recorded = world.append_native_effect(gc::NativeEffectKind::story_reward, std::move(bytes)); !recorded)
+    if (auto recorded = world.append_native_effect(gc::NativeEffectKind::story_reward,
+            story_planet_faction_journal(*owner, planet->second)); !recorded)
         return core::Result<Outcome>::failure(recorded.error());
     return applied();
 }
@@ -706,6 +709,12 @@ core::Result<void> Rewards::replay(gc::GalacticSession& world, const gc::NativeE
         auto changed = world.set_planet_faction(a, static_cast<gc::PlayerId>(player));
         return changed ? core::Result<void>::success() : core::Result<void>::failure(changed.error());
     }
+    case op_planet_site: case op_planet_departure: {
+        if (!in.read(a, 8) || !in.done()) return failure<void>("invalid story planet owner journal");
+        auto changed = op == op_planet_site ? world.set_planet_site_owner(a, static_cast<gc::PlayerId>(player))
+            : world.send_planet_forces_away(a, static_cast<gc::PlayerId>(player));
+        return changed ? core::Result<void>::success() : core::Result<void>::failure(changed.error());
+    }
     case op_planet_access: {
         std::uint64_t operation{}, flag{};
         if (!in.read(a, 8) || !in.read(operation, 1) || operation > 2 || !in.read(flag, 1) || flag > 1 || !in.done())
@@ -770,6 +779,22 @@ core::Result<void> replay_scripted_invasion(gc::GalacticSession& world, const gc
     for (auto& transport : transports) if (!in.read(transport, 8)) return failure<void>("invalid story fleet invasion journal");
     auto queued = world.queue_story_invasion(static_cast<gc::PlayerId>(player), planet, transports);
     return queued ? core::Result<void>::success() : core::Result<void>::failure(queued.error());
+}
+
+std::vector<std::uint8_t> story_planet_site_journal(const gc::PlayerId player, const gc::PlanetId planet) {
+    std::vector<std::uint8_t> bytes{op_planet_site};
+    put(bytes, player, 4); put(bytes, planet, 8);
+    return bytes;
+}
+std::vector<std::uint8_t> story_planet_departure_journal(const gc::PlayerId previous, const gc::PlanetId planet) {
+    std::vector<std::uint8_t> bytes{op_planet_departure};
+    put(bytes, previous, 4); put(bytes, planet, 8);
+    return bytes;
+}
+std::vector<std::uint8_t> story_planet_faction_journal(const gc::PlayerId player, const gc::PlanetId planet) {
+    std::vector<std::uint8_t> bytes{op_planet_faction};
+    put(bytes, player, 4); put(bytes, planet, 8);
+    return bytes;
 }
 
 core::Result<void> bind_story_rewards(GameSession& game, const CampaignSetupPlan& plan, const data::galactic::GalacticData& data,

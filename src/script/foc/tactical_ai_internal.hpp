@@ -84,16 +84,16 @@ inline bool is_script_fault_code(const std::string_view code) {
 inline bool is_script_fault(const core::Diagnostic& error) { return is_script_fault_code(error.code); }
 // With `script_faults` set, a contrast loader that faults is recorded there (what it set before the fault stays set,
 // as engine calls take effect when made) and the load succeeds; without it the fault is the load's failure.
-core::Result<void> load_contrast(detail::Host& host, const std::map<std::string, std::string>& modules,
+core::Result<void> load_contrast(detail::Host& host, const ScriptModules& modules,
     std::vector<std::string>* script_faults = nullptr);
 // The directories load_contrast's scheduler searches.
 std::vector<std::string> contrast_script_directories();
 // Every module of those directories read from the mounted view. A host that has no module map of its own passes this
 // one, so `require` inside PGAICommands resolves whatever the mounted library holds (ML-31, ML-38, L-03a) and no
 // fixed module list stands between the scripts and their data.
-core::Result<std::map<std::string, std::string>> read_contrast_modules(const vfs::Vfs& files);
+core::Result<ScriptModules> read_contrast_modules(const vfs::Vfs& files);
 core::Result<std::vector<ai::PlanDef>> load_plans(const HostPtr& host,
-    const std::map<std::string, std::string>& modules, std::vector<std::string>& notes,
+    const ScriptModules& modules, std::vector<std::string>& notes,
     const std::set<std::string>* selected_goals = nullptr, std::vector<std::string>* summary = nullptr);
 ai::ConverterFunction converters(const HostPtr& host);
 

@@ -25,6 +25,7 @@
 #include "eawr/core/perf_diag/feed_writer.hpp"
 #include "eawr/platform/saved_games.hpp"
 #include "ui/build_label.hpp"
+#include "eawr/mods/game_layout.hpp"
 #include "eawr/mods/window_icon.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "revised_layer.hpp"
@@ -436,8 +437,9 @@ void ViewerHost::_ready() try {
     // Load the effective constant before any front-end or options tooltip can start its timer.
     // Use the same ordered mod chain as the viewer content mount; a missing file keeps the reader reset.
     {
-        const auto base = options_->game_root / "GameData" / "Data";
-        const auto expansion = options_->game_root / "corruption" / "Data";
+        const auto folders = mods::game_folders(options_->game_root);
+        const auto base = folders.base / "Data";
+        const auto expansion = folders.expansion / "Data";
         std::vector<vfs::LayerRoot> roots;
         if ((options_->profile == "remake" || (options_->profile.empty() && !options_->mod_root.empty()))
             && !options_->mod_root.empty()) roots = vfs::mod_chain_roots(options_->mod_root);

@@ -609,11 +609,24 @@ void extraction_contracts() {
     expect(fonts::ensure_font_cache(game, cache, false, policy).status == fonts::FontExtractStatus::extracted,
            "a cache without its manifest is not trusted");
 
-    // A changed executable is no longer the pinned build; the opt-in still extracts from it.
+    // Another program that holds the pinned faces needs no opt-in, and its cache is reused.
     write_text(game / "corruption" / "STARWARSG.EXE", exe + "tail");
-    expect(fonts::ensure_font_cache(game, cache, false, policy).failure == fonts::FontExtractFailure::unknown_build,
-           "a changed executable is not the pinned build");
-    const auto opted = fonts::ensure_font_cache(game, cache, true, policy);
+    const auto same_faces = fonts::ensure_font_cache(game, cache, false, policy);
+    expect(same_faces.status == fonts::FontExtractStatus::extracted && same_faces.build.empty() && same_faces.warnings.empty(),
+           "another program with the pinned faces extracts");
+    expect(fonts::ensure_font_cache(game, cache, false, policy).status == fonts::FontExtractStatus::cached,
+           "and its cache is reused");
+    // With one face changed it is refused; the opt-in still extracts from it.
+    std::vector<fonts::PinnedFontFace> other_pins = pins;
+    const std::string other_hash(64U, '0');
+    other_pins[0].sha256 = other_hash;
+    const fonts::FontExtractPolicy other_policy{builds, other_pins};
+    const auto changed = fonts::ensure_font_cache(game, cache, false, other_policy);
+    expect(changed.failure == fonts::FontExtractFailure::unknown_build
+               && changed.message.find("differs from the pinned face") != std::string::npos,
+           "another program with a different face is refused, also with a cache");
+    fs::remove_all(cache);
+    const auto opted = fonts::ensure_font_cache(game, cache, true, other_policy);
     expect(opted.status == fonts::FontExtractStatus::extracted && !opted.warnings.empty(),
            "the opt-in extracts from an unverified build with a warning");
 

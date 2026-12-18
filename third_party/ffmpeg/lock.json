@@ -1,0 +1,74 @@
+{
+  "schema": "eawr-ffmpeg/1",
+  "source": {
+    "name": "FFmpeg",
+    "version": "8.1.4",
+    "url": "https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz",
+    "sha256": "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac",
+    "size": 11782376,
+    "signing_key": "FCF986EA15E6E293A5644F10B4322F04D67658D8",
+    "modified": false
+  },
+  "license": "LGPL-2.1-or-later",
+  "reported_license": "LGPL version 2.1 or later",
+  "source_date_epoch": 1795996800,
+  "components": [
+    "BINKAUDIO_DCT_DECODER",
+    "BINKAUDIO_RDFT_DECODER",
+    "BINK_DECODER",
+    "BINK_DEMUXER"
+  ],
+  "author_files": [
+    "libavcodec/bink.c",
+    "libavcodec/binkaudio.c",
+    "libavcodec/binkdata.h",
+    "libavcodec/binkdsp.c",
+    "libavcodec/binkdsp.h",
+    "libavformat/bink.c"
+  ],
+  "configure": [
+    "--prefix=/eawr-movie",
+    "--disable-everything",
+    "--disable-autodetect",
+    "--disable-programs",
+    "--disable-doc",
+    "--disable-network",
+    "--disable-avdevice",
+    "--disable-avfilter",
+    "--disable-swscale",
+    "--disable-swresample",
+    "--enable-shared",
+    "--disable-static",
+    "--disable-debug",
+    "--disable-x86asm",
+    "--build-suffix=-eawr",
+    "--enable-decoder=bink,binkaudio_dct,binkaudio_rdft",
+    "--enable-demuxer=bink"
+  ],
+  "platforms": {
+    "linux-x64": {
+      "configure": [],
+      "library": "libeawr_movie.so",
+      "ffmpeg_libraries": ["libavcodec-eawr.so.62", "libavformat-eawr.so.62", "libavutil-eawr.so.60"],
+      "glibc_floor": "2.38",
+      "system_libraries": ["libc.so.6", "libm.so.6", "ld-linux-x86-64.so.2"]
+    },
+    "macos-arm64": {
+      "configure": ["--arch=arm64", "--install-name-dir=@loader_path", "--extra-cflags=-mmacosx-version-min=14.0", "--extra-ldflags=-mmacosx-version-min=14.0"],
+      "library": "libeawr_movie.dylib",
+      "ffmpeg_libraries": ["libavcodec-eawr.62.dylib", "libavformat-eawr.62.dylib", "libavutil-eawr.60.dylib"],
+      "system_libraries": [
+        "/usr/lib/libSystem.B.dylib",
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia",
+        "/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo"
+      ]
+    },
+    "windows-x64": {
+      "configure": ["--enable-cross-compile", "--target-os=win64", "--arch=x86_64", "--toolchain=msvc", "--cc=clang-cl", "--cxx=clang-cl", "--ld=lld-link", "--ar=llvm-ar", "--nm=llvm-nm", "--host-cc=cc", "--windres=llvm-rc", "--extra-ldflags=-Brepro"],
+      "library": "eawr_movie.dll",
+      "ffmpeg_libraries": ["avcodec-eawr-62.dll", "avformat-eawr-62.dll", "avutil-eawr-60.dll"],
+      "system_libraries": ["bcrypt.dll", "kernel32.dll"]
+    }
+  }
+}

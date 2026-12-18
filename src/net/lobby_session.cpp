@@ -530,12 +530,14 @@ public:
     std::deque<Received> inbox;
     std::size_t bytes{};
     bool transferred{};
-    core::Result<void> send(PeerIndex to, std::span<const std::uint8_t> frame) override {
+    core::Result<void> send(PeerIndex to, std::span<const std::uint8_t> frame) override { return forward(to, frame, false); }
+    core::Result<void> send_busy(PeerIndex to, std::span<const std::uint8_t> frame) override { return forward(to, frame, true); }
+    core::Result<void> forward(PeerIndex to, std::span<const std::uint8_t> frame, bool busy) {
         if (to >= peers.size()) return failure<void>(LobbyReason::authority, "invalid setup destination");
         if (frame.size() > max_lobby_payload_bytes) return failure<void>(LobbyReason::resource_limit, "setup/game frame exceeds envelope bound");
         auto encoded = encode_lobby_frame(LobbySetupFrame{room, revision, Bytes(frame.begin(), frame.end()), attempt});
         if (!encoded) return core::Result<void>::failure(encoded.error());
-        return outer->send(peers[to], encoded.value());
+        return busy ? outer->send_busy(peers[to], encoded.value()) : outer->send(peers[to], encoded.value());
     }
     std::optional<Received> poll() override {
         if (!inbox.empty()) {

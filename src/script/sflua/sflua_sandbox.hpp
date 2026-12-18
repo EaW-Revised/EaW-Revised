@@ -12,8 +12,12 @@
 
 #include "sflua.hpp"
 
+#include "eawr/script/script_text.hpp"
+
+#include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -123,6 +127,16 @@ public:
     // Loads source text as a function onto the stack (0) or leaves an error
     // message (nonzero). Precompiled chunks are rejected.
     [[nodiscard]] int load_source(::std::string_view bytes, ::std::string_view chunk_name);
+    // The same for a module of the session: compiled code from the game's own archives is accepted too.
+    // Its memory is charged by the loaded program, so source and compiled code of one script cost the same.
+    [[nodiscard]] int load_script(const ScriptText& script, ::std::string_view chunk_name);
+    // For the host's logs: `text`, the error message on top of `thread`, with the script's line. A module's line numbers
+    // are not in the message itself (CS-05).
+    [[nodiscard]] ::std::string located_error(lua_State* thread, ::std::string text) const;
+    // For the host's logs: " (at chunk:line)" of the first Lua frame of `thread`; empty when there is no line.
+    [[nodiscard]] ::std::string call_site(lua_State* thread) const;
+    // SHA-256 of the program a script compiles to, without its debug records; nullopt for one that does not load.
+    [[nodiscard]] static ::std::optional<::std::array<::std::uint8_t, 32>> program_sha256(const ScriptText& script);
 
     // Pushes an array (1..n) of the keys of the table at index, in canonical
     // order, and returns true; returns false (pushing nothing) when a key has no

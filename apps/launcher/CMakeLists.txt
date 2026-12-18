@@ -12,6 +12,7 @@ set(EAWR_LAUNCHER_PORTABLE_SOURCES
     src/launcher_flow.cpp
     src/launcher_state.cpp
     "${PROJECT_SOURCE_DIR}/src/core/sha256.cpp"
+    "${PROJECT_SOURCE_DIR}/src/mods/game_layout.cpp"
     ${EAWR_MODS_STEAM_SOURCES}
 )
 
@@ -91,3 +92,10 @@ if(MSVC)
     target_link_options(eawr_mods_start PRIVATE /MANIFEST:NO)
 endif()
 eawr_target_project_warnings(eawr_mods_start)
+
+# The opt-in stand-in for the game's Forces of Corruption entry (Steam launch, src/steam_start.cpp). A prototype:
+# tools/release does not package it, so no player kit holds it.
+add_executable(eawr_steam_start WIN32 src/steam_start.cpp)
+target_link_libraries(eawr_steam_start PRIVATE eawr_launcher_core)
+set_target_properties(eawr_steam_start PROPERTIES MSVC_RUNTIME_LIBRARY "${EAWR_LAUNCHER_RUNTIME}")
+eawr_target_project_warnings(eawr_steam_start)

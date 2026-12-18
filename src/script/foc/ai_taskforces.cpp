@@ -341,6 +341,19 @@ void Engine::emit_call(const Plan& plan, const TaskForce& taskforce, std::string
     record(&plan, plan.player, "event", taskforce.name + "_" + std::string(event));
 }
 
+// EX-14: whether a TaskForce has no unit left and none still to come.
+bool Engine::nothing_left(const TaskForce& taskforce) {
+    if (!taskforce.units.empty() || !taskforce.pooled.empty()) return false;
+    const Plan* owner = this->plan(taskforce.plan);
+    const PlayerAi* player = owner ? player_ai(owner->player) : nullptr;
+    return !player || std::none_of(player->tasks.begin(), player->tasks.end(),
+        [&](const BuildTask& task) { return task.taskforce == taskforce.id && !task.finished; });
+}
+
+void Engine::signal_no_units(const TaskForce& taskforce) {
+    if (const Plan* owner = this->plan(taskforce.plan)) emit_call(*owner, taskforce, "No_Units_Remaining", {});
+}
+
 // EX-41: events queued on the TaskForce's thread (Unit_Damaged, Unit_Diversion_Finished).
 void Engine::emit_thread_event(const Plan& plan, const TaskForce& taskforce, std::string_view event, ValueList arguments) {
     const auto native_record_write = native_record_scope();
@@ -368,6 +381,8 @@ void Engine::emit_thread_event(const Plan& plan, const TaskForce& taskforce, std
 // A global the engine cannot read as a value (read_global gives none) is a function
 // or a table; plans define their handlers as functions.
 bool Engine::defines_function(std::uint64_t instance, const std::string& name) const {
+    // No script scheduler, no handler. A game attaches one before it applies releases; contract fixtures may not.
+    if (scripts_ == nullptr) return false;
     auto value = scripts_->read_global(instance, name);
     return value && !value.value().has_value();
 }

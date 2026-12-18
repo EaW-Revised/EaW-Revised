@@ -185,7 +185,7 @@ core::Result<ai::EquationSet> load_perception_equations(const std::map<std::stri
 }
 
 std::vector<std::string> unresolved_goal_equations(const ai::AiData& data, std::span<const PlayerSelection> selected) {
-    std::vector<std::string> lines;
+    std::vector<std::string> lines = data.rejected_templates;
     for (const auto& selection : selected) {
         const auto type = data.players.find(ai::upper_case(selection.player_type));
         if (type == data.players.end()) continue;
@@ -217,16 +217,28 @@ core::Result<ai::AiData> load_data(const LifecycleSetup& setup) {
     if (!loaded) return loaded;
     auto& data = loaded.value();
     data.goal_categories = std::move(categories);
-    for (const auto& [name, entry] : data.templates) {
+    // AI-54: the original rejects a template that names an unknown category or equation and starts the game without it.
+    const auto fault = [&data](const auto& entry) -> std::string {
         for (const auto& [category, equation] : entry.budget) {
-            if (!data.goal_categories.contains(category) || !data.equations.find(equation)) return Result::failure(lifecycle_error("template " + name + " has unknown category/equation " + category + "/" + equation));
+            if (!data.goal_categories.contains(category) || !data.equations.find(equation)) return "unknown category/equation " + category + "/" + equation;
         }
         for (const auto& [category, allowance] : entry.tactical_allowances) {
             static_cast<void>(allowance);
-            if (!data.goal_categories.contains(category)) return Result::failure(lifecycle_error("template " + name + " has unknown allowance category " + category));
+            if (!data.goal_categories.contains(category)) return "unknown allowance category " + category;
         }
-        for (const auto& equation : {entry.trigger, entry.untrigger}) if (!equation.empty() && !data.equations.find(equation)) return Result::failure(lifecycle_error("template " + name + " has unknown trigger " + equation));
+        for (const auto& equation : {entry.trigger, entry.untrigger}) if (!equation.empty() && !data.equations.find(equation)) return "unknown trigger " + equation;
+        return {};
+    };
+    std::set<std::string, std::less<>> rejected;
+    for (auto entry = data.templates.begin(); entry != data.templates.end();) {
+        const auto why = fault(entry->second);
+        if (why.empty()) { ++entry; continue; }
+        data.rejected_templates.push_back("galactic AI template rejected: " + entry->first + " has " + why);
+        rejected.insert(entry->first);
+        entry = data.templates.erase(entry);
     }
+    // A player type that lists a rejected template runs without it. A name no file defines stays a startup error.
+    for (auto& [name, type] : data.players) std::erase_if(type.galactic_templates, [&](const std::string& entry) { return rejected.contains(entry); });
     return loaded;
 }
 } // namespace eawr::script::foc::galactic_ai

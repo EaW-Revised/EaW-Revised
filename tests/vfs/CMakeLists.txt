@@ -7,6 +7,14 @@ eawr_target_project_warnings(vfs_tests)
 
 add_test(NAME vfs_contracts COMMAND vfs_tests)
 
+# A 2007 installation with Steam's patch archives; skips unless EAWR_EAW_GAME_ROOT and EAWR_2007_GAME_ROOT are both set.
+add_executable(edition_data_tests edition_data_tests.cpp)
+target_link_libraries(edition_data_tests PRIVATE eawr::vfs)
+target_compile_features(edition_data_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(edition_data_tests)
+add_test(NAME edition_data_stock COMMAND edition_data_tests)
+set_tests_properties(edition_data_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:")
+
 find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
 add_test(
     NAME vfs_supplemental

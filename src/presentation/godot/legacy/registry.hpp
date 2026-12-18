@@ -68,6 +68,7 @@ inline constexpr Family families[]{
     mesh_bump_light::family,
     mesh_bump_reflect_colorize::mesh_family,
     mesh_bump_reflect_colorize::rskin_family,
+    mesh_bump_reflect_colorize::untinted_mesh_family,
     mesh_heat::family,
     mesh_additive_anisotropic::family,
 };

@@ -5,11 +5,16 @@
 
 The gate before `gh release upload` (docs/releasing.md, "Cutting a release"): it runs the checks of
 check_release_builds.py on the folder (every archive and update manifest names one build, nothing missing) and refuses
-to upload when any of them fails. Then it uploads every archive, update manifest and SHA256SUMS.txt of the folder to the
-draft release `<tag>` without --clobber. It creates, publishes and deletes nothing else. `--dry-run` runs the check and
-prints the gh command.
+to upload when any of them fails. Then it uploads every archive, update manifest, Windows installer (when the folder has
+one) and SHA256SUMS.txt of the folder to the draft release `<tag>` without --clobber. It creates, publishes and deletes
+nothing else. `--dry-run` runs the check and prints the gh command.
 
-Exit codes: 0 done (or dry run), 2 usage or an archive that cannot be read, 3 the release is not one build, 4 gh failed.
+A Windows installer (`*-setup.exe`) goes up only when it is this release's own: named for the tag, listed in
+SHA256SUMS.txt with its SHA-256, and carrying a signature. Any other setup file in the folder (a local unsigned build, a
+leftover of an earlier tag) refuses the upload.
+
+Exit codes: 0 done (or dry run), 2 usage or an archive that cannot be read, 3 the release is not one build or holds a
+setup file that is not this release's signed one, 4 gh failed.
 """
 from __future__ import annotations
 
@@ -26,14 +31,37 @@ import hidden_console  # noqa: E402
 
 hidden_console.install()
 import check_release_builds  # noqa: E402
+import sign_release  # noqa: E402
 
-ASSET_SUFFIXES = (".zip", ".AppImage")
+ASSET_SUFFIXES = (".zip", ".AppImage", "-setup.exe")
 ASSET_NAMES = ("SHA256SUMS.txt", *check_release_builds.MANIFESTS)
 
 
 def assets(folder: Path) -> list[Path]:
     return sorted(path for path in folder.iterdir()
-                  if path.is_file() and (path.suffix in ASSET_SUFFIXES or path.name in ASSET_NAMES))
+                  if path.is_file() and (path.name.endswith(ASSET_SUFFIXES) or path.name in ASSET_NAMES))
+
+
+def setup_problems(tag: str, folder: Path, files: list[Path]) -> list[str]:
+    """Why a Windows installer in `files` may not be uploaded; empty when there is none or each one is this release's."""
+    setups = [path for path in files if path.name.endswith("-setup.exe")]
+    if not setups:
+        return []
+    try:
+        sums = sign_release.read_sums(folder / "SHA256SUMS.txt")
+    except (OSError, sign_release.SigningError) as error:
+        return [f"{setup.name}: SHA256SUMS.txt cannot be read ({error})" for setup in setups]
+    problems = []
+    for setup in setups:
+        if setup.name != f"eaw-revised-{tag}-windows-x64-setup.exe":
+            problems.append(f"{setup.name} is not the installer of {tag}")
+        if sums.get(setup.name) != sign_release.sha256_file(setup):
+            problems.append(f"{setup.name} is not listed in SHA256SUMS.txt with its SHA-256")
+        with setup.open("rb") as stream:
+            pe = sign_release.parse_pe(stream.read(65536))
+        if pe is None or not pe.signed:
+            problems.append(f"{setup.name} is not signed")
+    return problems
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -56,6 +84,13 @@ def main(argv: list[str] | None = None) -> int:
         print("upload_release: refused, the release is not one build; nothing was uploaded", file=sys.stderr)
         return 3
     files = assets(arguments.folder)
+    problems = setup_problems(arguments.tag, arguments.folder, files)
+    if problems:
+        for problem in problems:
+            print(f"PROBLEM: {problem}", file=sys.stderr)
+        print("upload_release: refused, the folder holds a Windows installer that is not this release's signed one; "
+              "nothing was uploaded", file=sys.stderr)
+        return 3
     command = ["gh", "release", "upload", arguments.tag, *map(str, files), "--repo", arguments.repo]
     if arguments.dry_run:
         print("dry run: " + " ".join(command))

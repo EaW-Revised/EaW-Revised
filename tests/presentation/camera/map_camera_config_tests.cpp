@@ -348,7 +348,7 @@ void test_override_effect_markers() {
                && eawr::viewer::map_override_inert_reason(tag, false).empty(),
                std::string(tag) + " is inert only under Use_Splines");
     }
-    for (const std::string_view tag : {"Fov_Per_Mouse_Unit", "Yaw_Default"}) {
+    for (const std::string_view tag : {"Yaw_Default"}) {
         expect(!eawr::viewer::map_override_inert_reason(tag, false).empty(),
                std::string(tag) + " is inert on the map camera path");
     }
@@ -356,7 +356,7 @@ void test_override_effect_markers() {
                                        "Distance_Smooth_Time", "Scroll_Deceleration_Factor",
                                        "Yaw_Min", "Yaw_Max", "Yaw_Per_Mouse_Unit", "Pitch_Per_Mouse_Unit",
                                        "Fov_Min", "Fov_Max",
-                                       "Fov_Default", "Near_Clip", "Far_Clip", "Tactical_Min_Scroll_Speed",
+                                       "Fov_Default", "Fov_Per_Mouse_Unit", "Near_Clip", "Far_Clip", "Tactical_Min_Scroll_Speed",
                                        "Tactical_Max_Scroll_Speed", "Tactical_Edge_Scroll_Region",
                                        "Tactical_Offscreen_Scroll_Region", "Push_Scroll_Speed_Modifier"}) {
         expect(eawr::viewer::map_override_inert_reason(tag, true).empty(),

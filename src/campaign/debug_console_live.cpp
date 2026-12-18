@@ -157,6 +157,9 @@ struct Executor {
         if (const auto kill = gc::decode_debug_kill(command)) return world.despawn_script_object(kill->object);
         if (const auto tech = gc::decode_debug_tech(command)) {
             if (!has_account(*world.snapshot(), tech->player)) return refused<void>("the faction has no technology account");
+            if (const auto supported = gc::supported_tech_level(world.setup()); tech->level > supported)
+                return refused<void>("tech level " + std::to_string(tech->level) + " is past the highest supported level "
+                    + std::to_string(supported));
             gc::GalacticSession::TechnologyWrite write;
             write.player = tech->player; write.target = tech->level;
             write.maximum = gc::GalacticSession::TechnologyMaximum::raise_to_target;

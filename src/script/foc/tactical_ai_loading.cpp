@@ -54,12 +54,12 @@ end
 
 std::vector<std::string> contrast_script_directories() { return {"Data/Scripts/Library/"}; }
 
-core::Result<std::map<std::string, std::string>> read_contrast_modules(const vfs::Vfs& files) {
+core::Result<ScriptModules> read_contrast_modules(const vfs::Vfs& files) {
     const auto directories = contrast_script_directories();
     return authoritative::read_script_directories(files, directories);
 }
 
-core::Result<void> load_contrast(Host& host, const std::map<std::string, std::string>& modules,
+core::Result<void> load_contrast(Host& host, const ScriptModules& modules,
     std::vector<std::string>* const script_faults) {
     authoritative::ModuleManifest manifest;
     for (const auto& [path, bytes] : modules) {
@@ -170,7 +170,7 @@ std::string plan_stem(const std::string& path) {
 
 // PL-10: each selected plan's definition load (PlanDefinitionLoad, Base_Definitions) runs in its
 // own instance; host glue hands the globals it leaves to the engine.
-core::Result<std::vector<ai::PlanDef>> load_plans(const HostPtr& host, const std::map<std::string, std::string>& modules,
+core::Result<std::vector<ai::PlanDef>> load_plans(const HostPtr& host, const ScriptModules& modules,
     std::vector<std::string>& notes, const std::set<std::string>* selected_goals, std::vector<std::string>* summary) {
     using PlansResult = core::Result<std::vector<ai::PlanDef>>;
     authoritative::ModuleManifest manifest;
@@ -377,7 +377,7 @@ std::map<std::string, std::vector<std::string>> object_script_modules(const AiSe
 }
 
 std::vector<core::Diagnostic> object_script_load_notes(
-    const AiSetup& setup, const std::map<std::string, std::string>& modules) {
+    const AiSetup& setup, const ScriptModules& modules) {
     std::set<std::string> present;
     for (const auto& [path, bytes] : modules) {
         static_cast<void>(bytes);
@@ -426,11 +426,11 @@ std::string freestore_module(const AiSetup& setup, const AiPlayer& player) {
     return setup.freestore_module;
 }
 
-std::vector<std::string> selected_plans(const std::map<std::string, std::string>& modules) {
+std::vector<std::string> selected_plans(const ScriptModules& modules) {
     return selected_plans(modules, tactical::BattleDomain::space);
 }
 
-std::vector<std::string> selected_plans(const std::map<std::string, std::string>& modules, const tactical::BattleDomain domain) {
+std::vector<std::string> selected_plans(const ScriptModules& modules, const tactical::BattleDomain domain) {
     const ai::AiMode& mode = ai::ai_mode(domain);
     std::vector<std::string> paths;
     for (const auto& [path, bytes] : modules) {
@@ -473,12 +473,12 @@ std::vector<std::string> plan_library_modules() {
     return {"Data/Scripts/Library/PGEvents.lua", "Data/Scripts/Library/PGTaskForce.lua"};
 }
 
-core::Result<std::vector<PlanInspection>> inspect_plans(const AiSetup& setup, const std::map<std::string, std::string>& modules) {
+core::Result<std::vector<PlanInspection>> inspect_plans(const AiSetup& setup, const ScriptModules& modules) {
     return inspect_plans(setup, modules, selected_plans(modules, setup.domain));
 }
 
 core::Result<std::vector<PlanInspection>> inspect_plans(const AiSetup& setup,
-    const std::map<std::string, std::string>& modules, const std::vector<std::string>& paths) {
+    const ScriptModules& modules, const std::vector<std::string>& paths) {
     using InspectResult = core::Result<std::vector<PlanInspection>>;
     auto host = std::make_shared<Host>();
     host->setup = setup;

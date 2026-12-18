@@ -78,7 +78,7 @@ OWNER_EXCLUSIONS = {
     "eawr::sim::galactic::GalacticSession::Impl": {
         "immutable setup encoded by the recording codec": "setup",
         "registry objects encoded by the world object sections": "registry planets routes fleets",
-        "runtime callbacks rebound by the caller": "ability_consumption_handler ability_story_handler construct_story_handler fleet_story_handler landing_story_handler loss_story_handler ground_ability_story_handler conflict_tail control_handler corruption_completion_handler corruption_mission_handler corruption_mission_probe corruption_result_handler credit_notification_handler hasher movement_access_provider native_actor_changes_handler native_movement_listener native_owner_listener native_production_handler native_production_outcome_handler native_replayers planet_ruins_story_handler pre_mode_service technology_notice_handler timeline_service",
+        "runtime callbacks rebound by the caller": "ability_consumption_handler ability_story_handler construct_story_handler fleet_story_handler landing_story_handler loss_story_handler ground_ability_story_handler conflict_tail control_handler corruption_completion_handler corruption_mission_handler corruption_mission_probe corruption_result_handler credit_notification_handler hasher movement_access_provider native_actor_changes_handler native_movement_listener native_owner_listener neutralization_handler native_production_handler native_production_outcome_handler native_replayers planet_ruins_story_handler pre_mode_service technology_notice_handler timeline_service",
         "synchronous consumption guard, zero at every checkpoint barrier": "consuming_spy native_rewound_next native_rewound_invasion",
         "scratch of one battle return, from its control commit to its loss commit": "return_losses noting_return_losses",
         "scoped native commit callback pointer; restored on exit and rebound from the runtime handler for each commit": "native_live_ability_actor_changes",
@@ -97,6 +97,7 @@ OWNER_EXCLUSIONS = {
         "admitted History service owner rebound by the scripted adapter": "history_service_deferred",
         "unhealthy or in-flight state cannot reach a save barrier": "failed native_applying",
         "transient nested surface-launch admission guard, active only while native_applying forbids saves": "launch_leg",
+        "set only while one refused readmission reports its corrections, inside the ordered commit; false at every save barrier": "correcting_refused_intent",
         "set only around one world launch or fleet admission inside the ordered script commit; false at every save barrier (WST-98)": "hold_script_delivery",
         "system pause hold derived from conflict, summary and child ownership and rebound on load": "system_hold",
         "applied native journal history is carried by the recording section; the owner keeps only its length (#4058)": "native_effects",

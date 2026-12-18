@@ -155,6 +155,24 @@ void GalacticSession::Impl::dispatch_ground_ability(EntityId supplied, PlanetId 
         if (qualified) return; // first qualified contained object owns the submission, including refusal
     }
 }
+core::Result<void> GalacticSession::deploy_script_ability(const PlayerId owner, const EntityId actor, const PlanetId planet) {
+    auto& impl = *impl_;
+    if (impl.failed) return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "script deploy on a failed session"));
+    const auto seat = std::find_if(impl.seats.begin(), impl.seats.end(), [&](const auto& row) { return row.player == owner && row.active; });
+    if (!impl.native_replaying) {
+        std::vector<std::uint8_t> bytes;
+        detail::put_u32(bytes, owner);
+        detail::put_u64(bytes, actor);
+        detail::put_u64(bytes, planet);
+        if (auto saved = append_native_effect(NativeEffectKind::script_deploy, std::move(bytes)); !saved) return saved;
+    }
+    if (seat == impl.seats.end()) return core::Result<void>::success();
+    std::vector<GalacticEvent> events(impl.snapshot->events().begin(), impl.snapshot->events().end());
+    impl.dispatch_ground_ability(actor, planet, seat->seat_id, 0, impl.completed_tick, events, false);
+    impl.snapshot = impl.publish_native_snapshot(std::move(events));
+    if (!impl.native_applying) return impl.deliver_actor_changes();
+    return core::Result<void>::success();
+}
 core::Result<void> validate_ability_host(const GalacticSetup& setup) {
     if (!setup.ability_host) return core::Result<void>::success();
     const auto bad = [] { return core::Result<void>::failure(detail::diagnostic(

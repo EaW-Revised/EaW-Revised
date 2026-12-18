@@ -387,6 +387,24 @@ destroyable hardpoints) the Nebulon-B died through its hull with 4 of its 5 hard
 before, the owner's report; now it dies with its last hardpoint, 1099 of its hull left. S-45's hull is now held to the recorded range. Which hardpoint falls first still differs
 (the bombers' runs above); that is the remaining time-to-kill balance work.
 
+**S-45 bomber runs, squadron hardpoint hold (2026-12-15).** In the debug build a craft's find reaches
+its squadron together with the target's best hardpoint as that craft sees it. Every member and each of
+its weapon hardpoints holds that hardpoint and fires at it until it is destroyed (squadrons WSQ-65,
+WSQ-66). The remake had shared the target alone, and each bomber's torpedoes went to the nearest hardpoint
+per shot: the first run split over FL and BL, the second put every torpedo into BR. In 7 of 40 seeds
+both near hardpoints then died after the shield was down. The ship guns were not the gap: they already
+keep the nearest standing hardpoint, and their laser contact rates match the seed-4242 archive (large
+laser 84 % against 85 %, turbolaser 77 % against 80 %). S-45 over seeds 1 to 40, before and after:
+
+| | Shield empty, median (range) | In the window | Hull destroyed, median | BL destroyed, median | BR / FR destroyed |
+|---|---|---|---|---|---|
+| Before | 1206.5 (1012–1466) | 33 of 40 | 1594 | 1130 | 40 / 3 of 40 |
+| After | 1108.5 (1012–1208) | 40 of 40 | 1564 | 409.5 | 11 / 29 of 40 |
+| FoC | 1032 / 1122 | | 1522 / 1564 | 287 / 428 | both, in both recordings |
+
+The scenario's own seed gives shield 1088 and hull 1651. FoC still kills both far-side hardpoints,
+which ours does in only some seeds.
+
 <a id="viewer-duel-fixture-80"></a>
 
 ## Viewer duel fixture

@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <tuple>
+#include "../../apps/viewer/src/galactic/story_click_gate.hpp"
 #include "../support/env.hpp"
 #include "../support/result.hpp"
 #include "galactic_support.hpp"
@@ -2239,6 +2240,47 @@ void story_pause_toggle() {
     }
 }
 
+// WST-136: DISABLE_EVENT and ENABLE_EVENT reach the plot owner's HUD, and the gate they drive refuses exactly the named click.
+void click_gates() {
+    const auto plots = [] {
+        auto off = make("OFF", "STORY_CLICK_GUI", {"b_off"}); off.perpetual = true;
+        off.reward_type = "DISABLE_EVENT"; off.reward_params[0] = {"TUTORIAL_CLICK_GUI"}; off.reward_params[1] = {"Start_GC"};
+        auto on = make("ON", "STORY_CLICK_GUI", {"b_on"}); on.perpetual = true;
+        on.reward_type = "ENABLE_EVENT"; on.reward_params[0] = {"TUTORIAL_CLICK_GUI"}; on.reward_params[1] = {"Start_GC"};
+        return std::vector<st::SubPlotDef>{sub("G.xml", 1, {off, on})};
+    };
+    eawr::platform::ThreadWorkerAdapter executor(2);
+    auto game = take(eawr::campaign::GameSession::create(session_setup()));
+    take(game.install_story({}, {{1, "g.xml"}}, plots()));
+    eawr::viewer::galactic::StoryClickGate gate;
+    std::uint64_t sequence{};
+    const auto click = [&](const char* name) {
+        take(game.submit(gc::GameCommand{{game.completed_tick(), {1}, ++sequence}, gc::GuiClick{name}}));
+        const auto tick = take(game.step(executor));
+        for (const auto& row : tick.story_presentation) {
+            const auto* request = std::get_if<st::ConsumerRequest>(&row.payload);
+            if (request && request->consumer == st::Consumer::gui && request->parameters.size() == 2 && row.owner == 1)
+                gate.apply(request->reward_name == "ENABLE_EVENT", request->parameters[0], request->parameters[1]);
+        }
+    };
+    expect(gate.allows("Start_GC"), "a button is usable before any story switch");
+    click("b_off");
+    expect(!gate.allows("Start_GC") && gate.allows("Reset_All"), "DISABLE_EVENT switches off the named click only");
+    click("b_off");
+    click("b_on");
+    expect(gate.allows("Start_GC"), "one ENABLE_EVENT switches it back on, however often it was switched off");
+    gate.apply(false, "TUTORIAL_ALL", "");
+    expect(!gate.allows("Reset_All") && gate.allows("b_option_g"), "switching everything off leaves the options buttons");
+    gate.apply(true, "TUTORIAL_CLICK_GUI", "Reset_All");
+    expect(gate.allows("Reset_All") && !gate.allows("Start_GC"), "then only what is switched on again is usable");
+    gate.apply(true, "TUTORIAL_ALL", "");
+    expect(gate.allows("Start_GC") && gate.allows("b_planet_tab"), "switching everything on restores the start state");
+    gate.apply(false, "TUTORIAL_CLICK_GUI", "");
+    expect(!gate.allows("Start_GC") && !gate.allows("b_option_g"), "a refusal without a component covers every component");
+    gate.apply(true, "TUTORIAL_CLICK_GUI", "");
+    expect(gate.allows("Start_GC"), "and the same form lifts it");
+}
+
 // #5857: FORCE_CLICK_GUI becomes a presentation request for the plot owner's seat, and the per-tick bound drops the
 // clicks a self-forcing loop would pile up, deterministically and without ending the match.
 void forced_clicks() {
@@ -2588,6 +2630,63 @@ void planet_selection() {
     }
 }
 
+// WST-41: NEW_POWER_FOR_ALL unlocks and REMOVE_POWER_FROM_ALL locks a named ability of a type for the plot's owner. The list
+// is story state: one row per (player, type, ability), the latest reward wins, and it survives a restore.
+void ability_type_locks() {
+    const auto power = [](std::string name, const char* reward, const char* type, const char* ability) {
+        auto row = make(std::move(name), "STORY_TECH_LEVEL", {"1"});
+        row.reward_type = reward; row.reward_params[0] = {type}; row.reward_params[1] = {ability};
+        return row;
+    };
+    const std::vector<st::SubPlotDef> plots{sub("S.xml", 1, {power("A", "NEW_POWER_FOR_ALL", "Jedi", "Heal"),
+        power("B", "NEW_POWER_FOR_ALL", "Jedi", "Slicer")}),
+        sub("T.xml", 1, {power("C", "REMOVE_POWER_FROM_ALL", "JEDI", "heal"), power("D", "NEW_POWER_FOR_ALL", "", "Heal")})};
+    auto e = engine(plots);
+    take(e.notify(1, tech(1)));
+    static_cast<void>(e.take_triggered());
+    const auto& locks = e.state().ability_locks;
+    expect(locks.size() == 2 && locks[0].type == "JEDI" && locks[0].player == 1,
+        "one lock per type and ability whatever the case; a missing parameter adds none");
+    expect(locks.size() == 2 && locks[0].ability == "HEAL" && locks[1].ability == "SLICER" && !locks[1].locked,
+        "the rows are sorted and a new power is unlocked");
+    auto restored = engine(plots);
+    take(restored.restore(st::State(e.state())));
+    expect(restored.state().ability_locks == locks && restored.digest() == e.digest(), "the locks survive a restore");
+    // A battle plot's locks come back into the same list: an existing row flips, a new one sorts in.
+    restored.set_ability_lock({1, "JEDI", "SLICER", true});
+    restored.set_ability_lock({1, "ACE", "HEAL", false});
+    const auto& merged = restored.state().ability_locks;
+    expect(merged.size() == 3 && merged[0].type == "ACE" && merged[2].ability == "SLICER" && merged[2].locked,
+        "a returned lock replaces its row or joins the sorted list");
+}
+
+// WST-35: a starting space battle asks for the plots of the events whose planet list is empty or holds the planet.
+void space_tactical_plots() {
+    const auto event = [](std::string name, std::string plot, std::vector<std::string> planets) {
+        auto row = make(std::move(name), "STORY_SPACE_TACTICAL", {std::move(plot)});
+        row.params[1] = std::move(planets); row.perpetual = true;
+        return row;
+    };
+    const std::vector<st::SubPlotDef> plots{sub("A.xml", 1, {event("ANY", " battle_a.xml ", {""})}),
+        sub("B.xml", 2, {event("THERE", "Battle_B.xml", {"Kuat"}), event("ELSEWHERE", "battle_c.xml", {"Fondor"})})};
+    auto e = engine(plots);
+    const auto start = [&](const char* planet) {
+        st::TacticalNotice notice; notice.kind = st::Tactical::space_started; notice.planet = planet;
+        e.clear_battle_plots();
+        take(e.notify(std::nullopt, notice));
+        return e.state().battle_plots;
+    };
+    expect(start("KUAT") == std::vector<st::BattlePlot>{{1, "BATTLE_A.XML"}, {2, "BATTLE_B.XML"}},
+        "an empty list matches any planet; a list matches its planets, each plot for the event's owner");
+    expect(start("Fondor") == std::vector<st::BattlePlot>{{1, "BATTLE_A.XML"}, {2, "BATTLE_C.XML"}}, "a perpetual event asks again");
+    auto restored = engine(plots);
+    take(restored.restore(st::State(e.state())));
+    expect(restored.state().battle_plots == e.state().battle_plots && restored.digest() == e.digest(),
+        "the running battle's plots survive a restore");
+    e.clear_battle_plots();
+    expect(e.state().battle_plots.empty(), "the list is dropped after the battle");
+}
+
 // #5922: a click on any command-bar control reaches the plots that name it, including a production card such as BFC's
 // b_Create_26: the listener list excludes no name and the click command triggers the event.
 void click_every_control() {
@@ -2677,7 +2776,7 @@ int case_galactic_story_engine_tests(int argc, char** argv) {
         loader(argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("story-engine"));
         campaign_story_routes(argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("story-engine"));
         check_destroyed_events(); battle_events(); battle_perpetual_and_classes(); conquest_events(); loss_events(); counters_save_and_digest(); counter_restart_after_lua_edit(); travel_events(); move_events(); hero_moves_per_arrival(); hero_defeat_events(); tactical_destroy_events(); construct_events();
-        session(); counters_in_the_game_checkpoint(); speech_queue(); speech_in_the_session(); text_and_corruption_events(); victory_and_forced_triggers(); landing_takeover(); land_mission_owner_side(); holocron_goals(); forced_clicks(); story_pause_toggle(); story_hud_requests(); story_tutorial_cursor_requests(); story_lock_release(); story_objectives(); story_goal_rewards(); story_summary_close_completes_goal(); planet_selection(); click_every_control(); session_rewards(); published_story_fault(); hero_respawn_after_auto_resolve();
+        session(); counters_in_the_game_checkpoint(); speech_queue(); speech_in_the_session(); text_and_corruption_events(); victory_and_forced_triggers(); landing_takeover(); land_mission_owner_side(); holocron_goals(); forced_clicks(); click_gates(); story_pause_toggle(); story_hud_requests(); story_tutorial_cursor_requests(); story_lock_release(); story_objectives(); story_goal_rewards(); story_summary_close_completes_goal(); planet_selection(); ability_type_locks(); space_tactical_plots(); click_every_control(); session_rewards(); published_story_fault(); hero_respawn_after_auto_resolve();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

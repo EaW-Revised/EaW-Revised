@@ -161,7 +161,7 @@ inline auth::SessionConfig default_config() {
     return config;
 }
 
-inline Session make_session(const std::map<std::string, std::string>& modules, auth::SessionConfig config = default_config()) {
+inline Session make_session(const eawr::script::ScriptModules& modules, auth::SessionConfig config = default_config()) {
     auth::ModuleManifest manifest;
     for (const auto& [path, bytes] : modules) expect(manifest.add(path, bytes).has_value(), "manifest add " + path);
     auto created = auth::ScriptScheduler::create(std::move(config), std::move(manifest));

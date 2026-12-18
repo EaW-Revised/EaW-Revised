@@ -463,7 +463,8 @@ public:
                 if (status != 0) {
                     const char* message = lua_tostring(state_, -1);
                     const ::std::string text = message != nullptr ? message : "proximity callback failed";
-                    add_lua_error(instance_, text.find(codes::missing_api) != ::std::string::npos ? codes::missing_api : codes::script_error, text);
+                    add_lua_error(instance_, text.find(codes::missing_api) != ::std::string::npos ? codes::missing_api : codes::script_error,
+                        instance_.sandbox->located_error(state_, text));
                     if (!instance_.shared->config.preserve_output_on_lua_error) instance_.rollback(mark);
                 }
                 lua_settop(state_, top);
@@ -560,6 +561,7 @@ int generic_body(lua_State* state, bool drop_self, bool bound = false) {
         call.binding = index;
         call.arguments = ::std::move(arguments);
         call.call_site = call_site(state);
+        call.host_site = instance.sandbox->call_site(state);
         call.slot = static_cast<::std::size_t>(instance.current_thread);
         instance.serial_candidate = ::std::move(call);
         return serial_pending;
@@ -1008,7 +1010,7 @@ int get_galactic_time(lua_State* state) {
 // ---- Modules (L-03, L-03a) ----
 
 // Finds the first manifest module for the request; fills the chunk name.
-const ::std::string* find_module(const Instance& instance, ::std::string_view request, char* chunk_name, ::std::size_t capacity) {
+const ScriptText* find_module(const Instance& instance, ::std::string_view request, char* chunk_name, ::std::size_t capacity) {
     ::std::vector<::std::string> patterns{"./?.lua", "./?.lc"};
     for (const ::std::string& directory : instance.shared->config.script_directories) {
         patterns.push_back(directory + "?.lua");
@@ -1023,13 +1025,13 @@ const ::std::string* find_module(const Instance& instance, ::std::string_view re
                 candidate.push_back(character);
             }
         }
-        const ::std::string* bytes = instance.shared->manifest.find(candidate);
-        if (bytes == nullptr) continue;
+        const ScriptText* script = instance.shared->manifest.find(candidate);
+        if (script == nullptr) continue;
         const ::std::string name = "@" + *ModuleManifest::normalise(candidate);
         const ::std::size_t length = ::std::min(name.size(), capacity - 1);
         name.copy(chunk_name, length);
         chunk_name[length] = '\0';
-        return bytes;
+        return script;
     }
     return nullptr;
 }
@@ -1046,13 +1048,13 @@ int require_module(lua_State* state) {
     if (lua_toboolean(state, -1)) return 1;
     lua_pop(state, 1);
     char chunk_name[512];
-    const ::std::string* bytes = find_module(
+    const ScriptText* script = find_module(
         instance, ::std::string_view(lua_tostring(state, 1), lua_strlen(state, 1)), chunk_name, sizeof(chunk_name));
-    if (bytes == nullptr) {
+    if (script == nullptr) {
         return luaL_error(state, "EAWR-SCRIPT-0207: module `%s' is not in the session manifest", lua_tostring(state, 1));
     }
-    const int status = instance.sandbox->load_source(*bytes, chunk_name);
-    if (status == LUA_ERRSYNTAX && instance.tracking_initial_syntax && (bytes->empty() || bytes->front() != '\x1b')) {
+    const int status = instance.sandbox->load_script(*script, chunk_name);
+    if (status == LUA_ERRSYNTAX && instance.tracking_initial_syntax && !script->compiled()) {
         const char* message = lua_tostring(instance.sandbox->state(), -1);
         if (message) instance.initial_syntax_message = message;
     }

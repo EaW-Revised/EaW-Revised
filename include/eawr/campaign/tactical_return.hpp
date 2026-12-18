@@ -27,6 +27,8 @@ struct TacticalReturnPlan {
     // no loss: no scoring death, no loss story notice, no final blow. Never overlaps `destroyed`.
     std::vector<sim::EntityId> despawned;
     std::vector<sim::galactic::FleetId> retreat_fleets;
+    // WGM-55: after a story battle that neither side won, the invader's fleets leave too (retreat_player is the defender).
+    std::vector<sim::galactic::FleetId> invader_retreat_fleets{};
 };
 struct MidBattleObject {
     sim::tactical::UnitState unit;
@@ -49,8 +51,13 @@ struct SquadronStrength {
 // `squadrons` in fleet order. A damaged squadron takes craft from later damaged ones of its group; still short, it is
 // full again at `threshold` of its craft or more, and lost (live zero) below it.
 void refill_squadrons(std::span<SquadronStrength> squadrons, sim::math::Fixed threshold);
+// `story_victory`: the battle was decided by a story script's VICTORY reward.
 [[nodiscard]] core::Result<TacticalReturnPlan> plan_tactical_return(const ConflictRecord&,
-    BattleResult, const sim::galactic::GalacticSnapshot&);
+    BattleResult, const sim::galactic::GalacticSnapshot&, bool story_victory = false);
+// WGM-55: the side the galaxy counts as beaten; the defender when a story battle's winner is neither side.
+[[nodiscard]] inline sim::galactic::PlayerId beaten_side(const ConflictRecord& conflict, const sim::galactic::PlayerId winner) {
+    return winner == conflict.defender ? conflict.invader : conflict.defender;
+}
 // The caller applies its political-control result first. This commits ordinary losses,
 // trusted retreat movement and typed ledgers once at that same parent barrier.
 [[nodiscard]] core::Result<void> apply_tactical_return(sim::galactic::GalacticSession&,

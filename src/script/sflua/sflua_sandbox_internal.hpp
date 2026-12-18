@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -52,8 +53,6 @@ inline constexpr ::std::uint64_t prototype = 128;
 inline constexpr ::std::uint64_t prototype_instruction = 8;  // with its line info
 inline constexpr ::std::uint64_t prototype_constant = 16;
 inline constexpr ::std::uint64_t prototype_child = 8;
-inline constexpr ::std::uint64_t prototype_local = 16;
-inline constexpr ::std::uint64_t prototype_upvalue_name = 8;
 } // namespace logical_size
 
 struct HandlePayload {
@@ -86,6 +85,12 @@ struct Sandbox::Impl {
     // which records its tree, so an address reused by a later compile is
     // recorded again; entries of collected prototypes are never looked up.
     ::std::unordered_map<const Proto*, ::std::vector<::std::uint32_t>> prototype_paths;
+    // For the host's logs only (CS-05): the line tables taken from the session modules' prototypes when they load, and
+    // where the last Lua error was raised. No script, save or hash sees them.
+    ::std::unordered_map<const Proto*, ::std::vector<int>> prototype_lines;
+    ::std::string error_site;
+    const void* error_message{};
+    const lua_State* error_thread{};
     // Logical memory: the last measurement and the bytes charged since.
     ::std::uint64_t memory_measured{};
     ::std::uint64_t memory_charged{};
@@ -199,6 +204,8 @@ bool string_equals(const TObject* value, ::std::string_view text) noexcept;
 void raise_fault(Sandbox::Impl& sandbox, lua_State* state, SandboxFault fault);
 ::std::uint64_t ensure_identity(Sandbox::Impl& sandbox, lua_State* state, const TObject* value);
 void charge_memory(Sandbox::Impl& sandbox, lua_State* state, ::std::uint64_t bytes);
+// The logical size of what one prototype holds itself: without its header, its strings and its nested prototypes.
+::std::uint64_t prototype_items(const Proto& prototype) noexcept;
 void check_memory(Sandbox::Impl& sandbox, lua_State* state, ::std::uint64_t bytes);
 void charge_stack(Sandbox::Impl& sandbox, lua_State* state);
 void charge(Sandbox::Impl& sandbox, lua_State* state, sflua_metering::StepUnits units);

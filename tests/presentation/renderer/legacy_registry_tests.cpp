@@ -45,7 +45,7 @@ void registry_contracts() {
             && !legacy::bone_space_normals(translated), "a translated program that reads the binormal carries CUSTOM0");
     }
     const auto registry = legacy::registry();
-    check(registry.size() == 30,
+    check(registry.size() == 31,
         "the registry includes skinned families and the missing-effect placeholder");
     const std::vector<std::tuple<std::string_view, std::string_view, std::string_view, bool, bool, bool>> expected{
         {"MeshAdditive.fx", "t0", "t0_p0", false, true, false},
@@ -76,6 +76,7 @@ void registry_contracts() {
         {"MeshBumpLight.fx", "sph_t2", "sph_t2_p0", true, false, true},
         {"MeshBumpReflectColorize.fx", "sph_t2", "sph_t2_p0", true, false, true},
         {"RSkinBumpReflectColorize.fx", "sph_t2", "sph_t2_p0", true, false, true},
+        {"MeshBumpReflectColorize1.fx", "sph_t2", "sph_t2_p0", true, false, true},
         {"MeshHeat.fx", "t0", "t0_p0", false, true, false},
         {"MeshAdditive.fx", "t0_anisotropic", "t0_p0", false, true, false},
     };
@@ -340,6 +341,20 @@ void source_contracts() {
               && legacy::mesh_bump_reflect_colorize::rskin_shader(RenderPass::opaque).find("frame_normal = normal_world")
                   != std::string_view::npos,
         "the mesh program frames the light on the object normal, the skinned program on the skinned world normal");
+    // CEM-25: MeshBumpReflectColorize1 is the mesh program without the team colour (legacy #10772).
+    const auto& untinted = legacy::mesh_bump_reflect_colorize::untinted_mesh_family;
+    auto plain = selector(untinted, RenderPass::opaque);
+    plain.bindings = {{"NormalTexture", std::string("normal.dds")},
+        {"Colorization", eawr::assets::Vec4f{0.0F, 1.0F, 0.0F, 1.0F}}};
+    const auto plain_source = legacy::shader_source(plain);
+    check(rejection(plain).empty() && plain_source && legacy::reads_sky_cube(plain) && legacy::authored_binormals(plain)
+              && legacy::receives_shadows(plain)
+              && plain_source->find("vec3 surface = base.rgb;") != std::string_view::npos
+              && plain_source->find("colorization * base.rgb") == std::string_view::npos
+              && plain_source->find("texture(eawr_sky_cube, eawr_sky_cube_uv(eawr_reflection)).rgb * normal_texel.a")
+                  != std::string_view::npos
+              && plain_source->find("model_basis * normal_model") != std::string_view::npos,
+          "MeshBumpReflectColorize1 lights and reflects as MeshBumpReflectColorize and leaves the base colour untinted");
     // The sky cube atlas (#8643; CEM-23): the engine-free reference holds the face table, and the adapter's GLSL repeats it.
     namespace cube = legacy::sky_cube;
     check(cube::atlas_width == 384 && cube::atlas_height == 256 && cube::face_edge == 128,

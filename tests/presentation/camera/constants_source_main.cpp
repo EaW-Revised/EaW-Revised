@@ -126,8 +126,8 @@ void test_map_overrides(const std::string& global) {
                    && first.source_id == "synthetic-overrides-v1" && first.authority == "project-authored",
                    "override records its own source");
             expect(value.overrides[1].base.status == camera::FieldStatus::absent
-                   && value.overrides[1].base_value == 0.0F,
-                   "an override of an absent optional tag records the inert base");
+                   && value.overrides[1].base_value == 30.0F,
+                   "an override of an absent optional tag records the value it replaces");
             expect(value.overrides[2].base.file == "data/xml/gameconstants.xml"
                    && value.overrides[2].base.source_sha256 == "global-sha"
                    && value.overrides[2].base_value == 10.0F, "global scroll override records its XML source");
@@ -244,20 +244,24 @@ int main() {
         expect(value.constants.distance_default == 40.0F, "selected definition values load");
         expect(value.constants.yaw_per_mouse_unit == 0.0F && !value.constants.use_splines,
                "absent optional values stay inert");
-        expect(value.provenance.size() == 38, "provenance covers every consumed field");
+        expect(value.constants.fov_default == 30.0F && value.constants.fov_min == 10.0F
+               && value.constants.fov_max == 30.0F && value.constants.fov_per_mouse_unit == 0.1F
+               && value.constants.fov_smooth_time == 0.1F,
+               "CAMIN-FOV-1: absent field-of-view tags take the original's values");
+        expect(value.provenance.size() == 39, "provenance covers every consumed field");
         expect(value.provenance[0].tag == "Distance_Min"
                && value.provenance[0].status == camera::FieldStatus::supplied,
                "required field provenance order and status");
         expect(value.provenance[9].tag == "Distance_Smooth_Time"
                && value.provenance[9].status == camera::FieldStatus::absent,
                "optional absence is distinguished from supplied zero");
-        expect(value.provenance[22].tag == "Location_Follows_Terrain"
-               && value.provenance[25].tag == "Min_Height_Above_Terrain"
-               && value.provenance[25].status == camera::FieldStatus::absent
+        expect(value.provenance[23].tag == "Location_Follows_Terrain"
+               && value.provenance[26].tag == "Min_Height_Above_Terrain"
+               && value.provenance[26].status == camera::FieldStatus::absent
                && value.constants.location_follows_terrain == 0.0F,
                "terrain-following fields are optional and stay inert when absent");
-        expect(value.provenance[31].tag == "Tactical_Min_Scroll_Speed"
-               && value.provenance[31].source_sha256 == "global-sha",
+        expect(value.provenance[32].tag == "Tactical_Min_Scroll_Speed"
+               && value.provenance[32].source_sha256 == "global-sha",
                "global provenance retains caller digest");
         for (const auto& item : value.provenance) {
             expect(item.file.find(":") == std::string::npos && !item.file.empty()
@@ -275,7 +279,7 @@ int main() {
            && following.value().constants.location_height_up_smooth_time == 0.3F
            && following.value().constants.location_height_down_smooth_time == 1.0F
            && following.value().constants.min_height_above_terrain == 20.0F
-           && following.value().provenance[22].status == camera::FieldStatus::supplied,
+           && following.value().provenance[23].status == camera::FieldStatus::supplied,
            "terrain-following fields load from the selected definition");
 
     const std::string space_xml = camera_xml("Space_Mode");

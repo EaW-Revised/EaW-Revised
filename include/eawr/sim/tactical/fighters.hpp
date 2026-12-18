@@ -19,7 +19,10 @@
 // values and keyed draws: no clock, thread or host input.
 namespace eawr::sim::tactical {
 
-[[nodiscard]] math::Fixed formation_member_minimum(const SquadronProfile* profile, math::Fixed craft_minimum) noexcept;
+// WMV-48: the floor a squadron's pace slows toward (FO-11): the largest `Min_Speed` of its craft types. Without a
+// squadron profile, `craft_minimum`.
+[[nodiscard]] math::Fixed formation_member_minimum(const SquadronTable& table, const SquadronProfile* profile,
+    math::Fixed craft_minimum) noexcept;
 
 // WMV-44: resolve this member's override using its live team's base-speed limit and its
 // own speed modifier. Neither a child's deceleration nor a child's modifier is substituted.

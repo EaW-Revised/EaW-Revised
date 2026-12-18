@@ -18,6 +18,8 @@ struct Page {
 struct ModelState {
     mods::steam::fs::path user_data;
     mods::steam::fs::path game_root;
+    mods::steam::fs::path base_root;    // a split install's base game; empty: in the game root
+    mods::steam::fs::path steam_root;   // the Steam installation whose patch a profile may use; empty: none known
     mods::steam::fs::path player_dir;
     mods::DiscoveryInput discovery;
     mods::Catalog catalog;
@@ -42,4 +44,7 @@ struct ModelState {
     std::shared_ptr<mods::ContentDigests> digests;
     ModelState();
 };
+// What the helper process needs to find this profile's game files: a split install's base game, and the Steam game
+// when the profile plays with Steam's patch.
+[[nodiscard]] std::vector<mods::steam::fs::path> game_file_arguments(const ModelState& model, const mods::Profile& profile);
 }

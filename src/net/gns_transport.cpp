@@ -226,6 +226,15 @@ core::Result<void> GnsTransport::send(PeerIndex to, std::span<const std::uint8_t
     return core::Result<void>::failure(error(1500, "This build has GNS disabled"));
 #endif
 }
+core::Result<void> GnsTransport::send_busy(const PeerIndex to, const std::span<const std::uint8_t> frame) {
+    auto sent = send(to, frame);
+#if EAWR_HAS_GNS
+    // send only queues. Log lines stay queued: the sink runs on the owner's thread, from poll.
+    if (mesh_) mesh_->poll();
+    else { impl_->recv_budget = impl_->send_budget = 64; impl_->pump(); }
+#endif
+    return sent;
+}
 GnsQueueProgress GnsTransport::queue_progress(PeerIndex peer) const {
     GnsQueueProgress progress;
     const Impl* link = impl_.get();

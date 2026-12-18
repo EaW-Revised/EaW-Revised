@@ -21,6 +21,9 @@ inline constexpr const char* kModsServiceName = "eawr_mods_service";
 struct LaunchInputs {
     fs::path project;              // the Godot project folder (contains project.godot)
     fs::path game_root;
+    std::optional<fs::path> base_root;   // --eawr-base-root: a split install's GameData folder
+    std::optional<fs::path> steam_patches; // --eawr-steam-patches: a GOG or disc game uses this Steam install's patch
+    bool shared_files = false;           // --eawr-shared-files: the files every edition has
     fs::path report;               // --eawr-report: the viewer writes {"status":"failed","failure":...} here
     bool depth_prepass_off = false; // Saved Off only; otherwise project default.
     bool engine_unverified = false;   // --eawr-engine-unverified: the engine SHA-256 is not the packaged one

@@ -528,6 +528,32 @@ void redirect_carrier_inheritance_tables() {
             && overridden.front()->redirect_chance != parent.front()->redirect_chance,
         "WRB-01: a UniqueUnit authoring its own handler replaces the inherited one");
 }
+
+// WABS-01, WABS-02: a space carrier keeps its Absorb_Blaster handler; a value outside its range loads as zero.
+void absorb_carrier_tables() {
+    TempTree tree;
+    auto xml = units_xml("3600", "Unit_Select_Test");
+    const std::string opening = "<SpaceUnit Name=\"Test_Frigate\">";
+    xml.insert(xml.find(opening) + opening.size(),
+        "<Abilities SubObjectList=\"Yes\"><Absorb_Blaster_Ability Name=\"Test_Absorb\">"
+        "<Activation_Style>Take_Damage</Activation_Style><Absorb_Chance>0.25</Absorb_Chance>"
+        "<Damage_Absorb_Percentage>1.5</Damage_Absorb_Percentage><Damage_Absorb_Amount>2</Damage_Absorb_Amount>"
+        "<Applicable_Unit_Categories>Fighter | Frigate</Applicable_Unit_Categories>"
+        "</Absorb_Blaster_Ability></Abilities>");
+    write_fixture(tree.root, xml);
+    const auto loaded = load(tree.root, models(-40.0F));
+    expect(static_cast<bool>(loaded.tables), "WABS-01: absorb carrier fixture loads");
+    if (!loaded.tables) return;
+    const auto abilities = eawr::units::ability_table(*loaded.tables);
+    const auto* profile = abilities ? abilities.value().find(eawr::assets::object_type_crc("Test_Frigate")) : nullptr;
+    expect(profile != nullptr && profile->special.size() == 1, "WABS-01: the carrier keeps one handler");
+    if (profile == nullptr || profile->special.size() != 1) return;
+    const auto& handler = profile->special.front();
+    expect(handler.kind == eawr::sim::tactical::SpecialAbilityKind::absorb_blaster
+        && handler.absorb_chance.raw() == Fixed::scale / 4 && handler.absorb_percentage.raw() == 0
+        && handler.absorb_amount.raw() == 2 * Fixed::scale && handler.filter.applicable_categories != 0,
+        "WABS-02: the authored numbers load, the percentage above 1 as zero");
+}
 } // namespace
 
 // TCFA-16: effective data reaches the shared space AI and purchase consumers across class spellings.
@@ -930,6 +956,7 @@ void synthetic_tables() {
     duplicate_hangar_starting_counts();
     redirect_carrier_class_tables();
     redirect_carrier_inheritance_tables();
+    absorb_carrier_tables();
     class_agnostic_reveal_targeting_weapon_tables();
     // AV-05: XML overrides must reach the collision query, independently on each axis. The hard extents are
     // fields of the shared object type, so every class that can stand in a space battle takes the same path.

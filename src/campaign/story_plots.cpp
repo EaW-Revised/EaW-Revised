@@ -245,6 +245,9 @@ StoryMissions load_story_missions(const vfs::Vfs& files, const std::span<const s
     for (const auto& subplot : subplots)
         for (const auto& event : subplot.events)
             if (event.reward_type == "LINK_TACTICAL" && !event.reward_params[6].empty()) load(event.reward_params[6].front());
+    for (const auto& subplot : subplots) // WST-35: the plot a space battle loads (parameter 1)
+        for (const auto& event : subplot.events)
+            if (event.type == "STORY_SPACE_TACTICAL" && !event.params[0].empty()) load(event.params[0].front());
     for (const auto& file : named) load(file);
     return out;
 }

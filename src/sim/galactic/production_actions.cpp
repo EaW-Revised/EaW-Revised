@@ -616,6 +616,7 @@ core::Result<std::vector<EntityId>> GalacticSession::create_native_force(const N
     note_native_output_published(); // due-hero reward writes live owners
     if (auto applied = impl.apply_native_force(request, placement, *movement); !applied)
         return Result::failure(applied.error());
+    if (auto told = impl.announce_native_force(request, placement); !told) return Result::failure(told.error());
     std::sort(movement->contents.begin(), movement->contents.end(), [](const auto& a, const auto& b) { return a.container < b.container; });
     impl.movement_inputs = std::move(movement);
     // Immediate on purpose (#6933): while a native commit is open this publishes a view over the commit's staged publication
@@ -639,8 +640,10 @@ core::Result<void> GalacticSession::Impl::apply_native_force(const NativeProduct
     auto& presence = impl.control->planets[index];
     presence.landed.insert(presence.landed.end(), placement.landed.begin(), placement.landed.end());
     at->landed_transports = static_cast<std::int64_t>(presence.landed.size());
+    // CGS-10: the structures already there leave before this placement's own objects arrive.
+    if (placement.clear_space_structures) impl.clear_control_structures(index, ProductionDomain::space);
     at->objects.insert(at->objects.end(), placement.structures.begin(), placement.structures.end());
-    if (!placement.structures.empty()) presence.special_control = placement.special_control;
+    if (!placement.structures.empty() || placement.clear_space_structures) presence.special_control = placement.special_control;
     if (placement.ground_base) { presence.ground_base = *placement.ground_base; at->ground_level = placement.ground_base->level; }
     if (placement.starbase) {
         presence.starbase = *placement.starbase; at->space_level = placement.starbase->level;
@@ -674,6 +677,20 @@ core::Result<void> GalacticSession::Impl::apply_native_force(const NativeProduct
     for (const auto section : {StateSection::session, StateSection::fleets, StateSection::fleet_control,
         StateSection::movement, StateSection::control, StateSection::census, StateSection::production})
         impl.dirty[static_cast<std::size_t>(section)] = true;
+    return core::Result<void>::success();
+}
+
+core::Result<void> GalacticSession::Impl::announce_native_force(const NativeProductionRequest& request, const NativeForcePlacement& placement) {
+    if (!placement.announce_construction || !construct_story_handler || placement.constructed.empty())
+        return core::Result<void>::success();
+    const auto owner = registry.get<session_detail::PlanetData>(planets.at(request.planet)).owner;
+    for (const auto& made : placement.constructed) {
+        ConstructStoryNotice notice{ConstructStoryNotice::Kind::built, owner, request.planet, made.type, {}, made.base_level != 0, 0};
+        if (auto told = construct_story_handler(notice); !told) return told;
+        if (!made.base_level) continue;
+        notice.kind = ConstructStoryNotice::Kind::base_level; notice.level = made.base_level;
+        if (auto told = construct_story_handler(notice); !told) return told;
+    }
     return core::Result<void>::success();
 }
 
@@ -811,8 +828,9 @@ GalacticSession::PreparedNotifications::PreparedNotifications(GalacticSession& w
     // it, and a retained owner that never hears of the loss keeps an actor the world no longer has. Losses pass through; a loss
     // the owner already took is a no-op for it.
     impl.native_actor_changes_handler = {};
-    if (saved_->actors) impl.native_actor_changes_handler = [real = saved_->actors](const GalacticSnapshot& snapshot,
+    if (saved_->actors) impl.native_actor_changes_handler = [real = saved_->actors, &impl](const GalacticSnapshot& snapshot,
             std::span<const NativeActorChange> changes) -> core::Result<void> {
+        if (impl.correcting_refused_intent) return real(snapshot, changes);
         std::vector<NativeActorChange> lost;
         for (const auto& change : changes) if (change.kind == NativeActorChange::Kind::lost) lost.push_back(change);
         return lost.empty() ? core::Result<void>::success() : real(snapshot, lost);
@@ -829,6 +847,52 @@ GalacticSession::PreparedNotifications::~PreparedNotifications() {
     impl.native_actor_changes_handler = std::move(saved_->actors); impl.native_movement_listener = std::move(saved_->movement);
     impl.credit_notification_handler = std::move(saved_->credits); impl.native_production_outcome_handler = std::move(saved_->outcomes);
     impl.native_production_handler = std::move(saved_->production);
+}
+core::Result<void> GalacticSession::report_refused_native_intent(const NativeActionShadow::IntentRecord& intent) {
+    if (!impl_->native_actor_changes_handler) return core::Result<void>::success();
+    std::vector<NativeActorChange> correction;
+    for (auto id = intent.first_id; id < intent.next_id; ++id)
+        if (!impl_->actor_records.contains(id) && !impl_->fleets.contains(id))
+            correction.push_back({NativeActorChange::Kind::lost, id, 0, {}, {}, {}, {}, {}});
+    // What the stage moved: the units and fleets an order it admitted named. The world's rows of those, of a fleet's members
+    // and of their contents stand. A fleet the stage emptied is reported too: the owner was told it was gone.
+    std::vector<EntityId> named;
+    if (const auto* control = std::get_if<NativeActionShadow::ControlRequest>(&intent.request); control && control->receipt.admitted) {
+        named.push_back(control->object);
+        if (control->kind == NativeActionShadow::ControlRequest::Kind::launch && control->target) named.push_back(control->target);
+    }
+    if (const auto* fleet = std::get_if<NativeActionShadow::FleetRequest>(&intent.request); fleet && fleet->receipt.admitted)
+        std::visit([&named](const auto& payload) {
+            if constexpr (requires { payload.fleet; }) named.push_back(payload.fleet);
+            if constexpr (requires { payload.source; payload.target; }) { named.push_back(payload.source); named.push_back(payload.target); }
+            if constexpr (requires { payload.members.begin(); })
+                for (const auto& member : payload.members) {
+                    if constexpr (requires { member.member; }) named.push_back(member.member);
+                    else named.push_back(member);
+                }
+        }, fleet->payload);
+    std::set<EntityId> seen;
+    for (std::size_t at = 0; at < named.size(); ++at) {
+        const auto id = named[at];
+        if (!seen.insert(id).second) continue;
+        if (impl_->actor_records.contains(id))
+            correction.push_back({NativeActorChange::Kind::changed, id, 0, {}, {}, {}, {}, {}});
+        if (const auto found = impl_->fleets.find(id); found != impl_->fleets.end())
+            for (const auto& member : impl_->registry.get<session_detail::FleetData>(found->second).members) named.push_back(member.id);
+        if (!impl_->movement_inputs) continue;
+        const auto& rows = impl_->movement_inputs->contents;
+        const auto found = std::lower_bound(rows.begin(), rows.end(), id,
+            [](const auto& row, auto key) { return row.container < key; });
+        if (found != rows.end() && found->container == id)
+            for (const auto& child : found->children) named.push_back(child.id);
+    }
+    if (correction.empty()) return core::Result<void>::success();
+    if (auto earlier = impl_->deliver_actor_changes(); !earlier) return earlier;
+    impl_->pending_actor_changes = std::move(correction);
+    impl_->correcting_refused_intent = true;
+    auto delivered = impl_->deliver_actor_changes();
+    impl_->correcting_refused_intent = false;
+    return delivered;
 }
 core::Result<std::unique_ptr<GalacticSession::NativeActionBarrier>> GalacticSession::begin_native_barrier(
     std::span<const PlayerId> players, std::size_t max_requests) {
@@ -1793,11 +1857,14 @@ core::Result<math::Fixed> GalacticSession::readmit_native_cash(const NativeActio
     return add_credits(request->player, request->delta, request->multiplier);
 }
 core::Result<GalacticSession::NativeForceReceipt> GalacticSession::readmit_native_force(
-    const NativeActionShadow::IntentRecord& intent, const NativeReconciledForceBuilder& builder, const PartitionExecutor& executor) {
+    const NativeActionShadow::IntentRecord& intent, const NativeReconciledForceBuilder& builder, const PartitionExecutor& executor,
+    const NativeCreationJournal& journal) {
     using Result = core::Result<NativeForceReceipt>;
     auto rewound = rewind_native_lane_identity(intent.first_id, intent.next_id >= intent.first_id ? intent.next_id - intent.first_id : 0);
     if (!rewound) return Result::failure(rewound.error());
     auto result = readmit_native_force_unscoped(intent, builder, executor);
+    if (journal && result && result.value().admitted)
+        if (auto written = journal(); !written) result = Result::failure(written.error());
     if (rewound.value()) if (auto restored = restore_native_lane_identity(); !restored && result) return Result::failure(restored.error());
     return result;
 }
@@ -1860,11 +1927,14 @@ core::Result<GalacticSession::NativeForceReceipt> GalacticSession::readmit_nativ
     return Result::success({true, std::move(actual).value()});
 }
 core::Result<GalacticSession::NativeProductionReceipt> GalacticSession::readmit_native_production(
-    const NativeActionShadow::IntentRecord& intent, const PartitionExecutor& executor, const NativeProductionPreflight& preflight) {
+    const NativeActionShadow::IntentRecord& intent, const PartitionExecutor& executor, const NativeProductionPreflight& preflight,
+    const NativeCreationJournal& journal) {
     using Result = core::Result<NativeProductionReceipt>;
     auto rewound = rewind_native_lane_identity(intent.first_id, intent.next_id >= intent.first_id ? intent.next_id - intent.first_id : 0);
     if (!rewound) return Result::failure(rewound.error());
     auto result = readmit_native_production_unscoped(intent, executor, preflight);
+    if (journal && result && result.value().admission == ProductionAdmission::allowed)
+        if (auto written = journal(); !written) result = Result::failure(written.error());
     if (rewound.value()) if (auto restored = restore_native_lane_identity(); !restored && result) return Result::failure(restored.error());
     return result;
 }
@@ -2038,8 +2108,10 @@ core::Result<void> GalacticSession::commit_native_actions(std::span<const Native
                 const auto replay_from = impl_->pending_actor_changes.size();
                 if (!data.forces.empty()) {
                     auto movement = std::make_shared<MovementSetup>(*impl_->movement_inputs);
-                    for (const auto& force : data.forces)
+                    for (const auto& force : data.forces) {
                         if (auto applied = impl_->apply_native_force(force->request, force->placement, *movement); !applied) return applied;
+                        if (auto told = impl_->announce_native_force(force->request, force->placement); !told) return told;
+                    }
                     std::sort(movement->contents.begin(), movement->contents.end(), [](const auto& x, const auto& y) { return x.container < y.container; });
                     impl_->movement_inputs = std::move(movement);
                 }
@@ -2172,7 +2244,8 @@ core::Result<void> GalacticSession::commit_native_actions(std::span<const Native
     // refused outright (diagnostic, never an abort) instead of silently taking the ordinary path.
     // A story batch's lifts (WST-98) take the same ordered path: each launch follows the birth it lifts.
     const auto ordered = [](const NativeActionShadow& shadow) {
-        return !shadow.data_->script_removed.empty() || !shadow.data_->script_launch_planets.empty() || shadow.data_->script_fleet_orders;
+        return !shadow.data_->script_removed.empty() || !shadow.data_->script_launch_planets.empty() || shadow.data_->script_fleet_orders
+            || !shadow.data_->script_owners.empty();
     };
     if (shadows.size() > 1 && std::any_of(shadows.begin(), shadows.end(), ordered))
         return invalid<void>("script removals require a single ordered shadow");
@@ -2208,6 +2281,8 @@ core::Result<void> GalacticSession::commit_native_actions(std::span<const Native
                 ++journal_steps;
             } else if (step.kind == Step::Kind::despawn || step.kind == Step::Kind::launch || step.kind == Step::Kind::fleet) {
                 ++journal_steps;
+            } else if (step.kind == Step::Kind::owner) {
+                journal_steps += 2;
             }
         }
         const auto journal_used = impl_->native_dropped + impl_->native_effects.size() + impl_->executed_dropped
@@ -2294,6 +2369,22 @@ core::Result<void> GalacticSession::commit_native_actions(std::span<const Native
                 if (step.force >= data.forces.size()) return invalid<void>("script batch force index is invalid");
                 if (!impl_->movement_inputs) return invalid<void>("script batch creation requires movement state");
                 const auto& placement = data.forces[step.force]->placement;
+                if (placement.clear_space_structures && impl_->production) {
+                    // CGS-10: what this creation removes is not live for a later removal of the batch.
+                    const auto planet = data.forces[step.force]->request.planet;
+                    const auto drop = [&](const std::vector<ProductionObject>& objects) {
+                        for (const auto& object : objects)
+                            if (object.kind == ProductionKind::structure && object.domain == ProductionDomain::space) {
+                                live.erase(object.id); removed_actors.insert(object.id);
+                            }
+                    };
+                    for (const auto& row : impl_->production->planets) if (row.planet == planet) drop(row.objects);
+                    for (const auto& earlier : data.script_steps) {
+                        if (&earlier == &step) break;
+                        if (earlier.kind == Step::Kind::force && data.forces[earlier.force]->request.planet == planet)
+                            drop(data.forces[earlier.force]->placement.structures);
+                    }
+                }
                 for (const auto& actor : placement.originals) {
                     live.insert(actor.id); parents.emplace(actor.id, actor.container);
                 }
@@ -2319,7 +2410,7 @@ core::Result<void> GalacticSession::commit_native_actions(std::span<const Native
                 auto balance = math::add(account->second, step.actual);
                 if (!balance) return core::Result<void>::failure(balance.error());
                 account->second = balance.value();
-            } else if (step.kind == Step::Kind::launch || step.kind == Step::Kind::fleet) {
+            } else if (step.kind == Step::Kind::launch || step.kind == Step::Kind::fleet || step.kind == Step::Kind::owner) {
                 continue;
             } else if (step.kind == Step::Kind::despawn && !live.erase(step.actor)) {
                 return invalid<void>("script batch removal is not live at publication");
@@ -2351,11 +2442,13 @@ core::Result<void> GalacticSession::commit_native_actions(std::span<const Native
         }
         const auto replay_from = impl_->pending_actor_changes.size();
         auto movement = impl_->movement_inputs ? std::make_shared<MovementSetup>(*impl_->movement_inputs) : nullptr;
+        std::vector<GalacticEvent> owner_events;
         for (const auto& step : data.script_steps) {
             if (step.kind == Step::Kind::force) {
                 const auto& force = *data.forces[step.force];
                 if (!movement) return invalid<void>("script batch creation requires movement state");
                 if (auto applied = impl_->apply_native_force(force.request, force.placement, *movement); !applied) return applied;
+                if (auto told = impl_->announce_native_force(force.request, force.placement); !told) return told;
                 std::sort(movement->contents.begin(), movement->contents.end(), [](const auto& a, const auto& b) { return a.container < b.container; });
                 impl_->movement_inputs = movement;
             } else if (step.kind == Step::Kind::cash) {
@@ -2365,8 +2458,30 @@ core::Result<void> GalacticSession::commit_native_actions(std::span<const Native
                 auto balance = math::add(at->credits, step.actual);
                 if (!balance) return core::Result<void>::failure(balance.error());
                 at->credits = balance.value(); impl_->dirty[static_cast<std::size_t>(StateSection::players)] = true;
+                // With an owner change in the step the staged victory is older than the world's: test the account here,
+                // as add_credits does on replay.
+                if (!data.script_owners.empty())
+                    if (auto tested = impl_->test_credit_condition(step.player, impl_->completed_tick, owner_events); !tested) {
+                        impl_->failed = true; return tested;
+                    }
             } else if (step.kind == Step::Kind::journal) {
                 if (auto saved = append_native_effect(step.effect, step.payload); !saved) return saved;
+            } else if (step.kind == Step::Kind::owner) {
+                // WST-42: the control routine changes many owners' rows; a failure past here cannot be rolled back.
+                if (auto changed = impl_->story_planet_faction(step.actor, step.player, impl_->completed_tick, owner_events, false); !changed) {
+                    impl_->failed = true; return changed;
+                }
+                if (auto saved = append_native_effect(step.effect, step.payload); !saved) return saved;
+                impl_->refresh_snapshot();
+                const auto& rows = impl_->control->planets;
+                const auto at = std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.planet == step.actor; });
+                if (at == rows.end()) { impl_->failed = true; return invalid<void>("script batch planet disappeared"); }
+                if (auto left = impl_->depart_planet_forces(step.actor, static_cast<std::size_t>(at - rows.begin()),
+                        static_cast<PlayerId>(step.target), owner_events); !left) {
+                    impl_->failed = true; return left;
+                }
+                if (auto saved = append_native_effect(step.effect, step.departure); !saved) return saved;
+                movement = impl_->movement_inputs ? std::make_shared<MovementSetup>(*impl_->movement_inputs) : nullptr;
             } else if (step.kind == Step::Kind::launch) {
                 // The world's launch writes its own journal entry; its actor changes reach the AI with the batch's below.
                 impl_->hold_script_delivery = true;
@@ -2400,11 +2515,13 @@ core::Result<void> GalacticSession::commit_native_actions(std::span<const Native
             }
             impl_->refresh_snapshot();
         }
-        if (!data.accounts.empty() && data.victory) {
+        if (data.script_owners.empty() && !data.accounts.empty() && data.victory) {
             impl_->victory = *data.victory; impl_->dirty[static_cast<std::size_t>(StateSection::victory)] = true;
         }
         std::vector<GalacticEvent> events(impl_->snapshot->events().begin(), impl_->snapshot->events().end());
-        events.insert(events.end(), data.events.begin(), data.events.end());
+        for (const auto& event : data.events)
+            if (data.script_owners.empty() || event.kind != GalacticEventKind::victory_pending) events.push_back(event);
+        events.insert(events.end(), owner_events.begin(), owner_events.end());
         impl_->snapshot = impl_->make_snapshot(std::move(events));
         if (!actor_changes_prepared && impl_->native_actor_changes_handler) {
             std::vector<NativeActorChange> surviving;
@@ -2424,8 +2541,10 @@ core::Result<void> GalacticSession::commit_native_actions(std::span<const Native
         const auto replay_from = impl_->pending_actor_changes.size();
         if (!data.forces.empty()) {
             auto movement = std::make_shared<MovementSetup>(*impl_->movement_inputs);
-            for (const auto& force : data.forces)
+            for (const auto& force : data.forces) {
                 if (auto applied = impl_->apply_native_force(force->request, force->placement, *movement); !applied) return applied;
+                if (auto told = impl_->announce_native_force(force->request, force->placement); !told) return told;
+            }
             std::sort(movement->contents.begin(), movement->contents.end(), [](const auto& a, const auto& b) { return a.container < b.container; });
             impl_->movement_inputs = std::move(movement);
         }

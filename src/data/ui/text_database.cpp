@@ -242,6 +242,7 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_CONSOLE_GC_KILL", u"kill [sel | id]: remove the selected or named fleets from the galaxy."},
     {"TEXT_EAWR_CONSOLE_GC_OWNER", u"owner <planet> [faction]: give a planet to a faction; conquer <planet> gives it to you."},
     {"TEXT_EAWR_CONSOLE_GC_TECH", u"tech [level] [faction]: set a faction's tech level (no level: one level up)."},
+    {"TEXT_EAWR_CONSOLE_GC_TECH_LIMIT", u"That tech level is not supported. Highest supported level"},
     {"TEXT_EAWR_CONSOLE_GC_COMPLETE", u"complete <player>: finish the first build in each queue on that player's planets."},
     {"TEXT_EAWR_CONSOLE_GC_VICTORY", u"victory <faction>: force a galactic victory for the faction."},
     {"TEXT_EAWR_CONSOLE_GC_VICTORY_PENDING", u"Victory is already pending."},

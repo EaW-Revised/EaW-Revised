@@ -78,6 +78,7 @@ struct StartingForcePlacement {
     // they keep their allocation (and original-metadata row) but never reach the production list or the census.
     std::vector<sim::EntityId> cleared_structures;
     sim::EntityId primary{}; // WGM-135: additional results never replace the primary placement.
+    std::vector<sim::galactic::GalacticSession::NativeConstructedType> constructed; // RGC-91, in creation order
 };
 // Existing persistent subsystem models, prepared before the force pass. Production
 // and census are installed after player economy; no purchase occurs at startup.

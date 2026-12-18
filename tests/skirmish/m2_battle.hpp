@@ -29,7 +29,7 @@ struct Loaded {
 struct Battle {
     skirmish::SessionContent content;
     script::foc::AiSetup ai;
-    std::map<std::string, std::string> modules;
+    eawr::script::ScriptModules modules;
     std::optional<script::authoritative::ScriptedTacticalSession> session;
 };
 

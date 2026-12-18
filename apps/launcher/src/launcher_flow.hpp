@@ -46,6 +46,8 @@ struct Options {
     bool allow_unknown_build = false;      // --allow-unknown-build: passed to the viewer as --eawr-allow-unknown-build
     bool no_fog = false;                   // --no-fog: passed to the viewer as --eawr-no-fog (a profile's launch.no_fog does the same)
     std::optional<bool> safe_render_thread;       // Explicit CLI mode: --render-thread safe|separate; --safe-render-thread aliases Safe
+    std::optional<fs::path> steam_patches; // --steam-patches: the Steam install whose patch another edition may use; remembered
+    std::string game_data;                 // --game-data installed|shared|steam-patch, for a start without a profile's own choice
     bool choose_game = false;              // --choose-game (or Shift held): ask even if a choice is saved
     bool no_dialogs = false;               // --no-dialogs: errors go to the log and stderr, nothing is asked (tests, scripts)
     bool mods = false;                     // --mods: open the bundled mod manager

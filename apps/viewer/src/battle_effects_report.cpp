@@ -46,6 +46,7 @@ void BattleEffects::release() {
     registry_->evict_idle();
     energy_owner_effects_.clear();
     leech_effects_.clear();
+    laser_particle_ticks_.clear();
     weaken_effects_.clear();
     spawned_projectile_types_.clear();
     for (auto& look : hero_beams_) {
@@ -119,6 +120,7 @@ void BattleEffects::write_report(std::ostream& output) const {
     depth_sample("first_beam", first_beam_depth_);
     output << '}';
     output << ", \"shield_leech_beams_drawn\": " << leech_beams_drawn_;
+    output << ", \"laser_beam_tiles\": " << laser_beam_tiles_ << ", \"laser_particles\": " << laser_particles_;
     output << ", \"laser_continuation_beams\": " << laser_continuation_beams_
            << ", \"laser_continuation_ticks\": " << laser_continuation_ticks_.size()
            << ", \"laser_beams_before_fire\": " << laser_beams_before_fire_;

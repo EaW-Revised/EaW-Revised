@@ -79,7 +79,7 @@ bool trace_attempts = false;
 // manifest digest, every instance's memory baseline (the new globals count toward the logical memory the save
 // records), the protected-name list and the saved globals (print, gcinfo and loadstring are plain C functions
 // now, newproxy is gone). No script of this scenario calls any of those names.
-constexpr std::string_view golden_final_hash = "98d737c6a279328caeff52e4b867bdcd03ffec0f218f19d769e5580550c0eb04";
+constexpr std::string_view golden_final_hash = "ea7cf89c475614f980f8f169acda20b3e31102799944d239d6db7ce70e5d2226";
 
 auth::SessionConfig persistence_config() {
     auth::SessionConfig config = default_config();
@@ -782,14 +782,21 @@ void run_rejects() {
     run_inflated_counts(bytes);
     run_value_depth(inline_executor);
     {
-        Session other = make_session({{"Persist.lua", std::string(persist_main) + "\n-- edited\n"},
-                                      {"Library/Kit.lua", persist_kit},
-                                      {"Exit.lua", persist_exit}},
-                                     persistence_config());
-        static_cast<void>(other.scheduler->register_binding("Test_Self", [](auth::BindingContext&, const auth::ValueList&) {
-            return eawr::core::Result<auth::ValueList>::success({});
-        }));
-        expect_rejected(other, bytes, "other modules", "edited module");
+        const auto with_added_text = [](const std::string_view added) {
+            Session other = make_session({{"Persist.lua", std::string(persist_main) + std::string(added)},
+                                          {"Library/Kit.lua", persist_kit},
+                                          {"Exit.lua", persist_exit}},
+                                         persistence_config());
+            static_cast<void>(other.scheduler->register_binding("Test_Self", [](auth::BindingContext&, const auth::ValueList&) {
+                return eawr::core::Result<auth::ValueList>::success({});
+            }));
+            return other;
+        };
+        Session edited = with_added_text("\nEditedModule = true\n");
+        expect_rejected(edited, bytes, "other modules", "edited module");
+        // CS-05: a module is the program it compiles to, so another comment is the same module.
+        Session commented = with_added_text("\n-- edited\n");
+        expect(commented.scheduler->load(bytes).has_value(), "a module with another comment loads the save");
     }
     {
         auth::SessionConfig config = persistence_config();

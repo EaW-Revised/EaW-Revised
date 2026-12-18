@@ -1663,6 +1663,9 @@ void GalacticSession::note_hero_respawned(const PlayerId owner, const PlanetId p
     impl.feedback_notice_handler({GalacticFeedbackNotice::Kind::hero_respawned, owner, planet,
         impl.snapshot->events().size(), scheduled_type, impl.clock.galactic_frame});
 }
+void GalacticSession::set_neutralization_handler(NeutralizationHandler handler) {
+    impl_->neutralization_handler = std::move(handler);
+}
 void GalacticSession::set_credit_notification_handler(CreditNotificationHandler handler) {
     impl_->credit_notification_handler = std::move(handler);
 }
@@ -1722,6 +1725,31 @@ core::Result<bool> GalacticSession::set_planet_faction(PlanetId planet, PlayerId
     std::vector<GalacticEvent> events(current.begin(), current.end());
     if (auto changed = impl_->story_planet_faction(planet, new_owner, impl_->completed_tick, events); !changed) {
         impl_->failed = true; return core::Result<bool>::failure(changed.error());
+    }
+    impl_->snapshot = impl_->publish_native_snapshot(std::move(events));
+    return core::Result<bool>::success(true);
+}
+core::Result<bool> GalacticSession::set_planet_site_owner(PlanetId planet, PlayerId new_owner) {
+    if (impl_->failed) return fail<bool>(diagnostic_codes::invalid_setup, "planet faction change requires a live session");
+    if (!impl_->control || !impl_->planets.contains(planet) || native_shadow()) return core::Result<bool>::success(false);
+    const auto current = impl_->snapshot->events();
+    std::vector<GalacticEvent> events(current.begin(), current.end());
+    if (auto changed = impl_->story_planet_faction(planet, new_owner, impl_->completed_tick, events, false); !changed) {
+        impl_->failed = true; return core::Result<bool>::failure(changed.error());
+    }
+    impl_->snapshot = impl_->publish_native_snapshot(std::move(events));
+    return core::Result<bool>::success(true);
+}
+core::Result<bool> GalacticSession::send_planet_forces_away(PlanetId planet, PlayerId previous) {
+    if (impl_->failed) return fail<bool>(diagnostic_codes::invalid_setup, "planet force departure requires a live session");
+    if (!impl_->control || !impl_->planets.contains(planet) || native_shadow()) return core::Result<bool>::success(false);
+    const auto current = impl_->snapshot->events();
+    std::vector<GalacticEvent> events(current.begin(), current.end());
+    const auto& rows = impl_->control->planets;
+    const auto at = std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.planet == planet; });
+    if (at == rows.end()) return core::Result<bool>::success(false);
+    if (auto left = impl_->depart_planet_forces(planet, static_cast<std::size_t>(at - rows.begin()), previous, events); !left) {
+        impl_->failed = true; return core::Result<bool>::failure(left.error());
     }
     impl_->snapshot = impl_->publish_native_snapshot(std::move(events));
     return core::Result<bool>::success(true);

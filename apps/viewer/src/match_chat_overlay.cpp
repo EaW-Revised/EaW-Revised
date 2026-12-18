@@ -500,6 +500,8 @@ void EawrMatchChat::refresh_hub() {
         if (resources_ && resources_->input.is_open()) close_box();
         hub_ = std::move(current);
         seen_revision_ = 0;
+        // #10816: the window outlives a match; its lines do not. A hub that carries into a battle is the same object.
+        if (resources_) { resources_->window.clear(); refresh_rows(); }
         if (hub_) { seen_hub_ = true; idle_after_end_ms_ = 0; }
     }
 }

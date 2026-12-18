@@ -197,7 +197,11 @@ core::Result<void> LockstepSession::advance_departure() {
     auto& state = *agreement_;
     if (mesh_ && mesh_->running() && !state.pair_loss && mesh_->state() != MeshLossState::settling)
         state.since_ms = last_now_.value_or(0);
-    if (last_now_.value_or(0) - state.since_ms >= options_.completeness_timeout_ms)
+    std::vector<PeerIndex> unready;
+    for (PeerIndex peer = 0; peer < seats_.size(); ++peer)
+        if (peer != state.target && !departed_[peer] && !agreed_departures_.contains(peer) && !mesh_excluded(peer)
+            && (!state.frontiers[peer] || !state.ready[peer])) unready.push_back(peer);
+    if (last_now_.value_or(0) - wait_start(state.since_ms, unready) >= options_.completeness_timeout_ms)
         return refused<void>(departure_errors::timeout, "departure agreement timed out");
     std::uint64_t cutoff{};
     DepartureReason reason = DepartureReason::timeout;

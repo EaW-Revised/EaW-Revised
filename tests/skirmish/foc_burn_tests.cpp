@@ -64,7 +64,7 @@ struct Battle {
     skirmish::SessionContent content;
     tactical::VictoryRules victory;
     foc::AiSetup ai;
-    std::map<std::string, std::string> modules;
+    eawr::script::ScriptModules modules;
 };
 
 eawr::sim::EntityId rebel_station_id(const Battle& battle) {

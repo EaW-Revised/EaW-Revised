@@ -544,6 +544,11 @@ void append_command(std::vector<std::uint8_t>& bytes, const PlayerCommand& comma
     } else if (const auto* story = std::get_if<ScriptStoryPayload>(&command.payload)) {
         sim::detail::append_u32(bytes, static_cast<std::uint32_t>(story->action) | (story->flag ? 0x100U : 0U));
         sim::detail::append_u32(bytes, story->player);
+        if (story->action == StoryCommand::ability_lock) {
+            sim::detail::append_u64(bytes, story->type);
+            sim::detail::append_u32(bytes, static_cast<std::uint32_t>(story->ability.size()));
+            for (const char value : story->ability) bytes.push_back(static_cast<std::uint8_t>(value));
+        }
     } else if (const auto* recharge = std::get_if<ScriptRechargePayload>(&command.payload)) {
         sim::detail::append_u32(bytes, static_cast<std::uint32_t>(recharge->ability) | (recharge->authored ? 0x100U : 0U));
         sim::detail::append_u32(bytes, recharge->frames);
@@ -861,8 +866,12 @@ core::Result<void> validate_command_shape(
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
             std::string(context) + ": invalid stance change", logical_path));
     if (const auto* story = std::get_if<ScriptStoryPayload>(&command.payload);
-        story && (story->action < StoryCommand::victory_wait || story->action > StoryCommand::resume_arrival
-            || ((story->action == StoryCommand::victory || story->action == StoryCommand::retreat)
+        story && (story->action < StoryCommand::victory_wait || story->action > StoryCommand::ability_lock
+            || (story->action == StoryCommand::ability_lock
+                ? story->type == 0 || story->ability.empty() || story->ability.size() > 256
+                : story->type != 0 || !story->ability.empty())
+            || ((story->action == StoryCommand::victory || story->action == StoryCommand::retreat
+                    || story->action == StoryCommand::ability_lock)
                 && std::none_of(players.begin(), players.end(), [&](const Player& player) { return player.player_id == story->player; }))
             || ((story->action == StoryCommand::victory_wait || story->action == StoryCommand::victory_release
                 || story->action == StoryCommand::resume_arrival) && (story->player != 0 || story->flag))))

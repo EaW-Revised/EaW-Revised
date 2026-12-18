@@ -161,4 +161,9 @@ inline constexpr std::string_view invalid_save = "EAWR-CKP-0111";
 inline constexpr std::string_view other_build_battle_record = "EAWR-CKP-0112";
 } // namespace diagnostic_codes
 
+// #10814: refuses a galaxy save whose sections have another version than this build's, naming both numbers and which side is
+// older (source_older_build or source_newer_build). Any other checkpoint passes. Callers ask this before any other reading of a
+// galaxy save: an old section read by today's reader fails with a misleading "missing section" or identity difference.
+[[nodiscard]] core::Result<void> check_galaxy_save_version(const Checkpoint& saved, std::string_view path = {});
+
 } // namespace eawr::checkpoint

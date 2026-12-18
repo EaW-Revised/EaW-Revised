@@ -23,12 +23,12 @@ namespace eawr::script::authoritative {
 [[nodiscard]] core::Result<void> pin_script_directories(
     const vfs::Vfs& files, std::span<const std::string> directories, ModuleManifest& manifest);
 
-// The same enumeration for hosts that hand a module map (logical path -> bytes) to their loaders: every `.lua`
+// The same enumeration for hosts that hand a module map (logical path -> script) to their loaders: every `.lua`
 // under each directory, keyed by canonical path. A path that two directories both reach is opened once per
 // directory and the first read is kept (`pin_script_directories` instead fails on the duplicate module). Whoever
 // builds a manifest from such a map must pass the directories its scheduler is configured with, so what
 // `require` may resolve is never narrower than what the scheduler searches (ML-31, ML-33, ML-38, L-03a).
-[[nodiscard]] core::Result<std::map<std::string, std::string>> read_script_directories(
+[[nodiscard]] core::Result<ScriptModules> read_script_directories(
     const vfs::Vfs& files, std::span<const std::string> directories);
 
 } // namespace eawr::script::authoritative

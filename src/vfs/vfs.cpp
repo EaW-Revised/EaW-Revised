@@ -1,6 +1,7 @@
 #include "eawr/core/load_profile.hpp"
 #include "vfs_internal.hpp"
 #include "eawr/vfs/vfs.hpp"
+#include "eawr/vfs/binary_file.hpp"
 
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/core/prepared_content.hpp"
@@ -216,6 +217,43 @@ bool has_prefix(const std::string& path, const std::string& prefix) {
 
 constexpr std::string_view sfx_prefix = "data/audio/sfx";
 constexpr std::array<std::string_view, 3> patch_slots{"Patch.meg", "Patch2.meg", "64Patch.meg"};
+// The two that only Steam's installations have (SPA-01, docs/vfs.md).
+constexpr std::array<std::string_view, 2> steam_patches{patch_slots[1], patch_slots[2]};
+// The game's own scripts: 64Patch.meg has them as text, this one compiled (SHF-02).
+constexpr std::string_view script_slot = patch_slots[2];
+constexpr std::string_view script_archive = "Config.meg";
+constexpr std::string_view script_folder = "data/scripts";
+
+bool is_steam_patch(const std::string_view relative) {
+    return std::any_of(steam_patches.begin(), steam_patches.end(),
+        [&](const std::string_view name) { return ascii_iequals(relative, name); });
+}
+
+// Set by use_shared_files.
+bool& shared_files() {
+    static bool on = false;
+    return on;
+}
+
+// Data folder by layer id, set by use_steam_patches.
+std::map<std::string, std::filesystem::path, std::less<>>& steam_patch_folders() {
+    static std::map<std::string, std::filesystem::path, std::less<>> folders;
+    return folders;
+}
+
+// An archive of one root by its declared name. Steam's two patch archives may come from the folder use_steam_patches
+// named, when the game folder itself has none.
+core::Result<std::filesystem::path> find_archive(const std::string& layer_id, const std::filesystem::path& data_root,
+    const std::string& relative, const std::string& source_id) {
+    if (shared_files() && is_steam_patch(relative) && (layer_id == "expansion" || layer_id == "base"))
+        return core::Result<std::filesystem::path>::failure(error(diagnostic_codes::not_found,
+            relative + " is left out: the game plays with the files every edition has", std::nullopt, source_id));
+    auto own = find_case_insensitive(data_root, std::filesystem::path(relative), source_id);
+    if (own || own.error().code != diagnostic_codes::not_found) return own;
+    const auto folder = steam_patch_folders().find(layer_id);
+    if (folder == steam_patch_folders().end() || !is_steam_patch(relative)) return own;
+    return find_case_insensitive(folder->second, std::filesystem::path(relative), source_id);
+}
 
 core::Result<void> require_data_root(const std::string& layer_id, const std::filesystem::path& data_root) {
     std::error_code root_error;
@@ -373,7 +411,7 @@ core::Result<ManifestResolution> resolve_manifest_mount(
             return core::Result<void>::failure(std::move(diagnostic));
         }
         if (!already.insert(canonical_relative.value()).second) return core::Result<void>::success();
-        auto actual = find_case_insensitive(data_root, std::filesystem::path(relative), result.manifest_source_id);
+        auto actual = find_archive(result.mount.layer_id, data_root, relative, result.manifest_source_id);
         if (!actual) {
             if (actual.error().code != diagnostic_codes::not_found) {
                 return core::Result<void>::failure(actual.error());
@@ -545,6 +583,28 @@ std::vector<LayerRoot> mod_chain_roots(const std::filesystem::path& chain) {
     return roots;
 }
 
+core::Result<void> use_steam_patches(const std::filesystem::path& expansion_data, const std::filesystem::path& base_data) {
+    steam_patch_folders().clear();
+    if (expansion_data.empty() && base_data.empty()) return core::Result<void>::success();
+    if (shared_files()) return core::Result<void>::failure(error(diagnostic_codes::mount_invalid,
+        "Steam's patch archives cannot be used together with the shared files, which leave them out"));
+    for (const auto& folder : {expansion_data, base_data}) {
+        for (const auto name : steam_patches) {
+            auto found = find_case_insensitive(folder, std::filesystem::path(name), "steam-patches");
+            if (!found) return core::Result<void>::failure(found.error());
+        }
+    }
+    steam_patch_folders() = {{"expansion", expansion_data}, {"base", base_data}};
+    return core::Result<void>::success();
+}
+
+core::Result<void> use_shared_files(const bool on) {
+    if (on && !steam_patch_folders().empty()) return core::Result<void>::failure(error(diagnostic_codes::mount_invalid,
+        "the shared files leave out Steam's patch archives, so they cannot be used together"));
+    shared_files() = on;
+    return core::Result<void>::success();
+}
+
 core::Result<std::vector<ManifestResolution>> resolve_manifest_chain(
     const std::span<const LayerRoot> ordered_roots) {
     using Result = core::Result<std::vector<ManifestResolution>>;
@@ -602,7 +662,7 @@ core::Result<std::vector<ManifestResolution>> resolve_manifest_chain(
         for (std::size_t index = 0; index < results.size(); ++index) {
             const auto& mount = results[index].mount;
             if (fallback(mount.layer_id)) continue;
-            auto actual = find_case_insensitive(mount.data_root, std::filesystem::path(relative), mount.layer_id);
+            auto actual = find_archive(mount.layer_id, mount.data_root, relative, mount.layer_id);
             if (!actual) {
                 if (actual.error().code != diagnostic_codes::not_found && actual.error().code != diagnostic_codes::native_io)
                     return core::Result<bool>::failure(actual.error());
@@ -624,9 +684,28 @@ core::Result<std::vector<ManifestResolution>> resolve_manifest_chain(
             if (!added.value()) manifest.missing_archives.push_back(declared);
         }
     }
+    // SHF-02: without a script patch the game's own scripts take its place, so a mod's archives rank against them
+    // the same in every edition. Without a mod they win at their usual place already.
+    const auto add_scripts = [&]() -> core::Result<void> {
+        if (std::count_if(results.begin(), results.end(), [&](const auto& item) { return !fallback(item.mount.layer_id); }) < 2)
+            return core::Result<void>::success();
+        for (std::size_t index = 0; index < results.size(); ++index) {
+            const auto& mount = results[index].mount;
+            if (mount.layer_id != "expansion") continue;
+            auto actual = find_archive(mount.layer_id, mount.data_root, std::string(script_archive), mount.layer_id);
+            if (!actual) return actual.error().code == diagnostic_codes::not_found ? core::Result<void>::success()
+                : core::Result<void>::failure(actual.error());
+            mounted[index].push_back(ArchiveSpec{actual.value(), mount.layer_id + ":Data/" + std::string(script_archive),
+                {}, ++rank, std::string(script_folder)});
+        }
+        return core::Result<void>::success();
+    };
     for (const auto path : patch_slots) {
         auto added = add_current(std::string(path), {}, true);
         if (!added) return Result::failure(added.error());
+        if (added.value() || path != script_slot) continue;
+        auto scripts = add_scripts();
+        if (!scripts) return Result::failure(scripts.error());
     }
     // ML-48: audio start-up registers its archives after the patch slots, the fallback game's before the current one's.
     constexpr std::array<std::string_view, 3> audio{
@@ -708,12 +787,11 @@ std::vector<std::pair<std::string, std::filesystem::path>> find_meg_files(const 
 bool read_file_range(const std::filesystem::path& file, const std::uint64_t offset, std::uint64_t size,
     const std::span<std::byte> buffer, const std::function<void(std::span<const std::byte>)>& consume) {
     if (buffer.empty() || !consume) return false;
-    std::ifstream input(file, std::ios::binary);
-    if (!input) return false;
-    input.seekg(static_cast<std::streamoff>(offset));
+    BinaryFile input(file.c_str());
+    if (!input || !input.seek(offset)) return false;
     while (size) {
         const auto want = static_cast<std::size_t>(std::min<std::uint64_t>(size, buffer.size()));
-        if (!read_exact(input, buffer.data(), want)) return false;
+        if (!input.read_exact(buffer.data(), want)) return false;
         consume(buffer.first(want));
         size -= want;
     }
@@ -991,7 +1069,8 @@ core::Result<Vfs> Vfs::mount(const std::span<const MountSpec> ordered_layers) {
         }
         return core::Result<void>::success();
     };
-    const auto index_archive = [&impl](const MountSpec& layer, const ArchiveSpec& archive) -> core::Result<void> {
+    std::set<std::filesystem::path> partly_mounted;
+    const auto index_archive = [&impl, &partly_mounted](const MountSpec& layer, const ArchiveSpec& archive) -> core::Result<void> {
         if (archive.source_id.empty()) {
             return core::Result<void>::failure(error(
                 diagnostic_codes::mount_invalid,
@@ -1008,7 +1087,16 @@ core::Result<Vfs> Vfs::mount(const std::span<const MountSpec> ordered_layers) {
             cost.meg_ms += core::load_profile::since_ms(meg_start);
             cost.meg_entries += parsed.value().entries.size();
         });
+        if (!archive.only_under.empty()) partly_mounted.insert(archive.path);
         for (const auto& entry : parsed.value().entries) {
+            if (!archive.only_under.empty() && !has_prefix(entry.canonical_path, archive.only_under)) continue;
+            // The whole archive may be mounted as well, below: an entry counts once.
+            if (archive.only_under.empty() && partly_mounted.contains(archive.path)) {
+                const auto known = impl->by_path.find(entry.canonical_path);
+                if (known != impl->by_path.end() && std::any_of(known->second.begin(), known->second.end(), [&](const std::size_t at) {
+                        return impl->assets[at].native_path == archive.path && impl->assets[at].offset == entry.offset;
+                    })) continue;
+            }
             Impl::StoredAsset stored{
                 .record = AssetRecord{
                     .canonical_path = entry.canonical_path,
@@ -1075,7 +1163,7 @@ std::optional<ReadLocation> Vfs::read_location(const AssetRecord& candidate) con
 }
 
 struct RangeReader::State {
-    std::ifstream stream;
+    BinaryFile stream;
     std::uint64_t base{0};
     std::uint64_t size{0};
 };
@@ -1087,17 +1175,14 @@ RangeReader::~RangeReader() = default;
 
 bool RangeReader::read(const std::uint64_t offset, const std::span<std::byte> out) {
     if (!state_ || offset > state_->size || out.size() > state_->size - offset) return false;
-    state_->stream.clear();
-    state_->stream.seekg(static_cast<std::streamoff>(state_->base + offset));
-    state_->stream.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()));
-    return static_cast<bool>(state_->stream) && static_cast<std::size_t>(state_->stream.gcount()) == out.size();
+    return state_->stream.seek(state_->base + offset) && state_->stream.read_exact(out.data(), out.size());
 }
 
 std::optional<RangeReader> Vfs::open_range(const AssetRecord& candidate) const {
     const auto where = read_location(candidate); // the same restriction: a view with a content contract has no native bytes
     if (!where) return std::nullopt;
     auto state = std::make_unique<RangeReader::State>();
-    state->stream.open(std::filesystem::path(where->source), std::ios::binary);
+    state->stream.open(std::filesystem::path(where->source).c_str());
     if (!state->stream) return std::nullopt;
     state->base = where->offset;
     state->size = candidate.size;
@@ -1211,14 +1296,13 @@ core::Result<std::vector<std::byte>> Vfs::open(const std::string_view logical_pa
         return core::Result<std::vector<std::byte>>::failure(error(
             diagnostic_codes::archive_limit, "asset exceeds the bounded read limit", canonical.value(), asset.record.source_id));
     }
-    std::ifstream input(asset.native_path, std::ios::binary);
+    BinaryFile input(asset.native_path.c_str());
     if (!input) return core::Result<std::vector<std::byte>>::failure(native_io_error(
         asset.native_path, "cannot read asset source", canonical.value(), asset.record.source_id));
-    input.seekg(static_cast<std::streamoff>(asset.offset), std::ios::beg);
-    if (!input) return core::Result<std::vector<std::byte>>::failure(error(
+    if (!input.seek(asset.offset)) return core::Result<std::vector<std::byte>>::failure(error(
         diagnostic_codes::native_io, "cannot seek asset source", canonical.value(), asset.record.source_id));
     std::vector<std::byte> bytes(static_cast<std::size_t>(asset.record.size));
-    if (!read_exact(input, bytes.data(), bytes.size())) {
+    if (!input.read_exact(bytes.data(), bytes.size())) {
         return core::Result<std::vector<std::byte>>::failure(error(
             diagnostic_codes::native_io, "short read from asset source", canonical.value(), asset.record.source_id));
     }
@@ -1247,14 +1331,13 @@ core::Result<std::vector<std::byte>> Vfs::open_prefix(const std::string_view log
         return core::Result<std::vector<std::byte>>::failure(error(
             diagnostic_codes::archive_limit, "asset exceeds the bounded read limit", canonical.value(), asset.record.source_id));
     }
-    std::ifstream input(asset.native_path, std::ios::binary);
+    BinaryFile input(asset.native_path.c_str());
     if (!input) return core::Result<std::vector<std::byte>>::failure(native_io_error(
         asset.native_path, "cannot read asset source", canonical.value(), asset.record.source_id));
-    input.seekg(static_cast<std::streamoff>(asset.offset), std::ios::beg);
-    if (!input) return core::Result<std::vector<std::byte>>::failure(error(
+    if (!input.seek(asset.offset)) return core::Result<std::vector<std::byte>>::failure(error(
         diagnostic_codes::native_io, "cannot seek asset source", canonical.value(), asset.record.source_id));
     std::vector<std::byte> bytes(static_cast<std::size_t>(std::min(asset.record.size, max_bytes)));
-    if (!read_exact(input, bytes.data(), bytes.size())) {
+    if (!input.read_exact(bytes.data(), bytes.size())) {
         return core::Result<std::vector<std::byte>>::failure(error(
             diagnostic_codes::native_io, "short read from asset source", canonical.value(), asset.record.source_id));
     }
@@ -1305,14 +1388,13 @@ core::Result<std::vector<std::byte>> Vfs::open(const AssetRecord& candidate, con
             return core::Result<std::vector<std::byte>>::failure(error(
                 diagnostic_codes::archive_limit, "asset exceeds the bounded read limit", canonical_path, asset.record.source_id));
         }
-        std::ifstream input(asset.native_path, std::ios::binary);
+        BinaryFile input(asset.native_path.c_str());
         if (!input) return core::Result<std::vector<std::byte>>::failure(native_io_error(
             asset.native_path, "cannot read asset source", canonical_path, asset.record.source_id));
-        input.seekg(static_cast<std::streamoff>(asset.offset), std::ios::beg);
-        if (!input) return core::Result<std::vector<std::byte>>::failure(error(
+        if (!input.seek(asset.offset)) return core::Result<std::vector<std::byte>>::failure(error(
             diagnostic_codes::native_io, "cannot seek asset source", canonical_path, asset.record.source_id));
         std::vector<std::byte> bytes(static_cast<std::size_t>(asset.record.size));
-        if (!read_exact(input, bytes.data(), bytes.size())) {
+        if (!input.read_exact(bytes.data(), bytes.size())) {
             return core::Result<std::vector<std::byte>>::failure(error(
                 diagnostic_codes::native_io, "short read from asset source", canonical_path, asset.record.source_id));
         }
@@ -1345,17 +1427,16 @@ core::Result<void> Vfs::read_chunks(const AssetRecord& candidate, const std::spa
             if (asset.record != candidate) continue;
             if (candidate.size > max_asset_bytes) return core::Result<void>::failure(error(
                 diagnostic_codes::archive_limit, "asset exceeds the bounded read limit", candidate.canonical_path, candidate.source_id));
-            std::ifstream input(asset.native_path, std::ios::binary);
+            BinaryFile input(asset.native_path.c_str());
             if (!input) return core::Result<void>::failure(native_io_error(
                 asset.native_path, "cannot read asset source", candidate.canonical_path, candidate.source_id));
-            input.seekg(static_cast<std::streamoff>(asset.offset), std::ios::beg);
-            if (!input) return core::Result<void>::failure(error(
+            if (!input.seek(asset.offset)) return core::Result<void>::failure(error(
                 diagnostic_codes::native_io, "cannot seek asset source", candidate.canonical_path, candidate.source_id));
             auto remaining = candidate.size;
             while (remaining != 0) {
                 const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(remaining,
                     std::min<std::uint64_t>(buffer.size(), static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()))));
-                if (!read_exact(input, buffer.data(), count)) return core::Result<void>::failure(error(
+                if (!input.read_exact(buffer.data(), count)) return core::Result<void>::failure(error(
                     diagnostic_codes::native_io, "short read from asset source", candidate.canonical_path, candidate.source_id));
                 consume(buffer.first(count));
                 remaining -= count;
@@ -1485,13 +1566,10 @@ std::optional<std::string> read_loose_text(const MountSpec& layer, const std::st
 std::uint64_t prefetch_loose_file(const MountSpec& layer, const std::string_view logical_path) {
     const auto file = loose_layer_file(layer, logical_path);
     if (!file) return 0;
-    std::ifstream in(*file, std::ios::binary);
+    BinaryFile in(file->c_str());
     std::vector<char> block(std::size_t{1} << 20U);
     std::uint64_t total = 0;
-    while (in) {
-        in.read(block.data(), static_cast<std::streamsize>(block.size()));
-        total += static_cast<std::uint64_t>(std::max<std::streamsize>(0, in.gcount()));
-    }
+    while (const auto got = in.read(block.data(), block.size())) total += got;
     return total;
 }
 

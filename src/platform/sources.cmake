@@ -14,6 +14,7 @@ set(EAWR_PLATFORM_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/log_cleanup.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/scoring_environment.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/land_debug_overlay.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/steam_library_path.cpp"
 )
 
 set(EAWR_PLATFORM_ROOT_ONLY_SOURCES

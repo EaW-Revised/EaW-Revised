@@ -1570,8 +1570,8 @@ void installed(bool garrison_only, bool population_only, bool commander_only, bo
     std::optional<std::string> root = eawr::testing::game_root(eawr::testing::EmptyEnvironment::present);
     if (!root || root->empty()) { std::cout << "SKIPPED: stock entry needs EAWR_EAW_GAME_ROOT\n"; return; }
     std::vector<vfs::MountSpec> mounts;
-    for (const auto* folder : {"corruption", "GameData"})
-        mounts.push_back(take(vfs::resolve_manifest_mount(folder, std::filesystem::path(*root) / folder / "Data")).mount);
+    for (const auto& [layer, folder] : {std::pair{"expansion", "corruption"}, std::pair{"base", "GameData"}})
+        mounts.push_back(take(vfs::resolve_manifest_mount(layer, std::filesystem::path(*root) / folder / "Data")).mount);
     const auto files = take(vfs::Vfs::mount(mounts));
     const auto catalog = take(data::load_catalog(files, data::Profile::foc));
     auto authored = take(data::galactic::load_galactic_data(files, catalog.catalog));
@@ -1896,12 +1896,13 @@ void installed(bool garrison_only, bool population_only, bool commander_only, bo
     for (const auto& name : ground_company->company_units)
         expect(!ground_view->tables.find(name), "ordinary ground members do not load spatial combat profiles");
     const auto commander = std::find_if(resolved.conflict.forces.begin(), resolved.conflict.forces.end(), [](const auto& force) { return force.id == 400; });
-    const auto first_squadron = std::find_if(resolved.conflict.forces.begin(), resolved.conflict.forces.end(), [&](const auto& force) {
-        return force.type == type_id("Rebel_X-Wing_Squadron") && force.role == campaign::ForceRole::deployed;
-    });
-    expect(first_squadron != resolved.conflict.forces.end() && commander != resolved.conflict.forces.end()
-        && commander->role == campaign::ForceRole::rider && commander->carrier == first_squadron->id,
-        "stock squadron container has its own positive source health and the first admitted tied squadron becomes flagship");
+    expect(commander != resolved.conflict.forces.end() && commander->carrier == 300,
+        "WGT-119: squadrons never rate, so a side of squadrons and transports has no flagship and the commander stays in its transport");
+    expect(std::none_of(resolved.conflict.forces.begin(), resolved.conflict.forces.end(), [&](const auto& rider) {
+        return rider.carrier && std::any_of(resolved.conflict.forces.begin(), resolved.conflict.forces.end(), [&](const auto& carrier) {
+            return carrier.id == rider.carrier && carrier.type == type_id("Rebel_X-Wing_Squadron");
+        });
+    }), "WGT-119: no rider rides a fighter squadron");
     expect(resolved.conflict.tactical.skirmish && resolved.conflict.station && resolved.conflict.station_level == 2,
         "stock authored planet map creates current faction station");
     {

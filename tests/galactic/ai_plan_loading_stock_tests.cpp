@@ -18,6 +18,7 @@
 
 #include "galactic_ai_plans.hpp"
 #include "../../src/platform/galactic/ai_plan_load_notes.hpp"
+#include "eawr/script/script_text.hpp"
 #include "eawr/core/degradation_ledger.hpp"
 #include "galactic_ai.hpp"
 #include "ai_goal_state_stock.hpp"
@@ -328,16 +329,13 @@ std::string game_root() {
     return std::move(*root);
 }
 // `base_only`: the library and the first plan directory, which is what the stock closure holds; otherwise all five directories.
-std::map<std::string, std::string> modules(const eawr::vfs::Vfs& fs, bool base_only = true) {
-    std::map<std::string, std::string> out;
+eawr::script::ScriptModules modules(const eawr::vfs::Vfs& fs, bool base_only = true) {
+    eawr::script::ScriptModules out;
     for (const auto& asset : must(fs.enumerate("data/scripts", ".lua"))) {
         if (!asset.canonical_path.starts_with("data/scripts/library/")
             && !(base_only ? g::plan_directory_index(asset.canonical_path) == std::optional<std::size_t>{0}
                            : g::plan_directory_index(asset.canonical_path).has_value())) continue;
-        const auto bytes = must(fs.open(asset.canonical_path));
-        std::string text(bytes.size(), '\0');
-        if (!text.empty()) std::memcpy(text.data(), bytes.data(), text.size());
-        out.emplace(asset.canonical_path, std::move(text));
+        out.emplace(asset.canonical_path, must(eawr::script::read_script(fs, asset.canonical_path)));
     }
     return out;
 }
@@ -365,7 +363,7 @@ void installed() {
         closure.insert(closure.end(), value.begin(), value.end());
     };
     for (const auto& [path, text] : selected.xml) { append(path); append(text); }
-    for (const auto& [path, text] : stock_modules) { append(path); append(text); }
+    for (const auto& [path, script] : stock_modules) { append(path); append(script.bytes()); }
     installed_goal_state(fs, data, g::goal_plan_registrations(catalog), eawr::core::sha256_hex(closure));
     const auto galactic_goals = std::count_if(data.goals.begin(), data.goals.end(),
         [](const auto& entry) { return entry.second.mode == "GALACTIC"; });

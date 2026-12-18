@@ -7,6 +7,8 @@
 #include "eawr/data/ui/text_database.hpp"
 #include "eawr/presentation/ui/layout.hpp"
 
+#include <godot_cpp/classes/image.hpp>
+#include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include <algorithm>
@@ -60,22 +62,29 @@ bool GalacticMode::State::build_story_dialog(const data::ui::CommandBarComponent
         }
         surface.pick_shadowed = galactic_view::story_pick_shadowed(candidates);
     }
+    // SGC-18: art added without Selected_Alpha adds its RGB unweighted by its own alpha (as GCF-01): a locked choice's
+    // bar stores a bright red under a low alpha. One copy a texture.
+    std::map<std::string, Ref<Texture2D>> added_art;
+    const auto added = [&](const std::string& name) -> Ref<Texture2D> {
+        const auto found = added_art.find(name);
+        if (found != added_art.end()) return found->second;
+        Ref<Texture2D> texture = command_texture(name);
+        if (texture.is_valid()) {
+            if (auto image = texture->get_image(); image.is_valid()) {
+                image->convert(Image::FORMAT_RGB8);
+                texture = ImageTexture::create_from_image(image);
+            }
+        }
+        return added_art.emplace(name, texture).first->second;
+    };
     for (const auto& anchor : surface.anchors.anchors()) {
         const auto* component = command_catalog.find(anchor.name);
         if (!component || !anchor.alt.shown_for(presentation::ui::alt_variant(command_faction))) continue;
         if (component->type != data::ui::ComponentType::button && component->type != data::ui::ComponentType::text_button) continue;
         auto* button = memnew(EawrHudButton);
         button->set_name(String::utf8(component->name.c_str()));
-        button->set_disabled(component->flag(data::ui::Field::disabled));
         button->set_visible(!component->flag(data::ui::Field::hidden));
-        button->setup_art({.normal = command_texture(texture_name(*component, data::ui::Field::icon_texture_name)),
-            .hover = command_texture(texture_name(*component, data::ui::Field::mouse_over_texture_name)),
-            .pressed = command_texture(texture_name(*component, data::ui::Field::selected_texture_name)),
-            .disabled = command_texture(texture_name(*component, data::ui::Field::disabled_texture_name)), .portrait = {}, .overlays = {}});
-        button->set_sounds(*component, [this](const std::string& cue) { if (audio) audio->ui_sound(cue); });
-        button->set_action([this, name = component->name] { if (!story_hud.controls_locked()) raise_story_click(name); });
-        surface.panel->add_child(button);
-        surface.controls.emplace(component->name, button);
+        // The script's icon (GUI_Button_Icon) is added first, so the state art below lies over it.
         auto* icon = memnew(TextureRect);
         icon->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
         icon->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
@@ -83,17 +92,38 @@ bool GalacticMode::State::build_story_dialog(const data::ui::CommandBarComponent
         button->add_child(icon);
         icon->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
         surface.icons.emplace(component->name, icon);
+        const auto art = [&](data::ui::Field field) { return command_texture(texture_name(*component, field)); };
+        if (component->flag(data::ui::Field::swap_texture)) {
+            button->setup_art({.normal = art(data::ui::Field::icon_texture_name), .hover = art(data::ui::Field::mouse_over_texture_name),
+                .pressed = art(data::ui::Field::selected_texture_name), .disabled = art(data::ui::Field::disabled_texture_name),
+                .portrait = {}, .overlays = {}});
+        } else {
+            // As on the command bar (GCF-01, HCB-12g): the state art overlays the retained icon.
+            button->setup_art({.normal = art(data::ui::Field::icon_texture_name), .hover = {}, .pressed = {}, .disabled = {}, .portrait = {},
+                .overlays = HudButtonArt::Overlays{art(data::ui::Field::mouse_over_texture_name),
+                    component->flag(data::ui::Field::selected_alpha) ? art(data::ui::Field::selected_texture_name)
+                        : added(texture_name(*component, data::ui::Field::selected_texture_name)),
+                    art(data::ui::Field::disabled_texture_name),
+                    !component->flag(data::ui::Field::selected_alpha), true}});
+        }
+        story_dialog_states.add(*component);
+        button->set_toggle_mode(story_dialog_states.holds_selection(component->name));
+        button->set_special_disabled(component->flag(data::ui::Field::disabled));
+        button->set_sounds(*component, [this](const std::string& cue) { if (audio) audio->ui_sound(cue); });
+        button->set_action([this, name = component->name] { press_story_control(name); });
+        if (const auto keys = component->list(data::ui::Field::tooltip_text); !keys.empty()) {
+            if (!story_gui_texts_loaded) {
+                story_gui_texts_loaded = true;
+                if (auto texts = data::ui::load_language_text_database(*filesystem, "english"))
+                    story_gui_texts.emplace(std::move(texts).value());
+            }
+            if (const auto* entry = story_gui_texts ? story_gui_texts->find(keys.front()) : nullptr)
+                button->set_tooltip_text(String::utf8(data::ui::to_utf8(entry->value).c_str()));
+        }
+        surface.panel->add_child(button);
+        surface.controls.emplace(component->name, button);
         if (!component->text(data::ui::Field::font_name).empty()) {
-            auto* label = memnew(Label);
-            label->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-            const auto face = hud_fonts->resolve({std::string(component->text(data::ui::Field::font_name)),
-                component->integer(data::ui::Field::font_point_size).value_or(0)}, "english");
-            label->add_theme_font_override("font", hud_fonts->font(face));
-            const auto colour = component->color(data::ui::Field::text_color)
-                .value_or(component->color(data::ui::Field::color).value_or(data::ui::Rgba8{255,255,255,255}));
-            label->add_theme_color_override("font_color", Color(colour.r/255.0F, colour.g/255.0F, colour.b/255.0F, colour.a/255.0F));
-            label->set_horizontal_alignment(component->flag(data::ui::Field::left_justified) ? HORIZONTAL_ALIGNMENT_LEFT : HORIZONTAL_ALIGNMENT_CENTER);
-            label->set_vertical_alignment(VERTICAL_ALIGNMENT_CENTER);
+            auto* label = memnew(EawrHudText);
             const auto key = component->text(data::ui::Field::associated_text);
             if (!key.empty()) {
                 if (!story_gui_texts_loaded) {
@@ -108,13 +138,20 @@ bool GalacticMode::State::build_story_dialog(const data::ui::CommandBarComponent
                 }
             }
             button->add_child(label);
-            label->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
             surface.labels.emplace(component->name, label);
         }
     }
     surface.panel->set_visible(!shell.flag(data::ui::Field::hidden));
     story_dialogs.emplace(shell.name, std::move(surface));
     return true;
+}
+
+// A dialog button's press, the player's or a forced one: its selection state changes and the story hears the player's click.
+void GalacticMode::State::press_story_control(const std::string& name) {
+    if (story_hud.controls_locked() && !command_presses.forced_press()) return;
+    if (!command_presses.forced_press() && !story_click_gate.allows(name)) return; // WST-136: nor does its selection change
+    story_dialog_states.press(name);
+    raise_story_click(name);
 }
 
 void GalacticMode::State::reset_story_gui() {
@@ -126,9 +163,12 @@ void GalacticMode::State::reset_story_gui() {
         }
     }
     story_dialogs.clear();
+    story_dialog_states = galactic_view::ControlStates{};
+    hud_text_styles.clear(); // its keys are the freed labels
     story_gui_properties = {};
     story_gui_cursor = 0;
     forced_click_cursor = 0;
+    story_click_gate = {}; // WST-136: another timeline starts with everything allowed
     // EawrTray: the other game's filter goes; the refresh order brings this one's back.
     for (const auto& [name, lit] : tray_script.selected()) {
         static_cast<void>(lit);
@@ -191,7 +231,7 @@ void GalacticMode::State::service_story_gui() {
         if (control == surface.controls.end()) return;
         if (request.reward_name == "GUI_Component_Visibility") control->second->set_visible(value == "1");
         else if (request.reward_name == "GUI_Component_Enable") {
-            if (auto* button = Object::cast_to<EawrHudButton>(control->second)) button->set_disabled(value != "1");
+            if (auto* button = Object::cast_to<EawrHudButton>(control->second)) button->set_special_disabled(value != "1");
         } else if (request.reward_name == "GUI_Component_Text") {
             const auto label = find_name(surface.labels, name);
             if (label == surface.labels.end()) return;
@@ -265,16 +305,51 @@ void GalacticMode::State::service_story_gui() {
             const auto rect = presentation::ui::shell_to_screen(anchor->rect, placement);
             control->set_position(Vector2(static_cast<float>(rect.x), static_cast<float>(rect.y)));
             control->set_size(Vector2(static_cast<float>(rect.width), static_cast<float>(rect.height)));
-            if (auto* button = Object::cast_to<EawrHudButton>(control))
+            if (auto* button = Object::cast_to<EawrHudButton>(control)) {
                 button->set_hit_rect(surface.pick_shadowed.contains(name) ? Rect2() : Rect2(Vector2(), button->get_size()));
-            const auto label = surface.labels.find(name);
+                // State art keeps its own texture size times the authored Scale, centred on the button (as GHUD-S73): the
+                // selection bars reach well beyond the bone's rectangle. A forced press flips the pressed flag by itself, so
+                // the flag is compared as well as what was last drawn.
+                const auto* authored = command_catalog.find(name);
+                const bool selected = story_dialog_states.holds_selection(name) && story_dialog_states.selected(name);
+                const float art_scale = authored && !authored->flag(data::ui::Field::swap_texture)
+                    ? authored->number(data::ui::Field::scale).value_or(1.0F) * static_cast<float>(placement.scale) : 0.0F;
+                const std::pair<bool, float> wanted{selected, art_scale};
+                const auto drawn = surface.drawn_art.find(name);
+                if (drawn == surface.drawn_art.end() || drawn->second != wanted || button->is_pressed() != selected) {
+                    button->set_order_selected(selected);
+                    if (art_scale > 0.0F) button->set_special_overlay_natural_scale(art_scale);
+                    surface.drawn_art.insert_or_assign(name, wanted);
+                }
+            }
+            const auto found_label = surface.labels.find(name);
             const auto* component = command_catalog.find(name);
-            if (label != surface.labels.end() && component)
-                // The main command bar sizes a text button's glyphs by its authored Scale (configure_command_bar_text with
-                // scale_text); the selector's map, era and faction buttons author Scale 0.35 over a 20 point face.
-                label->second->add_theme_font_size_override("font_size", galactic_view::scaled_glyph_pixels(
-                    std::max(1, presentation::ui::font_pixel_height(component->integer(data::ui::Field::font_point_size).value_or(0), camera.height)),
-                    component->number(data::ui::Field::scale).value_or(1.0F)));
+            if (found_label == surface.labels.end() || !component) continue;
+            auto* label = found_label->second;
+            // SGC-17: the command bar's text rule. The face takes the bold request, the authored Scale sizes the glyphs and
+            // the line is anchored at the bone origin plus Text_Offset: it starts there (Left_Justified), ends there
+            // (Right_Justified) or is centred on it.
+            const bool left = component->flag(data::ui::Field::left_justified);
+            const bool right = !left && component->flag(data::ui::Field::right_justified);
+            label->set_horizontal_alignment(left ? HORIZONTAL_ALIGNMENT_LEFT
+                : right ? HORIZONTAL_ALIGNMENT_RIGHT : HORIZONTAL_ALIGNMENT_CENTER);
+            // The line is rasterised at its authored point size, bold request included, and the whole cell is then shrunk or
+            // grown by the authored Scale, about the anchor.
+            configure_command_bar_text(placement, *label, *component, *anchor, false, false);
+            const auto colour = component->color(data::ui::Field::text_color)
+                .value_or(component->color(data::ui::Field::color).value_or(data::ui::Rgba8{255,255,255,255}));
+            label->set_colour(Color(colour.r/255.0F, colour.g/255.0F, colour.b/255.0F, colour.a/255.0F));
+            const auto origin = anchor->origin.value_or(assets::Vec2f{
+                anchor->rect.x + anchor->rect.width * 0.5F, anchor->rect.y + anchor->rect.height * 0.5F});
+            const auto offset = component->vec2(data::ui::Field::text_offset).value_or(data::ui::Vec2{});
+            const auto point = presentation::ui::text_anchor({origin.x, origin.y, 0.0F, 0.0F}, {offset.x, offset.y}, placement);
+            // Text wider than the button overflows about the anchor.
+            const float scale = std::max(0.01F, component->number(data::ui::Field::scale).value_or(1.0F));
+            const float width = std::max(static_cast<float>(rect.width), label->get_minimum_size().x * scale);
+            label->set_scale(Vector2(scale, scale));
+            label->set_size(Vector2(width, static_cast<float>(rect.height)) / scale);
+            label->set_position(Vector2(static_cast<float>(point.x - rect.x) - (left ? 0.0F : right ? width : width * 0.5F),
+                static_cast<float>(point.y_shift)));
         }
     }
 }

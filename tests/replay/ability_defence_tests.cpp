@@ -320,6 +320,11 @@ struct RedirectScenario {
     bool hardpoint{};
     std::optional<std::uint64_t> destroy_at{};
     std::optional<std::uint64_t> reload_at{}; // checkpoint saved and loaded before this tick
+    // WABS-01: a chance here turns the handler into an Absorb_Blaster one (percentage 0.5, amount 1).
+    const char* absorb{};
+    bool absorbable{true};
+    std::int64_t wound{};        // scripted hull damage at tick 0; the deflector then has no shield
+    bool absorb_and_block{};     // an absorb handler ahead of the block handler
 };
 
 
@@ -335,8 +340,19 @@ struct RedirectScenario {
     handler.reaction_arc = decimal(scenario.arc);
     handler.max_redirect_angle = decimal("30");
     handler.filter.applicable_categories = scenario.filter_categories;
+    tactical::SpecialAbilityProfile absorber = handler;
+    if (scenario.absorb != nullptr) {
+        absorber.name = "Force_Absorb";
+        absorber.kind = tactical::SpecialAbilityKind::absorb_blaster;
+        absorber.initially_enabled.reset();
+        absorber.absorb_chance = decimal(scenario.absorb);
+        absorber.absorb_percentage = decimal("0.5");
+        absorber.absorb_amount = units(1);
+        if (!scenario.absorb_and_block) handler = absorber;
+    }
     tactical::AbilityTable table;
     table.profiles = {{deflector_type, {}, false, {handler}}};
+    if (scenario.absorb_and_block) table.profiles[0].special.insert(table.profiles[0].special.begin(), absorber);
     if (scenario.duplicate) {
         handler.name = "Second_Magnetic_Armor";
         table.profiles[0].special.push_back(handler);
@@ -365,6 +381,8 @@ struct RedirectScenario {
     weapon.fire_a = at(20, 0);
     weapon.shot = tactical::ShotProfile{units(10), 0, units(7), units(1400), true, true, {}};
     weapon.shot->redirect_blockable = scenario.blockable;
+    weapon.shot->absorbable = scenario.absorbable;
+    weapon.shot->absorb_damage = units(40); // the projectile type's damage, unlike the weapon's 10
     if (scenario.delayed) weapon.shot->damage_delay = decimal("0.1");
     tactical::CombatProfile shooter;
     shooter.type_id = blaster_type;
@@ -392,12 +410,16 @@ struct RedirectScenario {
 }
 
 
-[[nodiscard]] tactical::DurabilityTable redirect_durability(const bool hardpoint = false) {
+[[nodiscard]] tactical::DurabilityTable redirect_durability(const bool hardpoint = false, const bool unshielded = false) {
     auto table = durability();
     auto profile = table.profiles.front();
     for (const auto type : {blaster_type, deflector_type, upgrade_station_type}) {
         profile.type_id = type;
         table.profiles.push_back(profile);
+        if (unshielded && type == deflector_type) {
+            table.profiles.back().max_shields = {};
+            table.profiles.back().shield_refresh = {};
+        }
         if (hardpoint && type == deflector_type) {
             tactical::HardpointProfile point;
             point.destroyable = true; point.max_health = units(50); point.special_ability_name = "Magnetic_Armor_L2";
@@ -419,6 +441,7 @@ struct RedirectRun {
     math::Fixed hull{};
     std::vector<std::string> events;
     std::uint64_t last_deflected_tick{}, last_landed_tick{};
+    std::uint64_t healed{}; // hits with hit_outcome_absorbed
 };
 
 
@@ -460,7 +483,7 @@ struct RedirectRun {
         moving_profile.max_speed = decimal("0.2");
         moving_table.profiles.push_back(moving_profile);
     }
-    auto created = tactical::TacticalSession::create(initial, sensors, redirect_durability(scenario.hardpoint),
+    auto created = tactical::TacticalSession::create(initial, sensors, redirect_durability(scenario.hardpoint, scenario.wound > 0),
         moving_table, std::nullopt,
         redirect_combat(scenario), {}, redirect_abilities(scenario), economy);
     expect(static_cast<bool>(created), "the redirect blaster session is created");
@@ -468,6 +491,8 @@ struct RedirectRun {
     auto session = std::move(created).value();
     if (scenario.moving) expect(static_cast<bool>(session.submit(command(0, owner, 0, 2,
         tactical::MovePayload{at(scenario.distance, 1000)}))), "moving defender command");
+    if (scenario.wound > 0) expect(static_cast<bool>(session.submit(command(0, owner, 1, 2,
+        tactical::DamagePayload{units(scenario.wound), tactical::hull_target}))), "the deflector is wounded");
     if (scenario.buy_upgrade) expect(static_cast<bool>(session.submit(command(0, 2, 0, 3,
         tactical::BuyPayload{armour_upgrade_type}))), "the armour upgrade is bought");
     if (scenario.destroy_at) expect(static_cast<bool>(session.submit(command(*scenario.destroy_at, owner, 1, 2,
@@ -484,6 +509,7 @@ struct RedirectRun {
         result.hashes.push_back(stepped.value().state_sha256);
         for (const auto& event : stepped.value().snapshot->combat_events()) {
             if (event.kind != tactical::CombatEventKind::projectile_hit || event.target != 2) continue;
+            if ((event.outcome & tactical::hit_outcome_absorbed) != 0U) ++result.healed;
             if ((event.outcome & tactical::hit_outcome_redirected) != 0U) { ++result.deflected; result.last_deflected_tick = tick; }
             else { ++result.landed; result.last_landed_tick = tick; }
         }
@@ -505,6 +531,74 @@ struct RedirectRun {
 }
 
 } // namespace
+
+
+// WABS-01..WABS-06: the Absorb_Blaster handler of a space unit (Fall of the Republic's Jedi starfighters).
+void test_absorb_blaster() {
+    expect(tactical::special_ability_kind("Absorb_Blaster_Ability") == tactical::SpecialAbilityKind::absorb_blaster
+        && tactical::special_service_interval(tactical::SpecialAbilityKind::absorb_blaster) == 0,
+        "WABS-01: the Absorb_Blaster handler binds and has no service");
+    {
+        RedirectScenario scenario;
+        scenario.absorb = "0.25";
+        auto table = redirect_abilities(scenario);
+        expect(static_cast<bool>(tactical::validate_abilities(table)), "WABS-02: the absorber table is valid");
+        auto chance = table;
+        chance.profiles[0].special[0].absorb_chance = decimal("1.5");
+        auto percentage = table;
+        percentage.profiles[0].special[0].absorb_percentage = decimal("1.5");
+        auto amount = table;
+        amount.profiles[0].special[0].absorb_amount = decimal("-1");
+        expect(!tactical::validate_abilities(chance) && !tactical::validate_abilities(percentage)
+            && !tactical::validate_abilities(amount), "WABS-02: values outside their ranges are refused");
+    }
+    const auto absorber = [](const char* chance, const std::int64_t wound) {
+        RedirectScenario scenario;
+        scenario.absorb = chance;
+        scenario.wound = wound;
+        return scenario;
+    };
+    // The hull is 3600; a certain absorb gains 40 x 0.5 + 1 = 21 a shot.
+    const auto always = redirect_run(absorber("1.0", 1000), 1, 400);
+    expect(always.deflected > 0 && always.landed == 0 && always.healed == always.deflected && always.fired_back == 0,
+        "WABS-04: a chance of one absorbs every shot and flies nothing back");
+    expect(always.hull == units(2600 + 21 * static_cast<std::int64_t>(always.healed)),
+        "WABS-05: each absorbed shot heals the projectile type's damage x percentage plus the amount");
+    const auto never = redirect_run(absorber("0.0", 1000), 1, 400);
+    expect(never.deflected == 0 && never.landed > 0 && never.hull.raw() < units(2600).raw(),
+        "WABS-04: a chance of zero lets every shot land");
+    const auto full = redirect_run(absorber("1.0", 5), 1, 400);
+    expect(full.hull == units(3600) && full.healed == 1 && full.deflected > full.healed,
+        "WABS-05: the health caps at the maximum and a full unit still takes no damage");
+    {
+        auto missile = absorber("1.0", 1000);
+        missile.absorbable = false;
+        const auto run = redirect_run(missile, 1, 400);
+        expect(run.deflected == 0 && run.landed > 0, "WABS-03: a missile or grenade is not absorbed");
+        auto other = absorber("1.0", 1000);
+        other.filter_categories = 4;
+        const auto filtered = redirect_run(other, 1, 400);
+        expect(filtered.deflected == 0 && filtered.landed > 0, "WABS-03: a shooter outside the categories is not absorbed");
+    }
+    const auto half = redirect_run(absorber("0.5", 1000), 1, 900);
+    expect(half.healed > 0 && half.landed > 0, "WABS-04: a chance of one half absorbs some shots and lets some land");
+    for (const auto workers : {2U, 4U, 8U})
+        expect(redirect_run(absorber("0.5", 1000), workers, 900).hashes == half.hashes,
+            "WABS-06: absorb hashes equal at 1/2/4/8 workers");
+    {
+        auto reloaded = absorber("0.5", 1000);
+        reloaded.reload_at = 300;
+        expect(redirect_run(reloaded, 1, 900).hashes == half.hashes, "WABS-06: a save and reload keeps the rolls");
+    }
+    // WABS-01: the first handler in authored order to succeed takes the shot.
+    {
+        auto both = absorber("0.5", 1000);
+        both.absorb_and_block = true;
+        const auto run = redirect_run(both, 1, 900);
+        expect(run.healed > 0 && run.landed == 0 && run.deflected > run.healed && run.fired_back > 0,
+            "WABS-01: a failed absorb falls through to the block handler, a successful one does not");
+    }
+}
 
 
 // #8858 / #7856: a Skirmish_Automatic jammer registers only in a standalone skirmish (SKAUTO-02); the Combat_Automatic

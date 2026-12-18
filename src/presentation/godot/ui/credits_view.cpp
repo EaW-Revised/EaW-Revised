@@ -6,6 +6,7 @@
 #include "eawr/data/ui/text_database.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/presentation/ui/named_picture.hpp"
+#include "eawr/vfs/vfs.hpp"
 
 #include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/input_event_key.hpp>
@@ -72,7 +73,7 @@ bool EawrCreditsScreen::show(Node& parent, const CreditsContext& context) {
 
     load_movie(context);
     load_text(context);
-    if (!roll_ && movie_player_ == nullptr) {
+    if (!roll_ && movie_player_ == nullptr && !picture_) {
         failure_ = "the credits have neither text to roll nor a movie to play";
         for (const std::string& note : notes_) failure_ += "; " + note;
         parent.remove_child(this);
@@ -96,6 +97,7 @@ bool EawrCreditsScreen::show(Node& parent, const CreditsContext& context) {
         movie_player_->set_loop(false);
         movie_player_->connect("finished", callable_mp(this, &EawrCreditsScreen::on_movie_finished));
     }
+    if (picture_) picture_->set_loop(roll_.has_value());
     set_process(true);
     set_process_input(true);
     if (text_layer_ != nullptr) text_layer_->queue_redraw();
@@ -103,8 +105,9 @@ bool EawrCreditsScreen::show(Node& parent, const CreditsContext& context) {
 }
 
 void EawrCreditsScreen::load_movie(const CreditsContext& context) {
-    if (context.movie_cache.is_empty()) {
-        notes_.push_back("no movie cache: the roll plays over a plain backdrop");
+    movie_cache_ = context.movie_cache;
+    if (!context.movie_decoder && movie_cache_.is_empty()) {
+        notes_.push_back("no movie decoder and no movie cache: the roll plays over a plain backdrop");
         return;
     }
     auto resolved = data::ui::resolve_hud_movie(*context.filesystem, model::credits_movie_name);
@@ -113,7 +116,22 @@ void EawrCreditsScreen::load_movie(const CreditsContext& context) {
         return;
     }
     movie_.emplace(std::move(resolved.value()));
-    auto attached = attach_hud_movie(*canvas_, *movie_, context.movie_cache, Rect2(Vector2(), size_), true);
+    if (context.movie_decoder) {
+        if (auto source = context.filesystem->open(movie_->source)) {
+            picture_ = std::make_unique<BinkPicture>(*canvas_, Rect2(Vector2(), size_), std::move(source).value(), context.movie_decoder);
+            canvas_->move_child(picture_->node(), 1);
+            return;
+        }
+    }
+    attach_cached_movie();
+}
+
+void EawrCreditsScreen::attach_cached_movie() {
+    if (movie_cache_.is_empty()) {
+        notes_.push_back("the movie did not decode and there is no movie cache: the roll plays over a plain backdrop");
+        return;
+    }
+    auto attached = attach_hud_movie(*canvas_, *movie_, movie_cache_, Rect2(Vector2(), size_), true);
     if (!attached) {
         notes_.push_back(core::format_diagnostic(attached.error()));
         return;
@@ -149,6 +167,7 @@ void EawrCreditsScreen::load_text(const CreditsContext& context) {
         notes_.push_back(path.value() + " has no lines");
         return;
     }
+    if (context.decoder_notice) model::append_decoder_notice(lines_);
     style_.emplace(std::move(style.value()));
     face_ = style_->font;
     roll_.emplace(*style_, lines_.size(), logo_heights_, size_.y);
@@ -237,10 +256,25 @@ void EawrCreditsScreen::on_draw() {
     }
 }
 
+void EawrCreditsScreen::service_movie(const double delta) {
+    if (!picture_) return;
+    const auto state = picture_->service(delta);
+    if (state == BinkPicture::State::ended) finish();
+    if (state != BinkPicture::State::failed) return;
+    const bool shown = picture_->showing();
+    picture_.reset();
+    if (!shown) attach_cached_movie();
+    if (roll_) return;
+    if (movie_player_ == nullptr) { finish(); return; }
+    movie_player_->set_loop(false);
+    movie_player_->connect("finished", callable_mp(this, &EawrCreditsScreen::on_movie_finished));
+}
+
 void EawrCreditsScreen::_process(const double delta) {
     if (finished_) return;
     elapsed_ += delta;
-    if (!roll_) return;
+    service_movie(delta);
+    if (finished_ || !roll_) return;
     roll_->advance(delta);
     if (text_layer_ != nullptr) text_layer_->queue_redraw();
     if (roll_->done()) finish();

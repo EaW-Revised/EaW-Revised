@@ -183,7 +183,7 @@ private:
     struct PendingBattleSave final {
         std::filesystem::path path;
         std::string map;
-        std::optional<std::array<float, 5>> camera;
+        std::optional<std::array<float, 6>> camera;
         bool from_front_end{};
         bool fresh_front_end{};
         // What the queue step built for this save, for the battle's first load stage (skirmish_prepare.hpp).

@@ -242,7 +242,10 @@ core::Result<ValueList> evaluate_perception(const Host& host, BindingContext& co
         // #9731: see FindTarget; a request leaves before the failure report and its zero.
         std::optional<::eawr::script::foc::detail::SerialRequestScope> serial_request;
         if (context.serial_continuation_eligible()) serial_request.emplace();
-        const auto value = host.engine->evaluate(*as_text(arguments[0]), static_cast<tactical::PlayerId>(player->id), target);
+        // SSU-08: a script that creates its force and asks in the same service sees it, as with the object queries.
+        const auto created = pending_created_objects(host, context);
+        const auto value = host.engine->evaluate(*as_text(arguments[0]), static_cast<tactical::PlayerId>(player->id), target,
+            created);
         if (serial_request && serial_request->raised()) {
             context.request_serial();
             return none();
@@ -2030,6 +2033,11 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             handle(handle_game_object, 0), arguments[1]});
         return none();
     });
+    // GOL-15: the data Lua TestValid calls the wrapper's Is_Valid. The stock damage response tests the attacker's projectile
+    // type with it (PGEvents.lua), and some mods' library copies of SpawnList test each type before they spawn it.
+    type("Is_Valid", [](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
+        return one(Value{std::get<Handle>(arguments[0].data).id != 0});
+    });
     type("Get_Name", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
         const AiType* found = host->type(std::get<Handle>(arguments[0].data).id);
         if (found == nullptr) return none();
@@ -2057,6 +2065,23 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             && found->tactical_campaign_cost->raw() >= math::Fixed::scale) cost = found->tactical_campaign_cost;
         if (!cost) return fail("Get_Tactical_Build_Cost: tactical cost metadata unavailable");
         return one(number(LuaNumber(cost->raw() / math::Fixed::scale)));
+    });
+    // WST-127: exactly one player; a plain membership test of the player's faction in the type's list.
+    type("Is_Affiliated_With", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
+        const auto* other = arguments.size() == 2 ? std::get_if<Handle>(&arguments[1].data) : nullptr;
+        if (other == nullptr || other->kind != handle_player) return fail("Type.Is_Affiliated_With requires one player");
+        const AiType* found = host->type(std::get<Handle>(arguments[0].data).id);
+        // A catalog-only type has no AI row, so its list is not read: a script error, never a silent false.
+        if (found == nullptr || !found->affiliations) return fail("Type.Is_Affiliated_With: affiliation metadata unavailable");
+        const auto id = static_cast<tactical::PlayerId>(other->id);
+        const std::string* faction = nullptr;
+        if (const auto player = host->players.find(id); player != host->players.end()) faction = &player->second->faction;
+        else // SSU-11: a campaign player with no side in the battle still has its faction.
+            for (const auto& [name, campaign] : host->setup.campaign_players)
+                if (campaign == id) { faction = &name; break; }
+        if (faction == nullptr) return one(Value{false});
+        const auto& list = *found->affiliations;
+        return one(Value{std::find(list.begin(), list.end(), *faction) != list.end()});
     });
     type("Get_Max_Range", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
         const AiType* found = host->type(std::get<Handle>(arguments[0].data).id);

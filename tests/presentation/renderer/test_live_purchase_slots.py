@@ -13,7 +13,6 @@ import test_live_launch_slot_roster as fixture
 
 def interleaved_projectile_harness(harness):
     harness = harness.split('\nnamespace {\nLiveSessionView session', 1)[0]
-    harness = harness.replace('bool launch_slot = false,', 'bool projectile_slot = false; bool launch_slot = false,')
     harness = harness.replace('''    std::optional<DeathClone> prepare_death_clone(const vfs::Vfs&, const data::Catalog&, std::size_t, sim::EntityId) {
         return std::nullopt;
     }''', '''    std::optional<DeathClone> prepare_death_clone(const vfs::Vfs&, const data::Catalog&, std::size_t source, sim::EntityId) {
@@ -78,6 +77,51 @@ int main() {
         if (view.arrival_slots_.grown != 4 || view.slotless_units() != 0) return 6;
     }
     return 0;
+}
+'''
+
+
+def hangar_copy_harness(harness):
+    """#10820: a hangar copy made after the projectile pools have grown the population."""
+    harness = interleaved_projectile_harness(harness).split('int main() {', 1)[0]
+    return harness + r'''
+int main() {
+    LiveSessionView view;
+    view.tables_.emplace(); view.start_.emplace(); view.setup_.emplace();
+    view.tables_->units = {{"Vulture_Droid"}};
+    view.start_->players.push_back({{1, 0, 7}, true, std::nullopt});
+    SpacePopulation population; GodotRenderer renderer;
+    const vfs::Vfs filesystem; const data::Catalog catalog;
+    view.arrival_slots_.population = &population; view.arrival_slots_.renderer = &renderer;
+    view.arrival_slots_.filesystem = &filesystem; view.arrival_slots_.catalog = &catalog;
+    view.add_launch_slot(filesystem, catalog, "Vulture_Droid", skirmish::StartUnit{{0, 0, 1, {}}, {}, {}}, std::nullopt);
+    if (view.launch_slots_.size() != 1) return 1;
+    population.composed = view.placed_ships_;
+    const auto type = skirmish::type_id("Vulture_Droid");
+    // Every round a projectile pool appends to the population alone; the hangar warm then copies the craft.
+    for (int round = 0; round < 3; ++round) {
+        SpacePopulation::PlacedUnit bolt;
+        bolt.object_id = "Proj_Ship_Laser"; bolt.projectile_slot = true;
+        for (int i = 0; i < 5; ++i) population.composed.push_back(bolt);
+        const auto expected = population.composed.size();
+        if (!view.append_recipe_copy(population, renderer, 0)) return 2;
+        const auto ship = view.launch_slots_.back().ship;
+        if (ship != expected || population.composed[ship].object_id != "Vulture_Droid"
+            || population.composed[ship].projectile_slot) return 3;
+    }
+    // Every craft bound from these slots draws its own model.
+    for (sim::EntityId entity = 100; entity < 104; ++entity) {
+        const auto ship = view.ship_of(entity, type, 1);
+        if (!ship || population.composed[*ship].object_id != "Vulture_Droid" || population.composed[*ship].projectile_slot)
+            return 4;
+    }
+    // A unit is never bound to a projectile's slot.
+    if (!view.append_recipe_copy(population, renderer, 0)) return 5;
+    const auto wrong = view.launch_slots_.back().ship;
+    population.composed[wrong].projectile_slot = true;
+    if (!view.takes_projectile_slot(wrong)) return 6;
+    const auto refused = view.ship_of(200, type, 1);
+    return refused && *refused == wrong ? 7 : 0;
 }
 '''
 
@@ -581,6 +625,10 @@ int main() {
 
 
 class PurchaseSlots(unittest.TestCase):
+    def test_hangar_copy_after_projectile_growth_takes_its_own_slot(self):
+        with patch.object(fixture, 'HARNESS', hangar_copy_harness(fixture.HARNESS)):
+            fixture.LiveLaunchSlotRoster().test_campaign_reserves_all_get_a_launch_slot()
+
     def test_projectile_growth_keeps_hull_clone_and_fighter_arrival_indices(self):
         with patch.object(fixture, 'HARNESS', interleaved_projectile_harness(fixture.HARNESS)):
             fixture.LiveLaunchSlotRoster().test_campaign_reserves_all_get_a_launch_slot()

@@ -41,6 +41,10 @@
 // reads_sky_cube; a scene that renders none (every space scene, as in retail) binds a black one, so the reflection term
 // adds nothing and the surface keeps the bump colorize look.
 //
+// MeshBumpReflectColorize1.fx sph_t2/sph_t2_p0 (legacy #10772; CEM-25) is a second mod-shipped effect, read the same
+// way: the MeshBumpReflectColorize mesh program without the team colour. Its compiled pixel stage takes no Colorization
+// constant and lerps BaseTexture with itself, so the surface is base.rgb whatever base.a and the unit's colour are.
+//
 // Colour policy (docs/rendering.md): the arithmetic runs on stored texel and constant values, as the compiled
 // ps_1_1 does, and ALBEDO is the stored result; Colorization binds as a stored value like bump_colorize.
 namespace eawr::presentation::godot_backend::legacy::mesh_bump_reflect_colorize {
@@ -105,9 +109,7 @@ inline constexpr std::string_view shader_tail = R"GODOT(    vec3 frame_tangent =
 void fragment() {
     vec4 base = texture(BaseTexture, UV);
     vec4 normal_texel = texture(NormalTexture, UV);
-    vec3 colorization = eawr_unit_colorization.a < 0.0 ? eawr_colorization : eawr_unit_colorization.rgb;
-    vec3 surface = mix(base.rgb, colorization * base.rgb, base.a);
-    vec3 normal_vector = 2.0 * (normal_texel.rgb - 0.5);
+@SURFACE@    vec3 normal_vector = 2.0 * (normal_texel.rgb - 0.5);
     float n_dot_l = clamp(dot(normal_vector, eawr_tangent_light), 0.0, 1.0);
     vec3 diffuse = 2.0 * surface * (n_dot_l * eawr_diffuse * eawr_light_diffuse + eawr_vertex_diffuse);
     vec3 reflection = eawr_specular * texture(eawr_sky_cube, eawr_sky_cube_uv(eawr_reflection)).rgb * normal_texel.a;
@@ -116,24 +118,38 @@ void fragment() {
 }
 )GODOT";
 
-// The head with the sky cube lookup (sky_cube.hpp) in place of its marker.
-[[nodiscard]] inline std::string head_with_lookup() {
-    std::string head(shader_head);
-    constexpr std::string_view marker_text = "@SKY_CUBE_UV@";
-    const std::size_t marker = head.find(marker_text);
-    head.replace(marker, marker_text.size(), std::string(sky_cube::glsl_lookup));
-    return head;
+// The two effects' surface colour: MeshBumpReflectColorize mixes in the team colour by base alpha, the "1" effect
+// does not.
+inline constexpr std::string_view team_surface =
+    R"GODOT(    vec3 colorization = eawr_unit_colorization.a < 0.0 ? eawr_colorization : eawr_unit_colorization.rgb;
+    vec3 surface = mix(base.rgb, colorization * base.rgb, base.a);
+)GODOT";
+inline constexpr std::string_view plain_surface = "    vec3 surface = base.rgb;\n";
+
+// The whole program: the head with the sky cube lookup (sky_cube.hpp), the frame normal line and the tail with the
+// surface colour, each in place of its marker.
+[[nodiscard]] inline std::string compose(const std::string_view frame_normal, const std::string_view surface) {
+    std::string source = std::string(shader_head) + std::string(frame_normal) + std::string(shader_tail);
+    const auto fill = [&source](const std::string_view marker, const std::string_view text) {
+        source.replace(source.find(marker), marker.size(), std::string(text));
+    };
+    fill("@SKY_CUBE_UV@", sky_cube::glsl_lookup);
+    fill("@SURFACE@", surface);
+    return source;
 }
 
 [[nodiscard]] inline std::string_view mesh_shader(const RenderPass pass) noexcept {
-    static const std::string source = head_with_lookup()
-        + std::string(bump_colorize::mesh_frame_normal) + std::string(shader_tail);
+    static const std::string source = compose(bump_colorize::mesh_frame_normal, team_surface);
     return pass == RenderPass::opaque ? std::string_view(source) : std::string_view{};
 }
 
 [[nodiscard]] inline std::string_view rskin_shader(const RenderPass pass) noexcept {
-    static const std::string source = head_with_lookup()
-        + std::string(bump_colorize::rskin_frame_normal) + std::string(shader_tail);
+    static const std::string source = compose(bump_colorize::rskin_frame_normal, team_surface);
+    return pass == RenderPass::opaque ? std::string_view(source) : std::string_view{};
+}
+
+[[nodiscard]] inline std::string_view untinted_mesh_shader(const RenderPass pass) noexcept {
+    static const std::string source = compose(bump_colorize::mesh_frame_normal, plain_surface);
     return pass == RenderPass::opaque ? std::string_view(source) : std::string_view{};
 }
 
@@ -211,6 +227,22 @@ inline constexpr Family rskin_family{
     .binding_textures = sampled_textures,
     .authored_binormals = true,
     .shader = &rskin_shader,
+    .binding_problem = &binding_problem,
+    .uniforms = &uniforms,
+};
+
+// CEM-25: the mesh program of MeshBumpReflectColorize1.fx. No mod ships a skinned one.
+inline constexpr Family untinted_mesh_family{
+    .program = "MeshBumpReflectColorize1.fx",
+    .technique = "sph_t2",
+    .pass_name = "sph_t2_p0",
+    .opaque = true,
+    .transparent = false,
+    .receives_shadows = true,
+    .reads_sky_cube = true,
+    .binding_textures = sampled_textures,
+    .authored_binormals = true,
+    .shader = &untinted_mesh_shader,
     .binding_problem = &binding_problem,
     .uniforms = &uniforms,
 };

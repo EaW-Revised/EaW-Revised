@@ -2,6 +2,8 @@
 #include "eawr/core/gc_profile.hpp"
 #include "eawr/script/numeric/binary64.hpp"
 
+#include <algorithm>
+
 namespace eawr::script::foc::ai {
 namespace {
 Real distance(const math::Vec3& a, const math::Vec3& b) {
@@ -225,7 +227,8 @@ core::Result<void> GalacticWorld::prepare_forces(std::vector<PlanetRow>& rows,
     };
     const auto tech = [&](tactical::PlayerId id) -> std::optional<std::size_t> {
         if (snapshot.player_economy()) for (const auto& account : snapshot.player_economy()->players)
-            if (account.player == id && account.current_tech >= 0 && account.current_tech <= 5) return static_cast<std::size_t>(account.current_tech);
+            if (account.player == id && account.current_tech >= 0) // #10793: no tier list is authored above 5
+                return static_cast<std::size_t>(std::min(account.current_tech, sim::galactic::engine_maximum_tech_level));
         return {};
     };
     return executor.execute_phase("galactic-ai-forces", sim::tick_partition_count, [&](std::size_t partition) {

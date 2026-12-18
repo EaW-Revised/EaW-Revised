@@ -165,6 +165,7 @@ include("${EAWR_ROOT}/src/presentation/godot/sources.cmake")
 include("${EAWR_ROOT}/src/presentation/godot/ui/sources.cmake")
 
 add_library(eawr_viewer_script STATIC
+    ${EAWR_SCRIPT_TEXT_SOURCES}
     ${EAWR_SCRIPT_NUMERIC_SOURCES}
     ${EAWR_SFLUA_HOOKS_SOURCES}
     ${EAWR_SFLUA_SOURCES}
@@ -248,7 +249,7 @@ target_include_directories(eawr_viewer PRIVATE
     "${EAWR_ROOT}/include"
     "${EAWR_ROOT}/src/presentation/godot"
 )
-target_link_libraries(eawr_viewer PRIVATE godot-cpp eawr_viewer_core Threads::Threads)
+target_link_libraries(eawr_viewer PRIVATE godot-cpp eawr_viewer_core Threads::Threads ${CMAKE_DL_LIBS})
 if(WIN32)
     target_link_libraries(eawr_viewer PRIVATE dbghelp)
 endif()

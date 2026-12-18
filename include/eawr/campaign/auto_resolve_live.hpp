@@ -4,6 +4,7 @@
 #include "eawr/campaign/conflict_policy.hpp"
 #include "eawr/campaign/setup_plan.hpp"
 
+#include <span>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,10 @@ struct LiveConflictAdapters {
 };
 // WAR-13/14: canonical manifest of the selected layer and raid participants.
 [[nodiscard]] std::vector<ConflictForce> live_conflict_force_manifest(const ConflictRecord&, const LayerPresence&);
+// WST-120: the story battle's seat bindings. A side's seats play that side; a single player who is neither side plays as
+// their own faction; every other seat stays out.
+[[nodiscard]] std::vector<BattleSeat> story_battle_seats(std::span<const sim::galactic::Seat> seats,
+    sim::galactic::PlayerId invader, sim::galactic::PlayerId defender, bool single_player);
 // WAR-86/WAR-U04: true when an authored `Abilities` subtree holds a damage-triggered (`Take_Damage`)
 // handler of a kind not sourced as inert for an auto-resolve request. The blaster redirect and absorb kinds
 // (and anything under them) accept only a projectile damage source (WAR-126) and do not count.

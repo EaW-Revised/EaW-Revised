@@ -361,6 +361,21 @@ void level_one_starbase_clears_space_structures() {
         expect(chained.context.production.planets.front().objects.empty() && chained.context.census.objects.empty(),
             "the real planet keeps no cleared structure and no census row for it");
     }
+    // The same rule for a base a script or reward creates in a running galaxy (CGS-10, GOL-08).
+    Fixture native;
+    native.source(13).base_level = 1;
+    const auto inputs = std::make_shared<const cp::StartingForceInputs>(native.inputs);
+    const auto creation = cp::prepare_nested_creation(*inputs);
+    expect(bool(creation), "the running-galaxy base has qualified constructor facts");
+    if (creation) {
+        auto held = native.context.production.planets.front();
+        held.objects = {{90, 14, 1, {}, gc::ProductionDomain::space, gc::ProductionKind::structure}};
+        const gc::GalacticSession::NativeForceView view{{1, {}, 1}, native.context.control.planets.front(), held,
+            creation.value(), native.context.control.max_ground_forces, native.galaxy.fleets, native.context.movement.contents, {}};
+        const auto made = cp::stock_native_force_shadow_builder(inputs, {1, 1, 13, {}})(view, 100);
+        expect(made && made.value().clear_space_structures && made.value().starbase == gc::ControlBase{1, 1}
+            && made.value().originals.empty(), "a level-one base created at run time writes the base and clears space structures");
+    }
     Fixture raised;
     raised.source(13).base_level = 2;
     const auto kept = raised.place(13);
@@ -371,6 +386,13 @@ void bases_structures_and_chains() {
     auto base = fixture.place(13);
     expect(base && !base.value().created && base.value().next_id == 100 && base.value().starbase == gc::ControlBase{1, 3},
         "starbase updates typed level without allocating an object");
+    const auto constructed = [](const auto& placed) {
+        std::vector<std::pair<gc::TypeId, std::uint32_t>> out;
+        if (placed) for (const auto& row : placed.value().constructed) out.emplace_back(row.type, row.base_level);
+        return out;
+    };
+    using Constructed = std::vector<std::pair<gc::TypeId, std::uint32_t>>;
+    expect(constructed(base) == Constructed{{13, 3}}, "RGC-91: a star base is announced with its level although it has no object");
     expect(!fixture.place(15), "direct debug ground-base assertion remains explicit refusal");
     auto ground = fixture.place(12);
     expect(ground && ground.value().structures.size() == 1 && ground.value().ground_base == gc::ControlBase{1, 1}
@@ -390,6 +412,7 @@ void bases_structures_and_chains() {
     expect(additional && additional.value().starbase && additional.value().next_id == 102
         && additional.value().fleets.size() == 1 && additional.value().primary == 0,
         "additional creation follows primary dispatch without replacing a null primary");
+    expect(constructed(additional) == Constructed{{13, 3}, {7, 0}}, "RGC-91: each creation of an additional chain, in order");
     Fixture primary_chain; primary_chain.source(7).additional_creation_type = "Squadron";
     auto primary_extra = primary_chain.place(7);
     expect(primary_extra && primary_extra.value().primary == 100 && primary_extra.value().fleets.size() == 2,
@@ -401,6 +424,7 @@ void bases_structures_and_chains() {
     auto nothing = lone.place(8);
     expect(nothing && !nothing.value().created && nothing.value().next_id == 100 && nothing.value().primary == 0
         && nothing.value().fleets.empty() && nothing.value().originals.empty(), "a type with no creation class creates nothing");
+    expect(constructed(nothing).empty() && nothing, "RGC-91: a null creation is not announced");
     lone.source(8).additional_creation_type = "Ship";
     auto extra = lone.place(8);
     expect(extra && extra.value().primary == 0 && extra.value().fleets.size() == 1,
@@ -659,6 +683,35 @@ void representation_contracts(const gc::GalacticSetup& setup, std::shared_ptr<co
     const std::vector<eawr::sim::EntityId> loss{second_id};
     expect(bool(private_owner.apply_battle_losses(loss)) && !private_owner.snapshot()->current_type(second_id)
         && births > before_idle, "actual loss retires identity and emits a separate sparse loss");
+    {
+        // CGS-10: a level-one base a story script creates removes the planet's space structures at publication.
+        auto built = gc::GalacticSession::create(setup); if (!built) return;
+        auto& world = built.value(); world.set_hash_verification(true);
+        const auto held = world.next_entity_id();
+        const auto structure = [&](const auto&, auto first) {
+            gc::GalacticSession::NativeForcePlacement placed; placed.next_id = first + 1;
+            placed.originals.push_back({first, 10, 1, 1, 1, false, false, 10, 0, gc::ActorCombatRole::unavailable, {}, {}});
+            placed.structures.push_back({first, 10, 1, {}, gc::ProductionDomain::space, gc::ProductionKind::structure});
+            return eawr::core::Result<gc::GalacticSession::NativeForcePlacement>::success(std::move(placed));
+        };
+        expect(bool(world.create_native_force(request, structure)) && world.snapshot()->current_type(held),
+            "the planet holds a space structure before the base");
+        const auto base = [](const auto&, auto first) {
+            gc::GalacticSession::NativeForcePlacement placed; placed.next_id = first;
+            placed.starbase = gc::ControlBase{1, 1}; placed.starbase_type = 10; placed.clear_space_structures = true;
+            return eawr::core::Result<gc::GalacticSession::NativeForcePlacement>::success(std::move(placed));
+        };
+        auto batch = world.begin_native_actions(1); if (!batch) return;
+        const auto made = batch.value().create_force(request, base, executor);
+        expect(made && made.value().empty() && bool(world.commit_native_actions(batch.value())),
+            "a script's base creation returns no object and publishes");
+        const auto snapshot = world.snapshot();
+        const auto& objects = snapshot->production()->planets.front().objects; // the campaign's own ground structure stays
+        expect(!snapshot->current_type(held)
+            && std::none_of(objects.begin(), objects.end(), [&](const auto& object) { return object.id == held; })
+            && snapshot->production()->planets.front().space_level == 1, "the space structure leaves with the level-one base");
+        expect(bool(world.step(executor)), "the galaxy advances after the removal");
+    }
     auto transitions = gc::GalacticSession::create(setup); if (!transitions) return;
     auto& moving = transitions.value(); moving.set_hash_verification(true);
     unsigned transition_batches{};

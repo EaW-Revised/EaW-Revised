@@ -263,6 +263,21 @@ Vec3 offset_axis(Calc& q, const Vec3& value) {
     return length.raw() == 0 ? Vec3{} : Vec3{q.div(value.x, length), q.div(value.y, length), q.div(value.z, length)};
 }
 
+// RFL-03 uses only the direction of this cross product. A long post-aim extension (RFL-05) has products outside
+// Q24, so both inputs are halved until the product and its length fit; a route that fits keeps its full inputs.
+Vec3 offset_normal(Vec3 anchor, Vec3 backward) {
+    const auto half = Fixed::from_raw(Fixed::scale / 2);
+    for (;;) {
+        Calc trial;
+        const auto normal = cross(trial, anchor, backward);
+        static_cast<void>(trial.length(normal));
+        if (trial.ok()) return offset_axis(trial, normal);
+        Calc halving; // a factor of one half cannot overflow
+        anchor = scale(halving, anchor, half);
+        backward = scale(halving, backward, half);
+    }
+}
+
 bool append_offset_segment(Calc& q, std::vector<Vec3>& points, const Vec3& from,
     const Vec3& to, const FlightProfile& profile, const Fixed offset_scale,
     CombatRandom* random, RocketPathWork& work, const RocketPathPolicy& policy) {
@@ -275,8 +290,8 @@ bool append_offset_segment(Calc& q, std::vector<Vec3>& points, const Vec3& from,
     const auto backward = sub(q, from, to);
     const auto anchor = add(q, scale(q, add(q, from, to), Fixed::from_raw(Fixed::scale / 2)),
         Vec3{whole(1), whole(1), whole(1)});
-    const auto perpendicular = cross(q, anchor, backward);
-    const auto first = offset_axis(q, perpendicular);
+    if (!q.ok()) return false;
+    const auto first = offset_normal(anchor, backward);
     // RFL-03: a positive scale on the first cross product cancels when the
     // second axis is normalized. Use its unit vector to bound Q24 intermediates.
     const auto second = offset_axis(q, cross(q, first, backward));

@@ -46,6 +46,8 @@ set(EAWR_VIEWER_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/map_mode_particles.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/map_mode_hud.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/bink_child.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/movie_library.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/steam_library.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/map_mode_report.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/map_mode_report_scene.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/map_mode_report_effects.cpp"

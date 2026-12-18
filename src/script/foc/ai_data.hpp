@@ -141,6 +141,7 @@ struct AiData {
     std::map<std::string, Difficulty, std::less<>> difficulties;                  // upper-case name
     Constants constants;
     EquationSet equations;
+    std::vector<std::string> rejected_templates; // AI-54: why each was dropped, as startup diagnostic lines
 };
 
 // WTA-46: the adjustment a player of `type` runs at `level` (EASY / NORMAL / HARD, any case; empty is

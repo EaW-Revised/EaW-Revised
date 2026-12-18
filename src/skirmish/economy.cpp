@@ -574,14 +574,21 @@ core::Result<tactical::EconomyRules> economy_rules(
                 const auto mine = costs.upgrade_object && !costs.income_bonuses.empty() && !campaign
                     && tables.domain == tactical::BattleDomain::land && start.setup.domain == tactical::BattleDomain::land
                     ? detail::land_income_modifier(type, *built, menu.station) : std::nullopt;
-                if (costs.upgrade_object && !mine && !effect_free && !costs.level_up && costs.combat_bonuses.empty() && costs.ability_enables.empty()
+                // WSL-38: skirmish only. A script on the same upgrade object is not run yet, so it must not be sold on
+                // the garrison effect alone.
+                const bool garrison = !campaign && built->lua_script.empty() && !costs.garrison_upgrades.empty();
+                if (costs.upgrade_object && !mine && !effect_free && !garrison && !costs.level_up && costs.combat_bonuses.empty() && costs.ability_enables.empty()
                     && !costs.increments_tech
                     && costs.stealth_duration_bonuses.empty() && (!campaign || costs.bounties.empty())
                     && std::none_of(built->special_unlocks.begin(), built->special_unlocks.end(),
                         [](const units::UnitType::SpecialUnlock& unlock) { return unlock.enable; })
                     && std::none_of(costs.income_bonuses.begin(), costs.income_bonuses.end(), [&](const units::IncomeBonus& bonus) {
-                        return tactical::automatic_ability_style(bonus.activation_style, start.setup.domain, !campaign)
-                            && std::any_of(tables.units.begin(), tables.units.end(), [&](const units::UnitType& target) {
+                        if (!tactical::automatic_ability_style(bonus.activation_style, start.setup.domain, !campaign))
+                            return false;
+                        // WBP-25: the value is one type name, never split. A list such as "A,B" names no type:
+                        // the original still sells the research, which then raises no stream.
+                        if (!bonus.target_source.empty() && selection.find(bonus.target_source) == nullptr) return true;
+                        return std::any_of(tables.units.begin(), tables.units.end(), [&](const units::UnitType& target) {
                             return selection.keeps(target) && !target.production.income.empty()
                                 && selection.find(bonus.target_source) == &target;
                         });
@@ -685,6 +692,16 @@ core::Result<tactical::EconomyRules> economy_rules(
                     percentage ? percentage.value() : Fixed::from_raw(-Fixed::scale + 1), authored.all_allies});
             }
             upgrade.consume_after_special_fire = type.consume_after_special_fire;
+            if (!campaign) for (const auto& authored : production.garrison_upgrades) {
+                tactical::UpgradeProfile::GarrisonAddition addition;
+                addition.all_allies = authored.all_allies;
+                for (const auto& name : authored.units) {
+                    const auto* target = selection.find(name);
+                    if (target != nullptr && !roster_disabled_types().contains(type_id(target->id)))
+                        addition.units.push_back(type_id(target->id));
+                }
+                if (!addition.units.empty()) upgrade.garrison.push_back(std::move(addition));
+            }
             for (const auto& unlock : type.special_unlocks) if (unlock.enable)
                 upgrade.special_unlocks.push_back({unlock.all_allies, unlock.reverse});
             for (const auto& authored : production.combat_bonuses) {

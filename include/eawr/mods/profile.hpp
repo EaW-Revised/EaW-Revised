@@ -32,6 +32,7 @@ struct ProfileLaunch {
     bool skip_intros = false;             // skip startup movies; absent = off
     bool no_fog = false;                 // owner convenience (not retail): the launcher passes --eawr-no-fog; absent = off
     std::string render_driver;           // "" = the project's default (Vulkan); "d3d12" = the launcher passes --rendering-driver d3d12 (Windows)
+    std::string game_data;               // "" = as installed, or game_data::shared / game_data::steam_patch
     friend bool operator==(const ProfileLaunch&, const ProfileLaunch&) = default;
 };
 struct ProfileAccepted {

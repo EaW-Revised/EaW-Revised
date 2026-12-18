@@ -1715,8 +1715,11 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
                     }
                 }
                 request.placement = CompanyPlacement::reinforcement;
-                // TL-20 / SSU-06: a Reinforce_Unit or Spawn_Unit creation takes population shares, as a reinforcement does.
-                if ((created->reinforcement & script_creation_population) != 0) request.population = population_of(created->type);
+                // TL-20 / SSU-06: a Reinforce_Unit creation takes population shares, as a reinforcement does; a Spawn_Unit
+                // creation takes them only for a squadron's craft, a single ship none.
+                if ((created->reinforcement & script_creation_population) != 0
+                    && ((created->reinforcement & script_creation_faces_origin) == 0 || motion.squadrons.find_squadron(created->type) != nullptr))
+                    request.population = population_of(created->type);
                 // TL-20: a Reinforce_Unit that obeys the reinforcement rules arrives only where its owner may bring a unit in,
                 // as the debug build's reinforcement block steps it: a step waits while the owner has no room under its unit
                 // cap (its faction's Space_Tactical_Unit_Cap, its account's when it has one, against its population),

@@ -1520,6 +1520,77 @@ void unattended_advance_answers_and_names() {
     }
 }
 
+// A headless caller that passes UnattendedBattles plays a child battle on: it is unpaused and reported loaded, its end and
+// winner are recorded and its result dialog is closed. A battle past the limit ends the advance; without the option the
+// battle waits for a viewer, as before.
+void unattended_advance_plays_a_child_battle() {
+    namespace tactical = eawr::sim::tactical;
+    namespace cp = eawr::campaign;
+    const auto initial = setup();
+    auto game = cp::GameSession::create(initial).value();
+    cp::ConflictRecord entry; entry.id = game.galaxy().next_entity_id();
+    entry.planet = initial.planets.front().id; entry.invader = 1; entry.defender = 2;
+    entry.tactical.content_identity = initial.content_identity; entry.tactical.first_free_entity_id = entry.id + 1;
+    entry.tactical.players = {{1, 1, 1, 1}, {2, 2, 2, 1}};
+    tactical::TacticalContent content;
+    for (const auto owner : {1U, 2U}) {
+        const auto fleet = std::find_if(initial.fleets.begin(), initial.fleets.end(), [owner](const auto& row) { return row.owner == owner; });
+        const auto member = fleet->members.front();
+        entry.forces.push_back({member.id, member.type, owner, fleet->id});
+        tactical::UnitState unit; unit.entity_id = member.id; unit.type_id = member.type; unit.owner = owner;
+        entry.tactical.units.push_back(unit);
+    }
+    for (const auto& seat : initial.seats) if (seat.player <= 2) entry.seats.push_back({seat.seat_id, seat.player});
+    tactical::DurabilityProfile hull; hull.type_id = entry.forces.front().type; hull.max_hull = Fixed::from_integer(100).value();
+    content.durability.profiles.push_back(hull);
+    content.victory.condition = tactical::VictoryCondition::all_enemy_units_destroyed;
+    content.victory.contenders = {1, 2}; content.victory.controlled_players = {1, 2}; content.victory.humans = {1};
+    content.victory.countdown_frames = 2; content.victory.relevant_types = {hull.type_id};
+    const auto start = [&](const unsigned workers) {
+        LiveGameSession::Options options; options.workers = workers; options.pacing = LiveGameSession::Pacing::driven;
+        options.interactive_seat = {1}; options.entries.push_back({0, entry, content, cp::ScriptRequirement::none});
+        return LiveGameSession::start(initial, options).value();
+    };
+    std::vector<std::string> reference;
+    for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+        auto live = start(workers);
+        eawr::sim::EntityId answered{};
+        eawr::platform::UnattendedBattles battles;
+        const auto loaded = eawr::platform::advance_unattended(*live, 3, 10s, answered, false, 5s, &battles);
+        expect(loaded.reached && !loaded.battle_over_limit, "the child battle is unpaused and runs");
+        expect(battles.rows.size() == 1 && battles.rows[0].conflict == entry.id && !battles.rows[0].ended_tick,
+            "the running battle is recorded");
+        auto feed = live->battle_feed(entry.id, {1});
+        expect(bool(feed), "the battle has the seat's feed"); if (!feed) return;
+        feed->submit({1, {entry.forces.back().id}, tactical::DamagePayload{Fixed::from_integer(1000).value()}, {}});
+        const auto ended = eawr::platform::advance_unattended(*live, 40, 10s, answered, false, 5s, &battles);
+        expect(ended.reached && battles.rows.size() == 1 && battles.rows[0].ended_tick && battles.rows[0].winner == 1,
+            "the battle's end and winner are recorded");
+        expect(!live->frame().summary_hold, "the result dialog is closed and the galaxy goes on");
+        live->stop(); feed->stop();
+        const auto hashes = live->tick_hashes();
+        if (reference.empty()) reference = hashes;
+        else expect(hashes == reference, "the unattended battle hashes equal on 1/2/4/8 workers");
+    }
+    {
+        auto live = start(1);
+        eawr::sim::EntityId answered{};
+        eawr::platform::UnattendedBattles battles;
+        battles.tick_limit = 5;
+        const auto advanced = eawr::platform::advance_unattended(*live, 100, 10s, answered, false, 5s, &battles);
+        expect(!advanced.reached && advanced.battle_over_limit && battles.rows.size() == 1 && !battles.rows[0].ended_tick,
+            "a battle past the limit ends the advance and is named");
+        live->stop();
+    }
+    {
+        auto live = start(1);
+        eawr::sim::EntityId answered{};
+        const auto advanced = eawr::platform::advance_unattended(*live, 3, 2s, answered, false, 1s);
+        expect(!advanced.reached && !advanced.battle_over_limit, "without the option the battle still waits for its viewer");
+        live->stop();
+    }
+}
+
 void campaign_script_sound() {
     namespace tactical = eawr::sim::tactical;
     namespace campaign = eawr::campaign;
@@ -2207,7 +2278,7 @@ int case_galactic_live_game_session_tests() {
     paused_real_time_keeps_stepping();
     resume_and_failure();
     awaited_input_names_the_wait();
-    unattended_advance_answers_and_names();
+    unattended_advance_answers_and_names(); unattended_advance_plays_a_child_battle();
     unattended_advance_returns_when_the_session_fails();
     unattended_advance_resolves_then_falls_back_to_fight();
     campaign_script_sound();

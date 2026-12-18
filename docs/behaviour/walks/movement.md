@@ -326,21 +326,23 @@ flight described by WMV-01..WMV-03 and FM-01..FM-08.
   ordinary space-flight consumer; the remaining land corner merge/shift and
   unadapted land-object gaps stay open.
 
-- **WMV-48** (debug build, E7647-01..04) A formation's minimum speed is the
-  largest `Min_Speed` of its member objects' original types. For a squadron that
-  member is the resolved `Create_Team_Type` container, including inherited values;
-  neither its purchase template nor a child craft supplies the container minimum.
-  The type default is zero. The space speed multiplier scales it once. At upkeep,
-  disabled engines additionally scale that member's minimum; ability and upgrade
-  speed multipliers do not enter this getter. The no-layer merge compatibility test
-  reads the same member-type minimum without an object, so it has no live engine
-  adjustment. A standalone craft is its own formation member and uses its own type.
-  Craft idle/following flight still reads the craft's own minimum, independently of
-  the container. The remake binds this value in the existing command merge and
-  per-formation upkeep paths, adding no roster/world pass. Ordinary layered ship
-  paths retain WMV-41's absence of a speed floor. Remaining seams: formation maximum
-  speed and neighbour selection keep FO-11's stated approximations; escort-specific
-  half-speed caps remain WMV-12's separate consumer.
+- **WMV-48** (debug build, E7647-01..04; corrected by a later debug-build read and a
+  retail capture, E10528-01) A formation has two minimum speeds. **Pacing** (the upkeep's row
+  correction) takes the largest `Min_Speed` of its members' original types. For a squadron
+  team that is the squadron type it was made from, not its `Create_Team_Type` container, and
+  when the data loads a squadron type's `Min_Speed` becomes the largest of its craft types'
+  (its `Max_Speed` the smallest of theirs), whatever it authored. So a squadron never paces
+  below its craft's minimum. The space speed multiplier scales it once and disabled engines
+  scale it again; ability and upgrade speed multipliers do not enter. **Grouping** (WMV-49's
+  merge test) reads the minimum of the member's current type, the `Create_Team_Type`
+  container, without an object; a container that authors none has 0. A standalone craft is
+  its own formation member and uses its own type for both. The capture: a Remake HMP gunship
+  squadron (`Max_Speed` 2.5) and a Vulture droid squadron (3.5), craft `Min_Speed` 1,
+  containers without one, moved with one order: the squadron 1000 units ahead slowed to
+  about speed 1 and never stopped, and the one steering back onto its lane flew that floor
+  times the steer's factor. Ordinary layered ship paths retain WMV-41's absence of a speed
+  floor. Remaining seams: formation maximum speed and neighbour selection keep FO-11's stated
+  approximations; escort-specific half-speed caps remain WMV-12's separate consumer.
 
 - **WMV-49** (debug build, E7647-05..07) No-layer formation merge compatibility
   calls `Max_Speed` on each formation member's type without a live object. In

@@ -777,8 +777,8 @@ void reach_launch() {
             expect(profile->max_attack_distance && profile->max_attack_distance->raw() == edge,
                 label + "the attack distance is held");
         } else if (source == Source::flight_distance) {
-            expect(weapon.shot->flight && weapon.shot->flight->authored_distance.raw() == (std::int64_t{1} << 16) * Fixed::scale,
-                label + "the rocket's flight distance is held where its path still builds");
+            expect(weapon.shot->flight && weapon.shot->flight->authored_distance.raw() == edge,
+                label + "the rocket's flight distance is held");
         } else {
             const auto* ability = ability_profile(abilities.value());
             const auto slot = ability ? tactical::ability_slot(*ability, tactical::AbilityKind::defend) : std::nullopt;

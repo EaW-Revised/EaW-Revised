@@ -2,6 +2,7 @@
 #include "viewer_profile_arguments.hpp"
 #include "effect_mode.hpp"
 #include "effect_mode_internal.hpp"
+#include "eawr/mods/game_layout.hpp"
 
 namespace eawr::presentation::godot_backend {
 namespace {
@@ -169,8 +170,9 @@ bool EffectMode::ready(Node3D& host) {
         return give_up("--eawr-animation requires an attachment or proxy host");
 
     // Layer selection follows the installed shape, exactly as the map mode.
-    const std::filesystem::path expansion = options.game_root / "corruption" / "Data";
-    const std::filesystem::path base = options.game_root / "GameData" / "Data";
+    const auto folders = mods::game_folders(options.game_root);
+    const std::filesystem::path expansion = folders.expansion / "Data";
+    const std::filesystem::path base = folders.base / "Data";
     if (!std::filesystem::is_directory(base)) return give_up("effect mode requires a root with GameData/Data");
     std::vector<std::pair<std::string, std::filesystem::path>> roots;
     state.profile = options.profile.empty() ? (!options.mod_root.empty() ? "remake"

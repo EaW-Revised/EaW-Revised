@@ -147,6 +147,13 @@ struct Object final {
                                             data::Category category, std::string_view owner,
                                             std::string_view field, Report& report);
 
+// GDR-30 (docs/game-data-rules.md): whether this is one of the game's own models whose files differ between the releases of
+// the game by rounding alone.
+[[nodiscard]] bool rounded_model(const assets::Source& source);
+// One value of a bone's local frame (row * 4 + column; column 3 is the position) in Q24. For a rounded model the directions
+// go to the nearest 1/8192 and the positions to the nearest 1/512.
+[[nodiscard]] core::Result<Fixed> bone_value(const assets::Bone& bone, std::size_t row, std::size_t column, bool rounded);
+
 // Bone-name lookup, ASCII case-insensitive, first match in bone order.
 [[nodiscard]] std::optional<std::size_t> bone_index(const assets::Model& model, std::string_view bone);
 [[nodiscard]] Vec3 translation(const sim::math::Mat3x4& frame) noexcept;

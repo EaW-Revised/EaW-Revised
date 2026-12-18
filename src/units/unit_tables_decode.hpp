@@ -120,6 +120,7 @@ private:
 
     void load_unit_abilities(Object& object, UnitType& unit);
     void load_bounty_ability(UnitType& unit, const AbilityFields& child_text);
+    void load_garrison_upgrade(UnitType& unit, const AbilityFields& child_text);
     void load_cluster_bomb_ability(UnitType& unit, const std::string& name, const AbilityFields& child_text);
     void load_buzz_droids_ability(UnitType& unit, const std::string& name, const AbilityFields& child_text);
     void load_special_healing(UnitType& unit, sim::tactical::SpecialAbilityProfile& special, const AbilityFields& child_text);

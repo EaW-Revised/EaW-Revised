@@ -137,7 +137,13 @@
    "name": "Is_Affiliated_With",
    "receiver": "GameObjectTypeWrapper",
    "bound_in": [
-    "galactic_story"
+    "galactic_ai",
+    "galactic_evaluators",
+    "galactic_story",
+    "tactical_evaluators",
+    "tactical_object",
+    "tactical_plan_space",
+    "tactical_story"
    ]
   },
   {

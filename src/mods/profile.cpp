@@ -1,3 +1,4 @@
+#include "eawr/mods/game_layout.hpp"
 #include "eawr/mods/profile.hpp"
 #include "profile_io.hpp"
 #include "eawr/mods/steam/library_folders.hpp"
@@ -99,6 +100,7 @@ std::string profile_to_json(const Profile& p) {
         + (p.launch.skip_intros ? ",\"skip_intros\":true" : "")
         + (p.launch.no_fog ? ",\"no_fog\":true" : "") // written only when on: profiles of other players stay byte-identical
         + (p.launch.render_driver.empty() ? "" : ",\"render_driver\":" + json_quote(p.launch.render_driver)) // only when not the default
+        + (p.launch.game_data.empty() ? "" : ",\"game_data\":" + json_quote(p.launch.game_data))
         + "},\"accepted\":{\"chain_fingerprint\":" + json_quote(p.accepted.chain_fingerprint)
         + ",\"load_check\":" + json_quote(p.accepted.load_check) + "}}";
 }
@@ -158,6 +160,11 @@ ProfileResult profile_from_json(std::string_view text) {
             if (driver->kind != JsonValue::Kind::string || (!driver->string.empty() && driver->string != "d3d12"))
                 return failed(codes::profile_launch, "Invalid render_driver (\"d3d12\" or leave it out)");
             p.launch.render_driver = driver->string;
+        }
+        if (const auto* data = launch->member("game_data")) {
+            if (data->kind != JsonValue::Kind::string || !game_data::known(data->string))
+                return failed(codes::profile_launch, "Invalid game_data (\"installed\", \"shared\" or \"steam-patch\")");
+            if (data->string != game_data::installed) p.launch.game_data = data->string;
         }
     }
     if (const auto* a = v.member("accepted")) {
@@ -256,7 +263,7 @@ ProfileArguments expand_profile_arguments(const std::vector<std::string>& args, 
             out.arguments.push_back(arg == "--eawr-mod-root" ? std::string(root_flag) : arg);
             if ((arg == "--game-root" || arg == "--eawr-game-root") && i + 1 < args.size()) {
                 auto game = steam::path_from_utf8(args[i + 1]);
-                input.mods_folder = game / "corruption" / "Mods";
+                input.mods_folder = game_folders(game).expansion / "Mods";
                 for (auto parent = game; !parent.empty() && parent != parent.parent_path(); parent = parent.parent_path()) {
                     if (steam::lower_ascii(steam::path_to_utf8(parent.filename())) == "steamapps") {
                         input.steam_roots.push_back(parent.parent_path()); break;

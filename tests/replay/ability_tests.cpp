@@ -84,6 +84,7 @@ int main(int argc, char* argv[]) {
     test_leech_shields();
     test_leech_hit_saturation();
     test_redirect_blaster();
+    test_absorb_blaster();
     test_targeted_autofire();
     test_laser_defence();
     test_projectile_defence_producers();

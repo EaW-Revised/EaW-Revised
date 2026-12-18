@@ -145,7 +145,7 @@ std::optional<Real> GalacticWorld::evaluate_with_timeline(const Engine& engine, 
     gc_profile::Scope profile_scope(gc_profile::Phase::perception);
     const auto reads = sequential_reads();
     const Engine::BuildBudgetReads budgets(engine, owner);
-    if (value < 0 || value > 5 || !bound().snapshot_ || !player(owner) || !refresh_economy_runtime()) return {};
+    if (value < 0 || !bound().snapshot_ || !player(owner) || !refresh_economy_runtime()) return {};
     const auto* equation = engine.data().equations.find(name); if (!equation) return {};
     PlayerAi selected; selected.player = owner;
     const auto context = goal_context(selected, target);

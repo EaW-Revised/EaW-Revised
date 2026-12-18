@@ -430,6 +430,29 @@ server that stops forwarding for good.
 **Not covered.** A 438 on the first Allocate is not retried (the nonce was issued a moment earlier). A relayed match
 longer than the allocation lifetime (600 s on coturn) is still the next thing to soak on the real route.
 
+## Long simulation steps (legacy EAWR-10791)
+
+A lockstep peer services its transport between simulation steps, on the thread that steps. A step longer than the 30 s
+input wait therefore used to end the match with EAWR-NET-0106 on every other peer, although the slow peer was alive: the
+owner saw one 41 s step on the host right after the start of an online campaign. The cause of that step's length is not
+known; the next log names it (`event=slow-step` below).
+
+While `LockstepSession::pump` is inside the step it uses no transport, so a helper thread does: every second it sends each
+open peer a nine-byte busy notice (kind 18: the tick being stepped) and pumps the link, which also keeps a LAN link's
+keepalives going past its 10 s idle limit. `MessageTransport::send_busy` is that entry. The handoff ends before `pump`
+touches the transport again (the notifier sends with its mutex held, and ending a span takes it). A step under one second
+sends nothing.
+
+The receiver counts its wait for that peer (input batch, hash, timing vote, departure agreement) from the latest notice,
+so a busy peer is waited for and a silent or dead one still times out 30 s after it was last heard from. One wait never
+lasts longer than 300 s (`SessionOptions::busy_wait_cap_ms`). A notice carries no input and no state: simulation hashes and
+replays are unchanged. There is no version handling to do, because both transports refuse a peer of another build identity
+at the handshake, so no older build ever receives kind 18.
+
+A galactic peer whose step holds the session for a second or longer also writes
+`EAWR net event=slow-step ... ms=N cpu=S phases=name:ms,...`: the wall time, the share of it the stepping thread spent on a
+CPU (near 1: it computed; near 0: it waited, for memory, disk or another process), and the longest simulation phases.
+
 ## N-peer room mesh (slice N2)
 
 Design: [online play for up to nine peers](net-online-npeer.md). `GnsTransport::host_room` and `join_room` take a

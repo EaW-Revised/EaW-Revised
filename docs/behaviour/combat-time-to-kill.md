@@ -6,13 +6,15 @@ The simulation measurements below use the installed FoC content and the repaired
 
 Simulation measurement: 2026-10-03, head `ad6ecbd695a8ed33eacd6f5d73c29a1177253b76`, one worker. The squadron object-weapon reference trial in that head leaves capital shield and hull timings unchanged; S-50 has two fewer shots and three fewer contacts than its parent head. It is not evidence that dogfight outcomes agree. Native recordings: 2026-09-28, seeds 12345 and 4242.
 
+The S-45 row was measured again on 2026-12-15, after squadron craft started to hold their squadron's hardpoint (squadrons WSQ-65); the per-weapon rows below are still from the October measurement.
+
 Times are logical ticks, 30 per second, measured from scenario start. A dash means that the event did not occur within the scenario window. Torpedoes bypass shields.
 
 | Case | Simulation shield / hull | Native shield / hull | Simulation shots / hits |
 |---|---|---|---|
 | S-43 nebulon-vs-tartan | 616 / 719 | 635–701 / 779–825 | 130 / 126 |
 | S-44 tartan-vs-nebulon | - / - | — / — | 814 / 70 |
-| S-45 acclamator-vs-nebulon | 1210 / 1562 | 1032–1122 / 1522–1564 | 452 / 402 |
+| S-45 acclamator-vs-nebulon | 1088 / 1651 | 1032–1122 / 1522–1564 | 444 / 417 |
 | S-46 corvette-vs-tartan | 1470 / 2446 | 1353–1472 / 2360–2428 | 620 / 289 |
 | S-47 xwing-vs-tartan | 2334 / - | 2426–2442 / — | 486 / 481 |
 | S-48 ywing-vs-tartan | bypassed / 1272 | bypassed / 1374 | 24 / 23 |

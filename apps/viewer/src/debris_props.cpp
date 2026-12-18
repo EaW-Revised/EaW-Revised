@@ -156,71 +156,87 @@ const DebrisProps::ParticleType* DebrisProps::particle_type(const std::string& n
     return &particle_types_.emplace(name, std::move(type)).first->second;
 }
 
+std::vector<DebrisProps::Staged> DebrisProps::stage(const units::UnitType& unit_type, const tactical::CombatTable& combat,
+                                                   const SpacePopulation::Options::PlacedShip& owner) {
+    std::vector<Staged> staged;
+    const tactical::CombatProfile* profile = combat.find(battle::type_id(unit_type.id));
+    for (std::uint32_t hardpoint = 0; hardpoint < unit_type.hardpoints.size(); ++hardpoint) {
+        const std::string& id = unit_type.hardpoints[hardpoint].id;
+        auto object = catalog_->resolve(id, data::Category::hardpoint);
+        const std::string prop_type = object ? tag(object.value(), "Death_Breakoff_Prop") : std::string{};
+        if (prop_type.empty()) continue;
+        std::string status = "ready";
+        Prop prop{.unit = owner.live_entity, .hardpoint = hardpoint, .ship = 0, .type = prop_type, .fire = {}, .explosion = {}};
+        auto prop_object = catalog_->resolve(prop_type, data::Category::game_object);
+        const tactical::TargetHardpoint* point = nullptr;
+        if (profile != nullptr) {
+            for (const tactical::TargetHardpoint& entry : profile->hardpoints) {
+                if (entry.hardpoint == hardpoint) point = &entry;
+            }
+        }
+        if (!prop_object) {
+            status = "prop type not in the catalog";
+        } else if (!has_debris_behaviour(tag(prop_object.value(), "SpaceBehavior"))) {
+            status = "prop type has no DEBRIS SpaceBehavior";
+        } else if (tag(prop_object.value(), "Space_Model_Name").empty()) {
+            status = "prop type has no Space_Model_Name";
+        } else if (point == nullptr) {
+            // FoC falls back to Fire_Bone_A without an attachment bone; the M2 roster's
+            // breakoff hardpoints all have one (fidelity list).
+            status = "hardpoint has no attachment point";
+        } else {
+            const data::EffectiveObject& value = prop_object.value();
+            const auto vector = [&](const std::string_view name) {
+                const std::string text = tag(value, name);
+                return text.empty() ? std::array<double, 3>{} : space::debris_vector(text).value_or(std::array<double, 3>{});
+            };
+            prop.motion.movement = vector("Debris_Movement_Vector");
+            prop.motion.rotation = vector("Debris_Facing_Rotate_Vector");
+            prop.motion.min_lifetime_seconds = space::debris_seconds(tag(value, "Debris_Min_Lifetime_Seconds")).value_or(0);
+            prop.motion.max_lifetime_seconds = space::debris_seconds(tag(value, "Debris_Max_Lifetime_Seconds")).value_or(0);
+            prop.attachment = {to_double(point->position.x), to_double(point->position.y), to_double(point->position.z)};
+            prop.fire = tag(value, "Debris_Attached_Particle");
+            // Death_Explosions may list alternatives; the first is shown, as for units.
+            const std::string explosions = tag(value, "Death_Explosions");
+            prop.explosion = trim(std::string_view(explosions).substr(0, explosions.find(',')));
+        }
+        prepared_rows_.push_back("{\"unit\": " + std::to_string(owner.live_entity) + ", \"hardpoint\": " + std::to_string(hardpoint)
+            + ", \"hardpoint_type\": " + json(id) + ", \"prop\": " + json(prop_type) + ", \"fire\": " + json(prop.fire)
+            + ", \"explosion\": " + json(prop.explosion) + ", \"status\": " + json(status) + "}");
+        if (status != "ready") continue;
+        SpacePopulation::Options::PlacedShip ship;
+        ship.object_id = prop_type;
+        ship.position = owner.position;
+        ship.yaw_degrees = owner.yaw_degrees;
+        ship.breakoff = true;
+        staged.push_back({std::move(prop), std::move(ship)});
+    }
+    return staged;
+}
+
 void DebrisProps::prepare(const units::UnitTables& tables, const tactical::CombatTable& combat,
                           std::vector<SpacePopulation::Options::PlacedShip>& placed_ships, const std::size_t units,
                           const tactical::TswSetup* tsw) {
     std::map<std::string, const units::UnitType*> types;
     for (const units::UnitType& type : tables.units) types.emplace(lower(type.id), &type);
     const std::size_t count = std::min(units, placed_ships.size());
-    for (std::size_t index = 0; index < count; ++index) {
-        const std::string unit_type = placed_ships[index].object_id;
-        const sim::EntityId unit = placed_ships[index].live_entity;
-        const auto type = types.find(lower(unit_type));
-        if (unit == 0 || type == types.end()) continue;
-        const tactical::CombatProfile* profile = combat.find(battle::type_id(type->second->id));
-        for (std::uint32_t hardpoint = 0; hardpoint < type->second->hardpoints.size(); ++hardpoint) {
-            const std::string& id = type->second->hardpoints[hardpoint].id;
-            auto object = catalog_->resolve(id, data::Category::hardpoint);
-            const std::string prop_type = object ? tag(object.value(), "Death_Breakoff_Prop") : std::string{};
-            if (prop_type.empty()) continue;
-            std::string status = "ready";
-            Prop prop{.unit = unit, .hardpoint = hardpoint, .ship = placed_ships.size(), .type = prop_type, .fire = {}, .explosion = {}};
-            auto prop_object = catalog_->resolve(prop_type, data::Category::game_object);
-            const tactical::TargetHardpoint* point = nullptr;
-            if (profile != nullptr) {
-                for (const tactical::TargetHardpoint& entry : profile->hardpoints) {
-                    if (entry.hardpoint == hardpoint) point = &entry;
-                }
-            }
-            if (!prop_object) {
-                status = "prop type not in the catalog";
-            } else if (!has_debris_behaviour(tag(prop_object.value(), "SpaceBehavior"))) {
-                status = "prop type has no DEBRIS SpaceBehavior";
-            } else if (tag(prop_object.value(), "Space_Model_Name").empty()) {
-                status = "prop type has no Space_Model_Name";
-            } else if (point == nullptr) {
-                // FoC falls back to Fire_Bone_A without an attachment bone; the M2 roster's
-                // breakoff hardpoints all have one (fidelity list).
-                status = "hardpoint has no attachment point";
-            } else {
-                const data::EffectiveObject& value = prop_object.value();
-                const auto vector = [&](const std::string_view name) {
-                    const std::string text = tag(value, name);
-                    return text.empty() ? std::array<double, 3>{} : space::debris_vector(text).value_or(std::array<double, 3>{});
-                };
-                prop.motion.movement = vector("Debris_Movement_Vector");
-                prop.motion.rotation = vector("Debris_Facing_Rotate_Vector");
-                prop.motion.min_lifetime_seconds = space::debris_seconds(tag(value, "Debris_Min_Lifetime_Seconds")).value_or(0);
-                prop.motion.max_lifetime_seconds = space::debris_seconds(tag(value, "Debris_Max_Lifetime_Seconds")).value_or(0);
-                prop.attachment = {to_double(point->position.x), to_double(point->position.y), to_double(point->position.z)};
-                prop.fire = tag(value, "Debris_Attached_Particle");
-                // Death_Explosions may list alternatives; the first is shown, as for units.
-                const std::string explosions = tag(value, "Death_Explosions");
-                prop.explosion = trim(std::string_view(explosions).substr(0, explosions.find(',')));
-            }
-            prepared_rows_.push_back("{\"unit\": " + std::to_string(unit) + ", \"hardpoint\": " + std::to_string(hardpoint)
-                + ", \"hardpoint_type\": " + json(id) + ", \"prop\": " + json(prop_type) + ", \"fire\": " + json(prop.fire)
-                + ", \"explosion\": " + json(prop.explosion) + ", \"status\": " + json(status) + "}");
-            if (status != "ready") continue;
-            SpacePopulation::Options::PlacedShip ship;
-            ship.object_id = prop_type;
-            ship.position = placed_ships[index].position;
-            ship.yaw_degrees = placed_ships[index].yaw_degrees;
-            ship.live_entity = first_prop_entity - props_.size();
-            ship.breakoff = true;
-            placed_ships.push_back(std::move(ship));
-            prop_of_.emplace(std::pair{unit, hardpoint}, props_.size());
-            props_.push_back(std::move(prop));
+    const std::size_t composed = placed_ships.size();
+    std::set<std::string> slot_types;
+    for (std::size_t index = 0; index < composed; ++index) {
+        // #10721: after the start's units, the first model slot of each type a later unit can take.
+        const bool slot = index >= count;
+        if (slot && (!placed_ships[index].launch_slot || placed_ships[index].death_clone)) continue;
+        const SpacePopulation::Options::PlacedShip owner = placed_ships[index];
+        const auto type = types.find(lower(owner.object_id));
+        if (owner.live_entity == 0 || type == types.end() || (slot && !slot_types.insert(type->first).second)) continue;
+        for (Staged& staged : stage(*type->second, combat, owner)) {
+            staged.prop.ship = placed_ships.size();
+            staged.ship.live_entity = first_prop_entity - props_.size();
+            prop_ships_.try_emplace(staged.prop.type, placed_ships.size());
+            if (slot) slots_[index].props.push_back(props_.size());
+            else prop_of_.emplace(std::pair{staged.prop.unit, staged.prop.hardpoint}, props_.size());
+            placed_ships.push_back(std::move(staged.ship));
+            props_.push_back(std::move(staged.prop));
         }
     }
     if (tsw != nullptr) prepare_tsw(*tsw, placed_ships);
@@ -242,6 +258,48 @@ void DebrisProps::prepare(const units::UnitTables& tables, const tactical::Comba
     warm_emitters_=backend_->prewarmed_emitters();
     warm_texture_bytes_=backend_->prewarmed_texture_bytes();
     prewarm_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-warm_start).count();
+}
+
+void DebrisProps::bind(const sim::EntityId unit, const std::size_t ship, const units::UnitTables& tables,
+                       const tactical::CombatTable& combat, std::vector<SpacePopulation::Options::PlacedShip>& placed_ships,
+                       BattleScene& population, GodotRenderer& renderer, const vfs::Vfs& filesystem) {
+    if (released_ || ship >= placed_ships.size()) return;
+    const auto [entry, fresh] = slots_.try_emplace(ship);
+    Slot& slot = entry->second;
+    if (fresh) {
+        const SpacePopulation::Options::PlacedShip owner = placed_ships[ship];
+        const std::string name = lower(owner.object_id);
+        const auto type = std::find_if(tables.units.begin(), tables.units.end(),
+            [&](const units::UnitType& row) { return lower(row.id) == name; });
+        if (type != tables.units.end()) {
+            for (Staged& staged : stage(*type, combat, owner)) {
+                const std::size_t at = placed_ships.size();
+                staged.prop.ship = at;
+                staged.ship.live_entity = first_prop_entity - props_.size();
+                if (const auto recipe = prop_ships_.find(staged.prop.type); recipe != prop_ships_.end()) {
+                    // Shares the standing prop's assets: nothing is read or decoded in this frame.
+                    if (population.append_model_proxies(renderer, recipe->second, std::span(&staged.ship, 1)).outcome
+                        != GodotRenderer::ProxyOutcome::reserved) continue;
+                    placed_ships.push_back(std::move(staged.ship));
+                } else {
+                    placed_ships.push_back(std::move(staged.ship));
+                    if (!population.append_live_ships(renderer, filesystem, std::span(placed_ships).subspan(at))
+                        || !population.live_ship_drawn(at)) continue;
+                    prop_ships_.emplace(staged.prop.type, at);
+                }
+                slot.props.push_back(props_.size());
+                props_.push_back(std::move(staged.prop));
+            }
+        }
+    }
+    if (slot.unit == unit) return;
+    for (const std::size_t index : slot.props) {
+        Prop& prop = props_[index];
+        prop_of_.erase({slot.unit, prop.hardpoint});
+        prop.unit = unit;
+        prop_of_[{unit, prop.hardpoint}] = index;
+    }
+    slot.unit = unit;
 }
 
 void DebrisProps::prepare_tsw(const tactical::TswSetup& setup, std::vector<SpacePopulation::Options::PlacedShip>& placed_ships) {

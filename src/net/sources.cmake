@@ -7,6 +7,7 @@ set(EAWR_NET_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/match_chat_hub.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/lockstep_session_input.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/lockstep_session_timing.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/lockstep_session_busy.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/lockstep_session_departure.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/lockstep_session_mesh.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/lockstep_session_reconnect.cpp"

@@ -143,7 +143,7 @@ core::Result<PlanDefinitionData> definition(std::string module, const auth::Valu
 }
 }
 
-CatalogResult load_plan_catalog(const AiSetup& setup, const std::map<std::string, std::string>& modules, const PlanAdmission& admits) {
+CatalogResult load_plan_catalog(const AiSetup& setup, const ScriptModules& modules, const PlanAdmission& admits) {
     auto host = std::make_shared<detail::Host>();
     host->setup = setup;
     host->view = std::make_shared<detail::WorldView>();

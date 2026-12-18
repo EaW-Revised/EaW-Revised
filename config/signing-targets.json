@@ -6,8 +6,10 @@
     "Revised Launcher.exe",
     "eawr_loadcheck.exe",
     "eawr_mods_service.exe",
+    "uninstall.exe",
     "project/bin/libeawr_viewer.*.dll",
     "project/common/eawr_bink_helper.exe",
+    "project/bin/eawr_movie.dll",
     "tools/*.exe",
     "bin/*.exe"
   ],
@@ -22,6 +24,10 @@
     {
       "pattern": "godot/Godot_*.exe",
       "reason": "the patched engine's SHA-256 is the engine pin (tools/engine_pins.json); signing it needs a pin change of its own"
+    },
+    {
+      "pattern": "project/bin/av*-eawr-*.dll",
+      "reason": "unmodified FFmpeg libraries under the LGPL, which a player may replace (third_party/ffmpeg/README.md)"
     }
   ]
 }

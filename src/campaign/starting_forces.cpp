@@ -255,6 +255,7 @@ static core::Result<StartingForcePlacement> place_starting_force_once(const Star
         // lower levels and a different supplied owner. Authored order wins.
         out.starbase = gc::ControlBase{request.owner, static_cast<std::uint32_t>(*type->base_level)};
         out.starbase_type = request.type;
+        out.constructed.push_back({request.type, static_cast<std::uint32_t>(*type->base_level)});
         return core::Result<StartingForcePlacement>::success(std::move(out));
     }
     const bool ground_structure = behaves(*type, "DUMMY_GROUND_STRUCTURE");
@@ -319,6 +320,7 @@ static core::Result<StartingForcePlacement> place_starting_force_once(const Star
     if (!out.next_id || std::any_of(out.originals.begin(), out.originals.end(), [](const auto& row) { return !row.id; }))
         return refuse<StartingForcePlacement>("allocation frontier exhausted");
     out.created = out.next_id != first_free;
+    if (out.primary) out.constructed.push_back({request.type, 0}); // RGC-91: a null creation reports nothing
     std::sort(out.originals.begin(), out.originals.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
     for (auto& actor : out.originals) {
         const auto* current = original(inputs, actor.current_type);
@@ -363,7 +365,8 @@ sim::galactic::GalacticSession::NativeForceBuilder stock_native_force_builder(
         const auto& row = placed.value();
         if (!row.detached_units.empty()) return refuse<gc::GalacticSession::NativeForcePlacement>("native detached placement requires its owning service");
         return Result::success({row.next_id, row.fleets, row.contents, row.landed, row.structures, row.originals,
-            row.starbase, row.ground_base, row.starbase_type, row.special_control, row.primary});
+            row.starbase, row.ground_base, row.starbase_type, row.special_control, row.primary, row.clear_space_structures,
+            row.constructed, false});
     };
 }
 
@@ -400,7 +403,8 @@ static core::Result<gc::GalacticSession::NativeForcePlacement> stock_native_shad
     const auto& row = placed.value();
     if (!row.detached_units.empty()) return refuse<gc::GalacticSession::NativeForcePlacement>("native detached placement requires its owning service");
     return Result::success({row.next_id, row.fleets, row.contents, row.landed, row.structures, row.originals,
-        row.starbase, row.ground_base, row.starbase_type, row.special_control});
+        row.starbase, row.ground_base, row.starbase_type, row.special_control, {}, row.clear_space_structures,
+        row.constructed, false});
 }
 gc::GalacticSession::NativeShadowForceBuilder stock_native_force_shadow_builder(
     std::shared_ptr<const StartingForceInputs> inputs, gc::GalacticSession::NativeProductionRequest request) {
@@ -465,6 +469,7 @@ static core::Result<StartingForcePlacement> place_starting_force_checked(const S
         if (part.ground_base) result.ground_base = part.ground_base;
         if (!part.structures.empty() || part.clear_space_structures) result.special_control = part.special_control;
         result.clear_space_structures |= part.clear_space_structures;
+        result.constructed.insert(result.constructed.end(), part.constructed.begin(), part.constructed.end());
         const auto* source = original(inputs, current.type);
         // WGEP-84 / ET-T053: Create_Additional_Object is an engine tag with
         // no stock XML use; direct creation retains the supplied owner.

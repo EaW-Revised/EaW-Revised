@@ -1,6 +1,7 @@
 // #5891: bounded script coverage, deliberately independent of goal desirability.
 #include "../../src/script/foc/tactical_ai_internal.hpp"
 #include "../../src/script/foc/tactical_ai_world.hpp"
+#include "../../src/script/pglua_prototype.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/skirmish/ai.hpp"
 #include "eawr/units/unit_tables.hpp"
@@ -14,6 +15,7 @@
 #include <map>
 #include <regex>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -72,7 +74,15 @@ namespace {
 struct Counter final : auth::MissingCallSink {
     std::map<std::string, std::size_t> calls;
     std::set<std::string> script_names;
+    // A compiled script has no text to search: the instructions that set a global name it.
+    void scan(const eawr::script::pglua::Prototype& chunk) {
+        for (const auto word : chunk.code)
+            if (const auto index = (word >> 6U) & 0x3ffffU; (word & 0x3fU) == 7U)   // set a global
+                script_names.insert(chunk.constants.at(index).string.bytes);
+        for (const auto& nested : chunk.nested) scan(nested);
+    }
     void scan(const std::string& source) {
+        if (source.starts_with('\x1b')) return scan(take(eawr::script::pglua::decode(std::as_bytes(std::span(source)), "audit")));
         static const std::regex names(R"(\b(?:function\s+([A-Za-z_][A-Za-z_0-9]*)|([A-Za-z_][A-Za-z_0-9]*)\s*=(?!=)))");
         for (std::sregex_iterator it(source.begin(), source.end(), names), end; it != end; ++it)
             script_names.insert((*it)[1].matched ? (*it)[1].str() : (*it)[2].str());
@@ -124,7 +134,7 @@ void counter_contract() {
     run(nullptr, "assert(MissingGlobal == nil); assert(Known.MissingMember == nil)");
 }
 
-Row audit(const std::string& path, const foc::AiSetup& setup, const std::map<std::string, std::string>& modules,
+Row audit(const std::string& path, const foc::AiSetup& setup, const eawr::script::ScriptModules& modules,
     const std::set<std::string>& script_names) {
     Row row; row.path = path;
     Counter counter;
@@ -248,7 +258,7 @@ int run(const std::filesystem::path& report_path) {
     const auto root = eawr::testing::environment("EAWR_EAW_GAME_ROOT");
     if (!root || root->empty()) { std::cout << "SKIPPED: set EAWR_EAW_GAME_ROOT for the stock land plan audit\n"; return 0; }
     std::vector<eawr::vfs::MountSpec> mounts;
-    for (const auto& [id, folder] : {std::pair{"foc", "corruption"}, std::pair{"base", "GameData"}})
+    for (const auto& [id, folder] : {std::pair{"expansion", "corruption"}, std::pair{"base", "GameData"}})
         mounts.push_back(take(eawr::vfs::resolve_manifest_mount(id, std::filesystem::path(*root) / folder / "Data")).mount);
     auto files = take(eawr::vfs::Vfs::mount(mounts));
     auto catalog = take(eawr::data::load_catalog(files, eawr::data::Profile::foc));
@@ -269,7 +279,7 @@ int run(const std::filesystem::path& report_path) {
     std::sort(paths.begin(), paths.end());
     if (paths.empty()) throw std::runtime_error("stock land plan inventory is empty");
     Counter inventory;
-    for (const auto& [name, source] : modules) { (void)name; inventory.scan(source); }
+    for (const auto& [name, source] : modules) { (void)name; inventory.scan(source.bytes()); }
     std::vector<Row> rows;
     for (const auto& path : paths) rows.push_back(audit(path, setup, modules, inventory.script_names));
     std::map<std::string, std::size_t> counts;

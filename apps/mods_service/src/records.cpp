@@ -152,7 +152,7 @@ fs::path snapshot_path(const fs::path& root, std::size_t sequence) {
     return folder / ("running-" + std::to_string(process_id()) + '-' + std::to_string(sequence) + ".json");
 }
 #ifdef _WIN32
-void launch(Helper& helper, const fs::path& executable, const fs::path& game, std::string_view key) {
+void launch(Helper& helper, const fs::path& executable, const fs::path& game, std::string_view key, const std::vector<fs::path>& files) {
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     Handle child_out, child_in, sink, thread;
     if (!CreatePipe(&helper.read.value, &child_out.value, &security, 0)
@@ -178,6 +178,7 @@ void launch(Helper& helper, const fs::path& executable, const fs::path& game, st
     startup.lpAttributeList = attributes;
     PROCESS_INFORMATION child{};
     auto command = quote(executable) + L" --records " + quote(helper.snapshot) + L" " + quote(game) + L" " + quote(mods::steam::path_from_utf8(key));
+    for (const auto& argument : files) command += L" " + quote(argument);
     if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
         nullptr, nullptr, &startup.StartupInfo, &child)) throw std::runtime_error("cannot start records helper");
     helper.process.value = child.hProcess; thread.value = child.hThread;
@@ -208,8 +209,10 @@ std::string read(Helper& helper) {
     }
 }
 #else
-void launch(Helper& helper, const fs::path& executable, const fs::path& game, std::string_view key) {
-    helper.child = posix_child::spawn(executable.string(), {"--records", helper.snapshot.string(), game.string(), std::string(key)}, true);
+void launch(Helper& helper, const fs::path& executable, const fs::path& game, std::string_view key, const std::vector<fs::path>& files) {
+    std::vector<std::string> arguments{"--records", helper.snapshot.string(), game.string(), std::string(key)};
+    for (const auto& argument : files) arguments.push_back(argument.string());
+    helper.child = posix_child::spawn(executable.string(), arguments, true);
 }
 void write(Helper& helper, std::string text) {
     text += '\n';
@@ -242,7 +245,7 @@ struct Records::State {
     std::map<std::string, std::unique_ptr<Helper>> helpers;
     std::set<std::string> invalidated;
     // Chain fingerprint reuse window (protocol 1.13): per profile id, the key computed at `at` for these layers.
-    struct Reuse { std::string key; std::chrono::steady_clock::time_point at; std::vector<mods::ProfileLayer> layers; };
+    struct Reuse { std::string key; std::chrono::steady_clock::time_point at; std::vector<mods::ProfileLayer> layers; std::string game_data; };
     std::map<std::string, Reuse> reuse;
     // Bumped by every invalidation; a walk that started before a bump must not publish its key.
     std::uint64_t reuse_generation{};
@@ -282,9 +285,10 @@ std::optional<Reply> Records::start(std::uint64_t id, std::string method, const 
     if (state_->worker.joinable()) state_->worker.join();
     const auto game = service_.model.game_root, user = service_.model.user_data;
     const auto build = service_.info().engine_build;
+    const auto files = game_file_arguments(service_.model, *profile);
     const auto helper_exe = executable.empty() ? helper_path() : executable;
     { std::lock_guard lock(state_->mutex); state_->cancelled = false; state_->running = true; state_->request = id; state_->profile = profile->id; }
-    state_->worker = std::thread([this, id, method = std::move(method), params, profile = std::move(*profile), game, user, build, helper_exe] {
+    state_->worker = std::thread([this, id, method = std::move(method), params, profile = std::move(*profile), game, user, build, files, helper_exe] {
         std::string response, identity;
         try {
             // Reuse a fingerprint taken within kFingerprintReuse for the same profile layers unless the client
@@ -295,7 +299,7 @@ std::optional<Reply> Records::start(std::uint64_t id, std::string method, const 
                 std::lock_guard lock(state_->mutex);
                 const auto found_reuse = state_->reuse.find(profile.id);
                 if (found_reuse != state_->reuse.end() && now() - found_reuse->second.at < kFingerprintReuse
-                    && found_reuse->second.layers == profile.layers && state_->helpers.contains(profile.id + ':' + found_reuse->second.key))
+                    && found_reuse->second.layers == profile.layers && found_reuse->second.game_data == profile.launch.game_data && state_->helpers.contains(profile.id + ':' + found_reuse->second.key))
                     key = found_reuse->second.key;
             }
             const bool reused = !key.empty();
@@ -303,7 +307,7 @@ std::optional<Reply> Records::start(std::uint64_t id, std::string method, const 
                 const auto taken = now();
                 std::uint64_t generation; { std::lock_guard lock(state_->mutex); generation = state_->reuse_generation; }
                 key = mods::loadcheck_chain_fingerprint(profile, game, build);
-                if (!key.empty()) { std::lock_guard lock(state_->mutex); if (state_->reuse_generation == generation) state_->reuse[profile.id] = {key, taken, profile.layers}; }
+                if (!key.empty()) { std::lock_guard lock(state_->mutex); if (state_->reuse_generation == generation) state_->reuse[profile.id] = {key, taken, profile.layers, profile.launch.game_data}; }
             }
             if (key.empty()) throw std::runtime_error("chain fingerprint unavailable");
             identity = profile.id + ':' + key;
@@ -318,7 +322,7 @@ std::optional<Reply> Records::start(std::uint64_t id, std::string method, const 
                 // Hold the mutex until the new owned job is visible to Cancel.
                 { std::lock_guard lock(state_->mutex);
                     if (state_->cancelled) throw std::runtime_error("records cancelled");
-                    launch(*helper, helper_exe, game, key); state_->active_job = job_of(*helper);
+                    launch(*helper, helper_exe, game, key, files); state_->active_job = job_of(*helper);
                 }
                 found = state_->helpers.emplace(identity, std::move(helper)).first;
             } else {
@@ -381,6 +385,7 @@ Reply Records::cancel(const J& params) {
     return Reply::ok(active ? "{\"cancelled\":true}" : "{\"cancelled\":false}");
 }
 Reply method_records_index(Service&, const J&) { return Reply::fail(kInternalError, "records dispatch unavailable"); }
+Reply method_gamedata_report(Service&, const J&) { return Reply::fail(kInternalError, "records dispatch unavailable"); }
 Reply method_records_get(Service&, const J&) { return Reply::fail(kInternalError, "records dispatch unavailable"); }
 Reply method_records_cancel(Service& s, const J& params) { return s.records().cancel(params); }
 }

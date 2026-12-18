@@ -66,7 +66,7 @@ constexpr std::string_view weight_module = "Contrast_Weight = 3\n";
 
 struct Outcome {
     eawr::core::Result<void> loaded = eawr::core::Result<void>::success();
-    std::map<std::string, std::string> modules;
+    eawr::script::ScriptModules modules;
     std::size_t rows{};
     bool weight_is_three{};
 };

@@ -24,6 +24,7 @@ LockstepSession::LockstepSession(SessionAdapter& adapter, MessageTransport& tran
             ? at->second : at->second + 1;
     }
     last_sent_batch_.resize(seats_.size());
+    busy_heard_.resize(seats_.size());
     input_receipts_.resize(seats_.size());
     if (options_.mesh)
         mesh_ = std::make_unique<MeshIncident>(transport, static_cast<MeshSeats>((1U << seats_.size()) - 1U), *options_.mesh);
@@ -216,8 +217,8 @@ core::Result<PumpResult> LockstepSession::pump(const std::uint64_t now_ms) {
             else {
                 if (!monitor_wait_ || monitor_wait_->tick != tick) monitor_wait_ = WaitingFor{tick, {}, now_ms};
                 monitor_wait_->peers = std::move(needed);
-                if (now_ms - monitor_wait_->since_ms >= options_.completeness_timeout_ms)
-                    return fail(connection_loss(monitor_wait_->peers.front(), "Final hash voter timed out"));
+                if (now_ms - wait_start(monitor_wait_->since_ms, monitor_wait_->peers) >= options_.completeness_timeout_ms)
+                    return fail(connection_loss(quietest(monitor_wait_->peers), "Final hash voter timed out"));
             }
         } else monitor_wait_.reset();
         return core::Result<PumpResult>::success({});
@@ -247,13 +248,14 @@ core::Result<PumpResult> LockstepSession::pump(const std::uint64_t now_ms) {
         else {
             if (!monitor_wait_ || monitor_wait_->tick != tick) monitor_wait_ = WaitingFor{tick, {}, now_ms};
             monitor_wait_->peers = std::move(needed);
-            if (now_ms - monitor_wait_->since_ms >= options_.completeness_timeout_ms && mesh_ && mesh_->running())
+            const auto expired = now_ms - wait_start(monitor_wait_->since_ms, monitor_wait_->peers) >= options_.completeness_timeout_ms;
+            if (expired && mesh_ && mesh_->running())
                 monitor_wait_->since_ms = now_ms; // a pair-loss incident has its own deadlines
-            else if (now_ms - monitor_wait_->since_ms >= options_.completeness_timeout_ms) {
-                return fail(connection_loss(monitor_wait_->peers.front(), "Required hash voter timed out"));
-            }
+            else if (expired) return fail(connection_loss(quietest(monitor_wait_->peers), "Required hash voter timed out"));
         }
     } else monitor_wait_.reset();
+    // Before the vote clock is read: a leave is settled by the departure rules, never ended by an expired delay vote.
+    drop_orphaned_timing(receive_drained);
     if (auto timing = advance_timing(); !timing) return fail(timing.error());
     if (auto serviced = service_departures(receive_drained); !serviced) return fail(serviced.error());
     if (agreement_ || (held_ && tick >= held_->cutoff)) return core::Result<PumpResult>::success({});
@@ -300,11 +302,11 @@ core::Result<PumpResult> LockstepSession::pump(const std::uint64_t now_ms) {
         }
         if (!waiting_ || waiting_->tick != tick) waiting_ = WaitingFor{tick, {}, now_ms};
         waiting_->peers = std::move(missing);
-        if ((!monitor_ || monitor_->may_step()) && now_ms - waiting_->since_ms >= options_.completeness_timeout_ms && mesh_ && mesh_->running())
+        const auto expired = (!monitor_ || monitor_->may_step())
+            && now_ms - wait_start(waiting_->since_ms, waiting_->peers) >= options_.completeness_timeout_ms;
+        if (expired && mesh_ && mesh_->running())
             waiting_->since_ms = now_ms; // a pair-loss incident has its own deadlines
-        else if ((!monitor_ || monitor_->may_step()) && now_ms - waiting_->since_ms >= options_.completeness_timeout_ms) {
-            return fail(connection_loss(waiting_->peers.front(), "Required input batch timed out"));
-        }
+        else if (expired) return fail(connection_loss(quietest(waiting_->peers), "Required input batch timed out"));
         return core::Result<PumpResult>::success({});
     }
     waiting_.reset();
@@ -340,9 +342,13 @@ core::Result<PumpResult> LockstepSession::pump(const std::uint64_t now_ms) {
             }
             result.departure_events.push_back({input.key, reason});
         }
-    auto installed = adapter_->install(canonical);
-    if (!installed) return fail(installed.error());
-    auto stepped = adapter_->step();
+    auto stepped = [&]() -> core::Result<CompletedTick> {
+        // The step is the one long span in which this thread touches no transport: the notifier holds it until here ends.
+        const auto notices = busy_span(tick);
+        if (auto installed = adapter_->install(canonical); !installed)
+            return core::Result<CompletedTick>::failure(installed.error());
+        return adapter_->step();
+    }();
     if (!stepped) return fail(stepped.error());
     if (stepped.value().completed_tick != tick + 1 || adapter_->completed_tick() != tick + 1)
         return fail(diagnostic(session_errors::simulation, "adapter did not advance exactly one tick"));

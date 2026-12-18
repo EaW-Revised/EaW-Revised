@@ -7,6 +7,7 @@
 
 #include "eawr/core/result.hpp"
 #include "eawr/script/authoritative/scheduler.hpp"
+#include "eawr/script/script_text.hpp"
 #include "eawr/sim/galactic/ai_funding.hpp"
 #include "eawr/sim/galactic/snapshot.hpp"
 #include "eawr/vfs/vfs_fwd.hpp"
@@ -54,7 +55,7 @@ public:
     void use_budgets(std::shared_ptr<const BudgetReader>, std::vector<sim::galactic::PlayerId>) const;
     // GOL-22: the mounted script corpus and type table the Script_<Module>.Evaluate lookups run; without them they stay
     // unavailable.
-    void use_evaluators(const script::foc::AiContent&, std::map<std::string, std::string> modules) const;
+    void use_evaluators(const script::foc::AiContent&, script::ScriptModules modules) const;
     // GOL-22: the campaign's GlobalValue registry as the world thread may read it.
     struct GlobalReader {
         virtual ~GlobalReader() = default;
@@ -81,7 +82,7 @@ private:
     // outlives a call.
     std::unique_ptr<const script::foc::ai::GalacticPerceptionSetup> setup_;
     mutable std::shared_ptr<script::foc::detail::Host> host_;
-    mutable std::map<std::string, std::string> modules_;
+    mutable script::ScriptModules modules_;
     mutable std::shared_ptr<script::foc::tactical_ai_detail::ScriptEvaluators> evaluators_;
     mutable std::shared_ptr<const GlobalReader> globals_;
     // Recursive: an evaluator asks perceptions back on the same thread.

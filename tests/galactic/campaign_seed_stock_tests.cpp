@@ -2,8 +2,9 @@
 // keeps its seed through every load route (the same campaign, another run of it, the menu's fresh preparation) and
 // continues exactly like the run that never loaded. A seed-0 save (every single-player campaign started before the draw)
 // does the same. Every route is taken twice: strict (the exact saved state) and as the viewer loads (player_load, whose
-// post-load fixup changes the session hash, never the seed, fleets, credits or planets). The recording keeps the seed and, without the native AI, replays from tick zero to the saved hash. With
-// the native AI the full replay (a development oracle, never a load route) is reported and must not depend on the seed.
+// post-load fixup changes the session hash, never the seed, fleets, credits or planets). The recording keeps the seed and
+// replays from tick zero to the saved hash, without and with the native AI (#10250; a development oracle, never a load
+// route), at 1, 2, 4 and 8 workers.
 #include "../support/env.hpp"
 #include "../support/result.hpp"
 #include "../../apps/viewer/src/galactic/campaign_seed.hpp"
@@ -187,16 +188,16 @@ void player_load_and_continue(platform::LiveGameSession& owner, const Uninterrup
 }
 
 // The save's recording carries the seed; replaying it from tick zero: "equal", "differs" or why it stopped.
-std::string full_replay(const std::string& directory, const Uninterrupted& source) {
+std::string full_replay(const std::string& directory, const Uninterrupted& source, const std::size_t workers) {
     const auto bytes = take(platform::save_detail::read(directory, source.name));
-    const platform::ThreadWorkerAdapter pool(2);
+    const platform::ThreadWorkerAdapter pool(workers);
     const auto replayed = ck::replay_game_checkpoint_for_testing(bytes, ck::game_identities(source.live->record().setup),
         source.services->restore, pool);
     std::string outcome;
     if (!replayed) outcome = replayed.error().message;
     else if (replayed.value().session.galaxy().setup().seed != source.seed) outcome = "replayed another seed";
     else outcome = replayed.value().session.state_sha256() == source.saved_hash ? "equal" : "differs";
-    std::cout << "REPLAY " << source.name << " seed=" << source.seed << ": " << outcome << std::endl;
+    std::cout << "REPLAY " << source.name << " seed=" << source.seed << " workers=" << workers << ": " << outcome << std::endl;
     return outcome;
 }
 
@@ -245,14 +246,15 @@ int main() {
         expect(drawn.saved_hash != old.saved_hash, "campaigns with different seeds are different games");
         check(installed, directory, drawn, second);
         check(installed, directory, old, second);
-        const auto drawn_replay = full_replay(directory, drawn);
-        const auto old_replay = full_replay(directory, old);
-        expect(drawn_replay == old_replay, "the native campaign's full replay does not depend on the seed");
+        for (const std::size_t workers : {1U, 2U, 4U, 8U})
+            for (const auto* source : {&drawn, &old})
+                expect(full_replay(directory, *source, workers) == "equal", source->name
+                    + ": the native campaign's full replay reaches the saved hash at " + std::to_string(workers) + " workers");
         drawn.live->stop();
         old.live->stop();
         for (const auto& [name, seed] : {std::pair<std::string, std::uint64_t>{"drawn-seed-no-ai", first}, {"seed-zero-no-ai", 0}}) {
             const auto plain = run(installed, directory, name, seed, false);
-            expect(full_replay(directory, plain) == "equal", name + ": the recording replays to the saved hash with its seed");
+            expect(full_replay(directory, plain, 2) == "equal", name + ": the recording replays to the saved hash with its seed");
             plain.live->stop();
         }
         if (failures) { std::cerr << failures << " failures\n"; return 1; }

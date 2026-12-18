@@ -37,6 +37,7 @@ selfcheck() {
   echo "== signing host self-check"
   command -v java >/dev/null && java -version 2>&1 | head -1 || { echo "MISSING java"; ok=1; }
   command -v osslsigncode >/dev/null && echo "osslsigncode: present" || { echo "MISSING osslsigncode"; ok=1; }
+  command -v makensis >/dev/null && echo "makensis: present" || { echo "MISSING makensis (package nsis), needed for the Windows installer"; ok=1; }
   local jar="$TOOLS_DIR/jsign-$(config_value jsign.version).jar"
   if [ -f "$jar" ] && [ "$(sha256sum "$jar" | cut -d' ' -f1)" = "$(config_value jsign.sha256)" ]; then echo "jsign: pinned jar ok"; else echo "jsign: jar missing or not the pinned one"; ok=1; fi
   local guard="$TOOLS_DIR/job-guard.sh"
@@ -68,7 +69,7 @@ echo "== packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends openjdk-17-jre-headless python3 git curl ca-certificates \
-  osslsigncode openssh-server nftables unattended-upgrades
+  osslsigncode nsis openssh-server nftables unattended-upgrades
 
 echo "== users and directories"
 id "$SIGN_USER" >/dev/null 2>&1 || useradd --system --create-home --shell /bin/bash --user-group "$SIGN_USER"

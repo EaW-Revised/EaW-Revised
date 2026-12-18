@@ -1031,6 +1031,11 @@ std::optional<tactical::TacticalFrame> EnvironmentView::hand_back_frame() {
     return bridge_->controller().tactical_frame();
 }
 
+std::optional<std::array<float, 3>> EnvironmentView::camera_pivot() const {
+    if (!bridge_ || !bridge_->active()) return std::nullopt;
+    return bridge_->controller().pivot();
+}
+
 std::optional<presentation::camera::SourceTargetBounds> EnvironmentView::camera_bounds() const {
     if (!bridge_ || !bridge_->active()) return std::nullopt;
     return bridge_->controller().source_bounds();
@@ -1185,6 +1190,8 @@ std::optional<int> EnvironmentView::process(const double delta) {
             // The map overview fits the larger half extent of the camera's target bounds, the
             // project's stand-in for the retail map box.
             const float half_extent = 0.5F * std::max(bounds.max_x - bounds.min_x, bounds.max_z - bounds.min_z);
+            // The overview is framed about the camera's pivot.
+            if (overview_->level() != tactical::OverviewLevel::off) frame.target = bridge_->controller().pivot();
             auto shown = overview_->frame(frame, bridge_->controller().yaw_degrees(), half_extent);
             if (!shown) {
                 static_cast<void>(fail("tactical overview: " + core::format_diagnostic(shown.error())));
@@ -1516,6 +1523,10 @@ bool SpaceEnvironment::set_live_finalize_camera(std::function<bool()> hook) {
     if (!state_->view) return false;
     state_->view->set_finalize_camera(std::move(hook));
     return true;
+}
+
+std::optional<std::array<float, 3>> SpaceEnvironment::live_camera_pivot() const {
+    return state_->view ? state_->view->camera_pivot() : std::nullopt;
 }
 
 std::optional<presentation::camera::SourceTargetBounds> SpaceEnvironment::live_camera_bounds() const {

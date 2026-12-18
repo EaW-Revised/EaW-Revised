@@ -185,7 +185,7 @@ void Service::handle_line(std::string_view line, std::vector<std::string>& out) 
                 const auto immediate = loadcheck_->start(*id, *params);
                 if (!immediate) return;
                 reply = *immediate;
-            } else if (*method == "records.index" || *method == "records.get") {
+            } else if (*method == "records.index" || *method == "records.get" || *method == "gamedata.report") {
                 const auto immediate = records_->start(*id, *method, *params);
                 if (!immediate) return;
                 reply = *immediate;

@@ -725,7 +725,12 @@ core::Result<void> validate_production(const GalacticSetup& setup) {
                 || type.required_space_level < std::numeric_limits<std::int32_t>::min() || type.required_space_level > std::numeric_limits<std::int32_t>::max()
                 || type.base_level < std::numeric_limits<std::int32_t>::min() || type.base_level > std::numeric_limits<std::int32_t>::max()
                 || (type.kind == ProductionKind::starbase && type.domain != ProductionDomain::space))
-                return invalid("invalid offer price/time/type inputs");
+                return invalid("invalid offer price/time/type inputs (type " + std::to_string(type.type) + ", domain "
+                    + std::to_string(static_cast<unsigned>(type.domain)) + ", kind " + std::to_string(static_cast<unsigned>(type.kind))
+                    + ", price raw " + std::to_string(type.price.raw()) + ", population raw " + std::to_string(type.population.raw())
+                    + ", tech " + std::to_string(type.tech) + ", target tech " + std::to_string(type.target_tech)
+                    + ", levels " + std::to_string(type.required_ground_level) + "/" + std::to_string(type.required_space_level)
+                    + "/" + std::to_string(type.base_level) + ")");
             for (const auto& group : type.required_structures) if (group.empty() || std::any_of(group.begin(), group.end(), [](auto id) { return id == 0; })) return invalid("empty prerequisite group");
             if (std::any_of(type.required_orbiting_units.begin(), type.required_orbiting_units.end(), [](auto id) { return id == 0; })) return invalid("invalid orbit prerequisite identity");
             // WGEP-18/27/41: atomic orbital results require leaf traits;
@@ -2110,9 +2115,10 @@ core::Result<void> GalacticSession::Impl::service_production(const PartitionExec
                 }
                 invalidate_income_inputs(); // an economic object may have entered the live roster
                 if (construct_story_handler && type->kind != ProductionKind::technology) { // WGEP-41: base and ordinary results notify
-                    story.push_back({ConstructStoryNotice::Kind::built, finished.builder, planet.planet, type->type, finished.build_id, domain == 1, 0});
+                    const auto owner = registry.get<session_detail::PlanetData>(planets.at(planet.planet)).owner;
+                    story.push_back({ConstructStoryNotice::Kind::built, owner, planet.planet, type->type, finished.build_id, domain == 1, 0});
                     if (type->kind == ProductionKind::starbase)
-                        story.push_back({ConstructStoryNotice::Kind::base_level, finished.builder, planet.planet, type->type, finished.build_id, true, type->base_level});
+                        story.push_back({ConstructStoryNotice::Kind::base_level, owner, planet.planet, type->type, finished.build_id, true, type->base_level});
                 }
                 if (native_production_outcome_handler)
                     native_production_outcome_handler({finished.builder, finished.build_id, completed_object, true});

@@ -815,6 +815,12 @@ template <> struct Fields<::eawr::sim::galactic::story::AiFlag> {
     }
 };
 
+template <> struct Fields<::eawr::sim::galactic::story::AbilityTypeLock> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.player, v.type, v.ability, v.locked);
+    }
+};
+
 template <> struct Fields<::eawr::sim::galactic::story::EventCounter> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.subplot, v.event, v.values);
@@ -839,10 +845,16 @@ template <> struct Fields<::eawr::sim::galactic::story::SubPlotState> {
     }
 };
 
+template <> struct Fields<::eawr::sim::galactic::story::BattlePlot> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.owner, v.file);
+    }
+};
+
 template <> struct Fields<::eawr::sim::galactic::story::State> {
     template <class A, class T> static void apply(A& a, T& v) {
         // Campaign owner format 8: the Lua edits, TRIGGER_AI flags, event counters and speech queue are ordinary fields.
-        a(v.started, v.now, v.sequence, v.subplots, v.flags, v.edits, v.ai_flags, v.counters, v.speech);
+        a(v.started, v.now, v.sequence, v.subplots, v.flags, v.edits, v.ai_flags, v.counters, v.speech, v.ability_locks, v.battle_plots);
     }
 };
 

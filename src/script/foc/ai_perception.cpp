@@ -1008,8 +1008,20 @@ struct TacticalWorld::Evaluator final : LookupResolver {
 
     // PE-07: the normaliser of a normalised force is evaluated without the token's parameters: the whole force of every
     // category, unattenuated (the game's for `Force`, the player's for the `NBTD` forms).
+    // PG-06 over the grid, then the asking script's staged creations (Context::created) at full health.
+    [[nodiscard]] Real total_force(std::uint64_t category, tactical::PlayerId player, bool friendly, Real attenuator) {
+        Real total = engine.grid_.total_force(host(), view(), category, player, friendly, attenuator);
+        for (const auto& unit : context.created) {
+            const AiType* type = company_type(host(), unit);
+            if (type == nullptr || !type->unit_ai || (type->category_bits & category) == 0) continue;
+            if (player != 0 && (host().neutral(player) || host().allied(player, unit.owner) != friendly)) continue;
+            total = single(total + single(power_metric(type)));
+        }
+        return total;
+    }
+
     [[nodiscard]] Real whole_force(tactical::PlayerId player, bool friendly) {
-        return engine.grid_.total_force(host(), view(), all_categories, player, friendly, Real{});
+        return total_force(all_categories, player, friendly, Real{});
     }
 
     // PE-20 Game.*.
@@ -1017,7 +1029,7 @@ struct TacticalWorld::Evaluator final : LookupResolver {
         if (token == "AGE") return mode_age();
         if (token == "ISCAMPAIGNGAME") return real(host().setup.perception.campaign_game ? 1 : 0);
         if (token == "FORCEUNNORMALIZED") {
-            return engine.grid_.total_force(host(), view(), parameters.category, 0, true, parameters.attenuator);
+            return total_force(parameters.category, 0, true, parameters.attenuator);
         }
         if (token == "FORCEVISIBILITY") {
             return engine.grid_.force_visibility(host(), view(), parameters.category, context.player);
@@ -1034,7 +1046,7 @@ struct TacticalWorld::Evaluator final : LookupResolver {
     // PE-21 player tokens.
     std::optional<Real> player(tactical::PlayerId id, const std::string& token, const Parameters& parameters) {
         const auto force = [&](bool friendly) {
-            return engine.grid_.total_force(host(), view(), parameters.category, id, friendly, parameters.attenuator);
+            return total_force(parameters.category, id, friendly, parameters.attenuator);
         };
         if (token == "FRIENDLYFORCEUNNORMALIZED" || token == "FORCEUNNORMALIZED") return force(true);
         if (token == "ENEMYFORCEUNNORMALIZED") return force(false);
@@ -1387,7 +1399,8 @@ std::optional<Real> Engine::run_equation(const Equation& equation, const Context
 
 std::string Engine::target_name(const Target* target) const { return target == nullptr ? std::string() : target->name; }
 
-std::optional<Real> Engine::evaluate(std::string_view equation, tactical::PlayerId player, const Target* target) const {
+std::optional<Real> Engine::evaluate(std::string_view equation, tactical::PlayerId player, const Target* target,
+    const std::span<const ViewUnit> created) const {
     const Equation* found = data_.equations.find(equation);
     if (found == nullptr) return std::nullopt;
     const PlayerAi* ai = player_ai(player);
@@ -1398,6 +1411,7 @@ std::optional<Real> Engine::evaluate(std::string_view equation, tactical::Player
         context.player = player;
         context.target = target;
     }
+    context.created = created;
     return run_equation(*found, context);
 }
 

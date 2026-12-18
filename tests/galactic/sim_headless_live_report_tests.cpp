@@ -10,10 +10,12 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 using galactic_test::expect;
 using sim_headless::cli::InstalledCampaignReport;
+using sim_headless::cli::LiveScriptFaults;
 using eawr::platform::LiveGameSession;
 
 void live_failure_report(const std::filesystem::path& report_path) {
@@ -121,6 +123,36 @@ void victory_report(const std::filesystem::path& report_path) {
         && json.find("\"waits\":0,\"mature\":true") != std::string::npos,
         "JSON retains the rule, escaped faction and delay/wait admission gates");
 }
+// #10120: an object script's fault reaches the report beside the story scripts', counted rather than repeated.
+void object_script_faults(const std::filesystem::path& report_path) {
+    eawr::core::Diagnostic object;
+    object.code = "EAWR-SCRIPT-0201";
+    object.message = "object script: ObjectScript_Fixture (Fixture_Type): boom (6 instances, first object #7 tick 2)";
+    auto later = object;
+    later.message = "object script: ObjectScript_Fixture (Fixture_Type): boom (object #9 tick 40)";
+    eawr::core::Diagnostic story;
+    story.code = "EAWR-SCRIPT-0201";
+    story.message = "story script Plot at tick 3: broken";
+    LiveScriptFaults faults;
+    faults.add(std::vector{object, story});
+    faults.add(std::vector{later});
+    expect(faults.object.size() == 1 && faults.object.begin()->second == 7, "object faults group across steps");
+    expect(faults.story.size() == 1 && faults.story.begin()->first == "EAWR-SCRIPT-0201: story script Plot: broken",
+        "story faults stay their own source");
+    std::ostringstream output;
+    InstalledCampaignReport report(output);
+    report.story_scripts(faults.story);
+    report.object_scripts(faults.object);
+    expect(report.write(report_path.string()), "script fault report writes JSON");
+    std::ifstream input(report_path, std::ios::binary);
+    const std::string json{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    expect(json.find("\"object_script_faults\": [") != std::string::npos
+        && json.find("ObjectScript_Fixture (Fixture_Type): boom (x7)") != std::string::npos,
+        "the object-script fault appears in the live report with its count");
+    expect(output.str().find("1 distinct object script faults") != std::string::npos
+        && output.str().find("1 distinct sub-plot script faults") != std::string::npos,
+        "both sources are reported apart");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -128,5 +160,6 @@ int main(int argc, char** argv) {
     live_failure_report(argv[1]);
     other_stops();
     victory_report(argv[1]);
+    object_script_faults(argv[1]);
     return galactic_test::failures ? 1 : 0;
 }

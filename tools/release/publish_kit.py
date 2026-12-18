@@ -32,16 +32,19 @@ import re
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hidden_console  # noqa: E402
 
 hidden_console.install()
 import kit_manifest  # noqa: E402
 import release_version  # noqa: E402
 import update_manifest  # noqa: E402
+from ffmpeg_package import package as movie_decoder_package  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 REPO_ENV = "EAWR_KIT_REPO"
@@ -142,6 +145,12 @@ def check_kit(zip_path: Path) -> tuple[dict, str]:
     return manifest, digest
 
 
+def has_movie_decoder(zip_path: Path) -> bool:
+    """True when the kit carries the movie decoder's FFmpeg libraries, known by their licence text."""
+    with zipfile.ZipFile(zip_path) as archive:
+        return any(name.endswith("licenses/ffmpeg/COPYING.LGPLv2.1") for name in archive.namelist())
+
+
 def kit_numbers(version: str, tags: set[str]) -> list[int]:
     pattern = re.compile(re.escape(f"{update_manifest.KIT_PREFIX}{version}-kit.") + r"([0-9]+)")
     return [int(m.group(1)) for tag in tags if (m := pattern.fullmatch(tag))]
@@ -193,6 +202,8 @@ def plan(args: argparse.Namespace) -> dict:
 
     notes = args.notes.read_text(encoding="utf-8") if args.notes else ""
     body = notes.strip() or f"Private test kit {version}, built from commit {kit_sha[:12]}."
+    if has_movie_decoder(zip_path):
+        body = movie_decoder_package.with_credit(body)
     built = update_manifest.build(zip_path, version, kit_sha, channel=update_manifest.KIT_CHANNEL, notes=body)
     update_manifest.validate(built, expected_tag=tag, expected_channel=update_manifest.KIT_CHANNEL)
     return {"repo": repo, "zip": zip_path, "zip_sha256": zip_hash, "tag": tag, "version": version, "target": target,

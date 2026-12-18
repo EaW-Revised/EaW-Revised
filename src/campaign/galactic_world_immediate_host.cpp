@@ -39,6 +39,7 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
     // #6819: the stances this batch has written but not published, so the same script step reads them back.
     std::map<std::pair<gc::PlayerId, gc::PlayerId>, bool> stances;
     mutable std::uint64_t scanned{};
+    mutable std::shared_ptr<const GalacticActorIndex> index; // derived from the published world; a clone shares it
     WorldBatch(std::shared_ptr<const Shared> owner, gc::GalacticSession::NativeActionShadow shadow)
         : shared(std::move(owner)), batch(std::move(shadow)) {}
 
@@ -51,6 +52,7 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
     }
     void note_query_work(std::uint64_t records) const noexcept override { scanned += records; }
     std::uint64_t take_query_work() noexcept override { return std::exchange(scanned, 0); }
+    std::shared_ptr<const GalacticActorIndex>& actor_index() const noexcept override { return index; }
     std::unique_ptr<auth::ImmediateEffectState> clone() const override { return std::make_unique<WorldBatch>(*this); }
     // The rows a clone shares and then copies on its first write are those this batch already changed, beside the
     // staged effects, notifications and publication writes it carries.
@@ -85,7 +87,9 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
         // as it was (the shadow is copy-on-write, so the copy costs nothing until the creation writes).
         const auto before_creation = batch;
         auto made = batch.create_force({request.player, request.target, request.type, {}}, [&](const auto& view, auto frontier) {
-            return placement(request, view, frontier);
+            auto placed = placement(request, view, frontier);
+            if (placed) placed.value().announce_construction = true; // RGC-91
+            return placed;
         }, executor);
         if (!made) return Values::failure(made.error());
         // The AI reads these births' facts when the batch publishes; a type it cannot represent would fail that handler after
@@ -97,7 +101,7 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
                 return refused<auth::ValueList>("Spawn_Unit: the AI cannot take this creation: " + probed.error().message);
             }
         }
-        auto payload = ga::economic_replay::magic(request, made.value());
+        auto payload = ga::economic_replay::magic(request, made.value(), true);
         // One journal entry carries at most this many bytes; a creation that returns more objects is refused here, on the
         // batch's private copy, instead of failing after the world began to change at publication.
         if (payload.size() > gc::galactic_replay_max_payload) {
@@ -182,15 +186,23 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
     std::size_t journal_entries() const {
         std::size_t entries = batch.script_journal_entries() + publish_journal;
         if (!batch.has_script_removals()) return entries + batch.script_usage_entries();
+        // Whether an actor was removed is a walk over the batch, so it is asked only of the changes that write.
         for (const auto& change : batch.actor_changes())
-            if (!batch.script_removed(change.actor) && (change.prevent_ai_usage || change.prefer_ground)) ++entries;
+            if ((change.prevent_ai_usage || change.prefer_ground) && !batch.script_removed(change.actor)) ++entries;
         return entries;
+    }
+    // journal_entries() >= room, asked before every action. A removal only takes AI-usage writes off the count, so while
+    // the count with all of them fits, none has to be looked up (IB3: a step that spawns thousands asks this each time).
+    bool journal_full() const {
+        const auto room = shared->world->native_journal_room();
+        if (batch.script_journal_entries() + publish_journal + batch.script_usage_entries() < room) return false;
+        return journal_entries() >= room;
     }
 
     Values apply(std::string_view action, const auth::ValueList& args) override {
         // Every action may add a command-journal entry. A full journal is a refusal of this action (a script error for
         // the caller), checked here so that publication cannot be the place a limit is first met.
-        if (journal_entries() >= shared->world->native_journal_room())
+        if (journal_full())
             return refused<auth::ValueList>("the galactic command journal is full");
         if (action == "galactic.story_prevent_ai_usage") return prevent(args);
         if (action == "galactic.prefer_ground") return prefer_ground(args);
@@ -268,7 +280,7 @@ struct WorldHost final : auth::ImmediateEffectHost {
         if (!batch->batch.has_script_removals() && !batch->batch.has_script_launches()) for (const auto& [kind, payload] : batch->effects)
             if (auto recorded = world.append_native_effect(kind, payload); !recorded) return recorded;
         for (const auto& change : batch->batch.actor_changes()) {
-            if (!batch->batch.script_removed(change.actor) && (change.prevent_ai_usage || change.prefer_ground))
+            if ((change.prevent_ai_usage || change.prefer_ground) && !batch->batch.script_removed(change.actor))
                 if (auto saved = world.set_story_ai_usage(change.actor, change.prevent_ai_usage, change.prefer_ground); !saved) return saved;
         }
         for (const auto& notice : batch->credits)

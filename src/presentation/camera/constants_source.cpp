@@ -103,6 +103,7 @@ constexpr std::array camera_optional{
     Field{"Fov_Max", &Constants::fov_max},
     Field{"Fov_Default", &Constants::fov_default},
     Field{"Fov_Per_Mouse_Unit", &Constants::fov_per_mouse_unit},
+    Field{"Fov_Smooth_Time", &Constants::fov_smooth_time},
     Field{"Location_Follows_Terrain", &Constants::location_follows_terrain},
     Field{"Location_Height_Up_Smooth_Time", &Constants::location_height_up_smooth_time},
     Field{"Location_Height_Down_Smooth_Time", &Constants::location_height_down_smooth_time},
@@ -152,7 +153,7 @@ public:
                               const bool required) {
         pugi::xml_node node;
         if (!tag(parent, source, definition, field.tag, required, node)) return false;
-        if (!node) return true; // The zero-initialized optional value stays inert.
+        if (!node) return true; // An absent optional keeps the value it already has.
         const auto text = whole_text(node);
         if (!text) {
             failure = context(source, definition, field.tag) + " must contain only text";
@@ -221,6 +222,12 @@ core::Result<LoadedConstants> load_constants(const XmlSource tactical_cameras,
         if (!reader.scalar(definition, tactical_cameras, wanted, field, true))
             return Result::failure(diagnostic(std::move(reader.failure)));
     }
+    // CAMIN-FOV-1: the original's values for an absent tag (debug build: its constants start with these before the XML).
+    reader.loaded.constants.fov_default = 30.0F;
+    reader.loaded.constants.fov_min = 10.0F;
+    reader.loaded.constants.fov_max = 30.0F;
+    reader.loaded.constants.fov_per_mouse_unit = 0.1F;
+    reader.loaded.constants.fov_smooth_time = 0.1F;
     for (const Field field : camera_optional) {
         if (!reader.scalar(definition, tactical_cameras, wanted, field, false))
             return Result::failure(diagnostic(std::move(reader.failure)));

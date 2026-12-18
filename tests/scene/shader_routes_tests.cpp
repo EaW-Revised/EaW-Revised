@@ -129,7 +129,7 @@ void route_contracts() {
     for (const char* name : {"MeshLightVisualize.fx", "MeshCollision.fx"})
         expect(route(name) == ShaderRoute::unhandled, std::string(name) + " has no route yet");
     for (const char* name : {"MeshGlow.fx", "MeshBumpLight.fx", "MeshAlphaScroll.fx", "RSkinAlphaGloss.fx",
-                             "MeshBumpReflectColorize.fx", "RSkinBumpReflectColorize.fx", "MeshHeat.fx"})
+                             "MeshBumpReflectColorize.fx", "RSkinBumpReflectColorize.fx", "MeshBumpReflectColorize1.fx", "MeshHeat.fx"})
         expect(route(name) == ShaderRoute::hand_adapter, std::string(name) + " has an adapter");
 }
 

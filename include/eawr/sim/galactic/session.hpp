@@ -404,9 +404,11 @@ public:
     // the owner's own order then invades: the transports join the native invasion queue and stay in their fleet until the
     // next step serves it (WGA-233/236). False when nothing was queued. Not inside a native action phase.
     [[nodiscard]] core::Result<bool> queue_story_invasion(PlayerId player, PlanetId, std::span<const EntityId> transports);
-    // WST-33 / WGEP-41: a completed production entry other than a technology: `built` for the object, and `base_level`
-    // beside it for a starbase (level = its base level). Collected during the production service's ordered commit and
-    // delivered after it, sorted by (planet, build, kind), so the order never depends on the worker count.
+    // WST-33 / WGEP-41 / RGC-91: a completed production entry other than a technology, or an object a script's Spawn_Unit
+    // created: `built` for the object, and `base_level` beside it for a starbase (level = its base level). `owner` is the
+    // planet's owner. Completions are collected during the production service's ordered commit and delivered after it,
+    // sorted by (planet, build, kind); scripted creations are delivered as the ordered commit applies each one (no build
+    // id). Neither order depends on the worker count.
     struct ConstructStoryNotice {
         enum class Kind : std::uint8_t { built, base_level };
         Kind kind{};
@@ -541,6 +543,9 @@ public:
     };
     using CreditNotificationHandler = std::function<core::Result<void>(const CreditNotification&)>;
     void set_credit_notification_handler(CreditNotificationHandler handler);
+    // WGCH-94: a successful hero neutralization tells the scoring script the victim's type and the neutralizer's owner.
+    using NeutralizationHandler = std::function<core::Result<void>(TypeId victim, PlayerId neutralizer, TypeId neutralizer_type)>;
+    void set_neutralization_handler(NeutralizationHandler handler);
     // #6378: a world script's credit write committed through an immediate batch reaches the AI's funding like any other windfall.
     [[nodiscard]] core::Result<void> notify_credit(const CreditNotification&);
     struct TechnologyPriceWrite {
@@ -574,6 +579,10 @@ public:
     // the galaxy has no political-control model, or a native barrier is open (its staged view has no owner change). The
     // caller journals a request that returned true (native effect story_reward); this call is the shared apply and replay path.
     [[nodiscard]] core::Result<bool> set_planet_faction(PlanetId planet, PlayerId new_owner);
+    // The two halves of that change as a script batch journals them: the site and the owner, then the departure of
+    // `previous`'s forces. A replay calls them; false when the galaxy cannot take the change.
+    [[nodiscard]] core::Result<bool> set_planet_site_owner(PlanetId planet, PlayerId new_owner);
+    [[nodiscard]] core::Result<bool> send_planet_forces_away(PlanetId planet, PlayerId previous);
     // WGEP-139 GIVE_BLACK_MARKET: adds one registered item (its 1-based authored ordinal) to the player's independent,
     // deduplicated black-market unlock list. No debit, production, buyer despawn or purchase feedback. Returns false with
     // nothing changed when the galaxy has no corruption economy, the player or item is unknown, or a native barrier is
@@ -641,6 +650,8 @@ public:
     [[nodiscard]] core::Result<void> debug_complete_production(PlayerId);
     [[nodiscard]] core::Result<bool> debug_story_victory(PlayerId, const PartitionExecutor&);
     [[nodiscard]] core::Result<void> finish_native_production_task(EntityId build, bool salvage, math::Fixed positive_multiplier);
+    // RGC-91: one object type a creation reports to the story; base_level is non-zero for a star base.
+    struct NativeConstructedType { TypeId type{}; std::uint32_t base_level{}; };
     struct NativeForcePlacement {
         EntityId next_id{};
         std::vector<Fleet> fleets;
@@ -652,6 +663,9 @@ public:
         TypeId starbase_type{};
         std::vector<math::Fixed> special_control;
         EntityId primary{}; // direct-production result, separate from recursive additional objects
+        bool clear_space_structures{}; // CGS-10: a base below level two removes the planet's space special structures
+        std::vector<NativeConstructedType> constructed{}; // the types this creation made, in creation order
+        bool announce_construction{}; // RGC-91: a script's Spawn_Unit reports `constructed` to the story
     };
     using NativeForceBuilder = std::function<core::Result<NativeForcePlacement>(const GalacticSnapshot&, EntityId)>;
     struct NativeForceView {
@@ -725,7 +739,21 @@ public:
             const NativeProductionRequest&, const NativeShadowForceBuilder&, const PartitionExecutor&);
         [[nodiscard]] std::optional<math::Fixed> credits(PlayerId) const;
         [[nodiscard]] const CensusObject* created_object(EntityId) const;
+        // Every row created_object answers, gathered in one pass: created_object searches the creations one after another,
+        // so a caller that asks about many identities takes them all at once (IB1).
+        [[nodiscard]] std::map<EntityId, const CensusObject*> created_objects() const;
+        // script_removed for a caller that asks about many identities: it walks the same containers, with the batch's rows
+        // gathered once instead of searched for each step (IB1). Valid until the batch is written to.
+        [[nodiscard]] std::function<bool(EntityId)> script_removed_reader() const;
         [[nodiscard]] core::Result<void> stage_script_removal(EntityId);
+        // A world script's planet owner change (WST-42), staged in call order: later creations of this batch see the
+        // cleared planet, and the ordered commit applies it and journals `payload`. The same owner changes nothing.
+        // The old owner's forces leave at this step of the commit, journaled as `departure`. A previous owner with landed
+        // forces uses up one identity there, which is reserved here, so later creations keep the identities they were given.
+        [[nodiscard]] core::Result<void> stage_script_planet_owner(PlanetId, PlayerId, NativeEffectKind,
+            std::vector<std::uint8_t> payload, std::vector<std::uint8_t> departure);
+        // The owner the batch's last staged change gave the planet; empty when it staged none.
+        [[nodiscard]] std::optional<PlayerId> script_planet_owner(PlanetId) const;
         [[nodiscard]] bool script_removed(EntityId) const noexcept;
         [[nodiscard]] bool has_script_removals() const noexcept;
         void stage_script_journal(NativeEffectKind, std::vector<std::uint8_t>);
@@ -792,6 +820,10 @@ public:
     // Back to the campaign's starting relationships, as the original does when the galaxy resumes after a tactical battle. A
     // pair the campaign data gives no relationship keeps the script's change.
     [[nodiscard]] core::Result<void> reset_player_stances();
+    // WGCH-223: a script's galactic Activate_Ability. The unit (a ship, or a transport with its contents) runs its
+    // ground-activated abilities on the planet its fleet orbits, as a drop on that planet does. An owner without a seat,
+    // or a unit that is gone, does nothing.
+    [[nodiscard]] core::Result<void> deploy_script_ability(PlayerId owner, EntityId actor, PlanetId planet);
     // Entries the command journal still takes before its bound: a script batch that needs more is refused up
     // front, as a script error, instead of ending the session when it is published.
     [[nodiscard]] std::size_t native_journal_room() const noexcept;
@@ -822,10 +854,18 @@ public:
     [[nodiscard]] core::Result<bool> readmit_native_invasion_release(const NativeActionShadow::IntentRecord&);
     // The economic journal owner records the returned actual delta, as with add_credits().
     [[nodiscard]] core::Result<math::Fixed> readmit_native_cash(const NativeActionShadow::IntentRecord&);
+    // After a refused readmission: the AI lane's stage already told its owner what the intent did. The actors-changed owner hears
+    // each identity the stage created and the world does not hold as lost, and what the order named (units, fleets, their
+    // members and contents) as the world holds it, so the retained free store follows the world (WGA-163, WGA-307).
+    [[nodiscard]] core::Result<void> report_refused_native_intent(const NativeActionShadow::IntentRecord&);
+    // Appends the caller's journal row of an admitted creation. It runs while the identity counter still stands at the
+    // creation's own identities: a full replay allocates them when it applies that row, so a row written after a rewound
+    // counter returned above the lane range would leave the replay's counter short at the return.
+    using NativeCreationJournal = std::function<core::Result<void>()>;
     [[nodiscard]] core::Result<NativeForceReceipt> readmit_native_force(const NativeActionShadow::IntentRecord&,
-        const NativeReconciledForceBuilder&, const PartitionExecutor&);
-    [[nodiscard]] core::Result<NativeProductionReceipt> readmit_native_production(
-        const NativeActionShadow::IntentRecord&, const PartitionExecutor&, const NativeProductionPreflight& = {});
+        const NativeReconciledForceBuilder&, const PartitionExecutor&, const NativeCreationJournal& = {});
+    [[nodiscard]] core::Result<NativeProductionReceipt> readmit_native_production(const NativeActionShadow::IntentRecord&,
+        const PartitionExecutor&, const NativeProductionPreflight& = {}, const NativeCreationJournal& = {});
     // Missing provisional objects are retained refusals. The caller journals
     // a finish only when it named an actual canonical queue entry.
     [[nodiscard]] core::Result<bool> readmit_native_finish(const NativeActionShadow::IntentRecord&);

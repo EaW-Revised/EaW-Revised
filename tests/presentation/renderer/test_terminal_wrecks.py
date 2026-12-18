@@ -141,7 +141,7 @@ struct GodotRenderer {
 void prune_effect_clock_assets(std::vector<sim::AssetId>&, const std::vector<int>&) {}
 struct SpacePopulation {
     struct LiveClipPose { std::size_t ship{}; animation::ClipPosition position{}; float blend_from{}; bool alternate{};
-        std::optional<std::size_t> land_type{}, outgoing_land_type{}; animation::ClipPosition outgoing_position{}; float land_blend{}; };
+        std::optional<std::size_t> land_type{}, outgoing_land_type{}; animation::ClipPosition outgoing_position{}; float land_blend{}; bool effects{}; };
     struct GatedInstance {
         sim::RenderInstance instance; std::optional<std::size_t> live;
         std::optional<std::array<std::uint8_t,3>> colour;
@@ -178,6 +178,7 @@ struct SpacePopulation {
     std::vector<std::optional<std::size_t>> live_clips_, live_alternate_clips_;
     std::vector<std::shared_ptr<const animation::Player>> clips_;
     std::vector<std::vector<animation::BonePose>> contact_bones_;
+    std::vector<std::uint8_t> clip_effects_;
     std::map<sim::EntityId,std::size_t> contact_live_ships_;
     std::vector<GatedInstance> pieces_;
     std::vector<LiveClipInstance> live_clip_instances_;

@@ -21,7 +21,9 @@ import hidden_console
 hidden_console.install()
 sys.path.insert(0, str(ROOT / 'tools/release'))
 sys.path.insert(0, str(ROOT / 'tools/offload'))
+sys.path.insert(0, str(ROOT / 'tools'))
 import build_hosts
+from ffmpeg_package import package as movie_decoder_package
 import host_package
 import kit_engine
 import kit_manifest
@@ -279,13 +281,30 @@ def layer_zip(layer, reviewed_manifest, target, date_time, repo_files=None):
         state = finish_kit.check_layer(staged, reviewed_manifest, {'inputs': {'revised_layer': {'manifest_sha256': ''}}}, False)
         if state['problems']:
             raise ValueError('layer: ' + '; '.join(state['problems']))
-        with zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED) as archive:
-            for path in sorted(p for p in staged.rglob('*') if p.is_file()):
-                info = zipfile.ZipInfo(path.relative_to(staged).as_posix(), date_time=date_time)
-                info.compress_type = zipfile.ZIP_DEFLATED
-                info.external_attr = 0o644 << 16
-                archive.writestr(info, path.read_bytes())
+        return zip_folder(staged, target, date_time)
+
+
+def commit_stamp(commit):
+    """A commit's time as a zip entry time (even seconds, never before 1980)."""
+    when = time.gmtime(max(int(git('show', '-s', '--format=%ct', commit)), 315532800))
+    return (when.tm_year, when.tm_mon, when.tm_mday, when.tm_hour, when.tm_min, when.tm_sec - when.tm_sec % 2)
+
+
+def zip_folder(folder, target, date_time):
+    """Zip a folder reproducibly: sorted names, one time stamp, plain file modes."""
+    with zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted(p for p in folder.rglob('*') if p.is_file()):
+            info = zipfile.ZipInfo(path.relative_to(folder).as_posix(), date_time=date_time)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            archive.writestr(info, path.read_bytes())
     return target
+
+
+def movie_decoder_zip(folder, target, date_time):
+    """The Windows movie decoder package as the host unpacks it; checked here first, so a wrong folder queues nothing."""
+    movie_decoder_package.verify(folder, 'windows-x64')
+    return zip_folder(folder, target, date_time)
 
 
 def extract_cross_assets(bundle, fetched):
@@ -375,6 +394,8 @@ def main(argv=None):
     parser.add_argument('--pin', type=Path)
     parser.add_argument('--engine-dir', type=Path, required=True)
     parser.add_argument('--launcher-artifact', type=Path, required=True)
+    parser.add_argument('--movie-decoder', type=Path, metavar='FOLDER',
+                        help='the Windows movie decoder package (third_party/ffmpeg/README.md) for the player')
     parser.add_argument('--changes', type=Path, required=True)
     parser.add_argument('--extra', action='append', default=[], metavar='FILE=REPO_PATH')
     parser.add_argument('--host', action='append', help='pool host or any; repeat to restrict candidates')
@@ -482,14 +503,17 @@ def main(argv=None):
                   'allow_missing_revised_layer': True,
                   'local_inputs': {'engine_dir': str(args.engine_dir.resolve()),
                                    'launcher_artifact': str(args.launcher_artifact.resolve())}}
+        if args.movie_decoder:
+            decoder = movie_decoder_zip(args.movie_decoder, args.work / 'movie-decoder.zip', commit_stamp(base))
+            config['local_inputs']['movie_decoder'] = str(decoder.resolve())
+        elif release:
+            print('cut-kit: warning: this release has no movie decoder (--movie-decoder)', file=sys.stderr)
         if release:
             # The reviewed layer goes in as a reproducible archive; the host packages with --public and the symbols kept.
-            when = time.gmtime(max(int(git('show', '-s', '--format=%ct', base)), 315532800))
-            stamp = (when.tm_year, when.tm_mon, when.tm_mday, when.tm_hour, when.tm_min, when.tm_sec - when.tm_sec % 2)
             import finish_kit
             table = finish_kit.repo_layer_table(subprocess_blob(base, 'tools/install_selection_advisor.py', scratch.name))
             archive = layer_zip(args.layer, subprocess_blob(base, 'tools/release/revised-layer-manifest.json', scratch.name),
-                                args.work / 'revised-layer.zip', stamp,
+                                args.work / 'revised-layer.zip', commit_stamp(base),
                                 {name: commit_file(base, f'tools/{template}') for name, template in table.items()})
             config.update(public=True, allow_missing_revised_layer=False)
             if args.notes_file:

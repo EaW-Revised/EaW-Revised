@@ -100,10 +100,6 @@ void clamp_note(core::LoadNoteBuffer* const notes, const std::string& object, co
 }
 
 constexpr std::int64_t max_cone_degrees = 720; // the widest cone the combat table holds
-// RFL-05: a rocket path is extended to its flight distance, about ten units for each authored one, and the cross products
-// of a longer extension leave the Q24 range (the rocket would be dropped at launch).
-constexpr std::int64_t max_rocket_flight_distance = std::int64_t{1} << 16;
-
 } // namespace
 
 namespace detail {
@@ -208,7 +204,7 @@ std::optional<core::Diagnostic> bind_projectile_flight(const Projectile& project
         flight.target_radius = projectile.explode_at_target_radius.value_or(false);
         flight.lifetime = projectile.max_lifetime;
         flight.authored_distance = detail::held_extent(projectile.max_flight_distance.value_or(Fixed{}),
-            rocket ? max_rocket_flight_distance : tactical::max_combat_distance, load_notes,
+            tactical::max_combat_distance, load_notes,
             "projectile '" + projectile.id + "'", "Projectile_Max_Flight_Distance");
         if (rocket) {
             // ML-54: each absent path input takes the object-type default, independently.
@@ -376,6 +372,9 @@ struct ShotProfileBuilder final {
             || same_name(projectile.category, "ROCKET") || same_name(projectile.category, "MPTL_ROCKET")
             || same_name(projectile.category, "LIGHT_SABER") || same_name(projectile.category, "BOMB")
             || same_name(projectile.category, "CLUSTER_BOMB"));
+        // WABS-03, WABS-04: Apply_Effect refuses missiles and grenades only, and reads the type's damage.
+        shot.absorbable = !(same_name(projectile.category, "MISSILE") || same_name(projectile.category, "GRENADE"));
+        shot.absorb_damage = std::max(projectile.damage.value_or(Fixed{}), Fixed{});
         shot.turn_rate = projectile.max_rate_of_turn.value_or(Fixed{}); // WPJ-09/17: direct deflection turns too
         if (auto flight_error = bind_projectile_flight(projectile, shot, notes, dropped))
             return ShotResult::failure(std::move(*flight_error));

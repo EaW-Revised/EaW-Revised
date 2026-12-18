@@ -102,6 +102,7 @@ int wmain(int argc, wchar_t** argv) {
         json += "],\"pid\":" + std::to_string(GetCurrentProcessId()) + ",\"cwd\":" + json_quote(utf8_from_wide(cwd));
         json += ",\"appdata\":" + json_quote(utf8_from_wide(environment(L"APPDATA")));
         json += ",\"path\":" + json_quote(utf8_from_wide(environment(L"PATH")));
+        json += ",\"steam_api\":" + json_quote(utf8_from_wide(environment(L"EAWR_STEAM_API")));
         json += std::string(",\"console_window\":") + (GetConsoleWindow() != nullptr ? "true" : "false") + "}\n";
         std::ofstream(fs::path(record), std::ios::binary | std::ios::trunc) << json;
     }

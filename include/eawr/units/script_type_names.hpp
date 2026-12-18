@@ -21,8 +21,8 @@ namespace eawr::units {
 // the chunk holding one, or a Spawn_Unit call (which takes a type object, so the chunk found its type somewhere), adds its
 // own short string literals as `candidates`: a script that keeps its type names in a table and indexes it at run time
 // (Thrawn's Revenge's MultiLayer: Find_Object_Type(heights[GameRandom(...)])) still has its names seen. The loader keeps
-// only the candidates the catalog declares as game object types. Compiled chunks and names from another chunk are only
-// counted: the scan cannot see them.
+// only the candidates the catalog declares as game object types. The game's own compiled scripts are scanned through their listing
+// (eawr/script/script_text.hpp). `.lc` files and names from another chunk are only counted: the scan cannot see them.
 struct ScriptTypeNames final {
     std::vector<std::string> names;
     // #9138: upper-cased, sorted and unique, without the entries of `names`.

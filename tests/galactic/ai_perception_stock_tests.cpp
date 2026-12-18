@@ -15,6 +15,7 @@
 #include <string>
 #include <optional>
 #include "../support/env.hpp"
+#include "eawr/script/script_text.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "../support/result.hpp"
 #include "galactic_support.hpp"
@@ -1728,7 +1729,7 @@ void installed() {
         auth::ModuleManifest manifest;
         for (const auto path : {"data/scripts/freestore/galacticfreestore.lua", "data/scripts/freestore/galacticherofreestore.lua",
             "data/scripts/library/pgcommands.lua", "data/scripts/library/pgbasedefinitions.lua", "data/scripts/library/pgbase.lua", "data/scripts/library/pgdebug.lua"})
-            expect(static_cast<bool>(manifest.add(path, read(filesystem, path))), "installed unmodified Lua module mounts");
+            expect(static_cast<bool>(manifest.add(path, eawr::script::read_script(filesystem, path).value())), "installed unmodified Lua module mounts");
         expect(static_cast<bool>(manifest.add("EAWR/QUERY_PROOF.LUA", R"(require("GalacticFreeStore")
 function QueryProof(player, target)
     StockIsEmpire = EvaluatePerception("Is_Empire", player, target)

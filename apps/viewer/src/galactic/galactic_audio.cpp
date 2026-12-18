@@ -241,6 +241,10 @@ void GalacticAudio::campaign_end_stop() {
     for (auto& track : tracks_) { track.player->stop(); track.active = false; }
     speech_player_->stop();
 }
+void GalacticAudio::stop_music() {
+    director_.external_mode(audio::GalacticMusicDirector::Mode::none);
+    for (auto& track : tracks_) { track.player->stop(); track.active = false; }
+}
 void GalacticAudio::tactical() {
     strategic_ = false;
     director_.external_mode(audio::GalacticMusicDirector::Mode::tactical);

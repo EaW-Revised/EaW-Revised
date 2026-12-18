@@ -385,6 +385,29 @@ void nonparticipant_team_contracts() {
     expect(label(1) == 0 && label(2) == 1 && label(47) == 2 && label(61) == 2,
         "WGT-123: sparse background owners share their sourced allied relation class, independent of owner arithmetic");
     expect(plan.fixture.slots.size() == 4, "unused galactic factions receive no invented tactical team");
+    {
+        // WST-120: a playable faction that is neither side still holds the human player in a story battle.
+        const auto human_slot = [](const auto& entry, gc::PlayerId owner) {
+            return std::any_of(entry.fixture.slots.begin(), entry.fixture.slots.end(),
+                [&](const auto& s) { return s.slot == owner && s.human; });
+        };
+        expect(human_slot(plan, 1) && !human_slot(plan, 47), "WST-120: an ordinary battle keeps the third player out of play");
+        auto story = record; story.story_plot = "mission.xml";
+        const auto story_entry = take(campaign::prepare_space_entry(story, input, 100, 17));
+        expect(human_slot(story_entry, 47), "WST-120: a story battle's third-faction human plays their own faction");
+        expect(!human_slot(story_entry, 2) && !human_slot(story_entry, 61), "WST-120: AI players stay AI in a story battle");
+        auto story_input = input; story_input.upgrade_players.clear();
+        const auto built = take(campaign::build_space_entry(story, story_input, 100, 17));
+        const auto commandable = [&](gc::PlayerId owner) {
+            return std::any_of(built.start.setup.players.begin(), built.start.setup.players.end(),
+                [&](const auto& p) { return p.player_id == owner && p.commandable(); });
+        };
+        const auto& seats = built.start.setup.skirmish->slots;
+        expect(commandable(47) && std::any_of(seats.begin(), seats.end(), [](const auto& s) { return s.player == 47 && s.human; }),
+            "WST-120: the built story battle keeps the third-faction human as a commandable player");
+        expect(!commandable(61) && std::none_of(seats.begin(), seats.end(), [](const auto& s) { return s.player == 61; }),
+            "WST-120: an AI on neither side stays a background owner");
+    }
     auto mapped = input; mapped.upgrade_players.clear();
     skirmish::MapPlacement structure; structure.record = 8; structure.type = "Pad"; structure.element = "SpaceStructure";
     structure.owner_index = 3; structure.position = sim::math::Vec3{}; structure.orientation_degrees = sim::math::Vec3{};
@@ -1538,11 +1561,6 @@ void scene_contracts() {
         expect(!bare.hull, "the default is applied to the rating copy, never to the loaded type");
         units::UnitType authored = bare; authored.hull = whole(40);
         expect(*campaign::flagship_rating_source(authored).hull == whole(40), "an authored hull is kept");
-        units::UnitType squadron = bare; squadron.kind = units::UnitKind::squadron; squadron.team_hull = whole(100);
-        squadron.team_shield_points = whole(30); squadron.hull = whole(7);
-        const auto container = campaign::flagship_rating_source(squadron);
-        expect(*container.hull == whole(100) && container.shielded && *container.shield_points == whole(30),
-            "a squadron still rates by its container (WSQ-60)");
         units::UnitType hollow = bare; hollow.hull = Fixed{}; hollow.shielded = true; hollow.shield_points = whole(25);
         expect(campaign::flagship_shield_rating(hollow) == whole(25), "a non-positive hull rates by its shields alone");
         hollow.shielded = false;
@@ -1565,6 +1583,21 @@ void scene_contracts() {
         const auto won = take(campaign::prepare_space_entry(roster, defaulted, 100, 17));
         expect(!won.riders.empty() && won.riders.front().force.carrier == 20,
             "a defaulted-hull type is the combat flagship over a lower-rated type");
+    }
+    {
+        // WGT-119: a fighter squadron is a fleet container on the galaxy and never rates, whatever its health. With only
+        // squadrons and transports there is no flagship and a flagship passenger stays in its transport; a weaker ship
+        // beside the squadrons carries it.
+        auto squadrons = transport_input; squadrons.types[0].squadron = true; squadrons.types[0].source_flagship_rating = whole(500);
+        const auto alone = take(campaign::prepare_space_entry(record, squadrons, 100, 17));
+        expect(!alone.riders.empty() && alone.riders.front().force.carrier == 21,
+            "WGT-119: a side of squadrons and transports has no flagship; the passenger stays in its transport");
+        campaign::SpaceEntryType frigate = transport_input.types[0]; frigate.galactic = 11; frigate.source_flagship_rating = whole(10);
+        squadrons.types.push_back(frigate);
+        auto roster = record; roster.forces.insert(roster.forces.begin() + 3, {23, 11, 1, 10});
+        const auto beside = take(campaign::prepare_space_entry(roster, squadrons, 100, 17));
+        expect(!beside.riders.empty() && beside.riders.front().force.carrier == 23,
+            "WGT-119: a lower-rated ship beside the squadrons is the flagship and carries the passenger");
     }
     {
         // A negative authored population reads as zero with a note; it does not refuse the entry.
@@ -1921,7 +1954,10 @@ void garrison_contracts() {
     const auto* empty = empty_tier.squadrons.find_spawner(skirmish::type_id("Station"), 1);
     expect(empty && empty->entries.empty(), "an unauthored lower tier overrides the populated base with an empty roster");
     setup.campaign->players.front().start_tech=6; setup.campaign->players.front().max_tech=6;
-    expect(!campaign::space_entry_content(setup,input.map),"invalid owner tech is refused");
+    // #10793: the original has no tier above the last, so a higher owner tech reads down from it instead of being refused.
+    const auto above = take(campaign::space_entry_content(setup,input.map));
+    const auto* top = above.motion.squadrons.find_spawner(skirmish::type_id("Station"), 1);
+    expect(top && top->entries == high->entries, "#10793: owner tech 6 reads the highest authored tiers");
     auto legacy=tables; legacy.campaign_scene=false; legacy.campaign_ability_locks={{1,"Commander","Defense",false}};
     auto unchanged=legacy; unchanged.campaign_ability_locks.clear(); unchanged.units.back().campaign_ship_class="super"; unchanged.units.back().production.battlefield_bonuses={{"x",0,whole(1),{},true,true}};
     expect(units::canonical_encoding(legacy)==units::canonical_encoding(unchanged),"ordinary skirmish content encoding excludes every opt-in campaign extension");

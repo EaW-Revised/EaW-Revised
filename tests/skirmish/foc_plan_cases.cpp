@@ -35,7 +35,7 @@ struct Content {
     skirmish::SessionContent content;
     tactical::VictoryRules victory;
     foc::AiSetup ai;
-    std::map<std::string, std::string> modules;
+    eawr::script::ScriptModules modules;
     std::map<tactical::TypeId, std::string> names; // #498: unit type names for the report
 };
 
@@ -829,7 +829,7 @@ int native_continuation(const Content& content) {
         if (!state || !saved) { expect(false, !state ? state.error().message : saved.error().message); return 1; }
         expect(saved.value().native && saved.value().native->size() > 65, "GFS-A24 archives a live goal owner in standalone and campaign modes");
         const auto log = running.value().record();
-        auto restore = [&](const auth::TacticalScriptSave& input, const std::map<std::string, std::string>& modules)
+        auto restore = [&](const auth::TacticalScriptSave& input, const eawr::script::ScriptModules& modules)
             -> eawr::core::Result<auth::ScriptedTacticalSession> {
             using Result = eawr::core::Result<auth::ScriptedTacticalSession>;
             auto rebuilt = make_world(log);
@@ -855,7 +855,7 @@ int native_continuation(const Content& content) {
             expect(!restore(missing, content.modules), "missing tactical native state refuses a fresh engine");
             auto malformed = saved.value(); malformed.native->pop_back();
             expect(!restore(malformed, content.modules), "truncated tactical native state refuses before publication");
-            auto changed = content.modules; changed.begin()->second += "\n-- changed closure\n";
+            auto changed = content.modules; changed.begin()->second = changed.begin()->second.bytes() + "\nChanged_Closure = true\n";
             expect(!restore(saved.value(), changed), "changed selected Lua content refuses native restore");
         }
         auto restored = restore(saved.value(), content.modules);

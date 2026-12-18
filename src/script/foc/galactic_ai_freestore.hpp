@@ -97,6 +97,8 @@ public:
     [[nodiscard]] core::Result<bool> offer(gc::PlayerId, sim::EntityId);
     [[nodiscard]] core::Result<void> owner_changed(FreestoreFacts, bool new_manager_initialized);
     void lost(sim::EntityId);
+    // Told as removed and not admitted again since.
+    [[nodiscard]] bool was_lost(sim::EntityId id) const noexcept { return lost_.contains(id); }
     // WGA-300/163: delete-pending notification retains raw facts until loss.
     void remove_membership(gc::PlayerId player, sim::EntityId actor);
     [[nodiscard]] core::Result<void> prevent_ai_usage(gc::PlayerId, sim::EntityId, bool prevent);

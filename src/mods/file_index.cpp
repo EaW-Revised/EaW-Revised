@@ -30,7 +30,7 @@ std::string candidate_json(const FileCandidate& c, std::string_view role, const 
         + ",\"source\":" + json_quote(c.source) + ",\"size\":" + std::to_string(c.size)
         + ",\"sha256\":" + (shared && c.sha256 ? json_quote(*c.sha256) : "null")
         + ",\"role\":" + json_quote(role) + ",\"identical_to_winner\":"
-        + (shared && c.sha256 && winner.sha256 && c.sha256 == winner.sha256 ? "true}" : "false}");
+        + (shared && (&c == &winner || (c.sha256 && winner.sha256 && c.sha256 == winner.sha256)) ? "true}" : "false}");
 }
 void number(std::ostream& output, std::uint64_t value) {
     for (unsigned shift = 0; shift < 64; shift += 8) output.put(static_cast<char>((value >> shift) & 255u));

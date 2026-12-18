@@ -1,4 +1,4 @@
-// Sandbox policy v4 binds into the skirmish match identity: a peer on the previous policy gets another identity that
+// Sandbox policy v5 binds into the skirmish match identity: a peer on the previous policy gets another identity that
 // differs in the sandbox domain alone (no game data). The setup refusal itself runs in net_setup_contracts.
 #include "../support/check.hpp"
 #include "eawr/script/authoritative/scheduler.hpp"
@@ -25,7 +25,7 @@ int main() {
     eawr::testing::Checker checker;
     const auto check = [&](bool condition, std::string_view message) { checker.check(condition, message, std::cerr); };
 
-    check(auth::sandbox_policy_identity == "eawr-lua-sandbox-v4", "this build carries sandbox policy v4");
+    check(auth::sandbox_policy_identity == "eawr-lua-sandbox-v5", "this build carries sandbox policy v5");
 
     // Synthetic inputs: the same start on two builds that differ only in the sandbox policy they were built with.
     eawr::units::UnitTables tables;
@@ -33,30 +33,30 @@ int main() {
     inputs.map = "data/art/maps/test.ted";
     inputs.map_sha256 = std::string(64, 'a');
     inputs.tables = &tables;
+    const eawr::sim::MatchIdentity v5 = eawr::skirmish::match_identity(inputs);
+
+    const auto* sandbox = domain_named(v5, "sandbox");
+    check(sandbox != nullptr && *sandbox == eawr::sim::identity_domain("sandbox", "eawr-lua-sandbox-v5"),
+        "the match identity's sandbox domain is the v5 policy identity");
+
+    inputs.sandbox_policy = "eawr-lua-sandbox-v4";
     const eawr::sim::MatchIdentity v4 = eawr::skirmish::match_identity(inputs);
-
-    const auto* sandbox = domain_named(v4, "sandbox");
-    check(sandbox != nullptr && *sandbox == eawr::sim::identity_domain("sandbox", "eawr-lua-sandbox-v4"),
-        "the match identity's sandbox domain is the v4 policy identity");
-
-    inputs.sandbox_policy = "eawr-lua-sandbox-v3";
-    const eawr::sim::MatchIdentity v3 = eawr::skirmish::match_identity(inputs);
-    check(v3 != v4 && v3.sha256 != v4.sha256, "a v3 peer has another match identity");
-    check(eawr::sim::validate_match_identity(v3).has_value(), "the v3 identity is well formed, only different");
+    check(v4 != v5 && v4.sha256 != v5.sha256, "a v4 peer has another match identity");
+    check(eawr::sim::validate_match_identity(v4).has_value(), "the v4 identity is well formed, only different");
 
     // The comparison setup and lobby make on every offer, in both directions, with the build identity equal.
-    const eawr::sim::MatchAgreement host{"build", v4}, peer{"build", v3};
+    const eawr::sim::MatchAgreement host{"build", v5}, peer{"build", v4};
     const auto refusal = eawr::sim::describe_mismatch(host, peer);
     check(refusal && refusal->code == eawr::sim::match_identity_mismatch_code &&
             refusal->message == "match identity mismatch: sandbox",
-        "a v3 peer is refused by the v4 host, naming the sandbox domain");
+        "a v4 peer is refused by the v5 host, naming the sandbox domain");
     const auto reverse = eawr::sim::describe_mismatch(peer, host);
-    check(reverse && reverse->message == "match identity mismatch: sandbox", "a v4 peer is refused by the v3 host");
-    check(!eawr::sim::describe_mismatch(host, host), "two v4 peers agree");
+    check(reverse && reverse->message == "match identity mismatch: sandbox", "a v5 peer is refused by the v4 host");
+    check(!eawr::sim::describe_mismatch(host, host), "two v5 peers agree");
 
     // Only the sandbox domain moved: nothing else in the start is touched by the policy.
-    for (const auto& domain : v4.domains) {
-        const auto* other = domain_named(v3, domain.name);
+    for (const auto& domain : v5.domains) {
+        const auto* other = domain_named(v4, domain.name);
         check(other != nullptr && (domain.name == "sandbox" ? *other != domain : *other == domain),
             "domain " + domain.name + (domain.name == "sandbox" ? " differs" : " is the same"));
     }

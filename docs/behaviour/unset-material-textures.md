@@ -23,7 +23,7 @@ is authored twice or as a value that is not a texture is still refused.
 | --- | --- | --- | --- |
 | MeshAlphaGloss, RSkinAlphaGloss (sph_t0) | GlossTexture | ps_1_1 | (1, 1, 1, 1) |
 | MeshGlossColorize (sph_t0) | GlossTexture | ps_1_1 | (1, 1, 1, 1) |
-| MeshBumpLight, MeshBumpReflectColorize, RSkinBumpReflectColorize (sph_t2) | NormalTexture | ps_1_1 | (1, 1, 1, 1) |
+| MeshBumpLight, MeshBumpReflectColorize, MeshBumpReflectColorize1, RSkinBumpReflectColorize (sph_t2) | NormalTexture | ps_1_1 | (1, 1, 1, 1) |
 | MeshHeat (t0) | DistortionTexture | ps_1_1 | (1, 1, 1, 1) |
 | MeshBumpColorize, RSkinBumpColorize (sph_t2) | NormalTexture | ps_2_0 | (0, 0, 0, 1) |
 | MeshBumpSpecGlowColorize (sph_t2) | NormalTexture, SpecularTexture | ps_2_0 | (0, 0, 0, 1) |

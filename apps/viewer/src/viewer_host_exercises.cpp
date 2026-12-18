@@ -1,4 +1,5 @@
 #include "revised_layer.hpp"
+#include "eawr/mods/game_layout.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "viewer_host_internal.hpp"
 
@@ -35,8 +36,9 @@ namespace viewer_host_detail {
         for (const auto& layer : eawr::vfs::mod_chain_roots(mod_root)) roots.push_back(layer);
     }
     if (!game_root.empty()) {
-        const std::filesystem::path expansion = game_root / "corruption" / "Data";
-        const std::filesystem::path base = game_root / "GameData" / "Data";
+        const auto folders = mods::game_folders(game_root);
+        const std::filesystem::path expansion = folders.expansion / "Data";
+        const std::filesystem::path base = folders.base / "Data";
         if (profile != "eaw" && std::filesystem::is_directory(expansion)) roots.emplace_back("expansion", expansion);
         if ((profile == "foc" || profile == "remake") && !std::filesystem::is_directory(expansion)) {
             failure = "the selected profile requires corruption/Data";

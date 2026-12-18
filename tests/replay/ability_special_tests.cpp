@@ -683,20 +683,21 @@ void test_script_invulnerable() {
     auto table = durability();
     auto hull = table.profiles.front();
     hull.max_shields = Fixed{};
-    for (const unsigned kind : {0U, 1U, 2U, 3U}) {
+    for (const unsigned kind : {0U, 1U, 2U, 3U, 4U}) {
         for (const bool flagged : {false, true}) {
             tactical::Hit hit;
             hit.amount = units(20);
             hit.projectile = kind < 2;
             hit.area = kind == 1;
             hit.kind = kind == 2 ? tactical::HitKind::asteroid : tactical::HitKind::ordinary;
+            hit.ability_damage = kind == 4; // a beam's own damage: not a projectile, combat all the same
             hit.target_script_invulnerable = flagged;
             auto health = tactical::full_durability(hull);
             const auto applied = tactical::apply_hit(hull, *table.damage, health, hit, 0);
             // Kind 3 is plain script damage (no projectile, ordinary): privileged, so the flag never stops it.
-            const bool blocked = flagged && kind < 3;
+            const bool blocked = flagged && kind != 3;
             expect(applied && (health.hull == hull.max_hull) == blocked,
-                blocked ? "TL-03: the flag blocks projectile, area and environmental damage"
+                blocked ? "TL-03: the flag blocks projectile, area, environmental and ability damage"
                         : "TL-03: unflagged units and privileged script damage still lose hull");
         }
     }

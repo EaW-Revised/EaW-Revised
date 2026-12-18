@@ -19,6 +19,7 @@
 #include "eawr/platform/sim_workers.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <iostream>
 #include <exception>
@@ -258,6 +259,148 @@ void mutual_loss_or_real_quit(unsigned workers, bool hash_gap, bool real_quit = 
 }
 
 }
+// Keeps the link alive but drops every application frame once dead: a peer that stopped talking without closing.
+class MuteTransport final : public net::MessageTransport {
+public:
+    explicit MuteTransport(net::MessageTransport& transport) : transport_(transport) {}
+    std::atomic<bool> mute{};
+    eawr::core::Result<void> send(net::PeerIndex peer, std::span<const std::uint8_t> frame) override {
+        return mute ? eawr::core::Result<void>::success() : transport_.send(peer, frame);
+    }
+    eawr::core::Result<void> send_busy(net::PeerIndex peer, std::span<const std::uint8_t> frame) override {
+        return mute ? eawr::core::Result<void>::success() : transport_.send_busy(peer, frame);
+    }
+    std::optional<net::Received> poll() override { return transport_.poll(); }
+    net::LinkState link(net::PeerIndex peer) const override { return transport_.link(peer); }
+    net::PeerIndex self() const override { return transport_.self(); }
+    std::uint32_t peer_count() const override { return transport_.peer_count(); }
+private:
+    net::MessageTransport& transport_;
+};
+
+// #10791: the host's simulation step blocks its own pump thread far past the client's input wait.
+// survives: 45 s with the shipped 30 s timeout; both finish on the same hashes.
+// dies: the host stops talking inside the step; the client gives up 30 s after the last notice.
+// capped: notices keep coming, but one wait never lasts longer than the cap.
+enum class LongStep { survives, dies, capped };
+void long_step(LongStep kind) {
+    TestOptions options; options.build_identity = "long-step-contract"; // the shipped keepalive and idle timeout
+    auto host = take(TestTransport::host("127.0.0.1", 0, options));
+    auto client = take(TestTransport::connect("127.0.0.1", host->port(), options));
+    const auto start = Clock::now();
+    while (host->link(1) != net::LinkState::open || client->link(0) != net::LinkState::open) {
+        (void)host->poll(); (void)client->poll();
+        expect(Clock::now() - start < 10s, "long step handshake");
+        std::this_thread::sleep_for(1ms);
+    }
+    tactical::TacticalSetup setup;
+    setup.seed = 10791;
+    setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+    for (std::uint32_t player = 1; player <= 2; ++player) {
+        tactical::UnitState unit;
+        unit.entity_id = player; unit.type_id = 1; unit.owner = player;
+        unit.position = {units(player == 1 ? -50 : 50), {}, {}};
+        unit.rotation = sim::math::identity_quat();
+        setup.units.push_back(unit);
+    }
+    const std::vector<tactical::SeatBinding> seats{{sim::SeatId{1}, 1, true, false}, {sim::SeatId{2}, 2, true, false}};
+    eawr::platform::ThreadWorkerAdapter one(1), four(4);
+    net::SessionOptions session_options;
+    session_options.final_tick_count = 20;
+    if (kind == LongStep::capped) {
+        session_options.completeness_timeout_ms = 2000; session_options.busy_notice_ms = 500; session_options.busy_wait_cap_ms = 5000;
+    }
+    MuteTransport mouth(*host);
+    auto first = take(net::TacticalLockstepSession::create(setup, {}, mouth, one, seats, session_options));
+    auto second = take(net::TacticalLockstepSession::create(setup, {}, *client, four, seats, session_options));
+    const auto block = kind == LongStep::survives ? 45'000ms : kind == LongStep::dies ? 6'000ms : 9'000ms;
+    std::atomic<bool> blocked{}, stop{}, host_failed{};
+    std::atomic<std::size_t> host_ticks{}; // the host's session and hashes belong to its thread until the join
+    first.set_engine_step([&](tactical::TacticalSession& simulation, const sim::PartitionExecutor& executor) {
+        if (simulation.completed_tick() == 8) { blocked = true; std::this_thread::sleep_for(block); }
+        return simulation.step(executor);
+    });
+    const auto now = [&] {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count());
+    };
+    std::vector<std::string> host_hashes, client_hashes;
+    std::jthread host_thread([&] {
+        while (!stop && first.simulation().completed_tick() < 20) {
+            const auto result = first.pump(now());
+            if (!result) { host_failed = true; return; }
+            if (result.value().completed) {
+                host_hashes.push_back(result.value().completed->state_sha256);
+                host_ticks = host_hashes.size();
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+        // Stay serviced until the client has its last inputs.
+        while (!stop) { if (!first.pump(now())) return; std::this_thread::sleep_for(1ms); }
+    });
+    struct Release { std::atomic<bool>& stop; ~Release() { stop = true; } } release{stop};
+    std::uint64_t longest{};
+    const auto pump_client = [&](std::uint64_t at) {
+        auto result = second.pump(at);
+        if (result && result.value().completed) client_hashes.push_back(result.value().completed->state_sha256);
+        if (result && second.waiting_for()) longest = std::max(longest, at - second.waiting_for()->since_ms);
+        return result;
+    };
+    if (kind == LongStep::survives) {
+        while (second.simulation().completed_tick() < 20) {
+            expect(Clock::now() - start < block + 30s, "the client finishes after the long step");
+            static_cast<void>(take(pump_client(now())));
+            std::this_thread::sleep_for(1ms);
+        }
+        while (host_ticks < 20 && !host_failed) {
+            expect(Clock::now() - start < block + 30s, "the host finishes after its long step");
+            static_cast<void>(take(pump_client(now())));
+            std::this_thread::sleep_for(1ms);
+        }
+        stop = true; host_thread.join();
+        expect(!host_failed, "the blocked peer survives its own step");
+        expect(longest > 40'000, "the client waited through a step far longer than its timeout");
+        expect(host_hashes.size() == 20 && host_hashes == client_hashes, "busy notices change no state hash");
+        return;
+    }
+    const auto run_client_for = [&](std::chrono::milliseconds span) {
+        const auto until = Clock::now() + span;
+        while (Clock::now() < until) {
+            static_cast<void>(take(pump_client(now())));
+            std::this_thread::sleep_for(1ms);
+        }
+    };
+    while (!blocked) {
+        expect(Clock::now() - start < 10s, "the host reaches its long step");
+        static_cast<void>(take(pump_client(now())));
+        std::this_thread::sleep_for(1ms);
+    }
+    if (kind == LongStep::dies) {
+        run_client_for(3500ms);
+        mouth.mute = true;
+        const auto muted = now();
+        run_client_for(500ms); // notices already sent are read
+        const auto drained = now();
+        expect(second.waiting_for().has_value(), "the client is waiting on the blocked host");
+        const auto since = second.waiting_for()->since_ms;
+        expect(muted + 28'000 - since > 30'000, "without notices this wait would already have expired");
+        static_cast<void>(take(pump_client(muted + 28'000)));
+        const auto late = pump_client(drained + 30'000);
+        expect(!late && late.error().code == net::session_errors::stalled, "a dead peer times out 30 s after its last notice");
+        return;
+    }
+    const auto deadline = Clock::now() + block;
+    bool gave_up = false;
+    while (!gave_up && Clock::now() < deadline) {
+        const auto result = pump_client(now());
+        if (!result) {
+            expect(result.error().code == net::session_errors::stalled, "the capped wait ends as a stall");
+            gave_up = true;
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+    expect(gave_up && longest >= 4'000 && longest < 5'000, "notices stretch a wait up to the cap and no further");
+}
+
 int main() {
     if (!eawr::testing::support_contract_self_test()) {
         std::cerr << "FAIL: shared check/require self-test\n";
@@ -268,6 +411,7 @@ int main() {
         if (!TestTransport::available()) { std::cout << "GNS disabled: lockstep test skipped\n"; return 77; }
 #endif
         battle(); battle(DepartureCase::closed); battle(DepartureCase::silent);
+        long_step(LongStep::survives); long_step(LongStep::dies); long_step(LongStep::capped);
         for (const auto workers : {1U, 2U, 4U, 8U}) {
             mutual_loss_or_real_quit(workers, false); mutual_loss_or_real_quit(workers, true);
             mutual_loss_or_real_quit(workers, false, true);

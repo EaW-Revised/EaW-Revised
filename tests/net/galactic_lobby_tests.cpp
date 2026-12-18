@@ -39,6 +39,7 @@
 #include "eawr/core/load_profile.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/script/authoritative/scheduler.hpp"
+#include "eawr/script/program_identity.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/mods/save_description.hpp"
 #include "eawr/platform/sim_workers.hpp"
@@ -4949,7 +4950,7 @@ void preparation_content_manifest() {
             for (unsigned shift = 0; shift < 64; shift += 8)
                 manifest.push_back(static_cast<char>(static_cast<std::uint64_t>(path.size()) >> shift));
             manifest.append(path);
-            const auto digest = eawr::core::sha256(std::span(reinterpret_cast<const std::uint8_t*>(source.data()), source.size()));
+            const auto digest = eawr::script::program_digest(eawr::script::ScriptText(std::string(source)));
             manifest.append(reinterpret_cast<const char*>(digest.data()), digest.size());
         }
         expect(legacy.script_manifest_digest == eawr::core::sha256_hex(

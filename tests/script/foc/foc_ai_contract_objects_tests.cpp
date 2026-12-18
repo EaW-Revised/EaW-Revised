@@ -1,6 +1,7 @@
 #include "foc_ai_contract_fixtures.hpp"
 #include "tactical_ai_world.hpp"
 #include "tactical_ai_internal.hpp"
+#include "eawr/script/script_text.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/platform/story_request.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -973,8 +974,8 @@ void faction_controller_inventory() {
 // The installed bytes of every module the setup's admitted object scripts need.
 std::optional<auth::ModuleManifest> stock_manifest(const std::filesystem::path& root, const foc::AiSetup& setup) {
     std::vector<eawr::vfs::MountSpec> mounts;
-    for (const auto folder : {"corruption", "GameData"}) {
-        auto mounted = eawr::vfs::resolve_manifest_mount(folder, root / folder / "Data");
+    for (const auto& [layer, folder] : {std::pair{"expansion", "corruption"}, std::pair{"base", "GameData"}}) {
+        auto mounted = eawr::vfs::resolve_manifest_mount(layer, root / folder / "Data");
         if (!mounted) { expect(false, "SOS: installed manifest mount"); return std::nullopt; }
         mounts.push_back(std::move(mounted).value().mount);
     }
@@ -982,11 +983,9 @@ std::optional<auth::ModuleManifest> stock_manifest(const std::filesystem::path& 
     if (!files) { expect(false, "SOS: installed VFS"); return std::nullopt; }
     auth::ModuleManifest manifest;
     for (const auto& path : foc::required_modules(setup)) {
-        auto bytes = files.value().open(path);
-        if (!bytes) { expect(false, "SOS: installed module " + path); return std::nullopt; }
-        std::string source(bytes.value().size(), '\0');
-        std::transform(bytes.value().begin(), bytes.value().end(), source.begin(), [](std::byte b) { return static_cast<char>(b); });
-        expect(manifest.add(path, std::move(source)).has_value(), "SOS: logical stock manifest");
+        auto script = eawr::script::read_script(files.value(), path);
+        if (!script) { expect(false, "SOS: installed module " + path); return std::nullopt; }
+        expect(manifest.add(path, std::move(script).value()).has_value(), "SOS: logical stock manifest");
     }
     return manifest;
 }
@@ -1935,7 +1934,7 @@ void native_object_script_ownership() {
             health.profiles = {hull};
         }
         for (const bool omitted : {false, true}) for (const bool cached : {false, true}) {
-            std::map<std::string, std::string> modules;
+            eawr::script::ScriptModules modules;
             for (const auto& path : foc::required_modules(setup, false)) modules.emplace(path, "");
             modules["Data/Scripts/Library/PGAICommands.lua"] =
                 "function Base_Definitions() EnemyContrastTypes={} FriendlyContrastTypes={} end";

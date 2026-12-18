@@ -728,6 +728,8 @@ bool SpacePopulation::pose_live_clips(GodotRenderer& renderer, const std::span<c
         }
     };
     clear();
+    clip_effects_.assign(contact_bones_.size(), 0U);
+    for (const auto& request : poses) if (request.effects && request.ship < clip_effects_.size()) clip_effects_[request.ship] = 1U;
     // Renderer metadata and request spans are borrowed only until this joined call returns.
     struct ClearScratch {
         const decltype(clear)& reset;
@@ -908,6 +910,10 @@ std::optional<SpacePopulation::LiveShipEmitterView> SpacePopulation::live_ship_e
     if (live_shown_[ship] && ship < live_transforms_.size()) view.model_to_world = live_transforms_[ship];
     view.build_clip = live_build_clip(ship);
     view.land_construction = view.build_clip && domain() == sim::tactical::BattleDomain::land;
+    if (!view.build_clip && !view.death_clone && ship < clip_effects_.size() && clip_effects_[ship]) {
+        view.build_clip = live_clip(ship);
+        view.attack_clip = view.build_clip != nullptr;
+    }
     // pose_live_clips saves these before collapsing hidden bones for the renderer.
     if (view.build_clip && view.model_to_world && ship < contact_bones_.size()) view.build_bones = contact_bones_[ship];
     return view;

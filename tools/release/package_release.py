@@ -56,6 +56,7 @@ import linux_glibc_floor  # noqa: E402
 import launcher_artifact  # noqa: E402
 import update_manifest  # noqa: E402
 from shader_runtime_package import package as shader_runtime_package  # noqa: E402
+from ffmpeg_package import package as movie_decoder_package  # noqa: E402
 
 TOOLS = ("sim_headless", "sim_bench", "path_bench", "asset_scan", "asset_validate", "xml_scan", "scene_scan",
          "sky_scan", "unit_scan", "script_smoke", "hud_movie_prepare")
@@ -179,6 +180,12 @@ def identity_binaries(spec: dict, build_dir: Path, configuration: str, launcher:
         binaries.append((launcher, False))
     binaries += [(find_tool(build_dir, name, spec["exe"], configuration), False) for name in TOOLS]
     return binaries
+
+
+def warn_missing_movie_decoder(public: bool, movie_decoder: Optional[Path]) -> None:
+    if public and movie_decoder is None:
+        print("package_release: warning: this public package has no movie decoder (--movie-decoder): movies play only through the "
+              "player's own Bink DLL on Windows or a converted cache", file=sys.stderr)
 
 
 def reject_payload_leftovers(folder: Path, allowed_pdbs: frozenset[str] = frozenset()) -> None:
@@ -369,7 +376,7 @@ def build_player(stem: str, spec: dict, out: Path, godot: Path, launcher: Option
                  launcher_pin: Path = launcher_artifact.DEFAULT_PIN, with_mods_manager: bool = False,
                  shader_runtime: Optional[Path] = None, revised_layer: Optional[Path] = None,
                  allow_missing_revised_layer: bool = False, public: bool = False,
-                 readme_note: str = "", import_godot: Optional[Path] = None) -> Path:
+                 readme_note: str = "", import_godot: Optional[Path] = None, movie_decoder: Optional[Path] = None) -> Path:
     """The portable Windows player folder as a zip: launcher slot, pinned Godot GUI runtime, pre-imported project.
 
     With import_godot (the pinned official Linux editor, tools/release/godot_linux_import.py) a Linux host writes the project's
@@ -475,6 +482,11 @@ def build_player(stem: str, spec: dict, out: Path, godot: Path, launcher: Option
                 shutil.copyfile(symbols, folder / "tools" / symbols.name)
                 tool_sha256[binary.name] = sha256_file(binary)
         export_package.bundle_licenses(folder)
+        if movie_decoder is not None:
+            with (folder / "README.md").open("a", encoding="utf-8", newline="\n") as readme:
+                readme.write(f"\n{movie_decoder_package.credit()}\n")
+            # Beside the viewer's own library, the only folder it loads the movie decoder from.
+            movie_decoder_package.stage(movie_decoder, "linux-x64" if linux else "windows-x64", project / "bin", folder)
         if shader_runtime is not None:
             # Verify the exact third-party file set. These DLLs have upstream
             # identities, and never exempt project binaries from verify_identity.
@@ -492,6 +504,8 @@ def build_player(stem: str, spec: dict, out: Path, godot: Path, launcher: Option
             runtime["platform"] = "linux-x64"
         if shader_runtime is not None:
             runtime["shader_runtime_manifest_sha256"] = sha256_file(folder / "shader-runtime" / "manifest.json")
+        if movie_decoder is not None:
+            runtime["movie_decoder_manifest_sha256"] = sha256_file(movie_decoder / movie_decoder_package.MANIFEST)
         if debug:
             runtime["configuration"] = "Debug"
             runtime["tools_sha256"] = tool_sha256
@@ -657,13 +671,13 @@ def package(build_dir: Path, platform: str, version: str, out: Path, godot: Opti
             expect_identity: Optional[str] = None, shader_runtime: Optional[Path] = None,
             revised_layer: Optional[Path] = None, allow_missing_revised_layer: bool = False,
             public: bool = False, readme_note: str = "", import_godot: Optional[Path] = None,
-            linux_viewer: Optional[Path] = None) -> list[Path]:
+            linux_viewer: Optional[Path] = None, movie_decoder: Optional[Path] = None) -> list[Path]:
     if (VIEWER_PROJECT / "cross-build-rig-only.json").exists():
         raise ValueError("cross-built viewer artifacts are for rig runs only")
     spec = PLATFORMS[platform]
     if platform == "macos-arm64" and godot is not None:
-        if any((shader_runtime, linux_viewer, public)):
-            raise ValueError("macOS preview does not support shader or public release options")
+        if any((shader_runtime, linux_viewer, public, movie_decoder)):
+            raise ValueError("macOS preview does not support shader, movie decoder, or public release options")
         programs = [launcher, mods_service, mods_service and launcher_artifact.load_check_helper(mods_service)]
         verify_identity(expect_identity, [(path, False) for path in programs if path is not None])
         return [package_macos_app(version, out, godot, expect_identity, launcher, mods_service, manager_artifact, launcher_pin,
@@ -675,6 +689,12 @@ def package(build_dir: Path, platform: str, version: str, out: Path, godot: Opti
         if platform != "windows-x64":
             raise ValueError("shader runtime package is qualified for Windows x64 only")
         shader_runtime_package.verify(shader_runtime)
+    if godot is not None:
+        warn_missing_movie_decoder(public, movie_decoder)
+    if movie_decoder is not None:
+        if godot is None:
+            raise ValueError("the movie decoder goes into the player folder (--godot)")
+        movie_decoder_package.verify(movie_decoder, platform)
     if with_mods_manager and godot is None:
         raise ValueError("manager packaging needs the player folder (--godot)")
     if godot is not None and platform not in ("windows-x64", "linux-x64"):
@@ -703,7 +723,7 @@ def package(build_dir: Path, platform: str, version: str, out: Path, godot: Opti
                                   manager_artifact=manager_artifact, launcher_pin=launcher_pin,
                                   with_mods_manager=with_mods_manager, shader_runtime=shader_runtime, revised_layer=revised_layer,
                                   allow_missing_revised_layer=allow_missing_revised_layer, public=public,
-                                  readme_note=readme_note, import_godot=import_godot))
+                                  readme_note=readme_note, import_godot=import_godot, movie_decoder=movie_decoder))
     return files
 
 
@@ -713,7 +733,8 @@ def package_debug(build_dir: Path, version: str, out: Path, godot: Path, launche
                   launcher_pin: Path = launcher_artifact.DEFAULT_PIN, with_mods_manager: bool = False,
                   expect_identity: Optional[str] = None, shader_runtime: Optional[Path] = None,
                   revised_layer: Optional[Path] = None, allow_missing_revised_layer: bool = False,
-                  public: bool = False, readme_note: str = "", import_godot: Optional[Path] = None) -> Path:
+                  public: bool = False, readme_note: str = "", import_godot: Optional[Path] = None,
+                  movie_decoder: Optional[Path] = None) -> Path:
     """The Windows x64 debug variant (eaw-revised-<version>-windows-x64-debug.zip).
 
     build_dir is the root build's Debug configuration; the viewer project's bin/ must hold the Debug extension
@@ -722,8 +743,11 @@ def package_debug(build_dir: Path, version: str, out: Path, godot: Path, launche
     spec = PLATFORMS["windows-x64"]
     verify_identity(expect_identity, identity_binaries(spec, build_dir, "Debug", launcher, mods_service))
     verify_kit_label(read_kit_label(), identity_binaries(spec, build_dir, "Debug", launcher, mods_service))
+    warn_missing_movie_decoder(public, movie_decoder)
+    if movie_decoder is not None:
+        movie_decoder_package.verify(movie_decoder, "windows-x64")
     out.mkdir(parents=True, exist_ok=True)
-    return build_player(archive_stem(version, "windows-x64"), spec, out, godot, launcher, importer, build_dir, mods_service, manager_artifact, launcher_pin, with_mods_manager, shader_runtime, revised_layer, allow_missing_revised_layer, public, readme_note, import_godot)
+    return build_player(archive_stem(version, "windows-x64"), spec, out, godot, launcher, importer, build_dir, mods_service, manager_artifact, launcher_pin, with_mods_manager, shader_runtime, revised_layer, allow_missing_revised_layer, public, readme_note, import_godot, movie_decoder)
 
 
 # The Linux x64 player zip is the input of tools/release/linux_appimage.py and the Linux player gate, not a release
@@ -827,6 +851,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--launcher-pin", type=Path, default=launcher_artifact.DEFAULT_PIN)
     parser.add_argument("--with-mods-manager", action="store_true", help="include the pinned manager and mods service")
     parser.add_argument("--shader-runtime", type=Path, help="offline verified optional shader DLL package; activation stays off")
+    parser.add_argument("--movie-decoder", type=Path,
+                        help="the movie decoder package of this platform (tools/ffmpeg_package/package.py --build) for the player folder")
     parser.add_argument("--revised-layer", type=Path, default=Path(os.environ["EAWR_REVISED_LAYER_DIR"]) if os.environ.get("EAWR_REVISED_LAYER_DIR") else None)
     parser.add_argument("--allow-missing-revised-layer", action="store_true", help="warn instead of failing for preview packages")
     parser.add_argument("--public", action="store_true", help="require the reviewed Revised layer and release symbols")
@@ -848,6 +874,8 @@ def main(argv: list[str]) -> int:
             print(f"package_release: cannot read --notes-file: {error}", file=sys.stderr)
             return 1
         manifest_notes = f"{note}\n\n{body}".strip() if note else body
+    if args.movie_decoder is not None:
+        manifest_notes = movie_decoder_package.with_credit(manifest_notes)
     try:
         with contextlib.ExitStack() as resources:
             if args.sums_only:
@@ -893,7 +921,7 @@ def main(argv: list[str]) -> int:
                                            launcher_pin=args.launcher_pin, with_mods_manager=args.with_mods_manager,
                                            expect_identity=args.expect_identity, shader_runtime=args.shader_runtime, revised_layer=args.revised_layer,
                                            allow_missing_revised_layer=args.allow_missing_revised_layer, public=args.public,
-                                           readme_note=note, import_godot=args.linux_import_godot)]
+                                           readme_note=note, import_godot=args.linux_import_godot, movie_decoder=args.movie_decoder)]
                 else:
                     files = package(args.build_dir, args.platform, args.version, args.out, args.godot, args.launcher,
                                     mods_service=args.mods_service, manager_artifact=args.launcher_artifact,
@@ -901,7 +929,7 @@ def main(argv: list[str]) -> int:
                                     expect_identity=args.expect_identity, shader_runtime=args.shader_runtime, revised_layer=args.revised_layer,
                                     allow_missing_revised_layer=args.allow_missing_revised_layer, public=args.public,
                                     readme_note=note, import_godot=args.linux_import_godot,
-                                    linux_viewer=args.linux_viewer)
+                                    linux_viewer=args.linux_viewer, movie_decoder=args.movie_decoder)
             if not args.debug:
                 if not args.sums_only:
                     player = next((f for f in files if f.name.endswith("-windows-x64-player.zip")), None)

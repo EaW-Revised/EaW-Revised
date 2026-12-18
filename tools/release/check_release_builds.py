@@ -6,8 +6,8 @@
 The lobby admits a player only with the host's exact build identity (<version>+<commit>+gcsync<N>, net::validate_online_build).
 A Linux package built from another commit than the Windows one therefore cannot play with it, even with the same version
 number. This reads the identity out of the binaries in every release zip and Linux AppImage of the folder and compares
-them with each other and with the build_id of the update manifests. Nothing is executed. Reading an AppImage needs
-unsquashfs (squashfs-tools).
+them with each other and with the build_id of the update manifests. Nothing of the game is executed. Reading an AppImage needs
+unsquashfs (squashfs-tools); on Linux without it the AppImage's own `--appimage-extract` unpacks a copy of it.
 """
 from __future__ import annotations
 
@@ -53,6 +53,16 @@ def squashfs_offset(image: Path) -> int:
     return offset
 
 
+def extract_appimage(image: Path, work: Path, folder: Path) -> None:
+    """Unpack an AppImage with its own runtime (`--appimage-extract`) into `folder`; the image is copied first, so the release
+    folder gets no execute bit and no squashfs-root."""
+    copy = work / "image.AppImage"
+    shutil.copyfile(image, copy)
+    copy.chmod(0o755)
+    subprocess.run([str(copy), "--appimage-extract"], cwd=work, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    (work / "squashfs-root").rename(folder)
+
+
 def archive_files(path: Path):
     """(name, bytes) of every file in a release archive that must carry an identity."""
     if path.suffix == ".zip":
@@ -62,13 +72,17 @@ def archive_files(path: Path):
                     yield name, archive.read(name)
         return
     tool = shutil.which("unsquashfs")
-    if tool is None:
+    if tool is None and not sys.platform.startswith("linux"):
         raise ValueError(f"{path.name} cannot be read: install squashfs-tools (unsquashfs)")
     offset = squashfs_offset(path)
     with tempfile.TemporaryDirectory(prefix="eawr-release-builds-") as temporary:
         folder = Path(temporary) / "image"
-        subprocess.run([tool, "-q", "-n", "-no-xattrs", "-d", str(folder), "-o", str(offset), str(path)], check=True,
-                       stdout=subprocess.DEVNULL)
+        if tool is None:
+            # Linux without squashfs-tools (the build host has none): the AppImage unpacks itself, no FUSE needed.
+            extract_appimage(path, Path(temporary), folder)
+        else:
+            subprocess.run([tool, "-q", "-n", "-no-xattrs", "-d", str(folder), "-o", str(offset), str(path)], check=True,
+                           stdout=subprocess.DEVNULL)
         for file in sorted(folder.rglob("*")):
             name = file.relative_to(folder).as_posix()
             if CARRIERS.search(name) and file.is_file() and not file.is_symlink():

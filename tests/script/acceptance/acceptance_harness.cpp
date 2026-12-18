@@ -200,6 +200,20 @@ void test_pglua() {
     auto bad_id_result = eawr::script::convert_pglua(bad_id, "synthetic/id.pglua");
     expect(!bad_id_result && bad_id_result.error().code == eawr::script::diagnostic_codes::load_parse,
         "nonpositive persistence ID is rejected");
+    // SELF with a constant operand past the (empty) constant list: the listing of a compiled script reads it.
+    auto bad_self = valid;
+    const auto self_of_constant = (250U << 6U) | 11U;
+    for (unsigned shift = 0; shift != 32; shift += 8) {
+        bad_self[70 + shift / 8] = static_cast<std::byte>((self_of_constant >> shift) & 0xffU);
+    }
+    auto bad_self_result = eawr::script::convert_pglua(bad_self, "synthetic/self.pglua");
+    expect(!bad_self_result && bad_self_result.error().code == eawr::script::diagnostic_codes::load_parse,
+        "a SELF key outside the constants is rejected");
+    auto no_string = tagged_chunk(std::byte{4});
+    no_string.insert(no_string.begin() + 63, 4, std::byte{0}); // the string's stored length, zero
+    auto no_string_result = eawr::script::convert_pglua(no_string, "synthetic/no-string.pglua");
+    expect(!no_string_result && no_string_result.error().code == eawr::script::diagnostic_codes::load_parse,
+        "a string constant without its bytes is rejected");
     auto bad_opcode = valid;
     bad_opcode[70] = std::byte{35};
     auto bad_opcode_result = eawr::script::convert_pglua(

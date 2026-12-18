@@ -78,6 +78,10 @@ struct CreditsLine final {
 // blank line.
 [[nodiscard]] std::vector<CreditsLine> credits_lines(const data::ui::TextDatabase& database);
 
+// The notice of the movie decoder's libraries (FFmpeg, LGPL 2.1) with its licence and source, added after the
+// data's lines when the decoder is installed (CRD-11). These are project lines, not data.
+void append_decoder_notice(std::vector<CreditsLine>& lines);
+
 // Where each item is at a time into the roll. Items are the text lines, then the logos present.
 class CreditsRoll final {
 public:

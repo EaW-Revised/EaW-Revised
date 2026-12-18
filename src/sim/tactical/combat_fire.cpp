@@ -58,13 +58,24 @@ core::Result<CombatStep> UnitCombat::run() {
         ship_target();
         point_object_turret_target();
         // OR-23: an ordered hardpoint lasts while the order's target stands and so does it; then
-        // the unit goes back to picking the target's nearest hardpoint (OR-24).
+        // the unit goes back to picking the target's nearest hardpoint (OR-24). WSQ-65: a squadron
+        // craft's held hardpoint lasts the same way.
         if (state_.attack_hardpoint != no_hardpoint) {
-            const auto* ordered = state_.direct && state_.attack_target != invalid_entity_id
+            const auto* ordered = (state_.direct || unit_.target_prepared) && state_.attack_target != invalid_entity_id
                 ? world_.resolve_target(world_.find(state_.attack_target), unit_.position)
                 : nullptr;
             if (ordered == nullptr || standing_hardpoint(*ordered, state_.attack_hardpoint) == nullptr) {
                 state_.attack_hardpoint = no_hardpoint;
+            }
+        }
+        // WSQ-66: without one, a craft of a squadron in a formation takes the formation's attachment
+        // on its autonomous target while it stands, else the target's best hardpoint as it sees it.
+        if (unit_.target_prepared && unit_.squadron_formation && !state_.direct
+            && state_.attack_hardpoint == no_hardpoint && state_.attack_target != invalid_entity_id) {
+            if (const auto* held = world_.find(state_.attack_target)) {
+                const auto* chosen = standing_hardpoint(*held, unit_.formation_hardpoint);
+                if (chosen == nullptr) chosen = best_hardpoint(world_.table, &profile_, *held, unit_.position, unit_.priority_override);
+                if (chosen != nullptr) state_.attack_hardpoint = chosen->hardpoint;
             }
         }
         face_target();
@@ -210,7 +221,8 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
         // best hardpoint (WCC-18) to the attack target when it acquired it (G-W3, OR-24), so it is
         // the weapon's aimed hardpoint just like an ordered one (WWP-50).
         // OR-25: the ordered hardpoint of the ordered target, with no fallback to another point.
-        if (!resolved_craft && target_id == state_.attack_target && state_.direct) {
+        // WSQ-65: a squadron craft's weapons fire at its held hardpoint the same way.
+        if (!resolved_craft && target_id == state_.attack_target && (state_.direct || unit_.target_prepared)) {
             if (const auto* ordered = standing_hardpoint(*target, state_.attack_hardpoint)) {
                 if (facing_only) aim->hardpoint = ordered->hardpoint; // Keep the target reference, not its aim point.
                 else aim = Aim{world_point(*target, ordered->position), ordered->hardpoint};

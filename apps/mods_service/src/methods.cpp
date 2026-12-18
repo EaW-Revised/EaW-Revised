@@ -90,6 +90,7 @@ constexpr std::array kMethods{
     MethodEntry{"copy.strings", &method_copy_strings, false},
     MethodEntry{"files.page", &method_files_page, false},
     MethodEntry{"game.find", &method_game_find, false},
+    MethodEntry{"gamedata.report", &method_gamedata_report, false},
     MethodEntry{"hello", &method_hello, true},
     MethodEntry{"loadcheck.cancel", &method_loadcheck_cancel, false},
     MethodEntry{"loadcheck.result", &method_loadcheck_result, false},

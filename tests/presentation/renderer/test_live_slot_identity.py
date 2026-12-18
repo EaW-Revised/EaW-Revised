@@ -134,11 +134,13 @@ struct LiveSessionView {
     bool container_without_slot(tactical::TypeId) const { return false; }
     bool model_pending(tactical::PlayerId, tactical::TypeId) const { return false; }
     void note_spawned(tactical::TypeId) const {}
+    void bind_debris(sim::EntityId, std::size_t) {}
     void note_slotless(sim::EntityId, tactical::TypeId, tactical::PlayerId) {}
     void note_growth_failed(const std::string&, sim::EntityId) {}
     LaunchSlot& bind_slot_identity(sim::EntityId entity, LaunchSlot& real, tactical::TypeId type, tactical::PlayerId owner);
     void release_dead_slots(const tactical::TacticalSnapshot& latest);
     std::optional<std::size_t> ship_of(sim::EntityId entity, tactical::TypeId type, tactical::PlayerId owner);
+    bool takes_projectile_slot(std::size_t) const { return false; } // no projectile pool here
 };
 __VISIBLE_SHIP__
 __BIND_SLOT__

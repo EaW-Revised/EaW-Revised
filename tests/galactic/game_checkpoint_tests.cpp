@@ -1759,6 +1759,21 @@ void refusals() {
         expect(!refused && refused.error().code == cp::diagnostic_codes::version
             && refused.error().message.find("unsupported galaxy section version " + std::to_string(cp::galaxy_section_version - 1)) != std::string::npos,
             "a save with the previous galaxy section version is refused by its version");
+        // #10814: the lobby's setup reading (the multiplayer load list) names the same reason, on both sides of this build.
+        auto newer = original;
+        for (auto& section : newer.sections) if (section.version == cp::galaxy_section_version) ++section.version;
+        for (const auto& [container, expected] : {std::pair{&older, "save version too old"}, std::pair{&newer, "save version too new"}}) {
+            const auto setup_refusal = cp::inspect_game_setup(*container);
+            const auto timeout_refusal = cp::inspect_game_vote_timeout(*container);
+            expect(!setup_refusal && !timeout_refusal && setup_refusal.error().message.find(expected) == 0
+                    && setup_refusal.error().message.find("this build reads " + std::to_string(cp::galaxy_section_version)) != std::string::npos
+                    && timeout_refusal.error().message == setup_refusal.error().message,
+                "the setup readers name the save version and both numbers");
+        }
+        // The version is named ahead of the identities an older save usually differs in as well.
+        auto other = identities; other.content[0] ^= 1;
+        const auto both = cp::load_game_checkpoint(file, other, {}, executor);
+        expect(!both && both.error().message.find("save version too old") == 0, "an older save of other data is refused by its version");
     }
     auto missing = original; missing.sections.erase(missing.sections.begin() + 2); unchanged(take(cp::write_checkpoint(missing)), identities);
     expect(!running.session.submit({{10, {1}, 12}, galactic::PauseGalaxy{}}), "accepted future cursor restored");
@@ -2905,6 +2920,35 @@ void debug_console_phase1() {
     }
 }
 
+// #10793: the tech cheat past the supported level is refused and the campaign runs on; where the agreed setup gives a
+// player more than the engine's five, that level is supported and the retained timeline carries it.
+void debug_console_tech_limit() {
+    const eawr::sim::InlineExecutor serial;
+    for (const std::int64_t authored : {std::int64_t{5}, std::int64_t{10}}) {
+        auto config = tech_setup();
+        config.player_economy->players.front().maximum_tech = authored;
+        const auto identities = cp::game_identities(config);
+        const auto bind = [](campaign::GameSession& game) { return campaign::bind_debug_console_verbs(game, {}); };
+        auto game = take(campaign::GameSession::create(config)); check(bind(game));
+        std::size_t refusals{};
+        const auto run = [&](std::uint64_t ticks) {
+            for (std::uint64_t i = 0; i < ticks; ++i)
+                for (const auto& diagnostic : take(game.step(serial)).diagnostics)
+                    refusals += diagnostic.message.find("past the highest supported level") != std::string::npos ? 1U : 0U;
+        };
+        const auto account = [&]() { return game.galaxy().snapshot()->player_economy()->players.front(); };
+        check(game.submit({{1, {1}, 1}, galactic::encode_debug_verb(galactic::DebugTechArgs{1, authored})}));
+        check(game.submit({{5, {1}, 2}, galactic::encode_debug_verb(galactic::DebugTechArgs{1, authored + 1})}));
+        run(20);
+        expect(account().current_tech == authored && account().maximum_tech == authored && refusals == 1,
+            "a tech level past the supported maximum is refused by name and changes nothing");
+        const auto saved = take(cp::save_game_checkpoint(game, identities));
+        cp::GameLoadOptions options; options.configure_session = bind;
+        auto loaded = take(cp::load_game_checkpoint(saved, identities, options, RestoreExecutor(serial)));
+        expect(loaded.session.state_sha256() == game.state_sha256(), "the save at the maximum loads again");
+    }
+}
+
 // RCC-117: journalled galactic victory survives replay and direct save restore.
 void debug_victory_roundtrip() {
     auto config = victory_setup(); config.debug_commands = true;
@@ -3197,7 +3241,7 @@ void timeline_contracts() {
         (void)take(loaded.session.step(executor));
         expect(take(loaded.session.active_timeline()) == 4 && loaded.session.galaxy().clock().pause_depth == 1,
             "WGA-379: paused admitted shared-mode invocation refreshes timeline");
-        expect(!loaded.session.restore_timeline({6, {}}) && take(loaded.session.active_timeline()) == 4,
+        expect(!loaded.session.restore_timeline({-1, {}}) && take(loaded.session.active_timeline()) == 4,
             "range refusal leaves retained state intact");
         const auto record = child(config); const auto content = fight_content(record);
         auto child_factory = game.child_timeline_reader_factory();
@@ -3265,10 +3309,10 @@ void timeline_contracts() {
             && !child_factory({campaign::SessionMode::battle, record.id + 1})(),
             "finalized fixed-child callback and immutable history survive original owner expiry");
         child_loaded.session.set_child_timeline_tech([](campaign::ModeId, std::span<const galactic::GalacticPlayer>) {
-            static const std::array<std::int64_t, 3> invalid{6, 0, 0};
-            return eawr::core::Result<std::span<const std::int64_t>>::success(invalid);
+            static const std::array<std::int64_t, 3> above{6, 0, 0};
+            return eawr::core::Result<std::span<const std::int64_t>>::success(above);
         });
-        expect(!child_loaded.session.step(executor), "WGA-378 refuses out-of-range maximum rather than clamping");
+        expect(bool(child_loaded.session.step(executor)), "#10793: a level above the engine range never stops the session");
     }
 }
 // #4921: a solo observer who saves on the battle-summary screen of a tactical return saves a session whose galaxy is
@@ -3816,7 +3860,7 @@ int case_galactic_game_checkpoint_tests(int argc, char** argv) {
         if (argc == 3 && std::string_view(argv[1]) == "--other-build-battle-records") {
             other_build_battle_records(argv[2]); other_build_pending_record(argv[2]); return failures == 0 ? 0 : 1;
         }
-        squadron_refill_rule(); squadron_refill_battle(); squadron_refill_reinforcement(); pending_actor_checkpoint_roundtrip(); mod_description_contracts(); resume_metadata_contracts(); agreed_capture_contracts(); save_log_line_contracts(); nested_child_commands(); debug_console_backbone(); debug_console_phase1(); debug_victory_roundtrip(); large_blob_contracts<GalacticArchive>("galactic"); large_blob_contracts<TacticalArchive>("tactical"); direct_child_refusals(); direct_restore_equality(); eight_side_checkpoint_roundtrip(); owner_journal_refusal(); owner_journal_after_rebase(); human_command_history_growth(); future_native_frontier(); scripted_roundtrip(); script_binding_upgrade_checkpoint(); goal_identity_detail_contracts(); object_script_checkpoint(); on_demand_scripted_session(); attached_object_script_checkpoint(); object_script_random_and_planet_calls(); object_script_load_errors_are_published(); victory_tail_barrier(); victory_tail_refusals(); hero_return_tail_barrier(); story_clock_refusals(); pending_conflict_resave(); player_paused_ai_lead_resave();
+        squadron_refill_rule(); squadron_refill_battle(); squadron_refill_reinforcement(); pending_actor_checkpoint_roundtrip(); mod_description_contracts(); resume_metadata_contracts(); agreed_capture_contracts(); save_log_line_contracts(); nested_child_commands(); debug_console_backbone(); debug_console_phase1(); debug_console_tech_limit(); debug_victory_roundtrip(); large_blob_contracts<GalacticArchive>("galactic"); large_blob_contracts<TacticalArchive>("tactical"); direct_child_refusals(); direct_restore_equality(); eight_side_checkpoint_roundtrip(); owner_journal_refusal(); owner_journal_after_rebase(); human_command_history_growth(); future_native_frontier(); scripted_roundtrip(); script_binding_upgrade_checkpoint(); goal_identity_detail_contracts(); object_script_checkpoint(); on_demand_scripted_session(); attached_object_script_checkpoint(); object_script_random_and_planet_calls(); object_script_load_errors_are_published(); victory_tail_barrier(); victory_tail_refusals(); hero_return_tail_barrier(); story_clock_refusals(); pending_conflict_resave(); player_paused_ai_lead_resave();
         admission_and_fixups(); prebattle_autosave_admission(); refusals(); child_roundtrip(); observer_load_clock(); child_return_and_future_input();
         scripted_child_barriers(); child_casualty_return(); child_despawn_return(true); child_despawn_return(false); child_reinforcement_return();
         if (argc != 2) throw std::runtime_error("expected corpus directory");

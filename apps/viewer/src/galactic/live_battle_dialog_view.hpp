@@ -53,6 +53,12 @@ public:
     bool reuse(const platform::LiveGameFrame& frame, sim::galactic::SeatId seat,
         sim::galactic::PlayerId local, BattleSummaryAcknowledgements acknowledged, std::uint64_t metadata,
         const campaign::ConflictRecord* fallback = nullptr) {
+        // #10803: an open join is a view of the current tick (countdown, side buttons, closing), never a retained summary.
+        // Without this an earlier battle's result froze a later battle's join prompt as it opened.
+        if (frame.battle_join && (platform::battle_join_open(frame)
+                || std::find(frame.battle_join->pending.begin(), frame.battle_join->pending.end(), seat) != frame.battle_join->pending.end())) {
+            valid_ = false; return false;
+        }
         const auto* context = frame.result_conflict ? frame.result_conflict.get() : fallback;
         const bool tactical = frame.result && context && frame.result->conflict == context->id
             && !acknowledged.contains(frame.result->conflict);

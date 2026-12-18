@@ -46,6 +46,8 @@ private:
     bool accept_loaded(std::unique_ptr<platform::PreparedLiveRestore>, bool at_start = false);
     void finish_load();
     bool refuse_load(std::string text, bool at_start);
+    // #10814: the refusal text for a failed restore of `name`, with the mod differences when the game data differs.
+    [[nodiscard]] std::string load_refusal(const core::Diagnostic& diagnostic, const std::string& name) const;
     enum class Screen { escape, save, load };
     enum class Modal { none, overwrite, erase, progress_save, progress_load, acknowledgement, quit, mod_confirmation, checking_mods };
     void show_screen(Screen);
@@ -76,6 +78,7 @@ private:
     Modal modal_{Modal::none};
     std::shared_ptr<void> digest_wait_;
     std::string pending_name_;
+    std::string loading_name_; // the save of the running restore
     bool pending_overwrite_{}, pending_quick_{}, quick_route_{}, pending_autosave_quit_{};
     std::optional<platform::LiveSavePhase> quit_autosave_phase_; // reported, never gating
     std::int64_t selected_index_{-1};

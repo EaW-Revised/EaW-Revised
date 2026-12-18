@@ -1007,6 +1007,8 @@ core::Result<bool> session_detail::Tick::redirect_projectile_impact(const UnitSt
         const auto handlers = impl_->redirect_blaster_handlers(target->second, source->second, staging_->ledgers.value(),
             named_ability_locks_);
         bool deflected = false;
+        std::uint32_t outcome = hit_outcome_redirected;
+        CombatRandom absorb_random(impl_->setup.seed, tick, projectile.id, absorb_blaster_slot);
         CombatRandom random(impl_->setup.seed, tick, projectile.id, redirect_blaster_slot);
         CombatRandom direction_random(impl_->setup.seed, tick, projectile.id, redirect_blaster_direction_slot);
         for (const auto* handler : handlers) {
@@ -1030,6 +1032,33 @@ core::Result<bool> session_detail::Tick::redirect_projectile_impact(const UnitSt
                 if (selected) shot = &*selected;
             }
             if (!shot) continue;
+            if (handler->kind == SpecialAbilityKind::absorb_blaster) {
+                // WABS-03: missiles and grenades are refused before the draw.
+                if (!shot->absorbable) continue;
+                // WAR-126: the handlers run only for positive damage to a living unit that can take it.
+                if (!target->second.durability || target->second.durability->hull.raw() <= 0
+                    || target->second.script_invulnerable || detail::primary_damage(projectile).raw() <= 0) continue;
+                if (const auto* own = impl_->health_profile(target->second); !own || own->scenario_invulnerable) continue;
+                // WABS-04: a uniform Q24 draw in [0, 1) strictly below the chance.
+                const auto draw = absorb_random.uniform(0, static_cast<std::uint32_t>(math::Fixed::scale - 1));
+                if (static_cast<std::int64_t>(draw) >= handler->absorb_chance.raw()) continue;
+                // WABS-05: the hit is cancelled and the hull gains a share of the type's damage plus the amount,
+                // up to its maximum. Shields are untouched.
+                auto& unit = target->second;
+                const auto* health = impl_->health_profile(unit);
+                math::Fixed share, gain, healed;
+                if (!math::try_multiply(shot->absorb_damage, handler->absorb_percentage, share)
+                    || !math::try_add(share, handler->absorb_amount, gain) || !math::try_add(unit.durability->hull, gain, healed))
+                    return core::Result<bool>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,
+                        "absorbed damage exceeds the health range"));
+                healed = std::min(healed, health->max_hull);
+                if (healed > unit.durability->hull) {
+                    unit.durability->hull = healed;
+                    outcome |= hit_outcome_absorbed;
+                }
+                deflected = true;
+                break;
+            }
             const auto defender_transform = math::to_matrix(target->second.state.rotation, target->second.state.position);
             const auto attacker_transform = math::to_matrix(source->second.state.rotation, source->second.state.position);
             if (!defender_transform || !attacker_transform) return core::Result<bool>::failure(
@@ -1061,7 +1090,7 @@ core::Result<bool> session_detail::Tick::redirect_projectile_impact(const UnitSt
         if (deflected) {
             combat_events.push_back(CombatEvent{tick, CombatEventKind::projectile_hit, projectile.shooter,
                 projectile.weapon, *flight->hit, hardpoint == hull_target ? no_hardpoint : hardpoint,
-                flight->from, flight->contact, hit_outcome_redirected, projectile.target});
+                flight->from, flight->contact, outcome, projectile.target});
             auto delivered = deliver_blast(flight_index);
             if (!delivered) return core::Result<bool>::failure(delivered.error());
             return core::Result<bool>::success(true);
@@ -1465,6 +1494,7 @@ core::Result<void> session_detail::Tick::late_impacts() {
             + (defense == craft_defense.end() ? 0 : defense->second.raw())
             + (target->second.arrival_vulnerable_until ? impl_->economy.vulnerability.raw() : 0));
         Hit hit{nested->damage_per_frame, impl_->abilities.beam_damage_type, false, true, true, hardpoint, false, true, modifier};
+        hit.ability_damage = true;
         const auto caused = impl_->caused_damage(source->second.cause_damage_mode, source->second.state.owner);
         if (!caused) return core::Result<void>::failure(caused.error());
         hit.cause_damage_multiplier = caused.value();
@@ -1767,6 +1797,7 @@ core::Result<void> session_detail::Tick::service_buzz_droids(UnitStage& staged, 
             return core::Result<void>::success();
         // WAB-72: miscellaneous damage through the ordinary damage interface, as the energy beam.
         Hit hit{amount, damage_type, false, true, true, hardpoint, false, true, {}};
+        hit.ability_damage = true;
         hit.take_damage_multiplier = target->second.take_damage_mode;
         hit.target_script_invulnerable = target->second.script_invulnerable;
         hit.target_cannot_be_killed = target->second.script_view && target->second.script_view->cannot_be_killed;

@@ -10,6 +10,8 @@ host (tools/release/signing_host/) or as a dry run anywhere, and never on a buil
   finish  <release-dir> --signed <dir> --out <final-dir> [--notes-file <release body>]
                                               put the signed files back, rewrite runtime.json, the folder SHA256SUMS,
                                               update-manifest.json and SHA256SUMS.txt (no credentials needed)
+  installer <release-dir> --final <final-dir> build the Windows installer from the final (signed) player zip, sign its
+                                              uninstaller and the setup .exe, list it in the final SHA256SUMS.txt
   verify  <release-dir> --final <final-dir>   prove the final set: same code bytes, every allowlisted file signed,
                                               hashes and manifest consistent (osslsigncode when available)
 
@@ -45,6 +47,7 @@ sys.path.insert(0, str(ROOT / "tools" / "common"))
 import hidden_console  # noqa: E402
 hidden_console.install()
 sys.path.insert(0, str(HERE))
+import build_installer  # noqa: E402
 import update_manifest  # noqa: E402
 
 TARGETS = ROOT / "config" / "signing-targets.json"
@@ -58,6 +61,9 @@ DEFAULT_JAR = "/opt/eawr-signing/jsign-7.6.jar"
 ENV_ENDPOINT, ENV_ACCOUNT, ENV_PROFILE = "SIGNING_ENDPOINT", "SIGNING_ACCOUNT", "SIGNING_PROFILE"
 TEST_BINARY = "eawr-signing-test.exe"
 ENV_TOKEN = "SIGNING_ACCESS_TOKEN"
+# where `sign-file` (the uninstaller hook of the installer build) notes what it signed
+ENV_SIGNED_LOG = "EAWR_SIGNED_LOG"
+INSTALLER_SUFFIX = "-windows-x64-setup.exe"
 
 
 class SigningError(RuntimeError):
@@ -563,6 +569,137 @@ def finish(release_dir: Path, signed_dir: Path, out_dir: Path, notes_file: Path 
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# installer
+
+def _signed_copy(path: Path, signer: Signer) -> str:
+    """Sign one PE file in place and check that only the signature changed; the SHA-256 of the signed file."""
+    unsigned = path.read_bytes()
+    pe = parse_pe(unsigned[:65536])
+    if pe is None or pe.signed:
+        raise SigningError(f"{path.name} must be an unsigned PE file")
+    signer(path)
+    signed = path.read_bytes()
+    pe_signed = parse_pe(signed[:65536])
+    if pe_signed is None or not pe_signed.signed:
+        raise SigningError(f"{path.name}: the signer returned a file without a signature")
+    if comparable_digest(signed) != comparable_digest(unsigned):
+        raise SigningError(f"{path.name}: signing changed more than the signature")
+    return sha256_bytes(signed)
+
+
+def sign_file(path: Path, environ: dict[str, str], jar: Path | None = None, signer: Signer | None = None) -> int:
+    """Signs the uninstaller while NSIS builds the installer (`!uninstfinalize`). Not a command of its own: it needs
+    the log that `installer` reads, and a token `installer` already holds."""
+    log = environ.get(ENV_SIGNED_LOG, "")
+    account = account_values(environ)
+    if not log or account is None:
+        raise SigningError("sign-file runs only inside the installer build (sign_release.py installer)")
+    if signer is None:
+        tools = load_json(TOOLS)
+        jar = jar or Path(environ.get("SIGNING_JSIGN_JAR", DEFAULT_JAR))
+        check_jar(jar, tools)
+        token = access_token(environ, tools)
+        signer = lambda target: run_jsign(target, account, token, tools, jar, environ)  # noqa: E731
+    with tempfile.TemporaryDirectory(prefix="eawr-sign-") as work:
+        # jsign picks the format by extension, and NSIS hands over a temporary name without one
+        copy = Path(work) / "uninstall.exe"
+        copy.write_bytes(path.read_bytes())
+        digest = _signed_copy(copy, signer)
+        path.write_bytes(copy.read_bytes())
+    with open(log, "a", encoding="utf-8", newline="\n") as stream:
+        stream.write(digest + "\n")
+    return 0
+
+
+def player_zip(final_dir: Path) -> Path:
+    found = sorted(final_dir.glob("*-windows-x64-player.zip"))
+    if len(found) != 1:
+        raise SigningError(f"{final_dir}: expected exactly one Windows player zip, found {len(found)}")
+    return found[0]
+
+
+def installer(release_dir: Path, final_dir: Path, environ: dict[str, str], jar: Path | None = None,
+              signer: Signer | None = None, builder: Callable[..., Path] | None = None) -> int:
+    """Build the Windows installer from the final player zip and sign it. Runs after `finish`; the receipt ties the
+    setup file to the player zip it was built from, which `verify` checks."""
+    account = account_values(environ)
+    if account is None:
+        print("signing variables absent: DRY RUN, no installer was built")
+        return 0
+    receipt_file = final_dir / RECEIPT
+    if not receipt_file.is_file():
+        raise SigningError(f"{final_dir}: no {RECEIPT}; run finish first")
+    receipt = load_json(receipt_file)
+    if "installer" in receipt:
+        raise SigningError("the final set already has an installer; run finish again for a new one")
+    source = player_zip(final_dir)
+    sums = read_sums(final_dir / SUMS)
+    if sums.get(source.name) != sha256_file(source):
+        raise SigningError(f"{source.name} does not match the final {SUMS}")
+    env = dict(environ)
+    if signer is None:
+        tools = load_json(TOOLS)
+        jar = jar or Path(environ.get("SIGNING_JSIGN_JAR", DEFAULT_JAR))
+        check_jar(jar, tools)
+        env[ENV_TOKEN] = access_token(environ, tools)
+        env["SIGNING_JSIGN_JAR"] = str(jar)
+        signer = lambda path: run_jsign(path, account, env[ENV_TOKEN], tools, jar, env)  # noqa: E731
+    with tempfile.TemporaryDirectory(prefix="eawr-installer-") as work:
+        log = Path(work) / "signed.log"
+        env[ENV_SIGNED_LOG] = str(log)
+        hook = f'"{sys.executable}" "{Path(__file__).resolve()}" sign-file "%1"'
+        try:
+            target = (builder or build_installer.build)(source, Path(work) / "out", uninstaller_command=hook, env=env)
+        except build_installer.InstallerError as error:
+            raise SigningError(str(error)) from error
+        uninstallers = log.read_text(encoding="utf-8").split() if log.is_file() else []
+        if len(uninstallers) != 1:
+            raise SigningError("the installer build did not sign exactly one uninstaller")
+        digest = _signed_copy(target, signer)
+        final = final_dir / target.name
+        shutil.copyfile(target, final)
+    sums[final.name] = digest
+    (final_dir / SUMS).write_text("".join(f"{value}  {name}\n" for name, value in sums.items()), encoding="utf-8",
+                                  newline="\n")
+    receipt["installer"] = {"name": final.name, "sha256": digest, "payload": source.name,
+                            "payload_sha256": sha256_file(source), "uninstaller_sha256": uninstallers[0]}
+    receipt.setdefault("final", {})[final.name] = digest
+    receipt_file.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8", newline="\n")
+    print(f"installer {final}")
+    return 0
+
+
+def verify_installer(final_dir: Path, new_sums: dict[str, str], osslsigncode: str, ca_file: Path, subject: str,
+                     runner: Callable[[str, Path, Path], tuple[bool, str]]) -> list[str]:
+    """Problems with the installer of a final set; a set without one has none."""
+    receipt_file = final_dir / RECEIPT
+    record = load_json(receipt_file).get("installer") if receipt_file.is_file() else None
+    present = sorted({p.name for p in final_dir.glob("*" + INSTALLER_SUFFIX)}
+                     | {name for name in new_sums if name.endswith(INSTALLER_SUFFIX)})
+    if record is None:
+        return [f"{name} is not in the signing receipt" for name in present]
+    name = str(record.get("name", ""))
+    if present != [name] or not (final_dir / name).is_file() or new_sums.get(name) != record.get("sha256"):
+        return [f"the installer {name} is missing, unlisted in {SUMS} or not the one in the receipt"]
+    problems = []
+    path = final_dir / name
+    with path.open("rb") as stream:
+        pe = parse_pe(stream.read(65536))
+    if pe is None or not pe.signed:
+        problems.append(f"{name} is not signed")
+    elif osslsigncode:
+        ok, text = runner(osslsigncode, path, ca_file)
+        if not ok:
+            problems.append(f"{name}: osslsigncode refused it")
+        elif subject.strip() and not signer_matches_subject(text, subject):
+            problems.append(f"{name} is not signed by the expected subject")
+    payload = final_dir / str(record.get("payload", ""))
+    if not payload.is_file() or sha256_file(payload) != record.get("payload_sha256"):
+        problems.append(f"{name} was not built from the final player zip")
+    return problems
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # verify
 
 def osslsigncode_verify_command(exe: str, path: Path, ca_file: Path) -> list[str]:
@@ -637,7 +774,7 @@ def verify(release_dir: Path, final_dir: Path, osslsigncode: str = "", require_o
     if not (final_dir / SUMS).is_file():
         return [f"{final_dir}: {SUMS} is missing"]
     new_sums = read_sums(final_dir / SUMS)
-    if list(new_sums) != list(old_sums):
+    if [name for name in new_sums if not name.endswith(INSTALLER_SUFFIX)] != list(old_sums):
         problems.append(f"{SUMS} lists different files than the unsigned release")
     for name, digest in new_sums.items():
         if not (final_dir / name).is_file() or sha256_file(final_dir / name) != digest:
@@ -713,6 +850,7 @@ def verify(release_dir: Path, final_dir: Path, osslsigncode: str = "", require_o
                 problems.append("update-manifest.json does not describe the final player archive")
         except ValueError as error:
             problems.append(str(error))
+    problems += verify_installer(final_dir, new_sums, osslsigncode, ca_file, subject, runner)
     if signed_count == 0:
         problems.append("no signed executable found in the final set")
     return problems
@@ -761,6 +899,12 @@ def main(argv: list[str] | None = None, environ: dict[str, str] | None = None) -
     f.add_argument("--signed", type=Path, required=True)
     f.add_argument("--out", type=Path, required=True)
     f.add_argument("--notes-file", type=Path, help="release notes (the release body) for the final update-manifest.json")
+    i = sub.add_parser("installer", help="build and sign the Windows installer from the final player zip")
+    i.add_argument("release_dir", type=Path)
+    i.add_argument("--final", type=Path, required=True)
+    i.add_argument("--jar", type=Path)
+    h = sub.add_parser("sign-file", help="internal: signs the uninstaller while the installer is built")
+    h.add_argument("file", type=Path)
     v = sub.add_parser("verify")
     v.add_argument("release_dir", type=Path)
     v.add_argument("--final", type=Path, required=True)
@@ -778,6 +922,10 @@ def main(argv: list[str] | None = None, environ: dict[str, str] | None = None) -
             return sign_test(args.binary, args.out, environ, args.jar, None, args.osslsigncode or shutil.which("osslsigncode") or "")
         if args.command == "finish":
             return finish(args.release_dir, args.signed, args.out, args.notes_file)
+        if args.command == "installer":
+            return installer(args.release_dir, args.final, environ, args.jar)
+        if args.command == "sign-file":
+            return sign_file(args.file, environ)
         exe = args.osslsigncode or shutil.which("osslsigncode") or ""
         problems = verify(args.release_dir, args.final, exe, args.require_osslsigncode,
                           args.subject or environ.get("SIGNING_SUBJECT", ""))

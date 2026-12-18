@@ -526,20 +526,61 @@ void test_group_move() {
             "WMV-48: merge speed compatibility uses the container minimum");
         expect(positions.size() == 4, "WMV-48: the minimum-speed case retains every leader");
         if (minimum == 0) zero_positions = positions;
-        if (minimum == 4) expect(positions != zero_positions,
-            "WMV-48: compatible teams change row correction when only container minimum changes");
+        if (minimum == 4) expect(positions == zero_positions,
+            "WMV-48: the container minimum decides grouping only, not the pace of grouped teams");
         expect_workers(fixture, 30, hashes, "WMV-48 container minimum " + std::to_string(minimum));
+    }
+
+    // WMV-48, FO-11: a squadron 600 ahead of its place on a shared move slows to its craft's `Min_Speed` (1.8)
+    // and no further, though its team container authors no minimum.
+    {
+        Session fixture;
+        fixture.setup.seed = seed;
+        fixture.setup.players = players();
+        fixture.motion = motion();
+        fixture.durability = durability(1000000);
+        for (const auto id : {10U, 20U}) {
+            const auto x = id == 10 ? 0 : -600;
+            const auto y = id == 10 ? 0 : 60;
+            fixture.setup.units.push_back(unit(id, trio_type, empire, at(x, y)));
+            fixture.setup.units.push_back(unit(id + 1, craft_type, empire, at(x, y)));
+            fixture.setup.units.push_back(unit(id + 2, craft_type, empire, at(x - 20, y + 20)));
+            fixture.setup.units.push_back(unit(id + 3, craft_type, empire, at(x - 20, y - 20)));
+            fixture.setup.squadrons.push_back({id, {id + 1, id + 2, id + 3}});
+        }
+        fixture.orders = {{empire, 10, tactical::MovePayload{at(2400, 0)}, {20}}};
+        std::optional<math::Vec3> previous;
+        double slowest = 1e9;
+        double paced = 0.0;
+        // From tick 40 the leading squadron has turned onto the path; the other is still behind at tick 120.
+        const auto hashes = run(fixture, 1, 120, [&](const auto&, const auto& tick) {
+            const auto position = position_of(*tick.snapshot, 11);
+            if (position && previous && tick.completed_tick > 40) {
+                const double step = distance(*position, *previous);
+                slowest = std::min(slowest, step);
+                if (tick.completed_tick > 80) paced = std::max(paced, step);
+            }
+            previous = position;
+        });
+        expect(slowest > 1.5, "FO-11: the squadron ahead never stops, slowest step " + std::to_string(slowest));
+        expect(paced < 3.5, "FO-11: the squadron ahead still slows for the one behind, step " + std::to_string(paced));
+        expect_workers(fixture, 120, hashes, "FO-11 squadron ahead on a shared move");
     }
 
     {
         tactical::SquadronProfile parent;
-        expect(tactical::formation_member_minimum(nullptr, units(2)) == units(2),
+        auto table = motion().squadrons;
+        auto second = table.craft.front();
+        second.type_id = craft_type + 1;
+        second.min_speed = units(4);
+        table.craft = {table.craft.front(), second};
+        std::sort(table.craft.begin(), table.craft.end(),
+            [](const auto& left, const auto& right) { return left.type_id < right.type_id; });
+        expect(tactical::formation_member_minimum(table, nullptr, units(2)) == units(2),
             "FO-11: a missing team profile falls back to the leader craft minimum");
-        expect(tactical::formation_member_minimum(&parent, units(2)) == Fixed{},
-            "WMV-48: a present team profile retains its zero minimum");
-        parent.formation_min_speed = units(4);
-        expect(tactical::formation_member_minimum(&parent, units(2)) == units(4),
-            "WMV-48: a present team profile overrides the craft minimum");
+        parent.members = {craft_type, craft_type + 1};
+        expect(tactical::formation_member_minimum(table, &parent, units(2)) == units(4),
+            "WMV-48: a squadron paces down to the largest minimum of its craft, not its container's 0");
         parent.formation_type_max_speed = units(8);
         parent.formation_deceleration = units(2);
         const auto roster = tactical::formation_member_deceleration(parent, units(4), units(1));

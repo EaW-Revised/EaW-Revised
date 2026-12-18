@@ -217,6 +217,9 @@ void TcpLanMatch::cancel()  {
         erase_credentials();
         if (mapping_) drain_workers().start(std::move(mapping_));
         // The viewer stops and joins LiveSession before returning to this screen.
+        // #10816: this object hosts and joins the next game too: the finished match's chat ends with it.
+        if (chat_) { chat_->detach(); net::ActiveMatchChat::retire(chat_.get()); chat_.reset(); }
+        chat_snapshot_.reset(); announced_cheats_ = 0;
         reset_lobby();
         rejoin_session_.reset(); returning_adapter_.reset(); setup_session_.reset(); runtime_.reset(); io_->monitor.reset(); io_->application_stream = nullptr; io_->room_lifetime.reset(); adapter_ = nullptr;
         for (auto& frame : io_->transport.pending) net::erase_reconnect_secret(frame.frame);

@@ -1046,6 +1046,12 @@ core::Result<GalacticSession> GalacticSession::create(const GalacticSetup& setup
             return fail<void>(diagnostic_codes::invalid_setup, "invalid player stance journal");
         return world.set_player_stance(player, other, static_cast<GalacticSession::PlayerStance>(stance));
     });
+    impl->native_replayers.emplace(NativeEffectKind::script_deploy, [](GalacticSession& world, const NativeEffect& effect, const PartitionExecutor&) {
+        sim::detail::Reader in(effect.payload); PlayerId player{}; EntityId actor{}, planet{};
+        if (!in.read_u32(player) || !in.read_u64(actor) || !in.read_u64(planet) || !actor || in.remaining())
+            return fail<void>(diagnostic_codes::invalid_setup, "invalid script deploy journal");
+        return world.deploy_script_ability(player, actor, planet);
+    });
     impl->native_replayers.emplace(NativeEffectKind::object_despawn, [](GalacticSession& world, const NativeEffect& effect, const PartitionExecutor&) {
         sim::detail::Reader in(effect.payload); EntityId actor{};
         std::uint8_t flags{};

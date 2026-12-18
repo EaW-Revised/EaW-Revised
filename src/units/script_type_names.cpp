@@ -1,5 +1,6 @@
 #include "eawr/units/script_type_names.hpp"
 
+#include "eawr/script/script_text.hpp"
 #include "eawr/vfs/vfs.hpp"
 
 #include <algorithm>
@@ -217,10 +218,11 @@ std::vector<std::string> story_script_literals(const vfs::Vfs& filesystem, const
         const auto path = std::move(pending.back());
         pending.pop_back();
         if (!seen.insert(upper(path)).second) continue;
-        auto bytes = filesystem.open(path);
-        if (!bytes) continue;
+        const auto module_script = script::read_script(filesystem, path);
+        if (!module_script) continue;
         ScriptLiterals literals;
-        scan_script_literals({reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size()}, literals);
+        const script::SearchableScript source(module_script.value());
+        scan_script_literals(source.text(), literals);
         out.insert(out.end(), literals.strings.begin(), literals.strings.end());
         for (const auto& module : literals.modules)
             for (const auto& root : script_type_directories(false))
@@ -255,13 +257,12 @@ core::Result<ScriptTypeNames> script_type_names(const vfs::Vfs& filesystem, cons
     std::sort(paths.begin(), paths.end());
     paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
     for (const auto& path : paths) {
-        auto bytes = filesystem.open(path);
-        if (!bytes) return Result::failure(bytes.error());
-        const auto& data = bytes.value();
-        const std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
+        const auto module_script = script::read_script(filesystem, path);
+        if (!module_script) return Result::failure(module_script.error());
+        const script::SearchableScript source(module_script.value());
         ++result.files;
-        result.bytes += data.size();
-        scan_script_type_names(text, result);
+        result.bytes += module_script.value().size();
+        scan_script_type_names(source.text(), result);
     }
     std::sort(result.names.begin(), result.names.end());
     result.names.erase(std::unique(result.names.begin(), result.names.end()), result.names.end());

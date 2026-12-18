@@ -404,6 +404,27 @@ conversion; the retail rotation read-back remains unverified.
   WSQ-11/14. In particular, an idle craft without a movement formation keeps its hold point
   when its retained shared target changes. Recentring it at its current position is not part
   of the target setter or the acquisition notification.
+- **WSQ-65** (debug build, EWSQ-22/26; WCC-18; S-45 retail comparison) A craft's own find (not a
+  player's order) reaches the squadron together with the target's best hardpoint as that craft
+  sees it (WCC-18: the craft's priority set, then the hardpoint nearest the craft). The squadron
+  hands the target and that hardpoint to every member and to every weapon hardpoint of every
+  member (WSQ-47). Each craft holds the hardpoint and its weapons fire at it, and only at it, while
+  it stands (as OR-25 for an ordered one). A player-direct share keeps the order's hardpoint, or
+  none. Ships are not covered: their hand-off is WCC-17, still open (capital-combat G-2).
+  Measured on S-45 (40 seeds, the Acclamator's bombers and fighters against a held Nebulon-B): the
+  shield empties at a median of tick 1108.5 (1012 to 1208), all 40 inside the ±15 % window,
+  against 1206.5 (1012 to 1466, 7 of 40 late) before; retail 1032 and 1122. The near-side BL
+  falls at a median of 409.5 (1130 before; retail 287 and 428). The hull falls at a median of 1564
+  (1594 before; retail 1522 and 1564). Before, the bombers' first run split over FL and BL and
+  their second put every torpedo into BR. Now each run goes to one held hardpoint.
+  Retail still kills the far-side BR and FR in both recordings; ours kills BR in 11 of 40 seeds
+  and FR in 29 (tests/fidelity/README.md, time to kill).
+- **WSQ-66** (debug build, the hand-off WCC-17 describes) When a craft holds no hardpoint for its
+  target, or the one it holds is destroyed, and its squadron flies in a movement formation, the
+  craft takes the formation's attachment on that target while it stands, else the target's best
+  hardpoint as the craft sees it, and holds that one (WSQ-65). A craft whose squadron has no
+  movement formation picks nothing; its hardpoint weapons go back to the nearest hardpoint per
+  shot (space-weapon-fire W-05).
 - **WSQ-48** (debug build, EWSQ-19) The container's bounds are the union of its craft's model
   bounds; its position is their centre (unless its team locomotor holds it; hyperspace only), and
   its selection box scale twice the larger planar extent.
@@ -494,7 +515,7 @@ conversion; the retail rotation read-back remains unverified.
 | FT-01 | **differs**: FoC also drops a target that is in limbo or stealthed (WSQ-44) and re-scans an unsuitable or not-best one (WSQ-45) |
 | FT-02, FT-03 | **differs**: each craft scans around itself on a 30-to-45-frame period (WSQ-42, WSQ-43); FT-02 scans once a second for the squadron from its hold point |
 | FT-04 | same result (recording) |
-| FT-05, FT-07 | same (WSQ-43, WSQ-47) |
+| FT-05, FT-07 | same (WSQ-43, WSQ-47, WSQ-65) |
 | FT-06 | explained: the first scan comes 30 + 0..15 frames after the launch (WSQ-42), which covers the recordings' 30 to 35 (G-F5) |
 | FC-01 | same (WSQ-57) |
 | FC-02 | not settled tick-zero placement, free-space starting placements (legacy EAWR-597) |
@@ -533,6 +554,7 @@ Our code: `src/sim/tactical/fighters_motion.cpp` and `src/sim/tactical/fighters_
 | WSQ-40 | FM-08 | same |
 | WSQ-41a..d | partitioned base adoption before member scans; retained-base replacement clears member direct state | object attack-move and explicit attack adopt inside centre/extent reach; fog clears and returns, visible direct holders retain outside reach or weapon compatibility; idle/guard overrides remain autonomous; destination-stack collision fallback and complete hardpoint-stack persistence remain gaps |
 | WSQ-43, WSQ-47 | `Tick::targets` member results and `hand_target` | normalized team sharing with the actual player-direct flag |
+| WSQ-65, WSQ-66 | `commit_squadron_target` shares the finder's `best_hardpoint`; the weapon service keeps a squadron craft's standing hardpoint, re-picks it in a formation and aims only at it | same |
 | WSQ-42 | `target_combat` in partitioned member preparation | per-member collection box, own 30 + 0..15 clock and formation diversion admission; guard candidates admit from the guarded destination; launch admission delay retained |
 | WSQ-44, WSQ-45 | `UnitCombat::ship_target`, shared target-loss commit | live/hostile/visible checks, member admission with facing-dependent hard extent, and better-target rescan; `commit_squadron_target` shares a held target's loss with the team, its members and the formation destination, then ends the combat; stealth and detailed limbo service remain outside this port |
 | WSQ-46 | separate shared team target and active formation destination; sparse per-frame mismatch notification | WMV-17 allowance-circle admission of a non-player find always runs and gates only movement diversion (WDF-03); a player's attack sets the destination and starts the FA-07 approach without splitting the base destination (WMV-18); initial sharing and WSQ-20 roster pairing survive refusal; WDF-02 retains targets without a formation and otherwise checks the active destination |

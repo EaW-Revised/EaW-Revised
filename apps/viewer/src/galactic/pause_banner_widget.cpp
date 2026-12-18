@@ -239,7 +239,10 @@ void PauseBannerWidget::service(GalacticMode::State& state) {
     // #10375: a seat that stays out of a running battle sees its held galaxy as a paused game (the clock belongs to the battle, the
     // seat's own paused-galaxy orders work); the banner's Resume stays dead, only the battle's end releases the hold.
     const bool held_for_battle = state.stayout_orders_open;
-    const bool shown = (player_paused || held_for_battle) && !state.tactical && !state.loading;
+    // #10797: no banner behind any battle prompt (side choice, fight choice, waiting, auto-resolve, summary), whoever paused
+    // or holds the clock; it returns when the prompt closes and the galaxy is still paused.
+    const bool prompted = state.battle_dialog && state.battle_dialog->visible();
+    const bool shown = (player_paused || held_for_battle) && !prompted && !state.tactical && !state.loading;
     overlay_->show_paused(shown);
     // #10375: while that battle runs and the join prompt is gone, the banner reads "Battle in progress: <planet>" and its
     // button is "Watch battle".

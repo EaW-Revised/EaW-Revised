@@ -109,6 +109,7 @@ struct SerialContinuation {
     std::size_t binding{};      // index into Shared::bindings
     ValueList arguments;        // the binding's own arguments (self already dropped / bound handle inserted)
     std::string call_site;      // the Lua call site, taken while the caller frame was on the stack
+    std::string host_site;      // the same with a session module's line, for the diagnostic only: never pushed to Lua (CS-05)
     std::size_t slot{};         // the thread slot that is suspended
     Mark resume_mark;           // the Mark the pump took just before the interrupted lua_resume
     std::size_t event{};        // cursor: the inbox event whose pump was interrupted (when not `automatic`)

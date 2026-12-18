@@ -79,7 +79,7 @@ public:
         return !allied(owner) && flags.contains("ENEMY");
     }
     // WGA-126..140: the AI's execution routes, built from the completed world instead of read from its periodic table.
-    [[nodiscard]] std::optional<std::vector<ai::GalacticExecutionRoute>> routes(std::string& why) const {
+    [[nodiscard]] std::optional<ga::ExecutionRouteBuild> routes(std::string& why) const {
         const auto& players = facts_.players;
         const auto& production = snapshot_->production();
         if (!production || !players.maximum_fleet_distance || !players.script_world) { why = "the route facts are not available"; return {}; }
@@ -107,7 +107,7 @@ public:
         const sim::InlineExecutor executor; // a script call can already be inside a worker phase
         auto built = ga::build_execution_routes(input, executor);
         if (!built) { why = built.error().message; return {}; }
-        return std::move(built.value().rows);
+        return std::move(built.value());
     }
     // FT-08/15: the route's threat is at most the policy's tolerance; no route reads as threat 6553500.
     [[nodiscard]] bool reachable(Reach reach, const std::vector<ai::GalacticExecutionRoute>& rows, gc::PlanetId source, gc::PlanetId candidate) const {
@@ -138,6 +138,55 @@ Real square_distance(const sim::math::Vec3& a, const sim::math::Vec3& b) {
 }
 } // namespace
 
+sim::math::Vec3 story_origin() { return {}; }
+
+script::numeric::LuaNumber story_distance(const sim::math::Vec3& a, const sim::math::Vec3& b) {
+    return ai::to_single(ai::square_root(square_distance(a, b)));
+}
+
+// GA-02 / WGA-465: the AI player's execution route between two planets, each hop a planet, built from the completed world
+// like FindTarget's routes. The original reports a bad call and answers nothing; the script goes on.
+core::Result<auth::ValueList> story_find_path(const StoryTargetFacts& facts, auth::BindingContext& context,
+    const auth::ValueList& arguments, const std::shared_ptr<const gc::GalacticSnapshot>& snapshot) {
+    const auto refuse = [&context](std::string text) {
+        context.report(auth::codes::script_warning, "Find_Path -- " + std::move(text));
+        return Values::success({});
+    };
+    if (arguments.size() != 3) return refuse("invalid number of parameters.  Expected 3, got " + std::to_string(arguments.size()) + ".");
+    const auto& players = facts.players;
+    const auto* owner = std::get_if<auth::Handle>(&arguments[0].data);
+    const auto known = std::find_if(players.players.begin(), players.players.end(), [&](const auto& row) {
+        return owner && owner->kind == script::foc::handle_player && row.id == owner->id; });
+    if (known == players.players.end()) return refuse("invalid parameter type for parameter 1.  Expected player.");
+    if (!snapshot) return refuse("the galaxy is not available");
+    std::array<gc::PlanetId, 2> ends{};
+    for (std::size_t i = 0; i < 2; ++i) {
+        const auto* at = std::get_if<auth::Handle>(&arguments[i + 1].data);
+        const auto planets = snapshot->planets();
+        if (!at || (at->kind != script::foc::handle_game_object && at->kind != handle_story_ai_target)
+            || std::none_of(planets.begin(), planets.end(), [&](const auto& row) { return row.id == at->id; }))
+            return refuse("invalid parameter for parameter " + std::to_string(i + 2) + ".  This needs to be a valid planet (or wrapper round one)");
+        ends[i] = at->id;
+    }
+    if (!known->ai && !known->ai_player) return refuse("can't do this from the point of view of non-ai players");
+    const Search search(facts, known->id, snapshot);
+    std::string why;
+    auto built = search.routes(why);
+    const auto count = snapshot->planets().size();
+    context.charge_host_work(count * count * auth::host_record_visit_units);
+    if (!built) {
+        context.report(auth::codes::unsupported_api, "Find_Path returned nil: " + why);
+        return Values::success({});
+    }
+    ga::ExecutionRoutes routes; routes.available = true; routes.paths = built->paths;
+    auto path = ga::cached_execution_path(routes, known->id, ends[0], ends[1]);
+    if (!path) return Values::failure(path.error());
+    auth::ValueList hops;
+    for (const auto planet : path.value().planets)
+        hops.push_back(auth::Value{auth::Handle{script::foc::handle_game_object, planet}});
+    return Values::success({auth::Value{std::move(hops)}});
+}
+
 core::Result<auth::ValueList> story_reachable_target(const StoryTargetFacts& facts, auth::BindingContext& context,
     const auth::ValueList& arguments, const std::shared_ptr<const gc::GalacticSnapshot>& snapshot,
     const std::function<core::Result<StoryObjectPlace>(std::uint64_t)>& place_of) {
@@ -157,7 +206,8 @@ core::Result<auth::ValueList> story_reachable_target(const StoryTargetFacts& fac
     const auto* owner = std::get_if<auth::Handle>(&arguments[0].data);
     const auto known = std::find_if(players.players.begin(), players.players.end(), [&](const auto& row) {
         return owner && owner->kind == script::foc::handle_player && row.id == owner->id; });
-    if (known == players.players.end() || !known->ai) return refuse("Parameter 1 is not a valid AI player.");
+    // The original asks for the player's AI player, which the campaign's AI_Player_Control also gives the human.
+    if (known == players.players.end() || (!known->ai && !known->ai_player)) return refuse("Parameter 1 is not a valid AI player.");
     const auto player = known->id;
     const auto* function = std::get_if<std::string>(&arguments[1].data);
     if (!function) return refuse("Parameter 2 is not a valid string");
@@ -228,7 +278,7 @@ core::Result<auth::ValueList> story_reachable_target(const StoryTargetFacts& fac
             context.report(auth::codes::unsupported_api, "FindTarget returned nil: " + why);
             return Values::success({});
         }
-        std::erase_if(candidates, [&](auto candidate) { return !search.reachable(*reach, *rows, source, candidate); });
+        std::erase_if(candidates, [&](auto candidate) { return !search.reachable(*reach, rows->rows, source, candidate); });
     }
     std::optional<GalacticScriptView> general;
     if (players.script_world) general.emplace(GalacticScriptView{*players.script_world, snapshot, nullptr});

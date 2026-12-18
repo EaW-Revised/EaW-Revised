@@ -10,6 +10,7 @@
 
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/data/xml.hpp"
+#include "eawr/mods/game_layout.hpp"
 #include "eawr/presentation/godot/renderer.hpp"
 #include "eawr/vfs/vfs.hpp"
 
@@ -72,8 +73,9 @@ constexpr std::size_t attract_note_limit = 64;
 // The installation's mounted layers and effective catalog, as MapMode mounts them for a map run.
 [[nodiscard]] std::shared_ptr<const BattleContent> mount_content(const AttractRunner::Options& options,
                                                                   std::string& failure) {
-    const std::filesystem::path expansion = options.game_root / "corruption" / "Data";
-    const std::filesystem::path base = options.game_root / "GameData" / "Data";
+    const auto folders = mods::game_folders(options.game_root);
+    const std::filesystem::path expansion = folders.expansion / "Data";
+    const std::filesystem::path base = folders.base / "Data";
     if (!std::filesystem::is_directory(base)) {
         failure = "the attract requires an installation with GameData/Data";
         return nullptr;

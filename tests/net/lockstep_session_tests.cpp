@@ -909,13 +909,14 @@ void adaptive_wire_and_gate() {
             continue;
         }
         if (departures) {
-            expect(result && match.adapters[0].tick == 140 && match.sessions[0].input_delay() == 4,
-                "departure waits at the unretained timing boundary without stepping");
-            const auto expired = match.sessions[0].pump(round + 1000);
-            expect(!expired && expired.error().code == net::timing_errors::timeout,
-                "missing timing proof expires rather than inventing retention");
-            const auto repeated = match.sessions[0].pump(round + 1001);
-            expect(!repeated && repeated.error().code == net::timing_errors::timeout, "timing expiry is latched");
+            // #10791: a sole survivor's departure no longer waits for a vote nobody can cast. The departure rules answer
+            // at once (here: a lost connection), and the unagreed delay is still never applied.
+            expect(!result && result.error().code == net::session_errors::stalled,
+                "a sole survivor's departure rules decide instead of the vote clock");
+            expect(match.adapters[0].tick == 140 && match.sessions[0].input_delay() == 4,
+                "missing timing proof never steps or applies the proposed delay");
+            const auto repeated = match.sessions[0].pump(round + 1);
+            expect(!repeated && repeated.error().code == net::session_errors::stalled, "the departure refusal is latched");
             continue;
         }
         expect(!result && result.error().code == net::timing_errors::agreement,
@@ -1115,6 +1116,77 @@ void adaptive_hold_on_expiry() {
         expect(match.adapters[0].tick == 500 && match.adapters[1].tick == 500
             && match.sessions[0].input_delay() == 8 && match.sessions[1].input_delay() == 8,
             "the held vote completes and applies the proposed delay on both peers");
+    }
+}
+
+// A joiner that leaves while a delay change is being agreed never casts its vote. The departure waits for that vote and
+// the vote for the departed seat, so the host must settle it: at once, by the departure rules, never by the vote clock.
+void adaptive_leave_before_the_vote() {
+    enum class Case { campaign, skirmish, announced };
+    // Responsive (galactic) proposals start at tick 8, fixed-cadence (skirmish) ones at tick 128 with this delay.
+    for (const bool responsive : {true, false}) for (const auto mode : {Case::campaign, Case::skirmish, Case::announced})
+    for (const bool stalled_at_change : {false, true}) {
+        // A held peer seals nothing more, so an announced leave is only staged while it still runs.
+        if (mode == Case::announced && stalled_at_change) continue;
+        FakeNetwork network(2);
+        std::array<OpaqueAdapter, 2> adapters;
+        std::vector<std::unique_ptr<FakeTransport>> transports;
+        std::vector<net::LockstepSession> sessions;
+        const std::vector<net::PeerSeat> roster{{{1}, true}, {{2}, true}};
+        for (unsigned peer = 0; peer < 2; ++peer) {
+            adapters[peer].recognize_departures = true;
+            net::SessionOptions options;
+            options.input_delay = 4; options.final_tick_count = 400; options.completeness_timeout_ms = 500;
+            options.non_lan = true;
+            options.adaptive_timing = net::AdaptiveTiming{0, true, [](auto) { return std::optional<std::uint64_t>{330}; }, true};
+            options.adaptive_timing->responsive = responsive;
+            if (mode == Case::campaign) options.unconfirmed_departure = net::UnconfirmedDeparture::continue_alone;
+            transports.push_back(std::make_unique<FakeTransport>(network, peer));
+            sessions.push_back(require(net::LockstepSession::create(adapters[peer], *transports.back(), roster, options)));
+            sessions.back().enable_departures([](auto) { return eawr::core::Result<std::vector<std::uint8_t>>::success({0}); });
+        }
+        network.fault = [](auto from, auto, auto bytes) {
+            FakeDelivery delivery;
+            delivery.drop = from == 1 && bytes.front() == net::timing_ready_kind;
+            return delivery;
+        };
+        const std::uint64_t proposed_at = responsive ? 8 : 128;
+        std::uint64_t round{};
+        auto cycle = [&] {
+            network.round = round;
+            for (auto& session : sessions) require(session.pump(round));
+            ++round;
+        };
+        while (round < 1000 && adapters[0].tick < proposed_at + 3) cycle();
+        // Either just after the proposal, or with the host already holding at the tick where the change would apply.
+        if (stalled_at_change) for (unsigned i = 0; i < 60; ++i) cycle();
+        const std::string label = std::string("leave before the vote, ") + (responsive ? "responsive" : "fixed cadence")
+            + " mode " + std::to_string(static_cast<int>(mode)) + (stalled_at_change ? " held: " : ": ");
+        expect(adapters[0].tick >= proposed_at + 3 && sessions[0].transition_pending() && sessions[0].input_delay() == 4,
+            label + "the host has a delay change waiting for the joiner's vote");
+        if (mode == Case::announced) {
+            require(sessions[1].submit([](auto) { return eawr::core::Result<std::vector<std::uint8_t>>::success({0}); }));
+            cycle();
+        }
+        network.open[1] = false;
+        unsigned departures{};
+        std::optional<std::string> failed;
+        const auto left_at = round;
+        for (; round < left_at + 1200 && !failed && adapters[0].tick < 400; ++round) {
+            network.round = round;
+            const auto pumped = sessions[0].pump(round);
+            if (!pumped) failed = pumped.error().code;
+            else departures += static_cast<unsigned>(pumped.value().departure_events.size());
+        }
+        if (mode == Case::skirmish) {
+            // MP-34/36: an unannounced loss with no other survivor is a lost connection, as later in the match.
+            expect(failed == std::string(net::session_errors::stalled) && round - left_at < 100,
+                label + "the departure rules end the match at once (" + failed.value_or("no failure") + ")");
+            continue;
+        }
+        expect(!failed && departures == 1 && adapters[0].tick == 400,
+            label + "the survivor goes on alone (" + failed.value_or("no failure") + ", tick " + std::to_string(adapters[0].tick) + ")");
+        expect(!sessions[0].transition_pending(), label + "no agreement is left waiting");
     }
 }
 
@@ -1385,6 +1457,7 @@ int main() {
         input_wait_and_receipt_diagnostics();
         adaptive_wire_and_gate();
         adaptive_hold_on_expiry();
+        adaptive_leave_before_the_vote();
         adaptive_frontier_carries_the_delay();
         adaptive_high_rtt_recovers();
         adaptive_save_load_sweep();

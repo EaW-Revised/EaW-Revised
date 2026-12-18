@@ -167,20 +167,22 @@ constexpr double scroll_reference_frame_seconds = 1.0 / 60.0;
 
 [[nodiscard]] core::Result<TacticalFrame> make_frame(
     const Constants& constants, const State& state, float yaw_degrees,
-    const std::array<float, 3>& target, std::uint32_t width, std::uint32_t height) {
+    const std::array<float, 3>& pivot, std::uint32_t width, std::uint32_t height) {
     if (!std::isfinite(state.zoom) || !std::isfinite(state.distance)
         || !std::isfinite(state.pitch_degrees) || !std::isfinite(state.yaw_degrees)
         || !std::isfinite(state.fov_degrees) || !std::isfinite(state.pan_speed)) {
         return core::Result<TacticalFrame>::failure(failure(
             diagnostic_codes::invalid_controller_request, "solved camera state is not finite"));
     }
-    auto eye = eye_position(target, state.distance, state.pitch_degrees, yaw_degrees);
+    auto eye = eye_position(pivot, state.distance, state.pitch_degrees, yaw_degrees);
     if (!eye) return core::Result<TacticalFrame>::failure(eye.error());
+    auto target = view_target(pivot, eye.value(), state.distance, state.pitch_degrees, yaw_degrees);
+    if (!target) return core::Result<TacticalFrame>::failure(target.error());
     // #515: the XML angle is FoC's (horizontal on 4:3); the frame carries the vertical one.
     // An angle outside (0, 180) has none and goes on as it is, for the frame check to refuse.
     const auto vertical = vertical_fov_degrees(state.fov_degrees);
     TacticalFrame frame{width, height, vertical ? vertical.value() : state.fov_degrees, constants.near_clip,
-                        constants.far_clip, eye.value(), target};
+                        constants.far_clip, eye.value(), target.value()};
     if (!finite_frame(frame)) {
         return core::Result<TacticalFrame>::failure(failure(
             diagnostic_codes::invalid_controller_request, "camera frame is not finite and valid"));
@@ -233,7 +235,7 @@ core::Result<BoundedTacticalController> BoundedTacticalController::create(
     auto frame = make_frame(constants, state.value(), yaw_degrees, render_target, width, height);
     if (!frame) return Result::failure(frame.error());
     return Result::success(BoundedTacticalController(std::move(constants),
-        std::move(source_bounds), bounds, state.value(), yaw_degrees, frame.value()));
+        std::move(source_bounds), bounds, state.value(), yaw_degrees, frame.value(), render_target));
 }
 
 core::Result<void> BoundedTacticalController::advance(const TacticalStep& step) {
@@ -273,6 +275,12 @@ core::Result<void> BoundedTacticalController::advance(const TacticalStep& step) 
     if (!state) return core::Result<void>::failure(state.error());
     state.value().distance = distance.value();
     state.value().pan_speed = pan_speed_at_distance(constants_, distance.value());
+    // CAMIN-FOV-1: the wheel narrows the view beside the dolly; each eases on its own.
+    auto fov_goal = apply_fov_step(constants_, target_fov_, step.wheel_detents);
+    if (!fov_goal) return core::Result<void>::failure(fov_goal.error());
+    auto fov = smooth_toward(state_.fov_degrees, fov_goal.value(), constants_.fov_smooth_time, step.delta_seconds);
+    if (!fov) return core::Result<void>::failure(fov.error());
+    state.value().fov_degrees = std::clamp(fov.value(), constants_.fov_min, constants_.fov_max);
     auto yaw = apply_rotate(constants_, yaw_degrees_, step.yaw_mouse_units);
     if (!yaw || !std::isfinite(yaw.value())) return invalid();
     state.value().yaw_degrees = yaw.value();
@@ -344,7 +352,7 @@ core::Result<void> BoundedTacticalController::advance(const TacticalStep& step) 
     const float start_radians = step.view_yaw_degrees.value_or(yaw_degrees_) * to_radians;
     const float start_cosine = std::cos(start_radians);
     const float start_sine = std::sin(start_radians);
-    auto target = tactical_frame_.target;
+    auto target = pivot_;
     const float x = target[0] + cosine * displacement.x - sine * displacement.y
         + start_cosine * translate.x - start_sine * translate.y;
     const float z = target[2] - sine * displacement.x - cosine * displacement.y
@@ -365,10 +373,12 @@ core::Result<void> BoundedTacticalController::advance(const TacticalStep& step) 
     if (!frame) return core::Result<void>::failure(frame.error());
     state_ = state.value();
     target_zoom_ = zoom.value();
+    target_fov_ = fov_goal.value();
     pan_velocity_ = velocity;
     yaw_degrees_ = yaw.value();
     orbit_pitch_offset_ = orbit_offset;
     tactical_frame_ = frame.value();
+    pivot_ = target;
     return core::Result<void>::success();
 }
 
@@ -379,7 +389,7 @@ core::Result<void> BoundedTacticalController::set_viewport(
         return core::Result<void>::failure(failure(
             diagnostic_codes::invalid_controller_request, "camera viewport must be nonempty"));
     }
-    auto next = make_frame(constants_, state_, yaw_degrees_, tactical_frame_.target, width, height);
+    auto next = make_frame(constants_, state_, yaw_degrees_, pivot_, width, height);
     if (!next) return core::Result<void>::failure(next.error());
     tactical_frame_ = next.value();
     return core::Result<void>::success();
@@ -391,12 +401,13 @@ core::Result<void> BoundedTacticalController::set_target_height(const float heig
         return core::Result<void>::failure(failure(
             diagnostic_codes::invalid_controller_request, "camera target height must be finite"));
     }
-    auto target = tactical_frame_.target;
+    auto target = pivot_;
     target[1] = height;
     auto next = make_frame(constants_, state_, yaw_degrees_, target,
                            tactical_frame_.width, tactical_frame_.height);
     if (!next) return core::Result<void>::failure(next.error());
     tactical_frame_ = next.value();
+    pivot_ = target;
     return core::Result<void>::success();
 }
 
@@ -406,13 +417,14 @@ core::Result<void> BoundedTacticalController::set_target(const float x, const fl
         return core::Result<void>::failure(failure(
             diagnostic_codes::invalid_controller_request, "camera target must be finite"));
     }
-    auto target = tactical_frame_.target;
+    auto target = pivot_;
     target[0] = std::clamp(x, bounds_.min_x, bounds_.max_x);
     target[2] = std::clamp(z, bounds_.min_z, bounds_.max_z);
     auto next = make_frame(constants_, state_, yaw_degrees_, target,
                            tactical_frame_.width, tactical_frame_.height);
     if (!next) return core::Result<void>::failure(next.error());
     tactical_frame_ = next.value();
+    pivot_ = target;
     pan_velocity_ = {};
     return core::Result<void>::success();
 }
@@ -424,13 +436,28 @@ core::Result<void> BoundedTacticalController::set_zoom(const float zoom) {
     auto state = solve(constants_, clamped.value());
     if (!state) return core::Result<void>::failure(state.error());
     state.value().yaw_degrees = yaw_degrees_;
-    auto next = make_frame(constants_, state.value(), yaw_degrees_, tactical_frame_.target,
+    state.value().fov_degrees = state_.fov_degrees;
+    auto next = make_frame(constants_, state.value(), yaw_degrees_, pivot_,
                            tactical_frame_.width, tactical_frame_.height);
     if (!next) return core::Result<void>::failure(next.error());
     state_ = state.value();
     target_zoom_ = clamped.value();
     orbit_pitch_offset_ = 0.0F;
     pan_velocity_ = {};
+    tactical_frame_ = next.value();
+    return core::Result<void>::success();
+}
+
+core::Result<void> BoundedTacticalController::set_field_of_view(const float degrees) {
+    if (capture_locked_) return core::Result<void>::success();
+    auto clamped = apply_fov_step(constants_, degrees, 0.0F);
+    if (!clamped) return core::Result<void>::failure(clamped.error());
+    State state = state_;
+    state.fov_degrees = clamped.value();
+    auto next = make_frame(constants_, state, yaw_degrees_, pivot_, tactical_frame_.width, tactical_frame_.height);
+    if (!next) return core::Result<void>::failure(next.error());
+    state_ = state;
+    target_fov_ = clamped.value();
     tactical_frame_ = next.value();
     return core::Result<void>::success();
 }

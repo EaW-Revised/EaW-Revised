@@ -122,5 +122,48 @@ class ReleaseBuildsTest(unittest.TestCase):
         self.assertTrue(any("cannot join each other" in problem for problem in problems))
 
 
+    def appimage_without_unsquashfs(self, platform: str):
+        self.release(binary(ONE), binary(ONE))
+        (self.root / "game.AppImage").write_bytes(elf_image(b"hsqs" + bytes(60)))
+
+        def unpack(image, work, folder):
+            self.assertEqual(image.name, "game.AppImage")
+            (folder).mkdir()
+            (folder / "eawr_mods_service").write_bytes(binary(OTHER))
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(builds.shutil, "which", return_value=None))
+        stack.enter_context(mock.patch.object(builds.sys, "platform", platform))
+        stack.enter_context(mock.patch.object(builds, "extract_appimage", side_effect=unpack))
+        return stack
+
+    def test_linux_without_squashfs_tools_unpacks_the_appimage_itself(self):
+        with self.appimage_without_unsquashfs("linux"):
+            lines, problems = builds.check(self.root)
+        self.assertIn(f"game.AppImage: 1.2.3+{OTHER}+gcsync2", lines)
+        self.assertTrue(any("cannot join each other" in problem for problem in problems))
+
+    def test_another_system_without_squashfs_tools_says_what_to_install(self):
+        with self.appimage_without_unsquashfs("win32"), self.assertRaisesRegex(ValueError, "install squashfs-tools"):
+            builds.check(self.root)
+
+    def test_extract_appimage_runs_a_copy_and_leaves_the_release_folder_alone(self):
+        image = self.root / "game.AppImage"
+        image.write_bytes(b"image")
+        work = self.root / "work"
+        work.mkdir()
+
+        def run(command, **kwargs):
+            self.assertEqual(Path(command[0]), work / "image.AppImage")
+            self.assertEqual(command[1:], ["--appimage-extract"])
+            (Path(kwargs["cwd"]) / "squashfs-root").mkdir()
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(builds.subprocess, "run", side_effect=run):
+            builds.extract_appimage(image, work, work / "image")
+        self.assertTrue((work / "image").is_dir())
+        self.assertEqual(sorted(path.name for path in self.root.iterdir() if path.name.startswith("squashfs")), [])
+
+
 if __name__ == "__main__":
     unittest.main()

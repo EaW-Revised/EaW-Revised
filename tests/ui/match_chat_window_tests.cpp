@@ -191,6 +191,15 @@ void test_the_window() {
     expect(window.rows().size() == 2, "the second stays until its own deadline");
     window.expire(11500);
     expect(window.rows().size() == 1 && window.rows().front().text == "Cy (All): third", "the second expires with its own deadline");
+    // #10816: after clear() nothing is left, and a next session's first lines (same sequences, same seats) show.
+    chat::Window next(style);
+    const auto old_match = snapshot_of({{1, 0, false, false, false, "old"}, {0, 2, false, false, true, ""},
+        {0, 1, false, false, true, "money", true, 1}});
+    next.update(old_match, 0, 80, width, words);
+    next.clear();
+    expect(next.rows().empty() && next.take_dirty(), "#10816: clearing empties the window and asks for a redraw");
+    next.update(old_match, 100, 80, width, words);
+    expect(next.rows().size() == 3, "#10816: the next session's line, departure and cheat are not taken for ones already shown");
     // WGUI-83: 24 lines keep 23.
     chat::Window busy(style);
     std::vector<chat::LineIn> many;

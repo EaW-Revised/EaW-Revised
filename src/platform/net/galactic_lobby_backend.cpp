@@ -917,6 +917,9 @@ core::Result<GalacticLobbyBackend::CheckpointCandidate> GalacticLobbyBackend::in
     if (!ensure()) return unavailable<CheckpointCandidate>(load_error());
     auto parsed = checkpoint::parse_checkpoint(bytes);
     if (!parsed) return Result::failure(parsed.error());
+    // #10814: an older or newer save is refused as that, whatever else in it this build cannot read.
+    if ((parsed.value().header.flags & checkpoint::flag_galaxy) != 0)
+        if (auto version = checkpoint::check_galaxy_save_version(parsed.value()); !version) return Result::failure(version.error());
     auto source = platform::save_detail::decode_campaign(parsed.value());
     if (!source) return Result::failure(source.error());
     if (!source.value() || !source.value()->multiplayer) return resume_refusal<CheckpointCandidate>("multiplayer_campaign_metadata_required");

@@ -2,6 +2,7 @@
 
 #include "viewer_path.hpp"
 
+#include "eawr/mods/game_layout.hpp"
 #include "eawr/presentation/ui/font_extract.hpp"
 
 #include <godot_cpp/classes/os.hpp>
@@ -49,7 +50,10 @@ std::string provision_fonts(const std::filesystem::path& game_root, const bool a
         os->set_environment("EAWR_FONT_CACHE", String::utf8(ViewerPath::utf8(cache).c_str()));
     };
     if (!game_root.empty()) {
-        const ui::FontExtractResult result = ui::ensure_font_cache(game_root, cache, allow_unknown_build);
+        std::error_code steam;
+        const bool steam_root = std::filesystem::is_directory(game_root / "corruption", steam);
+        const ui::FontExtractResult result = ui::ensure_font_cache(
+            steam_root ? game_root : mods::game_folders(game_root).expansion, cache, allow_unknown_build);
         for (const std::string& warning : result.warnings) {
             UtilityFunctions::printerr(String("EAWR fonts: ") + String::utf8(warning.c_str()));
         }

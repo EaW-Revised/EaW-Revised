@@ -329,6 +329,12 @@ core::Result<void> apply_galactic_ai_actor_changes(ga::QualifiedFreestore& owner
             return absent<void>("qualified facts for the exact changed actor");
         const auto* previous = staged.facts(change.actor);
         bool born = change.kind == Change::Kind::created;
+        // The stage emptied a fleet and told this pool it was gone, then the world refused the order: a located actor the
+        // world still holds is admitted again (the async lane's stage-loss reconcile already sends it as a birth).
+        if (!born && !previous && !change.source && staged.was_lost(change.actor) && (row.object.planet || row.parent || row.enroute)) {
+            row = ga::ordinary_freestore_birth(std::move(row));
+            born = true;
+        }
         if (allow_missing_birth && !born && !previous && !change.source && !row.object.planet && !row.parent && !row.enroute) {
             // A live actor has a planet or a container, or is a fleet in transit (its own motion row proves it exists: that case is
             // admitted below). A missing-birth change with none of the three is an actor the stage destroyed

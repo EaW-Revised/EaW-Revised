@@ -24,6 +24,7 @@
 #include "eawr/data/ui/dialog_catalog.hpp"
 #include "eawr/data/ui/text_database.hpp"
 #include "eawr/data/xml.hpp"
+#include "eawr/mods/game_layout.hpp"
 #include "eawr/presentation/ui/fonts.hpp"
 #include "eawr/presentation/ui/theme.hpp"
 
@@ -340,8 +341,9 @@ EawrOptionsScreen::BuildProgress EawrOptionsScreen::advance_build() {
                 failure_ = "the options screen needs the game root or the content a menu mounted";
                 return BuildProgress::failed;
             }
-            const std::filesystem::path expansion = options_.game_root / "corruption" / "Data";
-            const std::filesystem::path base = options_.game_root / "GameData" / "Data";
+            const auto folders = mods::game_folders(options_.game_root);
+            const std::filesystem::path expansion = folders.expansion / "Data";
+            const std::filesystem::path base = folders.base / "Data";
             if (!std::filesystem::is_directory(expansion) || !std::filesystem::is_directory(base)) {
                 failure_ = "the game root needs corruption/Data and GameData/Data (FoC)";
                 return BuildProgress::failed;

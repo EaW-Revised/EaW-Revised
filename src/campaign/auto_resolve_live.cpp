@@ -1238,14 +1238,24 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         if (record.station && !kept(record.station)) { record.station = 0; record.station_type = 0; record.station_level = 0; record.station_owner = 0; }
         if (record.superweapon && !kept(record.superweapon)) record.superweapon = 0;
         record.raid = false;
-        record.seats.clear();
-        for (const auto& seat : snapshot.seats()) if (seat.active)
-            record.seats.push_back({seat.seat_id, seat.player == record.invader || seat.player == record.defender ? seat.player : 0});
+        record.seats = story_battle_seats(snapshot.seats(), record.invader, record.defender,
+            p->plan.mode() == CampaignSetupMode::single_player);
         record.map_identity = request.map; record.story_plot = request.plot; record.linked_mission_options = request.options;
         built->arbitration = Arbitration{ConflictRoute::tactical, true, OverrunLoser::none};
         return R::success(std::move(built));
     };
     return core::Result<LiveConflictAdapters>::success(std::move(result));
+}
+
+std::vector<BattleSeat> story_battle_seats(const std::span<const gc::Seat> seats, const gc::PlayerId invader,
+    const gc::PlayerId defender, const bool single_player) {
+    std::vector<BattleSeat> bound;
+    for (const auto& seat : seats) if (seat.active) {
+        const bool plays = seat.player == invader || seat.player == defender
+            || (single_player && seat.kind == gc::SeatKind::human);
+        bound.push_back({seat.seat_id, plays ? seat.player : 0});
+    }
+    return bound;
 }
 
 core::Result<void> install_live_conflict_adapters(GameSession& game, const vfs::Vfs& filesystem,

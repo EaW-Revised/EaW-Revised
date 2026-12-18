@@ -12,6 +12,7 @@
 #include <string>
 #include <optional>
 #include "../support/env.hpp"
+#include "eawr/script/script_text.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "../support/check.hpp"
 #include "../support/result.hpp"
@@ -87,7 +88,7 @@ struct Owner {
     Owner(gc::GalacticSession& galaxy, const eawr::sim::PartitionExecutor& executor,
         const ai::GalacticPerceptionSetup& setup, ai::AiData data,
         std::shared_ptr<const ai::GalacticSelectionContent> content,
-        const ai::galactic_goals::PlanCatalog& catalog, const std::map<std::string, std::string>& modules, bool activate_budget = true)
+        const ai::galactic_goals::PlanCatalog& catalog, const eawr::script::ScriptModules& modules, bool activate_budget = true)
         : scripts(must(auth::ScriptScheduler::create({}, {}))) {
         host->setup.seed = setup.seed; host->setup.content = content->ai;
         for (const auto& type : host->setup.content.types) {
@@ -509,10 +510,10 @@ int main(int argc, char** argv) {
         ga::LifecycleSetup selected;
         for (const auto& path : ga::required_xml()) selected.xml.emplace(path, read(fs, path));
         const auto ai_data = must(ga::load_data(selected));
-        std::map<std::string, std::string> modules;
+        eawr::script::ScriptModules modules;
         for (const auto& asset : must(fs.enumerate("data/scripts", ".lua"))) {
             if (asset.canonical_path.starts_with("data/scripts/library/") || (asset.canonical_path.starts_with("data/scripts/ai/") && asset.canonical_path.substr(16).find('/') == std::string::npos))
-                modules.emplace(asset.canonical_path, read(fs, asset.canonical_path));
+                modules.emplace(asset.canonical_path, must(eawr::script::read_script(fs, asset.canonical_path)));
         }
         // Combat tables are immutable selected content, not executable plan modules.
         const auto catalog = must(ai::galactic_goals::load_plan_catalog({}, modules));

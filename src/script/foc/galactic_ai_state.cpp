@@ -206,7 +206,7 @@ core::RecordDigest funding_records(const FundingState& state) {
 }
 core::Result<Bytes> encode_funding_state(const FundingState& state) {
     if (state.size() > gc::galactic_max_players) return fail<Bytes>("funding player count exceeded");
-    if (state.constructor_income != sim::math::Fixed{} || state.timeline < 0 || state.timeline > 5)
+    if (state.constructor_income != sim::math::Fixed{} || state.timeline < 0)
         return fail<Bytes>("invalid retained funding constructor state");
     Writer out; out.text(funding_domain); out.word(5, 4);
     out.amount(state.constructor_income); out.word(static_cast<std::uint32_t>(state.timeline), 4); out.word(state.size());
