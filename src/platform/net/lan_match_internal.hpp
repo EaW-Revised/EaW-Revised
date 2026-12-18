@@ -144,6 +144,8 @@ public:
         if (result && count_progress) { ++sent; if (!bytes.empty() && bytes.front() == net::sealed_batch_kind) ++batches_sent; }
         return result;
     }
+    // Past the counters and diagnostics, which belong to the owner's thread.
+    core::Result<void> send_busy(net::PeerIndex peer, std::span<const std::uint8_t> bytes) override { return tcp->send_busy(peer, bytes); }
     std::optional<net::Received> poll() override {
         return poll_impl(true);
     }

@@ -55,6 +55,8 @@ struct LanView {
     std::uint16_t port{47624};
     std::uint64_t input_delay{3};
     std::string peer_name{"Opponent"}, message, bundle_path, setup_summary;
+    // An identity refusal over the game data: the message also names the launcher's choice for players of other editions.
+    bool edition_hint{};
     bool mod_review_pending{};
     std::vector<std::uint8_t> host_mod_description;
     std::string setup_difference; // Full local offer/snapshot summary retained beside a failure replay.
@@ -475,4 +477,7 @@ void shutdown_lan_drains();
 // Explicit GPU presentation fixture; never selected by the production Host/Join controls.
 [[nodiscard]] std::shared_ptr<LanMatch> make_fake_lan_match(std::string_view state);
 [[nodiscard]] std::string lan_message(const LanView& view);
+// SHF-04: whether a refusal message names a match identity part made from the game data (anything but the build), the
+// part that differs between Steam's files as installed and the disc or GOG files.
+[[nodiscard]] bool lan_identity_names_game_data(std::string_view message);
 } // namespace eawr::presentation::godot_backend

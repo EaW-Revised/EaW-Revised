@@ -70,7 +70,8 @@ bool player_start_requested(const std::vector<std::wstring>& extra) {
     constexpr std::wstring_view player_switches[] = {
         L"--eawr-render-profile", L"--eawr-depth-prepass", L"--eawr-allow-unknown-build", L"--eawr-engine-unverified",
         L"--eawr-audio", L"--eawr-mod-profile", L"--eawr-save-dir", L"--eawr-digest-cache", L"--eawr-game-root",
-        L"--eawr-front-end", L"--eawr-aa", L"--eawr-mod-names-file",
+        L"--eawr-base-root", L"--eawr-steam-patches", L"--eawr-shared-files", L"--eawr-front-end", L"--eawr-aa",
+        L"--eawr-mod-names-file",
         // Frame diagnostics only record (no per-frame render-thread sync), so the player's settings still apply.
         // --eawr-frame-diag-calibrate is not listed: it reads the main-thread getters per frame and stalls the render thread.
         L"--eawr-frame-diag", L"--eawr-frame-diag-csv",
@@ -93,6 +94,9 @@ std::vector<std::wstring> godot_arguments(const LaunchInputs& inputs) {
     if (inputs.direct3d12) args.insert(args.end(), {L"--rendering-driver", L"d3d12"});   // Direct3D 12 exists on Windows only
 #endif
     args.insert(args.end(), {L"--", L"--eawr-game-root", path_argument(inputs.game_root), L"--eawr-front-end"});
+    if (inputs.base_root) args.insert(args.end(), {L"--eawr-base-root", path_argument(*inputs.base_root)});
+    if (inputs.steam_patches) args.insert(args.end(), {L"--eawr-steam-patches", path_argument(*inputs.steam_patches)});
+    if (inputs.shared_files) args.push_back(L"--eawr-shared-files");
     if (player_start_requested(inputs.extra)) args.push_back(L"--eawr-launcher-start");
     if (inputs.allow_unknown_build) args.push_back(L"--eawr-allow-unknown-build");
     if (inputs.engine_unverified) args.push_back(L"--eawr-engine-unverified");

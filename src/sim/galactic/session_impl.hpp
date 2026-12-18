@@ -149,9 +149,13 @@ public:
     // shared departure (WGM-61..63). `only_owner` limits it to one owner's forces (the story planet reward uses it).
     core::Result<void> retreat_planet_forces(PlanetId, std::size_t planet_index, std::optional<PlayerId> only_owner,
         std::vector<GalacticEvent>& events);
+    // WST-42 in a script step: the previous owner's departure at its own place in the step. A previous owner with landed forces
+    // uses up one identity whether or not a transport fleet forms, so the step's later creations keep the identities they were given.
+    core::Result<void> depart_planet_forces(PlanetId, std::size_t planet_index, PlayerId previous, std::vector<GalacticEvent>& events);
     // WST-42 PLANET_FACTION: structures and starbase cleared, the previous owner's forces sent away, political
     // modifiers cleared, then the planet goes to the named faction's player through the shared owner commit.
-    core::Result<void> story_planet_faction(PlanetId, PlayerId new_owner, std::uint64_t tick, std::vector<GalacticEvent>& events);
+    core::Result<void> story_planet_faction(PlanetId, PlayerId new_owner, std::uint64_t tick, std::vector<GalacticEvent>& events,
+        bool departures = true);
     // The shared retreat departure (WGM-61..63/99), published by the caller.
     core::Result<void> retreat_departure(PlayerId player, PlanetId source, PlanetId destination, bool surface,
         std::span<const FleetId> orbital_fleets, std::span<const EntityId> confirmed_destroyed,
@@ -197,7 +201,8 @@ public:
     void execute_corruption(const GameCommand&, const CensusObject&, const PreparedAbility&, std::uint64_t, std::vector<GalacticEvent>&);
     void refresh_ability_actor(const CensusObject&);
     void lose_ability_actor(EntityId);
-    void sync_auto_spies(EntityId, TypeId, const CensusObject*); // WGUI-101 automatic unit/structure spies
+    void sync_auto_spies(EntityId, TypeId, const CensusObject*,
+        std::optional<std::pair<EntityId, math::Fixed>> group_range = {}); // WGUI-101 automatic unit/structure spies
     void resync_auto_spy_group(EntityId transport); // WGUI-180/181: a transport linked to or left a surface: it and its cargo again
     const CensusObject* movement_actor(EntityId id) const {
         const auto at = actor_records.find(id); return at == actor_records.end() ? nullptr : &at->second;
@@ -415,10 +420,14 @@ public:
     std::vector<PoliticalControlEffect> control_effects;
     ControlEffectsHandler control_handler;
     CreditNotificationHandler credit_notification_handler;
+    NeutralizationHandler neutralization_handler;
     [[nodiscard]] core::Result<void> apply_native_force(const NativeProductionRequest&, const NativeForcePlacement&, MovementSetup&);
+    // RGC-91: the construction notices of an applied script creation.
+    [[nodiscard]] core::Result<void> announce_native_force(const NativeProductionRequest&, const NativeForcePlacement&);
     NativeProductionHandler native_production_handler;
     NativeProductionOutcomeHandler native_production_outcome_handler;
     NativeActorChangesHandler native_actor_changes_handler;
+    bool correcting_refused_intent{}; // the readmission scope's losses-only filter lets the correction through
     // During prepared replay, live-only ground abilities still publish their actor changes.
     const NativeActorChangesHandler* native_live_ability_actor_changes{};
     bool conflict_requests_enabled{};

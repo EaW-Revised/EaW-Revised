@@ -35,6 +35,8 @@ struct PlayerStanceRead {
 // Nothing when either is not a player of the galaxy.
 [[nodiscard]] std::optional<PlayerStanceRead> read_player_stance(const sim::galactic::GalacticSnapshot&,
     sim::galactic::PlayerId player, sim::galactic::PlayerId other);
+// The find-all index of the batch's published world (IB1); the story and object rules define and fill it.
+struct GalacticActorIndex;
 class GalacticWorldBatch {
 public:
     virtual ~GalacticWorldBatch() = default;
@@ -49,6 +51,8 @@ public:
     // `script::authoritative::host_record_visit_units`); the script instance that asked pays them from its budget (a scan is
     // host work the script's own steps do not show).
     virtual void note_query_work(std::uint64_t units) const noexcept = 0;
+    // Built by the batch's first find-all query and kept for its service; the published world does not change under a batch.
+    [[nodiscard]] virtual std::shared_ptr<const GalacticActorIndex>& actor_index() const noexcept = 0;
 };
 struct GalacticWorldImmediateRules {
     using Placement = std::function<core::Result<sim::galactic::GalacticSession::NativeForcePlacement>(

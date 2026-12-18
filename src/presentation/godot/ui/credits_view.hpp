@@ -12,6 +12,7 @@
 
 #include "ui/font_provider.hpp"
 #include "ui/kit.hpp"
+#include "ui/movie_player.hpp"
 
 #include "eawr/data/ui/movie.hpp"
 #include "eawr/presentation/ui/credits.hpp"
@@ -38,7 +39,9 @@ struct CreditsContext final {
     const vfs::Vfs* filesystem{};        // the effective data (mods included); outlives the screen
     FontProvider* fonts{};               // outlives the screen
     std::string language{"ENGLISH"};     // the text database's language word
+    BinkSourceFactory movie_decoder;     // plays the movie file itself; empty leaves it to the cache
     godot::String movie_cache;           // the player's converted-movie cache; empty plays no movie
+    bool decoder_notice{};               // the movie decoder package is installed: its notice ends the text (CRD-11)
     godot::Vector2 viewport_size;
     // The campaign-end use (WGP-107/110) draws the credits under the score screen and leaves the keys to the score's
     // movie skip (WGP-109); the menu credits keep the default layer and skip on Esc or a click.
@@ -65,6 +68,7 @@ public:
     // One line per thing the data could not give (the movie, the text, a logo).
     [[nodiscard]] const std::vector<std::string>& notes() const noexcept { return notes_; }
     [[nodiscard]] godot::VideoStreamPlayer* movie_player() const noexcept { return movie_player_; }
+    [[nodiscard]] bool movie_playing() const noexcept { return movie_player_ != nullptr || (picture_ && picture_->showing()); }
     [[nodiscard]] const std::optional<data::ui::HudMovie>& movie() const noexcept { return movie_; }
     [[nodiscard]] bool rolling() const noexcept { return roll_.has_value(); }
     [[nodiscard]] std::size_t line_count() const noexcept { return lines_.size(); }
@@ -81,6 +85,8 @@ protected:
 
 private:
     void load_movie(const CreditsContext& context);
+    void attach_cached_movie();
+    void service_movie(double delta);
     void load_text(const CreditsContext& context);
     void load_logos(const CreditsContext& context);
     void on_draw();
@@ -91,7 +97,9 @@ private:
     std::string failure_;
     std::vector<std::string> notes_;
     std::optional<data::ui::HudMovie> movie_;
+    godot::String movie_cache_;
     godot::VideoStreamPlayer* movie_player_{};
+    std::unique_ptr<BinkPicture> picture_;
     godot::Control* canvas_{};
     godot::Control* text_layer_{}; // above the movie and the logos; the text items hang off it
     FontProvider* fonts_{};

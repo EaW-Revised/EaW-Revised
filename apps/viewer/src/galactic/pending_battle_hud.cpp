@@ -106,25 +106,9 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
                 back = anchor; named_back = named;
             }
         }
-        // A shell's backdrop can consist of several separate decorative meshes.
-        // Use the bounds of the meshes the shell actually draws in that case.
-        std::optional<data::ui::ReferenceRect> background_rect;
-        if (back) background_rect = back->rect;
-        else for (const auto* anchor : variants) {
-            if (!anchor->visible || anchor->rect.width <= 0 || anchor->rect.height <= 0) continue;
-            if (std::none_of(shell_look.meshes.begin(), shell_look.meshes.end(),
-                    [&](const auto& mesh) { return mesh.name == anchor->name; })) continue;
-            if (!background_rect) { background_rect = anchor->rect; continue; }
-            const auto x = std::min(background_rect->x, anchor->rect.x);
-            const auto y = std::min(background_rect->y, anchor->rect.y);
-            const auto right = std::max(background_rect->right(), anchor->rect.right());
-            const auto top = std::max(background_rect->top(), anchor->rect.top());
-            *background_rect = {x, y, right - x, top - y};
-        }
-        if (source && background_rect && placement.scale > 0 && catalog.find(source->name)) {
+        if (source && placement.scale > 0 && catalog.find(source->name)) {
             const auto first = presentation::ui::shell_to_screen((left ? left : source)->rect, placement);
             const auto second = presentation::ui::shell_to_screen((right ? right : source)->rect, placement);
-            const auto background = presentation::ui::shell_to_screen(*background_rect, placement);
             double gap = std::numeric_limits<double>::infinity();
             const auto is_button = [&](const data::ui::ShellAnchor* anchor) {
                 const auto* entry = catalog.find(anchor->name);
@@ -151,18 +135,20 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
                 if (copy.origin) { copy.origin->x += dx; copy.origin->y += dy; }
                 extras.emplace_back(std::move(id), std::move(copy));
             };
+            // The lowest thing the shell draws: its own meshes, the two buttons and the centre graphs. The extra button hangs
+            // under it, "Stay out" and the prompt's Retreat (#10801) alike.
+            double bottom = std::max(first.y + first.height, second.y + second.height);
+            for (const auto* anchor : variants) {
+                const bool drawn = anchor->name == "graph_left" || anchor->name == "graph_right"
+                    || std::any_of(shell_look.meshes.begin(), shell_look.meshes.end(),
+                        [&](const auto& mesh) { return mesh.name == anchor->name; });
+                if (!drawn) continue;
+                const auto rect = presentation::ui::shell_to_screen(anchor->rect, placement);
+                bottom = std::max(bottom, rect.y + rect.height);
+            }
+            const auto below = viewer::galactic::stay_out_button_rect(first, second, source_rect, bottom, gap);
             if (join) {
-                // The lowest thing the shell draws: its own meshes, the two buttons and the centre graphs.
-                double bottom = std::max(first.y + first.height, second.y + second.height);
-                for (const auto* anchor : variants) {
-                    const bool drawn = anchor->name == "graph_left" || anchor->name == "graph_right"
-                        || std::any_of(shell_look.meshes.begin(), shell_look.meshes.end(),
-                            [&](const auto& mesh) { return mesh.name == anchor->name; });
-                    if (!drawn) continue;
-                    const auto rect = presentation::ui::shell_to_screen(anchor->rect, placement);
-                    bottom = std::max(bottom, rect.y + rect.height);
-                }
-                place("stay_out", viewer::galactic::stay_out_button_rect(first, second, source_rect, bottom, gap));
+                place("stay_out", below);
                 stay_out_art = source->visible && presentation::ui::shell_blend(source->shader).has_value()
                     && !source->base_texture.empty() && !source->triangles.empty();
                 if (const auto blend = back ? presentation::ui::shell_blend(back->shader) : std::nullopt;
@@ -175,8 +161,7 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
                             std::move(art), {}, presentation::ui::shell_uv_scroll(*back)};
                     }
                 }
-            } else place("pending_retreat",
-                viewer::galactic::spectate_button_rect(first, second, source_rect, background, gap));
+            } else place("pending_retreat", below);
         }
         if (extras.empty()) {
             const auto describe = [&](const data::ui::ShellAnchor* anchor) {
@@ -191,7 +176,7 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
                     + " blank=" + String::num_int64(entry ? static_cast<int64_t>(entry->list(data::ui::Field::blank_texture_name).size()) : 0);
             };
             UtilityFunctions::push_warning("Spectate unavailable: left ", describe(left), " right ", describe(right),
-                " backdrop=", background_rect.has_value(), " shell meshes=", static_cast<int64_t>(shell_look.meshes.size()),
+                " backdrop=", back != nullptr, " shell meshes=", static_cast<int64_t>(shell_look.meshes.size()),
                 " scale=", placement.scale);
         }
     }

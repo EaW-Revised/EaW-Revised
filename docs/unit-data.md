@@ -431,7 +431,8 @@ then loads the transitive production closure: every buildable type and
 `Next_Level_Base`, including both factions' station levels 1 through 5. The
 content pin is generated in `tests/skirmish/fixtures/m2-start.eawr-replay` and
 `unit_tables_contracts` compares its header identity against a fresh data load.
-Use the replay pin tools to move it; do not hand-edit an identity. Projectiles,
+Use the replay pin tools to move it; do not hand-edit an identity. The GOG and
+disc editions have a stored identity of their own (UDI-01 below). Projectiles,
 priority sets, damage rows and modelled abilities expand with that closure.
 Dummy upgrade objects carry production and automatic ability data without a
 ship hull or model. `MP_Default_Start_Tech_Level` and
@@ -451,6 +452,15 @@ pinned in `tests/units`. Retail keeps the last occurrence of each of these singl
 - `HP_Empire_Station_One_01` authors `Fire_Bone_B` three times.
 - `Darth_Vader_TIE_Fighter_Container`, the base of the Y-wing squadron's container, authors
   `Space_FOW_Reveal_Range` twice (800, then 1000).
+
+| ID | Rule | Evidence |
+|---|---|---|
+| UDI-01 | Three editions, two stored identities of the unit tables: the Steam files give the one in `m2-start.eawr-replay`, the GOG and disc files both give the one in `units-identity-gog-disc.txt`. `unit_tables_installed_contracts` accepts either value, whatever folder it reads, so a GOG or disc game with Steam's added files counts as Steam. | Read from the player's files of all three editions: Steam's later `Patch2.meg` changes unit values, and GOG and disc lack it. The values are ours (a digest of the loaded tables), not retail data. |
+
+Renewing the GOG and disc value needs the files of one of these editions:
+`regenerate_local_replay_pins.py --program <sim_headless> --older-game-root <folder> --out <folder> --apply`. Without them
+leave it as it is. The test compares only the edition it is given, so a stale value fails nowhere else, and the next
+person with such files renews it.
 
 Schema check (FoC space-unit data prep note, the schema-loader review): of the tags the loader reads, the pinned
 schema marks only `Fire_Inaccuracy_Distance` on game objects and `Priority_Set`/`@Name` in

@@ -2,6 +2,8 @@
 #include "report.hpp"
 #include "records.hpp"
 #include "eawr/data/xml.hpp"
+#include "game_data.hpp"
+#include "eawr/mods/game_layout.hpp"
 #include "eawr/mods/profile.hpp"
 #include "eawr/mods/file_index.hpp"
 #include "eawr/mods/chain.hpp"
@@ -15,12 +17,14 @@
 #include "eawr/core/build_identity.hpp"
 #include "eawr/mods/fingerprint.hpp"
 #include "eawr/scene/shader_routes.hpp"
+#include "../../src/mods/thread_priority.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <optional>
 #include <algorithm>
 #include <cstdlib>
+#include <future>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -94,9 +98,18 @@ struct ReadingProgress final : eawr::mods::FileIndexProgress {
     }
 };
 int run(std::vector<fs::path> args) {
+    // What the service knows about the installation: a split install's base game and the Steam game a profile's patch is from.
+    fs::path steam_root;
+    for (std::size_t i = 0; i < args.size();) {
+        const bool base = args[i] == "--base-root", steam = args[i] == "--steam-root";
+        if (!base && !steam) { ++i; continue; }
+        if (i + 1 >= args.size()) return 2;
+        if (base) eawr::mods::set_split_base(args[i + 1]); else steam_root = args[i + 1];
+        args.erase(args.begin() + static_cast<std::ptrdiff_t>(i), args.begin() + static_cast<std::ptrdiff_t>(i) + 2);
+    }
     if (!args.empty() && args.front() == "--records") {
         args.erase(args.begin());
-        return eawr::loadcheck::records(args);
+        return eawr::loadcheck::records(args, steam_root);
     }
     bool notes_requested = false, notes_json = false;
     std::erase_if(args, [&](const fs::path& arg) {
@@ -160,7 +173,8 @@ int run(std::vector<fs::path> args) {
     std::string stage = "requirements", code;
     bool ok = true;
     std::string requirements = "[{\"kind\":\"foc\",\"key\":\"foc\",\"satisfied\":";
-    requirements += fs::is_directory(args[3] / "corruption/Data") ? "true}" : "false}";
+    const auto game_folders = eawr::mods::game_folders(args[3]);
+    requirements += fs::is_directory(game_folders.expansion / "Data") ? "true}" : "false}";
     eawr::mods::DiscoveryInput discovery;
     for (const auto& layer : profile.profile->layers) discovery.manual_folders.push_back(eawr::mods::steam::path_from_utf8(layer.root));
     auto records = eawr::mods::discover(discovery);   // discover() already reads the modinfo files
@@ -194,14 +208,36 @@ int run(std::vector<fs::path> args) {
     const auto failure = [&](const eawr::core::Diagnostic& d) {
         eawr::loadcheck::add(diagnostics, d); ok = false;
     };
+    // The file index is written last: the copies it defers are read on a low-priority thread beside the steps that
+    // follow. Conflict inspection is optional: it cannot invalidate playable content.
+    std::optional<eawr::mods::FileIndex> index;
+    std::future<bool> remaining; // of `index`; its destructor waits, also on an exception out of the pass
+    const auto index_warning = [&](std::string message) {
+        std::error_code ec;
+        fs::remove(args[5], ec);
+        eawr::loadcheck::add(diagnostics, "EAWR-MODS-SVC-0013", std::move(message), Severity::warning);
+    };
+    const auto write_index = [&] {
+        if (!remaining.valid()) return;
+        try {
+            if (!remaining.get()) { index_warning("File index unavailable: a copy could not be read"); return; }
+            std::ofstream cache(args[5], std::ios::binary | std::ios::trunc);
+            const bool written = eawr::mods::write_file_index(cache, *index);
+            cache.close(); // Include delayed flush/close failures before publishing.
+            if (!written || !cache) index_warning("Could not write the file index cache");
+        } catch (const std::exception& error) {
+            index_warning("File index unavailable: " + std::string(error.what()));
+        }
+    };
     const auto pass = [&] {
         progress("mount", 0);
         std::vector<eawr::vfs::LayerRoot> roots;
         for (const auto& layer : profile.profile->layers) {
             roots.emplace_back(layer.key, eawr::vfs::mod_data_root(eawr::mods::steam::path_from_utf8(layer.root)));
         }
-        roots.emplace_back("expansion", args[3] / "corruption/Data");
-        roots.emplace_back("base", args[3] / "GameData/Data");
+        roots.emplace_back("expansion", game_folders.expansion / "Data");
+        roots.emplace_back("base", game_folders.base / "Data");
+        if (const auto files = eawr::loadcheck::use_game_data(profile.profile->launch.game_data, eawr::mods::steam::path_to_utf8(steam_root)); !files) { failure(files.error()); return; }
         auto chain = eawr::vfs::resolve_manifest_chain(roots);
         if (!chain) { failure(chain.error()); return; }
         std::vector<eawr::vfs::MountSpec> mounts;
@@ -210,12 +246,6 @@ int run(std::vector<fs::path> args) {
         if (!filesystem) { failure(filesystem.error()); return; }
         if (args.size() >= 6) {
             progress("files", 0);
-            // Conflict inspection is optional: it cannot invalidate playable content.
-            const auto index_warning = [&](std::string message) {
-                std::error_code ec;
-                fs::remove(args[5], ec);
-                eawr::loadcheck::add(diagnostics, "EAWR-MODS-SVC-0013", std::move(message), Severity::warning);
-            };
             try {
                 // The index shows the chain the game mounts, so with the Revised layer it needs a mount of its own.
                 auto shown = chain.value();
@@ -236,14 +266,15 @@ int run(std::vector<fs::path> args) {
                 std::vector<std::string> layers;
                 for (const auto& manifest : shown) layers.push_back(manifest.mount.layer_id);
                 ReadingProgress reading;
-                auto index = eawr::mods::build_file_index(revised ? *revised : filesystem.value(), layers,
-                    eawr::mods::steam::path_to_utf8(args[4]), shown, &reading);
-                if (!index) index_warning("File index unavailable: " + index.error().message);
+                auto built = eawr::mods::build_file_index(revised ? *revised : filesystem.value(), layers,
+                    eawr::mods::steam::path_to_utf8(args[4]), shown, &reading, true);
+                if (!built) index_warning("File index unavailable: " + built.error().message);
                 else {
-                    std::ofstream cache(args[5], std::ios::binary | std::ios::trunc);
-                    const bool written = eawr::mods::write_file_index(cache, index.value());
-                    cache.close(); // Include delayed flush/close failures before publishing.
-                    if (!written || !cache) index_warning("Could not write the file index cache");
+                    index = std::move(built.value());
+                    remaining = std::async(std::launch::async, [&index] {
+                        eawr::mods::set_hash_thread_background(true, false); // CPU below normal, normal I/O
+                        return eawr::mods::hash_remaining_copies(*index);
+                    });
                 }
             } catch (const std::exception& error) {
                 index_warning("File index unavailable: " + std::string(error.what()));
@@ -338,9 +369,11 @@ int run(std::vector<fs::path> args) {
         identity.ai_data_digest = data.value().ai_data_digest;
         const auto skipped_ids = eawr::skirmish::skipped_type_ids(skipped);
         code = eawr::loadcheck::content_code(eawr::skirmish::match_identity(identity, skipped_ids));
+        write_index();
         progress("complete", 5);
     };
     pass();
+    write_index(); // a pass that stopped early still leaves the conflict views their index
     sample_memory("end");
     eawr::core::load_profile::active = nullptr;
     if (!profile_out.empty()) {

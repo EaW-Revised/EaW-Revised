@@ -15,7 +15,7 @@ class MovieSoundLifetime(unittest.TestCase):
         source = (Path(__file__).parents[3] / "apps/viewer/src/front_end_mode.cpp").read_text(encoding="utf-8")
         movie_sound = source[source.index("class StartupMovieAudio"):]
         taken = movie_sound.index("playback_ = player_->get_stream_playback();")
-        self.assertIn('playback_->set_meta("generator", generator_);', movie_sound[taken:movie_sound.index("push_buffer", taken)])
+        self.assertIn('playback_->set_meta("generator", generator_);', movie_sound[taken:movie_sound.index("feed_->start(playback_);", taken)])
 
     @unittest.skipUnless(GODOT, "requires the engine (EAWR_GODOT_EXECUTABLE)")
     def test_a_playback_that_holds_its_generator_never_freezes_the_sound(self):

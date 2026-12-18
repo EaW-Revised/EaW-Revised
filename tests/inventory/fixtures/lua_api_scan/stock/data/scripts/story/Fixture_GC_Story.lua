@@ -6,7 +6,7 @@ end
 
 function Fixture_Start()
 	local player = Find_Player("Rebel")
-	local planets = Find_Path(player, "Fixture_Alpha", "Fixture_Beta")
+	local planets = Find_Nearest(player, "Fixture_Alpha", "Fixture_Beta")
 	Free_Local_Helper()
 	local roll = GameRandom.Free_Random(1, 6)
 	return planets, player, roll

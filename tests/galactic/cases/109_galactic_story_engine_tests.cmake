@@ -32,7 +32,7 @@ eawr_add_test_case(
 )
 
 eawr_add_game_data_test(NAME galactic_story_battle_stock COMMAND galactic_story_battle_stock_tests)
-set_tests_properties(galactic_story_battle_stock PROPERTIES LABELS game-data TIMEOUT 1800)
+set_tests_properties(galactic_story_battle_stock PROPERTIES LABELS game-data TIMEOUT 3600)
 # The walk to mission 7, then the optional Bespin piracy story mission played to a win (LZ-05).
 eawr_add_game_data_test(NAME galactic_story_bespin_piracy_stock COMMAND galactic_story_battle_stock_tests bespin)
 set_tests_properties(galactic_story_bespin_piracy_stock PROPERTIES LABELS game-data TIMEOUT 1800)

@@ -79,7 +79,7 @@ std::uint64_t RandomStream::next_word() noexcept {
 std::uint64_t RandomStream::next_free_word() noexcept {
     const std::uint64_t index = draws_ >> 32U;
     draws_ = (draws_ & 0xFFFFFFFFULL) | (((index + 1) & 0xFFFFFFFFULL) << 32U);
-    return random_word(free_stream_seed, tick_, instance_, index);
+    return random_word(free_stream_seed ^ seed_, tick_, instance_, index);
 }
 
 std::uint64_t RandomStream::next_below(const std::uint64_t bound) noexcept {

@@ -92,6 +92,9 @@ MODS_TEXT_READER_ALLOWED = {"fstream"}            # header
 # The content digest hashes mod files only through platform::read_native_chunks. Its header holds the worker-thread
 # machinery; thread_priority.cpp is the one platform call (below-normal priority for that worker).
 MODS_DIGEST_THREAD_HEADERS = {"condition_variable", "deque", "mutex", "thread"}
+# The file index hashes several copies at once, each through the VFS; its one platform call asks whether a volume is a
+# spinning disk (no file is opened through it).
+MODS_INDEX_THREAD_HEADERS = {"atomic", "condition_variable", "deque", "mutex", "thread"}
 MODS_PRIORITY_HEADERS = {"windows.h", "sys/resource.h", "sys/syscall.h", "unistd.h"}
 MODS_TEXT_READER_STREAMS = {"ifstream", "istreambuf_iterator"}
 
@@ -147,12 +150,14 @@ def mods_violations(relative: str, text: str) -> list[str]:
                         (profile or windows_profile or digest) and header == "profile_io.hpp") and not (
                         index_builder and header == "eawr/vfs/vfs.hpp") and not (
                         digest and header in {"eawr/platform/native_read.hpp", "../../third_party/xxhash/xxhash.h"}) and not (
+                        index_builder and header == "eawr/platform/native_read.hpp") and not (
                         (digest or priority) and header == "thread_priority.hpp"):
                     problems.append(f"include \"{header}\" is outside the mod core and eawr/core")
             elif not (header in MODS_HEADERS_ALLOWED
                       or (reader and header in MODS_TEXT_READER_ALLOWED)
                       or ((profile or digest) and header == "fstream")
                       or (digest_header and header in MODS_DIGEST_THREAD_HEADERS)
+                      or (index_builder and header in MODS_INDEX_THREAD_HEADERS)
                       or (priority and header in MODS_PRIORITY_HEADERS)
                       or (windows_profile and header == "windows.h")
                       or (index_model and header in {"iosfwd", "istream", "ostream"})):
@@ -219,6 +224,9 @@ MODS_PATH_MUST_FAIL = [
     ("src/mods/file_index_build.cpp", "std::ifstream input(mod_root);"),
     ("src/mods/file_index_build.cpp", "std::ofstream output(mod_root);"),
     ("src/mods/file_index_build.cpp", "fs::remove(path);"),
+    ("src/mods/file_index_build.cpp", "#include <windows.h>"),
+    ("src/mods/file_index.cpp", "#include <thread>"),
+    ("src/mods/file_index.cpp", '#include "eawr/platform/native_read.hpp"'),
     ("src/mods/file_index.cpp", "std::ifstream input(cache);"),
     ("src/mods/file_index.cpp", "std::ofstream output(cache);"),
     ("src/mods/discovery.cpp", '#include "eawr/vfs/vfs.hpp"'),
@@ -274,6 +282,8 @@ MODS_PATH_MUST_FAIL = [
 MODS_PATH_MUST_PASS = [
     ("src/mods/file_index_build.cpp", '#include "eawr/vfs/vfs.hpp"'),
     ("src/mods/file_index_build.cpp", "filesystem.read_chunks(candidate, std::span(buffer.get(), chunk_bytes),"),
+    ("src/mods/file_index_build.cpp", "#include <thread>"),
+    ("src/mods/file_index_build.cpp", '#include "eawr/platform/native_read.hpp"'),
     ("src/mods/file_index.cpp", "#include <istream>"),
     ("src/mods/file_index.cpp", "#include <ostream>"),
     ("include/eawr/mods/file_index.hpp", "#include <iosfwd>"),

@@ -57,6 +57,9 @@ struct GalacticStoryPlayers {
         std::string name{};
         // WST-133: the player has a galactic AI, the only kind FindTarget.Reachable_Target takes.
         bool ai{};
+        // WGA-02/WGS-136: the campaign's AI_Player_Control gives the faction an authored AI player type. A human holds one
+        // too (SandboxHuman), and Find_Path answers from its point of view. The same on every peer.
+        bool ai_player{};
     };
     std::vector<std::string> factions;
     std::vector<Player> players;
@@ -104,6 +107,8 @@ struct GalacticStoryPlayers {
     // GOL-11: the type, category and property vocabulary the story scripts' Find_All_Objects_Of_Type filters with. Null when no mounted
     // story or library module names it (the call then stays unbound, as before); the scripted-campaign setup fills it otherwise.
     std::shared_ptr<const GalacticObjectQueryCatalog> object_query_catalog{};
+    // SSU-01: each type's authored Base_Level; a type without a row has level 0.
+    std::map<sim::galactic::TypeId, std::uint32_t> type_base_levels{};
     std::uint64_t seed{};
     // The campaign's authored name: the map name of the scoring module's Galactic mode-start event (#8532).
     std::string campaign_name{};
@@ -168,13 +173,19 @@ void add_galactic_object_world_rules(GalacticWorldImmediateRules&, std::shared_p
 void add_galactic_despawn_rule(GalacticWorldImmediateRules&);
 // The story's Find_All_Objects_Of_Type over the batch's view of the world (SSU-06, RGC-113).
 void add_galactic_story_find_all_rule(GalacticWorldImmediateRules&, std::shared_ptr<const GalacticObjectQueryCatalog>);
+// WGCH-223: the story scripts' galactic Activate_Ability, over the story batch.
+void add_galactic_activate_ability_rule(GalacticWorldImmediateRules&);
 // WST-98: the story scripts' Assemble_Fleet, over the story batch.
 void add_galactic_assemble_rule(GalacticWorldImmediateRules&);
+void add_galactic_owner_rule(GalacticWorldImmediateRules&);
 // WST-57: the value a story script's galactic fleet Move_To answers (id: the fleet; aux: the destination planet).
 inline constexpr std::uint32_t handle_story_movement = 22;
 // WST-133: the AI target a story script's FindTarget.Reachable_Target answers (id: its planet). A kind of its own: the AI's
 // target handles carry identities of the AI engine.
 inline constexpr std::uint32_t handle_story_ai_target = 23;
+// WGCH-94: the neutralizer a scoring script's Galactic_Neutralized_Event receives (id: its owner's player id, aux: its
+// type). The hero is gone by the time the script runs, so the handle keeps what scripts ask of it, Get_Owner and Get_Type.
+inline constexpr std::uint32_t handle_story_neutralizer = 24;
 // WST-57: the story scripts' galactic fleet Move_To, its movement block's polls and Invade, over the story batch.
 // `conflict_pending` is true while a space or land battle is pending or running anywhere: a block then holds its fleet.
 // `invade` runs at the batch's publication: the local player's invasion order for the fleet's transports, journaled.
@@ -195,7 +206,7 @@ public:
     [[nodiscard]] const std::map<sim::galactic::TypeId, std::string>& types() const noexcept { return types_; }
     // #9050: the XML names of the types that carry a script, for log lines only (never part of the fingerprint or a save).
     [[nodiscard]] const std::map<sim::galactic::TypeId, std::string>& type_names() const noexcept { return type_names_; }
-    [[nodiscard]] const std::map<std::string, std::string>& modules() const noexcept { return modules_; }
+    [[nodiscard]] const script::ScriptModules& modules() const noexcept { return modules_; }
     [[nodiscard]] const std::vector<std::string>& notes() const noexcept { return notes_; }
     // The mounted perception equations the scripts may evaluate (GOL-17); null when no script is attached.
     [[nodiscard]] const std::shared_ptr<const GalacticObjectPerception>& perception() const noexcept { return perception_; }
@@ -221,7 +232,7 @@ public:
 private:
     std::map<sim::galactic::TypeId, std::string> types_;
     std::map<sim::galactic::TypeId, std::string> type_names_;
-    std::map<std::string, std::string> modules_;
+    script::ScriptModules modules_;
     std::vector<std::string> notes_;
     std::shared_ptr<const GalacticObjectPerception> perception_;
 };
@@ -274,7 +285,7 @@ public:
         const vfs::Vfs&, std::span<const sim::galactic::story::SubPlotDef>);
 
     [[nodiscard]] const std::vector<Entry>& entries() const noexcept { return entries_; }
-    [[nodiscard]] const std::map<std::string, std::string>& modules() const noexcept { return modules_; }
+    [[nodiscard]] const script::ScriptModules& modules() const noexcept { return modules_; }
     [[nodiscard]] const std::vector<std::string>& notes() const noexcept { return notes_; }
     // #7073: what the effective scoring module's Base_Definitions set through GlobalValue.Set, once, in its own fresh script
     // instance (FS-44: a fresh scoring attachment runs the definitions before any plot script exists). Filled when a story
@@ -294,7 +305,7 @@ public:
     [[nodiscard]] const std::string& scoring_module() const noexcept { return scoring_module_; }
     // #9324: the campaign runs Lua in its story scheduler: a plot script, or the scoring module alone (a scoring-only campaign).
     [[nodiscard]] bool runs_scripts() const noexcept { return !entries_.empty() || !scoring_module_.empty(); }
-    [[nodiscard]] const std::map<std::string, std::string>& scoring_modules() const noexcept { return scoring_modules_; }
+    [[nodiscard]] const script::ScriptModules& scoring_modules() const noexcept { return scoring_modules_; }
     // Notes of that run (a fault in the definitions), listed by name; start_galactic_story_scripts adds them to its notes.
     [[nodiscard]] const std::vector<std::string>& scoring_notes() const noexcept { return scoring_notes_; }
     // Runs the pinned scoring module's definitions once for a scheduler about to be made (called by the factory; deterministic in
@@ -327,10 +338,10 @@ private:
     [[nodiscard]] static core::Result<void> pin_scoring_module(const vfs::Vfs&, GalacticStoryScripts&);
 
     std::vector<Entry> entries_;
-    std::map<std::string, std::string> modules_;
+    script::ScriptModules modules_;
     std::vector<std::string> notes_;
     std::string scoring_module_;                          // logical path of the pinned scoring module, empty when none
-    std::map<std::string, std::string> scoring_modules_;  // the Miscellaneous modules pinned for that run
+    script::ScriptModules scoring_modules_;  // the Miscellaneous modules pinned for that run
     mutable std::map<std::string, script::authoritative::Value> initial_globals_;
     mutable std::vector<std::string> scoring_notes_;
     bool uses_immediate_effects_{};
@@ -359,6 +370,7 @@ public:
 // text). Not a plot-engine verb: the session turns it into a local presentation request for the plot owner's seat, in the
 // ordered commit of the story service (see GameSession::connect_story_link).
 inline constexpr std::string_view verb_letter_box = "galactic.letter_box";
+inline constexpr std::string_view verb_stop_all_music = "galactic.stop_all_music";
 // Transient story GUI output; the session routes it to the calling plot's owner.
 inline constexpr std::string_view verb_story_gui = "galactic.story_gui";
 // The story host's per-instance, per-service bound on staged commands and on staged presentation requests (GUI requests count after

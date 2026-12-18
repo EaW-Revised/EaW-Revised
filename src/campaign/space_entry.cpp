@@ -467,11 +467,12 @@ core::Result<void> SpaceEntryPreparation::select_initial_forces() {
         if (at != record.forces.end()) source_roster.push_back(&*at);
     }
     for (const auto& f : record.forces) if (std::find(source_roster.begin(), source_roster.end(), &f) == source_roster.end()) source_roster.push_back(&f);
-    // WGT-119: a zero sentinel and strict positive replacement; source context wins.
+    // WGT-119: a zero sentinel and strict positive replacement; source context wins. A fighter squadron is a fleet
+    // container on the galaxy, so it rates zero like a transport and never carries a flagship rider.
     for (const auto* force : source_roster) {
         const auto* type = type_of(input, force->type);
         const auto& initial = initial_forces.at(force->owner);
-        if (type->transport || type->superweapon || std::find(initial.begin(), initial.end(), force->id) == initial.end()) continue;
+        if (type->transport || type->squadron || type->superweapon || std::find(initial.begin(), initial.end(), force->id) == initial.end()) continue;
         const auto* profile = durability_table.value().find(type->purchase_type ? type->purchase_type : battle::type_id(type->tactical));
         if (!type->source_flagship_rating && !profile) {
             // The debug build rates a type with the tag absent by its default hull (100), which the stock entry
@@ -794,8 +795,9 @@ core::Result<void> SpaceEntryPreparation::bind_scene_owners() {
         std::vector<skirmish::LobbySlot> slots;
         for (const auto owner : active) {
             const auto& side = *sides.at(owner);
+            // WST-120: in a story battle the human plays even as neither side (their own faction, their own relations).
             slots.push_back({owner, side.faction, labels.at(root(owner)),
-                side.human && (owner == record.invader || owner == record.defender), {}});
+                side.human && (story_battle || owner == record.invader || owner == record.defender), {}});
         }
         return core::Result<std::vector<skirmish::LobbySlot>>::success(std::move(slots));
     };
@@ -815,11 +817,7 @@ core::Result<void> SpaceEntryPreparation::bind_scene_owners() {
 
 units::UnitType flagship_rating_source(const units::UnitType& source) {
     auto rated = source;
-    if (rated.kind == units::UnitKind::squadron && rated.team_hull) {
-        // WGT-119 / WSQ-60: the container's own health, not its craft sum.
-        rated.hull = rated.team_hull; rated.shield_points = rated.team_shield_points;
-        rated.shielded = rated.team_shield_points && *rated.team_shield_points > Fixed{};
-    } else if (!rated.hull) {
+    if (!rated.hull) {
         // Debug-build object type default maximum health: 100 before any data is read (WGT-119).
         rated.hull = Fixed::from_raw(100 * Fixed::scale);
     }

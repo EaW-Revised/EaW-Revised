@@ -1087,8 +1087,108 @@ void test_distant_hardpoints() {
     return run;
 }
 
+// WSQ-65/66 (debug build): with no order, the squadron's find carries the target's best hardpoint as
+// the finding craft sees it (hardpoint 0, on the side the squadron comes from), and every craft
+// fires at it while it stands. When it is destroyed, a craft of a squadron in a formation takes the
+// target's best hardpoint as it sees it and holds that one.
+struct HeldHardpointRun {
+    std::vector<std::string> hashes;
+    std::vector<tactical::CombatEvent> shots;
+    std::uint32_t team_hardpoint{tactical::attack_hull};  // the team's hardpoint at its first shot
+    std::array<std::uint32_t, 2> held_before{tactical::no_hardpoint, tactical::no_hardpoint};
+    std::array<std::uint32_t, 2> held_after{tactical::no_hardpoint, tactical::no_hardpoint};
+    bool formation{};
+};
+
+[[nodiscard]] HeldHardpointRun run_held_hardpoint(const std::size_t workers) {
+    HeldHardpointRun run;
+    tactical::TacticalSetup setup;
+    setup.seed = seed;
+    setup.players = players();
+    setup.units = {unit(10, squadron_a, empire, at(0, -100)), unit(11, craft_type, empire, at(0, -100)),
+        unit(12, craft_type, empire, at(-10, -90)), unit(20, frigate_type, rebel, at(400, 0))};
+    setup.squadrons = {{10, {11, 12}}};
+    auto table = motion();
+    table.squadrons.spawners.clear();
+    auto health = durability();
+    tactical::HardpointProfile hardpoint;
+    hardpoint.role = tactical::HardpointRole::weapon;
+    hardpoint.destroyable = true;
+    hardpoint.max_health = units(100);
+    for (auto& profile : health.profiles) {
+        if (profile.type_id == frigate_type) profile.hardpoints = {hardpoint, hardpoint};
+    }
+    auto weapons = combat();
+    for (auto& profile : weapons.profiles) {
+        if (profile.type_id == frigate_type) profile.hardpoints = {{0, at(0, -30), true}, {1, at(0, 30), true}};
+    }
+    auto created = tactical::TacticalSession::create(setup, sensors(), health, table, std::nullopt, weapons);
+    expect(static_cast<bool>(created), "WSQ-65: the session builds");
+    if (!created) return run;
+    auto session = std::move(created).value();
+    expect(static_cast<bool>(session.submit({{400, empire, 1}, {20}, tactical::DamagePayload{units(100), 0}})),
+        "WSQ-66: the held hardpoint's destruction submits");
+    const eawr::platform::ThreadWorkerAdapter executor(workers);
+    for (int tick = 0; tick < 800; ++tick) {
+        const auto stepped = session.step(executor);
+        if (!stepped) {
+            expect(false, "WSQ-65: step failed: " + stepped.error().message);
+            break;
+        }
+        run.hashes.push_back(stepped.value().state_sha256);
+        for (const auto& event : stepped.value().snapshot->combat_events()) {
+            if (event.kind != tactical::CombatEventKind::weapon_fired || event.target != 20) continue;
+            if (run.shots.empty()) {
+                if (const auto team = session.squadron_state(10)) run.team_hardpoint = team->target_hardpoint;
+            }
+            run.shots.push_back(event);
+        }
+        auto& held = tick == 395 ? run.held_before : run.held_after;
+        if (tick == 395 || tick == 600) {
+            for (std::size_t craft = 0; craft < 2; ++craft) {
+                if (const auto state = session.combat_state(11 + craft)) held[craft] = state->attack_hardpoint;
+            }
+            if (const auto team = session.squadron_state(10)) run.formation = team->formation.has_value();
+        }
+    }
+    return run;
+}
+
+void test_squadron_held_hardpoint() {
+    const auto run = run_held_hardpoint(1);
+    expect(run.hashes.size() == 800, "WSQ-65: 800 ticks");
+    expect(run.team_hardpoint == 0, "WSQ-65: the squadron's find carries the finder's best hardpoint, got "
+        + std::to_string(run.team_hardpoint));
+    expect(run.held_before == std::array<std::uint32_t, 2>{0, 0},
+        "WSQ-65: both craft hold the shared hardpoint while it stands, got " + std::to_string(run.held_before[0]) + "/"
+            + std::to_string(run.held_before[1]));
+    std::size_t before = 0;
+    std::size_t after = 0;
+    for (const auto& shot : run.shots) {
+        if (shot.tick <= 402) {
+            expect(shot.target_hardpoint == 0, "WSQ-65: before its destruction every shot goes to the shared hardpoint, got "
+                + std::to_string(shot.target_hardpoint));
+            ++before;
+        } else if (shot.tick > 405) {
+            expect(shot.target_hardpoint == 1, "WSQ-66: after its destruction the shots go to the one left, got "
+                + std::to_string(shot.target_hardpoint));
+            ++after;
+        }
+    }
+    expect(before != 0 && after != 0, "WSQ-65: the craft fire before and after the destruction, "
+        + std::to_string(before) + " / " + std::to_string(after));
+    expect(run.formation && run.held_after == std::array<std::uint32_t, 2>{1, 1},
+        "WSQ-66: a craft of a squadron in a formation holds the best hardpoint left, formation "
+            + std::to_string(run.formation) + ", got " + std::to_string(run.held_after[0]) + "/" + std::to_string(run.held_after[1]));
+    for (const std::size_t workers : {2U, 4U, 8U}) {
+        expect(run_held_hardpoint(workers).hashes == run.hashes,
+            "WSQ-65: " + std::to_string(workers) + " workers hash like one");
+    }
+}
+
 void test_squadron_hardpoint_attack() {
     test_distant_hardpoints();
+    test_squadron_held_hardpoint();
     const auto run = run_hardpoint_attack(1);
     expect(run.hashes.size() == 800, "C-17: 800 ticks");
     std::size_t before = 0;

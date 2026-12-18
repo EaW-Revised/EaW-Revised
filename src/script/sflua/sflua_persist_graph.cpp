@@ -330,20 +330,13 @@ private:
             return;
         case prototype_type: {
             // The prototype's arrays, its nested prototypes and the strings
-            // it holds; a restore compiles the same chunk, so its copy holds
-            // the same.
+            // it holds, without debug records; a restore loads the same chunk,
+            // so its copy holds the same.
             const auto* prototype = static_cast<const Proto*>(object);
-            bytes_ += logical_size::prototype +
-                logical_size::prototype_instruction * static_cast<::std::uint64_t>(prototype->sizecode) +
-                logical_size::prototype_constant * static_cast<::std::uint64_t>(prototype->sizek) +
-                logical_size::prototype_child * static_cast<::std::uint64_t>(prototype->sizep) +
-                logical_size::prototype_local * static_cast<::std::uint64_t>(prototype->sizelocvars) +
-                logical_size::prototype_upvalue_name * static_cast<::std::uint64_t>(prototype->sizeupvalues);
+            bytes_ += logical_size::prototype + sandbox_internal::prototype_items(*prototype);
             add_string(prototype->source);
             for (int index = 0; index < prototype->sizek; ++index) visit(&prototype->k[index]);
             for (int index = 0; index < prototype->sizep; ++index) add(prototype->p[index], prototype_type);
-            for (int index = 0; index < prototype->sizelocvars; ++index) add_string(prototype->locvars[index].varname);
-            for (int index = 0; index < prototype->sizeupvalues; ++index) add_string(prototype->upvalues[index]);
             return;
         }
         default:

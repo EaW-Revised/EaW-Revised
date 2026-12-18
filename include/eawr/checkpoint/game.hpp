@@ -47,7 +47,9 @@ namespace eawr::checkpoint {
 // v69: a campaign squadron's further battle teams name their squadron (FL-23).
 // v70: each production player row stores the types a story disabled (WST-40 DISABLE_BUILDABLE).
 // v73: the AI perception component (version 6) stores ground-conflict stamps and each player's last defence and attack frames (WGA-517/518).
-inline constexpr std::uint16_t galaxy_section_version = 73;
+// v75: the story state stores the named-ability locks its plots set (WST-41 NEW_POWER_FOR_ALL).
+// v78: the story state stores the tactical plots of the battle that runs (WST-35 STORY_SPACE_TACTICAL).
+inline constexpr std::uint16_t galaxy_section_version = 78;
 inline constexpr std::uint16_t mod_list_section_version = 1;
 
 // Transport starts a fresh epoch at completed_tick. Both cursors denote the first

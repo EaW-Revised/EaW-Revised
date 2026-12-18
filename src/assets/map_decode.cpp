@@ -1,4 +1,5 @@
 #include "asset_internal.hpp"
+#include "map_rules.hpp"
 #include "eawr/assets/map.hpp"
 
 #include <algorithm>
@@ -639,6 +640,7 @@ core::Result<Map> load_map(const std::span<const std::byte> bytes, Source source
     extract_environment(map, *main);
     extract_volumes(map, *main);
     extract_placements(map, *main, catalog);
+    apply_map_rules(map);
 
     // Kind 1 exactly predicts 1/257, 1/266 and 1/267.  A disagreement either
     // way is reported and never resolved by guessing the kind from the body.

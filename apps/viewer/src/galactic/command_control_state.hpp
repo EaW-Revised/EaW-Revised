@@ -130,8 +130,11 @@ private:
 };
 
 // How many forced presses the viewer hands to the HUD in one drain; the rest are dropped with a diagnostic.
-// A forced press does not raise a story click (ControlStateRules), so forced presses cannot feed each other; this and the
-// simulation's per-seat per-tick count (sim::galactic::max_gui_clicks_per_tick) are safety caps, not the loop stop.
+// A forced press does not raise a story click (ControlStateRules), so forced presses cannot feed each other. The original
+// runs every FORCE_CLICK_GUI reward, and a mod's selection screen forces well over a hundred in one frame (legacy #10763),
+// so this is only a runaway bound; the per-tick count of the players' own clicks does not apply to it.
+inline constexpr unsigned max_forced_presses_per_drain = 4096;
+
 struct ForcedClickBudget final {
     unsigned remaining;
     [[nodiscard]] bool take() noexcept {

@@ -134,8 +134,9 @@ func _process(delta):
     if stage == 21:
         var menu = control(instance, "GalacticSaveMenu")
         var resume = control(instance, "EawrResumeGame")
-        if menu == null or not menu.is_visible_in_tree() or resume == null or not resume.is_visible_in_tree(): return false
-        facts["escape_menu_and_player_banner"] = true
+        if menu == null or not menu.is_visible_in_tree() or resume == null: return false
+        # #10797: the player's own pause under a prompt shows the menu, never the banner behind the prompt.
+        facts["escape_menu_banner_hidden"] = not resume.is_visible_in_tree()
         key(KEY_ESCAPE, true); key(KEY_ESCAPE, false)
         stage = 22; return false
     if stage == 22:
@@ -324,7 +325,7 @@ class PendingPromptInputRuntime(unittest.TestCase):
         if "escape" not in stress:
             self.assertNotIn("ResumeGalaxy", orders, "nothing resumed the galaxy under the prompt (#7798)")
         else:
-            self.assertTrue(found.get("escape_menu_and_player_banner"), found)
+            self.assertTrue(found.get("escape_menu_banner_hidden"), found)
             self.assertTrue(found.get("closed_menu_banner_hidden"), found)
         self.assertEqual(data["failure"], "")
 

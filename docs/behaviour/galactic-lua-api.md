@@ -214,7 +214,7 @@ capture or debug-build walk yet (fidelity list); a debug-build walk would settle
   the game clears when the object is deleted. It reads the completed world, and asks the story
   batch for an object that world does not hold yet, so an object the script created earlier in the same step is valid at once, as
   in the original, which creates it at the call. Data: the Underworld campaign's `Roaming_Empire_Space_Force` spawns its fleet and
-  tests it in the same step. An object the script removed earlier in the same step stays valid until the step publishes.
+  tests it in the same step. An object the script removed earlier in the same step, or one held by a removed company, is invalid at once, as in the original: `Despawn` marks the object for deletion and its script wrapper drops it at the call (debug build). A mod's planet transfer despawns a company once for all its members with this test (a stale answer spawned the company once per member).
 - **GA-16 `Get_Parent_Object()`** answers the object holding a live actor: the transport a passenger rides in, the fleet a ship
   or transport is in; an actor nothing holds (a fleet, a landed unit) answers its planet. A planet, and a dead or unknown
   object, answer nothing. Debug build: the wrapper answers the object's parent, or nothing. Data: mission 7 assembles the
@@ -238,8 +238,8 @@ capture or debug-build walk yet (fidelity list); a debug-build walk would settle
   without a producer (RGC-125), and `Type.Is_Hero()` the hero rule of the type it builds (WTA-36: first company unit, else
   first squadron unit, else the type itself; named hero or special weapon in space). `Has_Property(names)` on a game object
   is true when any named property bit overlaps the current type's properties, and an unknown name is an error (EX-56).
-  `Get_Game_Scoring_Type()` on a galactic object, in story and object scripts, answers its original type: such an object is
-  never a craft inside a squadron or company, the case in which WGP-117 answers another type.
+  `Get_Game_Scoring_Type()` on a galactic object, in story and object scripts, answers its original type. This is inferred
+  from WGP-117: that row also names team-company and transport dummy-company cases, which were not walked.
   `Script.Debug_Should_Issue_Event_Alert()`, which the base library's event pump asks, answers false (no debugger).
   `Is_Hero` needs the unit data of the type: for a type nothing places it is a named script error, not a guessed answer.
 - **GA-20 `Type.Get_Tech_Level()`** answers the type's `Tech_Level` as a number, in a story script and in an object script
@@ -258,6 +258,24 @@ capture or debug-build walk yet (fidelity list); a debug-build walk would settle
   of the call (WGA-512); a player or category without a budget reads zero. Ours plans the AI beside the world, so a script
   reads the budget the AI last published to the world, the one bills are decided against, never the one being planned. Without the galactic AI's budgets the lookup is
   unavailable. `GameRandom.Get_Float` in a story script draws from the game stream in the forms of L-54.
+- **GA-25 Planet `Change_Owner(player)` in a galactic story script.** Exactly one argument, checked first. On a planet it is
+  the planet-faction change of the `PLANET_FACTION` reward (WST-42), done at the call: the same owner does nothing; otherwise
+  the ground special structures go, the old owner's forces leave, the political-control modifiers go and the new owner gets
+  the planet. What the script creates there afterwards stands, and `Get_Owner()` answers the new owner at once; other reads
+  see it from the next step. Ours: the old owner's forces leave at the call, before what the script creates next. Debug build: the object wrapper takes a planet to the same faction-change routine as that
+  reward, and any other object to an object owner change, which ours does not host in story scripts (a script error).
+  Deviation (open): when the old owner is not the local player, the original destroys every orbiting fleet and landed
+  transport not of the new faction, third parties included, and schedules their heroes' respawn (debug build); ours sends
+  only the old owner's forces away, as `PLANET_FACTION` does.
+- **GA-26 `Get_Distance(x)` on a galactic object** takes exactly one argument, an object, planet or AI target, and answers
+  the single-precision length between the two galactic positions. A fleet is where it is; any other unit is at its planet.
+  A dead object answers nothing. An argument without a position is reported and then measured from the origin, as the
+  original does (debug build).
+- **GA-27 Station questions.** Planet `Get_Starbase_Level()` answers the station level (0 without one); on anything but a
+  planet it reports and answers nothing. Type `Get_Base_Level()` is SSU-01. `Find_Path` is GA-02 and answers for any player the campaign's `AI_Player_Control` gives an AI player type, the human
+  included (WGA-02, WGS-136; TR's custom campaigns call it for the human faction). `FindTarget.Reachable_Target` asks for the same AI player and so answers for that human too (WST-133, WGS-136). Ours builds the AI's route
+  table from the completed world, as `FindTarget` does, where the original reads its periodically refreshed table
+  (WGA-137..139).
 - **`Create_Thread(function)`.** The original takes a function name only: any other value is a script error and no thread
   starts (debug build, thread creation). Ours refuses it too (L-20, L-26).
 
@@ -291,9 +309,11 @@ without requiring installed game data.
 
 The story host binds `FindPlanet(name)` to the current campaign planet identities. An absent name returns no values; additional arguments are ignored. A missing or non-string first argument reports an error and ends the script. The host uses ASCII case-insensitive matching (unverified) and chooses the newest planet (highest identity) for duplicate names, as the original takes the first match of its newest-first object list (RGC-113). The story host also binds `Find_First_Object(name)` to a live object of the named type or a named planet. The lookup reads the current completed publication, filters dead and pending-deletion actors, matches their current representation type and chooses the newest match (highest identity, RGC-113). As in the original, where a script call acts at once (SSU-06), a story step finds the object its own earlier `Spawn_Unit` created and no longer one it despawned; a mod's popup spawns a unit and looks it up in the same step (legacy EAWR-8793). A type wrapper answers `Is_Valid()` true while it names a type, as in the original (debug build); the stock `SpawnList` tests each type with it and spawns nothing without it. It returns nil when no match exists and interns the ordinary game-object handle when one exists. Mounted type names supply the lookup registry; there is no fixed list of heroes or mod objects. This is a conservative implementation from the story corpus call sites (WST-57): case folding, invalid-argument handling and the treatment of transformed/company objects remain unverified gaps. A query scans the published actor list only when Lua asks, with no added per-tick entity pass.
 
-The galactic object-script host binds `FindPlanet(name)` and `GameRandom` / `GameRandom.Free_Random` with the story host's rules (RGC-113, RGC-195..198), and `Player.Lock_Tech` / `Unlock_Tech`, applied in the ordered commit of its script report like the story calls. Both only move the type between the player's build-locked and unlocked lists (debug build, player wrapper): no story reward, no tech level change.
+The galactic object-script host binds `FindPlanet(name)` and `GameRandom` / `GameRandom.Free_Random` with the story host's rules (RGC-113, RGC-195..198), and `Player.Lock_Tech` / `Unlock_Tech`, applied in the ordered commit of its script report like the story calls. Both only move the type between the player's build-locked and unlocked lists (debug build, player wrapper): no story reward, no tech level change. A bad or nil type is reported and ends the script while the calling thread runs on (WST-126a); both calls apply in a campaign with no story plot (WST-126b).
 
 The galactic AI host (plan, freestore and evaluator scripts) binds the same three lookups the story host has, with the story host's choices: `FindPlanet(name)` answers the planet of that authored name (ASCII case-insensitive, the newest planet for a repeated name, nil for an unknown name) and a missing or non-string name is a script error; `DiscreteDistribution.Create()` is the one list definition of RGC-190..194, drawing from the AI player's own random stream; `Get_Story_Plot(name)` reaches the campaign's loaded plots (WST-56). The plan-definition loader does not host `DiscreteDistribution` or `FindPlanet`: a definition load runs no weighted draw and no planet lookup.
+
+A story script's `Activate_Ability()` or `Activate_Ability(type)` on a fleet or one of its ships follows WGCH-223 (gc-corruption-heroes.md): the units deploy to the planet they orbit.
 
 **Object list order (RGC-113).** Every galactic script query that lists objects, or answers the first of several, answers the newest first: `Find_All_Objects_Of_Type` (story, object and AI scripts), `Find_First_Object` (story, object and AI freestore), `FindPlanet` (story and AI) and `FindPlanet.Get_All_Planets` (story, AI, and a campaign battle's scripts). The key is the object identity, descending: identities are given in creation order, never reused and saved with the world, so every peer and a loaded save answer alike. One exception to "identity order is creation order": what the galactic AI creates in an asynchronous window takes identities reserved at the window's start, so it sorts as created then, not at the later frame its effects apply.
 

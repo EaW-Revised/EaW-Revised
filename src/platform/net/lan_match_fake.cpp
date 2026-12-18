@@ -49,7 +49,10 @@ std::string connection_message(const LanView& view) {
     switch (view.reason) {
     case LanReason::version: return "The other player uses a different network version.";
     case LanReason::build: return "The other player uses a different game build.";
-    case LanReason::identity: return "The map, game files or match settings do not match.";
+    case LanReason::identity: return view.edition_hint
+        ? "The map, game files or match settings do not match. If one player has the disc or GOG version, the player with the "
+          "Steam version chooses \"Play with disc and GOG players\" in Revised Launcher."
+        : "The map, game files or match settings do not match.";
     case LanReason::refused: return "The other player refused the connection.";
     case LanReason::timeout: return "The other player did not respond in time.";
     case LanReason::peer_left: return "Opponent left.";
@@ -73,6 +76,11 @@ std::string connection_message(const LanView& view) {
     return {};
 }
 }
+bool lan_identity_names_game_data(const std::string_view message) {
+    constexpr std::string_view mismatch = "match identity mismatch: ";
+    return message.starts_with(mismatch) && message.substr(mismatch.size()) != "build";
+}
+
 std::string lan_message(const LanView& source) {
     auto view = source;
     if (view.phase == LanPhase::ended && view.recovery != LanRecovery::failed && view.recovery != LanRecovery::rejoin_failed

@@ -169,6 +169,7 @@ core::Result<void> LockstepSession::pump_galactic_recovery(bool obsolete_owner, 
         if (frame->from < seats_.size() && frame->from != self_ && !frame->frame.empty()
             && frame->frame.front() >= 90 && frame->frame.front() <= 98)
             galactic_recovery_handler_(std::move(*frame));
+        else if (!frame->frame.empty() && frame->frame.front() == busy_notice_kind) continue; // nothing to retain
         else if (published_owner || (obsolete_owner && !failure_ && (!encode_departure_ || !departed_[self_]))) {
             constexpr std::size_t byte_limit = 8 * max_batch_bytes;
             const auto frame_limit = departure_frame_limit(input_horizon(), seats_.size() - 1);
@@ -190,6 +191,13 @@ void LockstepSession::adopt_galactic_recovery_input(LockstepSession& replaced) {
     replaced.galactic_recovery_input_bytes_ = 0;
 }
 core::Result<void> LockstepSession::receive(Received received) {
+    // #10791: valid in every state of the session, a held or restoring one included: it changes only the waits below.
+    if (!received.frame.empty() && received.frame.front() == busy_notice_kind) {
+        if (received.from >= seats_.size() || received.from == self_ || received.frame.size() != 9)
+            return refused<void>(session_errors::malformed, "busy notice has invalid sender or size");
+        busy_heard_[received.from] = last_now_.value_or(0);
+        return core::Result<void>::success();
+    }
     if (galactic_recovery_handler_ && !received.frame.empty() && received.frame.front() >= 90 && received.frame.front() <= 98) {
         galactic_recovery_handler_(std::move(received));
         return core::Result<void>::success();

@@ -155,6 +155,11 @@ using InstalledModNames = std::function<std::string(const std::string& key)>;
 enum class SavedGameRestoreStage { checkpoint, owner_start, reconstruction };
 [[nodiscard]] std::string saved_game_restore_refusal(const core::Diagnostic& diagnostic,
     SavedGameRestoreStage stage = SavedGameRestoreStage::checkpoint);
+// #10814: the mod lines to add to a restore refusal for differing game data ("Missing mod: ..."), so a missing mod is named;
+// empty for any other refusal or without a definite mod difference. Reads the save: call it where the load already blocks.
+[[nodiscard]] std::string saved_game_refusal_mods(const core::Diagnostic& diagnostic,
+    const presentation::ui::SavedGameRequest& request, const mods::ModDescription& mounted,
+    const InstalledModNames& installed = {});
 [[nodiscard]] std::optional<mods::ModDescription> saved_game_mod_description(std::span<const std::uint8_t> bytes);
 [[nodiscard]] std::string saved_game_mod_details(const std::optional<mods::ModDescription>& saved,
     const mods::ModDescription& mounted, const InstalledModNames& installed = {});

@@ -1,3 +1,9 @@
+# Script bytes with their origin, the conversion of the game's compiled scripts and their listing for text searches.
+set(EAWR_SCRIPT_TEXT_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/pglua.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/script_text.cpp"
+)
+
 # Shared translation units for the root libraries and the viewer.
 # Paths are absolute so both projects can include this list directly.
 
@@ -54,6 +60,7 @@ set(EAWR_SCRIPT_AUTHORITATIVE_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/authoritative/story_presentation.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/authoritative/manifest_pins.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/authoritative/persistence.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/authoritative/program_identity.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/authoritative/scheduler.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/authoritative/tactical_bridge.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/authoritative/tray_api.cpp"

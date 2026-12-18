@@ -38,3 +38,9 @@ description = "FNV-1a 64-bit offset basis in the queue strip tray code (generic-
 condition = "AND"
 paths = ['''apps/viewer/src/galactic/galactic_build_tray_replace\.cpp''']
 regexes = ['''^(0x)?cbf29ce484222325(ULL)?$''']
+
+[[allowlists]]
+description = "OpenPGP key fingerprint of the FFmpeg release signer in third_party/ffmpeg/lock.json (generic-api-key false positive on the field name signing_key); a public fingerprint, never a credential."
+condition = "AND"
+paths = ['''third_party/ffmpeg/lock\.json''']
+regexes = ['''^FCF986EA15E6E293A5644F10B4322F04D67658D8$''']

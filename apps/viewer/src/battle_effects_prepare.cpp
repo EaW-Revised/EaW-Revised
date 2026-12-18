@@ -496,7 +496,8 @@ void BattleEffects::prepare_unit_looks(const units::UnitTables& tables, const si
                 look.frames = static_cast<std::int32_t>(nested.leech_beam_frames);
                 const auto& c = nested.leech_colour;
                 look.colour = {c[0] / 255.0F, c[1] / 255.0F, c[2] / 255.0F, c[3] / 255.0F};
-                looks.leech_effect = nested.leech_effect;
+                if (nested.kind == tactical::SpecialAbilityKind::super_laser) looks.laser_owner_particle = nested.beam_owner_particle;
+                else looks.leech_effect = nested.leech_effect;
             }
             if (beam == 0) looks.energy_owner_particle = nested.beam_owner_particle;
             // TBF-05: tractor uses the conventional model socket, not Beam_Bone_Name.
@@ -604,7 +605,7 @@ void BattleEffects::for_each_prewarm_reference(const std::function<void(const st
                         &look.death_explosion, &look.armor_reduced, &look.shield_absorbed}) warm(*name);
             }
         }
-        for (const auto* name : {&looks.death_explosion, &looks.spin_explosion, &looks.leech_effect,
+        for (const auto* name : {&looks.death_explosion, &looks.spin_explosion, &looks.leech_effect, &looks.laser_owner_particle,
                 &looks.energy_owner_particle, &looks.replenish_particle, &looks.corrupt_target_particle,
                 &looks.corrupt_owner_particle, &looks.lure_particle, &looks.concentrate_particle, &looks.blast_charging_particle,
                 &looks.blast_charged_particle}) warm(*name);

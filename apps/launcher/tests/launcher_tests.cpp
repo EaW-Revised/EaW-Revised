@@ -11,6 +11,8 @@
 #include "text_formats.hpp"
 #include "watchdog_policy.hpp"
 #include "eawr/core/sha256.hpp"
+#include "eawr/platform/steam_launch.hpp"
+#include "eawr/platform/steam_library_path.hpp"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -153,6 +155,68 @@ std::string vdf_escaped(const fs::path& path) {
 // The JSON, KeyValues and path cases moved with their code to tests/mods (src/mods/steam).
 
 // --- validation ---------------------------------------------------------------------------------
+
+void test_steam_launch_decisions() {
+    namespace steam = eawr::platform::steam_launch;
+    const std::wstring_view library = L"C:\\Games\\EaW\\corruption\\steam_api64.dll";
+    CHECK(steam::library_requested(L"32470", library));
+    CHECK(!steam::library_requested(L"", library));
+    CHECK(!steam::library_requested(L"480", library));
+    CHECK(!steam::library_requested(L"32470", L""));
+    CHECK(!steam::has_mod_arguments(L""));
+    CHECK(!steam::has_mod_arguments(L"-windowed notsteammod=1"));
+    CHECK(steam::has_mod_arguments(L"STEAMMOD=1"));
+    CHECK(steam::has_mod_arguments(L"-windowed \"ModPath=Mods\\x y\""));
+    CHECK(steam::choose_route(L"", true, true) == steam::Route::eawr);
+    CHECK(steam::choose_route(L"STEAMMOD=1", true, true) == steam::Route::original);
+    CHECK(steam::choose_route(L"", false, true) == steam::Route::original);
+    CHECK(steam::choose_route(L"", false, false) == steam::Route::nothing);
+}
+
+void test_steam_library_is_only_the_game_folders_own() {
+    namespace steam = eawr::platform::steam_launch;
+    const auto trusted = [](const fs::path& library, const fs::path& game_root) {
+        return steam::trusted_library(library.wstring(), game_root.wstring());
+    };
+    Scratch scratch;
+    const fs::path game = make_install(scratch.path() / L"game caf\u00e9");
+    const fs::path library = game / "corruption" / "steam_api64.dll";
+    write_file(library, "made up");
+    const fs::path elsewhere = scratch.path() / "elsewhere" / "steam_api64.dll";
+    write_file(elsewhere, "made up");
+
+    CHECK(!trusted(library, game).empty());
+    CHECK(!trusted(game / "corruption" / "Steam_API64.DLL", game).empty());
+    CHECK(trusted(elsewhere, game).empty());
+    CHECK(trusted(game / "corruption" / ".." / ".." / "elsewhere" / "steam_api64.dll", game).empty());
+    CHECK(trusted(library, elsewhere.parent_path()).empty());
+    CHECK(trusted(library, {}).empty());
+    CHECK(trusted(L"corruption\\steam_api64.dll", game).empty());
+    CHECK(trusted(game / "corruption" / "missing.dll", game).empty());
+
+    const auto junction = [](const fs::path& link, const fs::path& target) {
+        const std::wstring command = L"cmd /c mklink /J \"" + link.wstring() + L"\" \"" + target.wstring() + L"\" >nul 2>nul";
+        const bool made = _wsystem(command.c_str()) == 0;
+        if (!made) std::cout << "note: junction could not be created, junction case not exercised" << std::endl;
+        return made;
+    };
+    std::error_code error;
+    // A corruption folder that is a junction leading out of the game folder: refused.
+    const fs::path escaped = scratch.path() / "escaped";
+    fs::create_directories(escaped);
+    if (junction(escaped / "corruption", elsewhere.parent_path())) {
+        CHECK(trusted(escaped / "corruption" / "steam_api64.dll", escaped).empty());
+        fs::remove(escaped / "corruption", error);
+    }
+    // The whole game folder reached through a junction: the game folder's own file, or nothing (a host may refuse to
+    // traverse a junction at all). Never another file.
+    const fs::path linked = scratch.path() / "linked game";
+    if (junction(linked, game)) {
+        const std::wstring through = trusted(linked / "corruption" / "steam_api64.dll", linked);
+        CHECK(through.empty() || fs::equivalent(fs::path(through), library, error));
+        fs::remove(linked, error);
+    }
+}
 
 void test_validation() {
     Scratch scratch;
@@ -2112,6 +2176,25 @@ void test_flow_unwritable_user_data_and_bad_command_line() {
     CHECK_CONTAINS(g.ui.errors.at(0), "needs a value");
 }
 
+// The Steam start passes Steam's own arguments on: they reach the viewer, which skips them, and one line names them.
+void test_flow_unknown_arguments_are_ignored_with_one_line() {
+    FlowFixture f;
+    const Options parsed = parse_command_line({L"--game-root", f.game.wstring(), L"-windowed", L"-x=a b",
+                                               L"--eawr-audio", L"off"});
+    CHECK(parsed.error.empty());
+    Options options = f.options();
+    options.game_root = parsed.game_root;
+    options.extra = parsed.extra;
+    CHECK(f.run(options) == kExitOk);
+    CHECK(f.runner.calls == 1 && f.ui.errors.empty());
+    CHECK(has_flag(f.runner.args, L"-windowed") && has_flag(f.runner.args, L"-x=a b"));
+    const std::string log = f.log_text();
+    constexpr std::string_view line = "arguments EAWR does not know, ignored: -windowed -x=a b";
+    CHECK_CONTAINS(log, line);
+    CHECK(log.find("does not know", log.find(line) + line.size()) == std::string::npos);
+    CHECK(log.find("-x=a b off") == std::string::npos);
+}
+
 void test_command_line_parsing() {
     const Options options = parse_command_line({L"--game-root", L"D:\\Games\\EaW", L"--godot-quit-after", L"30", L"--allow-unknown-build",
                                                 L"--choose-game", L"--no-dialogs", L"--safe-render-thread", L"--user-data", L"U:\\data", L"--godot", L"G.exe",
@@ -3038,6 +3121,10 @@ int main(int argc, char** argv) {
     CHECK(mods_start_mode(extra) == ModsStartMode::invalid);
     CHECK(mods_launcher_path(L"X:/portable kit/Revised Launcher.exe") == fs::path(L"X:/portable kit/EAWR.exe"));
     CHECK(mods_launcher_path(L"Y:/moved kit/Revised Launcher.exe") == fs::path(L"Y:/moved kit/EAWR.exe"));
+
+    test_steam_launch_decisions();
+    test_steam_library_is_only_the_game_folders_own();
+    test_flow_unknown_arguments_are_ignored_with_one_line();
 
     test_validation();
     test_engine_hash_cache();

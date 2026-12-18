@@ -232,6 +232,13 @@ TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const S
                             static_cast<void>(set_named_ability_lock(named_ability_locks, unit.owner,
                                 *handlers, point.special_ability_name, false));
         }
+        // WST-41: the story's locks win over what the objects themselves unlock at the start, and units of the type that
+        // arrive later read them too. Known and open: a later arrival with a hardpoint that names the same ability unlocks
+        // it again and so overwrites a story REMOVE. A type or name no profile has is ignored.
+        if (source.campaign)
+            for (const auto& lock : source.campaign->ability_locks)
+                if (const auto* handlers = abilities.find(lock.type))
+                    static_cast<void>(set_named_ability_lock(named_ability_locks, lock.player, *handlers, lock.ability, lock.locked));
         auto radar = publish_named_abilities(live, named_ability_locks, radar_roster, InlineExecutor{});
         if (!radar) initialization_error = radar.error();
         else snapshot_players = std::move(radar).value();

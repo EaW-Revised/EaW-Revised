@@ -1,4 +1,5 @@
 #include "../support/self_test.hpp"
+#include "eawr/script/script_text.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "../support/env.hpp"
 #include "../support/result.hpp"
@@ -1439,8 +1440,7 @@ std::string stock_redistribution(const eawr::vfs::Vfs& files, eawr::platform::Th
         for (const auto path : {"data/scripts/freestore/galacticfreestore.lua", "data/scripts/freestore/galacticherofreestore.lua",
             "data/scripts/library/pgcommands.lua", "data/scripts/library/pgbasedefinitions.lua", "data/scripts/library/pgbase.lua",
             "data/scripts/library/pgdebug.lua", "data/scripts/library/pgaicommands.lua"}) {
-            const auto bytes = take(files.open(path));
-            done(manifest.add(path, std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size())));
+            done(manifest.add(path, take(eawr::script::read_script(files, path))));
         }
         auth::SessionConfig config; config.seed = 42; config.galactic_clock = true;
         config.script_directories = {"data/scripts/library/", "data/scripts/freestore/"};

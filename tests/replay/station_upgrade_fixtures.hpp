@@ -38,6 +38,7 @@ void test_solo_craft_free_spot_launch();
 void test_vanilla_ship_launch_ignores_lane_blocker();
 void test_garrison_marked_station_upgrade();
 void test_free_garrison_replenishment();
+void test_garrison_upgrade_replenishment();
 void test_free_garrison_timer_order();
 void test_free_garrison_pending_and_generic();
 void test_free_garrison_bays_and_claims();

@@ -2070,6 +2070,26 @@ void GalacticMode::State::add_story_controls(const data::ui::TextDatabase* text)
     hud_command_key.reset();
 }
 
+void GalacticMode::State::setup_command_art(EawrHudButton& button, const data::ui::CommandBarComponent& component,
+        const std::function<Ref<Texture2D>(data::ui::Field)>& texture) {
+    if (component.flag(data::ui::Field::swap_texture)) {
+        button.setup_art({.normal = texture(data::ui::Field::icon_texture_name),
+            .hover = texture(data::ui::Field::mouse_over_texture_name),
+            .pressed = texture(data::ui::Field::selected_texture_name),
+            .disabled = texture(data::ui::Field::disabled_texture_name), .portrait = {}, .overlays = {}});
+        return;
+    }
+    // GCF-01/HCB-12g/TM-14: non-swapping state art overlays the retained icon.
+    // The filter rollover is translucent; replacing the icon exposes the dark shell below it.
+    const auto blank = texture(data::ui::Field::blank_texture_name);
+    button.setup_art({.normal = blank, .hover = {}, .pressed = {}, .disabled = blank,
+        .portrait = HudButtonArt::Portrait{texture(data::ui::Field::icon_texture_name),
+            component.flag(data::ui::Field::click_shift), false},
+        .overlays = HudButtonArt::Overlays{texture(data::ui::Field::mouse_over_texture_name),
+            texture(data::ui::Field::selected_texture_name), texture(data::ui::Field::disabled_texture_name),
+            !component.flag(data::ui::Field::selected_alpha), true}});
+}
+
 void GalacticMode::State::build_command_controls(const std::vector<std::string>& names, const std::set<std::string>& story_controls,
         const data::ui::TextDatabase* text, const bool first_build) {
     std::vector<core::LoadNote> notes;
@@ -2131,22 +2151,7 @@ void GalacticMode::State::build_command_controls(const std::vector<std::string>&
         };
         if (filter && command_bar_token(*component, data::ui::Field::icon_texture_name).empty())
             note(*component, "Icon_Texture_Name", {}, "Filter button has no authored icon texture");
-        if (component->flag(data::ui::Field::swap_texture)) {
-            button->setup_art({.normal = texture(data::ui::Field::icon_texture_name),
-                .hover = texture(data::ui::Field::mouse_over_texture_name),
-                .pressed = texture(data::ui::Field::selected_texture_name),
-                .disabled = texture(data::ui::Field::disabled_texture_name), .portrait = {}, .overlays = {}});
-        } else {
-            // GCF-01/HCB-12g/TM-14: non-swapping state art overlays the retained icon.
-            // The filter rollover is translucent; replacing the icon exposes the dark shell below it.
-            const auto blank = texture(data::ui::Field::blank_texture_name);
-            button->setup_art({.normal = blank, .hover = {}, .pressed = {}, .disabled = blank,
-                .portrait = HudButtonArt::Portrait{texture(data::ui::Field::icon_texture_name),
-                    component->flag(data::ui::Field::click_shift), false},
-                .overlays = HudButtonArt::Overlays{texture(data::ui::Field::mouse_over_texture_name),
-                    texture(data::ui::Field::selected_texture_name), texture(data::ui::Field::disabled_texture_name),
-                    !component->flag(data::ui::Field::selected_alpha), true}});
-        }
+        setup_command_art(*button, *component, texture);
         button->set_flash_texture(texture(data::ui::Field::flash_texture_name));
         if (menu != galactic_view::CommandMenuAction::none)
             button->set_disabled(galactic_view::command_menu_disabled(menu,
@@ -2176,6 +2181,11 @@ void GalacticMode::State::build_command_controls(const std::vector<std::string>&
 // from inside the frame's own refresh.
 void GalacticMode::State::press_command_control(const std::string& name) {
     if (story_hud.controls_locked() && !command_presses.forced_press()) return; // LOCK_CONTROLS (WST-75): a human press is refused; a forced one runs
+    // WST-136: a component the story switched off takes no click of the player's, neither its action nor the story click.
+    if (!command_presses.forced_press() && !story_click_gate.allows(name)) {
+        hud_command_key.reset(); // the widget toggled itself: redraw what it showed
+        return;
+    }
     class Effects final : public galactic_view::CommandPresses::Effects {
     public:
         explicit Effects(State& state) : state_(state) {}
@@ -2249,10 +2259,15 @@ void GalacticMode::State::service_forced_clicks() {
     if (!game || !galaxy || command_presses.forced_press()) return;
     const auto published = game->story_presentation_after(forced_click_cursor, sim::SeatId{galaxy->local.seat});
     std::vector<std::string> components;
-    for (const auto& row : published.events) {
+    for (const auto& row : published.incomplete ? published.forced_clicks : published.events) {
         forced_click_cursor = row.cursor;
         const auto* request = std::get_if<sim::galactic::story::ConsumerRequest>(&row.event.payload);
-        if (!request || request->consumer != sim::galactic::story::Consumer::gui || request->reward_name != "FORCE_CLICK_GUI"
+        if (!request || request->consumer != sim::galactic::story::Consumer::gui) continue;
+        if ((request->reward_name == "DISABLE_EVENT" || request->reward_name == "ENABLE_EVENT") && request->parameters.size() == 2) {
+            story_click_gate.apply(request->reward_name == "ENABLE_EVENT", request->parameters[0], request->parameters[1]); // WST-136
+            continue;
+        }
+        if (request->reward_name != "FORCE_CLICK_GUI"
             || !galactic_view::forced_press_is_for(request->parameters, galaxy->local.seat)) continue;
         components.push_back(request->parameters.front());
     }
@@ -2284,7 +2299,7 @@ void GalacticMode::State::service_forced_clicks() {
         }
         return nullptr;
     }, [this](std::string_view component) { return queued_slot_stand_in(component) != nullptr; });
-    command_presses.drain(components, buttons, sim::galactic::max_gui_clicks_per_tick, [](const galactic_view::CommandPresses::Drop& dropped) {
+    command_presses.drain(components, buttons, galactic_view::max_forced_presses_per_drain, [](const galactic_view::CommandPresses::Drop& dropped) {
         core::LoadNote entry; entry.code = "EAWR-FORCE-CLICK"; entry.object = dropped.component;
         entry.tag = "FORCE_CLICK_GUI"; entry.authored_value = dropped.component; entry.action = core::LoadAction::runtime_degraded;
         entry.phase = core::LoadPhase::runtime; entry.message = dropped.reason;
@@ -2338,6 +2353,11 @@ void GalacticMode::State::service_story_movie() {
     for (const auto& row : published.events) {
         story_movie_cursor = row.cursor;
         const auto* request = std::get_if<story::ConsumerRequest>(&row.event.payload);
+        // OPC-22: a story script's Stop_All_Music reaches whichever music is playing, the battle's or the galaxy's.
+        if (request && request->consumer == story::Consumer::control && request->reward_name == "STOP_ALL_MUSIC") {
+            if (tactical) tactical->stop_story_music(); else if (audio) audio->stop_music();
+            continue;
+        }
         if (!request || request->consumer != story::Consumer::movie) continue;
         const bool stop = request->reward_name == "STOP_COMMANDBAR_MOVIE";
         if (!stop && request->parameters.empty()) continue;
@@ -3402,6 +3422,13 @@ void GalacticMode::State::update_command_bar_buttons(const presentation::ui::She
         // Composite tab art overlaps; only the authored shell mesh is active.
         const auto hit = command_bar_screen(placement, geometry.hit);
         hud_button->set_hit_rect(Rect2(hit.position - rect.position, hit.size));
+        std::vector<std::array<float, 2>> mesh;
+        mesh.reserve(geometry.mesh.size());
+        for (const auto& corner : geometry.mesh) {
+            const auto at = command_bar_screen(placement, {corner[0], corner[1], 0.0F, 0.0F}).position - rect.position;
+            mesh.push_back({at.x, at.y});
+        }
+        hud_button->set_hit_mesh(std::move(mesh));
         // Stock tab art is one composite per button that already depicts the other tab as selected, and
         // neither stock tab authors a selected texture: only the unselected tab draws. A tab that authors
         // Selected_Texture_Name (RaW) stays drawn and swaps to that art when selected (#5490).

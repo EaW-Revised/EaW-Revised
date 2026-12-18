@@ -16,3 +16,7 @@ set_tests_properties(python_presentation_renderer_galactic_reference_pages_runti
 eawr_add_python_contract(python_presentation_renderer_galactic_advisor_hints_runtime
     tests.presentation.renderer.test_viewer_galactic_advisor_hints_runtime)
 set_tests_properties(python_presentation_renderer_galactic_advisor_hints_runtime PROPERTIES LABELS gpu)
+# Legacy #10766: the help and story-arc buttons beside the clock answer on their drawn art (stock and Remake).
+eawr_add_python_contract(python_presentation_renderer_galactic_time_panel_hit_runtime
+    tests.presentation.renderer.test_viewer_galactic_time_panel_hit_runtime)
+set_tests_properties(python_presentation_renderer_galactic_time_panel_hit_runtime PROPERTIES LABELS gpu)

@@ -485,7 +485,7 @@ func _process(delta):
     def test_fleet_move_requests_ranked_member_acknowledgement(self):
         from tests.presentation.renderer import test_viewer_galactic_fleet_drag_runtime as support
         harness = support.GalacticFleetDragRuntime()
-        data = harness.native_drag("second-member-radar")
+        data = harness.native_drag("second-radar")
         self.assertEqual(data["fleet_hud"]["drag"]["orders"], 1)
         sounds = data["galactic_audio"]["sounds"]
         self.assertEqual(sounds.get("Unit_Fleet_Move_Star_Destroyer", 0), 1, data["galactic_audio"])
@@ -496,7 +496,7 @@ func _process(delta):
         harness = support.GalacticFleetDragRuntime()
         for fixture in ("fleet-drag-palpatine", "fleet-drag-palpatine-mixed"):
             with self.subTest(fixture=fixture):
-                data = harness.native_drag("member-radar", fixture=fixture)
+                data = harness.native_drag("radar", fixture=fixture)
                 self.assertEqual(data["fleet_hud"]["drag"]["orders"], 1)
                 audio = data["galactic_audio"]
                 self.assertEqual(audio["resolved_type_audio"]["EMPEROR_PALPATINE"]["fleet_move"],
@@ -512,7 +512,7 @@ func _process(delta):
                              ("fleet-drag-xwing-roster", "Unit_Fleet_Move_X_Wing"),
                              ("fleet-drag-xwing-mixed", "Unit_Fleet_Move_Tartan")):
             with self.subTest(fixture=fixture):
-                data = harness.native_drag("member-radar", fixture=fixture)
+                data = harness.native_drag("radar", fixture=fixture)
                 self.assertEqual(data["fleet_hud"]["drag"]["orders"], 1)
                 audio = data["galactic_audio"]
                 self.assertEqual(audio["sounds"].get(cue, 0), 1, audio)

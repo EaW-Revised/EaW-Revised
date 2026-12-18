@@ -245,12 +245,13 @@ core::Result<void> parse_extension_campaign(
     // pre-1.0 save compatibility); its own code lets a loader say exactly this and nothing else.
     if (version == 5 || version == 6)
         return fail<Parsed>(diagnostic_codes::older_campaign_setup,
-            "campaign setup version " + std::to_string(version) + " was written by an older build (this build reads 7 to 14)",
+            "campaign setup version " + std::to_string(version) + " was written by an older build (this build reads 7 to 22)",
             logical_path);
-    if (version < 7 || version > 14)
+    if (version < 7 || version > 22)
         return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign setup header", logical_path);
     const bool has_reserve_order = ((version - 7U) & 1U) != 0U, has_heading = ((version - 7U) & 2U) != 0U,
-        has_difficulty = ((version - 7U) & 4U) != 0U;
+        has_difficulty = ((version - 7U) & 4U) != 0U,
+        has_ability_locks = ((version - 7U) & 8U) != 0U;
     if (!body.read_u32(corrupted) || corrupted > 3
         || !body.read_i64(price_multiplier) || !body.read_u32(count_players)
         || count_players == 0 || count_players > max_players)
@@ -341,6 +342,23 @@ core::Result<void> parse_extension_campaign(
             scale.health = math::Fixed::from_raw(health);
             scale.shield = math::Fixed::from_raw(shield);
             scale.damage = math::Fixed::from_raw(damage);
+        }
+    }
+    if (has_ability_locks) {
+        std::uint32_t count_locks{};
+        if (!body.read_u32(count_locks) || count_locks == 0 || count_locks > body.remaining() / 20U)
+            return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign ability lock count", logical_path);
+        binding.ability_locks.resize(count_locks);
+        for (auto& lock : binding.ability_locks) {
+            std::uint32_t locked{}, size{};
+            if (!body.read_u32(lock.player) || !body.read_u64(lock.type) || !body.read_u32(locked) || locked > 1
+                || !body.read_u32(size) || size == 0 || size > body.remaining())
+                return fail<Parsed>(diagnostic_codes::malformed, "truncated campaign ability lock", logical_path);
+            std::vector<std::uint8_t> name(size);
+            if (!body.read_bytes(name))
+                return fail<Parsed>(diagnostic_codes::malformed, "truncated campaign ability lock", logical_path);
+            lock.ability.assign(name.begin(), name.end());
+            lock.locked = locked != 0;
         }
     }
     if (body.remaining() != 0)

@@ -6,8 +6,10 @@
 #include "eawr/campaign/galactic_world_immediate_host.hpp"
 #include "eawr/campaign/galactic_story_scripts.hpp"
 #include "eawr/campaign/story_rewards_live.hpp"
+#include "eawr/sim/galactic/victory.hpp"
 #include "eawr/campaign/auto_resolve_outcome.hpp"
 #include "eawr/campaign/game_session.hpp"
+#include "eawr/campaign/starting_forces.hpp"
 #include "../../src/campaign/battle_return_internal.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/platform/sim_workers.hpp"
@@ -2955,6 +2957,88 @@ void native_view_reuse_is_exact() {
         expect(corrupt.back() != rebuilt.back(), "negative control: a wrong fleet blocker changes the placement bytes");
     } catch (...) { Shadow::set_view_reuse_for_test(Mode::reuse); throw; }
 }
+// RGC-91 / #10783: every Spawn_Unit creation raises the construction notice, a star base included, so a story event that
+// waits on it fires. Both notices reach every plot and the owner filter reads the planet's owner, not the spawner; the
+// journal replays them. The creation runs through the stock placement on renamed types.
+void world_script_construction_story_contract() {
+    namespace auth = eawr::script::authoritative;
+    namespace campaign = eawr::campaign;
+    namespace ga = eawr::script::foc::galactic_ai;
+    namespace st = gc::story;
+    using Notice = gc::GalacticSession::ConstructStoryNotice;
+    const auto take = [](auto result) {
+        if (!result) throw std::runtime_error(result.error().message);
+        return std::move(result).value();
+    };
+    const auto require = [](auto result) { if (!result) throw std::runtime_error(result.error().message); };
+    const auto inputs = std::make_shared<campaign::StartingForceInputs>();
+    const auto add = [&](gc::TypeId id, const char* name, const char* behavior) {
+        eawr::units::GalacticType type; type.name = name; type.behavior = {behavior}; type.political_control = f(0);
+        inputs->types.types.push_back(type); inputs->bindings.push_back({id, name});
+        inputs->runtime_types.push_back({id, false, false, {}});
+    };
+    add(1, "Mod_Fleet", "FLEET"); add(2, "Mod_Base", "DUMMY_GROUND_STRUCTURE"); add(3, "Mod_Outpost", "DUMMY_STAR_BASE");
+    inputs->types.types[2].base_level = 1; inputs->fleet_type = 1; inputs->squadron_type = 1;
+    for (gc::PlayerId a : {1U, 2U, 3U}) for (gc::PlayerId b : {1U, 2U, 3U})
+        inputs->relations.push_back({a, b, a != b && a != 3 && b != 3});
+
+    auto game = take(campaign::GameSession::create(native_force_fixture()));
+    game.set_story_identities({{2, "ModMoon"}}, {{1, "ModFaction"}}, {{2, "Mod_Base"}, {3, "Mod_Outpost"}});
+    const auto event = [](const char* name, const char* type, std::array<std::vector<std::string>, 3> params) {
+        st::EventDef e; e.name = name; e.type = type;
+        for (std::size_t i = 0; i < params.size(); ++i) e.params[i] = params[i];
+        e.reward_type = "CREDITS"; e.reward_params[0] = {"1"};
+        return e;
+    };
+    st::SubPlotDef own; own.name = "Own.xml"; own.owner = 1;
+    own.events = {event("BUILT", "STORY_CONSTRUCT", {{{"Mod_Base"}, {"1"}, {}}}),
+        event("FRIEND", "STORY_CONSTRUCT", {{{"Mod_Base"}, {}, {"FILTER_FRIENDLY_ONLY"}}}),
+        event("OUTPOST", "STORY_CONSTRUCT", {{{"Mod_Outpost"}, {}, {}}}),
+        event("LEVEL", "STORY_CONSTRUCT_LEVEL", {{{"ModMoon"}, {"1"}, {"SPACE"}}})};
+    st::SubPlotDef other; other.name = "Other.xml"; other.owner = 2;
+    other.events = {event("LEVEL", "STORY_CONSTRUCT_LEVEL", {{{"ModMoon"}, {"1"}, {"SPACE"}}})};
+    require(game.install_story({}, {{1, "own.xml"}, {2, "other.xml"}}, {own, other}));
+    const auto* story = game.story_engine();
+
+    // The test drives the hosted world the story is installed on, as a story script's immediate host does.
+    auto& world = const_cast<gc::GalacticSession&>(game.galaxy());
+    campaign::GalacticWorldImmediateRules rules;
+    rules.placement = [inputs](const ga::ActionRequest& request, const auto& view, auto first) {
+        return campaign::stock_native_force_shadow_builder(inputs, {request.player, request.target, request.type, {}})(view, first);
+    };
+    auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
+    const auth::Value spawner{auth::Handle{eawr::script::foc::handle_player, 2}};
+    const auth::Value planet{auth::Handle{eawr::script::foc::handle_game_object, 2}};
+    const auto spawn = [&](gc::TypeId type) {
+        auto batch = take(host->capture());
+        take(batch->apply("galactic.spawn_unit", {spawner, planet, auth::Value{auth::Handle{eawr::script::foc::handle_type, type}}}));
+        require(host->publish(std::move(batch)));
+    };
+    expect(!story->triggered("Own.xml", "BUILT"), "negative control: nothing is constructed before the spawn");
+    spawn(2);
+    expect(story->triggered("Own.xml", "BUILT"), "#10783: a story event waiting on STORY_CONSTRUCT fires for a Spawn_Unit creation");
+    expect(story->triggered("Own.xml", "FRIEND"), "RGC-91: the owner filter reads the planet's owner, not the spawner");
+    expect(!story->triggered("Own.xml", "OUTPOST") && !story->triggered("Own.xml", "LEVEL"), "a structure is no base level");
+    spawn(3);
+    expect(story->triggered("Own.xml", "OUTPOST"), "RGC-91: a spawned star base, which returns no object, is announced too");
+    expect(story->triggered("Own.xml", "LEVEL") && story->triggered("Other.xml", "LEVEL"),
+        "RGC-91: the base level notice reaches every plot");
+
+    auto replay = take(gc::GalacticSession::from_replay(world.record()));
+    std::vector<std::pair<Notice::Kind, gc::TypeId>> heard;
+    replay.set_construct_story_handler([&](const Notice& n) {
+        heard.emplace_back(n.kind, n.type);
+        return eawr::core::Result<void>::success();
+    });
+    ga::NativeActions::bind_economic_replay_owners(replay, [inputs](const ga::ActionRequest& request, const auto& snapshot, auto first) {
+        return campaign::stock_native_force_builder(inputs, {request.player, request.target, request.type, {}})(snapshot, first);
+    });
+    const eawr::sim::InlineExecutor executor;
+    require(replay.replay_native_barrier(executor));
+    expect(heard == std::vector<std::pair<Notice::Kind, gc::TypeId>>{{Notice::Kind::built, 2}, {Notice::Kind::built, 3},
+            {Notice::Kind::base_level, 3}} && replay.canonical_state_bytes() == world.canonical_state_bytes(),
+        "a replayed Spawn_Unit raises the same notices and the same world");
+}
 // #6378: the world-side immediate host of the world scripts. A batch stages Spawn_Unit, Prevent_AI_Usage, Set_Prefer_Ground and
 // Give_Money on a native shadow of the world; nothing reaches the AI before it publishes; at publication the births and the
 // AI-usage writes go out as one actor notification in call order and the windfall as a credit notice; a discarded batch leaves
@@ -3128,7 +3212,13 @@ Create_Thread('main')
     const auth::Value type{auth::Handle{eawr::script::foc::handle_type, 1}};
     const auto made = take(birth_batch->apply("galactic.spawn_unit", {player, planet, type}));
     const auto created = std::get<std::vector<auth::Value>>(made.front().data).front();
+    // GOL-09 (#10714): the batch knows the whole object at once: owner, planet, container, current and original type.
+    const auto facts = take(birth_batch->query("galactic.story_object_facts", {created}));
+    std::vector<std::uint64_t> numbers;
+    for (const auto& value : facts) numbers.push_back(std::get<auth::Handle>(value.data).id);
+    expect(numbers == std::vector<std::uint64_t>{1, 2, 2, 1, 1}, "a unit created in this batch answers its facts before publication");
     require(birth_batch->apply("galactic.object_despawn", {created}));
+    expect(take(birth_batch->query("galactic.story_object_facts", {created})).empty(), "a despawned birth has no facts");
     const auto created_id = std::get<auth::Handle>(created.data).id;
     expect(std::none_of(birth_world.snapshot()->actor_records().begin(), birth_world.snapshot()->actor_records().end(),
         [&](const auto& actor) { return actor.id == created_id; }), "an in-flight birth is not published mid-batch");
@@ -3220,6 +3310,141 @@ Create_Thread('main')
     const auto report = take(scripts.service(executor, options));
     expect(report.diagnostics.empty(), "a step's own spawn is found at once"
         + (report.diagnostics.empty() ? std::string{} : ": " + report.diagnostics.front().message));
+}
+
+// WGCH-223 (#8793): a story script's galactic Activate_Ability deploys each ship of a fleet in orbit (of the named type),
+// journals one deploy per ship and replays from the journal; a unit that is not at a planet is a script error.
+void world_script_activate_ability() {
+    namespace auth = eawr::script::authoritative;
+    namespace campaign = eawr::campaign;
+    const auto take = [](auto result) {
+        if (!result) throw std::runtime_error(result.error().message);
+        return std::move(result).value();
+    };
+    const auto require = [](auto result) { if (!result) throw std::runtime_error(result.error().message); };
+    const eawr::sim::InlineExecutor executor;
+    auto world = take(gc::GalacticSession::create(native_force_fixture()));
+    campaign::GalacticWorldImmediateRules rules;
+    campaign::add_galactic_activate_ability_rule(rules);
+    auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
+    const auto object = [](std::uint64_t id) { return auth::Value{auth::Handle{eawr::script::foc::handle_game_object, id}}; };
+    std::size_t ships = 0, of_type = 0;
+    gc::TypeId type{};
+    for (const auto& fleet : world.snapshot()->fleets()) if (fleet.id == 10)
+        for (const auto& member : fleet.members) {
+            ++ships;
+            for (const auto& actor : world.snapshot()->actor_records()) if (actor.id == member.id) {
+                if (!type) type = actor.original_type;
+                if (actor.original_type == type) ++of_type;
+            }
+        }
+    expect(ships > 0 && of_type > 0, "the fixture fleet has ships");
+    const auto deploys = [&] {
+        std::size_t count = 0;
+        for (const auto& effect : world.record().native_effects) if (effect.kind == gc::NativeEffectKind::script_deploy) ++count;
+        return count;
+    };
+    auto batch = take(host->capture());
+    const auto nowhere = take(batch->apply("galactic.story_activate_ability", {object(999999)}));
+    expect(nowhere.size() == 1 && std::get_if<std::string>(&nowhere[0].data), "an object that is nowhere is answered with a warning");
+    take(batch->apply("galactic.story_activate_ability", {object(10)}));
+    take(batch->apply("galactic.story_activate_ability",
+        {object(10), auth::Value{auth::Handle{eawr::script::foc::handle_type, type}}}));
+    require(host->publish(std::move(batch)));
+    expect(deploys() == ships + of_type, "one journaled deploy for each ship, and for each ship of the named type");
+    auto replayed = take(gc::GalacticSession::from_replay(world.record()));
+    require(replayed.replay_native_barrier(executor));
+    expect(replayed.canonical_state_bytes() == world.canonical_state_bytes(), "the script deploys replay from the journal");
+}
+
+// IB1: Find_All_Objects_Of_Type reads an index of the published world. Its answer is the full view's (every world actor without
+// what the batch removed, plus what it created, newest first) after spawns, despawns and an owner change of the same step, and
+// after publication; it pays for the rows it visited, on every worker count.
+void world_script_find_all_index_matches_full_view() {
+    namespace auth = eawr::script::authoritative;
+    namespace campaign = eawr::campaign;
+    const auto take = [](auto result) {
+        if (!result) throw std::runtime_error(result.error().message);
+        return std::move(result).value();
+    };
+    const auto require = [](auto result) { if (!result) throw std::runtime_error(result.error().message); };
+    using Placement = gc::GalacticSession::NativeForcePlacement;
+    const auto handle = [](std::uint32_t kind, std::uint64_t id) { return auth::Value{auth::Handle{kind, id}}; };
+    const auto object = [&](std::uint64_t id) { return handle(eawr::script::foc::handle_game_object, id); };
+    const auto type = [&](std::uint64_t id) { return handle(eawr::script::foc::handle_type, id); };
+    const auto side = [&](std::uint64_t id) { return handle(eawr::script::foc::handle_player, id); };
+    const auto ids = [](const auth::ValueList& answer) {
+        std::vector<std::uint64_t> found;
+        for (const auto& row : std::get<std::vector<auth::Value>>(answer.front().data))
+            found.push_back(std::get<auth::Handle>(row.data).id);
+        return found;
+    };
+    std::vector<std::vector<std::uint64_t>> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto world = take(gc::GalacticSession::create(native_force_fixture()));
+        const auto catalog = std::make_shared<const campaign::GalacticObjectQueryCatalog>(take(campaign::make_galactic_object_query_catalog(
+            eawr::units::UnitTables{}, std::vector<std::pair<std::string, gc::TypeId>>{{"One", 1}, {"Two", 2}, {"Three", 3}})));
+        campaign::GalacticWorldImmediateRules rules;
+        rules.placement = [](const auto& request, const auto& view, auto first) {
+            Placement result; result.next_id = first + 1;
+            result.special_control = view.presence.special_control;
+            result.structures.push_back({first, 1, request.player, {}, gc::ProductionDomain::ground, gc::ProductionKind::structure});
+            gc::CensusObject actor; actor.id = first; actor.original_type = actor.current_type = 1;
+            actor.owner = request.player; actor.planet = actor.container = 2; actor.combat_role = gc::ActorCombatRole::ordinary;
+            result.originals.push_back(actor);
+            return eawr::core::Result<Placement>::success(std::move(result));
+        };
+        campaign::add_galactic_object_world_rules(rules, catalog, executor);
+        campaign::add_galactic_owner_rule(rules);
+        // The full view, built the slow way, for comparison.
+        rules.queries.emplace("test.full_view", [catalog, &executor](const campaign::GalacticWorldBatch& batch, const auth::ValueList& args) {
+            std::map<eawr::sim::EntityId, gc::CensusObject> view;
+            const auto snapshot = batch.world().snapshot();
+            for (const auto& actor : snapshot->actor_records())
+                if (!batch.shadow().script_removed(actor.id)) view.emplace(actor.id, actor);
+            for (const auto& change : batch.shadow().actor_changes())
+                if (!batch.shadow().script_removed(change.actor))
+                    if (const auto* actor = batch.shadow().created_object(change.actor)) view.insert_or_assign(actor->id, *actor);
+            std::vector<gc::CensusObject> actors;
+            for (const auto& [id, actor] : view) actors.push_back(actor);
+            return campaign::query_galactic_object_view("galactic.object_find_all", args, actors, *catalog, executor);
+        });
+        auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
+        const std::vector<auth::ValueList> filters{{type(1)}, {type(2)}, {type(3)}, {side(1)}, {side(2)}, {side(3)},
+            {type(1), side(1)}, {type(1), side(2)}, {side(2), type(2)}};
+        std::vector<std::vector<std::uint64_t>> answers;
+        const auto check = [&](auto& batch, const char* when) {
+            for (const auto& filter : filters) {
+                const auto indexed = ids(take(batch->query("galactic.object_find_all", filter)));
+                const auto visited = batch->take_query_work();
+                expect(indexed == ids(take(batch->query("test.full_view", filter))),
+                    (std::string("IB1 the indexed answer is the full view's ") + when).c_str());
+                expect(visited <= (1 + world.snapshot()->actor_records().size() + 16) * auth::host_record_visit_units,
+                    "IB1 the query pays for the rows it visited, not for a copy of the world");
+                answers.push_back(indexed);
+            }
+        };
+        auto step = take(host->capture());
+        check(step, "before any write");
+        const auto made = take(step->apply("galactic.spawn_unit", {side(1), object(2), type(1)}));
+        const auto born = std::get<auth::Handle>(std::get<std::vector<auth::Value>>(made.front().data).front().data).id;
+        const auto listed = ids(take(step->query("galactic.object_find_all", {type(1)})));
+        expect(!listed.empty() && listed.front() == born, "IB1 this step's spawn is listed first");
+        check(step, "after a spawn");
+        take(step->apply("galactic.object_despawn", {object(20)}));
+        check(step, "after a despawn");
+        take(step->apply("galactic.story_change_owner", {object(2), side(2)}));
+        check(step, "after an owner change");
+        take(step->apply("galactic.spawn_unit", {side(2), object(2), type(1)}));
+        take(step->apply("galactic.object_despawn", {object(born)}));
+        check(step, "after a spawn and the first spawn's despawn");
+        require(host->publish(std::move(step)));
+        auto next = take(host->capture());
+        check(next, "after publication");
+        if (reference.empty()) reference = std::move(answers);
+        else expect(answers == reference, "IB1 the answers are the same on 1, 2, 4 and 8 workers");
+    }
 }
 
 // #9050: a Lua binding error raised in a galactic object script names the script and the line of the failing call (the owner's
@@ -4309,7 +4534,7 @@ void world_script_lift_contract() {
         require(restored.load_checkpoint_state(saved));
         expect(restored.canonical_state_bytes() == world.canonical_state_bytes(), std::string(what) + ": a checkpoint round trip lands on the same bytes");
     };
-    std::vector<std::uint8_t> reference;
+    std::vector<std::uint8_t> reference, owner_reference;
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
         const eawr::platform::ThreadWorkerAdapter executor(workers);
         auto world = take(gc::GalacticSession::create(native_force_fixture()));
@@ -4429,6 +4654,199 @@ void world_script_lift_contract() {
             "the refused lift and merge were given back: only the spawn publishes, the company stays landed and the fleet stays");
         if (reference.empty()) reference = world.canonical_state_bytes();
         expect(world.canonical_state_bytes() == reference, "the lifts agree across worker counts");
+
+        // GA-25: a script's planet Change_Owner is staged in call order: the step reads it back, nothing changes before
+        // publication, a later creation at the planet keeps its place after it, and the journal replays to the same world.
+        const auto owner_of_two = [&](const gc::GalacticSession& at) {
+            for (const auto& row : at.snapshot()->planets()) if (row.id == 2) return row.owner;
+            return gc::PlayerId{};
+        };
+        const auto before_owner = owner_of_two(world);
+        const std::uint64_t next_owner = before_owner == 2 ? 1 : 2;
+        const auto replay_owner = [](gc::GalacticSession& target, const gc::NativeEffect& effect, const eawr::sim::PartitionExecutor&) {
+            std::uint32_t owner = 0; std::uint64_t at = 0;
+            const bool site = effect.payload.at(0) == campaign::story_planet_site_journal(1, 1).at(0);
+            for (unsigned i = 0; i < 4; ++i) owner |= std::uint32_t{effect.payload.at(1 + i)} << (8 * i);
+            for (unsigned i = 0; i < 8; ++i) at |= std::uint64_t{effect.payload.at(5 + i)} << (8 * i);
+            auto changed = site ? target.set_planet_site_owner(at, static_cast<gc::PlayerId>(owner))
+                : target.send_planet_forces_away(at, static_cast<gc::PlayerId>(owner));
+            return changed ? eawr::core::Result<void>::success() : eawr::core::Result<void>::failure(changed.error());
+        };
+        campaign::GalacticWorldImmediateRules owner_rules;
+        owner_rules.credit_multipliers.emplace(1, f(1));
+        owner_rules.ai_players.insert(1);
+        owner_rules.placement = [&](const auto&, const auto& view, auto first) {
+            return eawr::core::Result<Placement>::success(place(first, view.presence.special_control));
+        };
+        campaign::add_galactic_owner_rule(owner_rules);
+        auto owner_host = campaign::make_galactic_world_immediate_host(world, std::move(owner_rules), 32);
+        auto owning = take(owner_host->capture());
+        const auth::ValueList change{planet, auth::Value{auth::Handle{eawr::script::foc::handle_player, next_owner}}};
+        expect(take(owning->query("galactic.story_planet_owner", auth::ValueList{planet})).empty(), "no owner change is staged yet");
+        expect(take(owning->apply("galactic.story_change_owner", change)).empty(), "the change answers nothing");
+        const auto read = take(owning->query("galactic.story_planet_owner", auth::ValueList{planet}));
+        const auto* handle = read.size() == 1 ? std::get_if<auth::Handle>(&read[0].data) : nullptr;
+        expect(handle && handle->id == next_owner && owner_of_two(world) == before_owner,
+            "the step reads its own change and the world keeps the old owner until publication");
+        // The departing owner's transport fleet may take an identity first: read the company's own.
+        const auto owner_answer = take(owning->apply("galactic.spawn_unit", {player, planet, type}));
+        const auto* owner_units = owner_answer.size() == 1 ? std::get_if<std::vector<auth::Value>>(&owner_answer[0].data) : nullptr;
+        const auto later = owner_units && owner_units->size() == 1 ? std::get<auth::Handle>(owner_units->front().data).id : 0;
+        const auto journal_owner = world.native_effects().size();
+        require(owner_host->publish(std::move(owning)));
+        expect(owner_of_two(world) == next_owner && landed(world, later), "published, the planet changed owner and the later company is on it");
+        expect(world.native_effects().size() >= journal_owner + 2
+            && world.native_effects()[journal_owner].kind == gc::NativeEffectKind::story_reward,
+            "the owner change is journaled before the later creation");
+        auto replay = take(gc::GalacticSession::from_replay(world.record()));
+        eawr::script::foc::galactic_ai::NativeActions::bind_economic_replay_owners(replay, [&](const auto&, const auto& snapshot, auto first) {
+            return eawr::core::Result<Placement>::success(place(first, snapshot.control()->planets[1].special_control));
+        });
+        replay.set_native_effect_replayer(gc::NativeEffectKind::story_reward, replay_owner);
+        require(replay.replay_native_barrier(executor));
+        expect(replay.canonical_state_bytes() == world.canonical_state_bytes(), "the owner change replays to the same world");
+        const auto saved = take(world.save_checkpoint_state());
+        auto restored = take(gc::GalacticSession::from_replay(world.record()));
+        require(restored.load_checkpoint_state(saved));
+        expect(restored.canonical_state_bytes() == world.canonical_state_bytes(), "a checkpoint round trip after the change lands on the same bytes");
+        if (owner_reference.empty()) owner_reference = world.canonical_state_bytes();
+        expect(world.canonical_state_bytes() == owner_reference, "the owner change agrees across worker counts");
+    }
+}
+
+// GA-25: a script's Change_Owner, Spawn_Unit and Despawn in one step take effect in call order, so a later creation sees the
+// planet the same way live and on replay; and money given after a change keeps the victory the change raised.
+void world_script_owner_order_contract() {
+    namespace auth = eawr::script::authoritative;
+    namespace campaign = eawr::campaign;
+    using Placement = gc::GalacticSession::NativeForcePlacement;
+    const auto take = [](auto result) {
+        if (!result) throw std::runtime_error(result.error().message);
+        return std::move(result).value();
+    };
+    const auto require = [](auto result) { if (!result) throw std::runtime_error(result.error().message); };
+    const auth::Value planet{auth::Handle{eawr::script::foc::handle_game_object, 2}};
+    const auth::Value type{auth::Handle{eawr::script::foc::handle_type, 2}};
+    const auto side = [](std::uint64_t id) { return auth::Value{auth::Handle{eawr::script::foc::handle_player, id}}; };
+    const auto place = [](eawr::sim::EntityId first, gc::PlayerId owner, const std::vector<Fixed>& special) {
+        Placement result; result.next_id = first + 1; result.special_control = special;
+        result.landed.push_back({first, 2, owner});
+        result.contents.push_back({first, {}});
+        gc::CensusObject actor; actor.id = first; actor.original_type = actor.current_type = 2;
+        actor.owner = owner; actor.planet = actor.container = 2; actor.combat_role = gc::ActorCombatRole::transport;
+        result.originals.push_back(actor);
+        return result;
+    };
+    // What the placement of each creation (by its identity) sees of other players' landed forces at the planet.
+    using Seen = std::map<eawr::sim::EntityId, std::size_t>;
+    const auto others = [](const auto& landed_forces, gc::PlayerId owner) {
+        return static_cast<std::size_t>(std::count_if(landed_forces.begin(), landed_forces.end(),
+            [&](const auto& force) { return force.owner != owner; }));
+    };
+    const auto replay_owner = [](gc::GalacticSession& target, const gc::NativeEffect& effect, const eawr::sim::PartitionExecutor&) {
+        std::uint32_t owner = 0; std::uint64_t at = 0;
+        const bool site = effect.payload.at(0) == campaign::story_planet_site_journal(1, 1).at(0);
+        for (unsigned i = 0; i < 4; ++i) owner |= std::uint32_t{effect.payload.at(1 + i)} << (8 * i);
+        for (unsigned i = 0; i < 8; ++i) at |= std::uint64_t{effect.payload.at(5 + i)} << (8 * i);
+        auto changed = site ? target.set_planet_site_owner(at, static_cast<gc::PlayerId>(owner))
+            : target.send_planet_forces_away(at, static_cast<gc::PlayerId>(owner));
+        return changed ? eawr::core::Result<void>::success() : eawr::core::Result<void>::failure(changed.error());
+    };
+    Seen live_seen, replay_seen;
+    const auto make_host = [&](gc::GalacticSession& world, const eawr::sim::PartitionExecutor& workers_used) {
+        campaign::GalacticWorldImmediateRules rules;
+        campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), workers_used);
+        rules.credit_multipliers.emplace(1, f(1)); rules.credit_multipliers.emplace(2, f(1));
+        rules.ai_players.insert(1); rules.ai_players.insert(2);
+        rules.placement = [&](const auto& request, const auto& view, auto first) {
+            live_seen[first] = others(view.presence.landed, request.player);
+            return eawr::core::Result<Placement>::success(place(first, request.player, view.presence.special_control));
+        };
+        campaign::add_galactic_owner_rule(rules);
+        return campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
+    };
+    const auto replays = [&](gc::GalacticSession& world, const eawr::sim::PartitionExecutor& executor, const std::string& what) {
+        replay_seen.clear();
+        auto replay = take(gc::GalacticSession::from_replay(world.record()));
+        eawr::script::foc::galactic_ai::NativeActions::bind_economic_replay_owners(replay, [&](const auto& request, const auto& snapshot, auto first) {
+            replay_seen[first] = others(snapshot.control()->planets[1].landed, request.player);
+            return eawr::core::Result<Placement>::success(place(first, request.player, snapshot.control()->planets[1].special_control));
+        });
+        replay.set_native_effect_replayer(gc::NativeEffectKind::story_reward, replay_owner);
+        require(replay.replay_native_barrier(executor));
+        expect(replay.canonical_state_bytes() == world.canonical_state_bytes(), what + ": the journal replays to the same world");
+        expect(replay_seen == live_seen, what + ": every creation sees the same forces live and on replay");
+    };
+    std::vector<std::uint8_t> reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        live_seen.clear();
+        auto world = take(gc::GalacticSession::create(native_force_fixture()));
+        auto host = make_host(world, executor);
+        const auto spawn = [&](auto& batch, std::uint64_t owner) {
+            const auto made = take(batch->apply("galactic.spawn_unit", {side(owner), planet, type}));
+            const auto* units = made.size() == 1 ? std::get_if<std::vector<auth::Value>>(&made[0].data) : nullptr;
+            const auto* handle = units && units->size() == 1 ? std::get_if<auth::Handle>(&units->front().data) : nullptr;
+            if (!handle) throw std::runtime_error("the spawn answers its unit");
+            return handle->id;
+        };
+        const auto give = [&](auto& batch, std::uint64_t owner) {
+            take(batch->apply("galactic.story_change_owner", {planet, side(owner)}));
+        };
+        const auto remove = [&](auto& batch, std::uint64_t unit) {
+            take(batch->apply("galactic.object_despawn", {auth::Value{auth::Handle{eawr::script::foc::handle_game_object, unit}}}));
+        };
+        // Player 1 holds the planet with a landed company and a fleet in orbit: both leave before the next creation.
+        auto first_step = take(host->capture());
+        give(first_step, 2);
+        const auto first_unit = spawn(first_step, 2);
+        require(host->publish(std::move(first_step)));
+        expect(live_seen[first_unit] == 1, "the creation after the change no longer sees the old owner's company");
+        replays(world, executor, "change then spawn");
+        // Spawn, despawn, change and spawn in one step.
+        auto second_step = take(host->capture());
+        const auto gone = spawn(second_step, 2);
+        remove(second_step, gone);
+        give(second_step, 1);
+        const auto kept = spawn(second_step, 1);
+        require(host->publish(std::move(second_step)));
+        replays(world, executor, "despawn then change");
+        // Two changes with no creation between, then the removal of a unit that is already on its way out.
+        auto third_step = take(host->capture());
+        give(third_step, 2);
+        remove(third_step, kept);
+        give(third_step, 1);
+        give(third_step, 2);
+        spawn(third_step, 2);
+        require(host->publish(std::move(third_step)));
+        replays(world, executor, "change then despawn, changes in a row");
+        if (reference.empty()) reference = world.canonical_state_bytes();
+        expect(world.canonical_state_bytes() == reference, "the mixed steps agree across worker counts");
+    }
+    // A change that wins the game, followed by money in the same step, leaves the victory pending.
+    gc::VictoryContext context;
+    context.players = {{1, "First", false, true, true, false}, {2, "Second", false, true, false, true}, {3, "Neutral", true, false, false, false}};
+    context.planets = {{1, 101, 1, 1, 1, false}, {2, 102, 1, 1, 1, false}, {3, 103, 3, 3, 3, false}};
+    context.types = {{"One", 101}, {"Two", 102}, {"Three", 103}};
+    for (const auto& a : context.players) for (const auto& b : context.players) context.relations.push_back({a.player, b.player, a.player == b.player});
+    gc::VictoryAuthoring authored;
+    authored.ai = {gc::VictoryKind::control_fraction};
+    authored.ai_parameters.control_fraction = Fixed::from_raw(Fixed::scale / 4);
+    for (const bool money : {false, true}) {
+        const eawr::sim::InlineExecutor executor;
+        live_seen.clear();
+        auto config = native_force_fixture();
+        config.victory = gc::install_victory(authored, context, 1);
+        auto world = take(gc::GalacticSession::create(config));
+        auto host = make_host(world, executor);
+        expect(world.victory() && !world.victory()->pending, "nobody has won before the step");
+        auto step = take(host->capture());
+        take(step->apply("galactic.story_change_owner", {planet, side(2)}));
+        if (money) take(step->apply("galactic.give_money", {side(1), auth::Value::number(eawr::script::numeric::LuaNumber(50))}));
+        require(host->publish(std::move(step)));
+        const std::string what = money ? "change then money" : "change alone";
+        expect(world.victory() && world.victory()->pending, what + ": the change's victory is pending");
+        replays(world, executor, what);
     }
 }
 
@@ -6368,7 +6786,7 @@ int main(int argc, const char* const argv[]) {
         if (argc == 2 && std::string_view(argv[1]) == "--capture-build-list") {
             capture_build_and_ground_views(); return galactic_test::failures == 0 ? 0 : 1;
         }
-        selected_landing_commands(); ground_layout_commands(); load_guard_contracts(); authored_mixed_surface_owners(); native_view_reuse_is_exact(); native_invasion_cash_reconciliation(); native_finish_orbit_reconciliation(); native_production_reconciliation(); native_force_reconciliation(); world_immediate_host_contract(); world_script_despawn_contract(); script_despawn_leaves_no_dangling_rows(); script_despawn_removes_emptied_company_transport(); script_batch_despawn_removes_emptied_company_transports(); world_script_despawn_is_atomic(); world_script_force_failure_is_atomic(); world_script_lift_contract(); world_script_fleet_move_contract(); world_script_journal_bound_contract(); world_script_birth_probe_contract(); world_script_sale_contract(); world_script_object_order_contract(); world_script_first_object_sees_own_spawn(); object_host_is_human_and_game_message(); world_script_player_stance_contract(); stance_join_base_contract(); world_script_perception_diagnostic(); world_script_perception_contract(); orbital_stand_in_leaves_by_script_contract(); wide_galactic_lua_handles(); independent_native_barrier(); world_script_error_names_script_and_line(); script_despawn_takes_dead_rows_of_emptied_transport();
+        selected_landing_commands(); ground_layout_commands(); load_guard_contracts(); authored_mixed_surface_owners(); native_view_reuse_is_exact(); native_invasion_cash_reconciliation(); native_finish_orbit_reconciliation(); native_production_reconciliation(); native_force_reconciliation(); world_immediate_host_contract(); world_script_construction_story_contract(); world_script_despawn_contract(); script_despawn_leaves_no_dangling_rows(); script_despawn_removes_emptied_company_transport(); script_batch_despawn_removes_emptied_company_transports(); world_script_despawn_is_atomic(); world_script_force_failure_is_atomic(); world_script_lift_contract(); world_script_owner_order_contract(); world_script_fleet_move_contract(); world_script_journal_bound_contract(); world_script_birth_probe_contract(); world_script_sale_contract(); world_script_object_order_contract(); world_script_first_object_sees_own_spawn(); world_script_find_all_index_matches_full_view(); world_script_activate_ability(); object_host_is_human_and_game_message(); world_script_player_stance_contract(); stance_join_base_contract(); world_script_perception_diagnostic(); world_script_perception_contract(); orbital_stand_in_leaves_by_script_contract(); wide_galactic_lua_handles(); independent_native_barrier(); world_script_error_names_script_and_line(); script_despawn_takes_dead_rows_of_emptied_transport();
         native_control_reconciliation(); native_action_barrier_control(); capture_build_and_ground_views(); surface_roster_paths(); landfleet_observer_roster(); story_disabled_invasion(); captured_planet_observer_facts(); payload_ground_capability(); initial_control_provider(); control_and_outcome_extensions(); landed_census_checkpoint(); categories(); live_special_categories(); live_special_lifecycle(); space_only_conquest(); alignment_strength(); transitions(); replay_checkpoint_and_hooks(); political_fiscal_deadline(); station_production_presence(); first_capture_rewards(); signed_capture_rewards(); capture_structure_cleanup(); ground_structure_base_level(); hostile_landing_refreshes_ground_base_level(); tactical_built_persistence(); native_capture_notices(); landing_admission_and_result(); selected_units_invade_defended_ground(); child_battle_control(); adapter();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures == 0 ? 0 : 1;

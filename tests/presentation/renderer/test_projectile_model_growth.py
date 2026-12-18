@@ -69,7 +69,7 @@ struct GodotRenderer {
 };
 struct SpacePopulation {
     struct Ship { std::string object_id; bool projectile_slot{}; sim::EntityId live_entity{};
-        bool launch_slot{}, death_clone{}; };
+        bool launch_slot{}, death_clone{}, breakoff{}; };
     struct Options { using PlacedShip = Ship; std::vector<Ship> placed_ships; } options_;
     struct Piece { struct { sim::EntityId entity_id{}; sim::AssetId asset_id{}; } instance;
         std::optional<std::size_t> live; struct Gate { std::size_t decision{}; }; std::optional<Gate> gate; };

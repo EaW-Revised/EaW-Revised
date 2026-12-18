@@ -467,7 +467,7 @@ core::Result<HitOutcome> apply_hit(const DurabilityProfile& profile, const Damag
     outcome.routed_hardpoint = hit.hardpoint;
     // DG-40: retain collision/aiming and every hardpoint; script damage remains privileged.
     // TL-03: the per-unit script flag acts exactly like the scenario type flag.
-    if ((profile.scenario_invulnerable || hit.target_script_invulnerable) && (hit.projectile || hit.kind != HitKind::ordinary)) {
+    if ((profile.scenario_invulnerable || hit.target_script_invulnerable) && (hit.projectile || hit.ability_damage || hit.kind != HitKind::ordinary)) {
         return core::Result<HitOutcome>::success(outcome);
     }
     Arithmetic q;

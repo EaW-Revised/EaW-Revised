@@ -150,7 +150,7 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
         const auto& binding = *replay.setup.campaign;
         // 7 = base, + 1 with the reserve order, + 2 with the retreat heading (WR-90), + 4 with difficulty scales (WGT-128).
         sim::detail::append_u32(campaign, 7U + (binding.reserve_order.empty() ? 0U : 1U) + (binding.retreat_heading ? 2U : 0U)
-            + (binding.difficulty.empty() ? 0U : 4U));
+            + (binding.difficulty.empty() ? 0U : 4U) + (binding.ability_locks.empty() ? 0U : 8U));
         // The location flags: 1 corrupted (WGCH-204), 2 the planet was destroyed before the battle (WSW-07).
         sim::detail::append_u32(campaign, (binding.corrupted ? 1U : 0U) | (binding.planet_destroyed ? 2U : 0U));
         sim::detail::append_i64(campaign, binding.corruption_price_multiplier.raw());
@@ -201,6 +201,16 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
                 sim::detail::append_i64(campaign, scale.health.raw());
                 sim::detail::append_i64(campaign, scale.shield.raw());
                 sim::detail::append_i64(campaign, scale.damage.raw());
+            }
+        }
+        if (!binding.ability_locks.empty()) {
+            sim::detail::append_u32(campaign, static_cast<std::uint32_t>(binding.ability_locks.size()));
+            for (const auto& lock : binding.ability_locks) {
+                sim::detail::append_u32(campaign, lock.player);
+                sim::detail::append_u64(campaign, lock.type);
+                sim::detail::append_u32(campaign, lock.locked ? 1U : 0U);
+                sim::detail::append_u32(campaign, static_cast<std::uint32_t>(lock.ability.size()));
+                campaign.insert(campaign.end(), lock.ability.begin(), lock.ability.end());
             }
         }
         if (binding.market_abilities) {

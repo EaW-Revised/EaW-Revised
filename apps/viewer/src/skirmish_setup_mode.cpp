@@ -42,6 +42,7 @@
 #include "eawr/data/ui/dialog_catalog.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/data/ui/text_database.hpp"
+#include "eawr/mods/game_layout.hpp"
 #include "eawr/presentation/ui/fonts.hpp"
 #include "eawr/presentation/ui/faction_display.hpp"
 #include "eawr/presentation/ui/layout.hpp"
@@ -386,8 +387,9 @@ bool SkirmishSetupMode::State::mount() {
     startup_constants.reset();
     startup_constants_failure.clear();
     mounted_layers.clear();
-    const auto base = options.game_root / "GameData" / "Data";
-    const auto expansion = options.game_root / "corruption" / "Data";
+    const auto folders = mods::game_folders(options.game_root);
+    const auto base = folders.base / "Data";
+    const auto expansion = folders.expansion / "Data";
     std::vector<vfs::LayerRoot> roots;
     if (!std::filesystem::is_directory(base) || !std::filesystem::is_directory(expansion)) {
         failure = "Skirmish setup requires an installation containing GameData/Data and corruption/Data.";

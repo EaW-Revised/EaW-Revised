@@ -651,7 +651,8 @@ inline constexpr std::uint32_t script_creation_faces_origin = 4;
 // (WR-21..28), searched on rings around the requested point. Never with script_creation_faces_origin.
 inline constexpr std::uint32_t script_creation_obey_rules = 8;
 // TL-20 / SSU-06: a Reinforce_Unit (obeying the rules or not) or Spawn_Unit creation takes its owner's tactical population,
-// as the original's space reinforcement and script spawn do; Create_Generic_Object and Spawn_Special_Weapon do not.
+// as the original's space reinforcement and script spawn do (a Spawn_Unit only for a squadron's craft, never for a single
+// ship); Create_Generic_Object and Spawn_Special_Weapon do not.
 inline constexpr std::uint32_t script_creation_population = 16;
 // TL-20: whether a creation is a Reinforce_Unit's. It brings nothing in by itself: it waits, and each poll of its block
 // (ScriptPollCreationsPayload) tries once. Every other creation is made when its command runs.
@@ -841,13 +842,18 @@ struct BattleCheatPayload {
 // `victory` clears every story wait without running the deferred tests and decides the battle for `player` unless it is
 // already decided, after 7 s, or 1 s when `flag` is set (VICTORY); `retreat` blocks (`flag`) or allows `player`'s retreat
 // (DISABLE_RETREAT). No action lists units.
-// resume_arrival (OA-05, Lua Resume_Hyperspace_In) releases a held opening arrival.
-enum class StoryCommand : std::uint8_t { victory_wait = 1, victory_release = 2, victory = 3, retreat = 4, resume_arrival = 5 };
+// resume_arrival (OA-05, Lua Resume_Hyperspace_In) releases a held opening arrival. `ability_lock` (WST-41) locks (`flag`) or
+// unlocks `player`'s named `ability` of `type` (NEW_POWER_FOR_ALL, REMOVE_POWER_FROM_ALL), live units included.
+enum class StoryCommand : std::uint8_t {
+    victory_wait = 1, victory_release = 2, victory = 3, retreat = 4, resume_arrival = 5, ability_lock = 6,
+};
 struct ScriptStoryPayload {
     StoryCommand action{StoryCommand::victory_wait};
     PlayerId player{};
     bool flag{};
-    friend constexpr bool operator==(const ScriptStoryPayload&, const ScriptStoryPayload&) noexcept = default;
+    TypeId type{};       // ability_lock only
+    std::string ability{}; // ability_lock only
+    friend bool operator==(const ScriptStoryPayload&, const ScriptStoryPayload&) noexcept = default;
 };
 // TL-23 (Lua Force_Ability_Recharge): on each listed unit the ability's recharge starts now, with its authored length
 // (`authored`, nothing when that is zero) or lasting `frames`.

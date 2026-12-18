@@ -1072,8 +1072,22 @@ void foc_fleet(const bool formation_only, const bool fire_bones_only) {
     with_scripts_input.script_named_types = true;
     const auto with_scripts = eawr::units::load_unit_tables(with_scripts_input);
     expect(static_cast<bool>(with_scripts), "FoC unit tables load with script-named types");
-    expect(replay_pin && with_scripts && replay_pin.value().setup.content_identity == eawr::units::content_identity(with_scripts.value()),
-           "FoC content identity matches the generated M2 replay pin");
+    // UDI-01: the Steam files give the replay's value, the GOG and disc files the stored value of those editions.
+    std::string older;
+    std::ifstream(eawr::testing::runtime_path("EAWR_TEST_SOURCE_ROOT", "tests/skirmish/fixtures/units-identity-gog-disc.txt",
+                                              EAWR_UNIT_OLDER_EDITIONS)) >> older;
+    expect(older.size() == 64, "the stored identity of the GOG and disc files is readable");
+    std::string files_identity;
+    if (with_scripts) for (const auto byte : eawr::units::content_identity(with_scripts.value())) {
+        files_identity.push_back(digits[byte >> 4U]);
+        files_identity.push_back(digits[byte & 15U]);
+    }
+    const bool steam = replay_pin && with_scripts
+        && replay_pin.value().setup.content_identity == eawr::units::content_identity(with_scripts.value());
+    expect(steam || (!files_identity.empty() && files_identity == older),
+           "FoC content identity " + files_identity + " is neither the generated M2 replay pin (Steam files) nor the one in "
+           "units-identity-gog-disc.txt (GOG and disc files). tools/offload/regenerate_local_replay_pins.py renews both; "
+           "leave the value of an edition whose files you do not have alone");
     // WPR-50/52: every faction/level chain loads its menu's types through the same closure.
     for (const auto* faction : {"Rebel", "Empire"}) for (unsigned level = 1; level <= 5; ++level) {
         const auto name = std::string("Skirmish_") + faction + "_Star_Base_" + std::to_string(level);

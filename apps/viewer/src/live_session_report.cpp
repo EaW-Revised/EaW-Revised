@@ -874,7 +874,8 @@ void LiveSessionView::write_report_own_units(std::ostream& output) const {
     for (const VisibleUnit& unit : visible_) {
         if (!unit.own) continue;
         output << (first_unit ? "" : ", ") << "{\"entity\": " << unit.entity << ", \"position\": [" << unit.position[0]
-               << ", " << unit.position[1] << ", " << unit.position[2] << "], \"yaw\": " << unit.yaw << "}";
+               << ", " << unit.position[1] << ", " << unit.position[2] << "], \"yaw\": " << unit.yaw
+               << ", \"model_slot\": " << unit.ship << "}";
         first_unit = false;
     }
     output << "]";

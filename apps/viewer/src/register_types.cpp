@@ -8,6 +8,7 @@
 #include "options_screen.hpp"
 #include "particle_workers.hpp"
 #include "startup_trace.hpp"
+#include "steam_library.hpp"
 #include "startup_window.hpp"
 #include "crash_handler.hpp"
 #include "crash_log_path.hpp"
@@ -65,7 +66,11 @@ void apply_depth_prepass_option() {
 }
 
 void initialize_eawr_viewer(const ModuleInitializationLevel level) {
-    if (level == MODULE_INITIALIZATION_LEVEL_SERVERS) apply_depth_prepass_option();
+    if (level == MODULE_INITIALIZATION_LEVEL_SERVERS) {
+        apply_depth_prepass_option();
+        // Before the renderer, as Steam asks of a game that initialises its library itself.
+        eawr::presentation::godot_backend::load_player_steam_library();
+    }
     if (level == MODULE_INITIALIZATION_LEVEL_SCENE) {
         using namespace eawr::presentation::godot_backend;
 #ifdef _WIN32
@@ -138,6 +143,7 @@ void uninitialize_eawr_viewer(const ModuleInitializationLevel level) {
             eawr::presentation::godot_backend::end_process_now(
                 eawr::presentation::godot_backend::exit_watchdog_exit_code().load());
         }
+        eawr::presentation::godot_backend::unload_player_steam_library();
         eawr::presentation::godot_backend::uninstall_crash_handler();
     }
 }

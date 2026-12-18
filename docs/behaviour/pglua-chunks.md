@@ -2,7 +2,7 @@
 
 Scope: the pinned 32-bit retail PGLua chunks and conversion to a native-width Lua 5.0.2 chunk. Hexadecimal fixtures here are synthetic.
 
-Applicability: the pinned members are the compiled scripts of the older archives. The installed x64 game does not load them. Its chunk loader accepts only a `size_t` width byte of 8, with 8-byte string lengths, and every script has a `64Patch.meg` text source that shadows the compiled member in both the EaW and FoC profiles ([audit](debug-build-audit.md#pglua-compiled-chunks)). This contract serves the Phase 0 smoke fixture and corpus tooling; the FoC runtime compiles text sources.
+Applicability: the pinned members are the compiled scripts of the older archives. The installed x64 game does not load them. Its chunk loader accepts only a `size_t` width byte of 8, with 8-byte string lengths, and every script has a `64Patch.meg` text source that shadows the compiled member in both the EaW and FoC profiles ([audit](debug-build-audit.md#pglua-compiled-chunks)). This contract serves the Phase 0 smoke fixture and corpus tooling; the FoC runtime compiles text sources where the data has them and otherwise converts these members ([compiled scripts](../lua-sandbox.md#compiled-scripts)).
 
 ## Header
 

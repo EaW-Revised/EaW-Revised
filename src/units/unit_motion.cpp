@@ -531,7 +531,8 @@ void append_spawner_motion_profiles(const UnitTables& tables, tactical::MotionTa
         const auto select = [&](const auto& tiers, const auto& fallback, const unsigned selected_tech) -> const std::vector<SpawnEntry>& {
                 const bool authored = std::any_of(tiers.begin(), tiers.end(), [](const auto& rows) { return !rows.empty(); });
                 if (!authored) return fallback; // explicit synthetic Tech0 profiles
-                for (auto tech = static_cast<int>(selected_tech); tech >= 0; --tech)
+                // The original has no tier above the last (#10793): a higher owner tech reads down from it.
+                for (auto tech = static_cast<int>(std::min<std::size_t>(selected_tech, tiers.size() - 1)); tech >= 0; --tech)
                     if (!tiers[static_cast<std::size_t>(tech)].empty()) return tiers[static_cast<std::size_t>(tech)];
                 static const std::vector<SpawnEntry> empty;
                 return empty;
@@ -597,9 +598,6 @@ core::Result<tactical::MotionTable> motion_table(const UnitTables& tables, const
     const ContentTypeSelection type_selection(tables);
     type_selection.emit_notes(tables, diagnostic_codes::motion, load_notes);
     const bool campaign = spawn_policy.mode == SpawnPolicy::Mode::campaign;
-    for (const auto& owner : spawn_policy.owners)
-        if (owner.tech >= Spawner{}.campaign_starting.size())
-            return Result::failure(failure("garrison owner tech outside 0..5"));
     const auto scalar = [&tables](const std::string_view tag) -> std::optional<Fixed> {
         for (const auto& constant : tables.constants.scalars) {
             if (constant.tag == tag) return constant.value;

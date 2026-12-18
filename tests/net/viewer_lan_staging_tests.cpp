@@ -215,6 +215,23 @@ void nine_seat_staging(const std::vector<tactical::PlayerId>& owners) {
     for (auto& match : matches) match->cancel();
 }
 
+// SHF-04: a refusal over the game data names the launcher's choice for mixed editions; a build refusal does not.
+void edition_hint_contract() {
+    expect(viewer::lan_identity_names_game_data("match identity mismatch: ai-data"), "an ai-data refusal is over the game data");
+    expect(viewer::lan_identity_names_game_data("match identity mismatch: content"), "a content refusal is over the game data");
+    expect(!viewer::lan_identity_names_game_data("match identity mismatch: build"), "a build refusal is not over the game data");
+    expect(!viewer::lan_identity_names_game_data("connection closed"), "other failures are not identity refusals");
+    viewer::LanView view;
+    view.phase = viewer::LanPhase::ended;
+    view.reason = viewer::LanReason::identity;
+    expect(viewer::lan_message(view) == "The map, game files or match settings do not match.", "without the hint the sentence stays");
+    view.edition_hint = true;
+    const auto hinted = viewer::lan_message(view);
+    expect(hinted.starts_with("The map, game files or match settings do not match. ")
+        && hinted.find("\"Play with disc and GOG players\" in Revised Launcher") != std::string::npos,
+        "with the hint the message names the launcher's choice");
+}
+
 void editable_staging_team_rules() {
     stage = "editable team and faction staging";
     const auto initial = setup();

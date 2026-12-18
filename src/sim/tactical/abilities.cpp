@@ -161,7 +161,7 @@ AbilityKind ability_kind(const std::string_view name) noexcept {
 }
 
 SpecialAbilityKind special_ability_kind(const std::string_view name) noexcept {
-    constexpr std::array<std::pair<std::string_view, SpecialAbilityKind>, 19> names{{
+    constexpr std::array<std::pair<std::string_view, SpecialAbilityKind>, 20> names{{
         {"Combat_Bonus_Ability", SpecialAbilityKind::combat_bonus},
         {"Reduce_Production_Price_Ability", SpecialAbilityKind::production_price},
         {"Concentrate_Fire_Attack_Ability", SpecialAbilityKind::concentrate_fire},
@@ -176,6 +176,7 @@ SpecialAbilityKind special_ability_kind(const std::string_view name) noexcept {
         {"Laser_Defense_Ability", SpecialAbilityKind::laser_defense},
         {"Leech_Shields_Ability", SpecialAbilityKind::leech_shields},
         {"Redirect_Blaster_Ability", SpecialAbilityKind::redirect_blaster},
+        {"Absorb_Blaster_Ability", SpecialAbilityKind::absorb_blaster},
         {"Force_Healing_Ability", SpecialAbilityKind::force_healing},
         {"Enable_Radar_Ability", SpecialAbilityKind::enable_radar},
         {"Super_Laser_Ability", SpecialAbilityKind::super_laser},
@@ -436,7 +437,7 @@ core::Result<void> validate_ability_profile(const UnitAbilityProfile& profile) {
                 && (ids.empty() || ids.front() != 0);
         };
         if (special.name.empty() || special.kind == SpecialAbilityKind::none
-            || static_cast<unsigned>(special.kind) > static_cast<unsigned>(SpecialAbilityKind::ion_cannon_shot)
+            || static_cast<unsigned>(special.kind) > static_cast<unsigned>(SpecialAbilityKind::absorb_blaster)
             || static_cast<unsigned>(special.style) > static_cast<unsigned>(SpecialActivationStyle::special_attack)
             || special.service_interval > max_ability_frames
             || !sorted_unique(special.filter.applicable_types) || !sorted_unique(special.filter.excluded_types))
@@ -447,6 +448,11 @@ core::Result<void> validate_ability_profile(const UnitAbilityProfile& profile) {
                 || special.reaction_arc.raw() < 0 || special.reaction_arc.raw() > 360 * one_raw
                 || special.max_redirect_angle.raw() < 0 || special.max_redirect_angle.raw() > 180 * one_raw))
             return invalid("invalid redirect blaster chance, arc or angle" + type);
+        if (special.kind == SpecialAbilityKind::absorb_blaster
+            && (special.absorb_chance.raw() < 0 || special.absorb_chance.raw() > one_raw
+                || special.absorb_percentage.raw() < 0 || special.absorb_percentage.raw() > one_raw
+                || special.absorb_amount.raw() < 0 || special.absorb_amount.raw() > max_durability_health * one_raw))
+            return invalid("invalid absorb blaster chance, percentage or amount" + type);
         if (special.kind == SpecialAbilityKind::force_healing
             && (special.heal_range.raw() < 0 || special.heal_range.raw() > max_combat_distance * one_raw
                 || special.heal_percent.raw() < 0 || special.heal_percent.raw() > 64 * one_raw

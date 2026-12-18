@@ -835,6 +835,7 @@ int main() {
     test_garrison_replay_extension();
     test_garrison_marked_station_upgrade();
     test_free_garrison_replenishment();
+    test_garrison_upgrade_replenishment();
     test_free_garrison_timer_order();
     test_free_garrison_pending_and_generic();
     test_free_garrison_bays_and_claims();

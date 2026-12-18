@@ -6,6 +6,10 @@ if(NOT WIN32)
     target_link_libraries(linux_launcher_tests PRIVATE eawr_launcher_core)
     eawr_target_project_warnings(linux_launcher_tests)
     add_test(NAME launcher_linux_contracts COMMAND linux_launcher_tests)
+    add_executable(edition_install_tests edition_install_tests.cpp)
+    target_link_libraries(edition_install_tests PRIVATE eawr_launcher_core)
+    eawr_target_project_warnings(edition_install_tests)
+    add_test(NAME launcher_editions_contracts COMMAND edition_install_tests)
     add_test(NAME launcher_linux_self_check_entry COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/linux_self_check_entry.py" "$<TARGET_FILE:eawr_launcher>")
     set_tests_properties(launcher_linux_self_check_entry PROPERTIES TIMEOUT 120)
@@ -15,7 +19,14 @@ if(NOT WIN32)
 endif()
 set(EAWR_LAUNCHER_RUNTIME "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-add_executable(launcher_tests launcher_tests.cpp)
+add_executable(edition_install_tests edition_install_tests.cpp)
+target_link_libraries(edition_install_tests PRIVATE eawr_launcher_core)
+set_target_properties(edition_install_tests PROPERTIES MSVC_RUNTIME_LIBRARY "${EAWR_LAUNCHER_RUNTIME}")
+eawr_target_project_warnings(edition_install_tests)
+add_test(NAME launcher_editions_contracts COMMAND edition_install_tests)
+
+# The Steam library path check is shared with the viewer (src/platform/steam_library_path.cpp).
+add_executable(launcher_tests launcher_tests.cpp "${PROJECT_SOURCE_DIR}/src/platform/steam_library_path.cpp")
 target_link_libraries(launcher_tests PRIVATE eawr_launcher_core)
 set_target_properties(launcher_tests PROPERTIES MSVC_RUNTIME_LIBRARY "${EAWR_LAUNCHER_RUNTIME}")
 eawr_target_project_warnings(launcher_tests)
@@ -61,5 +72,10 @@ add_test(NAME mods_start_smoke
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/mods_start_smoke.py"
             "$<TARGET_FILE:eawr_mods_start>" "$<TARGET_FILE:launcher_fake_godot>")
 set_tests_properties(mods_start_smoke PROPERTIES TIMEOUT 120)
+
+add_test(NAME steam_start_smoke
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/steam_start_smoke.py"
+            "$<TARGET_FILE:eawr_steam_start>" "$<TARGET_FILE:launcher_fake_godot>")
+set_tests_properties(steam_start_smoke PROPERTIES TIMEOUT 120)
 
 eawr_label_tests()

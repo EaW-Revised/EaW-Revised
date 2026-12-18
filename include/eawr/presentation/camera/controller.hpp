@@ -144,6 +144,11 @@ public:
     // TSC-04: puts the camera at `zoom` at once (no smoothing) with the zoom's own pitch, dropping an orbit tilt; the target
     // and yaw are unchanged and pan velocity stops. Ignored while capture is locked; a zoom clamp_zoom refuses is refused.
     [[nodiscard]] core::Result<void> set_zoom(float zoom);
+    // CAMIN-FOV-1: puts the camera at this field of view at once (a loaded battle's), clamped to Fov_Min..Fov_Max. Ignored
+    // while capture is locked; non-finite is refused.
+    [[nodiscard]] core::Result<void> set_field_of_view(float degrees);
+    // The angle the wheel is heading for; the drawn one (state().fov_degrees) eases towards it.
+    [[nodiscard]] float target_fov_degrees() const noexcept { return target_fov_; }
     [[nodiscard]] core::Result<void> lock_capture(const TacticalFrame& fixed_frame);
     void unlock_capture() noexcept { capture_locked_ = false; }
 
@@ -152,6 +157,9 @@ public:
         return capture_locked_ ? fixed_frame_ : tactical_frame_;
     }
     [[nodiscard]] const TacticalFrame& tactical_frame() const noexcept { return tactical_frame_; }
+    // The point the camera turns, pans and zooms about. The tactical frame's target is this point except where a signed
+    // distance brings the eye to it or past it (view_target).
+    [[nodiscard]] const std::array<float, 3>& pivot() const noexcept { return pivot_; }
     [[nodiscard]] const State& state() const noexcept { return state_; }
     [[nodiscard]] float target_zoom() const noexcept { return target_zoom_; }
     void stop_pan() noexcept { pan_velocity_ = {}; }
@@ -163,21 +171,23 @@ public:
 private:
     BoundedTacticalController(Constants constants, SourceTargetBounds source_bounds,
                               RenderTargetBounds bounds, State state, float yaw_degrees,
-                              TacticalFrame frame)
+                              TacticalFrame frame, std::array<float, 3> pivot)
         : constants_(std::move(constants)), source_bounds_(std::move(source_bounds)),
           bounds_(bounds), state_(state), target_zoom_(state.zoom),
-          yaw_degrees_(yaw_degrees), tactical_frame_(frame) {}
+          target_fov_(state.fov_degrees), yaw_degrees_(yaw_degrees), tactical_frame_(frame), pivot_(pivot) {}
 
     Constants constants_;
     SourceTargetBounds source_bounds_;
     RenderTargetBounds bounds_;
     State state_;
     float target_zoom_{};
+    float target_fov_{};
     PanDisplacement pan_velocity_{};
     float yaw_degrees_{};
     float orbit_pitch_offset_{};
     TacticalFrame tactical_frame_;
     TacticalFrame fixed_frame_;
+    std::array<float, 3> pivot_{};
     bool capture_locked_{};
 };
 

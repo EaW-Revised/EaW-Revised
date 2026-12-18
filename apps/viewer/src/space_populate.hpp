@@ -271,6 +271,8 @@ public:
         const animation::Player* build_clip{};
         std::span<const animation::BonePose> build_bones{};
         bool land_construction{};
+        // BP-78: build_clip and build_bones are an attack clip's, not a construction's.
+        bool attack_clip{};
     };
     // #421: the model transform pose_live() gives a drawn live ship at `pose`; nullopt when the
     // ship is not drawn or retired, or the transform leaves the Q24 range.
@@ -615,6 +617,7 @@ private:
     std::map<std::size_t, std::size_t> idle_live_ships_;
     std::map<sim::EntityId, std::size_t> contact_live_ships_;
     std::vector<std::vector<animation::BonePose>> contact_bones_;
+    std::vector<std::uint8_t> clip_effects_; // BP-78: ships posed by an attack clip in the last pose_live_clips()
     // #10181: the pose each clip-driven upload was composed in, which a proxy copy is put back to.
     std::map<sim::AssetId, std::vector<animation::BonePose>> clip_rest_;
     struct TurretBinding {

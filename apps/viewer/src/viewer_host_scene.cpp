@@ -1,4 +1,5 @@
 #include "viewer_host_internal.hpp"
+#include "eawr/mods/game_layout.hpp"
 #include "audio_output.hpp"
 #include "startup_trace.hpp"
 #include <godot_cpp/classes/rendering_server.hpp>
@@ -42,7 +43,7 @@ bool ViewerHost::load_scene() {
         return false;
     }
     active_content_profile_ = options_->profile.empty() ? (!options_->mod_root.empty()
-        ? "remake" : std::filesystem::is_directory(options_->game_root / "corruption" / "Data")
+        ? "remake" : std::filesystem::is_directory(mods::game_folders(options_->game_root).expansion / "Data")
             ? "foc" : "eaw") : options_->profile;
     auto filesystem = mount_content_layers(
         options_->game_root, options_->mod_root, active_content_profile_, status_message_);

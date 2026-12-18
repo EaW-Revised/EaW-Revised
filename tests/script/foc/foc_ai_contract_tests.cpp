@@ -170,6 +170,22 @@ std::shared_ptr<Host> make_tactical_host() {
         engine.rebuild_runtime_index();
         return engine.players_.back();
     }
+    PlayerAi& EngineContractAccess::candidate_fixture(Engine& engine, const GoalType& goal, sim::EntityId object,
+        std::uint32_t seed) {
+        PlayerAi player; player.player = 2;
+        player.difficulty.space_contrast_multiplier = real(1);
+        player.functions = {{&goal, "PAD", nullptr, "Desire"}};
+        target_fixture(engine, 1, object);
+        Goal candidate; candidate.id = 1; candidate.target = 1; candidate.desire = real(10);
+        candidate.potential.emplace();
+        candidate.potential->valid = true;
+        player.proposed.push_back(candidate);
+        player.next_goal_id = 2;
+        player.sync.set_seed(seed);
+        engine.players_.push_back(std::move(player));
+        engine.rebuild_runtime_index();
+        return engine.players_.back();
+    }
     void EngineContractAccess::contrast_fixture(Engine& engine, PlayerAi& player) {
         auto& goal = player.active.front();
         PotentialPlan selected; selected.valid = selected.reserved = selected.funded = true;
@@ -529,6 +545,7 @@ std::shared_ptr<Host> make_tactical_host() {
 
         engine.rebuild_runtime_index();
     }
+    std::size_t EngineContractAccess::queued_events(const Engine& engine) { return engine.events_.size(); }
     std::vector<authoritative::ScriptEvent> EngineContractAccess::run_events(Engine& engine) {
         engine.events_.clear();
         engine.service_taskforce_events();
@@ -980,6 +997,42 @@ void expect(bool condition, const std::string& message) {
 }
 
 
+// EX-14 (debug build): the release that empties a TaskForce signals No_Units_Remaining; a release that leaves units, a
+// release of a non-member and a force with units still to come do not. Release_Forces signals a force that had units.
+void release_signals_no_units() {
+    World world;
+    ai::PlanDef definition; definition.name = "OWNED";
+    ai::Engine engine(world.host, {}, {definition});
+    auth::ModuleManifest modules;
+    expect(modules.add("OWNED.LUA", "function MainForce_No_Units_Remaining(tf) end\n").has_value(), "EX-14: module loads");
+    auto scripts = auth::ScriptScheduler::create({}, std::move(modules));
+    if (!scripts) { expect(false, "EX-14: scheduler creates"); return; }
+    for (const auto id : {101U, 102U, 103U})
+        expect(scripts.value().create_instance(id, "OWNED.LUA").has_value(), "EX-14: instances create");
+    ai::EngineContractAccess::ownership_fixture(engine, scripts.value());
+    const auto release = [&](std::uint64_t issuer, std::uint64_t force, std::optional<eawr::sim::EntityId> unit) {
+        auth::ServiceReport report;
+        auth::ScriptCommand command; command.issuer = issuer; command.verb = std::string(ai::verb_ai);
+        command.arguments = {auth::Value::text(unit ? "release" : "release_all"),
+            auth::Value{auth::Handle{ai::handle_taskforce, force}}};
+        if (unit) command.arguments.push_back(auth::Value{auth::Handle{eawr::script::foc::handle_game_object, *unit}});
+        report.commands.push_back(std::move(command));
+        const std::size_t before = ai::EngineContractAccess::queued_events(engine);
+        expect(engine.after_service(report).has_value(), "EX-14: the release applies");
+        return ai::EngineContractAccess::queued_events(engine) - before;
+    };
+    auto& owner = ai::EngineContractAccess::checked_player(engine, 9);
+    owner.taskforces.at(1).units = {998, 999};
+    expect(release(101, 1, 998) == 0, "EX-14: a release that leaves a unit signals nothing");
+    expect(release(101, 1, 997) == 0, "EX-14: releasing a non-member signals nothing");
+    expect(release(101, 1, 999) == 1, "EX-14: releasing the last unit signals No_Units_Remaining");
+    owner.taskforces.at(3).pooled.push_back({});
+    expect(release(103, 3, 999) == 0, "EX-14: a force with a unit still to come signals nothing");
+    expect(release(103, 3, std::nullopt) == 0, "EX-14: Release_Forces on a force without units signals nothing");
+    owner.taskforces.at(3).units = {999};
+    expect(release(103, 3, std::nullopt) == 1, "EX-14: Release_Forces signals a force that had units");
+}
+
 // Interleaved plan IDs must retain global event order across disjoint player owners.
 void player_runtime_ownership() {
     {
@@ -1032,7 +1085,8 @@ void player_runtime_ownership() {
         auto events = ai::EngineContractAccess::run_events(engine);
         expect(events.size() == 6, "each owned force emits death and empty events");
         for (std::size_t i = 0; i < events.size(); ++i) {
-            expect(events[i].target == 101 + i / 2 && events[i].key.sequence == i,
+            // Sequence 0 went to the foreign release_all's own No_Units_Remaining (EX-14).
+            expect(events[i].target == 101 + i / 2 && events[i].key.sequence == i + 1,
                 "global ascending plan order retains event targets and sequence numbers across players");
             expect(scripts.value().submit_event(std::move(events[i])).has_value(), "owned event submits");
         }
@@ -2486,6 +2540,8 @@ int main(int argc, char** argv) {
     selection_escort_contrast();
     reserve_escort_contrast();
     running_escort_contrast();
+    activation_failure_holds();
+    release_signals_no_units();
     threat_grid();
     unit_ai_grid_admission();
     shared_view_prepass();

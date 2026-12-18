@@ -800,7 +800,7 @@ std::vector<const SpecialAbilityProfile*> TacticalSession::Impl::redirect_blaste
         return text;
     };
     for (const auto& special : profile->special) {
-        if (special.kind != SpecialAbilityKind::redirect_blaster) continue;
+        if (!takes_blaster_damage(special.kind)) continue;
         if (!special_type_matches(special.filter, attacker.state.type_id, categories)) continue;
         bool enabled = special.initially_enabled.value_or(true);
         // The lock keys are lower-case; the name is built only when a lock or an upgrade has to be read.

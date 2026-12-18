@@ -23,6 +23,7 @@ private:
     Service& service_;
 };
 Reply method_records_index(Service&, const mods::steam::JsonValue&);
+Reply method_gamedata_report(Service&, const mods::steam::JsonValue&);
 Reply method_records_get(Service&, const mods::steam::JsonValue&);
 Reply method_records_cancel(Service&, const mods::steam::JsonValue&);
 // Reuse the model's guarded profile paths, current discovery and chain validation.

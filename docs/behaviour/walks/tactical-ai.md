@@ -355,6 +355,8 @@ executed by our host as scripts. What matters for this walk is what the engine c
     shield, and `SENSOR_JAMMING` / `MISSILE_SHIELD` or `LASER_DEFENSE` against the attacker's
     current projectile type. `MISSILE_SHIELD` answers only for ROCKET and MPTL_ROCKET types, `LASER_DEFENSE`
     also for MISSILE (WLD-09, WLD-10).
+    The library tests the projectile type with `TestValid`; ours never ran this branch before object
+    types answered `Is_Valid` (GOL-15).
 - **WTA-35** A **deliberate** hit on a fighter by a fighter releases the fighter from its
   TaskForce, and it attacks its attacker (`BUZZ_DROIDS` first where the unit has it).
 - **WTA-36** Otherwise the unit **flees** when any of these holds:

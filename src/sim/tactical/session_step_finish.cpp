@@ -245,6 +245,12 @@ void session_detail::Tick::story_command(const ScriptStoryPayload& command) {
         pending_victory_event_ = Event{tick, EventKind::victory, command.player, 0, invalid_entity_id};
         return;
     }
+    case StoryCommand::ability_lock:
+        // WST-41: the named lock the battle's plot sets; live units read it at their next use.
+        if (const auto* profile = impl_->abilities.find(command.type))
+            radar_dirty_ = set_named_ability_lock(named_ability_locks_, command.player, *profile, command.ability, command.flag)
+                || radar_dirty_;
+        return;
     case StoryCommand::retreat: {
         auto& blocked = story.retreat_blocked;
         const auto at = std::lower_bound(blocked.begin(), blocked.end(), command.player);

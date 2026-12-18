@@ -83,6 +83,10 @@ struct ShotProfile {
     // WRB-06: a shot a Redirect_Blaster handler may deflect: its projectile category is not MISSILE, ROCKET,
     // MPTL_ROCKET, GRENADE, LIGHT_SABER, BOMB or CLUSTER_BOMB.
     bool redirect_blockable{};
+    // WABS-03, WABS-04: an Absorb_Blaster handler may take this projectile (neither MISSILE nor GRENADE), and
+    // heals from the projectile type's own damage, not the weapon's or the instance's.
+    bool absorbable{};
+    math::Fixed absorb_damage{};
     // Ion weapons (#561): Projectile_Does_Energy_Damage drains the pool of the unit hit (EN-07),
     // and Projectile_Ion_Stun_On_Detonation stuns it (IS-01).
     bool energy_damage{};
@@ -746,6 +750,9 @@ inline constexpr std::uint32_t fired_charged_shot = 4U; // coordinator-reserved,
 inline constexpr std::uint32_t hit_outcome_armor_reduced = 2U;   // hull armor multiplier <= 0.75
 inline constexpr std::uint32_t hit_outcome_storm_shield = 4U; // coordinator-reserved, WHZ-32 flash branch
 inline constexpr std::uint32_t hit_outcome_redirected = 8U;   // WRB-08: a Redirect_Blaster handler deflected the shot
+inline constexpr std::uint32_t hit_outcome_absorbed = 16U;    // WABS-05: an Absorb_Blaster handler took the shot and healed
+// WABS-06: the absorb rolls, successive handlers in order, keyed by the shot.
+inline constexpr std::uint32_t absorb_blaster_slot = 0xfffe0015U; // coordinator-reserved
 // WRB-09/11: successive handler rolls and separate angle/pitch draws, keyed by the shot.
 inline constexpr std::uint32_t redirect_blaster_slot = 0xfffe000aU; // coordinator-reserved
 inline constexpr std::uint32_t redirect_blaster_direction_slot = 0xfffe000bU; // coordinator-reserved

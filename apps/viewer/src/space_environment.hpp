@@ -251,6 +251,8 @@ public:
     // OPC-13 / TSC-04: see EnvironmentView::point_at and hand_back_frame.
     void live_camera_point_at(float source_x, float source_y);
     [[nodiscard]] std::optional<presentation::camera::TacticalFrame> live_camera_hand_back_frame();
+    // The interactive camera's pivot (BoundedTacticalController::pivot).
+    [[nodiscard]] std::optional<std::array<float, 3>> live_camera_pivot() const;
     // #6448 J1: see EnvironmentView::set_finalize_camera.
     // Returns false while the populated view does not exist yet (nothing installed).
     bool set_live_finalize_camera(std::function<bool()> hook);

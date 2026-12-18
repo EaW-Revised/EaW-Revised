@@ -91,6 +91,15 @@ void lines() {
     expect(list[1].text == "Producer" && list[1].header, "a HEADER key is a header");
     expect(list[2].text == "NAME \xC3\x89" && !list[2].header, "values are UTF-8");
     expect(list[3].header, "the marker is a part of the key");
+    std::vector<ui::CreditsLine> noticed = list;
+    ui::append_decoder_notice(noticed);
+    expect(noticed.size() == 9 && noticed[3].header, "the decoder notice follows the data's lines (CRD-11)");
+    if (noticed.size() == 9) {
+        expect(noticed[4].text.empty() && noticed[5].text == "FFmpeg" && noticed[5].header, "it starts after a blank line");
+        expect(noticed[6].text == "This software uses libraries from the FFmpeg project under the LGPLv2.1", "FFmpeg's line");
+        expect(noticed[7].text.find("https://www.gnu.org/licenses/") != std::string::npos
+                   && noticed[8].text.find("https://ffmpeg.org/") != std::string::npos, "the licence and source links");
+    }
     const auto path = ui::credits_text_path("English");
     expect(path && path.value() == "Data/Text/CreditsText_English.dat", "the path follows the master text file's");
     expect(!ui::credits_text_path("../x"), "the language is one word");

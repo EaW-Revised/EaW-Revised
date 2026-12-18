@@ -29,4 +29,11 @@ struct StoryTargetFacts {
     const std::shared_ptr<const sim::galactic::GalacticSnapshot>&,
     const std::function<core::Result<StoryObjectPlace>(std::uint64_t object)>& place_of);
 
+// The single-precision length between two galactic positions, and the origin.
+[[nodiscard]] sim::math::Vec3 story_origin();
+[[nodiscard]] script::numeric::LuaNumber story_distance(const sim::math::Vec3&, const sim::math::Vec3&);
+[[nodiscard]] core::Result<script::authoritative::ValueList> story_find_path(const StoryTargetFacts&,
+    script::authoritative::BindingContext&, const script::authoritative::ValueList&,
+    const std::shared_ptr<const sim::galactic::GalacticSnapshot>&);
+
 } // namespace eawr::campaign

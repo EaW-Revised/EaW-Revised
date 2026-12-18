@@ -1,4 +1,5 @@
 #pragma once
+#include "story_click_gate.hpp"
 #include "battle_seat_view.hpp"
 #include "tutorial_arrows.hpp"
 #include "galactic_memory.hpp"
@@ -518,16 +519,21 @@ struct GalacticMode::State final {
         data::ui::ShellAnchors anchors;
         EawrTacticalHud* panel{};
         std::map<std::string, godot::Control*> controls;
-        std::map<std::string, godot::Label*> labels;
+        std::map<std::string, EawrHudText*> labels;
         std::map<std::string, godot::TextureRect*> icons;
         // Controls whose authored bone rectangle repeats an earlier control's: the shell's overlay meshes sit on the real
         // button, and the pointer reaches the first of them in bone order (see build_story_dialog).
         std::set<std::string> pick_shadowed;
+        // The selection and state-art scale each button last drew, so an unchanged one is not redrawn.
+        std::map<std::string, std::pair<bool, float>> drawn_art;
     };
     std::map<std::string, StoryDialogSurface> story_dialogs;
     galactic_view::StoryGuiProperties story_gui_properties;
     std::optional<data::ui::TextDatabase> story_gui_texts;
     bool story_gui_texts_loaded{};
+    // SGC-18: the selection state of the dialog shells' Tab and Toggle buttons, as the command bar keeps its own.
+    galactic_view::ControlStates story_dialog_states;
+    void press_story_control(const std::string& name);
     std::uint64_t story_gui_cursor{};
     bool build_story_dialog(const data::ui::CommandBarComponent& shell);
     void reset_story_gui();
@@ -871,6 +877,9 @@ struct GalacticMode::State final {
     void build_command_controls(const std::vector<std::string>& names, const std::set<std::string>& story_controls,
         const data::ui::TextDatabase* text, bool first_build);
     void add_story_controls(const data::ui::TextDatabase* text);
+    // A command button's state art, the same for every button however it was built: `texture` resolves one field.
+    static void setup_command_art(EawrHudButton& button, const data::ui::CommandBarComponent& component,
+        const std::function<godot::Ref<godot::Texture2D>(data::ui::Field)>& texture);
     void build_command_bar_choices(const pugi::xml_document& document);
     void build_command_bar_queues();
     void finish_command_bar_controls();
@@ -1134,6 +1143,7 @@ struct GalacticMode::State final {
     void write_corruption_report(std::ostream&) const;
     void update_radar_hud();
     [[nodiscard]] bool request_hud_zoom(bool inward, bool toggle = false);
+    bool merge_home_fleets(std::uint32_t planet); // WGM-217; true when merge orders were submitted
     [[nodiscard]] bool request_radar_position(galactic_view::PointerPoint point, float width, float height);
     void update_radar_blips(std::size_t index, godot::Vector2 size, double placement_scale);
     void write_radar_report(std::ostream& output) const;
@@ -1281,6 +1291,7 @@ struct GalacticMode::State final {
     std::uint64_t radar_positions{}, hud_zoom_requests{}, radar_rebuilds{};
     // #4440: planet zoom flights already answered with the zoom cue (see apply_camera).
     std::uint64_t cued_zoom_flights{};
+    bool focus_merged{}; // WGM-217: the capture focus merged its planet's first orbit slot
     std::optional<galactic_view::Vec3> last_radar_position;
     std::map<galactic_view::ObjectId, godot::Label*> planet_labels;
     struct PlanetLevels final {
@@ -1790,6 +1801,7 @@ struct GalacticMode::State final {
     void service_forced_clicks();
     galactic_view::ControlStates authored_controls;
     std::uint64_t forced_click_cursor{};
+    galactic_view::StoryClickGate story_click_gate; // DISABLE_EVENT / ENABLE_EVENT (WST-136)
     galactic_view::CommandPresses command_presses; // the press path, and the (control, reason) pairs already warned about
     // #236: the local HUD state a story plot drives (flash, control lock, scroll lock); presentation only.
     void service_story_hud();

@@ -8,10 +8,16 @@ add_subdirectory(
     EXCLUDE_FROM_ALL
 )
 
+add_library(eawr_script_text STATIC ${EAWR_SCRIPT_TEXT_SOURCES})
+add_library(eawr::script_text ALIAS eawr_script_text)
+target_include_directories(eawr_script_text PUBLIC "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>")
+target_link_libraries(eawr_script_text PUBLIC eawr::core eawr::vfs)
+target_compile_features(eawr_script_text PUBLIC cxx_std_20)
+eawr_target_project_warnings(eawr_script_text)
+
 add_library(
     eawr_script
     STATIC
-        pglua.cpp
         script_host.cpp
         script_host_api.cpp
         script_host_context.cpp
@@ -24,7 +30,7 @@ target_include_directories(
     PUBLIC
         "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
 )
-target_link_libraries(eawr_script PUBLIC eawr::core eawr::vfs PRIVATE eawr::lua_502)
+target_link_libraries(eawr_script PUBLIC eawr::core eawr::vfs eawr::script_text PRIVATE eawr::lua_502)
 target_compile_features(eawr_script PUBLIC cxx_std_20)
 eawr_target_project_warnings(eawr_script)
 
@@ -70,7 +76,7 @@ function(eawr_add_sflua_library target_name)
             "${PROJECT_SOURCE_DIR}/third_party/lua/src"
             "${PROJECT_SOURCE_DIR}/third_party/lua/src/lib"
     )
-    target_link_libraries(${target_name} PUBLIC eawr_lua_502_sf_hooks)
+    target_link_libraries(${target_name} PUBLIC eawr_lua_502_sf_hooks eawr::script_text)
     target_compile_features(${target_name} PUBLIC cxx_std_20)
     if(NOT MSVC)
         # Upstream relies on the same aliasing latitude as the P0 C build.
@@ -94,7 +100,7 @@ target_include_directories(
 )
 target_link_libraries(
     eawr_script_authoritative
-    PUBLIC eawr::core eawr::sim eawr::vfs eawr::script_numeric
+    PUBLIC eawr::core eawr::sim eawr::vfs eawr::script_numeric eawr::script_text
     PRIVATE eawr::lua_502_sf
 )
 target_compile_features(eawr_script_authoritative PUBLIC cxx_std_20)

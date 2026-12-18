@@ -113,6 +113,8 @@ public:
         std::optional<std::size_t> outgoing_land_type{};
         animation::ClipPosition outgoing_position{};
         float land_blend{};
+        // BP-78: an attack clip that also runs the model's proxies on the bones it shows.
+        bool effects{};
     };
 
     struct LiveShipBox final {

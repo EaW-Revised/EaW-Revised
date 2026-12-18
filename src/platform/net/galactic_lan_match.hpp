@@ -152,6 +152,9 @@ struct GalacticLanOptions {
     std::function<bool()> final_output_drained;
     // Diagnostic log lines (stall-start/stall-end, link changes); empty disables them. No addresses or payloads.
     std::function<void(std::string_view)> diagnostic_sink;
+    // #10791: a step that holds the session at least this long writes a slow-step line (its time, the thread's CPU share and
+    // the longest phases) to the diagnostic sink. Zero writes one line for every completed tick.
+    std::uint64_t slow_step_ms{1000};
     // How a peer's link is carried (direct or relayed), read from the transport on the simulation thread; empty
     // reports unknown. Diagnostics only.
     std::function<presentation::ui::NetRouteInfo(net::PeerIndex)> link_route;

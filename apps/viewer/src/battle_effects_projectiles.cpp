@@ -2,6 +2,7 @@
 #include "battle_effects.hpp"
 #include "eawr/presentation/particles/lane_guard.hpp"
 #include "frame_timer.hpp"
+#include "laser_line.hpp"
 
 #include "eawr/presentation/space/space.hpp"
 #include "eawr/presentation/live/live_units.hpp"
@@ -910,7 +911,8 @@ bool BattleEffects::draw_ability_beams(const sim::tactical::TacticalSnapshot& la
                 }
             }
             auto endpoint = target ? target->position : *stored;
-            if (target) if (const auto target_type = types_.find(target->type); target_type != types_.end()
+            // WSPL-06: the super laser ends at the target object itself, never at a hardpoint.
+            if (target && !laser) if (const auto target_type = types_.find(target->type); target_type != types_.end()
                 && status.target_hardpoint < target_type->second.hardpoint_points.size()) {
                 const auto point = vec(target_type->second.hardpoint_points[status.target_hardpoint]);
                 // hardpoint_points are unit-frame points, already turned by the loader for the sim's aim.
@@ -944,6 +946,17 @@ bool BattleEffects::draw_ability_beams(const sim::tactical::TacticalSnapshot& la
                 if (active != energy_owner_effects_.end()) {
                     particles::EmitterFrame frame; frame.origin = vec(origin);
                     if (!registry_->set_frame(active->second, frame)) return false;
+                }
+            }
+            // WSPL-14: every frame of the beam attaches another copy of the owner particle at the muzzle; each
+            // lives its own Particle_Lifetime_Frames.
+            if (laser && !type->second.laser_owner_particle.empty()) {
+                auto [last, first] = laser_particle_ticks_.try_emplace(instance.entity_id, latest.completed_tick());
+                if (first || last->second != latest.completed_tick()) {
+                    last->second = latest.completed_tick();
+                    if (!process_spawn(type->second.laser_owner_particle, origin, particles::Basis3{}, "laser_owner",
+                                       latest.completed_tick())) return false;
+                    ++laser_particles_;
                 }
             }
             if (beam == 2) {
@@ -1084,6 +1097,25 @@ bool BattleEffects::draw_ability_beams(const sim::tactical::TacticalSnapshot& la
             const auto direction = normalized(sub(b, a));
             if (!direction) continue;
             const auto axes = screen_axes(view, scale(add(a, b), 0.5F), *direction);
+            if (laser) {
+                // WSPL-12/13: the segmented line. U runs along the beam and scrolls, V crosses its full width; no
+                // travelling highlights.
+                const V half = scale(axes.side, look.width * 0.5F);
+                auto& mesh = look.batch.stream;
+                for (const auto& tile : laser_line::tiles(length(sub(b, a)), look.width, latest.completed_tick(), look.frames)) {
+                    const auto first = static_cast<std::uint32_t>(mesh.vertices.size());
+                    const V from = add(a, scale(*direction, tile.from)), to = add(a, scale(*direction, tile.to));
+                    push(mesh, add(from, half), look.colour, tile.u_from, 0.0F);
+                    push(mesh, sub(from, half), look.colour, tile.u_from, 1.0F);
+                    push(mesh, add(to, half), look.colour, tile.u_to, 0.0F);
+                    push(mesh, sub(to, half), look.colour, tile.u_to, 1.0F);
+                    for (const auto index : {0U, 1U, 2U, 1U, 3U, 2U}) mesh.indices.push_back(first + index);
+                    ++mesh.quads;
+                    ++laser_beam_tiles_;
+                }
+                ++leech_beams_drawn_;
+                continue;
+            }
             // TBF-01/02: full world width; texture U crosses the line, V follows it.
             const V side = scale(axes.side, look.width * 0.5F);
             auto& stream = look.batch.stream;
@@ -1148,6 +1180,7 @@ bool BattleEffects::draw_ability_beams(const sim::tactical::TacticalSnapshot& la
         }
     }
     std::erase_if(laser_endpoints_, [&](const auto& entry) { return !active_lasers.contains(entry.first); });
+    std::erase_if(laser_particle_ticks_, [&](const auto& entry) { return !active_lasers.contains(entry.first); });
     if (!draw_defence_beams(latest, units, view)) return false;
     for (auto active = energy_owner_effects_.begin(); active != energy_owner_effects_.end();) {
         if (active_energy.contains(active->first)) { ++active; continue; }

@@ -130,6 +130,13 @@ static int mode_ineligible_upgrades() {
         {"Mixed_Defence", bonus("Ground_Automatic") + bonus("Space_Automatic")},
         {"Two_Ineligible", bonus("Ground_Automatic") + unknown("Galactic_Automatic")},
         {"Two_Ground", bonus("Ground_Automatic") + unknown("Ground_Automatic")},
+        // WSL-38: a space garrison addition is an effect; a ground one and a scripted upgrade stay unavailable.
+        {"Space_Garrison", "<Garrison_Upgrade_Ability Name=\"G\"><Activation_Style>Space_Automatic</Activation_Style>"
+            "<Apply_To_All_Allies>Yes</Apply_To_All_Allies>"
+            "<Additional_Garrison_Units>Probe_Receiver, Probe_Receiver</Additional_Garrison_Units></Garrison_Upgrade_Ability>"},
+        {"Scripted_Garrison", "<Garrison_Upgrade_Ability Name=\"S\"><Activation_Style>Space_Automatic</Activation_Style>"
+            "<Additional_Garrison_Units>Probe_Receiver</Additional_Garrison_Units></Garrison_Upgrade_Ability>"
+            "</Abilities><Lua_Script>Probe_Script</Lua_Script><Abilities SubObjectList=\"Yes\">"},
         {"Ground_Enable", enable},
         {"Mixed_Enable_Space", enable + unknown("Space_Automatic")},
         {"Mixed_Enable_Event", enable + unknown("User_Input")},
@@ -185,13 +192,16 @@ static int mode_ineligible_upgrades() {
         const bool ground_only = name == "Ground_Defence" || name == "Ground_Unknown" || name == "Two_Ground" || name == "Ground_Enable";
         const bool defence = name == "Space_Defence" || name == "Mixed_Defence";
         const bool mixed_enable = name.starts_with("Mixed_Enable_");
-        const bool supported = defence || mixed_enable;
+        const bool garrison = name == "Space_Garrison";
+        const bool supported = defence || mixed_enable || garrison;
         const auto* offer = offers->find(sk::type_id(name));
         const auto* profile = rules.value().upgrade(sk::type_id(name));
         expect(offer && offer->available == supported, name + " mode-based admission");
         expect(offer && (ground_only ? offer->disabled_reason == "Only works in ground battles"
             : offer->disabled_reason != "Only works in ground battles"), name + " truthful mode tooltip");
         expect(profile && (defence ? profile->bonuses.size() == 1 : profile->bonuses.empty()), name + " only eligible defence bonuses survive");
+        if (garrison) expect(profile && profile->garrison.size() == 1 && profile->garrison[0].all_allies
+            && profile->garrison[0].units == std::vector<t::TypeId>(2, sk::type_id("Probe_Receiver")), name + " units with repeats");
         if (mixed_enable) {
             const auto* unit = tables.find(name);
             expect(offer && offer->disabled_reason.empty() && unit && unit->production.ability_enables.size() == 1

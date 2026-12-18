@@ -10,6 +10,8 @@
 #include <span>
 #include <cstddef>
 #include <atomic>
+#include <chrono>
+#include <deque>
 
 namespace eawr::presentation::godot_backend {
 
@@ -32,7 +34,8 @@ struct BinkMetadata {
     // size bound, then rate and flags; flag 0x4000 = 16-bit, 0x2000 = stereo).
     std::uint32_t audio_tracks{}, audio_max{}, audio_rate{}, audio_channels{}, audio_bits{};
 };
-// Structural admission only; compressed data must still be decoded in a child process.
+// Structural admission only: the compressed data can still be damaged. The player's Bink DLL decodes it in a child process,
+// the movie decoder library (HMV-03, HMV-04) on the movie's own thread.
 [[nodiscard]] bool admit_bink(std::span<const std::byte> bytes, std::uint64_t memory_budget,
                               BinkMetadata& metadata);
 
@@ -80,17 +83,30 @@ class BinkWorker final {
 public:
     using Factory = std::function<std::unique_ptr<BinkDecoder>(std::shared_ptr<std::atomic_bool>)>;
     using PrepareFrame = std::function<void(BinkFrame&)>;
+    // FES-16, the startup movies: the worker decodes on its own, without request(), until `frames` frames or `bytes` of
+    // pictures wait to be taken (at least one), and stops after the movie's last frame. `decoded` runs on the worker for
+    // each frame as it is decoded; `idle` runs on it after each frame and at least every `idle_period` while it waits.
+    // Neither may call back into the worker. The sound is fed from there, so a busy main thread cannot starve it.
+    struct ReadAhead {
+        std::size_t frames{1}, bytes{};
+        std::function<void(const BinkFrame&)> decoded;
+        std::function<void()> idle;
+        std::chrono::milliseconds idle_period{10};
+    };
     explicit BinkWorker(Factory factory, PrepareFrame prepare_frame = {});
+    BinkWorker(Factory factory, ReadAhead read_ahead);
     ~BinkWorker();
     BinkWorker(const BinkWorker&) = delete;
     BinkWorker& operator=(const BinkWorker&) = delete;
-    // Coalesces requests; at most one completed frame is retained.
+    // Coalesces requests; at most one completed frame is retained. Does nothing in read-ahead mode.
     void request();
+    // The oldest decoded frame, if any.
     [[nodiscard]] bool take(BinkFrame& frame);
     [[nodiscard]] bool failed() const;
 private:
     struct State;
     static void run(std::shared_ptr<State> state, Factory factory, PrepareFrame prepare_frame);
+    static void run_ahead(std::shared_ptr<State> state, Factory factory);
     std::shared_ptr<State> state_;
     std::thread thread_;
 };

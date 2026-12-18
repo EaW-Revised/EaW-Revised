@@ -20,6 +20,7 @@
 #include <godot_cpp/classes/control.hpp>
 #include <godot_cpp/classes/video_stream_player.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
+#include <godot_cpp/classes/texture_rect.hpp>
 #include <godot_cpp/variant/rect2.hpp>
 #include <godot_cpp/variant/string.hpp>
 #include <optional>
@@ -42,6 +43,29 @@ namespace eawr::presentation::godot_backend {
 // player has had a few frames; a stream Godot cannot decode never gets one.
 [[nodiscard]] core::Result<void> validate_hud_movie(const godot::VideoStreamPlayer& player,
     const data::ui::HudMovie& movie);
+
+// A Bink movie's picture in a rectangle of its own, silent, at the movie's own frame rate (the credits' movie). The node
+// belongs to `parent`; this object removes it and ends the decoding.
+class BinkPicture final {
+public:
+    enum class State { opening, playing, ended, failed };
+    BinkPicture(godot::Control& parent, const godot::Rect2& rect, std::vector<std::byte> source, BinkSourceFactory decoder_factory);
+    ~BinkPicture();
+    BinkPicture(const BinkPicture&) = delete;
+    BinkPicture& operator=(const BinkPicture&) = delete;
+    // Off: the movie ends once its last frame was shown for its full period.
+    void set_loop(bool loop) { loop_ = loop; }
+    [[nodiscard]] State service(double delta);
+    [[nodiscard]] godot::TextureRect* node() const;
+    [[nodiscard]] bool showing() const { return texture_.is_valid(); }
+private:
+    std::unique_ptr<BinkWorker> worker_;
+    godot::Ref<godot::ImageTexture> texture_;
+    std::int64_t node_id_{};
+    BinkFrame held_;
+    double since_frame_{}, period_{};
+    bool loop_{true}, has_held_{}, last_shown_{};
+};
 
 // SND-69/G12: reusable command-bar consumer. The caller supplies an authored
 // request, shell bone and speech-presence/pause facts, never a live session.

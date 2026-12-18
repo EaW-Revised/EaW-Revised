@@ -4,6 +4,7 @@
 #include "tactical_ai_world.hpp"
 #include "tactical_ai_internal.hpp"
 #include "story_plot_bindings.hpp"
+#include "eawr/script/script_text.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/platform/story_request.hpp"
 #include "galactic_ai_execution.hpp"
@@ -219,9 +220,11 @@ function Run()
     Record(GameRandom(function() end, 2))
     Record(GameRandom(nil))
     Record(GameRandom(Find_Player("REBEL"), 2))
-    local ok = pcall(function() GameRandom(1, 2, 3) end)
-    assert(not ok)
-    ok = pcall(function() GameRandom.Get_Float(1, 2, 3) end)
+    -- RGC-195a: the first two arguments decide and the rest are not looked at, a non-number included.
+    Record(GameRandom(1, 2, 3))
+    Record(GameRandom(3, 5, "not read"))
+    -- RGC-195a names GameRandom and Free_Random; Get_Float still refuses a third argument.
+    local ok = pcall(function() GameRandom.Get_Float(1, 2, 3) end)
     assert(not ok)
     -- Inferred host behavior: numeric bounds outside int32 convert to INT32_MIN.
     Record(GameRandom(2147483648))
@@ -280,6 +283,7 @@ end
             integer(-2147483648LL, -2147450882LL);
             integer(0, 5); floating(ai::real(0), ai::real(2));
             integer(0, 2); integer(0, 2); integer(0, 0); integer(0, 2);
+            integer(1, 2); integer(3, 5);
             integer(-2147483648LL, -2147450882LL);
             integer(-2147483648LL, -2147450882LL);
             expected.push_back(ai::real(-2147483648LL));
@@ -1795,7 +1799,7 @@ void mounted_ai_discovery() {
         const auto* real = std::get_if<Real>(&value.value()->data);
         return real ? std::optional<Real>(*real) : std::nullopt;
     };
-    const auto step_battle = [&](const foc::AiSetup& config, const std::map<std::string, std::string>& battle_modules) {
+    const auto step_battle = [&](const foc::AiSetup& config, const eawr::script::ScriptModules& battle_modules) {
         Stepped out;
         std::vector<std::string> reference_hashes, reference_rows;
         for (const auto workers : {1U, 2U, 4U, 8U}) {
@@ -2652,6 +2656,87 @@ end
             "SSU-05: created-upgrade object-turn pumps keep delivering their authored effects after restore");
         if (reference.empty()) reference = hashes;
         else expect(reference == hashes, "SSU-05: created attachment and save-load agree on 1/2/4/8 workers");
+    }
+}
+
+// SSU-08, PG-03, PG-06: a script that creates its force and asks Variable_Self.Force in the same service sees it (a mode
+// script that creates its station and then tests "am I defeated" must not read an empty side).
+void script_creation_force_contracts() {
+    namespace t = eawr::sim::tactical;
+    using Q = eawr::sim::math::Fixed;
+    using Real = eawr::script::numeric::LuaNumber;
+    const auto q = [](std::int64_t value) { return Q::from_integer(value).value(); };
+    constexpr t::TypeId ship_type = 60;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        t::TacticalSetup setup;
+        setup.players = {{1, 1, 1, t::player_flag_commandable}, {2, 2, 2, t::player_flag_commandable}};
+        setup.units = {{10, ship_type, 2}};
+        t::EconomyRules economy;
+        economy.players = {{1, {}, 0, true}, {2, {}, 0, true}};
+        economy.footprints.push_back(t::FootprintProfile{ship_type, std::nullopt, Q{}});
+        t::DurabilityTable durability;
+        t::DurabilityProfile health; health.type_id = ship_type; health.max_hull = q(100);
+        durability.profiles.push_back(health);
+        auto made = t::TacticalSession::create(setup, {}, durability, {}, std::nullopt, {}, {}, {}, economy);
+        expect(made.has_value(), "SSU-08: force session creates");
+        if (!made) { std::cerr << made.error().message << '\n'; return; }
+        World fixture;
+        auto& host = fixture.host;
+        host->world = &made.value();
+        host->snapshot = made.value().snapshot();
+        host->setup.local_player = 1;
+        host->players.clear();
+        for (const auto& player : host->setup.players) host->players.emplace(player.player, &player);
+        foc::AiType type; type.type_id = ship_type; type.name = "SHIPX"; type.unit_ai = true;
+        type.category_bits = 1; type.combat_power = ai::real(100);
+        auto silent = type; silent.type_id = ship_type + 1; silent.name = "SILENT"; silent.unit_ai = false;
+        host->setup.content.types = {type, silent};
+        host->types.clear(); host->types_by_name.clear();
+        for (const auto& row : host->setup.content.types) {
+            host->types.emplace(row.type_id, &row); host->types_by_name.emplace(row.name, &row);
+        }
+        host->view = foc::detail::build_view(made.value(), *host->snapshot);
+        const ai::ConverterFunction converters = [](std::string_view, std::string_view) -> std::optional<Real> { return std::nullopt; };
+        auto equations = ai::EquationSet::parse({{"force.xml", "<Root><Own>Variable_Self.ForceUnnormalized</Own>"
+            "<Gone>Variable_Self.Force == 0.0</Gone></Root>"}}, converters);
+        expect(equations.has_value(), "SSU-08: force equations parse"); if (!equations) return;
+        ai::AiData data; data.equations = std::move(equations).value();
+        ai::Engine engine(host, std::move(data), {});
+        host->engine = &engine;
+        auth::ModuleManifest modules;
+        expect(modules.add("FORCE.LUA", R"lua(
+function Check()
+    local me = Find_Player('local')
+    before = EvaluatePerception('Own', me)
+    gone_before = EvaluatePerception('Gone', me)
+    Spawn_Unit(Find_Object_Type('SHIPX'), {100, 0, 0}, me)
+    after = EvaluatePerception('Own', me)
+    gone_after = EvaluatePerception('Gone', me)
+end
+)lua").has_value(), "SSU-08: force script loads");
+        auto scripts = auth::ScriptScheduler::create({}, modules);
+        expect(scripts.has_value(), "SSU-08: scheduler starts"); if (!scripts) return;
+        std::vector<eawr::core::Diagnostic> errors;
+        foc::tactical_ai_detail::register_globals(scripts.value(), host, errors);
+        foc::tactical_ai_detail::register_methods(scripts.value(), host, errors);
+        foc::tactical_ai_detail::register_battle_object_bindings(scripts.value(), host, errors); // Spawn_Unit
+        expect(errors.empty() && scripts.value().create_instance(1, "FORCE.LUA").has_value(), "SSU-08: bindings register");
+        auth::ScriptEvent event;
+        event.key = {1, foc::producer_foc_engine, 1, 0};
+        event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Check";
+        expect(scripts.value().submit_event(event).has_value(), "SSU-08: event submits");
+        const auto report = scripts.value().service(executor);
+        expect(report && report.value().diagnostics.empty(), "SSU-08: the check services without a diagnostic");
+        if (report) for (const auto& row : report.value().diagnostics) std::cerr << row.code << ' ' << row.message << '\n';
+        for (const auto& [name, expected] : {std::pair{"before", 0}, std::pair{"gone_before", 1}, std::pair{"after", 100},
+                 std::pair{"gone_after", 0}}) {
+            const auto value = scripts.value().read_global(1, name);
+            const auto* number = value && value.value() ? std::get_if<Real>(&value.value()->data) : nullptr;
+            expect(number != nullptr && *number == ai::real(expected),
+                "SSU-08: the staged ship counts in its owner's total force in the same service");
+        }
+        host->engine = nullptr;
     }
 }
 
@@ -3563,6 +3648,7 @@ void mod_ai_calls() {
     script_creation_contracts();
     script_spawn_contracts();
     object_spawn_seat_contracts();
+    script_creation_force_contracts();
     script_creation_issuer_contracts();
     script_creation_poll_contracts(false);
     script_creation_poll_contracts(true);
@@ -3594,6 +3680,8 @@ void mod_ai_calls() {
     missing_cost.build_cost.reset();
     missing_cost.category_bits = 0; missing_cost.property_bits = 0;
     world.host->setup.content.types.push_back(missing_cost);
+    world.host->setup.content.types.front().affiliations = std::vector<std::string>{"OTHER", "EMPIRE"}; // WST-127
+    world.host->setup.content.types[1].affiliations = std::vector<std::string>{}; // SMALL lists no faction
     using CatalogNames = std::vector<std::pair<std::string, eawr::sim::tactical::TypeId>>;
     world.host->setup.content.catalog_types = std::make_shared<const CatalogNames>(CatalogNames{
         {"CATALOG_ONLY", 4}, {"EMPIRE_STAR_BASE_1", 777}});
@@ -3810,6 +3898,17 @@ void mod_ai_calls() {
         function DuplicateQuery() Find_All_Objects_Of_Type('CORVETTE', 'CORVETTE') end
         function MissingCost() Find_Object_Type('MISSING_COST').Get_Build_Cost() end
         function MissingTacticalCost() Find_Object_Type('MISSING_COST').Get_Tactical_Build_Cost() end
+        function Affiliation(object)
+            local kind = object.Get_Type()
+            type_valid = kind.Is_Valid()
+            listed = kind.Is_Affiliated_With(Find_Player('EMPIRE'))
+            unlisted = kind.Is_Affiliated_With(Find_Player('REBEL'))
+            empty_list = Find_Object_Type('SMALL').Is_Affiliated_With(Find_Player('EMPIRE'))
+            campaign_listed = kind.Is_Affiliated_With(Find_Player('OTHER'))
+        end
+        function AffiliationUnread() Find_Object_Type('MISSING_COST').Is_Affiliated_With(Find_Player('EMPIRE')) end
+        function AffiliationCatalogOnly() Find_Object_Type('CATALOG_ONLY').Is_Affiliated_With(Find_Player('EMPIRE')) end
+        function AffiliationNoPlayer() Find_Object_Type('SMALL').Is_Affiliated_With() end
     )LUA").has_value(), "EX-53/54/55: call fixture enters manifest");
     auto scripts = auth::ScriptScheduler::create({}, std::move(manifest));
     expect(scripts.has_value(), "EX-53/54/55: call scheduler starts"); if (!scripts) return;
@@ -3892,6 +3991,15 @@ void mod_ai_calls() {
     world.view->units.front().engines_online = false;
     world.view->units.front().can_move = true;
     invoke(1, "Query", {force(1), auth::Value{auth::Handle{foc::handle_game_object, 10}}});
+    world.host->setup.campaign_players = {{"OTHER", 7}};
+    invoke(1, "Affiliation", {auth::Value{auth::Handle{foc::handle_game_object, 10}}});
+    world.host->setup.campaign_players.clear();
+    for (const auto& [name, expected] : {std::pair{"listed", true}, std::pair{"unlisted", false}, std::pair{"empty_list", false}, std::pair{"type_valid", true},
+            std::pair{"campaign_listed", true}}) {
+        const auto value = scripts.value().read_global(1, name);
+        expect(value && value.value() && std::get<bool>(value.value()->data) == expected,
+            "WST-127: Type.Is_Affiliated_With is a list test of the player's faction");
+    }
     const auto threat = scripts.value().read_global(1, "threat");
     const auto online = scripts.value().read_global(1, "online");
     const auto own = scripts.value().read_global(1, "own_count");
@@ -3938,7 +4046,8 @@ void mod_ai_calls() {
             "RGC-112: sentinel-first replacement and metadata-free owner queries retain live ID matches");
     }
     for (const char* query : {"InvalidQuery", "EmptyQuery", "DuplicateQuery", "MissingCost", "MissingTacticalCost",
-            "AllOnlyQuery", "PropertyOnlyQuery", "LateCategoryAllQuery", "LatePropertyAllQuery"}) {
+            "AllOnlyQuery", "PropertyOnlyQuery", "LateCategoryAllQuery", "LatePropertyAllQuery",
+            "AffiliationUnread", "AffiliationCatalogOnly", "AffiliationNoPlayer"}) {
         expect(scripts.value().create_instance(invalid_instance, "CALLS.LUA").has_value(),
             "RGC-112: each failing query has an independent instance");
         auth::ScriptEvent event;
@@ -5682,12 +5791,11 @@ void installed_galactic_freestore() {
     auto libraries = filesystem.value().enumerate("data/scripts/library", ".lua");
     expect(libraries.has_value(), "WGA-34: installed libraries enumerate");
     if (!libraries) return;
-    std::map<std::string, std::string> stock;
+    eawr::script::ScriptModules stock;
     const auto load = [&](const std::string& path) {
-        const auto bytes = filesystem.value().open(path);
-        expect(bytes.has_value(), "WGA-34: installed Lua opens: " + path);
-        if (bytes) stock.emplace(std::filesystem::path(path).filename().string(),
-            std::string(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size()));
+        auto script = eawr::script::read_script(filesystem.value(), path);
+        expect(script.has_value(), "WGA-34: installed Lua opens: " + path);
+        if (script) stock.emplace(std::filesystem::path(path).filename().string(), std::move(script).value());
     };
     for (const auto& library : libraries.value()) load(library.canonical_path);
     load("data/scripts/freestore/galacticfreestore.lua");
@@ -5720,7 +5828,7 @@ void installed_galactic_freestore() {
         auto& player = ai::EngineContractAccess::collect_fixture(engine);
         ai::EngineContractAccess::build_targets(engine, player);
         auth::ModuleManifest modules;
-        for (const auto& [path, bytes] : stock) expect(modules.add(path, bytes).has_value(), "WGA-34: installed module registers");
+        for (const auto& [path, script] : stock) expect(modules.add(path, script).has_value(), "WGA-34: installed module registers");
         expect(modules.add("REDISTRIBUTE.LUA", "require('galacticfreestore')\n"
             "function Check(player, store, ship, transport)\n"
             " PlayerObject = player\n FreeStore = store\n"

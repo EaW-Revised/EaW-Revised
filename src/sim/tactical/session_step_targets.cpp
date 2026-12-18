@@ -436,6 +436,9 @@ core::Result<void> session_detail::Tick::prepare_weapon_targets(std::vector<Live
                 const auto& team = minds.read(squadron->second);
                 unit.approaching_ordered_hardpoint = team.approach && team.target == unit.combat->attack_target
                     && team.target_hardpoint == unit.combat->attack_hardpoint;
+                unit.squadron_formation = team.formation.has_value();
+                if (team.formation && team.formation->attack_target == unit.combat->attack_target)
+                    unit.formation_hardpoint = team.formation->attack_hardpoint;
                 const auto notification = acquired.find(squadron->second);
                 const auto self = crafts.find(unit.id);
                 if (notification != acquired.end() && self != crafts.end() && self->second.chase_until <= tick + 1) {

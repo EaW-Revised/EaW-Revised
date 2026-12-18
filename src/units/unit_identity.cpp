@@ -965,6 +965,13 @@ void encode_special_ability_extensions(Encoder& out, const UnitTables& tables) {
                 out.text(profile.corrupt_target_particle); out.text(profile.corrupt_owner_particle);
                 out.text(profile.corrupt_activate_sfx);
             }
+            if (profile.kind == sim::tactical::SpecialAbilityKind::absorb_blaster) {
+                out.text("absorb-blaster-v1");
+                out.fixed(profile.absorb_chance);
+                out.fixed(profile.absorb_percentage);
+                out.fixed(profile.absorb_amount);
+                out.text(profile.absorb_activate_sfx);
+            }
             if (profile.kind == sim::tactical::SpecialAbilityKind::redirect_blaster) {
                 out.text("redirect-blaster-v1");
                 out.fixed(profile.redirect_chance);
@@ -1047,6 +1054,19 @@ void encode_production_campaign_extensions(Encoder& out, const UnitTables& table
                 out.texts(enable.types);
                 out.texts(enable.categories);
                 out.flag(enable.all_allies);
+            });
+        });
+    }
+    // WSL-38: bound only for closures with a garrison upgrade.
+    if (std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) {
+            return !unit.production.garrison_upgrades.empty();
+        })) {
+        out.text("garrison-upgrades-v1");
+        out.each(tables.units, [&](const UnitType& unit) {
+            out.text(unit.id);
+            out.each(unit.production.garrison_upgrades, [&](const auto& garrison) {
+                out.texts(garrison.units);
+                out.flag(garrison.all_allies);
             });
         });
     }

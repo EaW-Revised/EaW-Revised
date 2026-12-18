@@ -61,7 +61,7 @@ public:
     // under Data/Scripts/Evaluators/; the catalogue is their upper-case stems, sorted, so an
     // evaluator's instance ID depends on the corpus only, never on the order of use.
     [[nodiscard]] static core::Result<std::shared_ptr<ScriptEvaluators>> create(
-        const std::shared_ptr<detail::Host>& host, const std::map<std::string, std::string>& modules);
+        const std::shared_ptr<detail::Host>& host, const ScriptModules& modules);
     ~ScriptEvaluators();
 
     [[nodiscard]] bool known(std::string_view upper_name) const;

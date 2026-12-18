@@ -129,6 +129,7 @@ public:
     core::Result<void> story_movie_done();                             // WST-39/73: STORY_MOVIE_DONE
     bool pending_story_movie_end{}; // set and cleared within one story drain; never saved
     bool force_click_request(galactic::story::Triggered& record);
+    bool input_gate_request(galactic::story::Triggered& record);
     bool story_pause_request(galactic::story::Triggered& record, bool replaying); // #7826
     bool story_victory_request(galactic::story::Triggered& record, bool replaying); // WST-45
     galactic::story::RewardResult apply_victory_reward(const galactic::story::Reward& reward, const sim::PartitionExecutor& workers);
@@ -162,6 +163,8 @@ public:
     // #9324: whether the campaign runs a scoring script, and the engine's call of its Reset_Tactical_Stats by name when an auto-resolve begins.
     bool has_scoring_script() const noexcept;
     core::Result<void> call_scoring_reset();
+    [[nodiscard]] core::Result<void> call_scoring_neutralized(galactic::TypeId victim, galactic::PlayerId neutralizer,
+        galactic::TypeId neutralizer_type);
     core::Result<void> tech_assigned(galactic::PlayerId player, std::int64_t level);
     core::Result<void> service_story();
     static std::string with_story(const std::string& base, const std::string& story);

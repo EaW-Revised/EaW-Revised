@@ -68,37 +68,72 @@ struct Context {
 
 struct Resolution {
     std::optional<fs::path> root;
+    std::optional<fs::path> base;   // a split install's GameData folder
     int exit_code = kExitOk;
     bool remember = false;
 };
 
+// --steam-patches <folder>: the Steam installation whose patch another edition may use (GE-11), remembered.
+bool remember_steam_folder(const Context& context) {
+    const Options& options = context.options;
+    if (!options.steam_patches) return true;
+    const Validation validation = validate_install(*options.steam_patches);
+    if (!validation.ok || validation.edition != mods::GameEdition::steam || !has_steam_patch(validation.root)) {
+        context.fail("The folder " + path_to_utf8(*options.steam_patches) + " holds no Steam version of Forces of Corruption with its "
+                     "patch files. Choose another with --steam-patches <folder>.");
+        return false;
+    }
+    LauncherState state = load_state(options.user_data);
+    if (state.steam_patches == validation.root) return true;
+    state.steam_patches = validation.root;
+    std::string save_error;
+    if (!save_state(options.user_data, state, save_error)) context.log.line("could not remember the Steam folder: " + save_error);
+    return true;
+}
+
+// The game files one start uses (GE-10): the profile's choice, or --game-data without a profile. Returns the reason a
+// choice cannot be used; the game then does not start, because other files would change saves and network games unnoticed.
+std::string choose_game_data(const Context& context, const RegistryReader& registry, const std::string& choice, LaunchInputs& inputs) {
+    inputs.shared_files = choice == mods::game_data::shared;
+    inputs.steam_patches.reset();
+    if (choice != mods::game_data::steam_patch || has_steam_patch(inputs.game_root)) return {};
+    inputs.steam_patches = find_steam_patch(load_state(context.options.user_data).steam_patches, registry);
+    if (inputs.steam_patches) return {};
+    return "This start uses the patch of the Steam version, and EAWR found no Steam version of Forces of Corruption on this computer. "
+           "Choose \"As installed\" under Game files, or give its folder once with --steam-patches <folder>.";
+}
+
 Resolution resolve_game_root(const Context& context, const RegistryReader& registry) {
     const Options& options = context.options;
     Resolution resolution;
+    const LauncherState state = load_state(options.user_data);
+    std::vector<fs::path> bases = find_base_candidates(registry);
+    if (state.base_root) bases.insert(bases.begin(), *state.base_root);
 
     if (options.game_root) {
-        const Validation validation = validate_install(*options.game_root);
+        const Validation validation = validate_install(*options.game_root, true, bases);
         if (!validation.ok) {
             resolution.exit_code = context.fail(validation.error);
             return resolution;
         }
         resolution.root = validation.root;   // a one-off override: never replaces the player's saved choice
+        resolution.base = validation.base;
         return resolution;
     }
 
     std::vector<Install> installs;
-    const LauncherState state = load_state(options.user_data);
     bool saved_valid = false;
     if (state.game_root) {
-        const Validation validation = validate_install(*state.game_root);
+        const Validation validation = validate_install(*state.game_root, true, bases);
         if (validation.ok) {
             saved_valid = true;
             if (!options.choose_game) {
                 context.log.line("using the saved game folder " + path_to_utf8(validation.root));
                 resolution.root = validation.root;
+                resolution.base = validation.base;
                 return resolution;
             }
-            add_unique(installs, {validation.root, "saved choice"});
+            add_unique(installs, {validation.root, "saved choice", validation.base});
         } else {
             context.log.line("the saved game folder is no longer valid: " + validation.error);
         }
@@ -110,12 +145,13 @@ Resolution resolve_game_root(const Context& context, const RegistryReader& regis
     std::string heading;
     if (installs.size() == 1 && !options.choose_game) {
         resolution.root = installs.front().root;
+        resolution.base = installs.front().base;
         resolution.remember = true;
         return resolution;
     }
     if (installs.empty()) {
-        heading = "EAWR could not find Star Wars: Empire at War \xE2\x80\x93 Forces of Corruption on this PC. Browse to the folder that "
-                  "contains GameData and corruption.";
+        heading = "EAWR could not find Star Wars: Empire at War \xE2\x80\x93 Forces of Corruption on this computer. Browse to the folder that "
+                  "contains GameData and corruption (Steam) or GameData and EAWX (GOG), or to the disc version's Forces of Corruption folder.";
     } else if (installs.size() == 1) {
         heading = "Which Forces of Corruption folder should EAWR use?";
     } else {
@@ -132,11 +168,12 @@ Resolution resolve_game_root(const Context& context, const RegistryReader& regis
         if (pick.kind == Ui::Pick::Kind::install) {
             if (pick.index >= installs.size()) continue;
             resolution.root = installs[pick.index].root;
+            resolution.base = installs[pick.index].base;
             resolution.remember = true;
             return resolution;
         }
         const std::optional<fs::path> browsed = context.ui.browse_for_folder(
-            "Select your Forces of Corruption folder (the one containing GameData and corruption)");
+            "Select the folder where Forces of Corruption is installed");
         if (!browsed) {
             if (installs.empty()) {
                 context.log.line("cancelled while browsing for the game folder");
@@ -145,9 +182,18 @@ Resolution resolve_game_root(const Context& context, const RegistryReader& regis
             }
             continue;
         }
-        const Validation validation = validate_install(*browsed);
+        Validation validation = validate_install(*browsed, true, bases);
+        if (validation.base_missing) {
+            // The disc installs the two games into folders of the player's choice.
+            context.log.line(validation.error);
+            const std::optional<fs::path> base = context.ui.browse_for_folder(
+                "Now select your Star Wars: Empire at War folder, the base game (the one containing GameData)");
+            if (!base) continue;
+            validation = validate_install(*browsed, true, {}, *base);
+        }
         if (validation.ok) {
             resolution.root = validation.root;
+            resolution.base = validation.base;
             resolution.remember = true;
             return resolution;
         }
@@ -345,6 +391,14 @@ Options parse_command_line(const std::vector<std::wstring>& args) {
         }
         if (argument == L"--game-root") {
             if (const std::wstring* text = value("--game-root")) options.game_root = path_from_argument(*text);
+        } else if (argument == L"--steam-patches") {
+            if (const std::wstring* text = value("--steam-patches")) options.steam_patches = path_from_argument(*text);
+        } else if (argument == L"--game-data") {
+            if (const std::wstring* text = value("--game-data")) {
+                options.game_data = path_to_utf8(path_from_argument(*text));
+                if (options.game_data.empty() || !mods::game_data::known(options.game_data))
+                    options.error = "--game-data needs installed, shared or steam-patch.";
+            }
         } else if (argument == L"--godot") {
             if (const std::wstring* text = value("--godot")) options.godot = path_from_argument(*text);
         } else if (argument == L"--project") {
@@ -732,12 +786,25 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
     if (!resolution.root) return resolution.exit_code;
     const fs::path game_root = *resolution.root;
     log.line("game folder " + path_to_utf8(game_root));
+    if (resolution.base) log.line("base game folder " + path_to_utf8(*resolution.base));
+    // Arguments nobody here reads (launch options Steam passed on) go to the viewer, which skips what it does not
+    // know. One line says which they were.
+    std::string unknown;
+    for (std::size_t i = 0; i < options.extra.size(); ++i) {
+        const std::wstring& argument = options.extra[i];
+        const bool value = i > 0 && options.extra[i - 1].starts_with(L"--eawr-") && !argument.starts_with(L"-");
+        if (!value && !argument.starts_with(L"--eawr-")) unknown += " " + path_to_utf8(path_from_argument(argument));
+    }
+    if (!unknown.empty()) log.line("arguments EAWR does not know, ignored:" + unknown);
     if (resolution.remember) {
         LauncherState state = load_state(options.user_data);
         state.game_root = game_root;
+        state.base_root = resolution.base;
         std::string save_error;
         if (!save_state(options.user_data, state, save_error)) log.line("could not remember the game folder: " + save_error);
     }
+
+    if (!remember_steam_folder(context)) return kExitError;
 
     if (options.godot && !is_file(*options.godot)) {
         return context.fail("The Godot runtime " + path_to_utf8(*options.godot) + " does not exist.");
@@ -768,6 +835,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
     LaunchInputs inputs;
     inputs.project = project;
     inputs.game_root = game_root;
+    inputs.base_root = resolution.base;
     inputs.allow_unknown_build = options.allow_unknown_build;
     inputs.no_fog = options.no_fog;
     inputs.engine_unverified = engine_unverified;
@@ -834,6 +902,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
     runner.configure_watchdog(watchdog_dir, !options.no_dialogs);
     runner.watch_requests(state_dir);
     std::string launch_profile;   // the profile of the launch being started, for launch-pending.json
+    std::string game_data_problem = choose_game_data(context, registry, options.game_data, inputs);
     const auto select_profile_id = [&](const std::string* id) -> bool {
         if (!id || !portable_profile_id(*id)) return false;
         const fs::path profile = options.user_data / "mods" / "profiles" / path_from_utf8(*id + ".json");
@@ -860,6 +929,9 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
         // launch.render_driver: only the exact string "d3d12" asks for Direct3D 12; anything else is the project default.
         const auto* driver = launch->string_member("render_driver");
         inputs.direct3d12 = driver && *driver == "d3d12";
+        const auto* data = launch->string_member("game_data");
+        if (data && !mods::game_data::known(*data)) return false;
+        game_data_problem = choose_game_data(context, registry, data ? *data : options.game_data, inputs);
         LauncherState state = load_state(options.user_data);
         state.last_profile = *id;
         std::string save_error;
@@ -921,6 +993,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
                 log.line("render thread: project default");
             }
         }
+        if (!manager && !game_data_problem.empty()) return context.fail(game_data_problem);
         if (!manager) refresh_depth_prepass();
         std::vector<std::wstring> args = manager
             ? mods_arguments(options.launcher_dir, godot, project, game_root, next_action) : godot_arguments(inputs);
@@ -958,6 +1031,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
                 return;
             }
             if (!select_profile(*request)) { result("failed", 0); return; }
+            if (!game_data_problem.empty()) { context.fail(game_data_problem); result("failed", 0); return; }
             fs::remove(inputs.report, io_error);
             bool published = false;
             PendingMark pending(launch_pending, id, self.pid);

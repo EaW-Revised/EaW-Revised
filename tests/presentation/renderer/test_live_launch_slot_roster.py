@@ -184,7 +184,7 @@ struct GodotRenderer {
     struct Budget { std::uint64_t device_bytes{}, other_bytes{}, resident_bytes{}; bool constrained{}; std::string source{"unprobed"}; };
     struct Memory { Budget budget; std::uint64_t device_total{}; };
     enum class ProxyOutcome { reserved, refused_budget, allocation_failed, invalid_recipe };
-    struct ProxyResult { ProxyOutcome outcome{ProxyOutcome::reserved}; std::size_t bytes{}; };
+    struct ProxyResult { ProxyOutcome outcome{ProxyOutcome::reserved}; std::size_t bytes{}, first_slot{}; };
     static Memory sampled;
     static Memory gpu_memory() { return sampled; }
     bool play{}; bool play_uploads() const noexcept { return play; } void set_play_uploads(bool on) noexcept { play = on; }
@@ -219,7 +219,7 @@ std::string tag_text(int, const char*) { return {}; }
 
 struct SpacePopulation { struct Options { struct PlacedShip {
     std::string object_id; std::array<float, 3> position{}; float yaw_degrees = 0; sim::EntityId live_entity = 0;
-    bool death_clone = false, land_motion = false;
+    bool death_clone = false, land_motion = false, projectile_slot = false;
     bool launch_slot = false, ability_proxy_owner = false, construction = false, placement_preview = false;
     std::string clip, alternate_clip; bool defend_shell = false, stealth_shell = false;
     std::optional<std::array<std::uint8_t, 3>> team_colour;
@@ -234,8 +234,9 @@ struct SpacePopulation { struct Options { struct PlacedShip {
             return {proxy_failure, 0};
         }
         if (recipe >= composed.size()) return {GodotRenderer::ProxyOutcome::invalid_recipe, 0};
+        const auto first = composed.size();
         composed.insert(composed.end(), ships.begin(), ships.end());
-        return {GodotRenderer::ProxyOutcome::reserved, 16 * ships.size()};
+        return {GodotRenderer::ProxyOutcome::reserved, 16 * ships.size(), first};
     }
     std::vector<Options::PlacedShip> composed;
     std::span<const Options::PlacedShip> placed_units() const { return composed; }
@@ -356,6 +357,7 @@ struct LiveSessionView {
     void add_launch_slot(const vfs::Vfs&, const data::Catalog&, const std::string&, const skirmish::StartUnit&,
         const std::optional<skirmish::LobbyColour>&, tactical::TypeId = 0, bool = false, std::string_view = "launch");
     void note_spawned(tactical::TypeId) const {}
+    void bind_debris(sim::EntityId, std::size_t) {}
     void note_slotless(sim::EntityId, tactical::TypeId, tactical::PlayerId) {}
     void note_growth_failed(const std::string&, sim::EntityId) {}
     void note_preload_fallback(tactical::PlayerId, const std::string&, std::string_view);
@@ -378,6 +380,8 @@ struct LiveSessionView {
     std::optional<std::size_t> composed_recipe_slot(tactical::PlayerId, const std::string&) const;
     bool model_pending(tactical::PlayerId, tactical::TypeId) const;
     bool append_recipe_copy(BattleScene&, GodotRenderer&, std::size_t);
+    void adopt_composed_slots(std::span<const BattleScene::PlacedUnit>);
+    bool takes_projectile_slot(std::size_t) const;
     std::set<tactical::TypeId> launch_slot_types_;
     std::set<tactical::TypeId> land_structure_types_;
     std::set<tactical::TypeId> land_member_types_;
@@ -1191,6 +1195,8 @@ class LiveLaunchSlotRoster(unittest.TestCase):
             'std::optional<std::size_t> LiveSessionView::composed_recipe_slot(',
             'bool LiveSessionView::model_pending(',
             'bool LiveSessionView::append_recipe_copy(',
+            'void LiveSessionView::adopt_composed_slots(',
+            'bool LiveSessionView::takes_projectile_slot(',
             'void LiveSessionView::insert_urgent_job(',
             'bool LiveSessionView::hurry_hangar_job(',
             'void LiveSessionView::plan_console_warm('))

@@ -46,6 +46,10 @@ public:
     virtual ~MessageTransport() = default;
     virtual core::Result<void> send(PeerIndex to, std::span<const std::uint8_t> frame) = 0;
     virtual std::optional<Received> poll() = 0;
+    // For a helper thread while the I/O owner is blocked outside this transport and has handed it over (a long simulation
+    // step, #10791): send `frame` and move queued I/O now, delivering nothing. A transport whose send already transmits
+    // needs no override.
+    virtual core::Result<void> send_busy(PeerIndex to, std::span<const std::uint8_t> frame) { return send(to, frame); }
     virtual LinkState link(PeerIndex peer) const = 0;
     virtual PeerIndex self() const = 0;
     virtual std::uint32_t peer_count() const = 0;

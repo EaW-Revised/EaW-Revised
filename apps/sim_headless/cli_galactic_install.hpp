@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <filesystem>
 #include <string>
 
@@ -19,6 +20,7 @@ struct InstalledCampaignRequest {
     std::uint64_t ticks{};
     std::uint64_t live_ticks{}; // run the viewer's live session with the native AI for this many ticks (0 = off)
     std::uint64_t live_galactic_frames{}; // with live: stop once the galactic clock reaches this frame, live_ticks being the cap (0 = run live_ticks)
+    std::uint64_t live_battle_limit{}; // with live: session ticks one child battle may run before the run fails (0 = any)
     bool live_ai{}; // install the native AI for the live run
     bool lobby_prepare{}; // measure the production two-seat lobby preparation, without starting gameplay
     std::string perception_trace; // --live-perception: root equation whose failed leaves are printed
@@ -31,6 +33,8 @@ struct InstalledCampaignRequest {
     std::string report_path;
     std::string save_loop_directory; // Save and verify every save_every-th tick (default fifth) from save_from on, in this directory.
     std::uint64_t save_every{5}, save_from{5};
+    // With live: answer the human seat's open hero menu by taking its n-th buyable row (0 = the first).
+    std::optional<std::size_t> hero_choice{};
 };
 
 [[nodiscard]] int run_installed_campaign(const InstalledCampaignRequest& request);

@@ -1,5 +1,6 @@
 #include "scheduler_internal.hpp"
 
+#include "eawr/script/program_identity.hpp"
 #include "eawr/core/gc_ai_stats.hpp"
 #include "eawr/core/gc_profile.hpp"
 #include "eawr/core/sha256.hpp"
@@ -29,6 +30,11 @@ using namespace ::eawr::script::sflua;
 ::std::string error_text(lua_State* state) {
     const char* message = lua_tostring(state, -1);
     return message != nullptr ? ::std::string(message, lua_strlen(state, -1)) : ::std::string("(error object is not a string)");
+}
+
+// The same with the script's line, for diagnostics only: the message a script sees has no line (CS-05).
+::std::string logged_error(const Instance& instance, lua_State* state) {
+    return instance.sandbox->located_error(state, error_text(state));
 }
 
 ::std::string_view fault_code(sf::SandboxFault fault) noexcept {
@@ -94,7 +100,7 @@ void dispatch(Instance& instance, const ScriptEvent& event) {
         const int status = lua_pcall(state, static_cast<int>(event.arguments.size()), 0, 0);
         if (record_fault(instance)) return;
         if (status != 0) {
-            const ::std::string text = error_text(state);
+            const ::std::string text = logged_error(instance, state);
             add_lua_error(instance, error_code(text), "dispatch " + event.name + ": " + text);
             lua_settop(state, 0);
             if (!instance.shared->config.preserve_output_on_lua_error) instance.rollback(mark);
@@ -140,7 +146,7 @@ void call_global(Instance& instance, const ScriptEvent& event) {
     const int status = lua_pcall(state, static_cast<int>(event.arguments.size()), 0, 0);
     if (record_fault(instance)) return;
     if (status != 0) {
-        const ::std::string text = error_text(state);
+        const ::std::string text = logged_error(instance, state);
         add_lua_error(instance, error_code(text), "call " + event.name + ": " + text);
         if (!instance.shared->config.preserve_output_on_lua_error) instance.rollback(mark);
     }
@@ -156,7 +162,7 @@ void start_thread(Instance& instance, const ScriptEvent& event) {
     lua_pushlstring(state, event.name.data(), event.name.size());
     const int status = lua_pcall(state, 1, 0, 0);
     if (record_fault(instance)) return;
-    if (status != 0) add_lua_error(instance, codes::script_error, "start thread " + event.name + ": " + error_text(state));
+    if (status != 0) add_lua_error(instance, codes::script_error, "start thread " + event.name + ": " + logged_error(instance, state));
     lua_settop(state, 0);
 }
 
@@ -182,14 +188,16 @@ void assign_global(Instance& instance, const ScriptEvent& event) {
 // the thread): the fault test, the error report and rollback, the L-23 liveness rule, the slot's end. False when the pump
 // stops there (a fault, or the exit flag). Shared by the pump and by the serial round (#9731), which finishes a resume the
 // same way; the serial round also passes a failed call here, as a status != 0 with its message pushed on the thread.
-bool after_resume(Instance& instance, const ::std::size_t index, lua_State* thread, const int status, const Mark& mark) {
+// `pushed_site` is set for a failure the host pushed itself, which Lua never raised: the line for its diagnostic.
+bool after_resume(Instance& instance, const ::std::size_t index, lua_State* thread, const int status, const Mark& mark,
+    const ::std::string* pushed_site = nullptr) {
     if (record_fault(instance)) {
         instance.current_thread = -1;
         return false;
     }
     bool live = false;
     if (status != 0) {
-        const ::std::string text = error_text(thread);
+        const ::std::string text = pushed_site != nullptr ? error_text(thread) + *pushed_site : logged_error(instance, thread);
         add_lua_error(instance, error_code(text), "thread " + ::std::to_string(index) + ": " + text);
         if (!instance.shared->config.preserve_output_on_lua_error) instance.rollback(mark);
     } else {
@@ -323,13 +331,16 @@ void continue_service(Instance& instance, const bool host_paced) {
     lua_State* thread = instance.slots[call.slot].thread;
     const SerialCompletion done = complete_serial_call(instance, call, thread);
     int status = 0;
+    const ::std::string* pushed_site = nullptr;
+    const ::std::string none;
     if (done.status == SerialStatus::values) {
         status = lua_resume(thread, done.pushed);
     } else if (done.status == SerialStatus::thread_error) {
         lua_pushlstring(thread, done.text.data(), done.text.size());
         status = LUA_ERRRUN;
+        pushed_site = call.call_site.empty() ? &call.host_site : &none; // one note: the pushed text may have its own
     } // instance_fault: after_resume sees the recorded fault first, exactly as after the ordinary raised resume
-    const bool goes_on = after_resume(instance, call.slot, thread, status, call.resume_mark);
+    const bool goes_on = after_resume(instance, call.slot, thread, status, call.resume_mark, pushed_site);
     ServicePosition at;
     at.event = call.event;
     at.automatic = call.automatic;
@@ -604,7 +615,7 @@ void Instance::rollback(const Mark& mark) {
     return out;
 }
 
-core::Result<void> ModuleManifest::add(::std::string_view logical_path, ::std::string bytes) {
+core::Result<void> ModuleManifest::add(::std::string_view logical_path, ScriptText script) {
     auto path = normalise(logical_path);
     if (!path) {
         return core::Result<void>::failure(
@@ -613,11 +624,11 @@ core::Result<void> ModuleManifest::add(::std::string_view logical_path, ::std::s
     if (modules_.contains(*path)) {
         return core::Result<void>::failure(detail::make_error(codes::module_rejected, "duplicate module: " + *path));
     }
-    modules_.emplace(::std::move(*path), ::std::move(bytes));
+    modules_.emplace(::std::move(*path), ::std::move(script));
     return core::Result<void>::success();
 }
 
-const ::std::string* ModuleManifest::find(::std::string_view logical_path) const {
+const ScriptText* ModuleManifest::find(::std::string_view logical_path) const {
     const auto path = normalise(logical_path);
     if (!path) return nullptr;
     const auto found = modules_.find(*path);
@@ -626,9 +637,9 @@ const ::std::string* ModuleManifest::find(::std::string_view logical_path) const
 
 ::std::string ModuleManifest::digest() const {
     ::std::string listing(sandbox_policy_identity);
-    for (const auto& [path, bytes] : modules_) {
+    for (const auto& [path, script] : modules_) {
         detail::append_bytes(listing, path.data(), path.size());
-        const auto hash = core::sha256(::std::span(reinterpret_cast<const ::std::uint8_t*>(bytes.data()), bytes.size()));
+        const auto hash = program_digest(script);
         listing.append(reinterpret_cast<const char*>(hash.data()), hash.size());
     }
     return core::sha256_hex(::std::span(reinterpret_cast<const ::std::uint8_t*>(listing.data()), listing.size()));
@@ -638,11 +649,14 @@ bool ModuleManifest::names_symbol(::std::string_view symbol) const {
     const auto word = [](const char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
     };
-    for (const auto& [path, bytes] : modules_)
-        for (auto at = bytes.find(symbol); at != ::std::string::npos; at = bytes.find(symbol, at + 1)) {
+    for (const auto& [path, script] : modules_) {
+        const SearchableScript searchable(script);
+        const ::std::string_view text = searchable.text();
+        for (auto at = text.find(symbol); at != ::std::string_view::npos; at = text.find(symbol, at + 1)) {
             const auto end = at + symbol.size();
-            if ((at == 0 || !word(bytes[at - 1])) && (end >= bytes.size() || !word(bytes[end]))) return true;
+            if ((at == 0 || !word(text[at - 1])) && (end >= text.size() || !word(text[end]))) return true;
         }
+    }
     return false;
 }
 
@@ -843,8 +857,8 @@ core::Result<void> ScriptScheduler::create_instance(const ::std::uint64_t id, ::
     }
     if (impl_->immediate_host && impl_->instances.size() >= impl_->immediate_instance_limit)
         return core::Result<void>::failure(detail::make_error(codes::invalid_request, "ordered native instance bound exceeded"));
-    const ::std::string* bytes = impl_->shared->manifest.find(root_module);
-    if (bytes == nullptr) {
+    const ScriptText* script = impl_->shared->manifest.find(root_module);
+    if (script == nullptr) {
         return core::Result<void>::failure(
             detail::make_error(codes::module_rejected, "root module is not in the session manifest: " + ::std::string(root_module)));
     }
@@ -877,22 +891,22 @@ core::Result<void> ScriptScheduler::create_instance(const ::std::uint64_t id, ::
         instance->sandbox->seal();
         instance->sandbox->set_budget(impl_->shared->config.quotas.instructions_per_service);
         for (const ::std::string& prelude : impl_->shared->preludes) {
-            const ::std::string* source = impl_->shared->manifest.find(prelude);
-            if (instance->sandbox->load_source(*source, "@" + prelude) != 0) {
+            const ScriptText* source = impl_->shared->manifest.find(prelude);
+            if (instance->sandbox->load_script(*source, "@" + prelude) != 0) {
                 return core::Result<void>::failure(detail::make_error(codes::module_rejected, detail::error_text(state)));
             }
             const int ran = lua_pcall(state, 0, 0, 0);
             if (instance->sandbox->fault() != detail::sf::SandboxFault::none) {
                 return core::Result<void>::failure(detail::make_error(
-                    detail::fault_code(instance->sandbox->fault()), "prelude faulted: " + detail::error_text(state)));
+                    detail::fault_code(instance->sandbox->fault()), "prelude faulted: " + detail::logged_error(*instance, state)));
             }
-            if (ran != 0) return core::Result<void>::failure(detail::make_error(codes::script_error, detail::error_text(state)));
+            if (ran != 0) return core::Result<void>::failure(detail::make_error(codes::script_error, detail::logged_error(*instance, state)));
             lua_settop(state, 0);
         }
         const ::std::string chunk_name = "@" + *ModuleManifest::normalise(root_module);
-        const int loaded = instance->sandbox->load_source(*bytes, chunk_name);
+        const int loaded = instance->sandbox->load_script(*script, chunk_name);
         if (loaded != 0) {
-            if (initial_syntax_error && loaded == LUA_ERRSYNTAX && (bytes->empty() || bytes->front() != '\x1b'))
+            if (initial_syntax_error && loaded == LUA_ERRSYNTAX && !script->compiled())
                 *initial_syntax_error = true;
             return core::Result<void>::failure(detail::make_error(codes::module_rejected, detail::error_text(state)));
         }
@@ -901,13 +915,14 @@ core::Result<void> ScriptScheduler::create_instance(const ::std::uint64_t id, ::
         instance->tracking_initial_syntax = false;
         if (instance->sandbox->fault() != detail::sf::SandboxFault::none) {
             return core::Result<void>::failure(detail::make_error(
-                detail::fault_code(instance->sandbox->fault()), "instance chunk faulted: " + detail::error_text(state)));
+                detail::fault_code(instance->sandbox->fault()), "instance chunk faulted: " + detail::logged_error(*instance, state)));
         }
         if (status != 0) {
             const auto message = detail::error_text(state);
             if (initial_syntax_error && !instance->initial_syntax_message.empty() && message == instance->initial_syntax_message)
                 *initial_syntax_error = true;
-            return core::Result<void>::failure(detail::make_error(codes::script_error, message));
+            return core::Result<void>::failure(
+                detail::make_error(codes::script_error, instance->sandbox->located_error(state, message)));
         }
         lua_settop(state, 0);
         instance->sandbox->settle_memory();
@@ -1516,7 +1531,21 @@ core::Result<ServiceReport> ScriptScheduler::service(
     for (auto iterator = impl_->pending.begin(); iterator != impl_->pending.end();) {
         iterator = impl_->instances.contains(iterator->second.target) ? ::std::next(iterator) : impl_->pending.erase(iterator);
     }
-    if (!options.early_instance) impl_->completed_tick = tick;
+    // A publication may submit an event while its own tick is still being serviced. A save taken at this barrier holds no
+    // event due by it, so such an event moves to the next tick; the keys keep their order among themselves.
+    if (!options.early_instance) {
+        ::std::vector<EventKey> late;
+        for (const auto& [key, event] : impl_->pending) {
+            if (key.tick > tick) break;
+            if (key.producer != producer_script_timer && !is_deferred(event.target)) late.push_back(key);
+        }
+        for (const auto& key : late) {
+            auto node = impl_->pending.extract(key);
+            node.key().tick = node.mapped().key.tick = tick + 1;
+            impl_->pending.insert(::std::move(node));
+        }
+        impl_->completed_tick = tick;
+    }
     if (config.query_clock) impl_->galactic_frame = time_tick;
     if (service_timer) report.managed_handles.service_nanoseconds = service_timer->elapsed_nanoseconds();
     impl_->managed_work = report.managed_handles;

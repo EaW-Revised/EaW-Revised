@@ -34,6 +34,9 @@ records what the engine runs today and the decisions it makes while rules are op
   - `SET_TECH_LEVEL` (faction, level): the maximum rises first when needed, then the level is set with its notices (the story
     sees the new level, so tech events follow in the same step). `SET_MAX_TECH_LEVEL` sets the maximum alone and is refused
     below the current level (unverified). The faction names the first active player of that faction.
+  - Supported tech level, a project decision (legacy EAWR-10793): 5, or the highest level the agreed setup gives any player where that is
+    more. Either tech reward, a script's `Set_Tech_Level` and the console `tech` cheat are declined past it, never ending the
+    session. The original only asserts 0..5 (debug build) and clamps a level to the player's maximum.
   - `CREDITS` (amount): a whole-number windfall with multiplier one.
   - `GIVE_BLACK_MARKET` (item name, WGEP-139): the first registered black-market item of that name joins the owning player's
     unlock list, deduplicated. It debits nothing, queues no production, despawns no buyer and sends no purchase feedback; the
@@ -79,12 +82,18 @@ records what the engine runs today and the decisions it makes while rules are op
   a hold adds or removes one wait, a forced victory clears every wait and ends the campaign for the named faction after 7 seconds, or
   1 with suppressed text. The plots hear the winner's `STORY_VICTORY`. A replay applies the reward at the same place in the story
   pass, so it needs no journal entry. An empty parameter or an unknown faction is declined.
+- **Ability locks (WST-41).** `NEW_POWER_FOR_ALL` and `REMOVE_POWER_FROM_ALL` (type, ability) unlock or lock that named
+  ability for the plot's owner. The engine keeps the list in its saved state, and each battle takes it when it is created.
+  A battle's own plot changes the running battle from the tick it fires, live units included.
+  Seams: galaxy-map abilities (income bonus, stealth, slicer) and a type's command-bonus and retreat-prevention abilities are
+  not affected yet. A battle plot's locks return to the campaign's list with its flags when the battle ends (the original keeps
+  the list on the player; no reset between modes was found in the debug build, inferred).
 - **Story pause (WST-49).** `PAUSE_GALACTIC` adds one level to the galaxy's pause counter and `UNPAUSE_GALACTIC` removes one, as
   the original counts them; an unpause never takes a pending battle's or an open battle summary's level. The player's play
   button ends a story pause too. In multiplayer no movie end is sent, so a chain that pauses and waits for a movie stays
   paused until a player resumes.
 - **Not applied, declined by name.** `DESTROY_OBJECT`, `SET_HEALTH`,
-  `CHANGE_OWNER`, `FORCE_RESPAWN`, `STATISTIC_CHANGE`, `NEW_POWER_FOR_ALL`, `REMOVE_POWER_FROM_ALL`, the
+  `CHANGE_OWNER`, `FORCE_RESPAWN`, `STATISTIC_CHANGE`, the
   victory movie, camera, dialog and sound rewards, `ENABLE_GALACTIC_REVEAL`, `SET_PLANET_VISIBILITY_LEVEL` and every other type outside the list above: the record is published
   with `refused: this reward type has no live owner yet`. A save taken while a tactical child is active keeps rewards queued
   in the engine only in memory (they are not saved); the stock plots queue none then.
@@ -265,6 +274,10 @@ to be an agreed tick. So the story keeps its own lines and the presentation repo
   only when a plot holds one of them) tells a human player's black-market and sabotage menus opening, a human player's
   purchase (named through `set_story_market_items`) and any sabotaged structure. `battle_end_closed` (WST-114) has no
   emitter until story missions have their battle-end screen.
+- **Space battle plots (WST-35).** In a single-player campaign (WST-50), a space battle that is fought tactically raises `STORY_SPACE_TACTICAL` with its planet;
+  each matching event's plot file (parameter 1) loads into the battle's story for the event's owner, and is dropped when the
+  battle ends. An auto-resolved battle starts no tactical mode and raises nothing (the original raises it from the space
+  mode's start, debug build). `STORY_LAND_TACTICAL` is still not evaluated.
 - **Planet selection (WST-38).** A human seat selecting a planet raises `STORY_SELECT_PLANET` (the viewer sends it on the GUI
   click command, only when a loaded plot has such an event). The original names no player, so every plot hears it; with
   several human seats only the selecting seat's plots do.

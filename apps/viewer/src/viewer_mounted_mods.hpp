@@ -5,6 +5,7 @@
 #include "eawr/core/abandoned_work.hpp"
 #include "eawr/mods/content_digest.hpp"
 #include "eawr/mods/display_names.hpp"
+#include "eawr/mods/game_layout.hpp"
 #include "eawr/mods/save_description.hpp"
 #include "eawr/mods/steam/library_folders.hpp"
 #include "eawr/mods/steam/paths.hpp"
@@ -94,7 +95,7 @@ inline void discover_mounted(const std::filesystem::path& game_root, const mods:
     {
         mods::DiscoveryInput input;
         if (!game_root.empty()) {
-            input.mods_folder = game_root / "corruption" / "Mods";
+            input.mods_folder = mods::game_folders(game_root).expansion / "Mods";
             for (auto parent = game_root; !parent.empty() && parent != parent.parent_path(); parent = parent.parent_path())
                 if (mods::steam::lower_ascii(mods::steam::path_to_utf8(parent.filename())) == "steamapps") {
                     input.steam_roots.push_back(parent.parent_path()); break;

@@ -1,7 +1,7 @@
 #pragma once
 
 // Native font provisioning (#3963). The four EmpireAtWar faces are embedded in the
-// player's own corruption/StarWarsG.exe; this copies them out into a font cache
+// player's own game program (corruption/StarWarsG.exe on Steam); this copies them out into a font cache
 // directory (the viewer uses Godot user data) with the same structural checks as
 // tools/fonts/extract_eaw_fonts.py: every TrueType table directory in the executable
 // is validated (table records, every table checksum, the whole-font checksum
@@ -19,7 +19,7 @@
 
 namespace eawr::presentation::ui {
 
-// A StarWarsG.exe the project has verified, by SHA-256 of the whole file.
+// A game program the project has verified, by SHA-256 of the whole file.
 struct KnownFontBuild final {
     std::string_view sha256;
     std::string_view label;
@@ -50,7 +50,7 @@ enum class FontExtractStatus : unsigned char {
 enum class FontExtractFailure : unsigned char {
     none,
     unreadable,    // no executable, unreadable, or not a Windows executable
-    unknown_build, // not a pinned build and the opt-in was not given
+    unknown_build, // not a pinned build, other faces than the pinned ones, and the opt-in was not given
     faces,         // faces missing, invalid, ambiguous, or differing in a pinned build
     output,        // the cache directory could not be written
 };
@@ -65,8 +65,9 @@ struct FontExtractResult final {
     std::string build; // the pinned build's label, empty for an unknown build
 };
 
-// corruption/StarWarsG.exe under a game root (or the corruption folder itself),
-// matching names case-insensitively; empty when there is none.
+// corruption/StarWarsG.exe under a game root (or the corruption folder itself); without a
+// corruption folder, swfoc.exe in the folder itself or in its EAWX folder (the disc and GOG
+// editions). Names are matched case-insensitively; empty when there is none.
 [[nodiscard]] std::filesystem::path locate_foc_executable(const std::filesystem::path& game_root);
 
 // Makes `cache_directory` hold the four validated faces and fonts.json for the

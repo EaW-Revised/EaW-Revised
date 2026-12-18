@@ -399,7 +399,7 @@ Fixture battle_fixture(const cp::CampaignSetupPlan& plan, const eawr::units::Gal
 void bounty_installed() {
     const auto root = game_root(); if (!root) { eawr::testing::skip_installed("SKIPPED: stock bounty needs EAWR_EAW_GAME_ROOT\n", 0, std::cout); return; }
     std::vector<eawr::vfs::MountSpec> mounts;
-    for (const auto* folder : {"corruption", "GameData"}) mounts.push_back(take(eawr::vfs::resolve_manifest_mount(folder, std::filesystem::path(*root) / folder / "Data")).mount);
+    for (const auto& [layer, folder] : {std::pair{"expansion", "corruption"}, std::pair{"base", "GameData"}}) mounts.push_back(take(eawr::vfs::resolve_manifest_mount(layer, std::filesystem::path(*root) / folder / "Data")).mount);
     auto filesystem = take(eawr::vfs::Vfs::mount(mounts)); const auto catalog = take(eawr::data::load_catalog(filesystem, eawr::data::Profile::foc));
     auto data = take(dg::load_galactic_data(filesystem, catalog.catalog)); const auto types = eawr::units::galactic_type_table(catalog.catalog);
     // Player 1 owns the stock Rebel infantry company and loses it; player 2 owns the conflict planet.
@@ -970,10 +970,25 @@ void passenger_heroes(const eawr::vfs::Vfs& filesystem, const eawr::data::Catalo
         std::cout << "hero respawn matrix: " << scene.group << " FIXTURE-ERROR " << error.what() << char(10);
     }
 }
+void story_battle_binding() {
+    const std::vector<gc::Seat> seats{{gc::SeatId{1}, 1, gc::SeatKind::human, 0, true, 1},
+        {gc::SeatId{2}, 2, gc::SeatKind::ai, 1, true, 0}};
+    const auto bound = [&](gc::PlayerId invader, gc::PlayerId defender, bool solo) {
+        const auto made = cp::story_battle_seats(seats, invader, defender, solo);
+        expect(made.size() == 2, "WST-120: the story battle carries every active seat");
+        return std::pair{made.at(0).player, made.at(1).player};
+    };
+    expect(bound(2, 3, true) == std::pair<gc::PlayerId, gc::PlayerId>{1, 2}, "WST-120: a single player and a side are bound");
+    expect(bound(3, 4, true) == std::pair<gc::PlayerId, gc::PlayerId>{1, 0},
+        "WST-120: a single player on neither side plays as their own faction; an outside AI does not");
+    expect(bound(3, 4, false) == std::pair<gc::PlayerId, gc::PlayerId>{0, 0},
+        "multiplayer keeps a seat on neither side out of the battle");
+}
+
 void installed() {
     const auto root = game_root(); if (!root) { eawr::testing::skip_installed("SKIPPED: stock adapters need EAWR_EAW_GAME_ROOT\n", 0, std::cout); return; }
     std::vector<eawr::vfs::MountSpec> mounts;
-    for (const auto* folder : {"corruption", "GameData"}) mounts.push_back(take(eawr::vfs::resolve_manifest_mount(folder, std::filesystem::path(*root) / folder / "Data")).mount);
+    for (const auto& [layer, folder] : {std::pair{"expansion", "corruption"}, std::pair{"base", "GameData"}}) mounts.push_back(take(eawr::vfs::resolve_manifest_mount(layer, std::filesystem::path(*root) / folder / "Data")).mount);
     auto filesystem = take(eawr::vfs::Vfs::mount(mounts)); const auto catalog = take(eawr::data::load_catalog(filesystem, eawr::data::Profile::foc));
     auto data = take(dg::load_galactic_data(filesystem, catalog.catalog)); const auto types = eawr::units::galactic_type_table(catalog.catalog);
     dg::Campaign authored; authored.name = "AdapterFixture"; authored.locations = {"Shola", "Kamino"}; authored.planets = authored.locations; authored.starting_active_player = "Rebel";
@@ -1685,7 +1700,7 @@ void withdrawal_command() {
 
 }
 int case_galactic_auto_resolve_live_tests(int argc, char**) {
-    try { if (argc > 1) { installed(); bounty_installed(); } else { roster_publication(); learning_type_contracts(); withdrawal_command(); raid_manifest(); journal_selection(); hero_lost_in_auto_resolve(); hero_passenger_lost_in_auto_resolve(); retreat_return(); damage_handler_qualification(); } }
+    try { if (argc > 1) { installed(); bounty_installed(); } else { roster_publication(); learning_type_contracts(); withdrawal_command(); raid_manifest(); journal_selection(); hero_lost_in_auto_resolve(); hero_passenger_lost_in_auto_resolve(); retreat_return(); damage_handler_qualification(); story_battle_binding(); } }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

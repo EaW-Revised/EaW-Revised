@@ -526,6 +526,15 @@ core::Result<void> GalacticSession::Impl::retreat_planet_forces(PlanetId planet,
     }
     return core::Result<void>::success();
 }
+core::Result<void> GalacticSession::Impl::depart_planet_forces(PlanetId planet, std::size_t index, PlayerId previous,
+    std::vector<GalacticEvent>& events) {
+    const auto& landed = control->planets[index].landed;
+    const bool reserved = std::any_of(landed.begin(), landed.end(), [&](const auto& force) { return force.owner == previous; });
+    const auto before = next_id;
+    if (auto left = retreat_planet_forces(planet, index, previous, events); !left) return left;
+    if (reserved && next_id == before) ++next_id;
+    return core::Result<void>::success();
+}
 core::Result<void> GalacticSession::Impl::corruption_revolt(PlanetId planet, const std::uint64_t tick, std::vector<GalacticEvent>& events) {
     // WGCH-17 (debug build GCH-E08): clear the special structures and the starbase, then request each distinct owner's
     // surface and orbital retreat (owners from the orbital fleets first, then the landed forces), then clear the
@@ -556,7 +565,7 @@ core::Result<void> GalacticSession::Impl::corruption_revolt(PlanetId planet, con
     return force_planet_owner(planet, neutral->player, tick, events, Fixed::from_integer(1).value());
 }
 core::Result<void> GalacticSession::Impl::story_planet_faction(PlanetId planet, PlayerId new_owner, std::uint64_t tick,
-    std::vector<GalacticEvent>& events) {
+    std::vector<GalacticEvent>& events, const bool departures) {
     // WST-42: clear the special structures and the starbase, send the previous owner's forces away, remove the
     // political-control modifiers, then give the planet to the named faction's player at full control. Whether the
     // previous owner's forces are destroyed instead of sent away when that owner is not the local player is a
@@ -566,7 +575,7 @@ core::Result<void> GalacticSession::Impl::story_planet_faction(PlanetId planet, 
     const auto index = static_cast<std::size_t>(row - control->planets.data());
     const auto previous = registry.get<session_detail::PlanetData>(planets.at(planet)).owner;
     clear_planet_site(index);
-    if (previous != new_owner)
+    if (departures && previous != new_owner)
         if (auto retreated = retreat_planet_forces(planet, index, previous, events); !retreated) return retreated;
     control->planets[index].transition_modifiers.clear();
     dirty[static_cast<std::size_t>(StateSection::control)] = true;

@@ -6,6 +6,7 @@
 #include "foc_ai_contract_fixtures.hpp"
 #include "tactical_ai_world.hpp"
 #include "tactical_ai_internal.hpp"
+#include "eawr/script/script_text.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/script/authoritative/tactical_bridge.hpp"
 #include "eawr/sim/tactical/combat.hpp"
@@ -391,7 +392,7 @@ struct PlanRun {
     std::vector<std::string> equations;
 };
 
-std::optional<PlanRun> run_stock_plan(const std::map<std::string, std::string>& stock, const std::size_t workers) {
+std::optional<PlanRun> run_stock_plan(const eawr::script::ScriptModules& stock, const std::size_t workers) {
     auto host = ai::make_tactical_host();
     foc::AiType type;
     type.type_id = stock_tsw_type;
@@ -411,8 +412,8 @@ std::optional<PlanRun> run_stock_plan(const std::map<std::string, std::string>& 
         return eawr::script::numeric::LuaNumber(1);
     };
     auth::ModuleManifest modules;
-    for (const auto& [path, bytes] : stock)
-        expect(modules.add(path, bytes).has_value(), "TSW plan: installed module registers: " + path);
+    for (const auto& [path, script] : stock)
+        expect(modules.add(path, script).has_value(), "TSW plan: installed module registers: " + path);
     auth::SessionConfig config;
     config.tick_duration = {1, 30};
     auto scheduler = auth::ScriptScheduler::create(config, std::move(modules));
@@ -483,12 +484,11 @@ void installed_stock_fire_death_star() {
     auto libraries = filesystem.value().enumerate("data/scripts/library", ".lua");
     expect(libraries.has_value(), "TSW plan: installed libraries enumerate");
     if (!libraries) return;
-    std::map<std::string, std::string> stock;
+    eawr::script::ScriptModules stock;
     const auto load = [&](const std::string& path) {
-        const auto bytes = filesystem.value().open(path);
-        expect(bytes.has_value(), "TSW plan: installed Lua opens: " + path);
-        if (bytes) stock.emplace(std::filesystem::path(path).filename().string(),
-            std::string(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size()));
+        auto script = eawr::script::read_script(filesystem.value(), path);
+        expect(script.has_value(), "TSW plan: installed Lua opens: " + path);
+        if (script) stock.emplace(std::filesystem::path(path).filename().string(), std::move(script).value());
     };
     for (const auto& library : libraries.value()) load(library.canonical_path);
     load("data/scripts/ai/spacemode/firedeathstar.lua");

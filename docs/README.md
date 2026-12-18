@@ -76,6 +76,7 @@ a test, a tool or a provenance reference still needs it.
 - [ui/ui-layer.md](ui/ui-layer.md) — UI layer: retail sources, layout rules, architecture and plan.
 - [unit-data.md](unit-data.md) — M2 unit tables: loading rules, hardpoint positions in Q24, content identity.
 - [galactic-data.md](galactic-data.md) — galactic conquest data tables: campaigns, planets, trade routes, factions, constants, issue rows.
+- [game-data-rules.md](game-data-rules.md) — Corrections the engine applies to FoC's own data, so every edition of the game plays alike; what stays different.
 - [gc-story-engine.md](gc-story-engine.md) — the live story engine for campaign plots: what runs, the interim event order, the seams.
 - [galactic-types.md](galactic-types.md) — Original-type galactic movement, population and production values.
 - [game-editions.md](game-editions.md) — Folders of the Steam, GOG and disc editions and how they are found.

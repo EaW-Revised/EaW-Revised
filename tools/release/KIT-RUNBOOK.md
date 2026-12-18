@@ -67,6 +67,11 @@ whose bytes differ is recorded in the `finish` section. Name-specific patterns a
 `identityless_binaries`, so the exemption is visible, but their bytes are not compared with anything beyond the name. Pass
 `--expect-base <commit or ref>` to refuse a kit cut from anything else.
 
+`cut_kit.py --movie-decoder <folder>` puts the Windows movie decoder package (`third_party/ffmpeg/README.md`) into the kit. The first
+kit that has it, compared with a reference without it, needs `--allow-binary-diff 'project/bin/av*-eawr-6?.dll'
+--allow-binary-diff project/bin/eawr_movie.dll --allow-diff 'licenses/ffmpeg/*' --allow-diff 'sources/ffmpeg-*'` at finish. A release takes
+no such pattern, so its reference must already hold the decoder.
+
 The delivered kit gets a sidecar `<kit>.zip.manifest.json` beside `.zip` and `.zip.sha256`; the kit folder itself is unchanged.
 Check a delivered kit with
 `python tools/release/kit_manifest.py verify <kit>.zip.manifest.json --zip <kit>.zip --folder <kit folder> --repo <checkout> --expect-base <commit> --require-finish`.

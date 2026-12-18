@@ -1508,6 +1508,7 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
                         const double frame = laser_clip::clip_frame(presented_tick_ - static_cast<double>(ability.laser_clip_tick),
                             attack->frames_per_second(), attack->playable_frames(), tactical::logical_frames_per_second);
                         clip_poses.push_back({*ship, {static_cast<std::uint64_t>(frame * subdivisions), subdivisions}, 0.0F});
+                        clip_poses.back().effects = true;
                         ++laser_clip_poses_;
                         if (ability.laser_phase == tactical::LaserPhase::clip) ++laser_clip_poses_before_fire_;
                     }
@@ -1524,6 +1525,7 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
                             const double frame = laser_clip::clip_frame(*elapsed, attack->frames_per_second(),
                                 attack->playable_frames(), tactical::logical_frames_per_second);
                             clip_poses.push_back({*ship, {static_cast<std::uint64_t>(frame * subdivisions), subdivisions}, 0.0F});
+                            clip_poses.back().effects = true;
                         }
                     }
                 }

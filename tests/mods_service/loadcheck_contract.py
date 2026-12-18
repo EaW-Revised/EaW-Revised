@@ -356,6 +356,7 @@ class LoadCheckContracts(unittest.TestCase):
                 # while resolve() expands it. Both identify this same fixture root.
                 for spelling in sorted({str(game), str(game.resolve())}, key=len, reverse=True):
                     normal = normal.replace(spelling.replace("\\", "\\\\"), "<game-root>")
+                normal = re.sub(r'<game-root>[^"]*', lambda found: found.group().replace("\\\\", "/"), normal)
                 destination = Path(__file__).with_name("transcripts") / f"loadcheck_{mode}.jsonl"
                 if UPDATE:
                     destination.write_text(normal, encoding="utf-8", newline="\n")

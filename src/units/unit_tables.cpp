@@ -148,7 +148,7 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
             for (const auto& unit : tables_.units) {
                 if (tables_.is_script_named(unit.id)) continue; // SSU-09: a lookup-only type shapes no rule for the ordinary types
                 for (const auto& special : unit.special_abilities) {
-                    if (special.kind == sim::tactical::SpecialAbilityKind::redirect_blaster) handlers.insert(lower(special.name));
+                    if (sim::tactical::takes_blaster_damage(special.kind)) handlers.insert(lower(special.name));
                 }
             }
             for (auto& unit : tables_.units) {

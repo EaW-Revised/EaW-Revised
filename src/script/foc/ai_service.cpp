@@ -1091,9 +1091,14 @@ core::Result<void> Engine::after_service(authoritative::ServiceReport& report) {
                 const bool member = std::find(tf->second.units.begin(), tf->second.units.end(), unit) != tf->second.units.end();
                 remove_member(tf->second, unit);
                 player->assigned.erase(unit);
-                if (member) release_claim(*player, plan->goal, unit);
+                if (member) {
+                    release_claim(*player, plan->goal, unit);
+                    if (nothing_left(tf->second)) signal_no_units(tf->second);
+                }
             }
         } else if (operation == "release_all" && tf != taskforces_.end()) {
+            // EX-14: releasing the whole of a TaskForce that has units signals it, units still being produced or not.
+            const bool had_members = !tf->second.units.empty();
             fail_galactic_assembly_members(tf->second, std::nullopt);
             for (const sim::EntityId unit : tf->second.units) {
                 return_galactic_actor(tf->second, unit);
@@ -1101,6 +1106,7 @@ core::Result<void> Engine::after_service(authoritative::ServiceReport& report) {
                 release_claim(*player, plan->goal, unit);
             }
             tf->second.units.clear();
+            if (had_members) signal_no_units(tf->second);
         } else if (operation == "collect" && tf != taskforces_.end()) {
             if (arguments.size() != 3) continue;
             const auto category = text_of(arguments[2]);

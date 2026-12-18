@@ -6,12 +6,21 @@
 
 namespace eawr::sim::galactic {
 namespace od = observer_detail;
+namespace {
+void widen_spy_range(const auto& profiles, const CensusObject& member, math::Fixed& maximum) {
+    if (member.dead || member.delete_pending) return;
+    const auto* profile = od::find(profiles, member.current_type, [](const auto& value) { return value.type; });
+    if (profile) for (const auto& spy : profile->auto_spies)
+        if (spy.influence_range > maximum) maximum = spy.influence_range;
+}
+} // namespace
 
 // WGUI-19/21/22/101: a Galactic_Automatic spy applies the moment its source object is present at a planet and
 // is removed the moment it is not (death, deletion, departure, type change). The source's CURRENT owner is the
 // recipient, so an owner change moves the effect. Everything is derived from the census row and compared with
 // the retained per-player source lists, so the call is idempotent and adds no persisted state.
-void GalacticSession::Impl::sync_auto_spies(EntityId id, TypeId type, const CensusObject* live) {
+void GalacticSession::Impl::sync_auto_spies(EntityId id, TypeId type, const CensusObject* live,
+    std::optional<std::pair<EntityId, math::Fixed>> group_range) {
     if (!observer || !setup.ability_host) return;
     const auto* profile = od::find(setup.ability_host->profiles, type, [](const auto& row) { return row.type; });
     if (!profile || profile->auto_spies.empty()) return;
@@ -36,15 +45,18 @@ void GalacticSession::Impl::sync_auto_spies(EntityId id, TypeId type, const Cens
         const EntityId transport = landed(id) ? id : landed(live->container) ? live->container : EntityId{};
         if (transport) {
             linked_group = true;
-            const auto widen = [&](const CensusObject& member) {
-                if (member.dead || member.delete_pending) return;
-                const auto* member_profile = od::find(setup.ability_host->profiles, member.current_type, [](const auto& value) { return value.type; });
-                if (member_profile) for (const auto& other : member_profile->auto_spies)
-                    if (other.influence_range > group_maximum) group_maximum = other.influence_range;
-            };
-            for (const auto& own : profile->auto_spies) if (own.influence_range > group_maximum) group_maximum = own.influence_range;
-            if (const auto self = actor_records.find(transport); self != actor_records.end()) widen(self->second);
-            for (const auto& [member_id, member] : actor_records) if (member.container == transport && member_id != transport) widen(member);
+            if (group_range && group_range->first == transport) {
+                group_maximum = group_range->second;
+            } else {
+                const auto& profiles = setup.ability_host->profiles;
+                if (const auto self = actor_records.find(transport); self != actor_records.end())
+                    widen_spy_range(profiles, self->second, group_maximum);
+                for (const auto& [member_id, member] : actor_records)
+                    if (member.container == transport && member_id != transport)
+                        widen_spy_range(profiles, member, group_maximum);
+            }
+            for (const auto& own : profile->auto_spies)
+                if (own.influence_range > group_maximum) group_maximum = own.influence_range;
         }
     }
     std::set<PlanetId> touched;
@@ -88,8 +100,18 @@ void GalacticSession::Impl::sync_auto_spies(EntityId id, TypeId type, const Cens
 // is evaluated again (idempotent, like every call of sync_auto_spies).
 void GalacticSession::Impl::resync_auto_spy_group(EntityId transport) {
     if (!observer || !setup.ability_host || !transport) return;
-    const auto sync = [&](const CensusObject& row) { if (!row.dead && !row.delete_pending) sync_auto_spies(row.id, row.current_type, &row); };
-    if (const auto self = actor_records.find(transport); self != actor_records.end()) sync(self->second);
-    for (const auto& [member_id, member] : actor_records) if (member.container == transport && member_id != transport) sync(member);
+    const auto& profiles = setup.ability_host->profiles;
+    math::Fixed maximum{};
+    std::vector<const CensusObject*> members;
+    const auto collect = [&](const CensusObject& row) {
+        if (row.dead || row.delete_pending) return;
+        members.push_back(&row);
+        widen_spy_range(profiles, row, maximum);
+    };
+    if (const auto self = actor_records.find(transport); self != actor_records.end()) collect(self->second);
+    for (const auto& [member_id, member] : actor_records)
+        if (member.container == transport && member_id != transport) collect(member);
+    for (const auto* member : members)
+        sync_auto_spies(member->id, member->current_type, member, std::pair{transport, maximum});
 }
 } // namespace eawr::sim::galactic

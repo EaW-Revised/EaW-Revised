@@ -155,7 +155,7 @@ void UnitEmitters::update(Ship& ship, const SpacePopulation::LiveShipEmitterView
             return effect.bone < view.build_bones.size() && (effect.bone >= ship.build_visibility.size()
                 || ship.build_visibility[effect.bone] != view.build_bones[effect.bone].visible);
         });
-    if (!ship.planned || ship.modes != modes || build_changed
+    if (!ship.planned || ship.modes != modes || build_changed || ship.attack_clip != view.attack_clip
         || !std::equal(ship.states.begin(), ship.states.end(), states.begin(), states.end())) {
         plan(ship, view, states, modes);
         starts = {};  // the prepared copies belong to the previous plan
@@ -182,7 +182,7 @@ void UnitEmitters::update(Ship& ship, const SpacePopulation::LiveShipEmitterView
         }
         // BP-65: an engine emitter that the turbo swap hides stops emitting and its residual
         // particles drain, as a hidden proxy's do in FoC (rig recording, #559).
-        if ((build_proxy || (turbo_swap && running->engine) || (stun_ended && running->ion_stun)
+        if ((build_proxy || running->attack_clip || (turbo_swap && running->engine) || (stun_ended && running->ion_stun)
              || (power_ended && running->power_to_weapons)
              || (!modes.gravity_well && running->gravity_well)
              || (!modes.missile_shield && running->missile_shield)
@@ -240,6 +240,7 @@ void UnitEmitters::update(Ship& ship, const SpacePopulation::LiveShipEmitterView
         ship.running.back().elapsed_clock = view.projectile;
         ship.running.back().idle_bone = wanted.idle_bone;
         ship.running.back().build_mesh_bone = wanted.build_mesh_bone;
+        ship.running.back().attack_clip = view.attack_clip;
         ++started_[wanted.proxy_name];
     }
     ship.reconciled = true;
@@ -371,7 +372,7 @@ void UnitEmitters::place_prepared(const std::size_t index, const PlacedEmitter* 
 
 bool UnitEmitters::update_is_noop(const Ship& ship, const SpacePopulation::LiveShipEmitterView& view,
                                   const std::span<const scene::HardpointState> states, const Modes& modes) {
-    return !view.build_clip && ship.planned && ship.reconciled && ship.entity == view.entity && ship.modes == modes
+    return !view.build_clip && !ship.attack_clip && ship.planned && ship.reconciled && ship.entity == view.entity && ship.modes == modes
         && std::equal(ship.states.begin(), ship.states.end(), states.begin(), states.end());
 }
 
@@ -1319,7 +1320,7 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
             return;
         }
         if (!view) orphan_clone(ship);
-        if (view && view->build_clip) {
+        if (view && view->build_clip && !view->attack_clip) {
             // A slot can retain its last clip pose after the pad replaces or
             // cancels the child. Only a current construction may start it.
             const auto* build = construction_of(latest, view->entity);
@@ -1403,12 +1404,13 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
                     const auto historical_modes = modes_of(instance, ion_stun_types_);
                     if (instance && (!history.planned || history.modes != historical_modes || history.states != states))
                         plan(history, *view, states, historical_modes);
-                    const bool build_shown = !view->build_clip || (snapshot && sees(*snapshot, instance)
+                    const bool build_shown = !view->build_clip || view->attack_clip || (snapshot && sees(*snapshot, instance)
                         && sample_build(*snapshot, view->entity, *view->build_clip,
                             *clock_start_ + static_cast<double>(sample) + 1.0, build_pose));
                     for (const auto* running : fresh) {
                         const auto on_clip = [&] {
-                            if (!view->build_clip || running->proxy >= view->placement->effects.size()) return true;
+                            if (!view->build_clip || view->attack_clip
+                                || running->proxy >= view->placement->effects.size()) return true;
                             const auto bone = view->placement->effects[running->proxy].bone;
                             return build_shown && bone < build_pose.bones.size() && build_pose.bones[bone].visible;
                         };

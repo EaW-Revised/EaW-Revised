@@ -42,6 +42,22 @@ namespace {
     return saved != nullptr ? *saved : defaults;
 }
 
+// KM-B6: a chord whose first holder is a scroll row is the camera's (KM-S5: a command listed before the scroll rows keeps
+// a chord it shares with one).
+[[nodiscard]] bool camera_holds(const InputEventKey& event) {
+    const auto* saved = ActiveSettings::get();
+    if (saved == nullptr || event.is_meta_pressed()) return false;
+    const auto* holder = ui::find_key_command(ui::retail_holder_of(*saved, key_map_chord(event)));
+    return holder != nullptr && holder->consumer == ui::camera_scroll_consumer;
+}
+
+// #10798: the keys that only show information, so a view that commands nothing answers them too.
+[[nodiscard]] constexpr bool information_action(const ui::BattleKeyAction action) noexcept {
+    using Action = ui::BattleKeyAction;
+    return action == Action::player_list || action == Action::mission_holocron || action == Action::overview
+        || action == Action::toggle_interface;
+}
+
 } // namespace
 
 bool BattleInput::ping_input(const Ref<InputEvent>& event, BattleCamera& space) {
@@ -61,6 +77,14 @@ bool BattleInput::input(const Ref<InputEvent>& event, LiveSessionView& live, con
     // A watched battle permits inspection, but never enters the order input path.
     if (live.view_only()) {
         if (ping_input(event, space)) return true;
+        if (const auto* pressed_key = Object::cast_to<InputEventKey>(event.ptr())) {
+            if (!pressed_key->is_pressed() || pressed_key->is_echo() || camera_holds(*pressed_key)) return false;
+            const Key code = pressed_key->get_physical_keycode() != KEY_NONE ? pressed_key->get_physical_keycode()
+                                                                              : pressed_key->get_keycode();
+            const bool taken = key(static_cast<std::int64_t>(code), modifiers_of(*pressed_key), live, space);
+            if (taken) ++events_;
+            return taken;
+        }
         if (const auto* motion = Object::cast_to<InputEventMouseMotion>(event.ptr())) {
             pointer_ = {static_cast<float>(motion->get_position().x), static_cast<float>(motion->get_position().y)};
             return false;
@@ -306,13 +330,7 @@ bool BattleInput::input(const Ref<InputEvent>& event, LiveSessionView& live, con
             }
         }
         const auto modifiers = modifiers_of(*pressed_key);
-        // KM-B6: a chord whose first holder is a scroll row is the camera's (KM-S5: a command listed before the scroll
-        // rows keeps a chord it shares with one).
-        if (const auto* saved = ActiveSettings::get(); saved && !pressed_key->is_meta_pressed()) {
-            const auto chord = key_map_chord(*pressed_key);
-            const auto* holder = ui::find_key_command(ui::retail_holder_of(*saved, chord));
-            if (holder != nullptr && holder->consumer == ui::camera_scroll_consumer) return false;
-        }
+        if (camera_holds(*pressed_key)) return false;
         refresh(live, population, space);
         const bool taken = key(static_cast<std::int64_t>(code), modifiers, live, space);
         if (taken) {
@@ -782,12 +800,15 @@ bool BattleInput::local_order_selection(const LiveSessionView& live) const {
 
 bool BattleInput::key(const std::int64_t code, const ui::Modifiers modifiers, LiveSessionView& live,
                       BattleCamera& space) {
-    // #8182: no order, selection or control-group key for a view that commands nothing.
-    if (live.view_only()) return false;
+    // #8182: no order, selection or control-group key for a view that commands nothing; only the information keys (#10798).
+    if (live.view_only()) {
+        const auto watched = ui::battle_key(key_settings(), {modifiers.ctrl, modifiers.shift, modifiers.alt, key_map_name(code)});
+        if (!watched || !information_action(watched->action)) return false;
+    }
     ui::OrderInput* input = live.order_input();
     // MP-06: requests enter the shared future-tick options stream, never local pacing.
     // The keyboard binding is a remake control; MP-U1 allows either human to request.
-    if (live.multiplayer() && !modifiers.ctrl && !modifiers.alt && !modifiers.shift
+    if (live.multiplayer() && !live.view_only() && !modifiers.ctrl && !modifiers.alt && !modifiers.shift
         && (code == static_cast<std::int64_t>(KEY_EQUAL) || code == static_cast<std::int64_t>(KEY_MINUS))) {
         const auto step = live.lan_view().options.tactical_speed;
         const auto requested = code == static_cast<std::int64_t>(KEY_EQUAL)

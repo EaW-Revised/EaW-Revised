@@ -177,6 +177,14 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         script::foc::AiType type;
         type.type_id = type_id(unit.id);
         type.name = upper(unit.id);
+        type.affiliations.emplace(); // WST-127: the authored list, comma or space separated
+        for (std::size_t from = 0; from < unit.affiliation.size();) {
+            const auto begin = unit.affiliation.find_first_not_of(", \t\r\n", from);
+            if (begin == std::string::npos) break;
+            const auto end = std::min(unit.affiliation.find_first_of(", \t\r\n", begin), unit.affiliation.size());
+            type.affiliations->push_back(upper(std::string_view(unit.affiliation).substr(begin, end - begin)));
+            from = end;
+        }
         type.decoration = unit.decoration;
         type.lookup_only = tables.is_script_named(unit.id);
         type.lua_script = unit.lua_script;
@@ -511,11 +519,11 @@ std::set<std::string> optional_freestore_roots(const script::foc::AiSetup& setup
 }
 } // namespace
 
-core::Result<std::map<std::string, std::string>> ai_modules(
+core::Result<script::ScriptModules> ai_modules(
     const vfs::Vfs& files, const script::foc::AiSetup& setup, const bool plans,
     std::vector<core::Diagnostic>* const load_notes) {
-    using ModulesResult = core::Result<std::map<std::string, std::string>>;
-    std::map<std::string, std::string> modules;
+    using ModulesResult = core::Result<script::ScriptModules>;
+    script::ScriptModules modules;
     auto paths = script::foc::required_modules(setup);
     const auto object_roots = script::foc::object_script_modules(setup);
     const auto strict_roots = script::foc::required_modules(setup, false);
@@ -550,13 +558,10 @@ core::Result<std::map<std::string, std::string>> ai_modules(
             diagnostic.message = "mounted script inventory exceeds the host admission quota at " + path;
             return ModulesResult::failure(std::move(diagnostic));
         }
-        auto bytes = files.open(path);
-        if (!bytes) return ModulesResult::failure(bytes.error());
-        std::string text(bytes.value().size(), '\0');
-        std::transform(bytes.value().begin(), bytes.value().end(), text.begin(),
-            [](std::byte value) { return static_cast<char>(value); });
-        total_bytes += static_cast<std::uint64_t>(text.size());
-        modules.emplace(path, std::move(text));
+        auto script = script::read_script(files, path);
+        if (!script) return ModulesResult::failure(script.error());
+        total_bytes += static_cast<std::uint64_t>(script.value().size());
+        modules.emplace(path, std::move(script).value());
     }
     if (load_notes) {
         auto notes = script::foc::object_script_load_notes(setup, modules);
@@ -565,10 +570,10 @@ core::Result<std::map<std::string, std::string>> ai_modules(
     return ModulesResult::success(std::move(modules));
 }
 
-core::Result<std::map<std::string, std::string>> select_ai_modules(
-    const std::map<std::string, std::string>& cached, const script::foc::AiSetup& setup, const bool plans,
+core::Result<script::ScriptModules> select_ai_modules(
+    const script::ScriptModules& cached, const script::foc::AiSetup& setup, const bool plans,
     std::vector<core::Diagnostic>* const load_notes) {
-    using Result = core::Result<std::map<std::string, std::string>>;
+    using Result = core::Result<script::ScriptModules>;
     auto paths = script::foc::required_modules(setup);
     const auto object_roots = script::foc::object_script_modules(setup);
     const auto strict_roots = script::foc::required_modules(setup, false);
@@ -595,7 +600,7 @@ core::Result<std::map<std::string, std::string>> select_ai_modules(
     // A producer can append a previously optional root using another spelling
     // of its logical path. Preserve one copy of identical winning bytes; never
     // choose between conflicting aliases by case-sensitive map order.
-    std::map<std::string, std::string> selected;
+    script::ScriptModules selected;
     std::map<std::string, std::string> spellings;
     for (const auto& [path, bytes] : cached) {
         const auto canonical = script::authoritative::ModuleManifest::normalise(path);

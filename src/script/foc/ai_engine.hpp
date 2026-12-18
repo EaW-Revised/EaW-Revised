@@ -564,6 +564,9 @@ struct Context {
     std::optional<tactical::PlayerId> enemy;
     std::optional<tactical::PlayerId> human;
     const Target* target{};
+    // SSU-08, PG-03: the asking script's own staged creations. The original's creation acts at once, so their UNIT_AI
+    // objects count in the total force of an evaluation the same service makes. Borrowed for the one evaluation.
+    std::span<const ViewUnit> created{};
     // Transient proposal diagnostics; never retained by the engine or serialized.
     std::string* proposal_trace{};
 };
@@ -1060,7 +1063,7 @@ public:
         return script_evaluator_reader_ ? script_evaluator_reader_() : script_evaluators_.get();
     }
     [[nodiscard]] std::optional<Real> evaluate(std::string_view equation, tactical::PlayerId player,
-        const Target* target) const;
+        const Target* target, std::span<const ViewUnit> created = {}) const;
     // #10229: whether the player's AI exists yet (the first AI barrier creates the players); a perception asked before has no value.
     [[nodiscard]] bool has_ai_player(tactical::PlayerId player) const { return player_ai(player) != nullptr; }
     // FT-05/06: selected manager owns object liveness and positions.
@@ -1419,6 +1422,8 @@ private:
     [[nodiscard]] std::optional<math::Vec3> ambush_point(const Block& block, const Plan& plan) const;
     void order_ambush(Block& block, const TaskForce& taskforce, const Plan& plan, bool fresh);
     void remove_member(TaskForce& taskforce, sim::EntityId unit);
+    [[nodiscard]] bool nothing_left(const TaskForce& taskforce);
+    void signal_no_units(const TaskForce& taskforce);
     void fail_galactic_assembly_members(const TaskForce&, std::optional<sim::EntityId>);
     void return_galactic_actor(const TaskForce&, sim::EntityId);
     [[nodiscard]] bool defines_function(std::uint64_t instance, const std::string& name) const;

@@ -260,7 +260,11 @@ core::Result<gc::ProductionOffer> offer(const Prepared& p, const CampaignSetupPl
         const bool ground_base = behaves(type, "DUMMY_GROUND_BASE");
         const bool ordinary_ship = behaves(type, "DUMMY_STARSHIP");
         admission.domain = units::built_on_ground(type) ? gc::ProductionDomain::ground : gc::ProductionDomain::space;
-        admission.kind = type.build_advances_tech_level.value_or(0) > 0 ? gc::ProductionKind::technology : station ? gc::ProductionKind::starbase : ground_structure || orbital_structure
+        // A star base is a space product. The load fixup (WGEP-158) builds an object with the star-base role but no authored
+        // base level on the ground (a mod's faction pad); there it is an ordinary ground structure.
+        const bool space_station = station && admission.domain == gc::ProductionDomain::space;
+        admission.kind = type.build_advances_tech_level.value_or(0) > 0 ? gc::ProductionKind::technology
+            : space_station ? gc::ProductionKind::starbase : station || ground_structure || orbital_structure
             ? gc::ProductionKind::structure : gc::ProductionKind::unit;
         admission.direct_build_allowed = station || ground_structure || orbital_structure || ordinary_ship || company || squadron;
         if (ground_base) admission.direct_build_allowed = false;

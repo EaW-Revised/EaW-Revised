@@ -6,6 +6,7 @@
 #include "galactic/planet_label_scale.hpp"
 #include "eawr/assets/assets.hpp"
 #include "eawr/presentation/ui/encyclopedia_timing.hpp"
+#include "eawr/presentation/ui/mesh_hit.hpp"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -233,6 +234,29 @@ int case_galactic_planet_hud_tests() {
         assert(stock.hit == anchor.rect);
         assert(command_button_geometry(anchor, {0, -26}, 60, 40, 1.0F, true).hit == anchor.rect);
         assert(command_button_geometry(anchor, {0, 32}, 60, 40, 1.0F, true).hit == anchor.rect);
+    }
+    {
+        // HCB-66 (legacy #10766): an L-shaped help mesh takes its button and the strip above it, not the button
+        // that fills the notch, although its bounding rectangle covers that too.
+        using eawr::presentation::ui::triangle_list_contains;
+        const auto quad = [](eawr::data::ui::ShellAnchor& anchor, float x0, float y0, float x1, float y1) {
+            const auto corner = [](float x, float y) { return eawr::data::ui::ShellVertex{{x, y, 1.0F}, {}}; };
+            anchor.triangles.push_back({{corner(x0, y0), corner(x1, y0), corner(x1, y1)}, {}});
+            anchor.triangles.push_back({{corner(x0, y0), corner(x1, y1), corner(x0, y1)}, {}});
+        };
+        eawr::data::ui::ShellAnchor help;
+        help.rect = {0, 0, 50, 60};
+        quad(help, 0, 0, 35, 20);
+        quad(help, 0, 20, 50, 60);
+        const auto geometry = command_button_geometry(help, {2, 3}, 35, 20, 1.0F);
+        const auto takes = [&](float x, float y) { return triangle_list_contains(geometry.mesh, x, y); };
+        assert(takes(19, 13) && takes(2, 3) && takes(37, 23)); // the button, both its corners
+        assert(takes(50, 40));                                // above the neighbour
+        assert(!takes(45, 13) && !takes(38, 22));             // the neighbour's place
+        assert(geometry.hit.x == 2 && geometry.hit.width == 50);
+        assert(command_button_geometry(help, {2, 3}, 35, 20, 1.0F, true).mesh.front() == (std::array<float, 2>{0, 0}));
+        const std::array<std::array<float, 2>, 3> flat{{{0, 0}, {1, 1}, {2, 2}}};
+        assert(!triangle_list_contains(flat, 1, 1));
     }
     {
         // #5490: a tab that authors Selected_Texture_Name stays drawn when selected; stock composite tabs hide.
@@ -1393,6 +1417,15 @@ int case_galactic_planet_hud_tests() {
         // The per-frame forced-press budget is a plain counter.
         ForcedClickBudget budget{2};
         assert(budget.take() && budget.take() && !budget.take());
+        // SGC-18: a selection screen forces a few hundred presses in one frame, all of which run.
+        static_assert(max_forced_presses_per_drain >= 1024);
+        // SGC-18: invisible overlay buttons of one group mark a choice locked and unlocked again.
+        ControlStates overlays;
+        overlays.add("zz_locked", {"era"}, false, true); overlays.add("zz_open", {"era"}, false, true);
+        overlays.press("zz_locked"); overlays.press("zz_locked");
+        assert(overlays.selected("zz_locked") && !overlays.selected("zz_open"));
+        overlays.press("zz_open");
+        assert(overlays.selected("zz_open") && !overlays.selected("zz_locked"));
     }
     {
         // #7809: planet controls stack back to front by depth; a nearer body hides the controls of a planet behind it.

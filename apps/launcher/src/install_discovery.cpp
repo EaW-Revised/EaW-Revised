@@ -66,50 +66,44 @@ bool is_single_component(const fs::path& name) {
     return !name.empty() && name.has_filename() && !name.has_parent_path() && !name.has_root_name() && name != "." && name != "..";
 }
 
-struct RootCheck {
-    bool ok = false;
-    fs::path root;
-    std::string error;
-};
-
-RootCheck check_root(const fs::path& root) {
-    RootCheck result;
-    result.root = root;
+// What is missing, for the player. `root` is the folder as it was given.
+std::string describe(const mods::LayoutResult& result, const fs::path& root) {
     const std::string shown = path_to_utf8(root);
-    if (!directory_exists(root)) {
-        result.error = shown + " is not a folder.";
-        return result;
+    const bool below = same_location(result.at.parent_path(), root);
+    const fs::path at = below ? root / result.at.filename() : result.at;
+    switch (result.problem) {
+    case mods::LayoutProblem::not_a_folder: return shown + " is not a folder.";
+    case mods::LayoutProblem::no_expansion:
+        return "Forces of Corruption is not in " + shown + ": there is no folder \"corruption\" (\"EAWX\" in the GOG edition). "
+                       "Choose the folder where Forces of Corruption is installed; the base game alone is not enough.";
+    case mods::LayoutProblem::no_base:
+        return "The base game's \"GameData\" folder was not found for " + shown
+               + ". Pick the folder that contains both games, or install Star Wars: Empire at War as well.";
+    case mods::LayoutProblem::no_data:
+        return "The Forces of Corruption installation is missing " + path_to_utf8(at / "Data")
+               + ". Verify or repair the game in your game library.";
+    case mods::LayoutProblem::no_executable:
+        return "There is no StarWarsG.exe in " + path_to_utf8(at) + ". EAWR supports Forces of Corruption only.";
+    case mods::LayoutProblem::none: break;
     }
-    const std::optional<fs::path> corruption = find_child_ci(root, "corruption");
-    const std::optional<fs::path> game_data = find_child_ci(root, "GameData");
-    if (!corruption || !directory_exists(*corruption)) {
-        result.error = shown + " has no \"corruption\" folder. Empire at War: Forces of Corruption is required; "
-                               "the base game alone is not enough.";
-        return result;
-    }
-    if (!game_data || !directory_exists(*game_data)) {
-        result.error = shown + " has no \"GameData\" folder. Pick the folder that contains both GameData and corruption.";
-        return result;
-    }
-    for (const fs::path& base : {*game_data, *corruption}) {
-        const std::optional<fs::path> data = find_child_ci(base, "Data");
-        if (!data || !directory_exists(*data)) {
-            result.error = "The Forces of Corruption installation is missing " + path_to_utf8(base / "Data")
-                           + ". Verify or repair the game in your game library.";
-            return result;
+    return {};
+}
+
+// The original installer's keys. ExePath names the game program; InstallPath is the disc's game folder or GOG's root.
+constexpr const char* kExpansionKey = "SOFTWARE\\LucasArts\\Star Wars Empire at War Forces of Corruption\\1.0";
+constexpr const char* kBaseKey = "SOFTWARE\\LucasArts\\Star Wars Empire at War\\1.0";
+
+std::vector<fs::path> installer_folders(const RegistryReader& registry, const char* key) {
+    std::vector<fs::path> folders;
+    for (const RegistryView view : {RegistryView::view32, RegistryView::view64}) {
+        if (const auto program = registry.read_string(RegistryHive::local_machine, view, key, "ExePath")) {
+            if (auto folder = directory_of_command(*program)) folders.push_back(std::move(*folder));
+        }
+        if (const auto folder = registry.read_string(RegistryHive::local_machine, view, key, "InstallPath")) {
+            if (const std::string text = trim_quotes(*folder); !text.empty()) folders.push_back(path_from_utf8(text));
         }
     }
-    const std::optional<fs::path> executable = find_child_ci(*corruption, "StarWarsG.exe");
-    std::error_code error;
-    if (!executable || !fs::is_regular_file(*executable, error)) {
-        result.error = "There is no corruption\\StarWarsG.exe under " + shown + ". EAWR supports Forces of Corruption only.";
-        return result;
-    }
-    std::error_code canonical_error;
-    fs::path canonical = fs::weakly_canonical(root, canonical_error);
-    result.root = canonical_error ? root.lexically_normal() : canonical;
-    result.ok = true;
-    return result;
+    return folders;
 }
 
 } // namespace
@@ -214,10 +208,39 @@ std::vector<Candidate> find_candidates(const RegistryReader& registry) {
             }
         }
     }
+    // The 2007 installers' own record. Steam writes it too, so it usually names a folder that is listed already.
+    for (fs::path& folder : installer_folders(registry, kExpansionKey)) {
+        add_candidate(candidates, std::move(folder), "the game's registry entry", false);
+    }
     return candidates;
 }
 
-Validation validate_install(const fs::path& selected, bool nested_ok) {
+std::vector<fs::path> find_base_candidates(const RegistryReader& registry) { return installer_folders(registry, kBaseKey); }
+
+bool has_steam_patch(const fs::path& root) {
+    const mods::GameFolders folders = mods::game_folders(root);
+    for (const fs::path& game : {folders.expansion, folders.base}) {
+        const auto data = find_child_ci(game, "Data");
+        if (!data || !find_child_ci(*data, "Patch2.meg") || !find_child_ci(*data, "64Patch.meg")) return false;
+    }
+    return true;
+}
+
+std::optional<fs::path> find_steam_patch(const std::optional<fs::path>& remembered, const RegistryReader& registry) {
+    const auto usable = [](const fs::path& folder) -> std::optional<fs::path> {
+        const Validation validation = validate_install(folder);
+        if (!validation.ok || validation.edition != mods::GameEdition::steam || !has_steam_patch(validation.root)) return std::nullopt;
+        return validation.root;
+    };
+    if (remembered)
+        if (auto root = usable(*remembered)) return root;
+    for (const Install& install : discover_installs(registry))
+        if (auto root = usable(install.root)) return root;
+    return std::nullopt;
+}
+
+Validation validate_install(const fs::path& selected, bool nested_ok, const std::vector<fs::path>& base_candidates,
+                            const std::optional<fs::path>& chosen_base) {
     Validation validation;
     std::string text = trim_quotes(path_to_utf8(selected));
     if (text.empty()) {
@@ -233,7 +256,7 @@ Validation validate_install(const fs::path& selected, bool nested_ok) {
     const std::string leaf = lower_ascii(path_to_utf8(base.filename()));
 
     std::vector<fs::path> roots;
-    if ((leaf == "corruption" || leaf == "gamedata") && base.has_parent_path()) roots.push_back(base.parent_path());
+    if ((leaf == "corruption" || leaf == "gamedata" || leaf == "eawx") && base.has_parent_path()) roots.push_back(base.parent_path());
     roots.push_back(base);
     if (nested_ok && directory_exists(base)) {
         std::error_code error;
@@ -243,17 +266,28 @@ Validation validate_install(const fs::path& selected, bool nested_ok) {
             if (iterator->is_directory(type_error)) roots.push_back(iterator->path());
         }
     }
-    RootCheck first;
     for (std::size_t index = 0; index < roots.size(); ++index) {
-        RootCheck check = check_root(roots[index]);
-        if (check.ok) {
+        mods::LayoutRequest request;
+        request.selected = roots[index];
+        request.base = chosen_base;
+        request.base_candidates = base_candidates;
+        const mods::LayoutResult result = mods::resolve_game_layout(request);
+        if (result.layout) {
+            validation = {};
             validation.ok = true;
-            validation.root = check.root;
+            validation.root = result.layout->root;
+            validation.edition = result.layout->edition;
+            if (result.layout->split) validation.base = result.layout->base;
             return validation;
         }
-        if (index == 0) first = std::move(check);
+        // The first folder's message, unless a later one is a 2007 game that only lacks its base game.
+        const bool base_missing = result.problem == mods::LayoutProblem::no_base
+            && !find_child_ci(roots[index], "corruption") && lower_ascii(path_to_utf8(roots[index].filename())) != "corruption";
+        if (index == 0 || (base_missing && !validation.base_missing)) {
+            validation.error = describe(result, roots[index]);
+            validation.base_missing = base_missing;
+        }
     }
-    validation.error = first.error;
     return validation;
 }
 
@@ -266,9 +300,14 @@ void add_unique(std::vector<Install>& installs, Install install) {
 
 std::vector<Install> discover_installs(const RegistryReader& registry) {
     std::vector<Install> installs;
+    const std::vector<fs::path> bases = find_base_candidates(registry);
     for (const Candidate& candidate : find_candidates(registry)) {
-        const Validation validation = validate_install(candidate.path, candidate.nested_ok);
-        if (validation.ok) add_unique(installs, {validation.root, candidate.source});
+        const Validation validation = validate_install(candidate.path, candidate.nested_ok, bases);
+        if (!validation.ok) continue;
+        // The player knows the 2007 versions by their edition, not by where the record of them was found.
+        const std::string source = validation.edition == mods::GameEdition::steam
+            ? candidate.source : std::string(mods::edition_name(validation.edition));
+        add_unique(installs, {validation.root, source, validation.base});
     }
     return installs;
 }

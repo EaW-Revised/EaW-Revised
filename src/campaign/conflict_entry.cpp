@@ -150,14 +150,21 @@ core::Result<ConflictEntry> build_conflict_entry(const ConflictRecord& record,
     auto built = skirmish::build_selected_start(selected_fixture, inputs, selected, true, map_filter);
     if (!built) return core::Result<ConflictEntry>::failure(built.error());
     auto start = std::move(built).value();
-    // Background GC players can own map/orbital/upgrade objects without becoming contenders.
-    for (auto& player : start.players) if (player.player.player_id != record.invader && player.player.player_id != record.defender) {
+    // Background GC players can own map/orbital/upgrade objects without becoming contenders. WST-120: in a story battle the
+    // human takes part even as neither side.
+    const bool story_battle = !record.story_plot.empty() && !record.corruption_mission;
+    const auto takes_part = [&](const tactical::PlayerId owner) {
+        return owner == record.invader || owner == record.defender
+            || (story_battle && std::any_of(fixture.slots.begin(), fixture.slots.end(),
+                [&](const auto& slot) { return slot.slot == owner && slot.human; }));
+    };
+    for (auto& player : start.players) if (!takes_part(player.player.player_id)) {
         player.player.flags = 0; player.lobby = false; player.human = false;
     }
-    for (auto& player : start.setup.players) if (player.player_id != record.invader && player.player_id != record.defender) player.flags = 0;
+    for (auto& player : start.setup.players) if (!takes_part(player.player_id)) player.flags = 0;
     // The builder derived beacon rules while every lobby seat was commandable; only contenders keep one.
     std::erase_if(start.setup.beacon_rules, [&](const auto& rule) {
-        return rule.player != record.invader && rule.player != record.defender;
+        return !takes_part(rule.player);
     });
     // Placement runs with dense scratch IDs. Only after every shared placement pass finishes
     // do we translate to persistent IDs and allocate battle-only objects in creation order.
@@ -191,7 +198,7 @@ core::Result<ConflictEntry> build_conflict_entry(const ConflictRecord& record,
     start.setup.skirmish->campaign_origin = true;
     // Background owner bindings are not commandable lobby seats (SKSU contract).
     std::erase_if(start.setup.skirmish->slots, [&](const auto& slot) {
-        return slot.player != record.invader && slot.player != record.defender;
+        return !takes_part(slot.player);
     });
     // Replay closure includes reserve types too: a later arrival needs the same content identity.
     for (auto& slot : start.setup.skirmish->slots) {

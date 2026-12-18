@@ -62,6 +62,7 @@ public:
     [[nodiscard]] bool campaign_briefing(std::string_view event_name);
     // WST-48: a story's command-bar movie (the speaker's hologram) in the battle HUD's movie slot, and its stop.
     void play_story_movie(std::string_view movie, bool loop);
+    void stop_story_music(); // OPC-22: a galactic story script stops the battle's music
     void stop_story_movie();
     [[nodiscard]] bool command_bar_movie_playing() const;
     [[nodiscard]] bool battlecam_active() const;
@@ -215,7 +216,7 @@ public:
         std::filesystem::path replay_input;
         std::filesystem::path battle_save_input;
         // Camera target x/y/z, zoom and yaw from optional presentation hints.
-        std::optional<std::array<float, 5>> battle_save_camera;
+        std::optional<std::array<float, 6>> battle_save_camera;
         std::function<std::string(const presentation::ui::SavedGameRequest&)> battle_load;
         bool battle_save_keep_inputs{};
         std::shared_ptr<SavedBattlePreparation> saved_preparation{}; // see live_session::Options::saved_preparation

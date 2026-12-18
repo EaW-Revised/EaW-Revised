@@ -5,9 +5,9 @@ Contract for the Lua sandbox (legacy EAWR-247),
 scheduler of the authoritative Lua profile. It implements the
 [multiplayer readiness](multiplayer-readiness.md) policy with the amendments listed there,
 on the soft-float VM of the [numeric profile](lua-numeric-profile.md). The
-[P0 host](lua-runtime.md) is unchanged. Policy identity `eawr-lua-sandbox-v4` (v2 meters the
+[P0 host](lua-runtime.md) is unchanged. Policy identity `eawr-lua-sandbox-v5` (v2 meters the
 table library and `string.rep`; v3 adds metered pattern matching and the memory quota; v4 accepts
-`gcinfo`, `print` and `loadstring` as described under the library surface), random
+`gcinfo`, `print` and `loadstring` as described under the library surface; v5 counts a script by its program), random
 stream identity `eawr-script-rng-v1`; changing a rule below needs a new identity, and both
 belong to session identity, to saved state and to state hashes ([persistence](lua-persistence.md)).
 v2 (2026-09-27) charges the table library's size-driven loops and `string.rep` to the budget
@@ -21,7 +21,10 @@ state hash also differs from v3 without any script behaving differently: the sav
 identity, the manifest digest, each instance's logical-memory baseline (the new globals count toward it), the
 protected-name list and the saved globals (`print`, `gcinfo` and `loadstring` are plain C functions now,
 `newproxy` is gone), so golden hashes of scripts that call none of those names move once, identically on
-every v4 peer.
+every v4 peer. v5 (2026-12-12) counts a script by the program it compiles to (CS-05, CS-06): no digest covers its
+text, and the memory account leaves out debug records and the compiler's own working memory. Every state hash of a session with
+scripts moves once. The scripts behave as before, except that one near the memory quota reaches it later. A v4 save or
+session is rejected.
 
 Code: `src/script/sflua/sflua_sandbox.*` (inside the VM) and
 `include/eawr/script/authoritative/` with `src/script/authoritative/` (scheduler). The
@@ -195,8 +198,29 @@ configured directory's `?.lua` and `?.lc` are tried in order against the manifes
 chunk runs with no arguments and one result while `_REQUIREDNAME` holds the request, nil
 becomes `true`, and failures are not cached. A module that fails to compile ends the
 search. A request that matches no manifest module faults with `EAWR-SCRIPT-0207`, as does
-any precompiled chunk: FoC ships its scripts as source. Compiling is the only place where
+any precompiled chunk that is not one of the game's own ([below](#compiled-scripts)).
+Compiling is the only place where
 identities are not assigned (the compiler's own tables use table keys).
+
+## Compiled scripts
+
+Steam has the game's Lua scripts as source in `64Patch.meg`, over compiled ones in `config.meg`. The older editions (disc,
+GOG) have only the compiled ones. Both run on the same VM; the code has no case for an edition.
+
+| ID | Rule | Evidence |
+|---|---|---|
+| CS-01 | A compiled script and its source are the same program: same constants, instructions, parameters, stack sizes and first lines. | `compiled_scripts_stock` compiles the source with Lua 5.0.2 and compares every script that the install has in both forms |
+| CS-02 | A session accepts compiled code only from an archive of the game itself (layers `base` and `expansion`). `script::read_script` looks at the origin when it reads the file, and the bytes carry the answer to the loader in a `ScriptText`. The chunk is converted as in [PGLua chunks](behaviour/pglua-chunks.md) and named like a source module. | CS-01; project policy |
+| CS-03 | All other compiled code is refused with `EAWR-SCRIPT-0207`: from a mod's folder or archive (also one that takes the place of a game archive), from any loose file, in `loadstring`, or not in the game's chunk format. A mod must ship source. Lua 5.0.2 checks the instructions of a chunk when it loads one, but the project does not rely on that check against hostile code. | project policy; `compiled_scripts_contracts` |
+| CS-04 | Where the engine searches script text for names, it reads source without its comments, and for a compiled script a listing instead: its globals, fields, literals and calls. The answers are those for the source. `t.NAME` and `t["NAME"]` compile alike; a name in capitals that is assigned into a global table is listed as the second form. | `compiled_scripts_stock` compares the answers for every script that the install has in both forms |
+| CS-05 | A session module keeps no debug records after it loads: no line numbers and no names of locals or upvalues, from source as from compiled code. So a Lua error has the same text in both (line 0, no local name), and `pcall`, the memory account and the state hash agree. The line numbers of a source module stay on the host's side, which puts them into its diagnostics; no script, save or hash sees them. Loading charges the memory account with the loaded program: its main function, and each prototype with its items and string constants. | project policy; `compiled_scripts_stock` gets the same account for both forms of every script |
+| CS-06 | In every digest and identity a script is the program it compiles to (`script::program_digest`): constants, instructions, parameters and stack sizes, without debug records. A script that does not load, refused compiled code too, counts by its bytes. | CS-01; project policy. `compiled_scripts_stock` gets the same digest for both forms of every script, and the same state digests from both forms of the library |
+
+So a session on compiled scripts has the state hashes of one on the source. Two source files that differ only in comments or layout
+count as one script too. No list of the game's scripts is stored.
+
+The text of a Lua error in a session module therefore names the script but no line and no local variable, on every edition
+(CS-05). Chunks of `loadstring` keep both; only source can be given to it.
 
 ## Time and randomness
 
@@ -219,9 +243,10 @@ rejects words below 2^64 mod b, each rejected word consuming a draw; a unit draw
 galactic story-script host (below).
 
 **Free stream (RGC-195..199).** A stream also has a second, *free* draw counter: `RandomStream::next_free_word` is
-`random_word(free_stream_seed, tick, instance, free_draw)` under a fixed seed that no game start, load or campaign
-start changes (retail's free generator is built once with a constant seed and never reseeded, RGC-197), so the words
-of a free draw do not follow the session seed. The two counters share the one saved `draws` value: the game
+`random_word(free_stream_seed ^ session_seed, tick, instance, free_draw)` (RGC-197a). Retail's free generator is built
+once per process with a constant seed and never reseeded (RGC-197), so its numbers depend on what the process drew
+before; a replay cannot carry that, and keying the stream by the session seed lets each new game roll its own numbers
+while a replay or reload repeats them. The two counters share the one saved `draws` value: the game
 stream's in the low 32 bits (all that existed before, so streams that take no free draw have their old bytes and
 hashes) and the free stream's in the high 32 bits. The free counter is therefore saved, restored, hashed and rolled
 back with the instance, like every other draw, and a free draw never moves the game stream. Retail's free generator is
@@ -280,7 +305,7 @@ the campaign does not register is a named fault that stages nothing. A reward th
   sampling on the smallest covering bit mask over 15-bit steps; equal bounds return the bound without a draw; a span
   above 32766 is cut to 32766 with a diagnostic (RGC-198; the release build's cut is unverified). A non-number
   first argument reports `EAWR-SCRIPT-0210` and still draws over the default range, a non-number second argument one
-  over 0..first (RGC-195). In a single-player game the one- and two-argument `Free_Random` draw from the free
+  over 0..first (RGC-195). Arguments after the second are not read (RGC-195a). In a single-player game the one- and two-argument `Free_Random` draw from the free
   stream and the no-argument form from the game stream; in a multiplayer game `Free_Random` raises one
   `EAWR-SCRIPT-0217` warning and is the plain `GameRandom` call on the game stream (RGC-196/199). `GameRandom.Get_Float`
   stays an unbound named fault (EAWR-SCRIPT-0215) until its contract is sourced for this host.
@@ -409,7 +434,7 @@ the partitioned and the ordered immediate service alike.
 **Host-side work.** A binding call does work the script's own steps do not show, so it is charged too, in
 deterministic units, to the same instruction budget: one unit per value and per byte of every argument crossing
 into the host, of every result handed back, of every staged command, posted event and diagnostic, and one unit per
-world record a query scans (the object search visits every actor on each call). A loop of large calls therefore
+world record a query scans (the galactic `Find_All_Objects_Of_Type` over a batch visits only the rows its type or owner filter can name, from an index of the published world built once per service, plus the batch's own writes; a category or property filter alone visits every actor). A loop of large calls therefore
 ends at the budget (`EAWR-SCRIPT-0205`) after a bounded amount of host copying. Staging is capped by count as well,
 per instance and service: 4,096 commands, 4,096 posted events and 1,024 diagnostics (`Quotas::staged_*`); reaching
 one is the logical-quota fault (`EAWR-SCRIPT-0208`; the diagnostic names which one). The galactic story host raises the cap to 32,768 (commands and staged presentation requests), because selector-style menu scripts re-click every button on each choice and the original has no per-service cap (Tactics Reborn's selector stages 5,564 commands in its busiest service). Presentation requests the host marks as coalescing (the story GUI calls) replace an earlier request of the same key, so they count once per call kind and component; a presentation request past the cap is dropped with one warning diagnostic per service, not a fault. The caps are fixed limits of the host and are not saved. An
@@ -432,21 +457,21 @@ allocator, on table or stack capacities or on when the collector runs. A string 
 its length; a table 64, plus 32 per non-nil entry; a closure 32, plus 8 per upvalue slot
 of a Lua closure and 16 per value of a C closure; an upvalue 32; a userdata 40 + its
 payload; a thread 8,192, which covers 512 stack slots, plus 16 per slot above them; a
-prototype 128, plus 8 per instruction (with its line information), 16 per constant, 8
-per child prototype, 16 per local variable record and 8 per upvalue name.
+prototype 128, plus 8 per instruction (with its line information), 16 per constant and 8
+per child prototype. Records of local variables and upvalue names do not count.
 
 The account is the last measurement plus what was charged since. Charges come before the
 object exists: every string a script operation asks for (whether or not an equal string
 is already interned), every new table, every write into a nil slot of a table, every
 closure (a Lua closure's slots are charged as if each opened a new upvalue), userdata and
-thread, every prototype the compiler creates and each item it appends to one, and at
+thread, every prototype `loadstring` creates and each item it appends to one, and at
 every call the running thread's stack above its high-water mark once it is past the
 allowance. A concatenation (`..`, and `table.concat`, `string.rep` and `gsub` results,
 which concatenate through it) checks its result string's charge before it allocates and
 fills the buffer for that string, so a result over the quota faults first. A measurement
 walks the graph reachable from the registry and the main thread over the edges the save
 follows ([persistence](lua-persistence.md)), and from a prototype also to its nested
-prototypes, constants, source name, local and upvalue names, and sums the sizes above; it runs at the end of an instance's service once half the last
+prototypes, constants and source name, and sums the sizes above; it runs at the end of an instance's service once half the last
 measurement (at least 256 KiB) was charged since, or when a stack went past the
 allowance, so garbage stops counting and the walks cost a fixed share of the charges.
 A save and its load hold the same graph, so they measure the same; both numbers are

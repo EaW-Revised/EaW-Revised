@@ -1,6 +1,7 @@
 #include "viewer_host_internal.hpp"
 #include "audio_output.hpp"
 #include "startup_trace.hpp"
+#include "eawr/mods/game_layout.hpp"
 #include "eawr/sim/tactical/replay.hpp"
 #include <charconv>
 #include <godot_cpp/classes/rendering_server.hpp>
@@ -43,6 +44,19 @@ void ViewerHost::read_host_options(const PackedStringArray& arguments) {
         };
         if (argument == "--eawr-game-root") {
             if (!take_path(options_->game_root)) break;
+        } else if (argument == "--eawr-base-root") {
+            std::filesystem::path base;
+            if (!take_path(base)) break;
+            mods::set_split_base(std::move(base));
+        } else if (argument == "--eawr-steam-patches") {
+            std::filesystem::path steam;
+            if (!take_path(steam)) break;
+            const auto folders = mods::game_folders(steam);
+            const auto set = vfs::use_steam_patches(folders.expansion / "Data", folders.base / "Data");
+            if (!set) options_->profile_error = "--eawr-steam-patches: " + core::format_diagnostic(set.error());
+        } else if (argument == "--eawr-shared-files") {
+            if (const auto set = vfs::use_shared_files(true); !set)
+                options_->profile_error = "--eawr-shared-files: " + core::format_diagnostic(set.error());
         } else if (argument == "--eawr-mod-root") {
             if (!take_path(options_->mod_root)) break;
         } else if (argument == "--eawr-profile") {

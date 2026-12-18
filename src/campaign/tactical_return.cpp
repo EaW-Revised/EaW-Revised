@@ -114,10 +114,16 @@ LinkedResolution linked_resolution(const ConflictRecord& conflict, const gc::Pla
     return value == 1 ? LinkedResolution::retreat_player : value == 2 ? LinkedResolution::retreat_ai : LinkedResolution::destroy_ai;
 }
 core::Result<TacticalReturnPlan> plan_tactical_return(const ConflictRecord& conflict,
-    BattleResult result, const gc::GalacticSnapshot& snapshot) {
-    if (result.conflict != conflict.id || result.forces.size() != conflict.forces.size()
-        || (result.winner != conflict.invader && result.winner != conflict.defender)
-        || (result.retreat_player && *result.retreat_player != conflict.invader && *result.retreat_player != conflict.defender))
+    BattleResult result, const gc::GalacticSnapshot& snapshot, const bool story_victory) {
+    const auto side = [&](const gc::PlayerId player) { return player == conflict.invader || player == conflict.defender; };
+    // WST-120 / WGM-55: a story battle also holds campaign players of neither side, and one of them can win or withdraw.
+    const auto takes_part = [&](const gc::PlayerId player) {
+        return side(player) || (!conflict.story_plot.empty() && !conflict.corruption_mission
+            && std::any_of(conflict.tactical.players.begin(), conflict.tactical.players.end(),
+                [&](const auto& row) { return row.player_id == player; }));
+    };
+    if (result.conflict != conflict.id || result.forces.size() != conflict.forces.size() || !takes_part(result.winner)
+        || (result.retreat_player && !takes_part(*result.retreat_player)))
         return fail<TacticalReturnPlan>("tactical result does not match its conflict");
     std::map<sim::EntityId, gc::PlayerId> losses;
     for (std::size_t i = 0; i < conflict.forces.size(); ++i) {
@@ -208,7 +214,11 @@ core::Result<TacticalReturnPlan> plan_tactical_return(const ConflictRecord& conf
         return departs(snapshot, fleet, [&](const sim::EntityId id) { return losses.contains(id); });
     };
     bool nonwinner_retreat{};
-    const auto loser = out.result.winner == conflict.invader ? conflict.defender : conflict.invader;
+    const auto loser = beaten_side(conflict, out.result.winner);
+    // WGM-55: neither side won. Without a retreating player both sides' fleets leave; a story VICTORY counts the defender as the
+    // retreating one, so the invader stays.
+    const bool both_leave = !side(out.result.winner) && !out.result.retreat_player && !story_victory
+        && conflict.layer == BattleLayer::space;
     // WST-134: a linked mission's resolution decides about the losing defender instead; a losing attacker still retreats.
     const bool resolved = loser == conflict.defender && linked_resolution(conflict, out.result.winner, snapshot) != LinkedResolution::none;
     if (resolved && out.result.retreat_player == loser) out.result.retreat_player.reset();
@@ -221,7 +231,7 @@ core::Result<TacticalReturnPlan> plan_tactical_return(const ConflictRecord& conf
     // WGM-201 / WAR-57: a surface loss leaves unrelated space fleets in orbit.
     const bool retained_raid = losing_raid && std::any_of(snapshot.fleets().begin(), snapshot.fleets().end(),
         [&](const auto& fleet) { return fleet.owner == conflict.invader && fleet.raid_destination == conflict.planet; });
-    if (out.result.retreat_player && (conflict.layer == BattleLayer::space || losing_raid))
+    if (out.result.retreat_player && side(*out.result.retreat_player) && (conflict.layer == BattleLayer::space || losing_raid))
         for (auto at = snapshot.fleets().rbegin(); at != snapshot.fleets().rend(); ++at)
         if (at->owner == *out.result.retreat_player && at->orbit == conflict.planet && !at->motion.transit
             && (!retained_raid || at->raid_destination == conflict.planet) && (!nonwinner_retreat || mobile_fleet(*at)))
@@ -231,6 +241,16 @@ core::Result<TacticalReturnPlan> plan_tactical_return(const ConflictRecord& conf
         if (conflict.forces[i].owner == *out.result.retreat_player && out.result.forces[i].disposition == ForceDisposition::survived
             && std::find(out.retreat_fleets.begin(), out.retreat_fleets.end(), conflict.forces[i].parent) != out.retreat_fleets.end())
             out.result.forces[i].disposition = ForceDisposition::retreated;
+    if (both_leave) {
+        for (auto at = snapshot.fleets().rbegin(); at != snapshot.fleets().rend(); ++at)
+            if (at->owner == conflict.invader && at->orbit == conflict.planet && !at->motion.transit && mobile_fleet(*at))
+                out.invader_retreat_fleets.push_back(at->id);
+        for (std::size_t i = 0; i < conflict.forces.size(); ++i)
+            if (conflict.forces[i].owner == conflict.invader && out.result.forces[i].disposition == ForceDisposition::survived
+                && std::find(out.invader_retreat_fleets.begin(), out.invader_retreat_fleets.end(), conflict.forces[i].parent)
+                    != out.invader_retreat_fleets.end())
+                out.result.forces[i].disposition = ForceDisposition::retreated;
+    }
     return core::Result<TacticalReturnPlan>::success(std::move(out));
 }
 core::Result<void> apply_tactical_return(gc::GalacticSession& galaxy, const ConflictRecord& conflict,
@@ -277,6 +297,20 @@ core::Result<void> apply_tactical_return(gc::GalacticSession& galaxy, const Conf
             const auto selected = retreat_destination(*snapshot, conflict.planet, *plan.result.retreat_player, surface);
             if (!selected) return core::Result<void>::failure(selected.error());
             applied = galaxy.apply_retreat_return(*plan.result.retreat_player, conflict.planet, selected.value(), surface, live);
+            if (!applied) return applied;
+        }
+    }
+    if (!plan.invader_retreat_fleets.empty()) {
+        if (auto refreshed = galaxy.refresh_movement_access(executor); !refreshed) return refreshed;
+        const auto snapshot = galaxy.snapshot();
+        std::vector<gc::FleetId> live;
+        for (const auto id : plan.invader_retreat_fleets)
+            if (std::any_of(snapshot->fleets().begin(), snapshot->fleets().end(), [&](const auto& fleet) { return fleet.id == id; }))
+                live.push_back(id);
+        if (!live.empty()) {
+            const auto selected = retreat_destination(*snapshot, conflict.planet, conflict.invader, false);
+            if (!selected) return core::Result<void>::failure(selected.error());
+            applied = galaxy.apply_retreat_return(conflict.invader, conflict.planet, selected.value(), false, live);
             if (!applied) return applied;
         }
     }

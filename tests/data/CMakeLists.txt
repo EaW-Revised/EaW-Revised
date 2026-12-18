@@ -25,6 +25,15 @@ target_compile_features(xml_namespace_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(xml_namespace_tests)
 add_test(NAME xml_namespace_contracts COMMAND xml_namespace_tests)
 
+# The data rules (docs/game-data-rules.md): the rules on invented objects, then on the installed game.
+add_executable(game_data_rules_tests game_data_rules_tests.cpp)
+target_include_directories(game_data_rules_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/data")
+target_link_libraries(game_data_rules_tests PRIVATE eawr::assets eawr::data eawr::vfs)
+target_compile_features(game_data_rules_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(game_data_rules_tests)
+add_test(NAME game_data_rules_contracts COMMAND game_data_rules_tests contracts)
+eawr_add_game_data_test(NAME game_data_rules_stock COMMAND game_data_rules_tests stock)
+
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(
     NAME data_schema_contract_generator

@@ -472,6 +472,14 @@ void LiveSessionView::note_preload_fallback(const tactical::PlayerId owner, cons
     godot::UtilityFunctions::printerr(godot::String(message.c_str()));
 }
 
+// Projectile pools append model slots to the population on their own. Every path that numbers a new slot takes them over
+// first, so that the next index of placed_ships_ is the next slot of the population.
+void LiveSessionView::adopt_composed_slots(const std::span<const BattleScene::PlacedUnit> composed) {
+    if (composed.size() <= placed_ships_.size()) return;
+    const auto added = composed.subspan(placed_ships_.size());
+    placed_ships_.insert(placed_ships_.end(), added.begin(), added.end());
+}
+
 bool LiveSessionView::warm_campaign_slots(BattleScene& population, GodotRenderer& renderer) {
     if (options_.land || !start_ || !arrival_slots_.filesystem || !arrival_slots_.catalog) return true;
     FrameTimer load_timer(&arrival_slots_.warm_ms);
@@ -479,11 +487,7 @@ bool LiveSessionView::warm_campaign_slots(BattleScene& population, GodotRenderer
     try {
         // Other loading owners may already have appended model pools. Adopt
         // their placements before deriving any new hull/clone indices.
-        const auto composed = population.placed_units();
-        if (composed.size() > placed_ships_.size()) {
-            const auto added = composed.subspan(placed_ships_.size());
-            placed_ships_.insert(placed_ships_.end(), added.begin(), added.end());
-        }
+        adopt_composed_slots(population.placed_units());
         std::map<Key, ReserveWarmCost> indexed;
         std::map<Key, std::size_t> recipes;
         // Only reusable owner/type slots count: previews and station-gated copies
@@ -843,6 +847,17 @@ void LiveSessionView::note_undrawn(const std::string& type_name, const UndrawnRo
         godot::UtilityFunctions::print(godot::String::utf8(line->c_str()));
 }
 
+// A unit never takes a projectile pool's slot, whose model it would be drawn with. The view's and the population's
+// indices agree (adopt_composed_slots); this is checked where a unit takes a slot.
+bool LiveSessionView::takes_projectile_slot(const std::size_t ship) const {
+    if (!arrival_slots_.population) return false;
+    const auto composed = arrival_slots_.population->placed_units();
+    if (ship >= composed.size() || !composed[ship].projectile_slot) return false;
+    const auto message = "EAWR live slot refused: slot=" + std::to_string(ship) + " is a projectile's";
+    godot::UtilityFunctions::printerr(godot::String(message.c_str()));
+    return true;
+}
+
 std::optional<std::size_t> LiveSessionView::ship_of(const sim::EntityId entity, const tactical::TypeId type,
                                                 const tactical::PlayerId owner) {
     const auto drawn = [&](const std::size_t ship) -> std::optional<std::size_t> {
@@ -865,6 +880,7 @@ std::optional<std::size_t> LiveSessionView::ship_of(const sim::EntityId entity, 
     for (LaunchSlot& candidate : launch_slots_) {
         // The model and its death clone were composed with this owner's lobby colour.
         if (candidate.bound || candidate.type != type || candidate.station_owner != owner || candidate.required_station != 0) continue;
+        if (takes_projectile_slot(candidate.ship)) continue;
         LaunchSlot& slot = bind_slot_identity(entity, candidate, type, owner);  // the candidate, or the shadow slot
         if (slot.clone) {
             if (!arrival_slots_.population || !arrival_slots_.renderer) {
@@ -875,6 +891,7 @@ std::optional<std::size_t> LiveSessionView::ship_of(const sim::EntityId entity, 
         }
         slot.bound = true;
         launched_ship_of_entity_.emplace(entity, slot.ship);
+        bind_debris(entity, slot.ship);
         note_spawned(type);
         real_peak_ = std::max(real_peak_, launched_ship_of_entity_.size());
         if (slot.clone) death_clones_.emplace(entity, launch_clones_[*slot.clone]);
@@ -886,6 +903,7 @@ std::optional<std::size_t> LiveSessionView::ship_of(const sim::EntityId entity, 
         auto& slot = launch_slots_.back();
         slot.bound = true;
         launched_ship_of_entity_.emplace(entity, *ship);
+        bind_debris(entity, *ship);
         note_spawned(type);
         bind_slot_identity(entity, slot, type, owner);
         real_peak_ = std::max(real_peak_, launched_ship_of_entity_.size());
@@ -965,6 +983,16 @@ std::optional<std::size_t> LiveSessionView::grow_land_transport(const units::Lan
     return ship;
 }
 
+// #10721: the breakoff props follow the unit into its slot; debris_ is null on land and before attach_debris.
+void LiveSessionView::bind_debris(const sim::EntityId entity, const std::size_t ship) {
+    if (!debris_ || !tables_ || !content_ || !arrival_slots_.population || !arrival_slots_.renderer
+        || !arrival_slots_.filesystem) return;
+    adopt_composed_slots(arrival_slots_.population->placed_units());
+    const PlayUploads play_uploads(arrival_slots_.renderer, phase_ == Phase::running);
+    debris_->bind(entity, ship, *tables_, content_->combat, placed_ships_, *arrival_slots_.population,
+                  *arrival_slots_.renderer, *arrival_slots_.filesystem);
+}
+
 std::optional<std::size_t> LiveSessionView::grow_launch_slot(const sim::EntityId entity,
     const tactical::TypeId type, const tactical::PlayerId owner, const std::optional<std::uint64_t> stepped) {
     // Planned launches may outgrow the warm pool. Purchase provenance remains
@@ -1024,13 +1052,8 @@ std::optional<std::size_t> LiveSessionView::grow_launch_slot(const sim::EntityId
     std::optional<core::load_profile::DetailScope> slot_phase; // detail only: which part of this step the time goes to
     slot_phase.emplace(core::load_profile::Phase::slot_prologue);
     if (!launch && !structure && !survivor && !debug_spawn) --arrival_slots_.remaining; // deterministic work budget, independent of elapsed frame time
-    // Projectile pools append model slots independently. Keep this metadata indexed by
-    // the population's actual slots before adding a hull and its death clone.
-    const auto composed = arrival_slots_.population->placed_units();
-    if (composed.size() > placed_ships_.size()) {
-        const auto added = composed.subspan(placed_ships_.size());
-        placed_ships_.insert(placed_ships_.end(), added.begin(), added.end());
-    }
+    // Before adding a hull and its death clone.
+    adopt_composed_slots(arrival_slots_.population->placed_units());
     // #10181: a model of this owner and type that already stands in a slot (alive or dying; a free one was bound before
     // this call) is copied, as the hangar warm does: no file is read and nothing is composed again.
     if (!stepped && !options_.land) {
@@ -1226,6 +1249,7 @@ bool LiveSessionView::append_recipe_copy(BattleScene& population, GodotRenderer&
     const LaunchSlot recipe = launch_slots_[recipe_index];
     // A death clone that already played is parked; its pieces come back first, or the copy would have none.
     if (recipe.clone) population.restore_live_ship(renderer, launch_clones_[*recipe.clone].ship);
+    adopt_composed_slots(population.placed_units());
     const auto first = placed_ships_.size();
     if (first >= std::numeric_limits<sim::EntityId>::max() / 4U) return false;
     auto hull = placed_ships_[recipe.ship];
@@ -1242,13 +1266,15 @@ bool LiveSessionView::append_recipe_copy(BattleScene& population, GodotRenderer&
     launch_slots_.reserve(launch_slots_.size() + 1);
     launch_clones_.reserve(launch_clones_.size() + (clone ? 1U : 0U));
     const auto appended = population.append_model_proxies(renderer, recipe.ship, std::span(&hull, 1));
-    if (appended.outcome != GodotRenderer::ProxyOutcome::reserved) return false;
+    // The hand-out's invariant: the slot this view numbers is the slot the model went to. Any other one holds another
+    // model (a projectile pool's), which the craft would be drawn with.
+    if (appended.outcome != GodotRenderer::ProxyOutcome::reserved || appended.first_slot != first) return false;
     arrival_slots_.hangar_proxy_bytes += appended.bytes;
     placed_ships_.push_back(std::move(hull));
     population.rest_live_ship(renderer, first); // the source may be mid S-foil or deploy; a new unit starts at rest
     if (wreck) {
         const auto added = population.append_model_proxies(renderer, launch_clones_[*recipe.clone].ship, std::span(&*wreck, 1));
-        if (added.outcome != GodotRenderer::ProxyOutcome::reserved) return false;
+        if (added.outcome != GodotRenderer::ProxyOutcome::reserved || added.first_slot != first + 1) return false;
         arrival_slots_.hangar_proxy_bytes += added.bytes;
         placed_ships_.push_back(std::move(*wreck));
         population.rest_live_ship(renderer, first + 1);

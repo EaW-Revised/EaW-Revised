@@ -285,6 +285,63 @@ void oversized_flight_allowance() {
     expect(d::valid_flight(zero), "RFL-16: zero allowance keeps the existing accepted domain");
 }
 
+// RFL-05/16: a rocket that does not stop at its target radius is extended past the aim, about ten units for
+// each authored one. A flight distance of 300000 launches and hits, with the authored seeded offsets (#10749).
+void long_extension_launches_and_hits() {
+    std::vector<std::uint8_t> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter pool(workers);
+        // Diagonal aims in all four quadrants: an axis-aligned route leaves the offset axes' products at zero.
+        const std::vector<m::Vec3> aims{at(1200, 900), at(-1200, 900, 100), at(-900, -1200), at(900, -1200, -100)};
+        std::vector<t::Projectile> flying;
+        std::vector<std::uint8_t> hit(aims.size()), done(aims.size()), succeeded(aims.size(), 1);
+        for (std::size_t index = 0; index < aims.size(); ++index) {
+            auto flight = rocket_profile();
+            flight.target_radius = false; flight.authored_distance = q(300000);
+            flight.curve_distance = q(50); flight.curve_offset = q(30); flight.straight_distance = q(40);
+            auto projectile = launch(flight, aims[index]);
+            projectile.id = index + 1;
+            flying.push_back(projectile);
+        }
+        const auto ran = pool.execute_phase("rocket-long-extension", flying.size(), [&](const std::size_t index) {
+            const auto& aim = aims[index];
+            const auto low = minus(aim, at(100, 100, 100));
+            const auto high = plus(aim, at(100, 100, 100));
+            d::CollectionTrees collidables;
+            const std::vector<d::CollectionTrees::Member> members{{2, 2, {low, high}}};
+            collidables.update(members, 0);
+            t::CombatProfile profile;
+            profile.collision = t::CollisionBox{low, high};
+            d::CombatUnit target;
+            target.id = 2; target.owner = 2; target.profile = &profile;
+            target.transform = m::to_matrix(m::identity_quat(), {}).value();
+            d::CombatWorld world;
+            const std::vector<t::SnapshotPlayer> players{{1, 1, false}, {2, 2, false}};
+            world.relationships = players; world.units = {target}; world.projectile_collection = &collidables;
+            world.seed = 10749;
+            d::ProjectileScratch scratch;
+            for (std::uint64_t frame = 1; frame <= 120 && !done[index]; ++frame) {
+                world.frame = frame;
+                const auto result = d::step_projectile(world, flying[index], scratch);
+                if (!result) { succeeded[index] = 0; return; }
+                flying[index] = result.value().projectile;
+                hit[index] = result.value().hit == 2 ? 1 : 0;
+                done[index] = result.value().expired || result.value().hit ? 1 : 0;
+            }
+        });
+        expect(static_cast<bool>(ran), "RFL-05: partitioned long-extension flight completes");
+        std::vector<std::uint8_t> bytes;
+        for (std::size_t index = 0; index < flying.size(); ++index) {
+            expect(succeeded[index] && flying[index].flight->path_initialized,
+                "RFL-05: a 300000 flight distance builds its path");
+            expect(hit[index] != 0, "RFL-05: the long-extension rocket reaches its target");
+            d::append_projectile(bytes, flying[index]);
+        }
+        if (workers == 1) reference = bytes;
+        else expect(bytes == reference, "RFL-05: long-extension paths agree on 1/2/4/8 workers");
+    }
+}
+
 m::Vec3 spline_end(const t::FlightState& flight) {
     if (flight.path.empty()) return {};
     const auto& last = flight.path.back();
@@ -1094,6 +1151,7 @@ int main() {
     run("default_endpoints_and_lifetime", default_endpoints_and_lifetime);
     run("unsupported_and_encoding", unsupported_and_encoding);
     run("oversized_flight_allowance", oversized_flight_allowance);
+    run("long_extension_launches_and_hits", long_extension_launches_and_hits);
     run("seeded_spatial_offsets", seeded_spatial_offsets);
     run("extension_and_construction_states", extension_and_construction_states);
     run("seeded_worker_and_target_independence", seeded_worker_and_target_independence);

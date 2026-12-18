@@ -54,4 +54,25 @@ struct LayoutResult {
 // Rules GE-01..06: docs/game-editions.md.
 [[nodiscard]] LayoutResult resolve_game_layout(const LayoutRequest& request);
 
+// The two games' folders under a game root that was already chosen. A Steam root gives <root>/corruption and
+// <root>/GameData as they stand, without a look at anything else (GE-07); so does a root where nothing fits.
+struct GameFolders {
+    std::filesystem::path expansion;
+    std::filesystem::path base;
+};
+[[nodiscard]] GameFolders game_folders(const std::filesystem::path& game_root);
+// The base game of a split install that lies in no place game_folders looks. A program sets it once, from its command
+// line, before anything asks for folders; empty clears it.
+void set_split_base(std::filesystem::path base);
+
+// launch.game_data: which of the game's own files a profile plays with (docs/game-editions.md, GE-10).
+namespace game_data {
+inline constexpr std::string_view installed = "installed";     // the files that are there; stored as ""
+inline constexpr std::string_view shared = "shared";           // the files every edition has
+inline constexpr std::string_view steam_patch = "steam-patch"; // a GOG or disc game uses the Steam version's patch
+[[nodiscard]] constexpr bool known(std::string_view value) {
+    return value.empty() || value == installed || value == shared || value == steam_patch;
+}
+}
+
 } // namespace eawr::mods

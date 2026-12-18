@@ -252,7 +252,8 @@ std::string ViewerHost::queue_saved_battle_checked(const presentation::ui::Saved
     if (const auto* hints = parsed.value().find(checkpoint::SectionId::presentation_hints)) {
         if (const auto decoded = viewer::decode_skirmish_save_hints(hints->bytes); decoded && decoded->camera) {
             const auto& c = *decoded->camera;
-            pending.camera = std::array<float, 5>{c.target[0], c.target[1], c.target[2], c.zoom, c.yaw_degrees};
+            pending.camera = std::array<float, 6>{c.target[0], c.target[1], c.target[2], c.zoom, c.yaw_degrees,
+                c.fov_degrees};
         }
     }
     pending_battle_save_ = std::move(pending);

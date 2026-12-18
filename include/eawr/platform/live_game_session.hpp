@@ -401,6 +401,8 @@ struct LiveAwaitedInput {
     Kind kind{Kind::galaxy_paused};
     sim::EntityId conflict{};
     sim::galactic::PlanetId planet{};
+    // A pending conflict's arbitration: its route, whether Resolve is barred and whether a camera zoom is awaited.
+    std::string detail{};
     // "awaiting_input kind=conflict_choice conflict=N planet=P"
     [[nodiscard]] std::string describe() const;
 };
@@ -642,6 +644,8 @@ public:
     [[nodiscard]] bool debug_used() const noexcept;
     // DC-5 #8378: the agreed setup permits debug commands (the lobby flag, or a single local human). Fixed for the game.
     [[nodiscard]] bool debug_permitted() const noexcept;
+    // #10793: the highest tech level this galaxy supports (the tech cheat refuses above it).
+    [[nodiscard]] std::int64_t supported_tech_level() const noexcept;
     // Wall-clock cost of each parent step after `after` (a session tick), oldest first:
     // `command-source` (the callback, which runs the GC AI) and `session-step`. Never part of a
     // snapshot, hash or replay.
@@ -680,15 +684,31 @@ private:
 // tactical, a single-button alert, a queued campaign conflict) is answered with Fight, while a refused Fight is not retried as
 // Resolve) and gives up on any other wait
 // that stops the session tick from moving for `stall_limit`, naming it. The galaxy's own clock decides what is awaited
-// (awaited_input); nothing here steps or resumes it.
+// (awaited_input); nothing here steps or resumes it. Child battles are played on only for a caller that passes
+// UnattendedBattles.
+struct UnattendedBattle {
+    sim::EntityId conflict{};
+    std::uint64_t loaded_tick{}; // session tick
+    std::optional<std::uint64_t> ended_tick{}; // session tick at which the battle was first seen gone
+    sim::galactic::PlayerId winner{}; // 0: no result was published
+};
+// The caller's battle policy and record, kept across calls. A child battle is unpaused and reported loaded as the viewer
+// does, and its result dialog is dismissed.
+struct UnattendedBattles {
+    // How long a forced battle nobody is asked about may take to set up (its tick stands still); 0 = stall_limit.
+    std::chrono::milliseconds setup_limit{};
+    std::uint64_t tick_limit{}; // session ticks a battle may run before the advance gives up on it (0 = any)
+    std::vector<UnattendedBattle> rows{};
+};
 struct UnattendedAdvance {
     bool reached{};   // wait_for's verdict: the tick published, or the session ended or failed (check failure())
     bool timed_out{}; // `timeout` elapsed first
     std::optional<LiveAwaitedInput> stalled; // the named wait it gave up on
     std::size_t answered{};                  // conflict choices it answered
+    bool battle_over_limit{};                // the last row of UnattendedBattles ran past tick_limit
 };
 [[nodiscard]] UnattendedAdvance advance_unattended(LiveGameSession& live, std::uint64_t tick,
     std::chrono::milliseconds timeout, sim::EntityId& answered_conflict, bool fight = false,
-    std::chrono::milliseconds stall_limit = std::chrono::seconds(20));
+    std::chrono::milliseconds stall_limit = std::chrono::seconds(20), UnattendedBattles* battles = nullptr);
 
 } // namespace eawr::platform

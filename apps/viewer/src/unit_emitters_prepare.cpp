@@ -394,6 +394,7 @@ void UnitEmitters::plan(Ship& ship, const SpacePopulation::LiveShipEmitterView& 
     ship.planned = true;
     ship.states.assign(states.begin(), states.end());
     ship.modes = modes;
+    ship.attack_clip = view.attack_clip;
     ship.wanted.clear();
     if (view.build_clip) {
         ship.build_visibility.resize(view.build_bones.size());

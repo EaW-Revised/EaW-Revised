@@ -1,4 +1,5 @@
 #include "eawr/mods/fingerprint.hpp"
+#include "eawr/mods/game_layout.hpp"
 #include "eawr/mods/profile.hpp"
 
 #include "eawr/core/sha256.hpp"
@@ -28,7 +29,9 @@ std::string loadcheck_chain_fingerprint(const Profile& profile, const fs::path& 
         material += '\n' + layer.key;
         if (!append(steam::path_from_utf8(layer.root))) return {};
     }
-    if (!append(game / "corruption/Data") || !append(game / "GameData/Data")) return {};
+    if (!profile.launch.game_data.empty()) material += "\ngame_data:" + profile.launch.game_data;
+    const auto folders = game_folders(game);
+    if (!append(folders.expansion / "Data") || !append(folders.base / "Data")) return {};
     return core::sha256_hex(std::span(reinterpret_cast<const std::uint8_t*>(material.data()), material.size()));
 }
 

@@ -58,7 +58,7 @@ struct Battle final {
     tactical::VictoryRules victory;
     tactical::EconomyRules economy;
     foc::AiSetup ai;
-    std::map<std::string, std::string> modules;
+    eawr::script::ScriptModules modules;
     std::string map;
 };
 

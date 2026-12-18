@@ -1,5 +1,6 @@
 #include "eawr/core/load_profile.hpp"
 #include "eawr/vfs/vfs.hpp"
+#include "game_data_rules.hpp"
 #include "xml_internal.hpp"
 #include "eawr/diagnostics/owner_census.hpp"
 #include <algorithm>
@@ -196,6 +197,11 @@ const std::vector<RegistryRoot>& Catalog::registry_roots() const noexcept {
 }
 
 
+// Whether the data rules apply to what this file defines: FoC's own archives, not a mod and not a loose file.
+static bool of_the_game(const Profile profile, const vfs::AssetRecord& record) {
+    return profile == Profile::foc && record.origin == vfs::AssetOrigin::archive && record.layer_id == "expansion";
+}
+
 core::Result<LoadResult> load_catalog(const vfs::Vfs& vfs, const Profile profile) {
     return load_catalog(vfs, profile, LoadOptions{});
 }
@@ -278,6 +284,7 @@ core::Result<LoadResult> load_catalog(
     }
 
     std::unordered_set<std::string> active_records;
+    std::unordered_set<std::string> game_sources; // includes from the expansion's own archives
     std::size_t global_registry_order = 0;
     std::optional<core::load_profile::Scope> registry_scope;
     registry_scope.emplace(core::load_profile::Phase::catalog_registry);
@@ -361,8 +368,17 @@ core::Result<LoadResult> load_catalog(
                 [&](core::load_profile::FileCost& cost) { cost.includes = entries; });
         }
         std::size_t local_order = 0;
-        for (const auto file : parsed.value().root.children()) {
-            if (file.type() != pugi::node_element || !ascii_iequals(file.name(), "File")) continue;
+        std::vector<pugi::xml_node> files;
+        for (const auto file : parsed.value().root.children())
+            if (file.type() == pugi::node_element && ascii_iequals(file.name(), "File")) files.push_back(file);
+        if (registry.category == Category::game_object && of_the_game(profile, record.value())) {
+            std::vector<std::string> names;
+            for (const auto& file : files) names.push_back(trim(file.child_value()));
+            const auto order = game_object_file_order(names);
+            const auto listed = files;
+            for (std::size_t place = 0; place < order.size(); ++place) files[place] = listed[order[place]];
+        }
+        for (const auto file : files) {
             const auto path = included_path(registry.path, file.child_value());
             core::load_profile::Scope include_scope(core::load_profile::Phase::include_expand);
             core::load_profile::file_cost(path, [](core::load_profile::FileCost& cost) { ++cost.requests; });
@@ -435,6 +451,7 @@ core::Result<LoadResult> load_catalog(
                 continue;
             }
             active_records.insert(record_identity(included_record.value()));
+            if (of_the_game(profile, included_record.value())) game_sources.insert(included_record.value().source_id);
             const core::load_profile::LayerScope layer_timer(included_record.value().layer_id,
                 core::load_profile::LayerKind::registry, included_bytes.value().size());
             registry_file.source = SourceLocation{included_record.value().canonical_path,
@@ -540,6 +557,7 @@ core::Result<LoadResult> load_catalog(
         }
     }
 
+    apply_game_data_rules(impl->definitions, game_sources);
     index_winners(*impl, diagnostics);
     // A repeated Name keeps every definition; lookups answer the first registered one (PL-20). The data stays as authored.
     for (const auto& definition : impl->definitions) {

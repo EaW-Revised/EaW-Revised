@@ -1804,6 +1804,19 @@ void setup_contract(const std::filesystem::path& fixtures) {
             join.production.build_cost_multiplayer = whole(100);
             join.production.build_time_seconds = whole(1);
             gate_tables.units.push_back(std::move(join));
+            // WBP-25: a modifier whose source value is a list of two names is buyable and raises no stream.
+            auto listed = unit_type("Income_List_Upgrade", UnitKind::ship, "Rebel, Empire", 0);
+            listed.production.upgrade_object = true;
+            eawr::units::IncomeBonus list_bonus;
+            list_bonus.name = "List_Bonus";
+            list_bonus.multiplier = Fixed::from_raw(Fixed::scale + Fixed::scale / 5);
+            list_bonus.target_source = "Income_Open_Upgrade,Income_Open_Upgrade_2";
+            listed.production.income_bonuses.push_back(list_bonus);
+            listed.inactive_abilities = {"Income_Stream_Mod_Ability List_Bonus"};
+            listed.hull = whole(100);
+            listed.production.build_cost_multiplayer = whole(100);
+            listed.production.build_time_seconds = whole(1);
+            gate_tables.units.push_back(std::move(listed));
             for (auto& type : gate_tables.units) {
                 if (type.kind != UnitKind::station) continue;
                 for (auto& group : type.production.buildable) {
@@ -1812,6 +1825,7 @@ void setup_contract(const std::filesystem::path& fixtures) {
                     group.types.push_back("Income_Open_Upgrade_2");
                     group.types.push_back("Income_Two_Streams_Upgrade");
                     group.types.push_back("Join_Gate_Upgrade");
+                    group.types.push_back("Income_List_Upgrade");
                 }
             }
             const auto gate_rules = skirmish::economy_rules(policy_start.value(), policy_inputs, gate_tables);
@@ -1828,6 +1842,11 @@ void setup_contract(const std::filesystem::path& fixtures) {
                     const auto* two = menu ? menu->find(skirmish::type_id("Income_Two_Streams_Upgrade")) : nullptr;
                     const auto* open = menu ? menu->find(skirmish::type_id("Policy_Upgrade")) : nullptr;
                     const auto* choice = menu ? menu->find(skirmish::type_id("Join_Gate_Upgrade")) : nullptr;
+                    const auto* list = menu ? menu->find(skirmish::type_id("Income_List_Upgrade")) : nullptr;
+                    const auto* list_profile = gate_rules.value().upgrade(skirmish::type_id("Income_List_Upgrade"));
+                    expect(list && list->available && list->disabled_reason.empty()
+                            && list_profile && list_profile->income_modifiers.empty(),
+                        "WBP-25: a modifier naming a list of two sources is buyable and matches no stream");
                     expect(choice && choice->available && choice->disabled_reason.empty(),
                         "WPR-22: an upgrade whose only effect is replacing its previous upgrade is buyable");
                     expect(two && !two->available && !two->disabled_reason.empty(),

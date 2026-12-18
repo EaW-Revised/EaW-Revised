@@ -1,6 +1,7 @@
 #include "../support/result.hpp"
 #include "../support/reverse_partition_executor.hpp"
 #include "galactic_support.hpp"
+#include "../../src/campaign/galactic_ai_runtime.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/galactic/production.hpp"
 #include "eawr/sim/galactic/replay.hpp"
@@ -1184,6 +1185,76 @@ void rewind_closes_at_counter() {
         "close: the journal replays to the same world");
 }
 
+// #10250: the lane creates a free force and a paid build, the world readmits them with its counter rewound to their
+// identities, and a full replay of the journal (economic owners only, no AI) allocates the same ones.
+void lane_creation_replays() {
+    const eawr::sim::InlineExecutor serial;
+    const std::array<gc::PlayerId, 2> players{1, 2};
+    const auto special = commit_fixture().control->planets[1].special_control;
+    const ga::NativeActions::Placement replay_placement = [&](const ga::ActionRequest&, const auto&, auto first) {
+        return eawr::core::Result<Placement>::success(placement_at(first, special));
+    };
+    const auto run = [&](const eawr::sim::PartitionExecutor& executor) {
+        auto world = take(gc::GalacticSession::create(commit_fixture()));
+        world.set_native_production_handler([](const auto&) {
+            return eawr::core::Result<gc::GalacticSession::NativeProductionPayment>::success(no_payment());
+        });
+        ga::IntentOutbox outbox(ga::standard_async_schedule);
+        outbox.bind_hooks([&](gc::PlayerId, const Shadow::IntentRecord& record) {
+            ga::IntentHooks hooks;
+            if (ga::intent_kind(record) == ga::IntentKind::force)
+                hooks.force_builder = [&](const auto&, auto first) {
+                    return OptionalPlacement::success(placement_at(first, special));
+                };
+            return hooks;
+        });
+        const auto start = outbox.begin_batch(100, {world.next_entity_id(), world.next_native_invasion_id()});
+        {
+            gc::GalacticSession::NativeBarrierOptions options;
+            options.first_id = start.id; options.first_invasion = start.invasion; options.intent_sink = outbox.sink(); options.lane = true;
+            options.id_end = outbox.frontier().id; options.invasion_end = outbox.frontier().invasion;
+            take(world.reserve_native_frontiers(world.next_entity_id(), options.id_end,
+                world.next_native_invasion_id(), options.invasion_end));
+            auto barrier = take(world.begin_native_barrier(players, 64, std::move(options)));
+            take(barrier->begin_players());
+            outbox.begin_virtual_tick(1);
+            take(barrier->select_player(1));
+            const auto made = take(world.create_native_force(force_request, [&](const auto&, auto first) {
+                return eawr::core::Result<Placement>::success(placement_at(first, special));
+            }));
+            ga::ActionRequest magic; magic.kind = ga::ActionKind::magic; magic.player = force_request.player;
+            magic.target = force_request.planet; magic.type = force_request.type;
+            take(world.append_native_effect(gc::NativeEffectKind::magic, ga::economic_replay::magic(magic, made)));
+            const auto build = take(world.admit_native_production(production_request, executor));
+            expect(build.admission == gc::ProductionAdmission::allowed, "creation replay: the lane queues a build");
+            take(world.append_native_effect(gc::NativeEffectKind::production,
+                ga::economic_replay::production(production_request, build)));
+            take(barrier->discard());
+        }
+        outbox.end_batch();
+        ga::IntentCommitOptions options; options.refuse_stale_identities = true;
+        options.identity_floor = outbox.lane_floor(); options.invasion_floor = outbox.lane_invasion_floor();
+        std::size_t admitted{}, journaled{};
+        for (auto& slice : outbox.take_due(1000)) {
+            const auto report = take(ga::commit_ordered_intents(world, std::move(slice.intents), executor, options));
+            admitted += report.admitted; journaled += report.journaled;
+        }
+        expect(admitted == 2 && journaled == 2, "creation replay: the world admits both creations and journals both rows");
+        auto replay = take(gc::GalacticSession::from_replay(world.record()));
+        ga::NativeActions::bind_economic_replay_owners(replay, replay_placement);
+        const auto replayed = replay.replay_native_barrier(executor);
+        expect(static_cast<bool>(replayed), "creation replay: " + (replayed ? std::string("replays") : replayed.error().message));
+        expect(replay.canonical_state_bytes() == world.canonical_state_bytes() && replay.next_entity_id() == world.next_entity_id(),
+            "creation replay: the journal replays to the same world and identity counter");
+        return world.canonical_state_bytes();
+    };
+    const auto reference = run(serial);
+    for (const auto workers : lane_worker_counts()) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        expect(run(executor) == reference, "creation replay: the same world at " + std::to_string(workers) + " workers");
+    }
+}
+
 // A window owns a fixed identity block: allocating past its end refuses the command, deterministically, and the world stays usable.
 struct BlockRun { bool first{}, second{}, third{}; std::vector<std::uint8_t> after; eawr::sim::EntityId live_after_window{}, end{}; };
 BlockRun block_run() {
@@ -1734,6 +1805,103 @@ void readmit_keeps_losses() {
 }
 
 }
+// The lane projects a launch (a new fleet) that the world then refuses: the owner of the actor changes, which the stage already
+// told about that fleet, has to hear that it was never made, and where the unit it moved really is.
+void refused_creation_is_reported() {
+    const eawr::sim::InlineExecutor serial;
+    auto capture_world = take(gc::GalacticSession::create(commit_fixture()));
+    const auto streams = capture(capture_world, serial);
+    const auto launch = std::find_if(streams.at(1).begin(), streams.at(1).end(),
+        [](const auto& record) { return std::holds_alternative<Shadow::ControlRequest>(record.request); });
+    expect(launch != streams.at(1).end() && launch->next_id > launch->first_id, "refused creation: the launch creates a fleet");
+    auto world = take(gc::GalacticSession::create(commit_fixture()));
+    earlier_work(world);
+    std::vector<gc::GalacticSession::NativeActorChange> seen;
+    world.set_native_actor_changes_handler([&seen](const auto&, auto changes) {
+        seen.insert(seen.end(), changes.begin(), changes.end());
+        return eawr::core::Result<void>::success();
+    });
+    const std::array<gc::PlayerId, 2> players{1, 2};
+    ga::IntentLedger ledger(players);
+    for (const auto player : players) ledger.bind_hooks(player, [](const auto&, std::size_t) { return ga::IntentHooks{}; });
+    ledger.submit(1, *launch);
+    {
+        gc::GalacticSession::PreparedNotifications prepared(world);
+        const auto report = take(ga::commit_ordered_intents(world, ledger, serial));
+        expect(report.refused == 1, "refused creation: the world refuses the second launch");
+    }
+    using Kind = gc::GalacticSession::NativeActorChange::Kind;
+    const auto has = [&seen](const Kind kind, const eawr::sim::EntityId id) {
+        return std::any_of(seen.begin(), seen.end(), [&](const auto& change) { return change.kind == kind && change.actor == id; });
+    };
+    for (auto id = launch->first_id; id < launch->next_id; ++id)
+        expect(has(Kind::lost, id), "refused creation: the fleet the world never made is reported lost");
+    expect(has(Kind::changed, 51), "refused creation: the unit the launch named is reported as the world holds it");
+}
+
+// The orders that create nothing: the stage told the owner where they left the units and fleets, so when the world refuses
+// one the owner hears them as the world holds them. A wrong projected object makes the world refuse each of these.
+void refused_moves_are_reported() {
+    const eawr::sim::InlineExecutor serial;
+    auto capture_world = take(gc::GalacticSession::create(commit_fixture()));
+    const auto first = capture(capture_world, serial).at(1).front();
+    using Control = Shadow::ControlRequest;
+    const gc::GalacticSession::NativeFleetReceipt wrong{true, 999, gc::GalacticRejectReason::none};
+    struct Case { const char* name; Shadow::Intent request; std::vector<eawr::sim::EntityId> expected; };
+    const std::vector<Case> cases{
+        {"launch into a fleet", Control{Control::Kind::launch, 1, 51, 10, false, {}, wrong, false}, {51, 10}},
+        {"fleet landing", Control{Control::Kind::fleet_land, 1, 10, 0, false, {}, wrong, false}, {10, 21, 31}},
+        {"actor landing", Control{Control::Kind::actor_land, 1, 51, 1, false, {}, wrong, false}, {51}},
+        {"member removal", Shadow::FleetRequest{1, gc::RemoveFleetMembers{10, {31}}, false, wrong}, {10, 31}},
+        {"fleet merge", Shadow::FleetRequest{1, gc::MergeFleets{10, 11}, false, wrong}, {10, 11, 21, 22, 31}},
+        {"fleet move", Shadow::FleetRequest{1, gc::MoveFleet{10, {2, 1}, {}}, false, wrong}, {10, 21, 31}}};
+    // As starting forces do, the fleets have their own actor records.
+    auto config = commit_fixture();
+    for (const auto& existing : config.fleets) {
+        gc::CensusObject fleet; fleet.id = existing.id; fleet.original_type = fleet.current_type = 1; fleet.owner = existing.owner;
+        fleet.planet = fleet.container = existing.orbit; fleet.combat_role = gc::ActorCombatRole::ordinary;
+        auto& objects = config.census->objects;
+        objects.insert(std::lower_bound(objects.begin(), objects.end(), fleet.id,
+            [](const auto& row, auto id) { return row.id < id; }), fleet);
+    }
+    for (const auto& test : cases) {
+        auto world = take(gc::GalacticSession::create(config));
+        // The AI's pool as the stage left it for the source fleet: held, then told as gone (the stage emptied it).
+        ga::QualifiedFreestore pool;
+        ga::FreestoreFacts held;
+        held.object.id = 10; held.object.type = held.current_type = 1; held.object.owner = 1;
+        held.object.planet = held.parent = 2; held.object.directly_parented_to_planet = held.parent_is_planet = true;
+        held = ga::ordinary_freestore_birth(held);
+        take(pool.update(held)); take(pool.initialize(1, {})); take(pool.offer(1, 10));
+        pool.lost(10);
+        std::vector<gc::GalacticSession::NativeActorChange> seen;
+        world.set_native_actor_changes_handler([&](const auto&, auto changes) {
+            seen.insert(seen.end(), changes.begin(), changes.end());
+            std::vector<gc::GalacticSession::NativeActorChange> source;
+            for (const auto& change : changes) if (change.actor == 10) source.push_back(change);
+            return eawr::campaign::apply_galactic_ai_actor_changes(pool, source,
+                [&held](auto) { return eawr::core::Result<ga::FreestoreFacts>::success(held); }, serial);
+        });
+        const std::array<gc::PlayerId, 1> players{1};
+        ga::IntentLedger ledger(players);
+        ledger.bind_hooks(1, [](const auto&, std::size_t) { return ga::IntentHooks{}; });
+        ledger.submit(1, forged(first, test.request));
+        gc::GalacticSession::PreparedNotifications prepared(world);
+        const auto report = take(ga::commit_ordered_intents(world, ledger, serial));
+        expect(report.refused == 1, std::string("refused move: the world refuses the ") + test.name);
+        for (const auto id : test.expected)
+            expect(std::any_of(seen.begin(), seen.end(), [id](const auto& change) {
+                return change.actor == id && change.kind == gc::GalacticSession::NativeActorChange::Kind::changed; }),
+                std::string("refused move: ") + test.name + " reports " + std::to_string(id) + " as the world holds it");
+        expect(std::none_of(seen.begin(), seen.end(), [](const auto& change) {
+            return change.kind == gc::GalacticSession::NativeActorChange::Kind::lost; }),
+            std::string("refused move: ") + test.name + " loses nothing");
+        const bool names_source = std::find(test.expected.begin(), test.expected.end(), 10) != test.expected.end();
+        expect(names_source ? pool.contains(1, 10) && !pool.was_lost(10) : pool.was_lost(10),
+            std::string("refused move: after the ") + test.name + " the pool holds the source fleet unless the order never named it");
+    }
+}
+
 int case_galactic_ai_intent_commit_tests() {
     try {
         ordered_commit_matrix();
@@ -1751,12 +1919,15 @@ int case_galactic_ai_intent_commit_tests() {
         outbox_state();
         deferred_lane();
         rewind_closes_at_counter();
+        lane_creation_replays();
         overlay_stale_fleet();
         overlay_projection_equals_applied();
         lane_isolation();
         native_actions_lane_isolation();
         lane_immediate_effects();
         readmit_keeps_losses();
+        refused_creation_is_reported();
+        refused_moves_are_reported();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures == 0 ? 0 : 1;
 }

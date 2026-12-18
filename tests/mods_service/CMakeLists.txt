@@ -43,6 +43,10 @@ add_test(NAME conflicts_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURREN
     "$<TARGET_FILE:eawr_mods_service>" "$<TARGET_FILE:eawr_loadcheck>")
 set_tests_properties(conflicts_contract PROPERTIES TIMEOUT 300)
 
+add_test(NAME gamedata_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/gamedata_contract.py"
+    "$<TARGET_FILE:eawr_mods_service>" "$<TARGET_FILE:eawr_loadcheck>")
+set_tests_properties(gamedata_contract PROPERTIES TIMEOUT 120)
+
 add_test(NAME load_notes_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/load_notes_contract.py"
     "$<TARGET_FILE:eawr_loadcheck>" "$<TARGET_FILE:eawr_mods_service>")
 set_tests_properties(load_notes_contract PROPERTIES TIMEOUT 120)

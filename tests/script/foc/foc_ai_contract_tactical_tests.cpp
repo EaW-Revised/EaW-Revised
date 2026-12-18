@@ -3643,4 +3643,61 @@ void threat_decay_constant() {
         "TCFA-11: omitted space AI fog retains the stock False fallback");
 }
 
+// GS-31 (debug build; retail bench kp-retail6, Kessel piracy): a goal whose activation check failed stays failed for the pass.
+// The pad's goal can fail its check because the drawn start leaves the main group empty (PL-34); pass 2 then draws it again.
+void activation_failure_holds() {
+    struct Outcome { bool active{}; long failures{}; };
+    // `next`: a second pass with a new proposal of the goal, the player's draws from that seed.
+    const auto run = [](const std::uint32_t seed, const std::optional<std::uint32_t> next = std::nullopt) {
+        PadWorld pad;
+        pad.add(20, PadWorld::fighter, 2, 3);
+        pad.add(50, PadWorld::enemy_ship, 1, 1);
+        ai::Engine engine(pad.world.host, {}, {pad_plan(true)});
+        pad.service(engine);
+        ai::GoalType goal; goal.application = {"GLOBAL"}; goal.category = "HIGH";
+        goal.activation_tracking_duration = ai::real(60);
+        auto& player = ai::EngineContractAccess::candidate_fixture(engine, goal, PadWorld::pad, seed);
+        auth::ModuleManifest modules;
+        expect(modules.add("HELD.LUA", "function Hold() Sleep(120) end\n").has_value(), "GS-31: pad plan module loads");
+        auto scripts = auth::ScriptScheduler::create({}, std::move(modules));
+        if (!scripts) { expect(false, "GS-31: pad plan scheduler starts"); return Outcome{}; }
+        std::uint64_t sequence = 0;
+        ai::EngineContractAccess::bind_scripts(engine, scripts.value(), sequence);
+        ai::EngineContractAccess::maintain(engine, player);
+        if (next) {
+            ai::Goal again; again.id = 2; again.target = 1; again.desire = ai::real(10);
+            again.potential.emplace();
+            again.potential->valid = true;
+            player.proposed = {again};
+            player.next_goal_id = 3;
+            player.sync.set_seed(*next);
+            ai::EngineContractAccess::maintain(engine, player);
+        }
+        Outcome outcome;
+        const std::uint64_t id = next ? 2 : 1;
+        outcome.active = std::any_of(player.active.begin(), player.active.end(), [&](const auto& entry) { return entry.id == id; });
+        if (const auto found = player.activations.find({"PAD", 1}); found != player.activations.end())
+            outcome.failures = std::count_if(found->second.entries.begin(), found->second.entries.end(),
+                [](const auto& entry) { return !entry.first; });
+        return outcome;
+    };
+    long failed = 0;
+    std::optional<std::uint32_t> passing, failing;
+    for (std::uint32_t seed = 1; seed <= 32; ++seed) {
+        const auto outcome = run(seed);
+        expect((outcome.active && outcome.failures == 0) || (!outcome.active && outcome.failures == 2),
+            "GS-31: the goal goes in at its first check, or fails it and then fails pass 2's draw at once (seed "
+                + std::to_string(seed) + ")");
+        failed += outcome.failures == 2 ? 1 : 0;
+        if (outcome.active && !passing) passing = seed;
+        if (outcome.failures == 2 && !failing) failing = seed;
+    }
+    expect(failed > 0 && passing.has_value(), "GS-31: the drawn start fails the first check at some seeds and passes it at others");
+    // The failure lasts one pass: the next proposal makes the goal anew and its check selects again.
+    if (passing && failing) {
+        const auto later = run(*failing, *passing);
+        expect(later.active && later.failures == 2, "GS-31: a goal that failed in one pass goes in at the next pass's new proposal");
+    }
+}
+
 } // namespace foc_contract

@@ -142,8 +142,9 @@ an authored hull, plus its shields (the debug-build rating is maximum health plu
 shields, zero only for containers). An authored non-positive hull adds nothing, so
 only its shields rate, and a type with neither has no durability profile: it rates zero, is
 not considered for flagship, and the entry starts and reports it once as a note (legacy EAWR-6076). A type with a shield and
-a non-positive hull has a rating and raises no note. Squadron source ratings use the
-container's own scaled health and shields, independently of its craft (WSQ-60).
+a non-positive hull has a rating and raises no note. A fighter squadron is a fleet container on the galaxy, so it is
+never rated: with only squadrons and transports a side has no flagship and its flagship passengers stay in their
+transports (WGT-119).
 Background owner bindings remain in the setup but do not enter its recorded
 commandable seats. Child replay extension 8 records the complete
 initial carrier trees. The existing Combat_Bonus_Ability consumer sees initial

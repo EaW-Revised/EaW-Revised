@@ -303,22 +303,29 @@ std::string LiveAwaitedInput::describe() const {
     case Kind::conflict_announcement: name = "conflict_announcement"; break;
     case Kind::galaxy_paused: break;
     }
-    return std::string("awaiting_input kind=") + name + " conflict=" + std::to_string(conflict) + " planet=" + std::to_string(planet);
+    return std::string("awaiting_input kind=") + name + " conflict=" + std::to_string(conflict) + " planet=" + std::to_string(planet)
+        + detail;
 }
 
 std::optional<LiveAwaitedInput> awaited_input(const LiveGameFrame& frame) {
     if (!frame.latest || frame.auto_resolve_progress) return std::nullopt;
     if (frame.summary_hold) {
-        LiveAwaitedInput waiting{LiveAwaitedInput::Kind::battle_summary, frame.summary_hold, {}};
+        LiveAwaitedInput waiting{LiveAwaitedInput::Kind::battle_summary, frame.summary_hold, {}, {}};
         if (frame.result_conflict) waiting.planet = frame.result_conflict->planet;
         return waiting;
     }
     if (frame.pending_conflict) {
         const auto& conflict = frame.pending_conflict->conflict;
-        return LiveAwaitedInput{frame.pending_conflict->choice_ready ? LiveAwaitedInput::Kind::conflict_choice
-            : LiveAwaitedInput::Kind::conflict_announcement, conflict.id, conflict.planet};
+        const auto& pending = *frame.pending_conflict;
+        return LiveAwaitedInput{pending.choice_ready ? LiveAwaitedInput::Kind::conflict_choice
+            : LiveAwaitedInput::Kind::conflict_announcement, conflict.id, conflict.planet,
+            pending.choice_ready ? std::string{}
+                : " route=" + std::to_string(static_cast<unsigned>(pending.arbitration.route))
+                    + " forced=" + std::to_string(pending.arbitration.forced_tactical)
+                    + " zoom=" + std::to_string(pending.zoom_wait)
+                    + " paused=" + std::to_string(frame.latest->clock().pause_depth)};
     }
-    if (frame.latest->clock().pause_depth) return LiveAwaitedInput{LiveAwaitedInput::Kind::galaxy_paused, {}, {}};
+    if (frame.latest->clock().pause_depth) return LiveAwaitedInput{LiveAwaitedInput::Kind::galaxy_paused, {}, {}, {}};
     return std::nullopt;
 }
 
@@ -1000,6 +1007,7 @@ public:
         script_faults_ = ScriptFaultLedger(options_.fault_files);
         debug_used_.store(session_->debug_used().used(), std::memory_order_relaxed);
         debug_permitted_.store(galactic::debug_console_permitted(session_->galaxy().setup()), std::memory_order_relaxed);
+        maximum_tech_.store(galactic::supported_tech_level(session_->galaxy().setup()), std::memory_order_relaxed);
         // Root startup already published its initial notes on this caller.
         if (std::holds_alternative<campaign::CampaignRoot>(owner_))
             published_load_note_count_ = session_->galaxy().load_note_count();
@@ -2636,6 +2644,7 @@ public:
     }
     std::size_t published_load_note_count_{};
     std::atomic<bool> debug_used_{false};
+    std::atomic<std::int64_t> maximum_tech_{galactic::engine_maximum_tech_level}; // #10793: read by the console
     std::atomic<bool> debug_permitted_{false}; // DC-5 #8378: the agreed setup's gate, read by the console // DC-3 #8377: mirrors the session latch after each committed step
     std::set<std::pair<std::string, std::string>> staged_load_note_keys_;
     std::vector<core::LoadNote> pending_load_notes_;
@@ -3371,6 +3380,10 @@ core::Result<std::unique_ptr<PreparedLiveRestore>> LiveGameSession::prepare_load
         bytes = std::move(read).value();
         auto container = checkpoint::parse_checkpoint(bytes);
         if (!container) return Result::failure(container.error());
+        // #10814: the queued input and the offer pool below are read with today's readers; name the version first.
+        if ((container.value().header.flags & checkpoint::flag_galaxy) != 0)
+            if (auto version = checkpoint::check_galaxy_save_version(container.value(), name); !version)
+                return Result::failure(version.error());
         auto input = save_detail::decode_input(container.value());
         if (!input) return Result::failure(input.error());
         checkpoint::Identities identities;
@@ -3486,13 +3499,27 @@ void LiveGameSession::advance_to(const std::uint64_t tick) {
 }
 
 UnattendedAdvance advance_unattended(LiveGameSession& live, const std::uint64_t tick, const std::chrono::milliseconds timeout,
-    sim::EntityId& answered_conflict, const bool fight, const std::chrono::milliseconds stall_limit) {
+    sim::EntityId& answered_conflict, const bool fight, const std::chrono::milliseconds stall_limit, UnattendedBattles* const battles) {
     using Clock = std::chrono::steady_clock;
     UnattendedAdvance out;
     live.advance_to(tick);
     const auto began = Clock::now();
     auto moved_at = began;
     auto last_tick = live.frame().session_tick;
+    sim::EntityId readied{}, dismissed{};
+    // Notes each child battle's start and end, and returns whether the running one is past its limit.
+    const auto observe = [&](const LiveGameFrame& frame) {
+        if (!battles) return false;
+        auto& rows = battles->rows;
+        if (!rows.empty() && !rows.back().ended_tick && (!frame.conflict || frame.conflict->id != rows.back().conflict)) {
+            rows.back().ended_tick = frame.session_tick;
+            if (frame.result && frame.result->conflict == rows.back().conflict) rows.back().winner = frame.result->winner;
+        }
+        if (!frame.conflict) return false;
+        if (rows.empty() || rows.back().conflict != frame.conflict->id || rows.back().ended_tick)
+            rows.push_back({frame.conflict->id, frame.session_tick, {}, {}});
+        return battles->tick_limit != 0 && frame.session_tick - rows.back().loaded_tick > battles->tick_limit;
+    };
     while (!(out.reached = live.wait_for(tick, std::chrono::milliseconds(200)))) {
         const auto now = Clock::now();
         if (now - began >= timeout) { out.timed_out = true; return out; }
@@ -3501,8 +3528,37 @@ UnattendedAdvance advance_unattended(LiveGameSession& live, const std::uint64_t 
         if (live.failure()) return out;
         const auto frame = live.frame();
         if (frame.session_tick != last_tick) { last_tick = frame.session_tick; moved_at = now; }
+        if (observe(frame)) { out.battle_over_limit = true; return out; }
+        // A child battle waits at its tick zero, paused, until its viewer has loaded: nothing loads here, so do at once
+        // what the viewer does then: open the seat's feed, unpause it and report the battle ready. The session may still
+        // refuse the report (its campaign loading has not finished), so it is made until it holds.
+        if (battles && frame.conflict && !live.battle_is_ready(frame.conflict->id) && frame.latest) {
+            const auto conflict = frame.conflict->id;
+            for (const auto& seat : frame.latest->seats()) {
+                if (seat.kind != galactic::SeatKind::human || !seat.active) continue;
+                const auto feed = live.battle_feed(conflict, seat.seat_id);
+                if (!feed) continue;
+                feed->set_paused(false);
+                live.battle_ready(conflict);
+                if (readied != conflict) {
+                    if (const auto order = battle_ready_order(frame, seat.seat_id, conflict)) live.submit(*order);
+                    readied = conflict;
+                    moved_at = now;
+                }
+                break;
+            }
+        }
         const auto waiting = awaited_input(frame);
-        if (!waiting) { moved_at = now; continue; } // running, or an auto-resolve in progress steps the paused galaxy itself
+        if (!waiting) { moved_at = now; continue; }
+        // The result dialog is dismissed as its button does.
+        if (battles && waiting->kind == LiveAwaitedInput::Kind::battle_summary && waiting->conflict != dismissed && frame.latest) {
+            dismissed = waiting->conflict;
+            for (const auto& seat : frame.latest->seats())
+                if (seat.kind == galactic::SeatKind::human && seat.active)
+                    live.submit(LiveGameOrder{seat.seat_id, galactic::BattleSummaryAcknowledge{dismissed}, {}});
+            moved_at = now;
+            continue;
+        } // running, or an auto-resolve in progress steps the paused galaxy itself
         if (waiting->kind == LiveAwaitedInput::Kind::conflict_choice && waiting->conflict != answered_conflict && frame.latest) {
             const auto answer = [&](const bool tactical) {
                 for (const auto& seat : frame.latest->seats()) {
@@ -3521,8 +3577,16 @@ UnattendedAdvance advance_unattended(LiveGameSession& live, const std::uint64_t 
             // Fight is not retried as Resolve.
             if (answer(fight) || (!fight && answer(true))) continue; // otherwise an unadmitted choice falls through to the named stall below
         }
-        if (now - moved_at >= stall_limit) { out.stalled = waiting; return out; }
+        // A forced battle nobody is asked about is set up by the session itself; its tick stands still meanwhile, which
+        // for a large mod battle takes longer than a wait for input may.
+        const bool setting_up = battles && frame.pending_conflict && !frame.pending_conflict->choice_ready && !frame.pending_conflict->zoom_wait
+            && frame.pending_conflict->arbitration.route == campaign::ConflictRoute::tactical;
+        if (now - moved_at >= (setting_up ? std::max(stall_limit, battles->setup_limit) : stall_limit)) {
+            out.stalled = waiting;
+            return out;
+        }
     }
+    if (out.reached && observe(live.frame())) { out.battle_over_limit = true; out.reached = false; }
     return out;
 }
 bool LiveGameSession::wait_for(const std::uint64_t tick, const std::chrono::milliseconds timeout) const {
@@ -3649,6 +3713,7 @@ std::shared_ptr<const campaign::PendingLandMission> LiveGameSession::pending_lan
 }
 std::uint64_t LiveGameSession::completed_tick() const { return frame().session_tick; }
 bool LiveGameSession::debug_used() const noexcept { return impl_->debug_used_.load(std::memory_order_relaxed); }
+std::int64_t LiveGameSession::supported_tech_level() const noexcept { return impl_->maximum_tech_.load(std::memory_order_relaxed); }
 bool LiveGameSession::debug_permitted() const noexcept { return impl_->debug_permitted_.load(std::memory_order_relaxed); }
 
 core::perf_diag::SimFeed& LiveGameSession::perf_feed() noexcept { return impl_->feed_; }

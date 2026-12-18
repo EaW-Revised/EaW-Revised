@@ -18,6 +18,7 @@
 #include "frame_timer.hpp"
 #include "bink_load_notes.hpp"
 #include "bink_child.hpp"
+#include "movie_library.hpp"
 #include "map_mode_internal.hpp"
 #include "match_chat_overlay.hpp"
 #include "minimap_frame.hpp"
@@ -117,10 +118,24 @@ namespace {
 } // namespace
 
 BinkSourceFactory hud_bink_factory(const std::filesystem::path& game_root) {
+    BinkSourceFactory child;
+#ifdef _WIN32
     const auto helper = ViewerPath{utf8(ProjectSettings::get_singleton()->globalize_path("res://common/eawr_bink_helper.exe"))}.native();
-    return [helper, game_root](std::vector<std::byte> source, std::shared_ptr<std::atomic_bool> cancelled) {
-        return open_bink_child(helper, game_root, std::move(source), std::move(cancelled));
-    };
+    if (std::error_code missing; std::filesystem::is_regular_file(helper, missing))
+        child = [helper, game_root](std::vector<std::byte> source, std::shared_ptr<std::atomic_bool> cancelled) {
+            return open_bink_child(helper, game_root, std::move(source), std::move(cancelled));
+        };
+#else
+    (void)game_root;
+#endif
+    const auto choice = movie_decoder_choice();
+    const bool wanted = choice == MovieDecoderChoice::automatic || choice == MovieDecoderChoice::library;
+    auto library = wanted ? MovieLibrary::installed() : nullptr;
+    if (static bool told = false; !std::exchange(told, true)) {
+        const auto line = movie_ways(choice, library.get(), wanted ? MovieLibrary::installed_problem() : "", static_cast<bool>(child));
+        UtilityFunctions::print(String::utf8(line.c_str()));
+    }
+    return movie_decoder_factory(choice, std::move(library), std::move(child));
 }
 void hud_bink_note(std::string file, std::string layer, std::string movie) {
     enqueue_bink_load_note(std::move(file), std::move(layer), std::move(movie));
@@ -396,8 +411,8 @@ bool MapMode::State::save_battle(const std::string& name, const bool overwrite) 
     eawr::viewer::SkirmishSaveHints hints;
     if (map_camera && map_camera->active()) {
         const auto& controller = map_camera->controller();
-        hints.camera = eawr::viewer::SkirmishSaveCamera{controller.tactical_frame().target, controller.target_zoom(),
-                                                  controller.yaw_degrees()};
+        hints.camera = eawr::viewer::SkirmishSaveCamera{controller.pivot(), controller.target_zoom(),
+                                                  controller.yaw_degrees(), controller.target_fov_degrees()};
     }
     hints.label = std::filesystem::path(options.map_path).stem().string();
     const auto scoring = live_session->save_scoring();
@@ -2892,7 +2907,9 @@ bool MapMode::State::step_script_scroll() {
     if (!script_scroll.active() || !space || !live_session || space->live_camera_movie()) return false;
     const auto frame = space->live_camera_frame();
     if (!frame) return false;
-    const auto from = presentation::space::source_from_render(frame->target);
+    // The scroll moves the camera's pivot, which the drawn frame's target leaves at a signed distance (CAMIN-NEG-1).
+    const auto pivot = space->live_camera_pivot();
+    const auto from = presentation::space::source_from_render(pivot ? *pivot : frame->target);
     std::optional<std::array<double, 2>> object_at;
     if (const auto object = script_scroll.object(); object && battle) object_at = battle->tether_position(*live_session, *object);
     presentation::camera::ScriptScroll::Bounds bounds;

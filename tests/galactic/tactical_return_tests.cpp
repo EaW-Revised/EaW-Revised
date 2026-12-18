@@ -1107,6 +1107,10 @@ void countdown_turn() {
         // WGT-128: the AI side's difficulty scales ride in the record (Hard: health 0.75, shields 0.5, damage 1.8).
         setup.campaign->difficulty = {{2, Fixed::from_raw(Fixed::scale * 3 / 4), Fixed::from_raw(Fixed::scale / 2),
             Fixed::from_raw(Fixed::scale * 9 / 5)}};
+        // WST-41: a story ability lock rides in the record and unlocks the type's authored-off ability.
+        tactical::UnitAbilityProfile powers; powers.type_id = 4; powers.income_defaults.emplace("Test_Power", false);
+        binding.abilities.profiles.push_back(powers);
+        setup.campaign->ability_locks = {{1, 4, "TEST_POWER", false}};
         auto stray = setup;
         stray.campaign->difficulty.front().player = 9;
         expect(!tactical::validate_setup(stray), "WGT-128: a difficulty scale must name a scene player");
@@ -1145,6 +1149,22 @@ void countdown_turn() {
         expect(parsed.setup.campaign && parsed.setup.campaign->retreat_heading == f(90), "the heading survives the replay encoding");
         expect(parsed.setup.campaign && parsed.setup.campaign->difficulty == setup.campaign->difficulty,
             "WGT-128: the difficulty scales survive the replay encoding");
+        expect(parsed.setup.campaign && parsed.setup.campaign->ability_locks == setup.campaign->ability_locks,
+            "WST-41: the ability locks survive the replay encoding");
+        auto unlocked = setup; unlocked.campaign->ability_locks.clear();
+        expect(checked(tactical::TacticalSession::create(unlocked, binding)).state_sha256()
+            != checked(tactical::TacticalSession::create(setup, binding)).state_sha256(), "WST-41: the battle applies the lock");
+        // WST-41: the battle plot's own lock acts from the tick it is issued, and the recording replays it.
+        auto story_setup = unlocked; story_setup.story = tactical::StoryBattleSetup{};
+        auto plain = checked(tactical::TacticalSession::create(story_setup, binding));
+        auto locked = checked(tactical::TacticalSession::create(story_setup, binding));
+        okay(locked.submit({{0, 1, 1}, {}, tactical::ScriptStoryPayload{tactical::StoryCommand::ability_lock, 1, false, 4, "TEST_POWER"}}));
+        const auto plain_hash = checked(plain.step(executor)).state_hash.get();
+        const auto locked_hash = checked(locked.step(executor)).state_hash.get();
+        expect(locked_hash != plain_hash, "WST-41: a battle plot's unlock changes the running battle");
+        auto again = checked(tactical::TacticalSession::from_replay(
+            checked(tactical::parse_replay(checked(tactical::write_replay(locked.record())))), binding));
+        expect(checked(again.step(executor)).state_hash.get() == locked_hash, "WST-41: the replay applies it on the same tick");
         auto restored = checked(tactical::TacticalSession::from_replay(parsed, binding));
         okay(restored.load_checkpoint_state(checked(session.save_checkpoint_state())));
         expect(restored.state_sha256() == session.state_sha256(), "checkpoint restore keeps the turn state");
@@ -2331,6 +2351,88 @@ void nonwinner_space_return() {
         }
     }
 }
+// WST-120 / WGM-55: a story battle's human on neither side can win it. The galaxy counts the defender as beaten: a story
+// VICTORY makes only the defender leave, destroying every enemy unit makes both sides leave.
+void third_side_story_victory() {
+    for (const bool scripted : {true, false}) {
+        auto setup = galaxy();
+        setup.players = {{1, 1, 0}, {2, 2, 0}, {3, 3, 0}};
+        setup.seats = {{{1}, 1, gc::SeatKind::ai, 1, true, 0}, {{2}, 2, gc::SeatKind::ai, 2, true, 0},
+            {{3}, 3, gc::SeatKind::human, 0, true, 1}};
+        setup.fleets = {{10, 1, 1, {{20, 1}, {22, 1}}}, {12, 2, 1, {{40, 1}, {42, 1}}}};
+        setup.movement->contents.clear();
+        setup.movement->players.push_back({3, f(1), f(3), false});
+        for (const auto& planet : setup.planets) setup.movement->access.push_back({3, planet.id, true, false});
+        campaign::ConflictRecord c; c.id = checked(gc::GalacticSession::create(setup)).next_entity_id();
+        c.planet = 1; c.invader = 1; c.defender = 2; c.story_plot = "mission.xml";
+        // 22 and 42 stay in reserve, so each side still holds a ship at the planet after the battle.
+        c.forces = {{20, 1, 1, 10}, {22, 1, 1, 10, campaign::ForceRole::reinforcement}, {40, 1, 2, 12},
+            {42, 1, 2, 12, campaign::ForceRole::reinforcement}};
+        c.seats = {{{3}, 3}};
+        if (scripted) c.tactical.story = tactical::StoryBattleSetup{};
+        c.tactical.players = {{1, 1, 1, 1}, {2, 2, 2, 1}, {3, 3, 3, 1}};
+        c.tactical.first_free_entity_id = c.id + 2;
+        // The human's own ship (no galactic force) keeps the third side alive while the two sides are destroyed.
+        for (const auto id : {eawr::sim::EntityId{20}, eawr::sim::EntityId{40}, eawr::sim::EntityId{c.id + 1}}) {
+            tactical::UnitState unit; unit.entity_id = id; unit.type_id = 1; unit.owner = id == 20 ? 1 : id == 40 ? 2 : 3;
+            c.tactical.units.push_back(unit);
+        }
+        auto rules = content(c); rules.retreat.reset();
+        rules.victory.contenders = rules.victory.controlled_players = {1, 2, 3};
+        rules.victory.humans = {3};
+        std::vector<std::string> reference;
+        for (const auto workers : eawr::platform::determinism_worker_counts()) {
+            eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto game = checked(campaign::GameSession::create(setup)); hero(game);
+            okay(game.stage_battle(c, rules, eawr::campaign::ScriptRequirement::none));
+            std::vector<std::string> hashes{checked(game.step(executor)).state_hash.get()};
+            std::uint64_t sequence{};
+            std::optional<campaign::BattleResult> result;
+            for (unsigned tick = 1; tick <= 900 && !result; ++tick) {
+                if (tick == 1 && scripted) {
+                    okay(game.submit({{game.completed_tick(), {3}, ++sequence},
+                        envelope(c, {{0, 3, 1}, {}, tactical::ScriptStoryPayload{tactical::StoryCommand::victory, 3, false}})}));
+                }
+                if (tick == 1 && !scripted) {
+                    okay(game.submit({{game.completed_tick(), {3}, ++sequence},
+                        envelope(c, {{0, 3, 1}, {20}, tactical::DamagePayload{f(1000)}})}));
+                    okay(game.submit({{game.completed_tick(), {3}, ++sequence},
+                        envelope(c, {{0, 3, 2}, {40}, tactical::DamagePayload{f(1000)}})}));
+                }
+                game.scramble_storage_for_testing();
+                const auto stepped = checked(game.step(executor)); hashes.push_back(stepped.state_hash.get());
+                if (stepped.result) result = stepped.result;
+            }
+            const std::string label = scripted ? "third-side story VICTORY: " : "third side left alone: ";
+            expect(result && result->winner == 3, label + "the battle ends with the third side as winner");
+            expect(game.mode() == campaign::SessionMode::galaxy, label + "the return reaches the galaxy");
+            expect(result && (scripted ? result->retreat_player == 2U : !result->retreat_player || result->retreat_player == 2U),
+                label + "only the defender can be the retreating player");
+            const auto snapshot = game.galaxy().snapshot();
+            const auto leaving = [&](const gc::FleetId id) {
+                const auto at = std::find_if(snapshot->fleets().begin(), snapshot->fleets().end(),
+                    [&](const auto& fleet) { return fleet.id == id; });
+                return at != snapshot->fleets().end() && at->motion.transit.has_value();
+            };
+            expect(leaving(12), label + "the defender's fleet leaves");
+            expect(leaving(10) == !scripted, label + (scripted ? "the invader stays" : "the invader's fleet leaves too"));
+            if (reference.empty()) reference = hashes; else expect(hashes == reference, label + "agrees on 1/2/4/8 workers");
+        }
+    }
+    // A third side that withdraws moves nothing; an ordinary battle still refuses a winner that is neither side.
+    auto setup = galaxy(); setup.players.push_back({3, 3, 0});
+    setup.movement->players.push_back({3, f(1), f(1), false});
+    for (const auto& planet : setup.planets) setup.movement->access.push_back({3, planet.id, true, false});
+    const auto world = checked(gc::GalacticSession::create(setup));
+    campaign::ConflictRecord c; c.id = 91; c.planet = 1; c.invader = 1; c.defender = 2;
+    c.forces = {{20, 1, 1, 10}}; c.tactical.players = {{1, 1, 1, 1}, {2, 2, 2, 1}, {3, 3, 3, 1}};
+    campaign::BattleResult result; result.conflict = c.id; result.winner = 3;
+    result.forces = {{20, campaign::ForceDisposition::survived}};
+    expect(!campaign::plan_tactical_return(c, result, *world.snapshot()), "an ordinary battle names one of its two sides");
+    c.story_plot = "mission.xml"; result.winner = 1; result.retreat_player = 3;
+    const auto withdrawn = checked(campaign::plan_tactical_return(c, result, *world.snapshot()));
+    expect(withdrawn.retreat_fleets.empty() && withdrawn.invader_retreat_fleets.empty(), "a third side's withdrawal moves no fleet");
+}
 // WST-134: the post-battle resolution of a linked space mission, after its ordinary return.
 void linked_resolution_return() {
     constexpr std::uint8_t destroy_ai = 0, retreat_player = 1, retreat_ai = 2;
@@ -3115,7 +3217,7 @@ void installed() {
 }
 }
 int case_galactic_tactical_return_tests(int argc, char** argv) {
-    try { if (argc > 1 && std::string_view(argv[1]) == "--nonadjacent-retreat") parent_return(true); else if (argc > 1) installed(); else { purchased_station_upgrade_return(); retreat_destination_ties(); retreat_orbital_occupation(); retreat_reported_geometry(); gift_keeps_campaign_return(); campaign_globals_round_trip(); pure_policy(); hero_fallback(); cinematic_authority(); countdown_turn(); countdown_turn_craft(); station_explosion(); faction_factors(); parent_return(); parent_return(true); hero_victory_return(); hero_space_battle_story(); land_loss_story_notices(); stealth_loser_fleet_retreats(); despawned_family_return(); hero_respawn_negative_default(); selected_recording(); vanished_force_begin(); vanished_side_begin(); squadron_return(); deployed_reserve(); paused_battle_call_in(); land_return_keeps_orbit(); nonwinner_space_return(); linked_resolution_return(); retreat_clears_space_structures(); stock_faction_retreat(); stock_interdiction(); } }
+    try { if (argc > 1 && std::string_view(argv[1]) == "--nonadjacent-retreat") parent_return(true); else if (argc > 1) installed(); else { purchased_station_upgrade_return(); retreat_destination_ties(); retreat_orbital_occupation(); retreat_reported_geometry(); gift_keeps_campaign_return(); campaign_globals_round_trip(); pure_policy(); hero_fallback(); cinematic_authority(); countdown_turn(); countdown_turn_craft(); station_explosion(); faction_factors(); parent_return(); parent_return(true); hero_victory_return(); hero_space_battle_story(); land_loss_story_notices(); stealth_loser_fleet_retreats(); despawned_family_return(); hero_respawn_negative_default(); selected_recording(); vanished_force_begin(); vanished_side_begin(); squadron_return(); deployed_reserve(); paused_battle_call_in(); land_return_keeps_orbit(); nonwinner_space_return(); linked_resolution_return(); third_side_story_victory(); retreat_clears_space_structures(); stock_faction_retreat(); stock_interdiction(); } }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

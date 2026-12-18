@@ -474,7 +474,7 @@ public:
         context.binding_count = upgrade_ ? static_cast<std::uint32_t>(upgrade_->remap.size())
                                          : static_cast<std::uint32_t>(shared_.bindings.size());
         context.binding_remap = upgrade_ ? &upgrade_->remap : nullptr;
-        context.module_source = [&](std::string_view chunk_name) -> const std::string* {
+        context.module_source = [&](std::string_view chunk_name) -> const ScriptText* {
             return chunk_name.size() > 1 && chunk_name.front() == '@' ? shared_.manifest.find(chunk_name.substr(1)) : nullptr;
         };
         current.sandbox = sf::restore_graph(in_, context, error);

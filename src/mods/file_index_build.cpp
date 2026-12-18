@@ -2,15 +2,23 @@
 #include "eawr/mods/file_index.hpp"
 #include "eawr/mods/steam/paths.hpp"
 #include "eawr/core/sha256.hpp"
+#include "eawr/platform/native_read.hpp"
 #include "eawr/vfs/vfs.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <exception>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
+#include <thread>
 
 namespace eawr::mods {
 namespace {
@@ -53,11 +61,120 @@ struct Unmounted {
     fs::path file;
 };
 
+// The sizes that come up more than once among the copies of one path. Only copies of such a size can be identical.
+// `unmounted` indexes `all`; either side may be empty.
+std::set<std::uint64_t> repeated_sizes(const std::span<const vfs::AssetRecord> mounted,
+    const std::vector<std::size_t>* unmounted, const std::vector<Unmounted>& all) {
+    std::set<std::uint64_t> seen, repeated;
+    const auto add = [&](const std::uint64_t size) { if (!seen.insert(size).second) repeated.insert(size); };
+    for (const auto& record : mounted) add(record.size);
+    if (unmounted)
+        for (const auto at : *unmounted) add(all[at].copy.size);
+    return repeated;
+}
+
 bool hash_range(const fs::path& file, std::uint64_t offset, std::uint64_t size, std::byte* buffer,
                 core::Sha256Hasher& hasher) {
     return vfs::read_file_range(file, offset, size, std::span(buffer, chunk_bytes), [&](const std::span<const std::byte> bytes) {
         hasher.update(std::span(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
     });
+}
+
+// One copy to read and hash: a mounted one through the VFS, an unmounted one from its archive.
+struct HashJob {
+    std::size_t row{}, copy{};
+    bool unmounted{};
+    vfs::AssetRecord record;        // mounted copies
+    fs::path file;                  // unmounted copies
+    std::uint64_t offset{}, size{};
+    std::string digest;             // empty: the copy could not be read
+    std::optional<core::Diagnostic> error;
+};
+
+void hash_one(const vfs::Vfs& filesystem, HashJob& job, std::byte* buffer) {
+    core::Sha256Hasher hasher;
+    if (job.unmounted) {
+        if (hash_range(job.file, job.offset, job.size, buffer, hasher)) job.digest = hasher.hex_digest();
+        return;
+    }
+    const auto read = filesystem.read_chunks(job.record, std::span(buffer, chunk_bytes), [&](const std::span<const std::byte> bytes) {
+        hasher.update(std::span(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
+    });
+    if (read) job.digest = hasher.hex_digest();
+    else job.error = read.error();
+}
+
+// A spinning disk serves one reader at a time: several would make the head seek between their files.
+unsigned hash_readers(const std::vector<std::string>& containers) {
+    std::set<fs::path> volumes;
+    for (const auto& container : containers) {
+        const auto file = steam::path_from_utf8(container);
+        if (volumes.insert(file.root_name()).second
+            && platform::storage_media_of(file) == platform::StorageMedia::rotational) return 1;
+    }
+    return std::clamp(std::thread::hardware_concurrency(), 1U, 4U);
+}
+
+// Runs the jobs on `readers` threads, taking them in order, and calls `done` on this thread for each one finished. A
+// mounted copy that cannot be read stops the rest: every job before it has been taken by then.
+void hash_copies(const vfs::Vfs& filesystem, std::vector<HashJob>& jobs, const unsigned readers,
+                 const std::function<void(const HashJob&)>& done) {
+    std::atomic<std::size_t> next{0};
+    std::atomic<bool> stop{false};
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<std::size_t> finished;
+    std::exception_ptr failure;
+    unsigned running = 0;
+    const auto work = [&] {
+        try {
+            const auto buffer = std::make_unique<std::byte[]>(chunk_bytes);
+            while (!stop) {
+                const auto at = next++;
+                if (at >= jobs.size()) break;
+                hash_one(filesystem, jobs[at], buffer.get());
+                if (jobs[at].error) stop = true;
+                const std::lock_guard lock(mutex);
+                finished.push_back(at);
+                changed.notify_one();
+            }
+        } catch (...) {
+            const std::lock_guard lock(mutex);
+            failure = std::current_exception();
+            stop = true;
+        }
+        const std::lock_guard lock(mutex);
+        --running;
+        changed.notify_one();
+    };
+    struct Threads {
+        std::atomic<bool>& stop;
+        std::vector<std::thread> list;
+        ~Threads() { // also on an exception out of `done`
+            stop = true;
+            for (auto& thread : list) thread.join();
+        }
+    } threads{stop, {}};
+    threads.list.reserve(readers);
+    for (unsigned i = 0; i < readers; ++i) {
+        {
+            const std::lock_guard lock(mutex);
+            ++running;
+        }
+        threads.list.emplace_back(work);
+    }
+    std::unique_lock lock(mutex);
+    while (running != 0 || !finished.empty()) {
+        changed.wait(lock, [&] { return running == 0 || !finished.empty(); });
+        while (!finished.empty()) {
+            const auto at = finished.front();
+            finished.pop_front();
+            lock.unlock();
+            done(jobs[at]);
+            lock.lock();
+        }
+    }
+    if (failure) std::rethrow_exception(failure);
 }
 
 struct ChainFacts {
@@ -71,12 +188,15 @@ core::Result<ChainFacts> inspect_chain(std::span<const vfs::ManifestResolution> 
     ChainFacts result;
     std::map<std::string, std::string> mounted_names; // archive below Data (lower case) -> layer that fills it
     std::set<std::string> mounted_files;
+    std::map<std::string, std::string> partly_mounted; // archive of which only one folder is mounted -> that folder
     std::string list_layer; // the current game's manifest
     for (const auto& manifest : chain) {
         const bool fallback = manifest.mount.search_order == vfs::SearchOrder::fallback_game;
         if (!fallback && !manifest.manifest_source_id.empty() && list_layer.empty()) list_layer = manifest.mount.layer_id;
         for (const auto& archive : manifest.mount.active_archives) {
-            mounted_files.insert(lower(steam::path_to_utf8(archive.path.lexically_normal())));
+            const auto file = lower(steam::path_to_utf8(archive.path.lexically_normal()));
+            if (!archive.only_under.empty()) { partly_mounted.emplace(file, archive.only_under + '/'); continue; }
+            mounted_files.insert(file);
             if (fallback) continue;
             FileCandidate probe{manifest.mount.layer_id, "archive", archive.source_id, 0, {}};
             auto name = lower(copy_archive_path(probe));
@@ -102,7 +222,9 @@ core::Result<ChainFacts> inspect_chain(std::span<const vfs::ManifestResolution> 
             }
         }
         for (const auto& [relative, file] : vfs::find_meg_files(manifest.mount.data_root)) {
-            if (mounted_files.contains(lower(steam::path_to_utf8(file.lexically_normal())))) continue;
+            const auto native = lower(steam::path_to_utf8(file.lexically_normal()));
+            if (mounted_files.contains(native)) continue;
+            const auto partly = partly_mounted.find(native);
             const auto name = lower(relative);
             const auto filled = mounted_names.find(name);
             std::string reason, cause;
@@ -123,6 +245,7 @@ core::Result<ChainFacts> inspect_chain(std::span<const vfs::ManifestResolution> 
             if (!patch_slot_row(name).empty())
                 replaced_slots[name].push_back({layer, entries.value().size()});
             for (const auto& entry : entries.value()) {
+                if (partly != partly_mounted.end() && entry.canonical_path.starts_with(partly->second)) continue;
                 Unmounted copy{{layer, "archive", source, entry.size, {}}, file};
                 copy.copy.name = entry.original_path;
                 copy.copy.offset = entry.offset;
@@ -225,7 +348,7 @@ void mark_unlisted_xml(FileIndex& index) {
 core::Result<FileIndex> build_file_index(const vfs::Vfs& filesystem,
     std::span<const std::string> layer_order, std::string chain_fingerprint,
     std::span<const vfs::ManifestResolution> chain,
-    FileIndexProgress* progress) {
+    FileIndexProgress* progress, const bool defer_unique_sizes) {
     using Result = core::Result<FileIndex>;
     FileIndex result;
     result.chain_fingerprint = std::move(chain_fingerprint);
@@ -240,36 +363,41 @@ core::Result<FileIndex> build_file_index(const vfs::Vfs& filesystem,
     if (!raw) return Result::failure(raw.error());
     result.stats.enumerations = 1;
     Containers containers(result.containers);
-    // The bytes to hash, from the sizes alone: every copy of a path that has more than one.
+    // The bytes to hash, from the sizes alone, before any of them is read.
     std::uint64_t to_hash = 0, hashed = 0;
     if (progress) {
         const auto& records = raw.value(); // path-sorted
+        const auto count = [&](const std::span<const vfs::AssetRecord> mounted, const std::vector<std::size_t>* unused) {
+            const auto twins = repeated_sizes(mounted, unused, other.unmounted);
+            const auto add = [&](const std::uint64_t size) { if (!defer_unique_sizes || twins.contains(size)) to_hash += size; };
+            for (const auto& record : mounted) add(record.size);
+            if (unused)
+                for (const auto at : *unused) add(other.unmounted[at].copy.size);
+        };
         for (std::size_t first = 0, end = 0; first < records.size(); first = end) {
-            std::uint64_t bytes = 0;
-            for (end = first; end < records.size() && records[end].canonical_path == records[first].canonical_path; ++end)
-                bytes += records[end].size;
+            for (end = first; end < records.size() && records[end].canonical_path == records[first].canonical_path; ++end) {}
             const auto unused = unmounted_at.find(records[first].canonical_path);
-            if (unused != unmounted_at.end())
-                for (const auto at : unused->second) bytes += other.unmounted[at].copy.size;
-            if (end - first > 1 || unused != unmounted_at.end()) to_hash += bytes;
+            if (end - first > 1 || unused != unmounted_at.end())
+                count(std::span(records).subspan(first, end - first), unused == unmounted_at.end() ? nullptr : &unused->second);
         }
         for (const auto& [path, copies] : unmounted_at) { // the paths only unmounted archives hold
             const auto found = std::lower_bound(records.begin(), records.end(), path,
                 [](const vfs::AssetRecord& record, const std::string& value) { return record.canonical_path < value; });
             if (copies.size() < 2 || (found != records.end() && found->canonical_path == path)) continue;
-            for (const auto at : copies) to_hash += other.unmounted[at].copy.size;
+            count({}, &copies);
         }
     }
-    const auto advance = [&](const std::uint64_t bytes) {
-        hashed += bytes;
-        if (progress) progress->bytes_read(hashed, to_hash);
-    };
-    std::unique_ptr<std::byte[]> buffer; // Allocated once, only when a path needs hashing.
+    std::vector<HashJob> jobs; // read once the rows are listed
     // One row: the mounted copies (candidates in search order), then the unmounted ones.
-    const auto add_row = [&](const std::string& path, const std::vector<vfs::AssetRecord>& mounted) -> core::Result<void> {
+    const auto add_row = [&](const std::string& path, const std::vector<vfs::AssetRecord>& mounted) {
         FileRow row{path, {}};
         const auto unused = unmounted_at.find(path);
         const std::size_t copies = mounted.size() + (unused == unmounted_at.end() ? 0 : unused->second.size());
+        const auto twins = repeated_sizes(mounted, unused == unmounted_at.end() ? nullptr : &unused->second, other.unmounted);
+        // A copy without a known location can only be read through the mount, so it is never deferred.
+        const auto now = [&](const FileCandidate& entry) {
+            return copies > 1 && (!defer_unique_sizes || !entry.container || twins.contains(entry.size));
+        };
         for (const auto& candidate : mounted) {
             FileCandidate entry{candidate.layer_id, std::string(vfs::to_string(candidate.origin)),
                                 candidate.source_id, candidate.size, {}};
@@ -278,40 +406,22 @@ core::Result<FileIndex> build_file_index(const vfs::Vfs& filesystem,
                 entry.container = containers.id(where->native);
                 entry.offset = where->offset;
             }
-            if (copies > 1) {
-                if (!buffer) buffer = std::make_unique<std::byte[]>(chunk_bytes);
-                core::Sha256Hasher hasher;
-                const auto read = filesystem.read_chunks(candidate, std::span(buffer.get(), chunk_bytes), [&](const std::span<const std::byte> bytes) {
-                    hasher.update(std::span(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
-                });
-                if (!read) return core::Result<void>::failure(read.error());
-                entry.sha256 = hasher.hex_digest();
-                ++result.stats.candidates_hashed;
-                result.stats.bytes_hashed += candidate.size;
-                advance(candidate.size);
-            }
+            if (now(entry))
+                jobs.push_back({result.rows.size(), row.candidates.size(), false, candidate, {}, 0, candidate.size, {}, {}});
             row.candidates.push_back(std::move(entry));
         }
         if (unused != unmounted_at.end()) {
             for (const auto at : unused->second) {
                 auto entry = other.unmounted[at].copy;
                 entry.container = containers.id(other.unmounted[at].file);
-                if (copies > 1) {
-                    if (!buffer) buffer = std::make_unique<std::byte[]>(chunk_bytes);
-                    core::Sha256Hasher hasher;
-                    // An unused archive that cannot be read leaves its copy out rather than failing the index.
-                    if (!hash_range(other.unmounted[at].file, entry.offset, entry.size, buffer.get(), hasher)) continue;
-                    entry.sha256 = hasher.hex_digest();
-                    ++result.stats.candidates_hashed;
-                    result.stats.bytes_hashed += entry.size;
-                    advance(entry.size);
-                }
+                if (now(entry))
+                    jobs.push_back({result.rows.size(), row.unmounted.size(), true, {}, other.unmounted[at].file,
+                        entry.offset, entry.size, {}, {}});
                 row.unmounted.push_back(std::move(entry));
             }
             unmounted_at.erase(unused);
         }
         if (!row.candidates.empty() || !row.unmounted.empty()) result.rows.push_back(std::move(row));
-        return core::Result<void>::success();
     };
     // enumerate_raw is path-sorted, but its secondary order is not precedence.
     std::string previous;
@@ -320,15 +430,32 @@ core::Result<FileIndex> build_file_index(const vfs::Vfs& filesystem,
         previous = asset.canonical_path;
         auto candidates = filesystem.candidates(previous);
         if (!candidates) return Result::failure(candidates.error());
-        auto added = add_row(previous, candidates.value());
-        if (!added) return Result::failure(added.error());
+        add_row(previous, candidates.value());
     }
     // Paths that only unmounted archives hold.
     while (!unmounted_at.empty()) {
         const auto path = unmounted_at.begin()->first;
-        auto added = add_row(path, {});
-        if (!added) return Result::failure(added.error());
+        add_row(path, {});
     }
+    if (!jobs.empty()) {
+        hash_copies(filesystem, jobs, hash_readers(result.containers), [&](const HashJob& job) {
+            if (job.digest.empty()) return;
+            ++result.stats.candidates_hashed;
+            result.stats.bytes_hashed += job.size;
+            hashed += job.size;
+            if (progress) progress->bytes_read(hashed, to_hash);
+        });
+    }
+    for (const auto& job : jobs) // the first in listing order, whichever thread met it first
+        if (job.error) return Result::failure(*job.error);
+    // An unused archive that cannot be read leaves its copy out rather than failing the index. Backwards, so the
+    // positions of the copies still to be handled stay as recorded.
+    for (auto job = jobs.rbegin(); job != jobs.rend(); ++job) {
+        auto& row = result.rows[job->row];
+        if (!job->digest.empty()) (job->unmounted ? row.unmounted : row.candidates)[job->copy].sha256 = std::move(job->digest);
+        else row.unmounted.erase(row.unmounted.begin() + static_cast<std::ptrdiff_t>(job->copy));
+    }
+    std::erase_if(result.rows, [](const FileRow& row) { return row.candidates.empty() && row.unmounted.empty(); });
     std::sort(result.rows.begin(), result.rows.end(), [](const FileRow& left, const FileRow& right) { return left.path < right.path; });
 
     for (auto& slot : other.slots) {
@@ -345,6 +472,29 @@ core::Result<FileIndex> build_file_index(const vfs::Vfs& filesystem,
     mark_unlisted_xml(result);
     summarize_file_index(result);
     return Result::success(std::move(result));
+}
+
+bool hash_remaining_copies(FileIndex& index) {
+    const auto buffer = std::make_unique<std::byte[]>(chunk_bytes);
+    const auto hash = [&](FileCandidate& copy) {
+        core::Sha256Hasher hasher;
+        if (!copy.container || copy.container > index.containers.size()
+            || !hash_range(steam::path_from_utf8(index.containers[copy.container - 1]), copy.offset, copy.size,
+                buffer.get(), hasher)) return false;
+        copy.sha256 = hasher.hex_digest();
+        ++index.stats.candidates_hashed;
+        index.stats.bytes_hashed += copy.size;
+        return true;
+    };
+    for (auto& row : index.rows) {
+        if (copy_count(row) < 2) continue;
+        for (auto& copy : row.candidates)
+            if (!copy.sha256 && !hash(copy)) return false;
+        // As the build does: an unused archive that cannot be read leaves its copy out.
+        std::erase_if(row.unmounted, [&](FileCandidate& copy) { return !copy.sha256 && !hash(copy); });
+    }
+    std::erase_if(index.rows, [](const FileRow& row) { return row.candidates.empty() && row.unmounted.empty(); });
+    return true;
 }
 
 } // namespace eawr::mods

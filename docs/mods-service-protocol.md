@@ -1,4 +1,4 @@
-# `eawr_mods_service` protocol (`eawr-mods-protocol` 1.18)
+# `eawr_mods_service` protocol (`eawr-mods-protocol` 1.19)
 
 This is the contract between the game repository, which owns `eawr_mods_service` (`apps/mods_service`), and the
 launcher repository, whose Godot manager starts the service and talks to it. The design behind it is
@@ -71,7 +71,7 @@ Members of the request other than these three are ignored.
 
 ## 3. Versioning
 
-- The protocol version is `MAJOR.MINOR`, now **1.18**.
+- The protocol version is `MAJOR.MINOR`, now **1.19**.
   - A minor version only adds: new methods, new optional request members, new result members, new events, new
     error codes. A launcher written for 1.0 works against any 1.x service.
   - A major version may break anything. The service speaks exactly one major version.
@@ -191,6 +191,7 @@ provisional shape; the ticket named builds them and fixes the shape in this file
 | `loadcheck.cancel`, `loadcheck.result` | implemented (1.3) | |
 | `files.page` | implemented (1.4) | cached file index |
 | `conflicts.overview`, `conflicts.page`, `copy.list`, `copy.read`, `copy.strings`, `patch.copy` | implemented (1.18) | cached file index |
+| `gamedata.report` | implemented (1.19) | long; shares the records helper |
 | `records.index`, `records.get` | implemented (1.9) | long; cached record index |
 | `records.cancel` | implemented (1.9) | |
 | `source.get` | planned (MM-10) | |
@@ -212,7 +213,7 @@ The first request of every session.
 ```json
 {"id": 1, "result": {"protocol": {"major": 1, "minor": 11}, "service_version": "0.1.0",
   "engine_build": "0.1.0+<commit>+gcsync3", "game_release": "0.1.0", "kit_build": "0.1.0 (<7-hex commit>)",
-  "capabilities": ["chain.check", "chain.resolve", "files.page", "game.find", "hello", "loadcheck.cancel", "loadcheck.result", "loadcheck.start", "loadnotes.read", "mods.changes", "mods.discover", "mods.startup", "profile.delete", "profile.list", "profile.load", "profile.save", "settings.set_builtin_layer", "shutdown"]}}
+  "capabilities": ["chain.check", "chain.resolve", "files.page", "game.find", "gamedata.report", "hello", "loadcheck.cancel", "loadcheck.result", "loadcheck.start", "loadnotes.read", "mods.changes", "mods.discover", "mods.startup", "profile.delete", "profile.list", "profile.load", "profile.save", "settings.set_builtin_layer", "shutdown"]}}
 ```
 
 - `protocol`: the version this service speaks.
@@ -253,6 +254,9 @@ other than `hello`.
 Finds the Forces of Corruption installation. Params: optional `hint` (an absolute folder the player picked). Result: the
 game root, the installation kind (Steam, other) and diagnostics rows; no root plus a stable code when none is
 found.
+
+`mods_folder` (1.19) is the absolute path of Forces of Corruption's Mods folder, the one `mods.discover` lists: the
+expansion's folder is not called `corruption` in every edition. The folder need not exist. It is null without a root.
 
 ### `mods.changes` (1.5)
 
@@ -403,11 +407,30 @@ The launcher forwards true as `--eawr-skip-intros` on the next game launch.
 default (Vulkan). `profile.save` and `profile.load` return it only when it is `"d3d12"`. Any other string and any non-string
 is invalid. On Windows the game launcher passes `--rendering-driver d3d12` to the engine (before `--`); elsewhere it is ignored.
 
+### Protocol 1.19: game files
+
+`profile.save` accepts `profile.launch.game_data`: `"shared"` (the files every edition has), `"steam-patch"` (a GOG or disc
+game uses the patch of a Steam installation) or `"installed"` (what is there; stored and returned as absent). Anything else is
+invalid. When `launch` has no such member, the stored profile's value stays, so a client that does not know the member
+cannot clear it. The load check and the records use the same files as the game; see GE-10 in [game editions](game-editions.md).
+
+`game.find` with a root also returns `edition` (`"steam"|"gog"|"disc"|"unknown"`), `patched` (both games have `Patch2.meg` and
+`64Patch.meg`) and `steam_patch` (a Steam installation with those archives is known, so `"steam-patch"` can be used).
+
+`gamedata.report {profile, limit?}` (limit 1 to 500, default 100) lists the maps a `"shared"` profile plays in the version
+every edition has although the installation's patch holds another one:
+`{known: boolean, older: {planet_maps: int, skirmish_maps: int}, total: int, rows: [{path, kind}], chain_fingerprint}`. `known` is
+false when the installation has no patch to compare with, or the profile is not `"shared"`. A map that a mod replaces is the
+mod's and not listed. The request runs in the records helper: one of `records.index`, `records.get` and `gamedata.report` at a
+time, cancelled with `records.cancel`.
+
 ### Protocol 1.1 method details
 
 `game.find {hint?: string|null}` returns `{root: string|null, kind: "steam"|"other"|"none",
 diagnostics: [{code,message}]}`. A hint is validated directly (including the launcher's wrapper-folder rule);
 without one, the service tries the launcher's saved game choice, then its Steam/GOG/uninstall discovery.
+The root may be a GOG folder, or the Forces of Corruption folder of a disc install whose base game was found or saved
+([game editions](game-editions.md)).
 Validated installs under `steamapps/common` are classified as `steam`, including hints and saved choices.
 A relative hint is invalid params (`0005`).
 A missing game is a successful result with null root and diagnostic `EAWR-MODS-SVC-0012` (installation not found).
@@ -588,7 +611,9 @@ partial output. The service likewise discards an invalid or un-installable index
 a failed rebuild removes any prior same-fingerprint index so `files.page` requires a new load check.
 
 The helper builds the index on its existing mount before catalog loading: one `enumerate_raw` supplies paths,
-`candidates` supplies exact precedence, and `open(candidate)` reads each conflicting provider once. Sole
+`candidates` supplies exact precedence, and `open(candidate)` reads each conflicting provider once. A copy whose size
+no other copy of its path has is read from its file on a low-priority thread while the catalog and type stages run; the
+index is written when that is done. Sole
 copies are opened only to read the XML include lists. Cache version 2 is a binary length-framed user-data file beside
 the load-check report, named by the same chain fingerprint (plus the Revised folder's tree fingerprint when that layer
 is mounted). It starts with `EAWR-FILES` plus LF, a little-endian uint64 version, a length-framed fingerprint, layer
@@ -887,8 +912,8 @@ such, below).
   malformed line is exactly what `malformed.jsonl` must show.)
 - `hello` results (and the `error.data` of `EAWR-MODS-SVC-0006`) contain `service_version`, `engine_build`,
   `game_release` and `kit_build`, which change with every build. The committed transcripts store them normalised, as
-  `"service_version":"0.0.0"`, `"engine_build":"0.0.0+transcript"`, `"game_release":"0.0.0"` and `"kit_build":"0.0.0 (transcript)"`; every other byte
-  is what the service wrote. A consumer that checks versions treats these values as placeholders.
+  `"service_version":"0.0.0"`, `"engine_build":"0.0.0+transcript"`, `"game_release":"0.0.0"` and `"kit_build":"0.0.0 (transcript)"`. They also store `steam_patch` as `false`, because it
+  depends on the computer; every other byte is what the service wrote. A consumer that checks versions treats these values as placeholders.
 - Recording is a test-only switch: `eawr_mods_service --transcript <file>` writes the transcript while it serves
   stdin and stdout as usual.
 

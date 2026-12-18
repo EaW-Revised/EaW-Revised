@@ -171,7 +171,7 @@ ScriptEvaluators::ScriptEvaluators(std::unique_ptr<Impl> impl) : impl_(std::move
 ScriptEvaluators::~ScriptEvaluators() = default;
 
 core::Result<std::shared_ptr<ScriptEvaluators>> ScriptEvaluators::create(
-    const std::shared_ptr<Host>& host, const std::map<std::string, std::string>& modules) {
+    const std::shared_ptr<Host>& host, const ScriptModules& modules) {
     using Result = core::Result<std::shared_ptr<ScriptEvaluators>>;
     auto impl = std::make_unique<Impl>();
     impl->host = host;

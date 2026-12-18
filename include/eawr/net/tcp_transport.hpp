@@ -70,6 +70,7 @@ public:
         std::string address, std::uint16_t port = TcpOptions::default_port, TcpOptions options = {});
     ~TcpTransport() override;
     core::Result<void> send(PeerIndex to, std::span<const std::uint8_t> frame) override;
+    core::Result<void> send_busy(PeerIndex to, std::span<const std::uint8_t> frame) override;
     std::optional<Received> poll() override;
     LinkState link(PeerIndex peer) const override;
     PeerIndex self() const override;

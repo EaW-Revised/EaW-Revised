@@ -4,9 +4,11 @@
 #include "digest_pause.hpp"
 #include "profile_locks.hpp"
 #include "eawr/mods/chain.hpp"
+#include "eawr/mods/game_layout.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/mods/profile.hpp"
+#include "eawr/core/diagnostic.hpp"
 #include "install_discovery.hpp"
 #include "launcher_state.hpp"
 #include "eawr/presentation/ui/settings.hpp"
@@ -576,32 +578,42 @@ Reply method_settings_set_builtin_layer(Service& service, const J& params) {
     if (!saved) return Reply::fail(kInternalError, "cannot save settings");
     return Reply::ok("{\"key\":\"builtin:revised\",\"enabled\":" + std::string(enabled->boolean ? "true" : "false") + '}');
 }
+std::vector<fs::path> game_file_arguments(const ModelState& model, const mods::Profile& profile) {
+    std::vector<fs::path> arguments;
+    if (!model.base_root.empty()) arguments.insert(arguments.end(), {fs::path("--base-root"), model.base_root});
+    if (profile.launch.game_data == mods::game_data::steam_patch && !model.steam_root.empty())
+        arguments.insert(arguments.end(), {fs::path("--steam-root"), model.steam_root});
+    return arguments;
+}
 Reply method_game_find(Service& service, const J& params) {
     auto& m = service.model;
     fs::path root;
+    std::optional<fs::path> base;
     std::string kind = "none";
     std::vector<mods::Warning> diagnostics;
+    const auto saved = m.user_data.empty() ? launcher::LauncherState{} : launcher::load_state(m.user_data);
+#ifdef _WIN32
+    const auto registry = launcher::make_windows_registry();
+#else
+    const auto registry = launcher::make_home_registry();
+#endif
+    auto bases = launcher::find_base_candidates(*registry);
+    if (saved.base_root) bases.insert(bases.begin(), *saved.base_root);
     if (const auto* hint = params.member("hint"); hint && hint->kind != J::Kind::null) {
         if (hint->kind != J::Kind::string || hint->string.find('\0') != std::string::npos) return invalid("hint must be a folder string");
         const auto hint_path = path_from_utf8(hint->string);
         if (!hint_path.is_absolute()) return invalid("hint must be an absolute folder path");
-        const auto validation = launcher::validate_install(hint_path);
-        if (validation.ok) { root = validation.root; kind = install_kind(root); }
+        const auto validation = launcher::validate_install(hint_path, true, bases);
+        if (validation.ok) { root = validation.root; base = validation.base; kind = install_kind(root); }
         else diagnostics.push_back({"EAWR-MODS-SVC-0012", validation.error});
     } else {
-        const auto saved = m.user_data.empty() ? launcher::LauncherState{} : launcher::load_state(m.user_data);
         if (saved.game_root) {
-            const auto validation = launcher::validate_install(*saved.game_root);
-            if (validation.ok) { root = validation.root; kind = install_kind(root); }
+            const auto validation = launcher::validate_install(*saved.game_root, true, bases);
+            if (validation.ok) { root = validation.root; base = validation.base; kind = install_kind(root); }
         }
         if (root.empty()) {
-#ifdef _WIN32
-            const auto registry = launcher::make_windows_registry();
-#else
-            const auto registry = launcher::make_home_registry();
-#endif
             const auto installs = launcher::discover_installs(*registry);
-            if (!installs.empty()) { root = installs.front().root; kind = installs.front().source == "Steam" ? "steam" : "other"; }
+            if (!installs.empty()) { root = installs.front().root; base = installs.front().base; kind = installs.front().source == "Steam" ? "steam" : "other"; }
         }
         if (root.empty()) diagnostics.push_back({"EAWR-MODS-SVC-0012", "No Forces of Corruption installation found"});
     }
@@ -609,15 +621,32 @@ Reply method_game_find(Service& service, const J& params) {
     m.startup_catalog_active = false;
     service.records().stop();
     m.game_root = root;
+    m.base_root.clear();
+    m.steam_root.clear();
     m.discovery.mods_folder.reset();
     if (!root.empty()) {
-        const auto corruption = mods::steam::find_child_ci(root, "corruption");
-        if (corruption) m.discovery.mods_folder = mods::steam::find_child_ci(*corruption, "Mods").value_or(*corruption / "Mods");
+        mods::set_split_base(base.value_or(fs::path{}));
+        m.base_root = base.value_or(fs::path{});
+        m.steam_root = launcher::find_steam_patch(saved.steam_patches, *registry).value_or(fs::path{});
+        auto expansion = mods::game_folders(root).expansion; // not simply "corruption": GOG's folder is EAWX
+        std::error_code missing;
+        if (!fs::is_directory(expansion, missing)) expansion = mods::steam::find_child_ci(root, "corruption").value_or(expansion);
+        m.discovery.mods_folder = mods::steam::find_child_ci(expansion, "Mods").value_or(expansion / "Mods");
+    }
+    std::string edition;
+    if (!root.empty()) {
+        const auto found = launcher::validate_install(root, true, bases, base);
+        const bool patched = launcher::has_steam_patch(root);
+        edition = ",\"edition\":" + json_quote(!found.ok ? "unknown" : found.edition == mods::GameEdition::steam ? "steam"
+            : found.edition == mods::GameEdition::gog ? "gog" : "disc") + ",\"patched\":" + (patched ? "true" : "false")
+            + ",\"steam_patch\":" + (!m.steam_root.empty() ? "true" : "false");
     }
     m.discovered = false;
     m.pages.clear();
     return Reply::ok("{\"root\":" + (root.empty() ? std::string("null") : json_quote(path_to_utf8(root)))
-        + ",\"kind\":" + json_quote(kind) + ",\"diagnostics\":" + warnings(diagnostics) + '}');
+        + ",\"kind\":" + json_quote(kind) + edition
+        + ",\"mods_folder\":" + (m.discovery.mods_folder ? json_quote(path_to_utf8(*m.discovery.mods_folder)) : std::string("null"))
+        + ",\"diagnostics\":" + warnings(diagnostics) + '}');
 }
 Reply method_mods_changes(Service& service, const J& params) {
     const auto* previous = params.member("previous");
@@ -850,9 +879,14 @@ Reply method_profile_save(Service& service, const J& params) {
         for (const auto& layer : layers->array)
             if (const auto* key = layer.string_member("key"); key && key->starts_with("builtin:"))
                 return invalid("built-in layers cannot be saved in profiles");
-    const auto parsed = mods::profile_from_json(encode(*value));
+    auto parsed = mods::profile_from_json(encode(*value));
     if (parsed.error) return failure(*parsed.error);
-    if (!profile_path(service.model, parsed.profile->id)) return invalid("invalid profile id or unsafe profile folder");
+    const auto file = profile_path(service.model, parsed.profile->id);
+    if (!file) return invalid("invalid profile id or unsafe profile folder");
+    // A client that does not know game_data leaves it out: what the player chose elsewhere stays.
+    if (const auto* launch = value->member("launch"); !launch || !launch->member("game_data"))
+        if (const auto stored = mods::load_profile(*file); stored.profile)
+            parsed.profile->launch.game_data = stored.profile->launch.game_data;
     if (const auto locked = refuse_if_locked(service.model, parsed.profile->id)) return *locked;
     service.records().forget_profile(parsed.profile->id);
     if (const auto error = mods::save_profile(service.model.user_data, *parsed.profile)) return failure(*error);
@@ -912,8 +946,9 @@ std::optional<mods::Profile> records_profile(Service& s, const J& params, Reply&
     const auto saved = file ? mods::load_profile(*file) : mods::ProfileResult{};
     if (!saved.profile || saved.profile->layers != parsed.profile->layers) { error = invalid("profile roots are stale"); return {}; }
     std::error_code ec;
-    if (s.model.game_root.empty() || !fs::is_directory(s.model.game_root / "corruption/Data", ec)
-        || !fs::is_directory(s.model.game_root / "GameData/Data", ec)) { error = invalid("game root unavailable"); return {}; }
+    const auto folders = mods::game_folders(s.model.game_root);
+    if (s.model.game_root.empty() || !fs::is_directory(folders.expansion / "Data", ec)
+        || !fs::is_directory(folders.base / "Data", ec)) { error = invalid("game root unavailable"); return {}; }
     return std::move(parsed.profile);
 }
 Reply method_profile_list(Service& service, const J& params) {

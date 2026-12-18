@@ -23,6 +23,7 @@
 #include "eawr/presentation/ui/flash_wave.hpp"
 #include "eawr/presentation/ui/beacon_placement.hpp"
 #include "eawr/presentation/ui/icon_fit.hpp"
+#include "eawr/presentation/ui/mesh_hit.hpp"
 #include "eawr/presentation/ui/project_hud.hpp"
 #include "eawr/presentation/ui/theme.hpp"
 
@@ -55,6 +56,7 @@
 #include <sstream>
 #include <string>
 #include <utility>
+#include <vector>
 
 using namespace godot;
 
@@ -477,7 +479,13 @@ public:
     // The interactive rect in the button's local coordinates.
     void set_hit_rect(const Rect2& rect) { hit_rect_ = rect; }
     [[nodiscard]] const Rect2& hit_rect() const { return hit_rect_; }
-    bool _has_point(const Vector2& point) const override { return hit_rect_.has_point(point) && !under_occluder(*this, point); }
+    // HCB-66: the mesh inside the hit rectangle, three local corners a triangle; empty keeps the whole rectangle.
+    void set_hit_mesh(std::vector<std::array<float, 2>> mesh) { hit_mesh_ = std::move(mesh); }
+    bool _has_point(const Vector2& point) const override {
+        return hit_rect_.has_point(point)
+            && (hit_mesh_.empty() || presentation::ui::triangle_list_contains(hit_mesh_, point.x, point.y))
+            && !under_occluder(*this, point);
+    }
 
 protected:
     static void _bind_methods() {
@@ -579,6 +587,7 @@ private:
     bool flashing_{};
     model::FlashWave flash_wave_;
     Rect2 hit_rect_;
+    std::vector<std::array<float, 2>> hit_mesh_;
     EawrUiButton* kit_face_{};
     bool soft_disabled_{};
     [[nodiscard]] bool looks_disabled() const { return is_disabled() || soft_disabled_; }

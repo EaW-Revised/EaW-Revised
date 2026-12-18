@@ -81,6 +81,20 @@ int main(int argc, char* argv[]) {
     }
     // Old profiles default off; explicit true and false survive serialization.
     CHECK(create.profile && !create.profile->launch.skip_intros);
+    // launch.game_data: "installed" and absent are the same and never written; an unknown value refuses the profile.
+    const auto with_data = [](const std::string& value) {
+        return profile_from_json("{\"id\":\"x\",\"name\":\"x\",\"layers\":[],\"launch\":{\"game_data\":" + value + "}}");
+    };
+    for (const std::string choice : {"shared", "steam-patch"}) {
+        const auto chosen = with_data('"' + choice + '"');
+        CHECK(chosen.profile && chosen.profile->launch.game_data == choice);
+        const auto again = chosen.profile ? profile_from_json(profile_to_json(*chosen.profile)) : ProfileResult{};
+        CHECK(again.profile && again.profile->launch.game_data == choice);
+    }
+    const auto as_installed = with_data("\"installed\"");
+    CHECK(as_installed.profile && as_installed.profile->launch.game_data.empty());
+    CHECK(as_installed.profile && profile_to_json(*as_installed.profile).find("game_data") == std::string::npos);
+    CHECK(!with_data("\"newest\"").profile && !with_data("true").profile);
     for (bool enabled : {false, true}) {
         auto value = *create.profile;
         value.launch.skip_intros = enabled;

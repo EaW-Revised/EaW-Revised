@@ -169,7 +169,8 @@ public:
     // A local notice (the result of a send that did not go out), wrapped and expiring like any line.
     void notice(std::string text, std::uint64_t now_ms, double wrap_pixels, const Measure& measure);
     void expire(std::uint64_t now_ms);
-    void clear() { rows_.clear(); shown_.clear(); }
+    // #10816: the chat session ended: no rows, and the next session's sequences and announcements start anew.
+    void clear() { rows_.clear(); shown_.clear(); shown_system_.clear(); shown_cheats_.clear(); dirty_ = true; }
     [[nodiscard]] const std::deque<Row>& rows() const noexcept { return rows_; }
     // Whether the rows differ from the last call (a redraw is due).
     [[nodiscard]] bool take_dirty() noexcept { const bool value = dirty_; dirty_ = false; return value; }

@@ -8,6 +8,7 @@
 #include "eawr/sim/galactic/movement.hpp"
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <memory>
 #include <span>
@@ -267,6 +268,18 @@ struct SurfaceOrbitTarget {
     for (const auto fleet : stack)
         if (fleet && fleet != intent.source && fleet != into) result.emplace_back(sim::galactic::MergeFleets{fleet, into});
     result.push_back(std::move(order));
+    return result;
+}
+
+// WGM-217: what opening a planet does to the local player's fleets: the fleets that share its first orbit slot merge
+// into the first of them. The other slots and every other owner keep their fleets.
+[[nodiscard]] inline std::vector<sim::galactic::CommandPayload> home_fleet_merges(
+    const sim::galactic::GalacticSnapshot& snapshot, PlayerId local, ObjectId planet) {
+    constexpr std::array<std::uint8_t, 1> first_slot{0};
+    const auto fleets = stack_fleets(snapshot, local, planet, first_slot);
+    std::vector<sim::galactic::CommandPayload> result;
+    for (std::size_t index = 1; index < fleets.size(); ++index)
+        result.emplace_back(sim::galactic::MergeFleets{fleets[index], fleets.front()});
     return result;
 }
 

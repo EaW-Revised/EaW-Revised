@@ -914,6 +914,34 @@ void dragged_card_moves_as_one_stack() {
         && std::get<gc::MergeFleets>(merges[1]) == (gc::MergeFleets{12, 13}));
     intent->destination_slot = std::uint8_t{3}; assert(!input.command(*intent, visible));
 }
+// WGM-217 (#10716): a script's spawns fill slots 1 and 2 and then share slot 0; opening the planet merges that slot only.
+void opening_a_planet_merges_its_first_slot() {
+    namespace gc = eawr::sim::galactic;
+    gc::GalacticSetup setup;
+    setup.players = {{1, 1, 0}, {2, 2, 0}};
+    setup.seats = {{{1}, 1, gc::SeatKind::human, 0, true, 1}};
+    setup.planets = {{1, {}, 1}};
+    setup.fleets = {{10, 1, 1, {{20, 1}}, 1}, {11, 1, 1, {{21, 1}}, 2}, {12, 1, 1, {{22, 1}}}, {13, 2, 1, {{23, 1}}},
+        {14, 1, 1, {{24, 1}}}, {15, 1, 1, {{25, 1}}}};
+    setup.planets.push_back({2, {eawr::sim::math::Fixed::from_integer(100).value(), {}, {}}, 1});
+    setup.routes = {{4, 1, 2, eawr::sim::math::Fixed::from_integer(2).value()}};
+    setup.rules.maximum_fleet_movement_distance = eawr::sim::math::Fixed::from_integer(1).value();
+    setup.fleet_control.emplace(); setup.fleet_control->types = {{1, false, true, false}};
+    auto created = gc::GalacticSession::create(setup); assert(created);
+    auto& session = created.value();
+    const auto commands = home_fleet_merges(*session.snapshot(), 1, 1);
+    assert(commands.size() == 2 && std::get<gc::MergeFleets>(commands[0]) == (gc::MergeFleets{14, 12})
+        && std::get<gc::MergeFleets>(commands[1]) == (gc::MergeFleets{15, 12}));
+    for (const auto& command : commands) {
+        const auto receipt = session.admit_native_fleet(1, command, false);
+        assert(receipt && receipt.value().admitted);
+    }
+    const auto after = session.snapshot()->fleets();
+    assert(after.size() == 4);
+    const auto home = std::find_if(after.begin(), after.end(), [](const auto& row) { return row.id == 12; });
+    assert(home != after.end() && home->members.size() == 3);
+    assert(home_fleet_merges(*session.snapshot(), 1, 1).empty());
+}
 void inward_refocus_immediately_focuses() {
     PlanetCamera camera;
     PlanetView first; first.id = 1; first.position = {10, 20, 0};
@@ -1505,4 +1533,5 @@ int main() {
     corrupted_planet_passes_with_a_bribe();
     bribe_quote_equals_departure_charge();
     dragged_card_moves_as_one_stack();
+    opening_a_planet_merges_its_first_slot();
 }

@@ -91,6 +91,7 @@ void test_self_destruct_projectile_order();
 void test_self_destruct();
 void test_gui_name_is_no_handler_selector();
 void test_redirect_blaster();
+void test_absorb_blaster();
 void test_corrupt_scatter();
 void test_corrupt_systems();
 void test_lure();

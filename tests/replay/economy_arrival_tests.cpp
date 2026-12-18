@@ -1426,8 +1426,8 @@ void test_departure_flight() {
 }
 
 void test_script_creation_population() {
-    // TL-20 / SSU-06: a Reinforce_Unit or Spawn_Unit creation (the population flag) takes its owner's population as a
-    // reinforcement does, a squadron's split over its craft; a Create_Generic_Object creation (no flag) takes none.
+    // TL-20 / SSU-06: a Reinforce_Unit creation (the population flag) takes its owner's population as a reinforcement does,
+    // and so do a Spawn_Unit squadron's craft; a Spawn_Unit ship and a Create_Generic_Object creation (no flag) take none.
     auto world = session(rules(6000, 4));
     if (!world) return;
     const auto reference = [](const std::uint64_t k) {
@@ -1445,11 +1445,13 @@ void test_script_creation_population() {
     expect(create(0, 0, ship_type, at(-2000, 0), 5, tactical::script_creation_population)
             && create(0, 1, ship_type, at(-2000, 1500), 6, 0)
             && create(0, 2, squadron_type, at(-2000, -1500), 7, tactical::script_creation_faces_origin | tactical::script_creation_population)
-            && world->submit(poll(0, human, 3, {reference(5)})).has_value(),
-        "TL-20: the three creations submit");
+            && world->submit(poll(0, human, 3, {reference(5)})).has_value()
+            && create(0, 4, ship_type, at(-2000, -3000), 9, tactical::script_creation_faces_origin | tactical::script_creation_population),
+        "TL-20: the four creations submit");
     step_to(*world, 2);
-    expect(world->script_references().size() >= 3, "TL-20: every creation makes its units");
-    expect(population() == 3U, "TL-20 / SSU-06: the Reinforce_Unit ship (2) and the Spawn_Unit squadron (1) count; the generic object does not");
+    expect(world->script_references().size() >= 4, "TL-20: every creation makes its units");
+    expect(population() == 3U,
+        "TL-20 / SSU-06: the Reinforce_Unit ship (2) and the Spawn_Unit squadron (1) count; the Spawn_Unit ship and the generic object do not");
     // With 3 of 4 taken, an obeying ship (2) waits for room.
     expect(create(2, 4, ship_type, at(-2000, 3000), 8, tactical::script_creation_obey_rules | tactical::script_creation_population),
         "TL-20: the obeying creation submits");

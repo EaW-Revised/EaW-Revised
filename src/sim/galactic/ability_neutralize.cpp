@@ -232,9 +232,8 @@ void GalacticSession::Impl::execute_neutralization(const GameCommand& command, c
     if (account->credits < prepared.price) return refuse(GalacticRejectReason::insufficient_credits);
     bool captured = false;
     if (!original->named) {
-        // WGCH-25: the planet flag intercepts a generic actor; an absent flag stays a named provider seam.
-        if (!content || !content->auto_capture_minor) return reject();
-        captured = *content->auto_capture_minor;
+        // WGCH-25: the planet flag intercepts a generic actor; a planet that does not author it captures nothing.
+        captured = content && content->auto_capture_minor.value_or(false);
     }
     if (captured) {
         auto defeat = prepare_ability_defeat(actor, Fixed{}, true);
@@ -248,6 +247,10 @@ void GalacticSession::Impl::execute_neutralization(const GameCommand& command, c
         touch_abilities();
         advise_vigilance(AbilityKind::hero_neutralization, actor.owner, prepared.planet, events.size(), victim.owner); // WGUI-187-S8
         event.kind = GalacticEventKind::ability_settled; event.value = prepared.preparation; events.push_back(event); return;
+    }
+    if (neutralization_handler) {
+        auto told = neutralization_handler(victim.current_type, actor.owner, actor.current_type);
+        if (!told) { failed = true; return; }
     }
     // WGCH-26/94: the victim's company for the history is its immediate transport's original type, else its current type.
     const auto container = victim.container ? actor_records.find(victim.container) : actor_records.end();

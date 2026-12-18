@@ -20,6 +20,11 @@ namespace eawr::campaign {
 //   SWITCH_CONTROL            WST-49/75, WGS-136  (#6917) hands the AI player type change to the native AI's inbox
 // Every other reward type is declined by name (the doc lists them). Each applied reward is a journaled native
 // effect (kinds 12, 19, 20), so a recording replays it without the engine; the replayer is registered here.
+// The native journal entry of one applied planet owner change, which a replay applies as the reward's.
+[[nodiscard]] std::vector<std::uint8_t> story_planet_faction_journal(sim::galactic::PlayerId, sim::galactic::PlanetId);
+// A story script's Change_Owner journals its two halves apart (GA-20).
+[[nodiscard]] std::vector<std::uint8_t> story_planet_site_journal(sim::galactic::PlayerId new_owner, sim::galactic::PlanetId);
+[[nodiscard]] std::vector<std::uint8_t> story_planet_departure_journal(sim::galactic::PlayerId previous, sim::galactic::PlanetId);
 [[nodiscard]] core::Result<void> bind_story_rewards(GameSession&, const CampaignSetupPlan&,
     const data::galactic::GalacticData&, std::vector<std::string> black_market_items = {});
 

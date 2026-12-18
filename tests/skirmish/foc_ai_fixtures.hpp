@@ -82,8 +82,8 @@ struct Content {
     skirmish::SessionContent content;
     tactical::VictoryRules victory;
     foc::AiSetup ai;
-    std::map<std::string, std::string> modules;
-    std::map<std::string, std::string> plan_modules; // modules and the selected plans
+    eawr::script::ScriptModules modules;
+    eawr::script::ScriptModules plan_modules; // modules and the selected plans
     std::map<tactical::TypeId, std::string> type_names;
     tactical::EconomyRules economy; // SAE-01/02/03: the shared skirmish-start economy.
 };

@@ -1,4 +1,6 @@
 #include "galactic_mode_internal.hpp"
+#include "../bink_child.hpp"
+#include "../movie_library.hpp"
 #include "eawr/campaign/campaign_switch.hpp"
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/data/ui/movie.hpp"
@@ -30,6 +32,8 @@ bool GalacticMode::State::build_campaign_score() {
         context.viewport_size = hud->get_viewport_rect().size;
         context.layer = EawrCreditsScreen::layer_index;
         context.input_skips = false;
+        context.movie_decoder = hud_bink_factory(options.game_root);
+        context.decoder_notice = MovieLibrary::installed() != nullptr;
         auto* screen = memnew(EawrCreditsScreen);
         if (!screen->show(*hud, context)) { memdelete(screen); return nullptr; }
         return screen;

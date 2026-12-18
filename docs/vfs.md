@@ -85,6 +85,36 @@ not mounted at all; and where two mods of a chain ship the same slot, only the l
 So in a mod chain, a loose file in any mod beats every archive of every mod: a leaf that packs
 a script into its archive loses to a parent that ships the same script loose.
 
+### A 2007 installation with Steam's patch archives
+
+The disc and GOG editions have no `Patch2.meg` and no `64Patch.meg`. A player who also owns the game on Steam can let the
+2007 installation use Steam's: `use_steam_patches` takes the two `Data` folders of their Steam installation.
+
+| ID | Rule | Evidence |
+|---|---|---|
+| SPA-01 | A base or expansion folder without `Patch2.meg` or `64Patch.meg` is mounted with the archive of that name from the Steam folder of the same game, at the slot's usual place. Its own archive, when it has one, is kept. | comparison of the files: without these four archives a Steam installation and the disc hold the same data |
+| SPA-02 | Nothing else of the Steam folder is mounted, and nothing is copied or written. | project choice |
+| SPA-03 | A Steam folder that lacks one of the four archives is refused. | project choice: a part of them matches neither edition |
+
+`sim_headless` takes the Steam folder as `--steam-patches <game root>` in every mode.
+
+A mod's archive of that name still takes the slot first. The layer and source names are the same as on Steam, so content
+hashes are the same too.
+
+### The files every edition has
+
+Two players can only play together with the same game data. `use_shared_files` makes a Steam installation mount what the
+disc and GOG editions have as well.
+
+| ID | Rule | Evidence |
+|---|---|---|
+| SHF-01 | The base and expansion folders are mounted without their `Patch2.meg` and `64Patch.meg`. A mod's archives of those names stay. Nothing is written. | comparison of the files: without these four archives a Steam installation and the disc hold the same data |
+| SHF-02 | Under a mod, when no mounted folder has a `64Patch.meg`, the scripts (`Data/Scripts`) of the expansion's `Config.meg` are mounted at that slot's place. | comparison of the files: `64Patch.meg` holds the source text of scripts that the same game's `Config.meg` has compiled. At its place the game's script wins over a mod's archive on Steam; this keeps the same winner without it. It depends only on the folders, not on the edition |
+| SHF-03 | It is never combined with `use_steam_patches`: one leaves out what the other adds. | project choice |
+| SHF-04 | When a LAN match is refused because a match identity part made from the game data differs (anything but the build), the message adds: "If one player has the disc or GOG version, the player with the Steam version chooses \"Play with disc and GOG players\" in Revised Launcher." | project choice; LAN test with the Steam files as installed against the shared files refused with "match identity mismatch: ai-data" (12-14) |
+
+`sim_headless` takes `--shared-files` in every mode.
+
 `resolve_manifest_mount` reads one folder by itself: its manifest entries that exist, the
 audio names and the patch slots. It never glob-mounts all MEGs and never alphabetically
 invents precedence. An absent declared archive is reported, not fabricated. Archive probing

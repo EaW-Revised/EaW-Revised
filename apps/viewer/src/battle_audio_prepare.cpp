@@ -636,6 +636,9 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
             if (nested.kind == tactical::SpecialAbilityKind::redirect_blaster && !nested.redirect_activate_sfx.empty()
                 && sounds.redirect_block == nullptr)
                 sounds.redirect_block = event(nested.redirect_activate_sfx, where);
+            if (nested.kind == tactical::SpecialAbilityKind::absorb_blaster && !nested.absorb_activate_sfx.empty()
+                && sounds.absorb == nullptr)
+                sounds.absorb = event(nested.absorb_activate_sfx, where);
         }
         const auto projectile_events = [&](const std::string& projectile, const std::uint32_t slot,
                                             const tactical::ProjectileProfileKind kind = tactical::ProjectileProfileKind::ordinary,

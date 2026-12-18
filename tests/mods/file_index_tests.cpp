@@ -186,6 +186,15 @@ void model_contract() {
     REQUIRE(!matches_file_filter(row(index, "data/xml/same.xml"), filter));
     filter = {}; filter.conflicts_only = true;
     REQUIRE(!matches_file_filter(row(index, "data/art/large_only.bin"), filter));
+    // The load check defers the copies that cannot be identical and reads them beside its later steps: same index.
+    auto deferred = build_file_index(filesystem.value(), order, std::string(64, 'a'), {}, nullptr, true);
+    REQUIRE(deferred && deferred.value().stats.candidates_hashed < index.stats.candidates_hashed);
+    REQUIRE(hash_remaining_copies(deferred.value()));
+    REQUIRE(deferred.value() == index);
+    // The winner of a conflict is identical to itself; the other copy here is not identical to it.
+    const auto conflict = steam::parse_json(file_row_json(row(index, "data/xml/from_archive.xml")));
+    REQUIRE(conflict && conflict->member("winner")->member("identical_to_winner")->boolean);
+    REQUIRE(!conflict->member("candidates")->array[1].member("identical_to_winner")->boolean);
     const auto encoded = steam::parse_json(file_row_json(changed));
     REQUIRE(encoded && encoded->member("winner") && encoded->member("candidates")->array.size() == 3);
     std::stringstream cache(std::ios::in | std::ios::out | std::ios::binary);

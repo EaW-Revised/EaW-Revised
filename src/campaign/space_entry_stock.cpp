@@ -1,3 +1,4 @@
+#include "eawr/script/program_identity.hpp"
 #include "eawr/campaign/space_entry.hpp"
 #include "eawr/campaign/story_plots.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -850,7 +851,7 @@ struct StockSpaceEntry::Impl {
     // WGT-124: the AI player type each player's galactic AI player has (its campaign assignment, WGA-02), when that type is
     // authored; a player missing here holds no AI player.
     std::map<gc::PlayerId, std::string> battle_ai_types;
-    std::map<std::string, std::string> ai_modules;
+    script::ScriptModules ai_modules;
     std::map<std::string, core::Diagnostic> ai_module_refusals;
     // WST-45: the object types a story battle's script names (its quoted names that are object types), by upper-cased plot
     // file: they join that battle's unit tables, as a script can create them.
@@ -961,14 +962,19 @@ const core::PreparedContentIdentity& StockSpaceEntry::prepared_identity(const vf
         word(impl_->skips.names.size()); for (const auto& name : impl_->skips.names) field(name);
         word(impl_->type_refusals.size()); for (const auto& [name, refusal] : impl_->type_refusals) { field(name); field(refusal.code); }
         field(impl_->campaign_difficulty);
-        const auto sources = [&](const auto& files) {
-            word(files.size());
-            for (const auto& [path, contents] : files) {
-                const auto digest = core::sha256_hex(std::span(reinterpret_cast<const std::uint8_t*>(contents.data()), contents.size()));
-                field(path); field(digest); receipt(path, digest);
-            }
+        const auto source = [&](const std::string& path, const std::string& contents) {
+            const auto digest = core::sha256_hex(std::span(reinterpret_cast<const std::uint8_t*>(contents.data()), contents.size()));
+            field(path); field(digest); receipt(path, digest);
         };
-        sources(impl_->ai_xml); sources(impl_->ai_modules);
+        word(impl_->ai_xml.size());
+        for (const auto& [path, contents] : impl_->ai_xml) source(path, contents);
+        word(impl_->ai_modules.size());
+        for (const auto& [path, script] : impl_->ai_modules) {
+            const std::string& bytes = script.bytes();
+            const auto program = script::program_digest(script);
+            field(path); field(std::string_view(reinterpret_cast<const char*>(program.data()), program.size()));
+            receipt(path, core::sha256_hex(std::span(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size())));
+        }
         word(impl_->ai_module_refusals.size());
         for (const auto& [path, refusal] : impl_->ai_module_refusals) { field(path); field(refusal.code); }
         const auto remembered = filesystem.remember_content_inputs(receipts);
@@ -1509,9 +1515,9 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     }
     for (const auto& path : script::foc::required_modules(ai)) {
         if (impl->ai_modules.contains(path) || impl->ai_module_refusals.contains(path)) continue;
-        auto bytes = filesystem.open(path);
-        if (!bytes) { impl->ai_module_refusals.emplace(path, bytes.error()); continue; }
-        impl->ai_modules.emplace(path, std::string(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size()));
+        auto script = script::read_script(filesystem, path);
+        if (!script) { impl->ai_module_refusals.emplace(path, script.error()); continue; }
+        impl->ai_modules.emplace(path, std::move(script).value());
     }
     std::optional<skirmish::DataIdentity> data_identity;
     skirmish::CampaignStartInputsCache start_inputs_cache;

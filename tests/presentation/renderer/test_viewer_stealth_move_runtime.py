@@ -15,8 +15,8 @@ except ImportError:
 @unittest.skipUnless(support.RUNTIME and support.GAME_ROOT, "requires GPU viewer and installed FoC")
 class StealthMoveRuntime(unittest.TestCase):
     def test_stealth_fleet_moves_again_after_hostile_arrival(self):
-        args = ["--eawr-galactic-hud-fixture", "fleet-drag-stealth",
-            "--eawr-galactic-focus", "101", "--eawr-galactic-flight-ms", "750"]
+        # GHUD-S103: only the fleet's map icon leaves a planet, so the driver stays in the overview.
+        args = ["--eawr-galactic-hud-fixture", "fleet-drag-stealth", "--eawr-galactic-flight-ms", "750"]
         initial, _ = support.PlanetHudRuntime.capture(self, "synthetic", *args)
         def point(planet):
             row = next(row for row in initial["radar_hud"]["blips"]
@@ -51,6 +51,8 @@ var elapsed = 0.0
 var age = 0
 var stage = 0
 var leg = 0
+var released = 0
+var outbound_ms = 0
 var source = Vector2.ZERO
 var target = Vector2.ZERO
 var points = [%(outbound)s, %(inbound)s]
@@ -93,10 +95,15 @@ func key(code):
     viewport.push_input(event,true)
 func capture(name):
     viewport.get_texture().get_image().save_png(directory + "/" + name + ".png")
+func stack_icon(planet):
+    for node in viewport.find_children("fleet_presence_%%d_*" %% planet, "TextureButton", true, false):
+        if node.is_visible_in_tree() and viewport.get_visible_rect().has_point(node.get_global_rect().get_center()):
+            return node
+    return null
 func begin_leg():
-    var cell = control("q1_0001")
-    assert(cell != null, "the actual fleet member cell must draw")
-    source = cell.get_global_rect().get_center()
+    var icon = stack_icon(101 if leg == 0 else 102)
+    assert(icon != null, "the fleet's map icon must draw")
+    source = icon.get_global_rect().get_center()
     target = Vector2(points[leg][0],points[leg][1])
     age = 0
     stage = 1
@@ -105,7 +112,10 @@ func _process(delta):
     if elapsed < 3.0: return false
     age += 1
     if stage == 0:
-        begin_leg()
+        # Previous/next navigation centres the source planet's icon.
+        if age == 2: key(KEY_PAGEUP)
+        if age == 4: key(KEY_PAGEDOWN)
+        if age >= 30: begin_leg()
     elif stage == 1:
         if age == 1:
             motion(source,false)
@@ -117,15 +127,18 @@ func _process(delta):
             capture("drag-" + str(leg))
         if age == 12:
             mouse(target,false)
+            released = Time.get_ticks_msec()
             stage = 2
             age = 0
     elif stage == 2:
         if age == 20:
-            # Ordinary planet navigation refocuses the destination. Its member
-            # cell appears after arrival; overview badges are hidden in focus.
+            # Ordinary planet navigation centres the destination; its icon appears on arrival.
             key(KEY_PAGEDOWN if leg == 0 else KEY_PAGEUP)
         var planet = 102 if leg == 0 else 101
-        if age > 60 and control("q1_0001") != null:
+        # Another fleet stays at 101, so its icon does not mark the return: give that leg twice the outbound flight.
+        var flown = Time.get_ticks_msec() - released
+        if age > 60 and (leg == 0 or flown > outbound_ms * 2 + 5000) and stack_icon(planet) != null:
+            if leg == 0: outbound_ms = flown
             print("STEALTH_ARRIVED=",planet)
             capture("arrival-" + str(planet))
             if leg == 0:

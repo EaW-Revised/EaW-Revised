@@ -16,6 +16,7 @@ public:
     }
     void stop_checkpoint() { if (checkpoint_) checkpoint_->stop(); }
     core::Result<void> send(net::PeerIndex peer, std::span<const std::uint8_t> bytes) override { const std::lock_guard lock(net::checkpoint_io_mutex()); return stream().send(peer, bytes); }
+    core::Result<void> send_busy(net::PeerIndex peer, std::span<const std::uint8_t> bytes) override { const std::lock_guard lock(net::checkpoint_io_mutex()); return stream().send_busy(peer, bytes); }
     std::optional<net::Received> poll() override {
         if (checkpoint_) {
             if (auto frame = checkpoint_->poll_foreground()) return frame;

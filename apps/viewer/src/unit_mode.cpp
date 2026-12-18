@@ -17,6 +17,7 @@
 #include "eawr/assets/assets.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/text.hpp"
+#include "eawr/mods/game_layout.hpp"
 #include "eawr/presentation/animation/animation.hpp"
 #include "eawr/presentation/godot/renderer.hpp"
 #include "eawr/presentation/space/space.hpp"
@@ -211,8 +212,9 @@ bool UnitMode::State::plan(Node3D& host) {
     }
 
     // Layer selection follows the installed shape, exactly as the effect mode.
-    const std::filesystem::path expansion = options.game_root / "corruption" / "Data";
-    const std::filesystem::path base = options.game_root / "GameData" / "Data";
+    const auto folders = mods::game_folders(options.game_root);
+    const std::filesystem::path expansion = folders.expansion / "Data";
+    const std::filesystem::path base = folders.base / "Data";
     if (!std::filesystem::is_directory(base)) return fail("unit mode requires a root with GameData/Data");
     std::vector<std::pair<std::string, std::filesystem::path>> roots;
     if (!options.mod_root.empty()) {

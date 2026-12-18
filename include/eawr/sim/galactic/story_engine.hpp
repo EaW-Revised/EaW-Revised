@@ -159,8 +159,23 @@ struct EventEdit {
 };
 
 // Everything the checkpoint keeps (WST-60..62); the definitions are rebuilt from data.
+// NEW_POWER_FOR_ALL / REMOVE_POWER_FROM_ALL (WST-41): one player's explicit lock of a named ability of an object type.
+struct AbilityTypeLock {
+    Player player{};
+    std::string type, ability; // upper-cased
+    bool locked{};
+    friend bool operator==(const AbilityTypeLock&, const AbilityTypeLock&) = default;
+};
+
+// WST-35: a tactical plot a STORY_SPACE_TACTICAL event asked for; the battle that is starting loads it for `owner`.
+struct BattlePlot {
+    Player owner{};
+    std::string file; // upper-cased, as the event names it
+    friend bool operator==(const BattlePlot&, const BattlePlot&) = default;
+};
 struct State {
     bool started{};   // the initial tech levels have been delivered
+    std::vector<BattlePlot> battle_plots; // of the battle that runs now, in firing order
     math::Fixed now{};
     std::uint64_t sequence{}; // Triggered sequence, strictly increasing
     std::vector<SubPlotState> subplots;
@@ -173,6 +188,8 @@ struct State {
     std::vector<EventCounter> counters;
     // The story's speech lines (WST-108..110), saved with the state.
     SpeechQueue speech;
+    // Ability locks the plots set, sorted by (player, type, ability), saved with the state.
+    std::vector<AbilityTypeLock> ability_locks;
 };
 
 // One Lua request on a plot, as plain ordered data (ids are names, never pointers). `subplot` is the file name as
@@ -291,6 +308,10 @@ public:
     [[nodiscard]] core::Result<bool> force_trigger(std::string_view subplot, std::string_view event);
     // WST-27/62: writes one entry of the flag table (the name is upper-cased), as SET_FLAG does without its events.
     void set_flag(std::string_view name, std::int64_t value);
+    // WST-35: drop the battle's plot list (before a battle starts and when it has ended).
+    void clear_battle_plots();
+    // WST-41: a lock a battle's plot set stays in the player's list.
+    void set_ability_lock(AbilityTypeLock row);
     [[nodiscard]] bool has_subplot(std::string_view name) const;
     [[nodiscard]] bool has_event(std::string_view subplot, std::string_view event) const;
     // True when any loaded sub-plot, in any state, holds an event of this exact type name (definition-wide: a plot that

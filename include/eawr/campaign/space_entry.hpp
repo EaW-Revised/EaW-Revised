@@ -137,9 +137,9 @@ struct SpaceFormationResult {
 
 // Pure split and marker/defence preparation; allocations are committed only by staging
 // the returned conflict. A failure consumes no parent allocator or random stream.
-// WGT-119: the type a flagship rating reads, in the source context. A squadron rates by its container's own health and
-// shields (WSQ-60). A type whose Tactical_Health tag is absent rates by the object type's default hull of 100 (#6076,
-// the debug build, WGT-119), scaled by the mode multiplier like any authored hull.
+// WGT-119: the type a flagship rating reads, in the source context. A type whose Tactical_Health tag is absent rates by
+// the object type's default hull of 100 (#6076, the debug build, WGT-119), scaled by the mode multiplier like any
+// authored hull. Fighter squadrons are not rated at all (WGT-119).
 [[nodiscard]] units::UnitType flagship_rating_source(const units::UnitType& source);
 // The rating of a source type that has no durability row: an authored non-positive hull adds nothing (the
 // debug-build rating is maximum health plus maximum shields, WGT-119), so only its shields count. Zero without shields.

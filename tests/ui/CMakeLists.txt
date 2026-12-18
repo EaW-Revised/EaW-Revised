@@ -33,6 +33,37 @@ if(WIN32)
     eawr_target_project_warnings(ui_bink_child_tests)
     add_test(NAME ui_bink_child_contracts COMMAND ui_bink_child_tests "$<TARGET_FILE:ui_bink_fake_child>" "${CMAKE_CURRENT_BINARY_DIR}/bink-child-test")
 endif()
+# HMV-01 to HMV-03: the movie decoder library. The contracts use stand-in libraries; the real one is an optional package
+# (third_party/ffmpeg/README.md) in EAWR_MOVIE_DECODER_TEST_PACKAGE, else out/ffmpeg/test-package.
+set(EAWR_MOVIE_FAKES "")
+foreach(variant fake other_interface incomplete)
+    set(target ui_movie_library_${variant})
+    add_library(${target} MODULE movie_fake_library.cpp)
+    target_compile_features(${target} PRIVATE cxx_std_20)
+    eawr_target_project_warnings(${target})
+    set_target_properties(${target} PROPERTIES OUTPUT_NAME eawr_movie CXX_VISIBILITY_PRESET hidden
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/movie-library/${variant}/$<CONFIG>")
+    if(APPLE)
+        set_target_properties(${target} PROPERTIES SUFFIX ".dylib")
+    endif()
+    list(APPEND EAWR_MOVIE_FAKES "$<TARGET_FILE:${target}>")
+endforeach()
+target_compile_definitions(ui_movie_library_other_interface PRIVATE EAWR_FAKE_OTHER_INTERFACE=1)
+target_compile_definitions(ui_movie_library_incomplete PRIVATE EAWR_FAKE_INCOMPLETE=1)
+add_executable(ui_movie_library_tests movie_library_tests.cpp ../../apps/viewer/src/movie_library.cpp
+    ../../src/presentation/godot/ui/bink_movie.cpp ../../src/presentation/godot/ui/movie_convert.cpp)
+target_include_directories(ui_movie_library_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/presentation/godot")
+target_compile_features(ui_movie_library_tests PRIVATE cxx_std_20)
+target_link_libraries(ui_movie_library_tests PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+eawr_target_project_warnings(ui_movie_library_tests)
+add_dependencies(ui_movie_library_tests ui_movie_library_fake ui_movie_library_other_interface ui_movie_library_incomplete)
+add_test(NAME ui_movie_library_contracts
+    COMMAND ui_movie_library_tests --contracts ${EAWR_MOVIE_FAKES} "${CMAKE_CURRENT_BINARY_DIR}/movie-library/scratch")
+add_test(NAME ui_movie_library_package COMMAND ui_movie_library_tests --package "${PROJECT_SOURCE_DIR}/out/ffmpeg/test-package")
+set_tests_properties(ui_movie_library_package PROPERTIES SKIP_RETURN_CODE 77)
+
+eawr_add_game_data_test(NAME ui_movie_library_game_data
+    COMMAND ui_movie_library_tests --game-data "${PROJECT_SOURCE_DIR}/out/ffmpeg/test-package")
 add_executable(ui_input_command_tests input_command_tests.cpp)
 target_link_libraries(ui_input_command_tests PRIVATE eawr::ui_model eawr::sim eawr::platform Threads::Threads)
 target_compile_features(ui_input_command_tests PRIVATE cxx_std_20)
@@ -204,7 +235,7 @@ add_test(NAME ui_render_categories_contracts COMMAND ui_render_categories_tests)
 
 # #455: the tactical minimap's model (settings, mapping, blips, the camera guide, the fog layer).
 add_executable(ui_minimap_tests minimap_tests.cpp)
-target_link_libraries(ui_minimap_tests PRIVATE eawr::ui_model eawr::sim)
+target_link_libraries(ui_minimap_tests PRIVATE eawr::ui_model eawr::presentation eawr::sim)
 target_compile_features(ui_minimap_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_minimap_tests)
 add_test(NAME ui_minimap_contracts COMMAND ui_minimap_tests)

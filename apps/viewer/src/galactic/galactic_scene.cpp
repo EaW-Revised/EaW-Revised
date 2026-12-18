@@ -28,6 +28,7 @@
 
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/text.hpp"
+#include "eawr/mods/game_layout.hpp"
 #include "eawr/presentation/camera/constants_source.hpp"
 #include "eawr/presentation/model_upload.hpp"
 #include "eawr/presentation/space/environment_scene.hpp"
@@ -491,8 +492,9 @@ bool GalacticMode::State::mount() {
         }
     }
     if (options.game_root.empty() && options.mod_root.empty()) return true;  // placeholders only
-    const std::filesystem::path expansion = options.game_root / "corruption" / "Data";
-    const std::filesystem::path base = options.game_root / "GameData" / "Data";
+    const auto folders = mods::game_folders(options.game_root);
+    const std::filesystem::path expansion = folders.expansion / "Data";
+    const std::filesystem::path base = folders.base / "Data";
     if (!std::filesystem::is_directory(base)) {
         failure = "the galactic mode needs a game root with GameData/Data";
         return false;

@@ -104,14 +104,21 @@ protected:
 };
 
 // Reuses an already-mounted VFS: one enumerate_raw, then exact candidates/read_chunks(candidate).
-// Hashing reuses at most 1 MiB of read storage. A sole copy is never opened (include lists aside). No native mod-file
-// writes or second mount. With `chain` (resolve_manifest_chain's result behind the mount) the roots are also walked for
-// .meg files the game does not mount, and the patch slots are described. `progress` is told after each copy read for
-// hashing with the bytes done so far and the bytes to read in all; this is most of the time of a large mod chain.
+// Up to four copies are read and hashed at once (one on a spinning disk), 1 MiB of read storage each. A sole copy is
+// never opened (include lists aside). No native mod-file writes or second mount. With `chain` (resolve_manifest_chain's
+// result behind the mount) the roots are also walked for .meg files the game does not mount, and the patch slots are
+// described. `progress` is told, on the calling thread, after each copy hashed, with the bytes done so far and the bytes
+// to read in all; this is most of the time of a large mod chain.
+// With `defer_unique_sizes` a copy whose size no other copy of its path has (it cannot be identical to one) is left
+// without a digest, for hash_remaining_copies to read.
 [[nodiscard]] core::Result<FileIndex> build_file_index(const vfs::Vfs& filesystem,
     std::span<const std::string> layer_order, std::string chain_fingerprint,
     std::span<const vfs::ManifestResolution> chain = {},
-    FileIndexProgress* progress = nullptr);
+    FileIndexProgress* progress = nullptr, bool defer_unique_sizes = false);
+// Reads what a deferring build left out, on the calling thread, so that the index equals one built without deferring.
+// It reads the files themselves, so it may run beside other work on the mount. False: a mounted copy could not be read,
+// and the index must be discarded.
+[[nodiscard]] bool hash_remaining_copies(FileIndex& index);
 void summarize_file_index(FileIndex& index);
 [[nodiscard]] bool matches_file_filter(const FileRow& row, const FileFilter& filter);
 [[nodiscard]] std::string file_row_json(const FileRow& row);

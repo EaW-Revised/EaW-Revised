@@ -155,6 +155,14 @@ individual unrepresentable construction atomically with one diagnostic, then
 expires only that projectile at its current pose. This is RFL-09's documented
 numerical deviation, not a retail clamp or a load-time rejection.
 
+The post-aim extension is about ten units long for each authored one, so the
+products of its RFL-03 offset axes leave Q24 long before the route does. Only the
+direction of the first cross product is used: where the product or its length does
+not fit, both inputs are halved until they do, so the authored distance builds its
+path and a route that already fitted is unchanged (legacy EAWR-10749).
+`tactical_rocket_contracts` (`long_extension_launches_and_hits`) flies 300000 with
+seeded offsets to a hit on 1/2/4/8 workers.
+
 `tactical_rocket_contracts` (`oversized_flight_allowance`) covers seeded nonzero
 offsets with `9999999`, a representable extension with that allowance, the
 largest parsed Q24 allowance with target-radius expiry, actual extension

@@ -191,6 +191,9 @@
     shrinks by the same step once it could stop (speed^2 / (2 x thrust) >= the distance left).
   - The speed is clamped between 0 and the fastest member's current speed.
   - It jumps to the desired point when that is within one step, or under fast forward.
+  - A pause does not stop it (debug build, code read, 2026-12-17; no recording): the frame loop keeps
+    running the render service, the step has no pause test, and the fastest member's speed is the one
+    it had when the game paused, so a sliding icon finishes its slide.
   - Outside the dogfight grid, the icon is placed at the current point (WSU-35).
 
   The desired point is the squadron formation's centre while the squadron is in neither grid, and

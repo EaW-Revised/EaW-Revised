@@ -37,11 +37,13 @@ struct ConvertedChunk {
 // Decode the fixed-width retail representation, validate the bounded proven
 // subset, and emit a standard Lua 5.0.2 chunk for this process's native ABI.
 // Standalone synthetic chunks omit retail_identity.  Retail-profile callers
-// must supply a recognized profile/archive pair.
+// must supply a recognized profile/archive pair.  The retail chunks carry
+// a placeholder as their source name; a nonempty chunk_name replaces it.
 [[nodiscard]] core::Result<ConvertedChunk> convert_pglua(
     std::span<const std::byte> input,
     std::string logical_source,
-    std::optional<RetailIdentity> retail_identity = std::nullopt
+    std::optional<RetailIdentity> retail_identity = std::nullopt,
+    std::string_view chunk_name = {}
 );
 
 namespace diagnostic_codes {

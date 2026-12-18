@@ -121,6 +121,14 @@ struct UpgradeProfile {
     std::vector<IncomeModifier> income_modifiers{};
     std::vector<StealthDurationModifier> stealth_duration{};
     std::vector<AbilityEnableRule> ability_enables{}; // WRB-05
+    // WSL-38: types added to the holder's free-garrison replacement list, in authored order with repeats. With
+    // all_allies they are added once per player allied with the holder, the holder included.
+    struct GarrisonAddition {
+        std::vector<TypeId> units;
+        bool all_allies{};
+        friend bool operator==(const GarrisonAddition&, const GarrisonAddition&) = default;
+    };
+    std::vector<GarrisonAddition> garrison{};
     struct SpecialUnlock {
         bool all_allies{}, reverse{};
         friend bool operator==(const SpecialUnlock&, const SpecialUnlock&) = default;

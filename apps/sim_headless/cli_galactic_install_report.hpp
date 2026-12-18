@@ -10,6 +10,7 @@
 #include <iostream>
 #include <map>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -19,6 +20,40 @@ namespace sim_headless::cli {
 
 // One line per stage on stdout and one row in the JSON report, including the
 // diagnostic that stopped the run and any script faults collected before it.
+// WST-53, #10120: the script faults of a live run, story and object scripts apart, each distinct fault once with its count
+// (the tick and the object are dropped from the text, so a fault that repeats across steps stays one row).
+struct LiveScriptFaults {
+    std::map<std::string, std::size_t> story, object;
+
+    void add(const std::span<const eawr::core::Diagnostic> rows) {
+        for (const auto& row : rows) {
+            auto text = row.code + ": " + row.message;
+            if (row.message.starts_with("story script ")) {
+                const auto at = text.find(" at tick ");
+                const auto colon = at == std::string::npos ? std::string::npos : text.find(": ", at);
+                if (colon != std::string::npos) text.erase(at, colon - at);
+                ++story[text];
+            } else if (row.message.starts_with("object script: ")) {
+                // publish_object_script_diagnostics ends a row with "(object #7 tick 2)" or
+                // "(6 instances, first object #7 tick 2)": those instances are the step's count of this fault.
+                std::size_t count = 1;
+                const auto open = text.rfind(" (");
+                if (open != std::string::npos && text.ends_with(')') && text.find(" tick ", open) != std::string::npos) {
+                    const auto instances = text.find(" instances", open);
+                    if (instances != std::string::npos) {
+                        std::size_t value = 0;
+                        for (std::size_t i = open + 2; i < instances && text[i] >= '0' && text[i] <= '9'; ++i)
+                            value = value * 10 + static_cast<std::size_t>(text[i] - '0');
+                        if (value) count = value;
+                    }
+                    text.erase(open);
+                }
+                object[text] += count;
+            }
+        }
+    }
+};
+
 class InstalledCampaignReport {
 public:
     explicit InstalledCampaignReport(std::ostream& output = std::cout) : output_(output) {}
@@ -85,6 +120,15 @@ public:
     }
 
     void story_scripts(const std::map<std::string, std::size_t>& faults) {
+        script_faults("story_script_faults", "story-scripts", "sub-plot script", faults);
+    }
+
+    void object_scripts(const std::map<std::string, std::size_t>& faults) {
+        script_faults("object_script_faults", "object-scripts", "object script", faults);
+    }
+
+    void script_faults(const std::string& name, const std::string& stage, const std::string& kind,
+        const std::map<std::string, std::size_t>& faults) {
         std::ostringstream rows;
         rows << '[';
         std::size_t index = 0;
@@ -92,8 +136,8 @@ public:
             rows << (index++ ? ",\n      " : "\n      ")
                  << eawr::core::json_quote(text + " (x" + std::to_string(count) + ")");
         rows << "\n    ]";
-        fact("story_script_faults", rows.str());
-        note("story-scripts", true, std::to_string(faults.size()) + " distinct sub-plot script faults");
+        fact(name, rows.str());
+        note(stage, true, std::to_string(faults.size()) + " distinct " + kind + " faults");
         for (const auto& [text, count] : faults) output_ << "       " << text << " (x" << count << ")\n";
     }
 

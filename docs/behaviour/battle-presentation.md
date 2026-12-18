@@ -212,6 +212,8 @@ In the sampled turret and barracks assets the dust proxy is visible, but its bon
 bind pose. The `BUILD` clip shows that bone and hides it again near completion. The original game's
 runtime rule for these effects remains unverified.
 
+**BP-78. Attack clip proxies.** While a unit is posed by its attack clip (`SUPER_LASER`, or the tactical super weapon's attack), the model's particle proxies follow that clip's bone visibility and bone frames, as a death clone's and a construction's do. This runs the Eclipse's charge emitters and the Death Star's laser emitters, which sit on bones hidden outside the clip. When the clip hides a bone or ends, the emitter stops and its particles drain.
+
 On land and space pads, the live child uses its drawn `BUILD` pose for root proxy visibility and
 placement. Normal proxy flags, variant checks and particle budgets still apply. A hidden bone stops
 emitting. Completion or cancellation also stops emission even if the final pose stays visible.

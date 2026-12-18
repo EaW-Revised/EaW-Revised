@@ -73,7 +73,7 @@ struct RestoreContext {
     const ::std::vector<::std::uint32_t>* binding_remap{};
     // Source bytes of a chunk name ("@PATH"), nullptr when the session has no
     // such module.
-    ::std::function<const ::std::string*(::std::string_view chunk_name)> module_source;
+    ::std::function<const ScriptText*(::std::string_view chunk_name)> module_source;
 };
 
 // Reads one graph into a new inactive sandbox, or returns nullptr with the

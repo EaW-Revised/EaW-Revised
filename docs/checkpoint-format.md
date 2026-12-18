@@ -446,7 +446,9 @@ blobs and then the enabled graph/control/observer/economy-corruption payloads.
 Version **68** adds the income sources an ownership change withdrew to the income state (WGEP-10).
 Version **69** (child state section **11**) stores the campaign squadron a further battle team belongs to (FL-23).
 Version **70** adds each production player row's disabled types (WST-40 `DISABLE_BUILDABLE`).
-The current galaxy section version is **70** (`galaxy_section_version` in `include/eawr/checkpoint/game.hpp`),
+Version **75** adds the named-ability locks to the story state (WST-41 `NEW_POWER_FOR_ALL`, `REMOVE_POWER_FROM_ALL`).
+Version **78** adds the running battle's story plots to the story state (WST-35 `STORY_SPACE_TACTICAL`).
+The current galaxy section version is **78** (`galaxy_section_version` in `include/eawr/checkpoint/game.hpp`),
 with galactic rules **7**, GC state encoding **27** (domain `eawr-galactic-state-v16`) and galactic replay
 format **16**; the per-version notes below say what each version added. Since galaxy section
 version **7** the planets DTO ends with always-framed

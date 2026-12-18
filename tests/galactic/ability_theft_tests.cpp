@@ -752,11 +752,76 @@ void auto_spy_landed_group(const eawr::sim::PartitionExecutor& pool, std::vector
         expect(held(parent, 10) == carrier_planets, item.what);
     }
 }
+// WGUI-180/181: a landing at runtime resyncs the whole transport group and hands every source the group maximum computed
+// once. A source below that maximum reaches a planet exactly at its range only if the handed value is right, whether the
+// transport or its cargo carries the maximum, and the records equal those of a session built already landed, which
+// computes the maximum per source.
+void auto_spy_runtime_landing() {
+    struct Case { std::int64_t cargo_range, transport_range, distance; bool cargo_reaches, transport_reaches; };
+    const Case cases[] = {{2, 3, 2, true, true}, {3, 2, 2, true, true}, {2, 3, 3, false, false}, {3, 2, 3, false, false}};
+    for (const auto& item : cases) {
+        auto config = spy_setup(false); const auto parent = buyer(config);
+        const auto home = std::find_if(config.census->objects.begin(), config.census->objects.end(), [&](const auto& o) { return o.id == parent; })->planet;
+        constexpr eawr::sim::EntityId hero = 50000;
+        config.census->objects.push_back(ability_fixture::census_actor(hero, 1000, 2, home, parent));
+        config.census->objects[1].original_type = config.census->objects[1].current_type = 2000;
+        config.fleets[1].members[0].type = 2000;
+        config.census->types.push_back({2000, {}, 0});
+        config.fleet_control->types.push_back({2000, true, true, false});
+        config.control->types.push_back({2000, 0, false, false});
+        config.observer->types.push_back({2000, false, false, false});
+        auto& movement = ability_fixture::add_movement(config);
+        for (auto& type : movement.types) type.transport = type.type == 2000;
+        std::vector<gc::MovementContents> rows;
+        for (const auto& object : config.census->objects) if (object.current_type == 2000U)
+            rows.push_back({object.id, object.id == parent ? std::vector<gc::FleetMember>{{hero, 1000}} : std::vector<gc::FleetMember>{}});
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.container < b.container; });
+        movement.contents = std::move(rows);
+        auto& profile = config.ability_host->profiles[0];
+        profile.spy.reset(); profile.ground_activated.clear(); config.ability_host->activated_spy_abilities.clear();
+        profile.auto_spies = {{"cargo probe", 9, Fixed::from_raw(-Fixed::scale), f(item.cargo_range), gc::bit(gc::Intelligence::fleet_contents)}};
+        gc::GalacticAbilityProfile carrier = profile;
+        carrier.type = 2000; carrier.has_market = false;
+        carrier.auto_spies = {{"transport probe", 10, Fixed::from_raw(-Fixed::scale), f(item.transport_range), gc::bit(gc::Intelligence::fleet_contents)}};
+        config.ability_host->profiles.push_back(std::move(carrier));
+        std::vector<gc::PlanetId> others;
+        for (auto& planet : config.planets) {
+            if (planet.id == home) { planet.position = {f(0), f(0), f(0)}; continue; }
+            planet.position = {others.empty() ? f(item.distance) : f(100 + static_cast<std::int64_t>(others.size())), f(0), f(0)};
+            others.push_back(planet.id);
+        }
+        const auto held = [](const gc::GalacticSession& world, eawr::sim::EntityId source, std::uint64_t ability) {
+            std::set<gc::PlanetId> planets;
+            for (const auto& r : world.snapshot()->observer()->records)
+                if (std::any_of(r.sources.begin(), r.sources.end(), [&](const auto& s) { return s.source == source && s.ability == ability; })) planets.insert(r.planet);
+            return planets;
+        };
+        const auto expected = [&](bool reaches) {
+            std::set<gc::PlanetId> planets{home};
+            if (reaches) planets.insert(others.front());
+            return planets;
+        };
+        for (auto& relation : config.control->relations) relation.allied = true; // a native landing links only on an allied surface
+        auto world = take(gc::GalacticSession::create(config));
+        expect(held(world, hero, 9) == expected(item.distance < item.cargo_range)
+            && held(world, parent, 10) == expected(item.distance < item.transport_range), "an orbiting group is strict at each source's own range");
+        expect(take(world.land_native_transports(2, config.fleets[1].id)).admitted
+            && std::any_of(world.snapshot()->control()->planets.begin(), world.snapshot()->control()->planets.end(),
+                [&](const auto& row) { return row.planet == home && row.landed.size() == 1; }), "the transport lands at runtime");
+        expect(held(world, hero, 9) == expected(item.cargo_reaches), "the resync gives the cargo the group maximum");
+        expect(held(world, parent, 10) == expected(item.transport_reaches), "the resync gives the transport the group maximum");
+        auto built = config;
+        for (auto& planet : built.observer->planets) if (planet.planet == home) planet.landed_transports = {{parent, 2, false, false}};
+        const auto recomputed = take(gc::GalacticSession::create(built));
+        expect(held(world, hero, 9) == held(recomputed, hero, 9) && held(world, parent, 10) == held(recomputed, parent, 10),
+            "the reused group maximum equals the recomputed one");
+    }
+}
 } // namespace
 int case_galactic_ability_theft_tests() {
     ability_fixture::arm_watchdog();
     try {
-        std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1); cases(one, baseline); lifecycle(one, baseline); parent_loss(one, baseline); landing_theft_seam(one, baseline); ai_landing_theft(one, baseline); ai_landing_loss_notification(one, baseline); spy_cases(one, baseline); first_appropriate_bearer(one, baseline); consumed_contained_spy(one, baseline); auto_spy_cases(one, baseline); auto_spy_boundary(one, baseline); auto_spy_landed_group(one, baseline);
+        std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1); cases(one, baseline); lifecycle(one, baseline); parent_loss(one, baseline); landing_theft_seam(one, baseline); ai_landing_theft(one, baseline); ai_landing_loss_notification(one, baseline); spy_cases(one, baseline); first_appropriate_bearer(one, baseline); consumed_contained_spy(one, baseline); auto_spy_cases(one, baseline); auto_spy_boundary(one, baseline); auto_spy_landed_group(one, baseline); auto_spy_runtime_landing();
         for (std::size_t workers : {2U, 4U, 8U}) {
             eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes; cases(pool, hashes); voiced(pool, hashes); advisor_lines(pool); lifecycle(pool, hashes); parent_loss(pool, hashes); landing_theft_seam(pool, hashes); ai_landing_theft(pool, hashes); ai_landing_loss_notification(pool, hashes); spy_cases(pool, hashes); first_appropriate_bearer(pool, hashes); consumed_contained_spy(pool, hashes); auto_spy_cases(pool, hashes); auto_spy_boundary(pool, hashes); auto_spy_landed_group(pool, hashes);
             expect(hashes == baseline, "theft effects and restore hashes equal on1/2/4/8");

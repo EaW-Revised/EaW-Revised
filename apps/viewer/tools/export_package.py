@@ -23,6 +23,9 @@ from typing import Any
 
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "tools"))
+from ffmpeg_package import package as movie_decoder_package  # noqa: E402
+
 PROJECT = ROOT / "apps" / "viewer" / "project"
 TEMPLATES = ROOT / "apps" / "viewer" / "export-templates.json"
 DEPENDENCIES = ROOT / "apps" / "viewer" / "dependencies.json"
@@ -316,19 +319,23 @@ def validate_pck_entries(entries: list[str]) -> None:
         raise ValueError(f"PCK contains forbidden generated/private candidates: {forbidden}")
 
 
-def validate_package(package: Path, spec: dict[str, str], template: Path) -> dict[str, Any]:
+def validate_package(package: Path, spec: dict[str, str], template: Path, movie_decoder: list[Path] | None = None) -> dict[str, Any]:
     executable = package / spec["executable"]
     extension = package / spec["extension"]
     pck = package / f"{executable.stem}.pck"
-    expected_files = {executable.name, extension.name, pck.name}
+    movie_files = {path.relative_to(package).as_posix() for path in movie_decoder or []}
+    expected_files = {executable.name, extension.name, pck.name} | {name for name in movie_files if "/" not in name}
     actual_files = {path.name for path in package.iterdir() if path.is_file()}
     actual_dirs = {path.name for path in package.iterdir() if path.is_dir()}
-    if actual_files != expected_files or actual_dirs != {LICENSES_DIR}:
+    if actual_files != expected_files or actual_dirs != {LICENSES_DIR} | {name.split("/")[0] for name in movie_files if "/" in name}:
         raise ValueError(
             f"package file set mismatch: files={sorted(actual_files)}, dirs={sorted(actual_dirs)}"
         )
     licenses = package / LICENSES_DIR
-    actual_licenses = {path.name for path in licenses.iterdir()}
+    actual_licenses = {path.name for path in licenses.iterdir() if path.is_file()}
+    nested = {path.relative_to(package).as_posix() for path in package.rglob("*") if path.is_file() and path.parent not in (package, licenses)}
+    if nested != {name for name in movie_files if "/" in name}:
+        raise ValueError(f"package holds files outside its file set: {sorted(nested - movie_files)}")
     if actual_licenses != expected_license_names():
         raise ValueError(f"package licence set mismatch: {sorted(actual_licenses)}")
     entries = pck_entries(pck)
@@ -357,6 +364,7 @@ def main() -> int:
     parser.add_argument("--godot", type=Path, help="pinned Godot 4.7.2 console/editor binary")
     parser.add_argument("--package-root", type=Path)
     parser.add_argument("--receipt-root", type=Path)
+    parser.add_argument("--movie-decoder", type=Path, help="movie decoder package of this platform (tools/ffmpeg_package/package.py --build)")
     parser.add_argument("--smoke", action="store_true", help="launch the exported package headlessly")
     args = parser.parse_args()
 
@@ -404,7 +412,11 @@ def main() -> int:
     ]
     run(export_command, ROOT, export_log)
     bundle_licenses(package)
-    validation = validate_package(package, spec, template)
+    movie_files = []
+    if args.movie_decoder:
+        # The exported viewer keeps its own library beside the executable, so the movie decoder belongs there too.
+        movie_files = movie_decoder_package.stage(args.movie_decoder, args.platform.replace("x86_64", "x64"), package, package, replace=True)
+    validation = validate_package(package, spec, template, movie_files)
 
     smoke: dict[str, Any] | None = None
     if args.smoke:

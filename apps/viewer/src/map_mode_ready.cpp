@@ -10,6 +10,7 @@
 #include "environment_texture.hpp"
 #include "eawr/assets/texture_chain.hpp"
 #include "eawr/core/load_profile.hpp"
+#include "eawr/mods/game_layout.hpp"
 #include "map_mode.hpp"
 #include "map_mode_internal.hpp"
 #include "match_chat_overlay.hpp"
@@ -752,8 +753,9 @@ bool MapMode::State::mount_ready_content(Node3D& host, assets::ObjectTypeCatalog
     } else {
         // The installed layers select the default; an explicit profile keeps the
         // base-game corpus available for regression fixtures.
-        const std::filesystem::path expansion = state.options.game_root / "corruption" / "Data";
-        const std::filesystem::path base = state.options.game_root / "GameData" / "Data";
+        const auto folders = mods::game_folders(state.options.game_root);
+        const std::filesystem::path expansion = folders.expansion / "Data";
+        const std::filesystem::path base = folders.base / "Data";
         if (!std::filesystem::is_directory(base)) {
             return state.fail_ready("map mode requires an installation with GameData/Data");
         }
@@ -819,8 +821,9 @@ bool MapMode::State::mount_ready_content(Node3D& host, assets::ObjectTypeCatalog
             const auto& game_root = content.game_root.empty() ? state.options.game_root : content.game_root;
             const auto& mod_root = content.mod_root.empty() ? state.options.mod_root : content.mod_root;
             if (state.profile == "remake") roots = vfs::mod_chain_roots(mod_root);
-            if (state.profile != "eaw") roots.emplace_back("expansion", game_root / "corruption" / "Data");
-            roots.emplace_back("base", game_root / "GameData" / "Data");
+            const auto folders = mods::game_folders(game_root);
+            if (state.profile != "eaw") roots.emplace_back("expansion", folders.expansion / "Data");
+            roots.emplace_back("base", folders.base / "Data");
             mount_revised_layer(roots);
         }
         if (!state.options.shaders) state.options.shaders = std::make_shared<GodotShaderCache>();

@@ -27,6 +27,8 @@ struct ArchiveSpec {
     std::string logical_prefix;
     // Place in the shared archive order of the layers whose search_order is not `layer`; the higher rank wins.
     std::uint32_t rank{0};
+    // Not empty: only the entries below this canonical folder are mounted.
+    std::string only_under{};
 };
 
 // How a layer takes part in the search order.
@@ -156,6 +158,17 @@ std::uint64_t prefetch_loose_file(const MountSpec& layer, std::string_view logic
 // no name reaches are not mounted. One result per root, in order; a manifest that does not take part is not read.
 [[nodiscard]] core::Result<std::vector<ManifestResolution>> resolve_manifest_chain(
     std::span<const LayerRoot> ordered_roots);
+
+// SPA-01..03 (docs/vfs.md): the Data folders of the player's own Steam installation. From then on a base or expansion root
+// without Patch2.meg or 64Patch.meg is mounted with Steam's, read where they are. Fails, and sets nothing, unless both
+// folders have both archives. A program calls it once, before it mounts anything; two empty paths clear it.
+[[nodiscard]] core::Result<void> use_steam_patches(
+    const std::filesystem::path& expansion_data, const std::filesystem::path& base_data);
+
+// SHF-01..03 (docs/vfs.md): plays with the files every edition has. From then on a base or expansion root is mounted as if
+// it had no Patch2.meg and no 64Patch.meg; a mod's own are mounted as ever. Fails while use_steam_patches is set, and the
+// other way round. A program calls it once, before it mounts anything.
+[[nodiscard]] core::Result<void> use_shared_files(bool on);
 
 [[nodiscard]] core::Result<ArchiveProbe> probe_meg_archive(
     const std::filesystem::path& archive_path,

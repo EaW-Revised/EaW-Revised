@@ -37,6 +37,8 @@ struct MapCameraConfig final {
     float target_height{};
     float zoom{};
     float yaw_degrees{};
+    // CAMIN-FOV-1: a loaded battle's field of view (a saved one, degrees); 0 keeps the camera's Fov_Default.
+    float field_of_view{};
     std::uint32_t version{1};
     presentation::camera::Mode mode{presentation::camera::Mode::land};
     // Optional `<constant_overrides schema="eawr-map-camera-overrides"

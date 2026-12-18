@@ -123,6 +123,53 @@ struct TempTree {
     }
 };
 
+// A large read must reach the OS in large pieces (#10686): a C++ file stream on Windows splits every read into
+// 4095-byte calls, 1000 and more for the 4 MiB here. Counted by the OS, so no slow disk is needed.
+void vfs_large_reads() {
+    using namespace eawr::vfs;
+    TempTree tree;
+    constexpr std::size_t mib = 1024 * 1024;
+    std::vector<std::byte> data(4 * mib + 123);
+    for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<std::byte>(i % 251U);
+    write_bytes(tree.root / "Data" / "large.bin", data);
+    const std::array specs{MountSpec{"mod", tree.root / "Data", "data", {}}};
+    auto files = Vfs::mount(specs);
+    expect(static_cast<bool>(files), "large read fixture mounts");
+    if (!files) return;
+    const auto reads = [] {
+#ifdef _WIN32
+        IO_COUNTERS counters{};
+        GetProcessIoCounters(GetCurrentProcess(), &counters);
+        return static_cast<std::uint64_t>(counters.ReadOperationCount);
+#else
+        return std::uint64_t{0};
+#endif
+    };
+    constexpr std::uint64_t most = 32;
+    auto before = reads();
+    const auto whole = files.value().open("data/large.bin");
+    expect(reads() - before < most, "a whole asset is read in large pieces");
+    expect(whole && whole.value() == data, "a whole asset has its bytes");
+
+    const auto record = files.value().stat("data/large.bin");
+    std::vector<std::byte> buffer(mib), chunks;
+    chunks.reserve(data.size());
+    const auto collect = [&](const std::span<const std::byte> piece) { chunks.insert(chunks.end(), piece.begin(), piece.end()); };
+    before = reads();
+    const auto read = record ? files.value().read_chunks(record.value(), buffer, collect)
+                             : eawr::core::Result<void>::failure(record.error());
+    expect(reads() - before < most, "a chunked asset read hands each chunk to the OS whole");
+    expect(read && chunks == data, "a chunked read has the bytes");
+
+    chunks.clear();
+    constexpr std::size_t skip = 4097;
+    before = reads();
+    const bool ranged = read_file_range(tree.root / "Data" / "large.bin", skip, data.size() - skip, buffer, collect);
+    expect(reads() - before < most, "a file range is read in large pieces");
+    expect(ranged && std::equal(chunks.begin(), chunks.end(), data.begin() + skip, data.end()), "a file range has its bytes");
+    expect(!read_file_range(tree.root / "Data" / "large.bin", skip, data.size(), buffer, collect), "a range past the end fails");
+}
+
 void vfs_loose_only_mod() {
     using namespace eawr::vfs;
     TempTree tree;
@@ -350,6 +397,153 @@ void vfs_game_order() {
     expect(fs && read(fs.value(), "data/scripts/patch.lua") == "mod 64", "a listed 64Patch still beats a listed Patch.meg");
     expect(fs && read(fs.value(), "data/xml/patchslot.xml") == "mod patch", "a listed Patch.meg still beats later entries");
     expect(fs && read(fs.value(), "data/xml/repeat.xml") == "two", "a repeated manifest entry keeps its first place");
+}
+
+// SPA-01..03: a 2007 installation with the patch archives of the player's Steam installation.
+// SHF-01..03: an installation with the two patch archives and one without them mount the same files.
+void vfs_shared_files() {
+    using namespace eawr::vfs;
+    TempTree tree;
+    const auto mod = tree.root / "mod" / "Data";
+    const auto layers = [&](const std::string& edition) {
+        return std::vector<LayerRoot>{{"expansion", tree.root / edition / "expansion"}, {"base", tree.root / edition / "base"}};
+    };
+    for (const std::string edition : {"old", "patched"}) {
+        for (const auto& [id, data] : layers(edition)) {
+            write_text(data / "MegaFiles.xml", "<Mega_Files><File>Data\\Config.meg</File></Mega_Files>");
+            write_bytes(data / "Config.meg", meg({{"DATA/XML/" + id + ".XML", "first"}, {"DATA/XML/PLAIN.XML", id},
+                {"DATA/SCRIPTS/" + id + ".LUA", "chunk"}, {"DATA/SCRIPTS/BOTH.LUA", "chunk " + id}}));
+            if (edition == "old") continue;
+            write_bytes(data / "Patch2.meg", meg({{"DATA/XML/" + id + ".XML", "second"}}));
+            write_bytes(data / "64Patch.meg", meg({{"DATA/SCRIPTS/" + id + ".LUA", "text"}, {"DATA/SCRIPTS/BOTH.LUA", "text " + id}}));
+        }
+    }
+    const auto mount = [](const std::vector<LayerRoot>& from) {
+        auto chain = resolve_manifest_chain(from);
+        std::vector<MountSpec> specs;
+        if (chain) for (auto& manifest : chain.value()) specs.push_back(std::move(manifest.mount));
+        return Vfs::mount(specs);
+    };
+    const auto read = [](const eawr::core::Result<Vfs>& files, const std::string_view path) {
+        if (!files) return std::string("(no mount)");
+        const auto bytes = files.value().open(path);
+        return bytes ? bytes_as_string(bytes.value()) : std::string("(absent)");
+    };
+    const auto paths = {"data/xml/base.xml", "data/xml/expansion.xml", "data/xml/plain.xml", "data/scripts/base.lua",
+        "data/scripts/expansion.lua", "data/scripts/both.lua", "data/scripts/modonly.lua", "data/xml/mod.xml"};
+    const auto equal = [&](const eawr::core::Result<Vfs>& left, const eawr::core::Result<Vfs>& right) {
+        if (!left || !right) return false;
+        return std::all_of(paths.begin(), paths.end(), [&](const std::string_view path) {
+            const auto a = left.value().candidates(path), b = right.value().candidates(path);
+            return static_cast<bool>(a) == static_cast<bool>(b) && (!a || a.value() == b.value()) && read(left, path) == read(right, path);
+        });
+    };
+
+    const auto patched = layers("patched"), old = layers("old");
+    expect(read(mount(patched), "data/xml/expansion.xml") == "second", "the patch counts as installed");
+    expect(static_cast<bool>(use_shared_files(true)), "shared files on");
+    const auto shared = mount(patched);
+    expect(read(shared, "data/xml/expansion.xml") == "first" && read(shared, "data/scripts/base.lua") == "chunk", "the patch is left out");
+    expect(equal(shared, mount(old)), "both installations mount the same records and bytes");
+    expect(!use_steam_patches(patched[0].second, patched[1].second), "not together with Steam's patch");
+
+    // A mod that brings its own Config.meg, so the game's is not mounted, and its own Patch2.meg.
+    write_text(mod / "MegaFiles.xml", "<Mega_Files><File>Data\\Config.meg</File></Mega_Files>");
+    write_bytes(mod / "Config.meg", meg({{"DATA/SCRIPTS/EXPANSION.LUA", "mod"}, {"DATA/SCRIPTS/MODONLY.LUA", "mod"}, {"DATA/XML/EXPANSION.XML", "mod"}}));
+    write_bytes(mod / "Patch2.meg", meg({{"DATA/XML/MOD.XML", "mod patch"}, {"DATA/SCRIPTS/BOTH.LUA", "mod patch"}}));
+    const auto with_mod = [&](std::vector<LayerRoot> roots) { roots.insert(roots.begin(), LayerRoot{"mod", mod}); return mount(roots); };
+    const auto modded = with_mod(patched);
+    expect(read(modded, "data/xml/mod.xml") == "mod patch", "a mod's own patch archive is mounted");
+    expect(equal(modded, with_mod(old)), "both installations mount the same with a mod");
+    expect(static_cast<bool>(use_shared_files(false)), "shared files off");
+    // The game's scripts win over a mod's archives in every edition, as text from the patch or compiled without it.
+    const auto whole = with_mod(patched), without = with_mod(old);
+    for (const std::string name : {"expansion", "both"}) {
+        const auto path = "data/scripts/" + name + ".lua";
+        const auto winner = [&](const eawr::core::Result<Vfs>& files) {
+            const auto records = files ? files.value().candidates(path) : decltype(files.value().candidates(path))::failure({});
+            return records ? records.value().front().layer_id : std::string("(none)");
+        };
+        expect(winner(whole) == "expansion" && winner(without) == "expansion" && winner(modded) == "expansion", "the game's script wins");
+    }
+    expect(read(without, "data/scripts/both.lua") == "chunk expansion" && read(without, "data/scripts/modonly.lua") == "mod",
+        "compiled from the game's own archive; a script only the mod has is the mod's");
+    expect(read(without, "data/xml/expansion.xml") == "mod" && read(without, "data/xml/plain.xml") == "base",
+        "nothing but the scripts of that archive comes back");
+
+    // With the game's Config.meg mounted in its own place each script is one record, not two.
+    std::filesystem::remove(mod / "Config.meg");
+    std::filesystem::remove(mod / "MegaFiles.xml");
+    const auto once = with_mod(old);
+    const auto records = once ? once.value().candidates("data/scripts/expansion.lua") : mount(old).value().candidates("none");
+    expect(records && records.value().size() == 1 && read(once, "data/xml/expansion.xml") == "first", "an archive entry counts once");
+    write_text(mod / "Scripts/both.lua", "mod loose");
+    expect(read(with_mod(old), "data/scripts/both.lua") == "mod loose", "a mod's loose script wins as ever");
+
+    expect(static_cast<bool>(use_steam_patches(patched[0].second, patched[1].second)), "Steam's patch on");
+    expect(!use_shared_files(true), "and then no shared files");
+    expect(static_cast<bool>(use_steam_patches({}, {})), "cleared");
+}
+
+void vfs_steam_patches() {
+    using namespace eawr::vfs;
+    TempTree tree;
+    const auto old_base = tree.root / "old" / "base", old_expansion = tree.root / "old" / "expansion";
+    const auto steam_base = tree.root / "steam" / "base", steam_expansion = tree.root / "steam" / "expansion";
+    const auto mod = tree.root / "mod" / "Data";
+    for (const auto& data : {old_base, old_expansion, steam_base, steam_expansion}) {
+        write_text(data / "MegaFiles.xml", "<Mega_Files><File>Data\\Config.meg</File></Mega_Files>");
+        write_bytes(data / "Config.meg", meg({{"DATA/XML/" + data.filename().string() + ".XML", "first"},
+            {"DATA/SCRIPTS/" + data.filename().string() + ".LUA", "chunk"}}));
+    }
+    for (const auto& data : {steam_base, steam_expansion}) {
+        write_bytes(data / "patch2.meg", meg({{"DATA/XML/" + data.filename().string() + ".XML", "second"}}));
+        write_text(data / "XML/steamloose.xml", "not mounted");
+    }
+    write_bytes(steam_base / "64Patch.meg", meg({{"DATA/SCRIPTS/BASE.LUA", "text"}}));
+
+    const auto mount = [](const std::vector<LayerRoot>& from) {
+        auto chain = resolve_manifest_chain(from);
+        std::vector<MountSpec> specs;
+        if (chain) for (auto& manifest : chain.value()) specs.push_back(std::move(manifest.mount));
+        return Vfs::mount(specs);
+    };
+    const auto read = [](const eawr::core::Result<Vfs>& files, const std::string_view path) {
+        if (!files) return std::string("(no mount)");
+        const auto bytes = files.value().open(path);
+        return bytes ? bytes_as_string(bytes.value()) : std::string("(absent)");
+    };
+    const std::vector<LayerRoot> old{{"expansion", old_expansion}, {"base", old_base}};
+    const std::vector<LayerRoot> steam{{"expansion", steam_expansion}, {"base", steam_base}};
+
+    expect(!use_steam_patches(steam_expansion, steam_base), "a Steam folder without one of the archives is refused");
+    expect(read(mount(old), "data/xml/base.xml") == "first", "and nothing is set");
+    write_bytes(steam_expansion / "64Patch.meg", meg({{"DATA/SCRIPTS/EXPANSION.LUA", "text"}}));
+    expect(static_cast<bool>(use_steam_patches(steam_expansion, steam_base)), "both folders with both archives are taken");
+    const auto patched = mount(old), whole = mount(steam);
+    for (const std::string name : {"base", "expansion"}) {
+        for (const auto& path : {"data/xml/" + name + ".xml", "data/scripts/" + name + ".lua"}) {
+            expect(read(patched, path) == read(whole, path) && read(patched, path) != "first" && read(patched, path) != "chunk",
+                "the same bytes as Steam's installation");
+            const auto left = patched ? patched.value().candidates(path) : whole.value().candidates("none");
+            const auto right = whole.value().candidates(path);
+            expect(left && right && left.value() == right.value(), "the same records as Steam's installation");
+        }
+    }
+    expect(read(patched, "data/xml/steamloose.xml") == "(absent)", "nothing else of the Steam folder is mounted");
+    const auto alone = mount({{"base", old_base}});
+    expect(read(alone, "data/xml/base.xml") == "second", "the base game alone is patched too");
+
+    write_bytes(mod / "Patch2.meg", meg({{"DATA/XML/MOD.XML", "mod"}}));
+    const auto modded = mount({{"mod", mod}, {"expansion", old_expansion}, {"base", old_base}});
+    expect(read(modded, "data/xml/mod.xml") == "mod" && read(modded, "data/xml/expansion.xml") == "first"
+            && read(modded, "data/xml/base.xml") == "second", "a mod's Patch2.meg takes the place of the expansion's, as on Steam");
+    write_bytes(old_expansion / "Patch2.meg", meg({{"DATA/XML/EXPANSION.XML", "own"}}));
+    expect(read(mount(old), "data/xml/expansion.xml") == "own", "a game folder's own archive is kept");
+    std::filesystem::remove(old_expansion / "Patch2.meg");
+
+    expect(static_cast<bool>(use_steam_patches({}, {})), "empty paths clear it");
+    expect(read(mount(old), "data/xml/expansion.xml") == "first", "then the 2007 files are read again");
 }
 
 } // namespace
@@ -654,6 +848,9 @@ int main(const int argc, char** argv) {
     vfs_loose_only_mod();
     vfs_mod_chain();
     vfs_game_order();
+    vfs_steam_patches();
+    vfs_shared_files();
+    vfs_large_reads();
 
     if (failures == 0) std::cout << "vfs contracts passed\n";
     return failures == 0 ? 0 : 1;

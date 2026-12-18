@@ -141,10 +141,10 @@ void ReferencePages::service(GalacticMode::State& state) {
             auto* help = memnew(EawrHudButton);
             help->set_sounds(*component, [&state](const std::string& cue) { if (state.audio) state.audio->ui_sound(cue); });
             help->set_name("b_droid_help");
-            const auto icon = component->list(data::ui::Field::icon_texture_name);
-            if (!icon.empty()) help->set_texture_normal(state.command_texture(icon.front()));
-            const auto hover = component->list(data::ui::Field::mouse_over_texture_name);
-            if (!hover.empty()) help->set_texture_hover(state.command_texture(hover.front()));
+            GalacticMode::State::setup_command_art(*help, *component, [&](data::ui::Field field) {
+                const auto names = component->list(field);
+                return names.empty() ? Ref<Texture2D>() : state.command_texture(names.front());
+            });
             help->set_action([this, &state, name = component->name] {
                 state.raise_story_click(name); model_.open(); log_stale_ = true; snapshot_.reset(); dirty_ = true; // #5922
             });

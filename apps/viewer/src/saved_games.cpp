@@ -33,6 +33,7 @@ namespace fs = std::filesystem;
 namespace ui = presentation::ui;
 
 constexpr std::string_view save_extension = ".eawrsave";
+constexpr std::string_view damaged_save_message = "The save file is damaged or is not a save.";
 constexpr std::string_view auto_save_description = "[AutoSave]";
 constexpr std::string_view quick_save_description = "[QuickSave]";
 constexpr std::string_view auto_save_key = "TEXT_GUI_AUTO_SAVE";
@@ -107,6 +108,30 @@ SavedGameClock local_saved_game_clock() {
     };
     return result;
 }
+
+namespace {
+
+[[nodiscard]] bool damaged_save(const core::Diagnostic& diagnostic) {
+    return diagnostic.code == checkpoint::diagnostic_codes::malformed || diagnostic.code == checkpoint::diagnostic_codes::integrity
+        || diagnostic.code == checkpoint::diagnostic_codes::section_order;
+}
+
+[[nodiscard]] bool content_differs(const core::Diagnostic& diagnostic) {
+    return diagnostic.code == checkpoint::diagnostic_codes::other_build
+        && diagnostic.message == "saved by another build: the content identity differs";
+}
+
+[[nodiscard]] std::string mod_finding_lines(const mods::ModDescription& saved, const mods::ModDescription& mounted,
+    const InstalledModNames& installed) {
+    std::string lines;
+    for (auto finding : mods::compare_descriptions(saved, mounted)) {
+        if (!finding.mod.key.empty()) finding.mod.name = saved_game_mod_display_name(finding.mod, installed);
+        lines += mods::describe_finding(finding) + '\n';
+    }
+    return lines;
+}
+
+} // namespace
 
 std::vector<ui::LoadGameEntry> saved_game_entries(const std::span<const SavedGameFile> files,
                                                   const SavedGameClock& calendar) {
@@ -551,7 +576,14 @@ core::Result<std::string> saved_game_mod_prompt(const ui::SavedGameRequest& requ
     auto bytes = platform::read_saved_game_bytes(std::string(directory.begin(), directory.end()), request.name);
     if (!bytes) return Result::failure(bytes.error());
     auto saved = checkpoint::parse_checkpoint(bytes.value());
-    if (!saved) return Result::failure(saved.error());
+    if (!saved) {
+        auto error = saved.error();
+        if (damaged_save(error)) error.message = std::string(damaged_save_message) + " " + error.message;
+        return Result::failure(std::move(error));
+    }
+    // #10814: a save of another version is refused as that here, not after a mod confirmation and a campaign start.
+    if ((saved.value().header.flags & checkpoint::flag_galaxy) != 0)
+        if (auto version = checkpoint::check_galaxy_save_version(saved.value()); !version) return Result::failure(version.error());
     // Tactical saves use their own load path and do not carry a galactic mod section.
     if (saved.value().find(checkpoint::SectionId::tactical_host)) return Result::success({});
     const auto* section = saved.value().find(checkpoint::SectionId::mod_list);
@@ -562,12 +594,20 @@ core::Result<std::string> saved_game_mod_prompt(const ui::SavedGameRequest& requ
     }
     if (!mods::description_needs_confirmation(*description, mounted)) return Result::success({});
     std::string prompt = "This save used different mods or mod content.\n";
-    for (auto finding : mods::compare_descriptions(*description, mounted)) {
-        if (!finding.mod.key.empty()) finding.mod.name = saved_game_mod_display_name(finding.mod, installed);
-        prompt += mods::describe_finding(finding) + '\n';
-    }
+    prompt += mod_finding_lines(*description, mounted, installed);
     prompt += "Load with your current mods?";
     return Result::success(std::move(prompt));
+}
+
+std::string saved_game_refusal_mods(const core::Diagnostic& diagnostic, const ui::SavedGameRequest& request,
+    const mods::ModDescription& mounted, const InstalledModNames& installed) {
+    if (!content_differs(diagnostic)) return {};
+    const auto directory = request.directory.generic_u8string();
+    const auto bytes = platform::read_saved_game_bytes(std::string(directory.begin(), directory.end()), request.name);
+    if (!bytes) return {};
+    const auto description = saved_game_mod_description(bytes.value());
+    if (!description || !mods::description_needs_confirmation(*description, mounted)) return {};
+    return "\nThis save used different mods or mod content:\n" + mod_finding_lines(*description, mounted, installed);
 }
 
 std::string saved_game_restore_refusal(const core::Diagnostic& diagnostic, const SavedGameRestoreStage stage) {
@@ -582,12 +622,14 @@ std::string saved_game_restore_refusal(const core::Diagnostic& diagnostic, const
         if (*diagnostic.source_id == checkpoint::source_newer_build) return version_text("a newer");
         if (*diagnostic.source_id == checkpoint::source_other_version) return version_text("a different");
     }
-    const bool content = diagnostic.code == checkpoint::diagnostic_codes::other_build
-        && diagnostic.message == "saved by another build: the content identity differs";
+    if (damaged_save(diagnostic)) return std::string(damaged_save_message) + "\n" + text;
+    const bool content = content_differs(diagnostic);
     const bool restore = stage == SavedGameRestoreStage::reconstruction
         || diagnostic.code == checkpoint::diagnostic_codes::restore_failed || diagnostic.code == checkpoint::diagnostic_codes::inconsistent;
     const bool start_content = stage == SavedGameRestoreStage::owner_start && diagnostic.code == "EAWR-SIM-0501";
-    return content || restore || start_content ? std::string(message) + text : text;
+    // #10814: the data differs from the save's; the build is the running one, or it would have been named above.
+    if (content) return "The game data (mods or game files) differs from the data this save was made with. Check its mods.\n" + text;
+    return restore || start_content ? std::string(message) + text : text;
 }
 
 std::string saved_game_mod_details(std::span<const std::uint8_t> bytes, const mods::ModDescription& mounted,

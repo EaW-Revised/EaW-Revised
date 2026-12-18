@@ -75,7 +75,7 @@ core::Result<void> GalacticWorld::bind_economy_runtime(std::shared_ptr<const Gal
         if (input == bound().economy_runtime_) return core::Result<void>::success();
     }
     if (input) {
-        if (input->timeline && (*input->timeline < 0 || *input->timeline > 5)) return invalid("WGA-295: invalid timeline input");
+        if (input->timeline && *input->timeline < 0) return invalid("WGA-295: invalid timeline input");
         std::set<tactical::PlayerId> players;
         std::set<std::tuple<galactic::PlanetId, galactic::ProductionDomain, sim::EntityId>> builds;
         for (const auto& budget : input->budget_rows()) {
@@ -246,8 +246,9 @@ core::Result<void> GalacticWorld::prepare_economy_tokens(const sim::PartitionExe
                 else out.force_available = false;
             }
             if (type->ground_unit) append(out.ground, force->categories, force->power);
-            if (!account || account->tech_level > 5) {
-                if (std::any_of(force->starting_spawns.begin(), force->starting_spawns.end(), [](const auto& row) { return !row.empty(); })) out.force_available = false;
+            if (!account || account->tech_level >= force->starting_spawns.size()) {
+                // #10793: a level above the tier lists contributes nothing, as in the original; only a missing account is unknown.
+                if (!account && std::any_of(force->starting_spawns.begin(), force->starting_spawns.end(), [](const auto& row) { return !row.empty(); })) out.force_available = false;
                 continue;
             }
             // RGC-23: player-wide totals read the owner's exact current tier. Unlike the planet-force estimate there is no

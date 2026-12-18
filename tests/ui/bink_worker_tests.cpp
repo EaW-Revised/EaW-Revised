@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <functional>
 #include <thread>
 
 using namespace eawr::presentation::godot_backend;
@@ -41,6 +42,72 @@ public:
 private:
     std::shared_ptr<State> state_;
 };
+// FES-16: a movie of `total` frames of 4 picture bytes and 2 sound samples each; counts its decodes.
+struct AheadState {
+    std::atomic<int> decodes{}, decoded_calls{}, idle_calls{}, off_thread{};
+    std::thread::id main;
+};
+class AheadFake final : public BinkDecoder {
+public:
+    AheadFake(std::shared_ptr<AheadState> state, std::uint32_t total) : state_(std::move(state)), total_(total) {}
+    bool next(BinkFrame& frame) override {
+        const auto n = static_cast<std::uint32_t>(++state_->decodes);
+        if (n > total_) return false;
+        frame.width = 1; frame.height = 1; frame.rate_numerator = 30; frame.rate_denominator = 1;
+        frame.rgba = {static_cast<std::uint8_t>(n), 0, 0, 0};
+        frame.total_frames = total_;
+        frame.pcm = {static_cast<std::int16_t>(n), static_cast<std::int16_t>(-static_cast<int>(n))};
+        frame.audio_rate = 48000; frame.audio_channels = 2;
+        return true;
+    }
+private:
+    std::shared_ptr<AheadState> state_;
+    std::uint32_t total_;
+};
+bool settle(const std::function<bool()>& done) {
+    for (int i = 0; i < 2000; ++i) { if (done()) return true; std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+    return false;
+}
+BinkWorker::ReadAhead ahead_options(const std::shared_ptr<AheadState>& state, std::size_t frames, std::size_t bytes) {
+    BinkWorker::ReadAhead ahead;
+    ahead.frames = frames; ahead.bytes = bytes;
+    ahead.decoded = [state](const BinkFrame&) { ++state->decoded_calls; if (std::this_thread::get_id() != state->main) ++state->off_thread; };
+    ahead.idle = [state] { ++state->idle_calls; };
+    ahead.idle_period = std::chrono::milliseconds(2);
+    return ahead;
+}
+int read_ahead_contracts() {
+    {
+        // Decodes on its own up to the frame limit, feeds each frame from its own thread, and keeps topping up while it waits.
+        const auto state = std::make_shared<AheadState>(); state->main = std::this_thread::get_id();
+        BinkWorker worker([state](std::shared_ptr<std::atomic_bool>) { return std::make_unique<AheadFake>(state, 5); },
+                          ahead_options(state, 3, 1024));
+        if (!settle([&] { return state->decodes == 3 && state->idle_calls > 3; })) return 1;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (state->decodes != 3 || state->decoded_calls != 3 || state->off_thread != 3) return 2;
+        worker.request(); // nothing to coalesce in this mode
+        BinkFrame frame;
+        if (!worker.take(frame) || frame.rgba[0] != 1 || frame.pcm.size() != 2) return 3;
+        if (!settle([&] { return state->decodes == 4; })) return 4;
+        // Taken in order, and never past the movie's last frame.
+        for (std::uint8_t want = 2; want <= 5; ++want)
+            if (!settle([&] { return worker.take(frame); }) || frame.rgba[0] != want) return 5;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (state->decodes != 5 || worker.failed() || worker.take(frame)) return 6;
+        const int idle = state->idle_calls;
+        if (!settle([&] { return state->idle_calls > idle + 3; })) return 7; // the sound is still topped up after the end
+    }
+    {
+        // The picture-byte limit: 4 bytes a frame and 6 allowed leave two waiting (one always may).
+        const auto state = std::make_shared<AheadState>(); state->main = std::this_thread::get_id();
+        BinkWorker worker([state](std::shared_ptr<std::atomic_bool>) { return std::make_unique<AheadFake>(state, 10); },
+                          ahead_options(state, 48, 6));
+        if (!settle([&] { return state->decodes == 2; })) return 8;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (state->decodes != 2) return 9;
+    }
+    return 0;
+}
 bool wait_frame(BinkWorker& worker, BinkFrame& frame) {
     for (int i = 0; i < 2000; ++i) {
         if (worker.take(frame)) return true;
@@ -192,6 +259,10 @@ int main() {
         BinkWorker worker([](std::shared_ptr<std::atomic_bool>) { return std::unique_ptr<BinkDecoder>{}; });
         BinkFrame ignored;
         if (wait_frame(worker, ignored) || !worker.failed()) return EXIT_FAILURE;
+    }
+    if (const int failed = read_ahead_contracts(); failed != 0) {
+        std::cerr << "read-ahead contract " << failed << " failed\n";
+        return EXIT_FAILURE;
     }
     std::cout << "bink worker contracts passed\n";
     return EXIT_SUCCESS;

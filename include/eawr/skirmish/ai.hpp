@@ -47,13 +47,13 @@ struct LandStartInputs;
 
 // ML-34: freeze the bounded mounted logical script inventory, keeping winners
 // and source/compiled candidates. With `plans`, require the plan library roots.
-[[nodiscard]] core::Result<std::map<std::string, std::string>> ai_modules(
+[[nodiscard]] core::Result<script::ScriptModules> ai_modules(
     const vfs::Vfs& files, const script::foc::AiSetup& setup, bool plans = false,
     std::vector<core::Diagnostic>* load_notes = nullptr);
 
 // Validate required session roots and retain the previously frozen inventory.
-[[nodiscard]] core::Result<std::map<std::string, std::string>> select_ai_modules(
-    const std::map<std::string, std::string>& cached, const script::foc::AiSetup& setup, bool plans = false,
+[[nodiscard]] core::Result<script::ScriptModules> select_ai_modules(
+    const script::ScriptModules& cached, const script::foc::AiSetup& setup, bool plans = false,
     std::vector<core::Diagnostic>* load_notes = nullptr);
 
 } // namespace eawr::skirmish

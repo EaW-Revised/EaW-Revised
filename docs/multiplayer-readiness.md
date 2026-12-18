@@ -717,7 +717,13 @@ Timing may proceed among survivors during that interval. A new failed-voter
 departure overlapping a timing event whose full vote has been retained preserves
 that immutable event and applies it at its original tick among the surviving voters.
 A departure arriving before local timing retention waits for the full timing vote
-or its completeness deadline. No step occurs during that wait. A delayed ready
+or its completeness deadline. No step occurs during that wait. The one exception is
+a sole survivor: when every other voter's stream is closed and a vote is missing, no
+peer is left that could have applied the change, and the vote and the departure would
+wait on each other. The session drops the unretained proposal, keeps the current delay
+(and the proposed input horizon until it passes, since the departed peer may have sealed
+that far), and the departure rules decide: a campaign goes on with AI control, an
+unannounced loss under `connection_loss` ends the match at once. A delayed ready
 on an already closed stream can still complete the vote; a missing vote expires
 without changing the proposed delay or inventing the departed peer's proof.
 At expiry, an unretained receiver reports the timing timeout (`EAWR-NET-0903`),

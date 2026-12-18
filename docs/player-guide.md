@@ -42,6 +42,21 @@ rendering on Ubuntu 24.04, not yet on a range of graphics cards. Reports from re
   and the last run report under `~/.local/state/eaw-revised/`.
 - The launcher inside the AppImage updates the AppImage in place when a newer release is published.
 
+## Disc and GOG editions
+
+EAWR runs the same game on the data of every edition. A Steam update changed some game files after the disc and GOG releases. EAWR
+applies most of its gameplay corrections itself, so units, upgrades and planets work alike. An install without that update has older
+files, and these parts stay as they were:
+
+- a space battle over Felucia, Fondor, Honoghr, Kuat or Muunilinst has a place for only one orbital structure, so a second one is missing;
+- the battlefield over Fondor is larger, and battles over Honoghr start from other positions;
+- these multiplayer maps are older versions: Dathomir and Yavin in space, Dathomir and Utapau on land. The ground of Byss and Fresia
+  differs too;
+- Rancors do not eat infantry;
+- some icons, menu pictures and map previews are the older ones.
+
+Saves, replays and multiplayer games do not work between two editions.
+
 ## What EAWR writes, and where
 
 EAWR is built not to write into this folder or into your game. Everything it creates lives in your Windows
@@ -52,6 +67,18 @@ items below test exactly that):
 the fonts it extracted, reports and logs (`logs\godot.log`).
 
 To reset EAWR, close it and delete that folder. Your game is untouched.
+
+## The GOG and disc editions
+
+EAWR plays the GOG edition and the 2007 Gold Pack disc as well as Steam. Steam has changed some values and maps since, so a
+battle can go differently. **Game files** in the Revised Launcher's profile, or `--game-data` when you start EAWR yourself, says which to use:
+
+- `installed`: the files of your installation.
+- `shared`: the files every edition has. Choose this on both sides to play with someone who has another edition.
+- `steam-patch`: for a GOG or disc game when you also own the game on Steam. EAWR finds that installation and only reads its
+  patch files. If it does not find it, start EAWR once with `--steam-patches <folder of your Steam game>`.
+
+Saved games belong to the game files they were made with, so choose before you start a campaign.
 
 ## Options
 
@@ -80,8 +107,8 @@ start without those options to get separate rendering back.
 
 | What you see | What it means | What to do |
 |---|---|---|
-| "Could not find Forces of Corruption" | No install with `GameData` and `corruption` was found | Browse to your game folder. Base Empire at War alone is not enough. |
-| "This Forces of Corruption build is not one EAWR has verified" | Your `corruption\StarWarsG.exe` is not the Steam edition EAWR checks | Use the Steam edition. If you want to try another edition, start `EAWR.exe` with `--eawr-allow-unknown-build`; fonts are still validated, and if they cannot be extracted EAWR shows a message and stops. |
+| "Could not find Forces of Corruption" | No Steam, GOG or disc install was found | Browse to your game folder: the one with `GameData` and `corruption` (Steam) or `GameData` and `EAWX` (GOG), or the disc version's Forces of Corruption folder. If the disc version's base game is elsewhere, EAWR asks for that folder next. Base Empire at War alone is not enough. |
+| "This Forces of Corruption build is not one EAWR has verified" | Your game program is not the Steam one (`corruption\StarWarsG.exe`) and does not hold the same fonts, as the programs of GOG and the 2007 Gold Pack disc (`swfoc.exe`) do | Use one of these editions, without a changed game program. If you want to try another one, start `EAWR.exe` with `--eawr-allow-unknown-build`; fonts are still validated, and if they cannot be extracted EAWR shows a message and stops. |
 | "Cannot read ..." | The account cannot read a game file | Check the folder's permissions and repair or verify the game files in Steam. |
 | Windows says "Windows protected your PC" | Windows has not seen enough downloads of this file yet. If the release notes say the release is code-signed, the warning names the publisher; if they do not, the download is unsigned and the warning says "Unknown publisher" | If you downloaded it from the official release page, choose **More info**, then **Run anyway**. Check that the publisher (when shown) is the one named in the release notes, and compare the zip with the `SHA256SUMS.txt` on the release page (`Get-FileHash .\<zip>`). |
 | Windows or your organisation blocks EAWR with no "Run anyway" | Smart App Control, WDAC / AppLocker or a managed-PC policy refuses unsigned programs (a signed release is much more likely to pass, but a managed PC can still refuse it) | EAWR cannot get around that; ask whoever manages the PC, or use another PC. Never turn off security software, Smart App Control or add exclusions for EAWR. |

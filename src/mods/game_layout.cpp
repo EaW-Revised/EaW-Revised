@@ -99,6 +99,11 @@ fs::path real_path(const fs::path& path) {
 
 LayoutResult failure(const LayoutProblem problem, fs::path at) { return {std::nullopt, problem, std::move(at)}; }
 
+fs::path& split_base() {
+    static fs::path base;
+    return base;
+}
+
 } // namespace
 
 std::string_view edition_name(const GameEdition edition) {
@@ -162,6 +167,24 @@ LayoutResult resolve_game_layout(const LayoutRequest& request) {
         : has_gog_record(parent)      ? GameEdition::gog
                                       : GameEdition::disc;
     return {std::move(layout), LayoutProblem::none, {}};
+}
+
+void set_split_base(fs::path base) { split_base() = std::move(base); }
+
+GameFolders game_folders(const fs::path& game_root) {
+    GameFolders folders{game_root / "corruption", game_root / "GameData"};
+    std::error_code error;
+    if (game_root.empty() || fs::is_directory(folders.expansion / "Data", error)) return folders;
+    LayoutRequest request;
+    request.selected = game_root;
+    if (!split_base().empty()) request.base = split_base();
+    if (auto found = resolve_game_layout(request); found.layout) {
+        folders.expansion = std::move(found.layout->expansion);
+        folders.base = std::move(found.layout->base);
+    } else if (auto expansion = expansion_at(game_root); expansion && expansion->executable) {
+        folders.expansion = std::move(expansion->path); // a split install whose base game is not known (yet)
+    }
+    return folders;
 }
 
 } // namespace eawr::mods

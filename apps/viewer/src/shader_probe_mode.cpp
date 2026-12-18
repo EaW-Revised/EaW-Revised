@@ -13,6 +13,7 @@
 #include "eawr/core/json_text.hpp"
 #include "eawr/mods/chain.hpp"
 #include "eawr/mods/discovery.hpp"
+#include "eawr/mods/game_layout.hpp"
 #include "eawr/presentation/godot/renderer.hpp"
 #include "eawr/presentation/shader_material_route.hpp"
 #include "eawr/presentation/shader_runtime.hpp"
@@ -400,8 +401,9 @@ struct ShaderProbeMode::State final {
 };
 
 bool ShaderProbeMode::State::run(Node3D& host) {
-    const std::filesystem::path expansion = options.game_root / "corruption" / "Data";
-    const std::filesystem::path base = options.game_root / "GameData" / "Data";
+    const auto folders = mods::game_folders(options.game_root);
+    const std::filesystem::path expansion = folders.expansion / "Data";
+    const std::filesystem::path base = folders.base / "Data";
     if (!std::filesystem::is_directory(base)) { failure = "shader probe requires a root with GameData/Data"; return false; }
     std::vector<vfs::LayerRoot> roots;
     if (!options.mod_id.empty()) {

@@ -66,13 +66,11 @@ inline std::int64_t integer_draw(auth::BindingContext& context, std::int64_t low
     }
 }
 
-// RGC-195: GameRandom and GameRandom.Free_Random take the same forms. No argument: one 15-bit draw of the game stream
+// RGC-195: GameRandom and GameRandom.Free_Random take the same forms; arguments after the second are not read. No argument: one 15-bit draw of the game stream
 // (also for Free_Random). One number n: 0..n. Two numbers: a..b. Numbers truncate to integers. A non-number first
 // argument is a script error that still draws over the default range; a non-number second argument one over 0..first.
 inline core::Result<auth::ValueList> random_call(
     auth::BindingContext& context, const auth::ValueList& arguments, bool free, std::string_view name) {
-    if (arguments.size() > 2)
-        return core::Result<auth::ValueList>::failure(fault(std::string(name) + " expects zero, one or two numbers"));
     const auto truncated = [](const Number& value) { return static_cast<std::int64_t>(static_cast<std::int32_t>(value)); };
     const auto default_draw = [&] { return one_number(Number(static_cast<std::int64_t>(step(context, false)))); };
     if (arguments.empty()) return default_draw();
@@ -82,10 +80,10 @@ inline core::Result<auth::ValueList> random_call(
         return default_draw();
     }
     const Number* second = number_at(arguments, 1);
-    if (arguments.size() == 2 && second == nullptr)
+    if (arguments.size() >= 2 && second == nullptr)
         context.report(auth::codes::invalid_request, std::string(name) + " expects numbers; the second argument is not a number");
-    const std::int64_t low = arguments.size() == 2 && second != nullptr ? truncated(*first) : 0;
-    const std::int64_t high = arguments.size() == 2 && second != nullptr ? truncated(*second) : truncated(*first);
+    const std::int64_t low = second != nullptr ? truncated(*first) : 0;
+    const std::int64_t high = second != nullptr ? truncated(*second) : truncated(*first);
     return one_number(Number(integer_draw(context, low, high, free, name)));
 }
 

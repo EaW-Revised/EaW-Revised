@@ -25,6 +25,9 @@ See [source availability and replacement terms](third_party/shader_runtime/SOURC
 and [attribution](third_party/shader_runtime/ATTRIBUTION.md). No static LGPL
 linkage, modified vkd3d, mod shader files or converted shader text is distributed.
 
+The optional movie decoder package contains **FFmpeg 8.1.4** as three unmodified,
+dynamically loaded shared libraries; see [FFmpeg](#ffmpeg-bink-movie-decoder) below.
+
 - **Vendored and linked:** Lua 5.0.2, EnTT, pugixml, stb_image (under `third_party/`).
 - **Code derived or ported (MIT):** alo-viewer; semantics cross-checked against
   pg-starwarsgame-lsp, PetroglyphTools and eaw-schema.
@@ -57,6 +60,13 @@ shipped with project binaries.
   integer outputs are checked in with their reproduction method) and psutil
   (BSD-3-Clause).
 
+## NSIS (Windows installer)
+
+The optional Windows setup program (`eaw-revised-<tag>-windows-x64-setup.exe`) is
+built with NSIS 3.08 or newer (<https://nsis.sourceforge.io/>) and contains its
+installer and uninstaller stub and Modern UI pages, under the zlib/libpng license.
+Setup uses zlib compression only; no other NSIS compression module is in it.
+
 ## stb_image
 
 The portable asset library and viewer link stb_image v2.30, pinned to commit
@@ -78,6 +88,21 @@ online-enabled `eawr_net`. EAWR carries one change to GameNetworkingSockets,
 `cmake/EawrGnsTurnPermissionRefresh.cmake`: it re-sends the TURN CreatePermission request
 and retries a Refresh or CreatePermission answered with a stale nonce, so a relayed
 connection survives past five minutes (docs/gns-transport.md, "TURN permission refresh").
+
+## FFmpeg (Bink movie decoder)
+
+This software uses libraries from the FFmpeg project under the LGPLv2.1.
+
+The optional movie decoder package holds FFmpeg 8.1.4 (LGPL-2.1-or-later, <https://ffmpeg.org/>), built from the
+unmodified archive <https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz> (SHA-256
+`8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac`) with only its Bink video and
+sound decoders and its Bink file reader; no GPL or non-free part is enabled. This software is based in part on the
+work of the Independent JPEG Group (FFmpeg's shared decoder code includes files from libjpeg). The shared libraries
+`avcodec-eawr`, `avformat-eawr` and `avutil-eawr` lie beside the viewer's own library and are loaded at run time by
+`eawr_movie` (`apps/movie_decoder/`; GPL-3.0-or-later, like the rest of the project). A package that holds them also
+carries the licence text, the authors, the build commands and the source offer under `licenses/ffmpeg/` and the source
+archive under `sources/`. A player may replace the libraries: see the [source offer](third_party/ffmpeg/SOURCE-OFFER.md)
+(in a package, `licenses/ffmpeg/SOURCE-OFFER.md`). Nothing of FFmpeg is stored in this repository.
 
 ## Godot and godot-cpp
 

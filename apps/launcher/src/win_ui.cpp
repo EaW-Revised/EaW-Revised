@@ -41,7 +41,7 @@ public:
         for (std::size_t index = 0; index < labels.size(); ++index) {
             buttons.push_back({static_cast<int>(kFirstInstallButton + index), labels[index].c_str()});
         }
-        const std::wstring browse = L"Browse for the folder\nChoose the folder that contains GameData and corruption";
+        const std::wstring browse = L"Browse for the folder\nChoose the folder where Forces of Corruption is installed";
         buttons.push_back({kBrowseButton, browse.c_str()});
 
         const std::wstring instruction = installs.empty() ? L"Forces of Corruption was not found" : L"Choose your game folder";

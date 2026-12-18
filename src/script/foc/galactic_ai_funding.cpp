@@ -263,7 +263,7 @@ core::Result<void> GalacticFunding::publish_private_rows(PrivateRows prepared) {
 }
 core::Result<void> GalacticFunding::restore(State state) {
     if (active_phase_ || frontier_owner_ == this) return invalid<void>("funding restore requires the serial boundary without a live phase");
-    if (state.constructor_income != funding::Amount{} || state.timeline < 0 || state.timeline > 5)
+    if (state.constructor_income != funding::Amount{} || state.timeline < 0)
         return invalid<void>("invalid retained funding constructor state");
     for (const auto& [player, value] : state) {
         if (!player) return invalid<void>("funding state has an invalid player");
@@ -305,7 +305,7 @@ core::Result<void> GalacticFunding::set_timeline(std::int32_t timeline) {
     });
 }
 core::Result<void> GalacticFunding::set_timeline_impl(std::int32_t timeline) {
-    if (timeline < 0 || timeline > 5) return invalid<void>("invalid retained timeline input");
+    if (timeline < 0) return invalid<void>("invalid retained timeline input");
     if (++bound().revision_ == 0) std::terminate();
     bound().state_.timeline = timeline; galactic_ai::update_funding_metadata(bound().record_digest_, bound().state_);
     return core::Result<void>::success();

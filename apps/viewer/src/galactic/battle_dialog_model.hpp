@@ -20,20 +20,7 @@
 
 namespace eawr::viewer::galactic {
 
-// Position the extra join choice using the authored join and backdrop rectangles.
-// When the shell has no authored stacked gap, one quarter of the button height is our fallback.
-[[nodiscard]] inline presentation::ui::PixelRect spectate_button_rect(const presentation::ui::PixelRect& left,
-    const presentation::ui::PixelRect& right, const presentation::ui::PixelRect& source,
-    const presentation::ui::PixelRect& back, const double authored_gap) {
-    const auto gap = authored_gap > 0 ? authored_gap : source.height * 0.25;
-    const auto centre = ((left.x + left.width / 2) + (right.x + right.width / 2)) / 2;
-    const auto bottom = std::max(left.y + left.height, right.y + right.height);
-    presentation::ui::PixelRect result{centre - source.width / 2, bottom + gap, source.width, source.height};
-    if (result.y + result.height > back.y + back.height || result.x < back.x || result.x + result.width > back.x + back.width)
-        result.y = back.y + back.height + gap;
-    return result;
-}
-// #10375: the "Stay out" button of a join prompt hangs centred between the two join buttons, under everything the shell
+// #10375, #10801: the "Stay out" button of a join prompt, or the Retreat of a battle prompt, hangs centred between the two join buttons, under everything the shell
 // draws (its frame and centre portraits). Without an authored stacked gap, a quarter of the button height.
 [[nodiscard]] inline presentation::ui::PixelRect stay_out_button_rect(const presentation::ui::PixelRect& left,
     const presentation::ui::PixelRect& right, const presentation::ui::PixelRect& source, const double layout_bottom,
@@ -312,9 +299,12 @@ inline std::string battle_stay_out_tooltip(const std::function<std::string(std::
 }
 // #10375: a join prompt the seat no longer needs: it pressed "Stay out" for this battle, or its
 // agreed choice is already to watch (a seat that rejoins, or switched to the galaxy map from its battle view).
+// #10803: or joining a side is over (the battle started or the choice deadline passed) and only staying out is left, which the
+// seat already does: the prompt closes by itself, from the same published tick on every peer, and "Watch battle" shows.
 [[nodiscard]] inline bool battle_join_prompt_dismissed(const BattleDialogView& view, std::uint64_t dismissed_conflict) noexcept {
     return view.join && view.phase == BattleDialogPhase::choice
-        && (view.join_spectating || (dismissed_conflict && dismissed_conflict == view.conflict));
+        && (view.join_spectating || (dismissed_conflict && dismissed_conflict == view.conflict)
+            || (view.join_allowed && !view.join_sides_allowed && !view.join_waiting));
 }
 // D11: a join button is live while the seat's join is open and nothing was sent yet. #9966: after the timeout only the
 // third button (stay out / spectate) is live; joining a fighting side is refused by the session too.

@@ -9,6 +9,7 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -64,8 +65,8 @@ class StoryTextState final {
 public:
     // WST-48: the seconds default is 5; -1 (stock) keeps the line until a later SCREEN_TEXT removes it.
     static constexpr double default_seconds = 5.0;
-    // A safety cap, not a rule of the original.
-    static constexpr std::size_t max_lines = 16;
+    // A safety cap, not a rule of the original: a mod's selected-planet panel keeps one line per fact and structure.
+    static constexpr std::size_t max_lines = 128;
 
     enum class Style { plain, hint, system, task };
     struct Line {
@@ -178,16 +179,27 @@ private:
         Line line;
         line.text_id = std::string(id);
         line.variable = std::string(at(2));
-        line.seconds_left = number(at(1)).value_or(default_seconds);
-        if (line.seconds_left == 0.0) line.seconds_left = default_seconds; // a zero would end the line at once and read as "none"
-        if (const auto teletype = number(at(4))) line.teletype = *teletype != 0.0;
+        line.seconds_left = at(1).empty() ? default_seconds : leading_number(at(1));
+        if (!at(4).empty()) line.teletype = static_cast<int>(leading_number(at(4))) != 0;
         line.colour = colour(at(5));
         line.style = style(at(6));
         // WGP-129: exact-key replacement; case-distinct keys remain independent.
         std::erase_if(lines_, [&](const Line& existing) { return existing.text_id == id; });
+        // WST-48: only -1 keeps a line until removed. Any other time at or below zero ends it before it is ever drawn.
+        if (line.seconds_left <= 0.0 && line.seconds_left != -1.0) return;
         line.identity = ++identity_;
         if (lines_.size() >= max_lines) lines_.erase(lines_.begin());
         lines_.push_back(std::move(line));
+    }
+
+    // WST-48: an authored time or flag is read as the number the text starts with, and as zero when it starts with none
+    // (a script's "nil").
+    [[nodiscard]] static double leading_number(std::string_view text) {
+        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+        if (!text.empty() && text.front() == '+') text.remove_prefix(1);
+        double value{};
+        const auto read = eawr::core::from_chars(text.data(), text.data() + text.size(), value);
+        return read.ec == std::errc{} && std::isfinite(value) ? value : 0.0;
     }
 
     [[nodiscard]] static Style style(std::string_view word) {

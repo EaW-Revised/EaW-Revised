@@ -29,6 +29,7 @@ enum class SpecialAbilityKind : std::uint8_t {
     none, combat_bonus, production_price, concentrate_fire, tractor_beam, energy_weapon,
     sensor_jamming, corrupt_systems, blast, stealth, find_weakness, maximum_firepower, laser_defense, leech_shields,
     redirect_blaster, force_healing = 15, enable_radar = 16, super_laser = 17, lucky_shot = 18, ion_cannon_shot = 19,
+    absorb_blaster = 20,
 };
 enum class SpecialActivationStyle : std::uint8_t {
     unspecified, space_automatic, ground_automatic, ground_activated, galactic_automatic, user_input,
@@ -58,6 +59,11 @@ struct ChargedBlastProfile {
     friend bool operator==(const ChargedBlastProfile&, const ChargedBlastProfile&) = default;
 };
 enum class HealingLightKind : std::uint8_t { color_flash, linear_pulse, two_way_pulse };
+
+// WRB-02, WABS-01: the handlers with the Take_Damage activation that react to a projectile.
+[[nodiscard]] constexpr bool takes_blaster_damage(const SpecialAbilityKind kind) noexcept {
+    return kind == SpecialAbilityKind::redirect_blaster || kind == SpecialAbilityKind::absorb_blaster;
+}
 
 struct SpecialAbilityProfile {
     std::string name;
@@ -118,6 +124,10 @@ struct SpecialAbilityProfile {
     math::Fixed redirect_chance{}, block_chance{}, reaction_arc{}, max_redirect_angle{};
     bool turn_to_face_unblockable{};
     std::string redirect_activate_sfx{}; // presentation: SFXEvent_Activate
+    // WABS-01..WABS-06: the take-damage Absorb_Blaster handler (kind absorb_blaster only). The chance and the
+    // percentage are fractions in [0, 1], the amount hull points; `filter` names the shooters it reacts to.
+    math::Fixed absorb_chance{}, absorb_percentage{}, absorb_amount{};
+    std::string absorb_activate_sfx{}; // presentation: SFXEvent_Activate
     // WSH-01..H08: automatic space healing; deadline uses the existing special slot.
     math::Fixed heal_range{}, heal_percent{}, heal_amount{};
     std::uint32_t heal_interval_frames{};

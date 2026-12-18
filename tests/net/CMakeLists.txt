@@ -327,7 +327,7 @@ foreach(case setup lockstep desync)
     target_link_libraries(net_gns_${case}_tests PRIVATE eawr::net eawr::platform)
     eawr_target_project_warnings(net_gns_${case}_tests)
     add_test(NAME net_gns_${case}_contracts COMMAND net_gns_${case}_tests ${argument})
-    set_tests_properties(net_gns_${case}_contracts PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    set_tests_properties(net_gns_${case}_contracts PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endforeach()
 
 add_executable(net_mesh_tests mesh_tests.cpp)

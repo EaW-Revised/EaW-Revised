@@ -6,6 +6,7 @@
 #include <vector>
 #include <iostream>
 #include <cstddef>
+#include <exception>
 #include <string_view>
 #include <string>
 #include <optional>
@@ -13,6 +14,7 @@
 #include "galactic_support.hpp"
 #include "eawr/campaign/setup.hpp"
 #include "eawr/campaign/load_setup.hpp"
+#include "eawr/campaign/story_rewards_live.hpp"
 #include "eawr/campaign/control.hpp"
 #include "eawr/campaign/story_plots.hpp"
 #include "eawr/checkpoint/game.hpp"
@@ -822,7 +824,7 @@ void provider_refusals() {
     std::vector<std::string> nested_trace;
     auto nested_services = services(nested_trace);
     nested_services.place = [](const cp::StartingForceRequest& request, const auto next, const auto&) {
-        return Result<cp::StartingForcePlacement>::success({{{next, request.owner, request.planet, {{next + 1, request.type}, {next + 2, 8}}}}, {}, next + 3, true, {}, {}, {}, {}, {}, 0, {}, {}, false, {}, 0});
+        return Result<cp::StartingForcePlacement>::success({{{next, request.owner, request.planet, {{next + 1, request.type}, {next + 2, 8}}}}, {}, next + 3, true, {}, {}, {}, {}, {}, 0, {}, {}, false, {}, 0, {}});
     };
     const auto nested_root = cp::CampaignRoot::create(nested_plan, nested_services);
     expect(nested_root && nested_root.value().game()->galaxy().setup().fleet_control->types.size() == 2,
@@ -842,7 +844,7 @@ void provider_refusals() {
     expect(!cp::CampaignRoot::create(plan(), bad), "unimplemented nested production provider refuses instead of losing force");
     bad = services(trace);
     bad.place = [](const auto& request, const auto next, const auto&) {
-        return Result<cp::StartingForcePlacement>::success({{{next, request.owner, request.planet, {{next, request.type}}}}, {}, next + 2, true, {}, {}, {}, {}, {}, 0, {}, {}, false, {}, 0});
+        return Result<cp::StartingForcePlacement>::success({{{next, request.owner, request.planet, {{next, request.type}}}}, {}, next + 2, true, {}, {}, {}, {}, {}, 0, {}, {}, false, {}, 0, {}});
     };
     expect(!cp::CampaignRoot::create(plan(), bad), "provider cannot alias fleet/member IDs");
     bad = services(trace);
@@ -977,7 +979,7 @@ void installed() {
             live.mark_initial_placement = [](const auto&) { return Result<void>::success(); };
             // Test representation only: production scene/ground/company dispatch remains WGS-U08.
             live.place = [](const cp::StartingForceRequest& request, const auto next, const auto&) {
-                return Result<cp::StartingForcePlacement>::success({{{next, request.owner, request.planet, {{next + 1, request.type}}}}, {}, next + 2, true, {}, {}, {}, {}, {}, 0, {}, {}, false, {}, 0});
+                return Result<cp::StartingForcePlacement>::success({{{next, request.owner, request.planet, {{next + 1, request.type}}}}, {}, next + 2, true, {}, {}, {}, {}, {}, 0, {}, {}, false, {}, 0, {}});
             };
             live.unify_human_guard_fleets = [](const auto, const auto, const auto& setup) {
                 return Result<std::vector<gc::Fleet>>::success(setup.fleets);
@@ -1169,8 +1171,56 @@ void installed() {
                   << " clean_publications=" << clean_publications << " projection_us=" << us << " step_us=" << step_us << '\n';
     }
 }
+// #10793: a story SET_TECH_LEVEL (and SET_MAX_TECH_LEVEL) past the supported level is declined with a note in the trail;
+// the campaign runs on with the account as it was.
+void story_tech_limit() {
+    namespace story = gc::story;
+    auto config = gc::synthetic_galaxy({7, 4, 2, 1, 1, false});
+    config.debug_commands = false;
+    config.player_economy = gc::PlayerEconomySetup{{{1, f(0), f(100), 2, 5}, {2, f(0), f(100), 2, 5}}};
+    config.production = gc::ProductionSetup{5, {{1, true, false, true, f(50), f(0), {}, {}, {}, {}},
+        {2, true, false, true, f(50), f(0), {}, {}, {}, {}}}, {}, {}, {}};
+    config.rules.maximum_fleet_movement_distance = f(10000);
+    config.rules.fiscal_cycle_frames = 3;
+    config.fleet_control = gc::FleetControlSetup{{}, {{1000, false, true, false}}, {}};
+    config.fiscal = gc::FiscalSetup{f(2500), {{1, true, f(1)}, {2, true, f(1)}}, {}};
+    for (const auto& planet : config.planets) {
+        config.fiscal->planets.push_back({planet.id, f(10)});
+        gc::PlanetProduction production; production.planet = planet.id;
+        production.target_owner = 1; production.starbase_owner = 1; production.ground_occupier = 1;
+        config.production->planets.push_back(production);
+    }
+    for (const auto workers : {1U, 8U}) {
+        auto created = cp::GameSession::create(config);
+        if (!created) std::cerr << created.error().message << '\n';
+        expect(bool(created), "the story tech campaign is created");
+        if (!created) return;
+        auto game = std::move(created).value();
+        story::SubPlotDef plot; plot.name = "tech.xml"; plot.owner = 1;
+        for (const auto* reward : {"SET_TECH_LEVEL", "SET_MAX_TECH_LEVEL"}) {
+            story::EventDef event; event.name = reward; event.type = "STORY_CLICK_GUI"; event.params[0] = {"tech"};
+            event.reward_type = reward; event.reward_params[0] = {"Rebel"}; event.reward_params[1] = {"6"};
+            plot.events.push_back(std::move(event));
+        }
+        expect(bool(game.install_story({}, {{1, "tech.xml"}}, {plot})), "the tech story installs");
+        expect(bool(cp::bind_story_rewards(game, plan(), data())), "the stock reward provider binds");
+        expect(bool(game.submit({{0, {1}, 1}, gc::GuiClick{"tech"}})), "the story click is accepted");
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        for (int i = 0; i < 10; ++i) {
+            const auto step = game.step(executor);
+            if (!step) std::cerr << step.error().message << '\n';
+            expect(bool(step), "a story tech level past the maximum never stops the session");
+            if (!step) return;
+        }
+        const auto account = game.galaxy().snapshot()->player_economy()->players.front();
+        expect(account.current_tech == 2 && account.maximum_tech == 5, "both rewards are declined and change nothing");
+    }
+}
 } // namespace
-int case_galactic_campaign_setup_tests(int argc, const char* const[]) {
-    if (argc > 1) installed(); else { load_resource_guards(); numeric_campaign_load(); signed_loader_campaign(); full_initial_control(); victory_authoring_contracts(); victory_parameter_tags(); victory_ai_control_follows_campaign_assignment(); campaign_rules_flavour(); planning(); pause_policy_defaults(); order_and_parity(); observer_start(); layout_observer(); provider_refusals(); retained_parent(); }
+int case_galactic_campaign_setup_tests(int argc, const char* const[]) try {
+    if (argc > 1) installed(); else { load_resource_guards(); numeric_campaign_load(); signed_loader_campaign(); full_initial_control(); victory_authoring_contracts(); victory_parameter_tags(); victory_ai_control_follows_campaign_assignment(); campaign_rules_flavour(); planning(); pause_policy_defaults(); order_and_parity(); observer_start(); layout_observer(); provider_refusals(); retained_parent(); story_tech_limit(); }
     return galactic_test::failures == 0 ? 0 : 1;
+} catch (const std::exception& error) {
+    std::cerr << "FAIL: uncaught: " << error.what() << '\n';
+    return 1;
 }

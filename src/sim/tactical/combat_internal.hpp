@@ -128,6 +128,10 @@ struct CombatUnit {
     math::Fixed object_fire_rate{math::Fixed::from_raw(math::Fixed::scale)};
     bool target_prepared{};       // WSQ-42/43: member targeting has already run before team sharing
     bool approaching_ordered_hardpoint{}; // FT-01/OR-23: the team's explicit approach still holds this target
+    // WSQ-66: the craft's squadron flies in a movement formation, and that formation's attachment
+    // (WSQ-15) on the craft's held target, if it names one.
+    bool squadron_formation{};
+    std::uint32_t formation_hardpoint{no_hardpoint};
     bool sensor_jammed{}; // WPJ-10: supplied by the recipient-stamping owner
     bool stealth_on{};        // WST-10: its own cloak is on: no target scans (R-05)
     // POF-02: Lua Prevent_Opportunity_Fire marks it: it scans for no target of its own and no scan picks it.

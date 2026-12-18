@@ -14,6 +14,7 @@
 #include <string>
 #include <optional>
 #include "../support/env.hpp"
+#include "eawr/script/script_text.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "../support/result.hpp"
 // Native ownership/restore infrastructure coverage, not a live opponent proof.
@@ -668,15 +669,15 @@ void benchmark(const std::shared_ptr<cp::ComposedGalacticAiState>& state, unsign
 void installed(bool measure = false) {
     namespace vfs = eawr::vfs;
     std::vector<vfs::MountSpec> mounts;
-    for (const auto folder : {"corruption", "GameData"}) mounts.push_back(must(vfs::resolve_manifest_mount(folder, std::filesystem::path(game_root()) / folder / "Data")).mount);
+    for (const auto& [layer, folder] : {std::pair{"expansion", "corruption"}, std::pair{"base", "GameData"}}) mounts.push_back(must(vfs::resolve_manifest_mount(layer, std::filesystem::path(game_root()) / folder / "Data")).mount);
     auto files = must(vfs::Vfs::mount(mounts));
     const auto read = [&](std::string_view path) { const auto bytes = must(files.open(path)); return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()); };
     ga::LifecycleSetup lifecycle;
     for (const auto& path : ga::required_xml()) lifecycle.xml[path] = read(path);
-    std::map<std::string, std::string> modules;
+    eawr::script::ScriptModules modules;
     for (const auto& asset : must(files.enumerate("data/scripts", ".lua"))) {
         if (asset.canonical_path.starts_with("data/scripts/library/") || (asset.canonical_path.starts_with("data/scripts/ai/") && asset.canonical_path.substr(16).find('/') == std::string::npos))
-            modules.emplace(asset.canonical_path, read(asset.canonical_path));
+            modules.emplace(asset.canonical_path, must(eawr::script::read_script(files, asset.canonical_path)));
     }
     const auto plans = ai::galactic_goals::goal_plan_registrations(must(ai::galactic_goals::load_plan_catalog({}, modules)));
     const auto loaded = must(eawr::data::load_catalog(files, eawr::data::Profile::foc));

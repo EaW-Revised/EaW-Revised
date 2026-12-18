@@ -31,4 +31,18 @@ std::string p0_run(std::string_view code) {
     return result;
 }
 
+std::optional<std::string> p0_compile(const std::string_view code) {
+    lua_State* state = lua_open();
+    std::string chunk;
+    const bool compiled = luaL_loadbuffer(state, code.data(), code.size(), "=source") == 0;
+    if (compiled) {
+        lua_dump(state, [](lua_State*, const void* bytes, const std::size_t size, void* out) {
+            static_cast<std::string*>(out)->append(static_cast<const char*>(bytes), size);
+            return 1;
+        }, &chunk);
+    }
+    lua_close(state);
+    return compiled ? std::optional(chunk) : std::nullopt;
+}
+
 } // namespace eawr::script::numeric::test

@@ -468,6 +468,12 @@ void sparse_actor_change_contracts() {
         const std::vector<Change> no_pool{{Change::Kind::created, 24, 0, {}, {}, {}, {}, {}}, {Change::Kind::changed, 24, 0, {}, {}, {}, true, {}}};
         must(cp::apply_galactic_ai_actor_changes(owner, no_pool, reader, executor));
         expect(owner.facts(24) && owner.facts(24)->ai_usable, "an uninitialized pool defers its membership write to world-fact seeding");
+        // A refused order can leave the pool without an actor its stage was told is gone (an emptied fleet).
+        owner.lost(23);
+        const std::vector<Change> kept{{Change::Kind::changed, 23, 0, {}, {}, {}, {}, {}}};
+        must(cp::apply_galactic_ai_actor_changes(owner, kept, reader, executor));
+        expect(owner.facts(23) && owner.contains(1, 23) && !owner.was_lost(23),
+            "an actor the world kept after a reported loss is admitted and offered again");
         galactic::CensusObject world_actor; world_actor.id = 24; world_actor.owner = 3;
         world_actor.story_prevent_ai_usage = true; world_actor.story_prefer_ground = false;
         const std::array<galactic::CensusObject, 1> world_actors{world_actor};
@@ -835,8 +841,7 @@ void native_provider_isolation_contracts() {
                 ++native_notices; return eawr::core::Result<void>::success();
             });
             auto first = must(game.step(*fixture.executor));
-            expect(first.story_presentation.size() == (multiplayer ? 2U : 1U),
-                "SP and MP host emit one presentation notice per human owner");
+            expect(first.story_presentation.size() == 1, "SP and MP host emit one presentation notice for all seats");
             eawr::platform::LiveStoryFeed feed;
             feed.publish(first.story_presentation, [](auto) -> const galactic::story::GoalsState* { return nullptr; });
             const auto delivered = feed.after(0, 1U);
@@ -844,8 +849,8 @@ void native_provider_isolation_contracts() {
             expect(delivered.events.size() == 1 && text.apply(delivered.events.front().event)
                 && text.lines().size() == 1 && text.lines().front().text_id == "AI player FIXTURE stopped after an internal error",
                 "the real story-text HUD model displays the one-line faction notice");
-            expect(feed.after(0, 2U).events.empty() && feed.after(0, 3U).events.size() == (multiplayer ? 1U : 0U),
-                "the host feed addresses human recipients, never the retired AI");
+            expect(feed.after(0, 2U).events.size() == 1 && feed.after(0, 3U).events.size() == 1,
+                "every seat reads the one notice (WST-135)");
             expect(native_notices == 0, "AI failure notices do not enter native story events or plot inputs");
             const auto second = must(game.step(*fixture.executor));
             expect(second.story_presentation.empty(), "the retirement notice is delivered once, not repeated every frame");

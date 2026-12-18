@@ -292,10 +292,10 @@ core::Result<void> session_detail::Tick::prepare_formation_lanes(std::vector<Liv
                 member.position = unit != nullptr ? unit->state.position : leader->position;
                 member.lane = *frame.state->lane;
                 member.max_speed = leader->profile->max_speed;
-                member.min_speed = formation_member_minimum(frame.profile, leader->profile->min_speed);
+                member.min_speed = formation_member_minimum(squadron_table, frame.profile, leader->profile->min_speed);
                 if (frame.profile != nullptr) {
-                    // WMV-48: the container's minimum is independent of its children's
-                    // flight minimum and of ability/upgrade speed multipliers.
+                    // WMV-48: disabled engines scale the floor; ability and upgrade speed
+                    // multipliers do not.
                     if (unit != nullptr && unit->durability && unit->durability->engines_disabled_until) {
                         auto minimum = math::multiply(member.min_speed, impl_->durability.rules.engines_disabled_speed);
                         if (!minimum) return core::Result<void>::failure(minimum.error());

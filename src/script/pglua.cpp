@@ -1,5 +1,7 @@
 #include "eawr/script/pglua.hpp"
 
+#include "pglua_prototype.hpp"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -9,6 +11,11 @@
 #include <utility>
 
 namespace eawr::script {
+using pglua::Constant;
+using pglua::Local;
+using pglua::Prototype;
+using pglua::StoredString;
+
 namespace {
 
 constexpr std::size_t max_input = 64U * 1024U * 1024U;
@@ -22,39 +29,6 @@ constexpr std::array<std::byte, 22> pglua_header{
     std::byte{0x09}, std::byte{0x08}, std::byte{0xb6}, std::byte{0x09},
     std::byte{0x93}, std::byte{0x68}, std::byte{0xe7}, std::byte{0xf5},
     std::byte{0x7d}, std::byte{0x41},
-};
-
-struct StoredString {
-    bool present{false};
-    std::string bytes;
-};
-
-struct Local {
-    StoredString name;
-    std::int32_t start_pc{0};
-    std::int32_t end_pc{0};
-};
-
-struct Constant {
-    std::uint8_t tag{0};
-    double number{0.0};
-    StoredString string;
-};
-
-struct Prototype {
-    StoredString source;
-    std::int32_t first_line{0};
-    std::int32_t persistence_id{0};
-    std::uint8_t upvalues{0};
-    std::uint8_t parameters{0};
-    std::uint8_t vararg{0};
-    std::uint8_t max_stack{0};
-    std::vector<std::int32_t> lines;
-    std::vector<Local> locals;
-    std::vector<StoredString> upvalue_names;
-    std::vector<Constant> constants;
-    std::vector<Prototype> nested;
-    std::vector<std::uint32_t> code;
 };
 
 [[nodiscard]] core::Diagnostic diagnostic(
@@ -76,27 +50,36 @@ public:
     Decoder(std::span<const std::byte> bytes, std::string source)
         : bytes_(bytes), source_(std::move(source)) {}
 
-    [[nodiscard]] core::Result<ConvertedChunk> run() {
+    [[nodiscard]] core::Result<Prototype> decode() {
         if (bytes_.size() > max_input) {
-            return core::Result<ConvertedChunk>::failure(
+            return core::Result<Prototype>::failure(
                 diagnostic(diagnostic_codes::resource_limit, source_, 0, "PGLua input exceeds 64 MiB")
             );
         }
         if (bytes_.size() < pglua_header.size() ||
             !std::equal(pglua_header.begin(), pglua_header.end(), bytes_.begin())) {
-            return core::Result<ConvertedChunk>::failure(
+            return core::Result<Prototype>::failure(
                 diagnostic(diagnostic_codes::load_parse, source_, 0, "invalid pinned PGLua header")
             );
         }
         offset_ = pglua_header.size();
         auto root = read_prototype({}, 0);
+        if (root && offset_ != bytes_.size()) {
+            return core::Result<Prototype>::failure(
+                diagnostic(diagnostic_codes::load_parse, source_, offset_, "trailing data after root prototype")
+            );
+        }
+        return root;
+    }
+
+    [[nodiscard]] core::Result<ConvertedChunk> run(const std::string_view chunk_name) {
+        auto root = decode();
         if (!root) {
             return core::Result<ConvertedChunk>::failure(std::move(root).error());
         }
-        if (offset_ != bytes_.size()) {
-            return core::Result<ConvertedChunk>::failure(
-                diagnostic(diagnostic_codes::load_parse, source_, offset_, "trailing data after root prototype")
-            );
+        if (!chunk_name.empty()) {
+            root.value().source = {true, std::string(chunk_name)};
+            clear_sources(root.value().nested);
         }
 
         ConvertedChunk result;
@@ -312,6 +295,8 @@ private:
             } else if (constant.tag == 4) {
                 auto string = read_string();
                 if (!string) return core::Result<Prototype>::failure(std::move(string).error());
+                // Lua would take a string constant stored without its terminating byte as a null string.
+                if (!string.value().present) return fail<Prototype>(offset_, "PGLua string constant is missing");
                 constant.string = std::move(string).value();
             } else if (constant.tag != 0) {
                 return fail<Prototype>(offset_ - 1, "unknown PGLua constant tag");
@@ -394,7 +379,7 @@ private:
                     diagnostic(diagnostic_codes::load_parse, source_, pc, "instruction prototype index is out of range")
                 );
             }
-            if ((opcode == 6U && (!register_ok(b) || !rk_ok(c))) ||
+            if (((opcode == 6U || opcode == 11U) && (!register_ok(b) || !rk_ok(c))) ||
                 (opcode == 9U && (!rk_ok(b) || !rk_ok(c))) ||
                 ((opcode >= 12U && opcode <= 15U) && (!rk_ok(b) || !rk_ok(c))) ||
                 ((opcode >= 21U && opcode <= 23U) && (!rk_ok(b) || !rk_ok(c)))) {
@@ -413,6 +398,14 @@ private:
             }
         }
         return core::Result<void>::success();
+    }
+
+    // A nested prototype without a source name inherits its parent's.
+    static void clear_sources(std::vector<Prototype>& nested) {
+        for (auto& prototype : nested) {
+            prototype.source = {};
+            clear_sources(prototype.nested);
+        }
     }
 
     static void append_u8(std::vector<std::byte>& output, const std::uint8_t value) {
@@ -508,7 +501,8 @@ private:
 core::Result<ConvertedChunk> convert_pglua(
     const std::span<const std::byte> input,
     std::string logical_source,
-    const std::optional<RetailIdentity> retail_identity
+    const std::optional<RetailIdentity> retail_identity,
+    const std::string_view chunk_name
 ) {
     if constexpr (std::endian::native != std::endian::little) {
         return core::Result<ConvertedChunk>::failure(
@@ -530,7 +524,11 @@ core::Result<ConvertedChunk> convert_pglua(
             )
         );
     }
-    return Decoder(input, std::move(logical_source)).run();
+    return Decoder(input, std::move(logical_source)).run(chunk_name);
+}
+
+core::Result<Prototype> pglua::decode(const std::span<const std::byte> input, std::string logical_source) {
+    return Decoder(input, std::move(logical_source)).decode();
 }
 
 } // namespace eawr::script

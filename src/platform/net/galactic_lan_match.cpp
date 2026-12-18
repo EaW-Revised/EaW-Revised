@@ -1,6 +1,8 @@
 #include "galactic_lan_match.hpp"
 #include "eawr/platform/live_game_lockstep.hpp"
 #include "eawr/checkpoint/game.hpp"
+#include "eawr/core/gc_profile.hpp"
+#include "eawr/core/perf_diag/sim_feed.hpp"
 
 #include "eawr/net/desync_monitor.hpp"
 #include "eawr/net/galactic_adapter.hpp"
@@ -19,7 +21,9 @@
 #include <utility>
 #include <variant>
 #include <deque>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 
 namespace eawr::presentation::godot_backend {
 namespace {
@@ -174,6 +178,16 @@ void prepare_galactic_recovery_base(GalacticLanOptions& options, campaign::GameS
     options.initial_checkpoint = std::make_shared<const std::vector<std::uint8_t>>(std::move(captured).value());
     options.initial_recovery_refusal.clear();
 }
+
+// #10791: the phase counters run while a match with a net log does, so its slow-step line can name where the time went.
+// Diagnostics only: nothing saved, hashed or decided reads them.
+struct PhaseCounters {
+    PhaseCounters() noexcept : was(gc_profile::enabled.exchange(true, std::memory_order_relaxed)) {}
+    ~PhaseCounters() { if (!was) gc_profile::enabled.store(false, std::memory_order_relaxed); }
+    PhaseCounters(const PhaseCounters&) = delete;
+    PhaseCounters& operator=(const PhaseCounters&) = delete;
+    bool was;
+};
 
 class GalacticLanMatch::State {
 public:
@@ -396,8 +410,15 @@ public:
         if (external_cadence_) external_cadence_(context.advance_allowed);
         const auto started = acceptance_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (acceptance_drop_.exchange(false) && options_.acceptance_drop_links) options_.acceptance_drop_links();
+        if (diagnostics_.sink && !phase_counters_) phase_counters_.emplace();
+        const auto step_begun = std::chrono::steady_clock::now();
+        const auto step_cpu = core::perf_diag::thread_cpu_now();
+        if (phase_counters_) step_phases_ = gc_profile::snapshot();
         auto pumped = session_->pump(now);
         adapter_->set_engine_source({});
+        if (phase_counters_)
+            report_slow_step(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - step_begun).count(),
+                step_cpu, pumped && pumped.value().completed.has_value());
         // A refusal callback can quarantine this owner inside receive(). Keep
         // that same pump from reopening simulation or replacement connections.
         if (recovery_quarantined_) return Tick::success(std::nullopt);
@@ -988,6 +1009,25 @@ private:
 
     // Network diagnostics only: log lines and the view's overlay data. Nothing here reaches the simulation, a hash, a
     // save or the wire. Runs on the simulation thread once per poll, like the skirmish driver's equivalent.
+    // #10791: one net-log line for a step that held the session: a host that cannot pump looks dead to its peers. A low CPU
+    // share means the thread was waiting or paging, not computing. Phases are each one's own time, longest first.
+    void report_slow_step(const double ms, const core::perf_diag::ThreadCpuStamp& cpu_begin, const bool stepped) {
+        const auto limit = static_cast<double>(options_.slow_step_ms);
+        if (ms < limit || (options_.slow_step_ms == 0 && !stepped)) return;
+        const auto delta = gc_profile::difference(step_phases_, gc_profile::snapshot());
+        std::vector<std::pair<std::uint64_t, std::size_t>> rows; // the serial phases; the rest are summed across threads
+        for (std::size_t phase = 0; phase < static_cast<std::size_t>(gc_profile::Phase::perception); ++phase)
+            if (delta[phase].exclusive_ns >= 1'000'000) rows.emplace_back(delta[phase].exclusive_ns, phase);
+        std::sort(rows.rbegin(), rows.rend());
+        rows.resize(std::min<std::size_t>(rows.size(), 8));
+        std::ostringstream detail;
+        detail << std::fixed << std::setprecision(0) << "ms=" << ms << " cpu=" << std::setprecision(2)
+               << core::perf_diag::thread_cpu_ratio(cpu_begin, core::perf_diag::thread_cpu_now()) << " phases=";
+        for (const auto& [ns, phase] : rows) detail << gc_profile::names[phase] << ':' << (ns / 1'000'000) << ',';
+        diagnostics_.tick = adapter_->completed_tick();
+        diagnostics_.emit("slow-step", "step-time", transport_.self(), detail.str());
+    }
+
     void observe_network(bool due, bool stepped, std::uint64_t now) {
         diagnostics_.seat = transport_.self();
         diagnostics_.tick = adapter_->completed_tick();
@@ -1231,6 +1271,8 @@ private:
     std::optional<std::uint64_t> leave_tick_; // #8889: the tick our own SeatLeave was stamped for (driver thread only)
     bool leave_sealed_{}; // #8889: the batch that carries it has been sealed and sent (guarded by mutex_)
     LanDiagnostics diagnostics_; // simulation thread only
+    std::optional<PhaseCounters> phase_counters_;
+    gc_profile::Snapshot step_phases_{}; // the counters before the running pump
     std::optional<std::uint64_t> net_view_at_;
     std::uint64_t logged_delay_{}, delay_changes_{};
     std::atomic<std::uint64_t> pause_notice_revision_{};

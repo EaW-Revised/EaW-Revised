@@ -17,6 +17,7 @@
 #include "eawr/core/text.hpp"
 #include <godot_cpp/variant/packed_byte_array.hpp>
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -147,6 +148,50 @@ core::Result<void> validate_hud_movie(const VideoStreamPlayer& player, const dat
             "movie \"" + movie.name + "\" decoded no frame from its cache entry", movie));
     }
     return core::Result<void>::success();
+}
+
+BinkPicture::BinkPicture(Control& parent, const Rect2& rect, std::vector<std::byte> source, BinkSourceFactory decoder_factory)
+    : worker_(std::make_unique<BinkWorker>([factory = std::move(decoder_factory), bytes = std::move(source)](std::shared_ptr<std::atomic_bool> cancelled) mutable {
+          return factory(std::move(bytes), std::move(cancelled));
+      }, prepare_bink_frame)) {
+    auto* node = memnew(TextureRect);
+    node->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
+    node->set_stretch_mode(TextureRect::STRETCH_SCALE);
+    node->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+    node->set_position(rect.position);
+    node->set_size(rect.size);
+    parent.add_child(node);
+    node_id_ = static_cast<std::int64_t>(node->get_instance_id());
+}
+
+BinkPicture::~BinkPicture() {
+    if (auto* current = node()) { current->hide(); current->queue_free(); }
+}
+
+TextureRect* BinkPicture::node() const { return bink_node(node_id_); }
+
+BinkPicture::State BinkPicture::service(const double delta) {
+    auto* rect = node();
+    if (rect == nullptr) return State::failed;
+    since_frame_ += delta;
+    if (!has_held_ && worker_->take(held_)) {
+        has_held_ = true;
+        worker_->request();
+    }
+    if (last_shown_ && !loop_) return since_frame_ >= period_ ? State::ended : State::playing;
+    if (!has_held_) return worker_->failed() ? State::failed : (showing() ? State::playing : State::opening);
+    if (showing() && since_frame_ < period_) return State::playing;
+    const auto image = bink_image(held_);
+    if (image.is_null() || held_.rate_numerator == 0 || held_.rate_denominator == 0) return State::failed;
+    // The remainder carries over, so the rate holds on average; a late frame never makes the next ones hurry.
+    since_frame_ = showing() ? std::min(since_frame_ - period_, period_) : 0.0;
+    period_ = static_cast<double>(held_.rate_denominator) / held_.rate_numerator;
+    if (texture_.is_null()) { texture_ = ImageTexture::create_from_image(image); rect->set_texture(texture_); }
+    else texture_->update(image);
+    last_shown_ = held_.total_frames != 0 && held_.selected_frame >= held_.total_frames;
+    held_ = {};
+    has_held_ = false;
+    return State::playing;
 }
 
 CommandBarMovie::~CommandBarMovie() { stop(); release_prepared(); }

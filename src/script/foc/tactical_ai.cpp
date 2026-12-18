@@ -1,3 +1,4 @@
+#include "eawr/script/program_identity.hpp"
 #include "eawr/core/tick_profile.hpp"
 // FoC tactical space AI host (#79, docs/behaviour/foc-tactical-ai.md "#79 host").
 // Engine rules cite the host rules FH-xx of that note; each names its evidence.
@@ -868,7 +869,7 @@ numeric::LuaNumber scoring_seconds(const std::uint64_t frame) noexcept {
 }
 
 core::Result<PreparedAiSession> prepare_session(
-    const AiSetup& setup, const std::map<std::string, std::string>& modules) {
+    const AiSetup& setup, const ScriptModules& modules) {
     using SessionResult = core::Result<PreparedAiSession>;
     auto host = std::make_shared<Host>();
     host->setup = setup;
@@ -981,14 +982,18 @@ core::Result<PreparedAiSession> prepare_session(
         for (unsigned i = 0; i < 8; ++i) closure_bytes.push_back(static_cast<std::uint8_t>(size >> (i * 8)));
         closure_bytes.insert(closure_bytes.end(), value.begin(), value.end());
     };
-    append("eawr-tactical-closure-v1");
+    append("eawr-tactical-closure-v2");
     auto configuration = native_configuration(setup);
     if (!configuration) return SessionResult::failure(configuration.error());
     append(configuration.value());
     append(setup.freestore_module);
     // #3780: a non-space mode names itself in the closure; space writes today's bytes.
     if (const auto marker = ai::ai_mode(setup.domain).closure_marker; !marker.empty()) append(marker);
-    for (const auto& [path, bytes] : modules) { append(path); append(bytes); }
+    for (const auto& [path, script] : modules) {
+        const auto program = program_digest(script);
+        append(path);
+        append(std::string_view(reinterpret_cast<const char*>(program.data()), program.size()));
+    }
     append("xml");
     for (const auto& [path, bytes] : setup.xml) { append(path); append(bytes); }
     // SOS-46 / #4589: bind the deterministic omission set only when nonempty,
@@ -1054,7 +1059,7 @@ core::Result<PreparedAiSession> prepare_session(
 }
 
 core::Result<authoritative::ScriptedTacticalSession> create_session(
-    tactical::TacticalSession world, const AiSetup& setup, const std::map<std::string, std::string>& modules) {
+    tactical::TacticalSession world, const AiSetup& setup, const ScriptModules& modules) {
     using SessionResult = core::Result<authoritative::ScriptedTacticalSession>;
     auto prepared = prepare_session(setup, modules);
     if (!prepared) return SessionResult::failure(prepared.error());

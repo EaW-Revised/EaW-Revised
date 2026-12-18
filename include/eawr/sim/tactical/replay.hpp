@@ -118,6 +118,14 @@ struct CampaignUpgrade {
     PlayerId owner{};
     friend bool operator==(const CampaignUpgrade&, const CampaignUpgrade&) = default;
 };
+// WST-41: an explicit named-ability lock the campaign's story set for a player, applied to every object of the type.
+struct CampaignNamedLock {
+    PlayerId player{};
+    TypeId type{};
+    std::string ability;
+    bool locked{};
+    friend bool operator==(const CampaignNamedLock&, const CampaignNamedLock&) = default;
+};
 struct CampaignBattleSetup {
     bool corrupted{}; // WGCH-204/205: conflict location, retained by child replays/checkpoints
     bool planet_destroyed{}; // WSW-07: the conflict planet was destroyed before the battle (entry fact)
@@ -136,6 +144,7 @@ struct CampaignBattleSetup {
     // WGT-128: each AI side's difficulty scale (its AI player's adjustment at the campaign's level), ascending player; a side
     // whose adjustment is neutral, or that holds no AI player, has no row.
     std::vector<DifficultyScale> difficulty{};
+    std::vector<CampaignNamedLock> ability_locks{};
     friend bool operator==(const CampaignBattleSetup&, const CampaignBattleSetup&) = default;
 };
 struct CinematicSeat {

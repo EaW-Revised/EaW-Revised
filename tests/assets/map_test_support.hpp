@@ -108,4 +108,7 @@ void oversize_record();
 void placements();
 void resolution();
 void environment_reference_ledger();
+
+// map_rules_tests.cpp
+void map_rules();
 } // namespace eawr::tests::map_contracts

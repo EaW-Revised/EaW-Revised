@@ -1389,7 +1389,7 @@ int main(int argc, char** argv) {
         nine_seat_staging({1, 2});
         staging_ingress_bounds();
         multiplayer_pause_contracts();
-        diagnostic_contract(); input_timing_wiring_contract(); player_row_parser(); refused_rosters();
+        diagnostic_contract(); input_timing_wiring_contract(); player_row_parser(); refused_rosters(); edition_hint_contract();
         for (const auto count : {3U, 4U, 9U}) separate_mesh(count, false);
         for (const auto workers : {1U, 2U, 4U, 8U}) separate_mesh(8, false, false, workers);
         separate_mesh(4, true);

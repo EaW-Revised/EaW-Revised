@@ -13,6 +13,7 @@
 #include "eawr/sim/tactical/tsw.hpp"
 #include "eawr/units/unit_tables.hpp"
 #include "eawr/vfs/vfs_fwd.hpp"
+#include "battle_scene.hpp"
 #include "particle_adapter.hpp"
 #include "space_populate.hpp"
 
@@ -89,6 +90,11 @@ public:
     [[nodiscard]] core::Result<void> set_particle_detail(const particles::ParticleDetail detail) {
         return registry_->set_detail(detail);
     }
+    // #10721: a unit that takes a model slot after the start gets that slot's props. A slot without them composes them
+    // here, once (copied from a standing prop of the type where there is one); `placed_ships` matches the population's.
+    void bind(sim::EntityId unit, std::size_t ship, const units::UnitTables& tables, const sim::tactical::CombatTable& combat,
+              std::vector<SpacePopulation::Options::PlacedShip>& placed_ships, BattleScene& population,
+              GodotRenderer& renderer, const vfs::Vfs& filesystem);
     // TSW-15: the map records of the target props the super weapon has destroyed so far (the environment view stops
     // drawing them); in the order the destructions were seen. Main thread, like pose().
     [[nodiscard]] const std::vector<std::uint32_t>& hidden_environment_records() const noexcept { return tsw_hidden_; }
@@ -112,6 +118,16 @@ private:
         std::string fire;                    // Debris_Attached_Particle
         std::string explosion;               // Death_Explosions (the first entry)
     };
+    // A prop of one hardpoint before its placed ship is added.
+    struct Staged final {
+        Prop prop;
+        SpacePopulation::Options::PlacedShip ship;
+    };
+    // The props of one model slot and the unit that last took it (zero: none yet).
+    struct Slot final {
+        sim::EntityId unit{};
+        std::vector<std::size_t> props;
+    };
     struct ParticleType final {
         std::uint32_t lifetime_frames{};
         float minimum_detail{};  // PS-45: tested once when the particle object is created.
@@ -134,6 +150,8 @@ private:
         space::DebrisPose pose{};
     };
 
+    [[nodiscard]] std::vector<Staged> stage(const units::UnitType& type, const sim::tactical::CombatTable& combat,
+                                            const SpacePopulation::Options::PlacedShip& owner);
     void prepare_tsw(const sim::tactical::TswSetup& setup, std::vector<SpacePopulation::Options::PlacedShip>& placed_ships);
     // TSW-15: one super weapon event of the reached ticks; true when it was one (the hardpoint rules skip it).
     bool tsw_event(std::uint64_t tick, const sim::tactical::Event& event);
@@ -167,6 +185,8 @@ private:
     std::map<std::string, ParticleType> particle_types_;
     std::vector<Prop> props_;
     std::map<std::pair<sim::EntityId, std::uint32_t>, std::size_t> prop_of_;
+    std::map<std::size_t, Slot> slots_;              // by the owning ship's placed index
+    std::map<std::string, std::size_t> prop_ships_;  // prop type -> a composed prop ship to copy
     // TSW-15: one destroyable target prop (the setup's target list, in order) with what its destruction shows.
     struct TswTarget final {
         std::uint32_t record{};

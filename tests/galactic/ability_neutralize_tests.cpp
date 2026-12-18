@@ -319,6 +319,19 @@ void advisor_lines(const eawr::sim::PartitionExecutor& pool) {
             && got[1].actor_type == got[0].actor_type && got[1].target_type == got[0].target_type,
             "a neutralization names both heroes and takes the acting owner's colour for both lines");
     }
+    {   // WGCH-25 (#8793): a generic neutralizer on a planet that does not author the capture flag neutralizes normally.
+        auto config = setup();
+        config.ability_host->profiles[0].named = false;
+        for (auto& row : config.ability_host->theft_planets) row.auto_capture_minor.reset();
+        ability_fixture::add_observer(config, 2, {1000});
+        auto game = take(eawr::campaign::GameSession::create(config));
+        std::vector<gc::GalacticFeedbackNotice> notices;
+        game.set_feedback_notice_handler([&](const auto& notice) { notices.push_back(notice); });
+        const auto prepared = prepare(game, config, pool, scratch);
+        order(game, 2, gc::ExecutePreparedAbility{prepared}); static_cast<void>(take(game.step(pool)));
+        expect(lines(notices).size() == 1 && lines(notices)[0].advisor == Advisor::neutralize_attacker,
+            "a generic neutralizer is not refused on a planet without the capture flag");
+    }
     {   // Only the acting owner is human here: the victim's owner has no line to read.
         auto config = setup(); ability_fixture::add_observer(config, 2, {1000});
         auto game = take(eawr::campaign::GameSession::create(config));

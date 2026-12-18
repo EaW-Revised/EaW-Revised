@@ -537,19 +537,12 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
         live_options.workers = request.workers;
         live_options.saves.directory = request.save_loop_directory;
         live_options.pacing = eawr::platform::LiveGameSession::Pacing::driven;
-        // WST-53: what the sub-plot scripts ran into, once per distinct fault (the tick is dropped from the text).
+        // WST-53, #10120: what the story and object scripts ran into.
         std::mutex script_mutex;
-        std::map<std::string, std::size_t> script_faults;
+        LiveScriptFaults script_faults;
         live_options.tick_diagnostics = [&](const std::span<const eawr::core::Diagnostic> rows) {
             const std::lock_guard lock(script_mutex);
-            for (const auto& row : rows) {
-                if (row.message.rfind("story script ", 0) != 0) continue;
-                auto text = row.code + ": " + row.message;
-                const auto at = text.find(" at tick ");
-                const auto colon = at == std::string::npos ? std::string::npos : text.find(": ", at);
-                if (colon != std::string::npos) text.erase(at, colon - at);
-                ++script_faults[text];
-            }
+            script_faults.add(rows);
         };
         auto live = eawr::platform::LiveGameSession::start(std::move(prepared).value(), live_options);
         if (!live) return fail("live-start", live.error());
@@ -638,6 +631,11 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
         // conflict choice. Answer it once per conflict by resolving (fighting when the conflict refuses Resolve), and report any
         // other wait by name.
         eawr::sim::EntityId answered_conflict{};
+        std::uint64_t chosen_menu{}; // the hero menu preparation --live-choose already answered
+        // A campaign may open with a battle nobody can auto-resolve: it is played on with no orders, reported, and given up
+        // on past the limit, so a battle that never ends does not pass for a finished run.
+        eawr::platform::UnattendedBattles battles{std::chrono::minutes(10), request.live_battle_limit, {}};
+        std::optional<std::uint64_t> over_limit;
         std::optional<cp::CampaignSwitchRequest> campaign_switch; // WST-95: a LOAD_CAMPAIGN reward the plots reached
         std::optional<eawr::platform::LiveAwaitedInput> stalled;
         std::size_t answered_conflicts = 0, answered_speech = 0, resumed_pauses = 0;
@@ -664,7 +662,8 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
         };
         for (std::uint64_t target = next_sample(0); reached; target = next_sample(target)) {
             auto advanced = eawr::platform::advance_unattended(*live.value(), target,
-                std::chrono::duration_cast<std::chrono::milliseconds>(timeout), answered_conflict);
+                std::chrono::duration_cast<std::chrono::milliseconds>(timeout), answered_conflict,
+                false, std::chrono::seconds(20), &battles);
             // A story hold of the galaxy (a PAUSE_GALACTIC reward: the player ends it with the play button) is answered the way the
             // player does, with a resume from the human seat, so the run can measure what comes after it. Counted in the report.
             while (!advanced.reached && !advanced.timed_out && advanced.stalled
@@ -679,12 +678,14 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
                 ++resumed_pauses;
                 answered_conflicts += advanced.answered; // the next call replaces this one's count
                 advanced = eawr::platform::advance_unattended(*live.value(), target,
-                    std::chrono::duration_cast<std::chrono::milliseconds>(timeout), answered_conflict);
+                    std::chrono::duration_cast<std::chrono::milliseconds>(timeout), answered_conflict,
+                false, std::chrono::seconds(20), &battles);
             }
             reached = advanced.reached;
             timed_out = advanced.timed_out;
             answered_conflicts += advanced.answered;
             stalled = advanced.stalled;
+            if (advanced.battle_over_limit) over_limit = battles.rows.back().conflict;
             if (!reached) break;
             memory_checkpoint(target);
             const auto sampled = live.value()->frame();
@@ -693,6 +694,28 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
                 victory_reported = true;
             }
             if (sampled.campaign_switch) { campaign_switch = *sampled.campaign_switch; break; } // the host's cue to start the target
+            if (request.hero_choice && sampled.latest && sampled.latest->hero_action_menus()) {
+                const auto& menu = *sampled.latest->hero_action_menus();
+                if (menu.neutralization && menu.preparation != chosen_menu) {
+                    std::string rows;
+                    std::size_t buyable = 0;
+                    for (const auto& row : *menu.neutralization) {
+                        const bool can = row.prepared.valid && row.affordable && row.live_prepared;
+                        rows += " type " + std::to_string(row.current_type) + (can ? "" : " (grey)");
+                        if (!can || buyable++ != *request.hero_choice) continue;
+                        for (const auto& seat : sampled.latest->seats())
+                            if (seat.kind == gc::SeatKind::human && seat.active) {
+                                live.value()->submit(eawr::platform::LiveGameOrder{seat.seat_id,
+                                    gc::ExecutePreparedAbility{*row.live_prepared}, {}});
+                                chosen_menu = menu.preparation;
+                                break;
+                            }
+                    }
+                    report.note("live-hero-menu", true, "tick " + std::to_string(sampled.latest->completed_tick()) + ": "
+                        + std::to_string(menu.neutralization->size()) + " rows:" + rows
+                        + (chosen_menu == menu.preparation ? "; chose buyable row " + std::to_string(*request.hero_choice) : "; no choice"));
+                }
+            }
             if (sampled.latest)
                 for (const auto& fleet : sampled.latest->fleets())
                     if (fleet.motion.transit && ever_travelling.insert(fleet.id).second) ++travelling_by_owner[fleet.owner];
@@ -714,7 +737,8 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
         }
         {
             const std::lock_guard lock(script_mutex);
-            report.story_scripts(script_faults);
+            report.story_scripts(script_faults.story);
+            report.object_scripts(script_faults.object);
         }
         // How close the story and object scripts came to the per-service limits (staged commands/posts/diagnostics
         // against Quotas::staged_*, host work and script steps against the instruction budget).
@@ -747,6 +771,19 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
         if (answered_speech)
             report.note("live-speech", true, "ended " + std::to_string(answered_speech)
                 + " story speech line(s) at sample boundaries (no presentation plays them)");
+        for (const auto& battle : battles.rows)
+            report.note("live-battle", true, "conflict " + std::to_string(battle.conflict) + " loaded at session tick "
+                + std::to_string(battle.loaded_tick) + (battle.ended_tick
+                    ? ", ended by session tick " + std::to_string(*battle.ended_tick) + ", winner player " + std::to_string(battle.winner)
+                    : ", not ended when the run stopped"));
+        if (frame.latest)
+            report.note("live-galaxy", true, "galaxy tick " + std::to_string(frame.latest->completed_tick()) + " at session tick "
+                + std::to_string(frame.session_tick));
+        if (over_limit) {
+            report.note("live-run", false, "conflict " + std::to_string(*over_limit) + " ran past the battle limit of "
+                + std::to_string(request.live_battle_limit) + " session ticks (--live-battle-limit)");
+            return finish(3);
+        }
         if (failure || !reached || !frame.latest) {
             report.live_failure(failure, reached, timed_out, request.live_ticks, live.value()->completed_tick(),
                 stalled ? stalled->describe() : std::string{});

@@ -23,6 +23,11 @@ inline constexpr std::uint8_t sealed_batch_kind = 16;
 // kind:u8, tick:u64, code length:u8, code, message length:u16, message. The receiver ends with the same code.
 inline constexpr std::uint8_t session_abort_kind = 17;
 inline constexpr std::size_t max_abort_message = 480;
+// #10791: "still inside my step", sent while a peer's simulation step runs long: kind:u8, tick:u64. It carries no input
+// and no state; it only restarts the receiver's wait for that peer. Every peer runs the same build (the transport
+// handshake refuses another build identity), so no older build ever receives it.
+inline constexpr std::uint8_t busy_notice_kind = 18;
+namespace lockstep_detail { class BusyNotifier; }
 inline constexpr std::size_t max_batch_bytes = 1024U * 1024U;
 inline constexpr std::size_t max_batch_commands = 1024;
 inline constexpr std::uint64_t max_session_ticks = 1'000'000;
@@ -240,6 +245,11 @@ struct SessionOptions {
     // Caller-time expiry fails a silent stream instead of inventing an empty batch.
     // This configurable guard is not a claim about MP-34's retail timeout policy.
     std::uint64_t completeness_timeout_ms{30'000};
+    // #10791: a step that runs this long (and every further such span) tells the other peers this one is busy, from a
+    // helper thread that holds the transport while the owner is inside the step. Zero sends none.
+    std::uint64_t busy_notice_ms{1'000};
+    // The longest one wait lasts however many notices arrive. A silent peer still times out after completeness_timeout_ms.
+    std::uint64_t busy_wait_cap_ms{300'000};
     std::size_t max_frames_per_pump{256};
     // Optional transport-specific classification (e.g. keepalive expiry). Empty
     // means disconnect. Voters agree the reason along with the receive frontier.
@@ -285,7 +295,8 @@ struct InputReceiptStats {
     std::optional<std::chrono::steady_clock::time_point> window_at{};
 };
 
-// Caller-driven and single-threaded; adapter, transport, monitor outlive this session.
+// Caller-driven and single-threaded (#10791's busy notices apart, which use the transport only while pump is inside the
+// step); adapter, transport, monitor outlive this session.
 // An agreed setup/tick-zero barrier precedes play. The adapter is exclusively driven here.
 class LockstepSession final {
 public:
@@ -430,14 +441,25 @@ public:
 private:
     LockstepSession(SessionAdapter& adapter, MessageTransport& transport, std::vector<PeerSeat> seats,
         SessionOptions options, SessionMonitor* monitor);
+    std::shared_ptr<lockstep_detail::BusyNotifier> busy_;
+    std::vector<std::uint64_t> busy_heard_; // per peer: the pump time its latest busy notice was read
     [[nodiscard]] core::Result<void> receive(Received received);
     [[nodiscard]] core::Result<void> seal();
     [[nodiscard]] core::Result<void> receive_timing(const Received& received);
     [[nodiscard]] core::Result<void> advance_timing();
+    // Drops an unagreed delay proposal that only departed voters still hold up, when nobody else remains to agree it.
+    void drop_orphaned_timing(bool receive_drained);
     [[nodiscard]] core::Result<void> broadcast_timing(const std::vector<std::uint8_t>& frame);
     [[nodiscard]] core::Result<void> notify_timing();
     [[nodiscard]] core::Result<void> acknowledge_timing();
     [[nodiscard]] bool timing_voter(PeerIndex peer) const noexcept;
+    // Where a wait for `voters` counts from: its start, or the oldest of their latest busy notices if every one is newer.
+    [[nodiscard]] std::uint64_t wait_start(std::uint64_t since_ms, std::span<const PeerIndex> voters) const noexcept;
+    // The voter heard from least recently: the one a timed-out wait names.
+    [[nodiscard]] PeerIndex quietest(std::span<const PeerIndex> voters) const noexcept;
+    // Tells the other peers this one is busy for as long as the returned handle lives past busy_notice_ms. The caller
+    // uses no transport while it holds the handle.
+    [[nodiscard]] std::shared_ptr<void> busy_span(std::uint64_t tick);
     [[nodiscard]] bool can_replay_control(std::span<const std::uint8_t> bytes) const noexcept;
     [[nodiscard]] core::Result<void> apply_reconnect_control(std::span<const std::uint8_t> bytes);
     [[nodiscard]] core::Result<void> restore_future_timing(std::span<const std::uint8_t> bytes);

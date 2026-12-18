@@ -15,7 +15,8 @@ add_executable(unit_tables_tests unit_tables_tests.cpp
     unit_tables_index_tests.cpp
     unit_tables_index_installed_tests.cpp)
 target_link_libraries(unit_tables_tests PRIVATE eawr::units eawr::campaign eawr::platform_live_ai eawr::skirmish eawr::ui_model)
-target_compile_definitions(unit_tables_tests PRIVATE EAWR_UNIT_PINNED_REPLAY="${PROJECT_SOURCE_DIR}/tests/skirmish/fixtures/m2-start.eawr-replay")
+target_compile_definitions(unit_tables_tests PRIVATE EAWR_UNIT_PINNED_REPLAY="${PROJECT_SOURCE_DIR}/tests/skirmish/fixtures/m2-start.eawr-replay"
+    EAWR_UNIT_OLDER_EDITIONS="${PROJECT_SOURCE_DIR}/tests/skirmish/fixtures/units-identity-gog-disc.txt")
 target_compile_features(unit_tables_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(unit_tables_tests)
 add_test(NAME unit_tables_contracts COMMAND unit_tables_tests)
@@ -98,3 +99,11 @@ foreach(eawr_hosted_unavailable_test
         set_property(TEST ${eawr_hosted_unavailable_test} APPEND PROPERTY LABELS hosted-unavailable)
     endif()
 endforeach()
+
+# The data rules and the model rounding against the whole installed game (docs/game-data-rules.md).
+add_executable(release_rules_stock_tests release_rules_stock_tests.cpp)
+target_include_directories(release_rules_stock_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/units")
+target_link_libraries(release_rules_stock_tests PRIVATE eawr::units eawr::scene eawr::assets eawr::data eawr::vfs)
+target_compile_features(release_rules_stock_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(release_rules_stock_tests)
+eawr_add_game_data_test(NAME release_rules_whole_game_stock COMMAND release_rules_stock_tests)

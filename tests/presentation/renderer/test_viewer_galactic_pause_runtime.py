@@ -23,7 +23,7 @@ class GalacticPauseRuntime(unittest.TestCase):
             ("running", "fleet-drag-paused-admit", False, True),
         ]:
             with self.subTest(state=label):
-                data = self.native_drag("member-radar", fixture=fixture, paused=paused)
+                data = self.native_drag("radar", fixture=fixture, paused=paused)
                 self.assertEqual(data["fleet_hud"]["drag"]["orders"], int(admitted))
                 self.assertEqual(data["live_session"]["pause_depth"], int(paused))
                 self.assertEqual(data["live_session"]["departure_hint_visible"], paused and admitted)

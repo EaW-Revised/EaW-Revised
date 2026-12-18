@@ -364,7 +364,7 @@ scale does not depend on live depletion or the size of the final chunk.
   the current speed to the wanted speed, so it grows without limit as the wanted speed nears zero.
   FO-11 produces such speeds in ordinary group moves: a squadron nearly level with the one furthest
   ahead of its place flies at what is left of the blend toward the formation minimum, which is zero
-  for a plain team container (WMV-48). FoC's formation target speed tests only that the braking
+  for craft that author no `Min_Speed` (WMV-48). FoC's formation target speed tests only that the braking
   distance is positive (debug build), so its floats carry such a result on. **Project:** the formula
   is FoC's and only its result is bounded, to 1,024 units a frame either way; a step of it that Q24
   cannot hold saturates the same way. Every result inside the bound is unchanged. The bound: a craft
@@ -656,6 +656,8 @@ publishes each squadron's cell in the snapshot; the world UI draws the icons fro
   formation destination, not an autonomous override above an idle/escort base; such an override
   remains autonomous for the member. A new formation target starts the approach. An autonomous mismatch also
   notifies the roster for acquisition pairing (WSQ-46/20), before the ordinary cell follow test.
+  An autonomous find carries the finder's best hardpoint, which every member holds and fires at
+  while it stands (squadrons WSQ-65, WSQ-66).
 - **FT-06** (recording S-28) A launched squadron takes no target for its first second. In all three
   recordings every launch (ticks 27, 177 and 597) slows from its launch speed to its idle speed at
   the carrier and turns on the corvette 30 to 35 frames later. The remake scans first one second
@@ -820,7 +822,7 @@ publishes each squadron's cell in the snapshot; the world UI draws the icons fro
   each lane, and while a squadron is far off its lane FO-11's steering speed-up holds it at its
   `Max_Speed`, so the rows form late and a squadron of one row can drift across the lane of one
   in the other row still level with it (S-57: four X-wing squadrons 200 units apart come within
-  1.3 units of each other near the end of the flight). Retail does the same (owner four-squadron group-move capture,
+  12.3 units of each other near the end of the flight). Retail does the same (owner four-squadron group-move capture,
   2026-09-29): four X-wing squadrons in a diagonal line, moved together, keep their line and its
   order for about 15 seconds with no row splitting off, the two middle squadrons then close in
   until their craft intermingle for some 8 seconds, and the four settle into a turned two-by-two
@@ -839,7 +841,8 @@ publishes each squadron's cell in the snapshot; the world UI draws the icons fro
   stands ahead of it along the path less how far its slot lies ahead of its own. A squadron behind
   its place flies at the formation's maximum speed blended toward its own `Max_Speed` by its
   deviance over the largest deviance (at least 12); one ahead of its place blends the same way
-  toward the formation's minimum speed, the largest `Min_Speed` among its squadrons. Steering
+  toward the formation's minimum speed, the largest `Min_Speed` of its squadrons' craft
+  (WMV-48), so no squadron stops to wait for another. Steering
   aside, it flies faster by the square root of one plus its lane steer squared, never faster than
   its own `Max_Speed`, and every craft of the squadron forms up at that speed. Four squadrons
   starting level fall into their rows within a second: the back row slows toward `Min_Speed`
@@ -850,9 +853,8 @@ publishes each squadron's cell in the snapshot; the world UI draws the icons fro
   of the formation counts as a neighbour (FoC
   counts only a neighbour that is formation-moving too and whose current formation offset index
   equals the squadron's, taken from a per-object neighbourhood list; what that index and the list
-  are was not traced, formation-upkeep neighbour verification). WMV-48 supplies the
-  resolved team container's `Min_Speed` to merge compatibility and row correction;
-  the craft's own minimum remains its separate idle/following flight input.
+  are was not traced, formation-upkeep neighbour verification). The team container's
+  `Min_Speed` enters only the grouping test (WMV-49).
 - Constants the space formation reads (debug build, in-flight squadron separation): `FormationMinimumSideError` and
   `FormationMaximumSideError` (the upkeep's lane steer, FO-10), wired. Land only (movement-constant coverage audit):
   `MaxLandFormationFormupFrames` and the skip-land-form-up flag gate the stage-point form-up path,
@@ -987,7 +989,7 @@ fixture's exact starting slots.
   steers (30 - 0.1) / 30 units aside, and one 60 units ahead of its row slows to `Min_Speed`.
 - **C-29** (in-flight squadron separation, S-57, FO-09 to FO-11) Four X-wing squadrons abreast, 200 units apart, moved 2400
   units by one command on the FoC tables: the trace is identical with 1, 2 and 4 workers; it
-  reports the flight's closest craft of different squadrons and its lane crossings (1.3 units and
+  reports the flight's closest craft of different squadrons and its lane crossings (12.3 units and
   none before the flight ends). Retail's capture of such a line (four-squadron group-move capture) shows the same late close
   pass of the two middle squadrons (FO-10).
 

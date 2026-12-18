@@ -113,6 +113,11 @@ void GalacticSaveControls::close() {
     galaxy_pause_ = false; paused_child_ = 0; root_->hide();
     pending_quick_load_ = false; modal_ = Modal::none; modal_root_->hide(); quick_route_ = false;
 }
+// WGS-59: quick load with no quick-save file does nothing, and must not open the menu or check mods.
+static bool quick_save_exists(const GalacticMode::Options& options) {
+    std::error_code error;
+    return std::filesystem::exists(save_directory(options) / "Quick Save.eawrsave", error);
+}
 bool GalacticSaveControls::input(const Ref<InputEvent>& event) {
     if (event.is_null()) return false;
     if (const auto* key = Object::cast_to<InputEventKey>(event.ptr()); key && key->is_pressed() && !key->is_echo()
@@ -148,6 +153,7 @@ bool GalacticSaveControls::input(const Ref<InputEvent>& event) {
                 if (action == viewer::galactic::SaveInputAction::quick_load) queued_quick_load_ = true;
                 return true;
             }
+            if (action == viewer::galactic::SaveInputAction::quick_load && !quick_save_exists(state_.options)) return true;
             const bool was_visible = visible(); open();
             if (!visible()) return true;
             quick_route_ = !was_visible;
@@ -259,10 +265,15 @@ bool GalacticSaveControls::refuse_load(std::string text, const bool at_start) {
     else show_modal(Modal::acknowledgement, std::move(text));
     return false;
 }
+std::string GalacticSaveControls::load_refusal(const core::Diagnostic& diagnostic, const std::string& name) const {
+    const auto mounted = state_.options.mounted_mods.value_or(mounted_mod_description().value_or(mods::ModDescription{}));
+    return viewer::saved_game_restore_refusal(diagnostic)
+        + viewer::saved_game_refusal_mods(diagnostic, {save_directory(state_.options), name}, mounted);
+}
 bool GalacticSaveControls::restore_at_start(const std::string& name) {
     if (!state_.game || !state_.galaxy) return refuse_load("The campaign for this save did not start.", true);
     auto loaded = state_.game->prepare_load(name);
-    if (!loaded) return refuse_load(viewer::saved_game_restore_refusal(loaded.error()), true);
+    if (!loaded) return refuse_load(load_refusal(loaded.error(), name), true);
     if (!accept_loaded(std::move(loaded).value(), true)) return false;
     started_from_save_ = true;
     return true;
@@ -410,6 +421,7 @@ void GalacticSaveControls::service() {
             // after the progress dialog has faded in.
             auto* owner = state_.game.get();
             const auto request = *std::exchange(approved_load_, std::nullopt);
+            loading_name_ = request.name;
             loading_ = std::async(std::launch::async, [owner, name = request.name] { return owner->prepare_load(name); });
         }
         else {
@@ -427,6 +439,8 @@ void GalacticSaveControls::service() {
             else show_modal(Modal::mod_confirmation, mod_review_.prompt());
         }
     }
+    if (queued_quick_load_ && modal_ == Modal::none && !deleting_ && !loading_.valid() && !token_ && !pending_loaded_child_
+        && !quick_save_exists(state_.options)) queued_quick_load_ = false; // the save it waited for failed
     if (queued_quick_load_ && modal_ == Modal::none && !deleting_ && !loading_.valid() && !token_ && !pending_loaded_child_) {
         const bool was_visible = visible(); open();
         if (visible()) {
@@ -463,7 +477,7 @@ void GalacticSaveControls::service() {
     }
     if (loading_.valid() && loading_.wait_for(0s) == std::future_status::ready) {
         auto loaded = loading_.get();
-        if (!loaded) (void)refuse_load(viewer::saved_game_restore_refusal(loaded.error()), false);
+        if (!loaded) (void)refuse_load(load_refusal(loaded.error(), loading_name_), false);
         else (void)accept_loaded(std::move(loaded).value());
     }
     if (pending_loaded_child_ && state_.game) {

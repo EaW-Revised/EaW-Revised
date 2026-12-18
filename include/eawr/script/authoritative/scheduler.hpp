@@ -14,6 +14,7 @@
 #include "eawr/core/load_note.hpp"
 #include "eawr/script/authoritative/clock_rng.hpp"
 #include "eawr/script/numeric/lua_number.hpp"
+#include "eawr/script/script_text.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -32,7 +33,7 @@ class PartitionExecutor;
 
 namespace eawr::script::authoritative {
 
-inline constexpr std::string_view sandbox_policy_identity = "eawr-lua-sandbox-v4";
+inline constexpr std::string_view sandbox_policy_identity = "eawr-lua-sandbox-v5";
 
 // The instance service's executor phase (docs/simulation.md, phase map).
 inline constexpr std::string_view script_phase_name = "script-instances";
@@ -257,16 +258,16 @@ struct SessionConfig {
 // rejected. require() and instance roots can load nothing else.
 class ModuleManifest {
 public:
-    [[nodiscard]] core::Result<void> add(std::string_view logical_path, std::string bytes);
-    [[nodiscard]] const std::string* find(std::string_view logical_path) const;
-    // SHA-256 over the sorted (path, SHA-256 of bytes) list.
+    [[nodiscard]] core::Result<void> add(std::string_view logical_path, ScriptText script);
+    [[nodiscard]] const ScriptText* find(std::string_view logical_path) const;
+    // SHA-256 over the sorted (path, program_digest) list.
     [[nodiscard]] std::string digest() const;
     [[nodiscard]] static std::optional<std::string> normalise(std::string_view logical_path);
-    // Whether any module's text holds `symbol` as a whole word (comments included, so it only errs toward true).
+    // Whether any module's text (SearchableScript, without comments) holds `symbol` as a whole word.
     [[nodiscard]] bool names_symbol(std::string_view symbol) const;
 
 private:
-    std::map<std::string, std::string, std::less<>> modules_;
+    std::map<std::string, ScriptText, std::less<>> modules_;
 };
 
 class BindingContext;

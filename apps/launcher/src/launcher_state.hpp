@@ -31,6 +31,8 @@ inline constexpr const char* kGodotDataHomeVariable = "XDG_DATA_HOME";
 
 struct LauncherState {
     std::optional<fs::path> game_root;
+    std::optional<fs::path> base_root;   // a split install's GameData folder
+    std::optional<fs::path> steam_patches; // the Steam install whose patch another edition may use
     std::optional<std::string> last_profile;
 };
 

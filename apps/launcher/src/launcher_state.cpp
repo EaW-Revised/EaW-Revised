@@ -67,6 +67,14 @@ LauncherState load_state(const fs::path& user_data) {
         fs::path path = path_from_utf8(*root);
         if (!path.empty()) state.game_root = std::move(path);
     }
+    if (const std::string* base = json->string_member("base_root"); base != nullptr && !base->empty()) {
+        fs::path path = path_from_utf8(*base);
+        if (!path.empty()) state.base_root = std::move(path);
+    }
+    if (const std::string* steam = json->string_member("steam_patches"); steam != nullptr && !steam->empty()) {
+        fs::path path = path_from_utf8(*steam);
+        if (!path.empty()) state.steam_patches = std::move(path);
+    }
     if (const auto* profile = json->string_member("last_profile")) state.last_profile = *profile;
     return state;
 }
@@ -81,6 +89,8 @@ bool save_state(const fs::path& user_data, const LauncherState& state, std::stri
     }
     std::string text = "{\n  \"schema\": " + json_quote(kSchema);
     if (state.game_root) text += ",\n  \"game_root\": " + json_quote(path_to_utf8(*state.game_root));
+    if (state.base_root) text += ",\n  \"base_root\": " + json_quote(path_to_utf8(*state.base_root));
+    if (state.steam_patches) text += ",\n  \"steam_patches\": " + json_quote(path_to_utf8(*state.steam_patches));
     if (state.last_profile) text += ",\n  \"last_profile\": " + json_quote(*state.last_profile);
     text += "\n}\n";
     fs::path temporary = target;

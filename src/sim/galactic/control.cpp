@@ -1868,7 +1868,7 @@ core::Result<void> GalacticSession::apply_control_battle(const ControlBattleRetu
     const auto* supplied = find_row(impl.control->planets, returned.planet, [](const auto& p) { return p.planet; });
     const auto known = [&](PlayerId id) { return find_row(impl.control->players, id, [](const auto& p) { return p.player; }); };
     if (!supplied || !known(returned.invader) || !known(returned.defender) || returned.invader == returned.defender
-        || (returned.winner != returned.invader && returned.winner != returned.defender)
+        || !known(returned.winner) // WGM-55: a story battle's winner may be neither side
         || returned.destroyed.size() > galactic_max_objects || returned.surviving_invaders.size() > galactic_max_objects
         || (!returned.land && !returned.surviving_invaders.empty()) || !ordered(returned.destroyed, [](auto id) { return id; })
         || std::any_of(returned.destroyed.begin(), returned.destroyed.end(),

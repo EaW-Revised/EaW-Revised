@@ -179,7 +179,7 @@ core::Result<std::optional<campaign::BattleCheckpoint>> decode_child_host(std::s
     detail::Reader in(bytes); campaign::BattleCheckpoint saved;
     if (in.u32() != 5) return fail<Save>("section scripts: invalid child host version", path);
     const auto timeline = in.u32();
-    if (timeline > 5) return fail<Save>("section scripts: invalid child timeline", path);
+    if (timeline > std::numeric_limits<std::int32_t>::max()) return fail<Save>("section scripts: invalid child timeline", path);
     saved.timeline = static_cast<std::int32_t>(timeline);
     saved.timeline_tick = in.u64();
     saved.scripts.completed_tick = in.u64(); saved.scripts.scheduler = text(in);
@@ -758,9 +758,24 @@ core::Result<Checkpoint> capture(const campaign::GameSession& session, const Ide
 }
 } // namespace
 
-core::Result<gc::GalacticSetup> inspect_game_setup(const Checkpoint& saved) {
+core::Result<void> check_galaxy_save_version(const Checkpoint& saved, const std::string_view path) {
     const auto* section = saved.find(SectionId::session);
-    if (!section || !section->required || section->version != galaxy_section_version)
+    if (!section || section->version == galaxy_section_version) return core::Result<void>::success();
+    const bool older = section->version < galaxy_section_version;
+    core::Diagnostic refusal;
+    refusal.code = std::string(diagnostic_codes::version);
+    refusal.message = std::string("save version too ") + (older ? "old" : "new") + ": unsupported galaxy section version "
+        + std::to_string(section->version) + " (this build reads " + std::to_string(galaxy_section_version) + ")";
+    if (!path.empty()) refusal.logical_path = std::string(path);
+    refusal.source_id = std::string(older ? source_older_build : source_newer_build);
+    return core::Result<void>::failure(std::move(refusal));
+}
+
+core::Result<gc::GalacticSetup> inspect_game_setup(const Checkpoint& saved) {
+    if (auto version = check_galaxy_save_version(saved); !version)
+        return core::Result<gc::GalacticSetup>::failure(version.error());
+    const auto* section = saved.find(SectionId::session);
+    if (!section || !section->required)
         return fail<gc::GalacticSetup>("missing or unsupported session setup");
     detail::Reader reader(section->bytes);
     const auto prefix = detail::read_session_prefix(reader);
@@ -904,6 +919,9 @@ core::Result<void> validate_checkpoint_sections(const Checkpoint& saved, const I
     const GameLoadOptions& options, std::string_view path) {
     if (saved.header.identities.mod_list != Digest{} || build.mod_list != Digest{})
         return fail<void>("reserved mod-list identity must be zero", path, diagnostic_codes::invalid_save);
+    // #10814: before the identities, which an older save usually differs in too: the version is the reason to name.
+    if ((saved.header.flags & flag_galaxy) != 0)
+        if (auto version = check_galaxy_save_version(saved, path); !version) return version;
     if (auto identity = check_identities(saved.header, build, path); !identity) return core::Result<void>::failure(identity.error());
     if (!(saved.header.flags & flag_galaxy)) return fail<void>("not a galaxy checkpoint", path);
     if (saved.header.completed_tick > options.max_restore_ticks || saved.header.completed_tick > gc::galactic_max_ticks)
@@ -983,11 +1001,11 @@ core::Result<void> decode_checkpoint_timelines(detail::Reader& context, campaign
     const auto& completed, const Checkpoint& saved, campaign::GameRecording& recording,
     const auto& strategic, const auto& tactical, std::string_view path) {
     const auto galaxy_timeline = context.u32(); const auto historical = context.u8();
-    if (galaxy_timeline > 5 || historical > 1) return fail<void>("invalid saved timeline", path);
+    if (galaxy_timeline > std::numeric_limits<std::int32_t>::max() || historical > 1) return fail<void>("invalid saved timeline", path);
     timelines.galaxy = static_cast<std::int32_t>(galaxy_timeline);
     if (historical) {
         const auto conflict = context.u64(); const auto tick = context.u64(); const auto value = context.u32();
-        if (value > 5) return fail<void>("invalid historical timeline", path);
+        if (value > std::numeric_limits<std::int32_t>::max()) return fail<void>("invalid historical timeline", path);
         timelines.historical_child = campaign::ModeTimelineSnapshot{{campaign::SessionMode::battle, conflict}, tick, static_cast<std::int32_t>(value)};
     }
     if (!context.failed() && context.remaining() != 0) {
@@ -1621,8 +1639,9 @@ core::Result<campaign::GameSession> import_oracle_base(std::span<const std::uint
 
 core::Result<std::optional<std::uint64_t>> inspect_game_vote_timeout(const Checkpoint& saved) {
     using Result = core::Result<std::optional<std::uint64_t>>;
+    if (auto version = check_galaxy_save_version(saved); !version) return Result::failure(version.error());
     const auto* section = saved.find(SectionId::session);
-    if (!section || !section->required || section->version != galaxy_section_version)
+    if (!section || !section->required)
         return fail<std::optional<std::uint64_t>>("missing or unsupported session setup");
     detail::Reader reader(section->bytes);
     static_cast<void>(detail::read_session_prefix(reader));

@@ -2,6 +2,7 @@
 #include "galactic_ai_economic_replay.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -44,6 +45,20 @@ bool stale_identities(const sim::galactic::GalacticSession& session, const Inten
     return (record.next_id != record.first_id && record.first_id < (identity_floor ? identity_floor : session.next_entity_id()))
         || (record.next_invasion != record.first_invasion
             && record.first_invasion < (invasion_floor ? invasion_floor : session.next_native_invasion_id()));
+}
+
+// The journal row a creation intent left behind it in its player's stream: the next one for a production, after the batch's
+// other intents for a script batch's magic force. Matched by content, so a row always belongs to its own creation.
+std::optional<std::pair<sim::galactic::NativeEffectKind, std::vector<std::uint8_t>>> creation_row(const IntentRecord& record) {
+    using Kind = sim::galactic::NativeEffectKind;
+    if (const auto* made = std::get_if<Shadow::ProductionRequest>(&record.request); made && made->request.mark_cost)
+        return std::pair{Kind::production, economic_replay::production(made->request, made->receipt)};
+    if (const auto* made = std::get_if<Shadow::ForceRequest>(&record.request); made && made->force) {
+        ActionRequest request; request.kind = ActionKind::magic;
+        request.player = made->force->request.player; request.target = made->force->request.planet; request.type = made->force->request.type;
+        return std::pair{Kind::magic, economic_replay::magic(request, made->actors)};
+    }
+    return std::nullopt;
 }
 
 core::Result<void> settle(IntentCommitReport& report, const IntentHooks& hooks, IntentOutcome outcome) {
@@ -176,7 +191,11 @@ core::Result<IntentCommitReport> commit_ordered_intents(sim::galactic::GalacticS
     IntentCommitReport report;
     report.outcomes.reserve(intents.size());
     Gate gate;
-    for (const auto& step : plan) {
+    // A creation owns its journal row: written with the creation when it is admitted, dropped when it is not.
+    enum class Row : std::uint8_t { free, refused, written };
+    std::vector<Row> rows(plan.size(), Row::free);
+    for (std::size_t at = 0; at < plan.size(); ++at) {
+        const auto& step = plan[at];
         const auto& intent = *step.intent;
         if (step.first_of_player) gate = {};
         IntentOutcome outcome;
@@ -185,8 +204,23 @@ core::Result<IntentCommitReport> commit_ordered_intents(sim::galactic::GalacticS
         const auto& record = intent.record;
         const auto failed = [](const auto& error) { return Report::failure(error); };
         const auto done = [&](IntentOutcome&& result) -> core::Result<void> {
+            if (result.fate == IntentFate::refused)
+                if (auto told = session.report_refused_native_intent(record); !told) return told;
             return settle(report, intent.hooks, std::move(result));
         };
+        sim::galactic::GalacticSession::NativeCreationJournal journal;
+        if (const auto wanted = creation_row(record))
+            for (std::size_t next = at + 1; next < plan.size() && plan[next].intent->player == intent.player; ++next) {
+                const auto* row = std::get_if<Shadow::JournalRequest>(&plan[next].intent->record.request);
+                if (!row || rows[next] != Row::free || row->kind != wanted->first || row->payload != wanted->second) continue;
+                rows[next] = Row::refused;
+                journal = [&session, &rows, next, row]() -> core::Result<void> {
+                    if (auto recorded = session.append_native_effect(row->kind, row->payload, row->phase); !recorded) return recorded;
+                    rows[next] = Row::written;
+                    return core::Result<void>::success();
+                };
+                break;
+            }
         if (slice_step_stale(session, record, options)) {
             outcome.fate = IntentFate::refused; outcome.stale_identity = true;
             gate = {true, false, true, false};
@@ -249,7 +283,7 @@ core::Result<IntentCommitReport> commit_ordered_intents(sim::galactic::GalacticS
         case IntentKind::force: {
             if (!intent.hooks.force_builder)
                 return invalid<IntentCommitReport>("a force intent needs the player's placement builder to be readmitted");
-            auto made = session.readmit_native_force(record, intent.hooks.force_builder, executor);
+            auto made = session.readmit_native_force(record, intent.hooks.force_builder, executor, journal);
             if (!made) return failed(made.error());
             outcome.fate = made.value().admitted ? IntentFate::admitted : IntentFate::refused;
             outcome.actors = std::move(made.value().actors);
@@ -257,7 +291,7 @@ core::Result<IntentCommitReport> commit_ordered_intents(sim::galactic::GalacticS
             break;
         }
         case IntentKind::production: {
-            auto made = session.readmit_native_production(record, executor, intent.hooks.production_preflight);
+            auto made = session.readmit_native_production(record, executor, intent.hooks.production_preflight, journal);
             if (!made) return failed(made.error());
             const bool allowed = made.value().admission == sim::galactic::ProductionAdmission::allowed;
             outcome.fate = allowed ? IntentFate::admitted : IntentFate::refused;
@@ -281,7 +315,9 @@ core::Result<IntentCommitReport> commit_ordered_intents(sim::galactic::GalacticS
             const bool covered = gate.present && (gate.world_journaled
                 || (gate.cash && row.kind == sim::galactic::NativeEffectKind::cash));
             const bool refused = gate.present && !gate.admitted;
-            if (covered || refused) {
+            if (rows[at] == Row::written) {
+                outcome.fate = IntentFate::journaled;
+            } else if (rows[at] == Row::refused || covered || refused) {
                 outcome.fate = IntentFate::dropped;
             } else {
                 if (auto recorded = session.append_native_effect(row.kind, row.payload, row.phase); !recorded)

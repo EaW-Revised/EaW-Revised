@@ -89,6 +89,7 @@ struct Constants final {
     float fov_max{};
     float fov_default{};
     float fov_per_mouse_unit{};
+    float fov_smooth_time{};
 
     float near_clip{};
     float far_clip{};
@@ -234,6 +235,11 @@ inline constexpr float pan_distance_unit = 0.01F;
 [[nodiscard]] core::Result<float> apply_zoom_step(
     const Constants& constants, float zoom, float detents);
 
+// CAMIN-FOV-1: a wheel detent also turns the field of view by Fov_Per_Mouse_Unit, whatever the distance does, clamped to
+// Fov_Min..Fov_Max. Positive detents zoom out (a wider angle).
+[[nodiscard]] core::Result<float> apply_fov_step(
+    const Constants& constants, float fov_degrees, float detents);
+
 // Ground-plane displacement for one pan input over `delta_seconds`.
 [[nodiscard]] core::Result<PanDisplacement> apply_pan(
     const Constants& constants, const State& state, const PanInput& input,
@@ -312,6 +318,13 @@ struct EdgeScrollSpeed final {
 // snaps. Deterministic and frame-rate independent for a fixed delta.
 [[nodiscard]] core::Result<float> smooth_toward(
     float current, float target, float smooth_time, float delta_seconds);
+
+// CAMIN-NEG-1: the view direction comes from pitch and yaw alone, never from which side of the pivot the eye stands on.
+// The point a frame with `eye` looks at: `pivot` itself while the eye stands at least one unit behind it along the view,
+// else (a signed distance a mod authors, zero included) a point ahead of the eye in the same direction.
+[[nodiscard]] core::Result<std::array<float, 3>> view_target(
+    std::span<const float, 3> pivot, std::span<const float, 3> eye, float distance,
+    float pitch_degrees, float yaw_degrees);
 
 // Eye position for a target point, distance, pitch and yaw. Y is up, matching
 // the viewer's FixedCamera basis. Pitch is measured down from the horizon, so

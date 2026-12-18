@@ -3,6 +3,8 @@
 #include "records_io.hpp"
 #include "../mods_service/src/json_value.hpp"
 #include "eawr/data/record_index.hpp"
+#include "game_data.hpp"
+#include "eawr/mods/game_layout.hpp"
 #include "eawr/mods/profile.hpp"
 #include "eawr/core/sha256.hpp"
 #include <algorithm>
@@ -84,6 +86,73 @@ struct Filtered {
 using RecordKey = std::pair<std::string, std::string>;
 // Largest records.get answer the helper builds; the service adds an id/result envelope within the same 1 MiB line.
 inline constexpr std::size_t get_budget = records_line_limit - 16 * 1024;
+std::vector<vfs::LayerRoot> game_roots(const fs::path& game) {
+    const auto folders = mods::game_folders(game);
+    return {{"expansion", folders.expansion / "Data"}, {"base", folders.base / "Data"}};
+}
+std::vector<vfs::LayerRoot> profile_roots(const mods::Profile& profile, const fs::path& game) {
+    std::vector<vfs::LayerRoot> roots;
+    for (const auto& layer : profile.layers) roots.emplace_back(layer.key, vfs::mod_data_root(mods::steam::path_from_utf8(layer.root)));
+    for (auto& root : game_roots(game)) roots.push_back(std::move(root));
+    return roots;
+}
+vfs::Vfs mount(const std::vector<vfs::LayerRoot>& input) {
+    auto chain = vfs::resolve_manifest_chain(input);
+    if (!chain) throw std::runtime_error(chain.error().message);
+    std::vector<vfs::MountSpec> specs;
+    for (auto& item : chain.value()) specs.push_back(std::move(item.mount));
+    auto result = vfs::Vfs::mount(specs);
+    if (!result) throw std::runtime_error(result.error().message);
+    return std::move(result.value());
+}
+// gamedata.report: the maps this profile plays in the version every edition has, though the installation holds a newer
+// one in its patch. Only maps: what else the patch changes follows from the game data rules.
+std::string game_data_report(const mods::Profile& profile, const fs::path& game, const J& params, const std::string& key) {
+    std::size_t limit = 100;
+    if (const auto* asked = params.member("limit"); asked && asked->kind == J::Kind::number) limit = static_cast<std::size_t>(asked->number);
+    std::map<std::string, std::string> older; // path -> "skirmish_maps" or "planet_maps"
+    std::size_t archives = 0;
+    if (profile.launch.game_data == mods::game_data::shared) {
+        const auto files = mount(profile_roots(profile, game));
+        std::vector<std::byte> block(1024 * 1024);
+        for (const auto& [layer, data] : game_roots(game)) {
+            for (const auto& [name, archive] : vfs::find_meg_files(data)) {
+                if (lower(name) != "patch2.meg") continue;
+                const auto entries = vfs::list_meg_entries(archive, layer + ":Data/" + name);
+                if (!entries) throw std::runtime_error(entries.error().message);
+                ++archives;
+                for (const auto& entry : entries.value()) {
+                    if (!entry.canonical_path.starts_with("data/art/maps/") || !entry.canonical_path.ends_with(".ted")) continue;
+                    const auto copies = files.candidates(entry.canonical_path);
+                    if (!copies || copies.value().empty()) continue;
+                    // A mod's map is the mod's own; the base game's patch never reaches a map of the expansion.
+                    const auto& used = copies.value().front().layer_id;
+                    if (used != "base" && !(used == "expansion" && layer == "expansion")) continue;
+                    const auto bytes = files.open(entry.canonical_path);
+                    if (!bytes) throw std::runtime_error(bytes.error().message);
+                    std::size_t at = 0;
+                    bool same = bytes.value().size() == entry.size;
+                    if (same && !vfs::read_file_range(archive, entry.offset, entry.size, block, [&](std::span<const std::byte> part) {
+                            same = same && std::equal(part.begin(), part.end(), bytes.value().begin() + static_cast<std::ptrdiff_t>(at));
+                            at += part.size();
+                        })) throw std::runtime_error("cannot read " + name);
+                    if (!same) older.emplace(entry.canonical_path,
+                        entry.canonical_path.find("_mp_") != std::string::npos ? "skirmish_maps" : "planet_maps");
+                }
+            }
+        }
+    }
+    std::map<std::string, std::size_t> counts{{"planet_maps", 0}, {"skirmish_maps", 0}};
+    std::string rows;
+    std::size_t listed = 0;
+    for (const auto& [path, kind] : older) {
+        ++counts[kind];
+        if (listed++ < limit) rows += (rows.empty() ? "" : ",") + ("{\"path\":" + json_quote(path) + ",\"kind\":" + json_quote(kind) + '}');
+    }
+    return std::string("{\"known\":") + (archives == 2 ? "true" : "false") + ",\"older\":{\"planet_maps\":" + std::to_string(counts["planet_maps"])
+        + ",\"skirmish_maps\":" + std::to_string(counts["skirmish_maps"]) + "},\"total\":" + std::to_string(older.size())
+        + ",\"rows\":[" + rows + "],\"chain_fingerprint\":" + json_quote(key) + '}';
+}
 class Records {
     data::RecordIndex index_;
     std::map<RecordKey, CachedRecord> records_;
@@ -99,22 +168,11 @@ public:
             records_emit("{\"stage\":" + json_quote(stage) + ",\"done\":" + std::to_string(done) + ",\"total\":" + std::to_string(total) + '}');
         };
         progress("mount", 0, 5);
-        std::vector<vfs::LayerRoot> vanilla_roots{{"expansion", game / "corruption/Data"}, {"base", game / "GameData/Data"}};
-        auto roots = vanilla_roots;
+        const auto vanilla_roots = game_roots(game);
+        auto roots = profile_roots(profile, game);
         std::vector<data::RecordLayer> layers;
-        for (auto it = profile.layers.rbegin(); it != profile.layers.rend(); ++it)
-            roots.insert(roots.begin(), {it->key, vfs::mod_data_root(mods::steam::path_from_utf8(it->root))});
         for (const auto& layer : profile.layers) { layers.push_back({layer.key, "mod", layers.size()}); mod_layers_.insert(layer.key); }
         layers.push_back({"expansion", "expansion", layers.size()}); layers.push_back({"base", "base", layers.size()});
-        const auto mount = [](const std::vector<vfs::LayerRoot>& input) {
-            auto chain = vfs::resolve_manifest_chain(input);
-            if (!chain) throw std::runtime_error(chain.error().message);
-            std::vector<vfs::MountSpec> specs;
-            for (auto& item : chain.value()) specs.push_back(std::move(item.mount));
-            auto result = vfs::Vfs::mount(specs);
-            if (!result) throw std::runtime_error(result.error().message);
-            return std::move(result.value());
-        };
         auto vanilla_vfs = mount(vanilla_roots), profile_vfs = mount(roots);
         data::LoadOptions options; options.parse_unregistered_xml = false;
         progress("vanilla", 1, 5);
@@ -355,10 +413,12 @@ public:
     }
 };
 }
-int records(const std::vector<fs::path>& args) {
+int records(const std::vector<fs::path>& args, const fs::path& steam_root) {
     if (args.size() != 3) return 2;
     auto profile = mods::load_profile(args[0]);
     if (!profile.profile) return 2;
+    const auto files = use_game_data(profile.profile->launch.game_data, mods::steam::path_to_utf8(steam_root));
+    const auto key = mods::steam::path_to_utf8(args[2]);
     std::unique_ptr<Records> cache;
     RecordsReader input; std::string line;
     while (input.next(line)) {
@@ -367,7 +427,12 @@ int records(const std::vector<fs::path>& args) {
             const auto* method = request ? request->string_member("method") : nullptr;
             const auto* params = request ? request->member("params") : nullptr;
             if (!method || !params || params->kind != J::Kind::object) throw std::invalid_argument("invalid records request");
-            if (!cache) cache = std::make_unique<Records>(*profile.profile, args[1], mods::steam::path_to_utf8(args[2]));
+            if (!files) throw std::runtime_error(files.error().message);
+            if (*method == "gamedata.report") {
+                records_emit("{\"result\":" + game_data_report(*profile.profile, args[1], *params, key) + '}');
+                continue;
+            }
+            if (!cache) cache = std::make_unique<Records>(*profile.profile, args[1], key);
             auto result = *method == "records.get" ? cache->get(*params) : cache->page(*params);
             records_emit("{\"result\":" + result + '}');
         } catch (const std::invalid_argument& e) {

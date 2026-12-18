@@ -13,16 +13,12 @@ int main() {
     {
         using presentation::ui::PixelRect;
         const PixelRect left{10, 10, 20, 10}, right{50, 10, 20, 10};
-        const auto inside = spectate_button_rect(left, right, left, {0, 0, 80, 60}, 5);
-        assert(inside.x == 30 && inside.y == 25 && inside.width == 20 && inside.height == 10);
-        const auto outside = spectate_button_rect(left, right, left, {0, 0, 80, 25}, 0);
-        assert(outside.x == 30 && outside.y == 27.5 && outside.width == 20 && outside.height == 10);
-        const PixelRect fallback{50, 10, 12, 8};
-        const auto from_auto = spectate_button_rect(left, fallback, fallback, {0, 0, 80, 60}, 0);
-        assert(from_auto.width == 12 && from_auto.height == 8 && from_auto.x == 32);
-        // #10375: "Stay out" hangs under the shell's lowest drawn part, centred between the two join buttons.
+        // #10375, #10801: "Stay out" and the prompt's Retreat hang under the shell's lowest drawn part, centred between the two join buttons.
         const auto under = stay_out_button_rect(left, right, left, 40, 0);
         assert(under.x == 30 && under.y == 42.5 && under.width == 20 && under.height == 10);
+        const auto authored = stay_out_button_rect(left, PixelRect{50, 10, 12, 8}, left, 40, 5);
+        // Centre between the join buttons' centres: (20 + 56) / 2 = 38, less half the 20-wide button: 28; 5 below the layout bottom.
+        assert(authored.x == 28 && authored.y == 45 && authored.width == 20);
         // #10375: the baked button art: the backdrop cut to the button grown by its side inset (5), moved, UVs interpolated.
         using eawr::data::ui::ShellTriangle;
         const std::vector<ShellTriangle> backdrop{{{{{{0, 0}, {0, 0}}, {{100, 0}, {1, 0}}, {{100, 100}, {1, 1}}}}, "art"},
@@ -111,6 +107,12 @@ int main() {
             assert(!battle_join_enabled(started, false, BattleChoice::join_first) && !battle_join_enabled(started, false, BattleChoice::join_second));
             assert(battle_join_enabled(started, false) && battle_join_enabled(started, false, BattleChoice::stay_out));
             assert(!battle_join_enabled(started, true, BattleChoice::stay_out));
+            // #10803: only staying out is left, so the prompt closes; not while a side is open and not for a waiting seat.
+            assert(battle_join_prompt_dismissed(started, 0));
+            BattleDialogView sides = started; sides.join_sides_allowed = true;
+            assert(!battle_join_prompt_dismissed(sides, 0));
+            BattleDialogView waiting = started; waiting.join_waiting = true;
+            assert(!battle_join_prompt_dismissed(waiting, 0));
             started.join_allowed = false; assert(!battle_join_enabled(started, false));
         }
         assert(battle_prompt_notice_key(join) == "TEXT_EAWR_BATTLE_JOIN_TIME_UP");

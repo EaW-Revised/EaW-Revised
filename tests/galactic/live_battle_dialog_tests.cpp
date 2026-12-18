@@ -1218,6 +1218,18 @@ void join_prompt_times_out() {
             "join timeout: the third button keeps working until the battle starts");
         expect(view::battle_prompt_notice_key(late) == "TEXT_EAWR_BATTLE_JOIN_TIME_UP", "join timeout: the prompt says time is up");
     }
+    // #10803: a retained result of an earlier battle must not freeze the join view: it is projected every time.
+    {
+        eawr::platform::LiveGameFrame later = frame;
+        auto outcome = std::make_shared<eawr::platform::LiveAutoResolveOutcome>(); outcome->result.conflict = 5;
+        later.auto_resolve_outcome = outcome;
+        view::LiveBattleSummaryPublication publication;
+        expect(!publication.reuse(later, {3}, 3, {}, 0) && !publication.reuse(later, {3}, 3, {}, 0),
+            "a seat with a join to choose never reuses an earlier battle's summary projection");
+        later.battle_join.reset();
+        expect(!publication.reuse(later, {3}, 3, {}, 0) && publication.reuse(later, {3}, 3, {}, 0),
+            "without a join the summary projection is retained");
+    }
     // A seat with nothing to choose (a fighter waiting) has no buttons, so nothing to close.
     frame.battle_join = join; frame.session_tick = 450;
     const auto waiting = view::live_battle_dialog_view(frame, {1}, 1, {}, names);

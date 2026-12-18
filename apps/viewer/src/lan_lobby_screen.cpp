@@ -1,4 +1,5 @@
 #include "revised_layer.hpp"
+#include "eawr/mods/game_layout.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/platform/setup_map_facts.hpp"
 #include "viewer_load_notes.hpp"
@@ -49,8 +50,9 @@ bool EawrLanLobby::build(Options options, const skirmish::SetupMapCache* shared_
             failure_ = "the LAN screens need the game root or the content a menu loaded";
             return false;
         }
-        const std::filesystem::path base = options_.game_root / "GameData" / "Data";
-        const std::filesystem::path expansion = options_.game_root / "corruption" / "Data";
+        const auto folders = mods::game_folders(options_.game_root);
+        const std::filesystem::path base = folders.base / "Data";
+        const std::filesystem::path expansion = folders.expansion / "Data";
         if (!std::filesystem::is_directory(base) || !std::filesystem::is_directory(expansion)) {
             failure_ = "the LAN screens need an installation with GameData/Data and corruption/Data";
             return false;

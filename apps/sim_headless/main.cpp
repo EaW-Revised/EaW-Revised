@@ -1,4 +1,5 @@
 #include "eawr/core/degradation_ledger.hpp"
+#include "eawr/core/diagnostic.hpp"
 #include "eawr/mods/discovery.hpp"
 #include "eawr/mods/profile.hpp"
 #include "eawr/platform/degradation_summary.hpp"
@@ -97,9 +98,24 @@ int main(const int raw_argc, const char* const raw_argv[]) {
     if (expanded.error) return report_argument_error(expanded.error->code + ": " + expanded.error->message);
     // --degradation-out <file> is taken out here, so every mode (replay, skirmish, galactic, scenario) accepts it and
     // writes the summary from this one funnel on success and on failure. The mode parsers never see it.
+    // --steam-patches <Steam game root> and --shared-files likewise (docs/vfs.md SPA-01, SHF-01): they have to be set before
+    // any mode mounts.
     std::vector<std::string> arguments;
     std::filesystem::path degradation_out;
     for (std::size_t i = 0; i < expanded.arguments.size(); ++i) {
+        if (expanded.arguments[i] == "--shared-files") {
+            const auto set = eawr::vfs::use_shared_files(true);
+            if (!set) return report_argument_error("--shared-files: " + eawr::core::format_diagnostic(set.error()));
+            continue;
+        }
+        if (expanded.arguments[i] == "--steam-patches") {
+            if (i + 1 >= expanded.arguments.size() || expanded.arguments[i + 1].empty())
+                return report_argument_error("--steam-patches takes the folder of a Steam installation");
+            const std::filesystem::path steam(expanded.arguments[++i]);
+            const auto set = eawr::vfs::use_steam_patches(steam / "corruption" / "Data", steam / "GameData" / "Data");
+            if (!set) return report_argument_error("--steam-patches: " + eawr::core::format_diagnostic(set.error()));
+            continue;
+        }
         if (expanded.arguments[i] != "--degradation-out") { arguments.push_back(expanded.arguments[i]); continue; }
         if (i + 1 >= expanded.arguments.size() || expanded.arguments[i + 1].empty() || !degradation_out.empty())
             return report_argument_error("--degradation-out takes one file path and may be given once");

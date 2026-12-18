@@ -1125,6 +1125,50 @@ void singleplayer_mod_block() {
     expect(block.text("../outside", saved) == "Mods: unavailable", "invalid names never reach the metadata worker");
 }
 
+// #10814: each refusal the load dialog can show names its own reason.
+void load_refusal_reasons() {
+    namespace mods = eawr::mods;
+    const auto root = fs::temp_directory_path() / "eawr-load-refusal-tests";
+    fs::create_directories(root);
+    mods::DescriptionEntry a{mods::DescriptionKeyKind::workshop, "workshop:1", "Alpha", "1", std::array<std::uint8_t, 32>{}};
+    auto b = a; b.key = "workshop:2"; b.name = "Beta";
+    const mods::ModDescription saved{true, {a, b}}, lacking{true, {a}};
+    cp::Checkpoint checkpoint;
+    checkpoint.header.flags = cp::flag_galaxy;
+    checkpoint.sections.push_back({static_cast<std::uint16_t>(cp::SectionId::session), 1, true, {0}});
+    checkpoint.sections.push_back({static_cast<std::uint16_t>(cp::SectionId::mod_list), 1, true, *mods::encode_description(saved)});
+    write_file(root / "Old.eawrsave", cp::write_checkpoint(checkpoint).value());
+    const auto old = eawr::viewer::saved_game_mod_prompt({root, "Old"}, lacking);
+    expect(!old && old.error().message.find("save version too old") == 0
+            && old.error().message.find("version 1 ") != std::string::npos,
+        "an old save is refused by its version before any mod confirmation");
+    checkpoint.sections.front().version = 60000;
+    write_file(root / "Old.eawrsave", cp::write_checkpoint(checkpoint).value());
+    const auto newer = eawr::viewer::saved_game_mod_prompt({root, "Old"}, saved);
+    expect(!newer && newer.error().message.find("save version too new") == 0, "a newer save is refused as too new");
+
+    auto bytes = cp::write_checkpoint(checkpoint).value();
+    bytes.back() ^= 1;
+    write_file(root / "Broken.eawrsave", bytes);
+    const auto broken = eawr::viewer::saved_game_mod_prompt({root, "Broken"}, saved);
+    expect(!broken && broken.error().message.find("The save file is damaged or is not a save.") == 0, "a corrupt file says so");
+    expect(eawr::viewer::saved_game_restore_refusal(broken.error()).find("damaged") != std::string::npos,
+        "a corrupt file says so at restore too");
+
+    cp::Checkpoint current;
+    current.sections.push_back({static_cast<std::uint16_t>(cp::SectionId::mod_list), 1, true, *mods::encode_description(saved)});
+    write_file(root / "Mods.eawrsave", cp::write_checkpoint(current).value());
+    eawr::core::Diagnostic data; data.code = "EAWR-CKP-0103"; data.message = "saved by another build: the content identity differs";
+    expect(eawr::viewer::saved_game_restore_refusal(data).find("game data") != std::string::npos, "differing data is named");
+    const auto lines = eawr::viewer::saved_game_refusal_mods(data, {root, "Mods"}, lacking);
+    expect(lines.find("Missing mod: Beta") != std::string::npos, "a missing mod is named with the data refusal: " + lines);
+    expect(eawr::viewer::saved_game_refusal_mods(data, {root, "Mods"}, saved).empty(), "matching mods add no line");
+    data.message = "saved campaign identity differs";
+    expect(eawr::viewer::saved_game_refusal_mods(data, {root, "Mods"}, lacking).empty(), "other refusals add no mod line");
+    for (const auto* name : {"Old", "Broken", "Mods"}) fs::remove(root / (std::string(name) + ".eawrsave"));
+    fs::remove(root);
+}
+
 void saved_mod_load_review() {
     namespace mods = eawr::mods;
     const auto root = fs::temp_directory_path() / "eawr-mod-review-tests";
@@ -1794,6 +1838,7 @@ int main(int argc, char** argv) {
     lobby_mod_display_names();
     singleplayer_mod_block();
     saved_mod_load_review();
+    load_refusal_reasons();
     concurrent_repository_access();
     if (eawr::test::ui::failures() != 0) {
         std::cerr << eawr::test::ui::failures() << " saved game contract(s) failed\n";

@@ -69,6 +69,20 @@ foreach(_eawr_mode IN ITEMS metering_width patterns foc_patterns memory memory_p
 endforeach()
 set_tests_properties(lua_limits_foc_patterns PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:")
 
+# Compiled scripts (docs/lua-sandbox.md). stock compares them with their source in the installed game and skips without it.
+add_executable(compiled_scripts_tests compiled_scripts_tests.cpp "${PROJECT_SOURCE_DIR}/tests/script/numeric/p0_oracle.cpp")
+target_include_directories(compiled_scripts_tests PRIVATE "${PROJECT_SOURCE_DIR}/tests/script/numeric")
+target_compile_definitions(compiled_scripts_tests PRIVATE EAWR_SCRIPT_FIXTURES="${PROJECT_SOURCE_DIR}/tests/script/fixtures")
+target_link_libraries(
+    compiled_scripts_tests
+    PRIVATE eawr::script_authoritative eawr::script_text eawr::script_numeric eawr::lua_502_sf eawr::units eawr::sim eawr::vfs
+            eawr::core eawr::lua_502
+)
+target_compile_features(compiled_scripts_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(compiled_scripts_tests)
+add_test(NAME compiled_scripts_contracts COMMAND compiled_scripts_tests contracts)
+eawr_add_game_data_test(NAME compiled_scripts_stock COMMAND compiled_scripts_tests stock)
+
 # The engine side of the scheduler (#79): handle methods, engine calls and pumps.
 add_executable(lua_engine_tests lua_engine_tests.cpp)
 target_link_libraries(

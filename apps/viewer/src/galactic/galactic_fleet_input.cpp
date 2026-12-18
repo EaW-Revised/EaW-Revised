@@ -305,7 +305,8 @@ void GalacticMode::State::hide_fleet_reach_slots() {
 void GalacticMode::State::refresh_fleet_reach() {
     galactic_view::ObjectId origin{};
     bool combat_skip = false;
-    if (published_snapshot && galaxy && fleet_drag_held()) {
+    // GHUD-S103: a held unit cell reaches no other planet, so it lights no slots there.
+    if (published_snapshot && galaxy && fleet_drag_held() && dragged_members.empty()) {
         if (dragged_fleet) {
             if (const auto* source = local_fleet(*this, dragged_fleet); source && !source->motion.transit) {
                 origin = source->orbit;
@@ -641,6 +642,9 @@ bool GalacticMode::State::fleet_drop(std::uint64_t id, Vector2 point, bool submi
         }
     }
     if (dragged_pathfinder) return false;
+    // GHUD-S103: a held unit cell has no receiver outside the focused planet's panels and ground control. Only
+    // a whole fleet (its galaxy stack or card) travels, merges by stack icon or takes a planet's action slot.
+    const bool unit_cell = !dragged_members.empty();
     for (const auto& [planet, slot] : destruction_hud.raid_slots)
         if (slot.button && slot.button->is_visible_in_tree() && slot.button->get_global_rect().has_point(point))
             return drop_raid(id, planet, submit);
@@ -779,6 +783,7 @@ bool GalacticMode::State::fleet_drop(std::uint64_t id, Vector2 point, bool submi
         for (std::size_t index = 0; index < radar_controls.size(); ++index) {
             const auto* radar = radar_controls[index];
             if (!radar || !radar->is_visible_in_tree() || !radar->get_global_rect().has_point(point)) continue;
+            if (unit_cell) return false; // GHUD-S103
             for (const auto& [planet, blip] : radar_blips[index])
                 if (blip->is_visible_in_tree() && blip->get_global_rect().has_point(point)) { destination = planet; break; }
             if (!destination) return false; // Radar empty space is never a planet command.
@@ -791,6 +796,7 @@ bool GalacticMode::State::fleet_drop(std::uint64_t id, Vector2 point, bool submi
             for (std::size_t icon = 0; icon < fleet_empty_slots.size(); ++icon) {
                 if (!fleet_empty_shown[icon] || !fleet_empty_slots[icon]->is_visible_in_tree()
                     || !fleet_empty_slots[icon]->get_global_rect().has_point(point)) continue;
+                if (unit_cell) return false; // GHUD-S103
                 const auto slot = stack_icon_slot(fleet_drag_planet, static_cast<std::uint8_t>(icon));
                 if (fleet_drag_planet != source->orbit) { destination = fleet_drag_planet; destination_slot = slot; break; }
                 if (!slot || source->orbit_slot == *slot) return false;
@@ -815,6 +821,7 @@ bool GalacticMode::State::fleet_drop(std::uint64_t id, Vector2 point, bool submi
                     intent = galactic_view::DropIntent{galactic_view::DropKind::land, id, 0, key.first, {}, {}, {}, {}};
                     break;
                 }
+                if (unit_cell) return false; // GHUD-S103
                 if (badge.owner != galaxy->local.player) {
                     // GHUD-S77: a foreign stack is its planet, never a merge
                     // target or a request for the foreign fleet's orbit slot.
@@ -838,6 +845,7 @@ bool GalacticMode::State::fleet_drop(std::uint64_t id, Vector2 point, bool submi
                 break;
             }
             if (!intent && !destination) {
+                if (unit_cell) return false; // GHUD-S103
                 const auto* picked = picked_planet(point.x, point.y);
                 if (!picked) return false;
                 destination = picked->id;

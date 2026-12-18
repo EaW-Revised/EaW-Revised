@@ -232,6 +232,9 @@ struct AiType {
     bool upgrade_object{}; // SSU-03: factory capability, not a production-menu test
     std::optional<sim::math::Fixed> tactical_campaign_cost{}; // SSU-04: positive campaign override
     std::optional<std::int32_t> build_cost{}; // RGC-125: Build_Cost_Credits for Lua; the AI prices with tactical_cost
+    // WST-127: the authored Affiliation factions, upper case, for Type.Is_Affiliated_With; none when the producer of the
+    // row did not read them (the call then fails instead of answering false).
+    std::optional<std::vector<std::string>> affiliations{};
     // HA-03: the type's unit (its first company unit, else its first squadron unit, else the type) is a named or
     // generic hero, or a special weapon in space, and names an object script: a hero candidate of a plan that admits it.
     bool hero_candidate{};
@@ -648,7 +651,7 @@ struct AiSetup {
 // with deterministic referencing type names. Other required roots remain strict.
 [[nodiscard]] std::map<std::string, std::vector<std::string>> object_script_modules(const AiSetup& setup);
 [[nodiscard]] std::vector<core::Diagnostic> object_script_load_notes(
-    const AiSetup& setup, const std::map<std::string, std::string>& modules);
+    const AiSetup& setup, const ScriptModules& modules);
 
 // AI-16: the selected controller's authored space freestore; the setup default
 // remains available to hosts that deliberately run without goal XML.
@@ -662,7 +665,7 @@ struct AiSetup {
 // Wraps a fresh world (tick zero) in a scripted session that runs the AI.
 // `modules` holds at least required_modules(), keyed by logical path.
 [[nodiscard]] core::Result<authoritative::ScriptedTacticalSession> create_session(
-    sim::tactical::TacticalSession world, const AiSetup& setup, const std::map<std::string, std::string>& modules);
+    sim::tactical::TacticalSession world, const AiSetup& setup, const ScriptModules& modules);
 
 // Prepare the same AI for a campaign-owned child. The scheduler and callback share
 // one host; use the callback after creating/restoring that child's script session.
@@ -674,15 +677,15 @@ struct PreparedAiSession {
     std::string closure_sha256{};
 };
 [[nodiscard]] core::Result<PreparedAiSession> prepare_session(
-    const AiSetup& setup, const std::map<std::string, std::string>& modules);
+    const AiSetup& setup, const ScriptModules& modules);
 
 // The stock qualification cohort (AI-30 / SAE-03), and the plan library chain above the
 // freestore's (pgevents, PGTaskForce), as logical paths.
 [[nodiscard]] std::vector<std::string> selected_plans();
 // PL-02: candidates from the frozen mounted script inventory, in logical order.
-[[nodiscard]] std::vector<std::string> selected_plans(const std::map<std::string, std::string>& modules);
+[[nodiscard]] std::vector<std::string> selected_plans(const ScriptModules& modules);
 // The same discovery for a mode's plan directory (space: SpaceMode, land: LandMode).
-[[nodiscard]] std::vector<std::string> selected_plans(const std::map<std::string, std::string>& modules,
+[[nodiscard]] std::vector<std::string> selected_plans(const ScriptModules& modules,
     sim::tactical::BattleDomain domain);
 [[nodiscard]] std::vector<std::string> plan_library_modules();
 
@@ -699,10 +702,10 @@ struct PlanInspection {
 // definition load (PlanDefinitionLoad, Base_Definitions). `modules` holds at least
 // required_modules(), plan_library_modules() and the admitted plan inventory.
 [[nodiscard]] core::Result<std::vector<PlanInspection>> inspect_plans(
-    const AiSetup& setup, const std::map<std::string, std::string>& modules);
+    const AiSetup& setup, const ScriptModules& modules);
 // Qualify an explicit fixture cohort while retaining its full dependency manifest.
 [[nodiscard]] core::Result<std::vector<PlanInspection>> inspect_plans(
-    const AiSetup& setup, const std::map<std::string, std::string>& modules, const std::vector<std::string>& paths);
+    const AiSetup& setup, const ScriptModules& modules, const std::vector<std::string>& paths);
 
 // The engine APIs the selected plans call that the host does not simulate (stand-ins), one
 // line each (#449).
