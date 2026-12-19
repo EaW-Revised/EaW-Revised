@@ -29,7 +29,8 @@ using sf::lua_State;
 [[nodiscard]] constexpr bool valid_object_handle(const std::uint64_t id) noexcept {
     constexpr std::uint64_t creation_namespace = std::uint64_t{1} << 63;
     if (id == 0 || id == creation_namespace) return false;
-    return id < (std::uint64_t{1} << 37) || (id & creation_namespace) != 0;
+    // MAT-23: a map object that is no unit (the FoC host's hint and map-object namespaces, from bit 62) runs a script too.
+    return id < (std::uint64_t{1} << 37) || (id & creation_namespace) != 0 || (id >> 62) == 1;
 }
 
 struct ThreadSlot {

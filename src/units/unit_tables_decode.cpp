@@ -86,6 +86,15 @@ bool Loader::names_unit_class(const std::string& id) {
     return object && !iequals(object->effective.type_name, "Particle");
 }
 
+std::uint32_t Loader::particle_lifetime(const std::string& id) {
+    if (id.empty() || input_.catalog == nullptr) return 0;
+    Report discard; // the particle is presentation data; only its lifetime is read here
+    auto object = resolve(*input_.catalog, id, data::Category::game_object, id, "Spawn_Effect", discard);
+    if (!object) return 0;
+    const std::int64_t authored = object->integer("Particle_Lifetime_Frames", discard, false).value_or(0);
+    return static_cast<std::uint32_t>(std::clamp<std::int64_t>(authored, 0, std::numeric_limits<std::uint32_t>::max()));
+}
+
 void Loader::record_layers(const Object& object) {
         for (const auto* layer : object.layers) {
             const auto& source = layer->root.source;
@@ -664,6 +673,39 @@ void Loader::load_projectile(const std::string& id) {
             weaken.categories = enum_bits(tables_.categories, mask(object->text("Projectile_Weaken_Enemy_Targets_Category_Mask")),
                 projectile.id, "Projectile_Weaken_Enemy_Targets_Category_Mask", report_);
             weaken.status_effect = object->text("Projectile_Weaken_Enemy_Spawn_Effect");
+        }
+        // #10843, LR11-12: Projectile_Cause_Invulnerability_*; the original target is always handled, further allies need
+        // capacity, a positive radius and the category mask. The duration is authored in frames.
+        projectile.invulnerability.on_detonation =
+            flag(*object, "Projectile_Cause_Invulnerability_On_Detonation", false).value_or(false);
+        if (projectile.invulnerability.on_detonation) {
+            auto& invulnerability = projectile.invulnerability;
+            invulnerability.radius = object->fixed("Projectile_Cause_Invulnerability_Radius", report_, false).value_or(Fixed{});
+            const auto clamp_count = [](const std::int64_t value) {
+                return static_cast<std::uint32_t>(std::clamp<std::int64_t>(value, 0, 65536));
+            };
+            invulnerability.duration_frames = clamp_count(
+                object->integer("Projectile_Cause_Invulnerability_Duration_Frames", report_, false).value_or(0));
+            invulnerability.max_targets = clamp_count(
+                object->integer("Projectile_Cause_Invulnerability_Max_Targets", report_, false).value_or(0));
+            invulnerability.categories = enum_bits(tables_.categories,
+                mask(object->text("Projectile_Cause_Invulnerability_Targets_Category_Mask")),
+                projectile.id, "Projectile_Cause_Invulnerability_Targets_Category_Mask", report_);
+            invulnerability.status_effect = object->text("Projectile_Cause_Invulnerability_Spawn_Effect");
+            invulnerability.status_frames = particle_lifetime(invulnerability.status_effect);
+        }
+        // #10843, LR11-13: Projectile_Instant_Heal_*: one hull-health write; the duration tag has no reader on this path.
+        projectile.heal.on_detonation = flag(*object, "Projectile_Instant_Heal_On_Detonation", false).value_or(false);
+        if (projectile.heal.on_detonation) {
+            auto& heal = projectile.heal;
+            heal.radius = object->fixed("Projectile_Instant_Heal_Radius", report_, false).value_or(Fixed{});
+            const std::int64_t increase = object->integer("Projectile_Instant_Heal_Health_Increase", report_, false).value_or(0);
+            constexpr std::int64_t health_bound = 65536; // the representation bound of the Q24 hull, not a retail value
+            heal.health_increase = Fixed::from_raw(std::clamp(increase, -health_bound, health_bound) * Fixed::scale);
+            heal.categories = enum_bits(tables_.categories, mask(object->text("Projectile_Instant_Heal_Targets_Category_Mask")),
+                projectile.id, "Projectile_Instant_Heal_Targets_Category_Mask", report_);
+            heal.status_effect = object->text("Projectile_Instant_Heal_Spawn_Effect");
+            heal.status_frames = particle_lifetime(heal.status_effect);
         }
         // Projectile_Combat_Mod_*: the original reads the modifier at detonation (Add_Combat_Modifier_To_Enemies);
         // Projectile_Combat_Mod_Radius has no reader there, the blast area range is the radius.

@@ -4,6 +4,9 @@
 needs a Mac with Apple Silicon (M1 or newer), macOS 14 or newer, and your own copy of Empire at War: Forces of
 Corruption. Nothing from the game is included.
 
+**This build has not been tested on a real Mac.** It is not signed, it has no online multiplayer and it does not update
+itself. Intel Macs and macOS 13 or older cannot run it.
+
 ## Your copy of the game
 
 The app reads the **Windows** release of the game: Steam sells it for Windows only, so the Mac Steam app does not install
@@ -33,4 +36,4 @@ Do either only for a copy you downloaded from the project's own pages.
 
 An app with Revised Launcher opens that first. Settings, saves and logs are in
 `~/Library/Application Support/Godot/app_userdata/EAWR Viewer`; `launcher/launcher.log` there says what the launcher did.
-The app does not update itself: replace it with the new download and allow that copy the same way.
+The app has no in-app updater: to update, replace it with the new download and allow that copy the same way.

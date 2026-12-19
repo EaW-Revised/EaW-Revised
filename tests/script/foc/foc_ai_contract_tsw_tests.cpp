@@ -178,6 +178,27 @@ void find_first_object_cases() {
         [](const foc::detail::ViewUnit& row) { return row.id == first_tsw; }), units.end());
     report = fixture.call(1, "First", {text("Death_Star")});
     expect(report && is_nil(fixture.global(1, "found")), "#1713: no live object answers nil");
+
+    // #10843: a delivery's status particle is an object the lookup finds, at its recipient; the newest delivery first.
+    // A timed recipient and a delivery on a unit that is gone make none.
+    constexpr tactical::TypeId projectile_type = 9;
+    fixture.unit(ship).position.x = eawr::sim::math::Fixed::from_raw(eawr::sim::math::Fixed::scale);
+    std::vector<tactical::AbilitySpawnState> deliveries(2);
+    for (std::size_t i = 0; i < deliveries.size(); ++i) {
+        deliveries[i].id = i + 1;
+        deliveries[i].type = projectile_type;
+        deliveries[i].detonated = true;
+        deliveries[i].recipients = {{ship, 40}, {ship, tactical::status_particle_entry | 40U}};
+    }
+    deliveries[1].recipients.push_back({first_tsw, tactical::status_particle_entry | 40U});
+    foc::detail::add_status_rows(*fixture.world.view, deliveries, {{projectile_type, catalog_only_type}});
+    const auto& rows = fixture.world.view->hint_rows;
+    expect(rows && rows->size() == 2, "#10843: one row per status particle entry with a live recipient");
+    report = fixture.call(1, "First", {text("CATALOG_ONLY")});
+    expect(rows && !rows->empty() && is_object(fixture.global(1, "found"), rows->back().id)
+            && foc::is_hint_object(rows->back().id) && rows->back().position == fixture.unit(ship).position
+            && rows->front().id < rows->back().id,
+        "#10843: Find_First_Object answers the newest delivery's particle, placed on its recipient");
 }
 
 void readiness_cases() {

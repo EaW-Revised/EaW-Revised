@@ -71,6 +71,9 @@ struct MapPlacement final {
     // map stores on the placement (empty when it stores none). Both feed the script hosts only: no unit is created.
     bool hint_behavior{};
     std::string hint{};
+    // MAT-23: the type's effective Lua_Script (variant chain resolved), blank when none. The demo attract runs it
+    // for a marker that is no unit.
+    std::string lua_script{};
 };
 
 struct LobbyColour final {

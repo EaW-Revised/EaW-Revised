@@ -1035,6 +1035,28 @@ core::Result<void> TacticalSession::Impl::service_weaken(std::vector<LiveUnit>& 
         }
     });
     if (!serviced) return serviced;
+    // #10843, LR11-12: a timed invulnerability ends when its countdown is spent; the script flag it set goes with it. Serial: the
+    // recipients are units any partition could share.
+    for (auto& spawn : ability_spawns) {
+        if (!spawn.detonated) continue;
+        // A status particle object ends with its lifetime, or with the unit it is attached to.
+        std::erase_if(spawn.recipients, [&](const auto& recipient) {
+            if ((recipient.expires & status_particle_entry) == 0) return false;
+            const auto found = std::lower_bound(units.begin(), units.end(), recipient.target,
+                [](const LiveUnit& unit, const EntityId id) { return unit.state.entity_id < id; });
+            return tick >= (recipient.expires & ~status_particle_entry) || found == units.end()
+                || found->state.entity_id != recipient.target;
+        });
+        const auto* profile = spawn_profile(spawn.type);
+        if (!profile || !profile->invulnerability.on_detonation) continue;
+        std::erase_if(spawn.recipients, [&](const auto& recipient) {
+            if (recipient.expires == 0 || tick < recipient.expires) return false;
+            const auto found = std::lower_bound(units.begin(), units.end(), recipient.target,
+                [](const LiveUnit& unit, const EntityId id) { return unit.state.entity_id < id; });
+            if (found != units.end() && found->state.entity_id == recipient.target) found->script_invulnerable = false;
+            return true;
+        });
+    }
     std::erase_if(ability_spawns, [](const auto& spawn) { return spawn.detonated && spawn.recipients.empty(); });
     std::vector<ConcentrateEffect> next;
     for (const auto& effect : concentrate_effects) if (effect.kind != AbilityKind::weaken_enemy) next.push_back(effect);

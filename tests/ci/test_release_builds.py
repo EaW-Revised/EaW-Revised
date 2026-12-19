@@ -96,6 +96,22 @@ class ReleaseBuildsTest(unittest.TestCase):
         _, problems = builds.check(self.release(binary(ONE, "1.2.3-preview.2"), binary(ONE, "1.2.3")))
         self.assertTrue(any("cannot join each other" in problem for problem in problems))
 
+    def test_the_mac_app_is_its_own_build(self):
+        """The public job builds it from the public tag, another commit than the pool's (no online play on a Mac)."""
+        folder = self.release(binary(ONE), binary(ONE))
+        app = folder / "eaw-revised-v1.2.3-macos-arm64.zip"
+        service = "top/EAWR.app/Contents/Resources/eawr_mods_service"
+        dylib = "top/EAWR.app/Contents/Resources/project/bin/libeawr_viewer.macos.template_release.arm64.dylib"
+        for name, members, code in (("another commit", {service: binary(OTHER), dylib: binary(OTHER)}, 0),
+                                    ("two builds inside", {service: binary(OTHER), dylib: binary(ONE)}, 1),
+                                    ("no identity", {service: b"none", dylib: binary(OTHER)}, 1),
+                                    ("changed tree", {service: binary(OTHER, extra="+dirty")}, 1)):
+            with self.subTest(name):
+                with zipfile.ZipFile(app, "w") as archive:
+                    for member, data in members.items():
+                        archive.writestr(member, data)
+                self.assertEqual(bool(builds.check(folder)[1]), bool(code), builds.check(folder)[1])
+
     def test_a_manifest_of_another_commit_fails(self):
         _, problems = builds.check(self.release(binary(ONE), binary(ONE), OTHER))
         self.assertEqual(len(problems), 1)

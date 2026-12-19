@@ -169,6 +169,36 @@ ResolvedFont resolve_font(const FontRequest& request, const std::string_view lan
     return resolved;
 }
 
+std::vector<std::uint8_t> device_widths(const std::span<const std::byte> font_file, const std::int32_t pixels) {
+    const auto read = [&](const std::size_t at, const std::size_t count) {
+        std::uint32_t value = 0;
+        for (std::size_t index = 0; index < count; ++index)
+            value = (value << 8U) | std::to_integer<std::uint32_t>(font_file[at + index]);
+        return value;
+    };
+    if (pixels <= 0 || pixels > 255 || font_file.size() < 12U) return {};
+    const std::size_t tables = read(4U, 2U);
+    if (font_file.size() < 12U + tables * 16U) return {};
+    for (std::size_t table = 0; table < tables; ++table) {
+        const std::size_t record = 12U + table * 16U;
+        if (read(record, 4U) != 0x68646D78U) continue; // 'hdmx'
+        const std::size_t offset = read(record + 8U, 4U), length = read(record + 12U, 4U);
+        if (offset > font_file.size() || length > font_file.size() - offset || length < 8U) return {};
+        const std::size_t records = read(offset + 2U, 2U), size = read(offset + 4U, 4U);
+        if (size < 3U || records > (length - 8U) / size) return {};
+        for (std::size_t index = 0; index < records; ++index) {
+            const std::size_t row = offset + 8U + index * size;
+            if (read(row, 1U) != static_cast<std::uint32_t>(pixels)) continue;
+            std::vector<std::uint8_t> widths(size - 2U); // one per glyph, then padding to four bytes
+            for (std::size_t glyph = 0; glyph < widths.size(); ++glyph)
+                widths[glyph] = static_cast<std::uint8_t>(read(row + 2U + glyph, 1U));
+            return widths;
+        }
+        return {};
+    }
+    return {};
+}
+
 TextCell gdi_text_cell(const FontCache& cache, const ResolvedFont& resolved, const std::int32_t glyph_height) noexcept {
     if (resolved.source != FaceSource::cache) return {};
     const CachedFace* cached = cache.find(resolved.face);

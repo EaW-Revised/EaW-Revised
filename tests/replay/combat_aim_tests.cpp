@@ -622,7 +622,8 @@ void test_hardpoint_turret() {
         expect(static_cast<bool>(bound), "HPT-C06: space turret binds to its weapon part");
         if (bound) {
             const auto published = [&](const bool available) {
-                const auto& views = bound.value().snapshot()->instances().front().hardpoint_turrets;
+                const auto snapshot = bound.value().snapshot();
+                const auto& views = snapshot->instances().front().hardpoint_turrets;
                 return views.size() == 1 && views.front().available == available;
             };
             expect(published(true) && bound.value().submit({{0, 1, 0}, {1}, tactical::DamagePayload{units(100), 0}})

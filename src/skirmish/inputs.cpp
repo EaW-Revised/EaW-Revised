@@ -309,6 +309,7 @@ constexpr std::string_view colour_prefix = "MP_Color_";
     const auto& object = effective.value();
     placement.element = object.type_name;
     placement.marker = scene::space_object_tags(object).marker;
+    placement.lua_script = text_of(object, "Lua_Script");
     for (const auto tag : {"Behavior", "SpaceBehavior"}) for (const auto& behavior : detail::tokens(text_of(object, tag))) {
         if (land_map && detail::iequals(tag, "Behavior") && detail::iequals(behavior, "REINFORCEMENT_POINT")) placement.reinforcement_point = true;
         if (detail::iequals(behavior, "DUMMY_SPECIAL_WEAPON_SOURCE")) placement.special_weapon_source = true;

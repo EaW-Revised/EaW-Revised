@@ -88,6 +88,8 @@ struct EmitterRenderPlan final {
     // Galaxy backdrop kites only (SystemDefinition::base_level_sampling): the sprite samples the base texture level. Tactical
     // kites leave it false and keep the mip chain.
     bool base_level_sampling{};
+    // The sprite's texture coordinates wrap (the SUPER_LASER's segmented line, WSPL-15); every other plan clamps.
+    bool repeat_sampling{};
     bool legacy_kite_motion{};
     bool legacy_slot_order{};
     bool inherit_emitter_motion{};

@@ -103,6 +103,9 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         script::foc::AiHintObject object;
         object.type = type_id(placement.type);
         object.hint = placement.hint;
+        // MAT-23: the demo attract's markers run their object scripts (they spawn and drive a mod's menu battle). A
+        // placement that became a unit runs its script through the unit's type.
+        if (start.setup.attract_pool) object.lua_script = placement.lua_script;
         const auto placed = std::find_if(start.units.begin(), start.units.end(), [&](const battle::StartUnit& unit) {
             return (unit.role == battle::UnitRole::map_object || unit.role == battle::UnitRole::placed)
                 && unit.record == placement.record && unit.type == placement.type;
@@ -130,6 +133,7 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         script::foc::AiHintObject object;
         object.type = type_id(placement.type);
         object.entity = script::foc::map_object_namespace | (static_cast<sim::EntityId>(setup.map_objects.size()) + 1U);
+        if (start.setup.attract_pool) object.lua_script = placement.lua_script; // MAT-23
         object.position = *placement.position; // LZ-05: where the map stores it, its height included
         if (placement.orientation_degrees)
             if (const auto rotation = hint_yaw_rotation(placement.orientation_degrees->z)) object.rotation = *rotation;
@@ -152,6 +156,13 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
     for (const auto& unit : tables.units)
         if (static_layer(unit.movement.space_layer))
             if (const auto kinds = field_kinds(unit.footprint)) setup.space_field_kinds[type_id(unit.id)] = kinds;
+    for (const auto& unit : tables.units)
+        for (const auto& ability : unit.abilities) {
+            if (ability.spawned_object.empty() || ability.spawned_projectile_index >= tables.projectiles.size()) continue;
+            const auto& projectile = tables.projectiles[ability.spawned_projectile_index];
+            const auto& effect = projectile.heal.on_detonation ? projectile.heal.status_effect : projectile.invulnerability.status_effect;
+            if (!effect.empty()) setup.status_particle_types[type_id(projectile.id)] = type_id(effect);
+        }
     setup.perception.campaign_game = false; // SAE-01
     for (const auto& category : tables.categories) setup.content.categories.emplace(upper(category.name), category.value);
     for (const auto& property : tables.properties) setup.content.properties.emplace(upper(property.name), property.value);

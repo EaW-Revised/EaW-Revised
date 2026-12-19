@@ -345,26 +345,45 @@ bool GalacticMode::State::advance_animation(const double elapsed) {
         const auto chosen = planet_models.at(object.id);
         if (!chosen || !poses[index]) continue;
         const auto& model = models[*chosen];
-        if (model.layer == 0) continue;
+        if (model.proxies.empty()) continue;
+        // On the world layer only the planets attach particles (a star cluster is a planet model of hidden meshes and
+        // particle proxies); the fleet marker, cursor and station models there do not.
+        const bool world = model.layer == 0;
+        if (world && std::none_of(galaxy->planets.begin(), galaxy->planets.end(),
+                [&](const auto& planet) { return planet.id == object.id; })) continue;
+        // R-ROT-01: a world planet's model space takes the same quarter turn as its surfaces.
+        const bool turned = world && !fixture_enabled(GalacticHudFixture::Feature::unaligned_planets);
+        const int alternate = world && object.id == seat_flight().planet() ? active_planet_alternate : 0;
         for (const auto& proxy : model.proxies) {
             if (proxy.bone >= poses[index]->bones.size() || !poses[index]->bones[proxy.bone].visible
-                || !galactic_view::surface_drawn(proxy.alternate, 0)) continue;
-            const auto& m = poses[index]->bones[proxy.bone].model_asset;
+                || !galactic_view::surface_drawn(proxy.alternate, alternate)) continue;
             const float scale = object.scale;
-            particles::EmitterFrame frame;
-            frame.origin = {object.position.x + scale * m[12], object.position.y + scale * m[13],
-                            object.position.z + scale * m[14]};
-            frame.basis = {{scale*m[0], scale*m[1], scale*m[2]},
-                           {scale*m[4], scale*m[5], scale*m[6]},
-                           {scale*m[8], scale*m[9], scale*m[10]}};
+            const auto placed = [&](const float x, const float y, const float z) {
+                return turned ? assets::Vec3f{-scale * y, scale * x, scale * z}
+                              : assets::Vec3f{scale * x, scale * y, scale * z};
+            };
+            const auto frame_of = [&](const auto& m) {
+                const assets::Vec3f offset = placed(m[12], m[13], m[14]);
+                const assets::Vec3f x = placed(m[0], m[1], m[2]), y = placed(m[4], m[5], m[6]), z = placed(m[8], m[9], m[10]);
+                particles::EmitterFrame result;
+                result.origin = {object.position.x + offset.x, object.position.y + offset.y, object.position.z + offset.z};
+                result.basis = {{x.x, x.y, x.z}, {y.x, y.y, y.z}, {z.x, z.y, z.z}};
+                return result;
+            };
+            const particles::EmitterFrame frame = frame_of(poses[index]->bones[proxy.bone].model_asset);
             model_effects[model.layer].push_back({object.id, proxy.ordinal, model.logical_path, proxy.effect, frame});
+            if (proxy.mesh && proxy.mesh->owner_bone < poses[index]->bones.size()) {
+                const auto owner = frame_of(poses[index]->bones[proxy.mesh->owner_bone].model_asset);
+                model_effects[model.layer].back().mesh = &*proxy.mesh;
+                model_effects[model.layer].back().mesh_frame = {owner.origin, owner.basis};
+            }
         }
     }
-    for (std::size_t layer = 1; layer < scenes.size(); ++layer) {
+    for (std::size_t layer = 0; layer < scenes.size(); ++layer) {
         auto& owner = model_particles[layer];
         if (!owner && !model_effects[layer].empty() && scenes[layer].host && filesystem)
             owner = std::make_unique<CorruptionParticles>(*scenes[layer].host, filesystem);
-        if (owner && !owner->service_model_particles(model_effects[layer], camera, step, failure)) return false;
+        if (owner && !owner->service_model_particles(model_effects[layer], layer != 0, camera, step, failure)) return false;
     }
     for (std::size_t index = 0; index < scenes.size(); ++index)
         (index == 0 ? *renderer : *scenes[index].renderer).begin_skin_batch(false);

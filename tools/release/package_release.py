@@ -51,8 +51,6 @@ sys.path.insert(0, str(ROOT / "tools"))
 import symbol_store  # noqa: E402
 sys.path.insert(0, str(ROOT / "tools" / "release"))
 import godot_linux_import  # noqa: E402
-sys.path.insert(0, str(ROOT / "tools" / "offload"))
-import linux_glibc_floor  # noqa: E402
 import launcher_artifact  # noqa: E402
 import update_manifest  # noqa: E402
 from shader_runtime_package import package as shader_runtime_package  # noqa: E402
@@ -243,6 +241,9 @@ def validate_linux_viewer(source: Path, expect_commit: Optional[str], floor_file
     GLIBCXX needs (read from the file, not trusted from the manifest) must be within config/linux-player-floor.json.
     """
     import json as _json
+    # Imported here: the public tree has no tools/offload, and the macOS release job packages from it.
+    sys.path.insert(0, str(ROOT / "tools" / "offload"))
+    import linux_glibc_floor
     manifest_path = source.parent / "manifest.json"
     try:
         manifest = _json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -595,20 +596,25 @@ def require_portable_macos_binaries(binaries: list[Path]) -> None:
 def package_macos_app(version: str, out: Path, godot: Path, expect_identity: Optional[str] = None,
                       launcher: Optional[Path] = None, mods_service: Optional[Path] = None,
                       manager_artifact: Optional[Path] = None, launcher_pin: Path = launcher_artifact.DEFAULT_PIN,
-                      with_mods_manager: bool = False, movie_decoder: Optional[Path] = None) -> Path:
-    """Build an unsigned Apple Silicon preview app around the pinned editor and the project.
+                      with_mods_manager: bool = False, movie_decoder: Optional[Path] = None,
+                      revised_layer: Optional[Path] = None, allow_missing_revised_layer: bool = False,
+                      public: bool = False) -> Path:
+    """Build an unsigned Apple Silicon app around the pinned editor and the project.
 
     With launcher (the native macOS launcher, apps/launcher) the app starts through it: it finds or asks for the game, as on
     the other systems. Its kit folder is Contents/Resources: the project, runtime.json and, with_mods_manager, Revised
     Launcher (which the app then opens) and its programs. Without one a short script starts the engine on a fixed or EAWR_GAME_ROOT folder.
     With movie_decoder (needs the launcher, whose runtime.json records it) its libraries go beside the viewer's own in
     project/bin, its licences and source archive into Contents/Resources.
+    revised_layer goes into Contents/Resources/Revised. public is the release download: it needs the launcher, the mods
+    manager, the movie decoder and the reviewed layer, drops "-preview" from the name and holds one top folder (as the
+    other release archives do: the signing tool requires it).
 
     This is a project runner, not an exported Godot template. The host must run the import
     and headless smoke before distributing it; GUI and game-data use require a tester.
     """
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", version):
-        raise ValueError("invalid macOS preview version")
+        raise ValueError("invalid macOS app version")
     if sha256_file(godot) != MACOS_GODOT_SHA256:
         raise ValueError("macOS engine does not match the pinned universal editor")
     extension = VIEWER_PROJECT / "bin" / PLATFORMS["macos-arm64"]["extension"]
@@ -620,11 +626,14 @@ def package_macos_app(version: str, out: Path, godot: Path, expect_identity: Opt
         if launcher is None:
             raise ValueError("the macOS movie decoder is recorded in runtime.json, which only the app with the native launcher has (--launcher)")
         movie_decoder_package.verify(movie_decoder, "macos-arm64")
+    if public and (launcher is None or not with_mods_manager or movie_decoder is None):
+        raise ValueError("a public macOS app needs --launcher, --with-mods-manager and --movie-decoder")
     verify_identity(expect_identity, [(extension, True)])
     programs_built = [extension, launcher]
     if with_mods_manager:
         programs_built += [mods_service, mods_service and launcher_artifact.load_check_helper(mods_service)]
     require_portable_macos_binaries([path for path in programs_built if path is not None])
+    verify_kit_label(read_kit_label(), [(path, False) for path in programs_built if path is not None])
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="eawr-macos-") as temporary:
         if with_mods_manager:
@@ -692,17 +701,22 @@ exec "$here/EAWR" --mods "$@"
         with (app / "Contents" / "Info.plist").open("wb") as stream:
             plistlib.dump({"CFBundleExecutable": "start" if with_mods_manager else "EAWR", "CFBundleIdentifier": "org.eawrevised.preview",
                             "CFBundleName": "EAWR", "CFBundlePackageType": "APPL",
-                            "CFBundleShortVersionString": version, "LSMinimumSystemVersion": MACOS_MINIMUM_VERSION,
+                            "CFBundleShortVersionString": version.removeprefix("v"), "LSMinimumSystemVersion": MACOS_MINIMUM_VERSION,
                             # The entry may be a shell script, which names no architecture: without this macOS can ask for Rosetta.
                             "LSArchitecturePriority": ["arm64"]}, stream)
         for name in DOCS:
             shutil.copyfile(ROOT / name, resources / name)
         # The app ships the patched engine, so it carries the same pinned licences/ set as every other player.
         export_package.bundle_licenses(resources)
+        readme = MACOS_PLAYER_README.read_text(encoding="utf-8")
+        if (public or revised_layer is not None) and stage_revised_layer(resources, revised_layer, allow_missing_revised_layer, public):
+            own_images |= {resources / name for name in reviewed_layer_art(resources)}
+            readme += f"\n{REVISED_LAYER_README}\n"
         if movie_decoder is not None:
             # Beside the viewer's own library, the only folder it loads the movie decoder from.
             staged = movie_decoder_package.stage(movie_decoder, "macos-arm64", project / "bin", resources)
             require_code_signatures([path for path in staged if path.parent == project / "bin"])
+            readme += f"\n{movie_decoder_package.credit()}\n"
         preimport_project(engine, project)
         smoke_env = dict(os.environ, EAWR_PREVIEW_SMOKE="1")
         start = [str(launch)] if launcher is None else [str(engine), "--headless", "--path", str(project), "--editor", "--quit"]
@@ -717,17 +731,19 @@ exec "$here/EAWR" --mods "$@"
                      and p not in own_images]
         if forbidden:
             raise ValueError(f"macOS app contains forbidden payload: {forbidden[0].name}")
-        archive_path = out / f"{archive_stem(version, 'macos-arm64')}-preview.zip"
+        stem = archive_stem(version, "macos-arm64")
+        archive_path = out / (f"{stem}.zip" if public else f"{stem}-preview.zip")
+        top = f"{stem}/" if public else ""
         with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
             for path in sorted(app.rglob("*")):
                 if path.is_file():
-                    info = zipfile.ZipInfo.from_file(path, f"EAWR.app/{path.relative_to(app).as_posix()}")
+                    info = zipfile.ZipInfo.from_file(path, f"{top}EAWR.app/{path.relative_to(app).as_posix()}")
                     info.compress_type = zipfile.ZIP_DEFLATED
                     # With the file type: macOS's own unpacker drops the permissions of an entry without one.
                     info.external_attr = (stat.S_IFREG | (0o755 if path in programs else 0o644)) << 16
                     archive.writestr(info, path.read_bytes())
             # Beside the app, where a player sees it before the first start.
-            archive.writestr("README.md", MACOS_PLAYER_README.read_bytes(), zipfile.ZIP_DEFLATED)
+            archive.writestr(f"{top}README.md", readme.encode("utf-8"), zipfile.ZIP_DEFLATED)
     return archive_path
 
 
@@ -744,12 +760,14 @@ def package(build_dir: Path, platform: str, version: str, out: Path, godot: Opti
         raise ValueError("cross-built viewer artifacts are for rig runs only")
     spec = PLATFORMS[platform]
     if platform == "macos-arm64" and godot is not None:
-        if any((shader_runtime, linux_viewer, public)):
-            raise ValueError("macOS preview does not support shader runtime, Linux viewer, or public release options")
-        programs = [launcher, mods_service, mods_service and launcher_artifact.load_check_helper(mods_service)]
-        verify_identity(expect_identity, [(path, False) for path in programs if path is not None])
+        if any((shader_runtime, linux_viewer)):
+            raise ValueError("the macOS app does not support shader runtime or Linux viewer options")
+        # A release download's service and load check must name this build (check_release_builds reads them).
+        programs = [mods_service, mods_service and launcher_artifact.load_check_helper(mods_service)]
+        verify_identity(expect_identity, [(path, public) for path in programs if path is not None]
+                        + ([(launcher, False)] if launcher is not None else []))
         return [package_macos_app(version, out, godot, expect_identity, launcher, mods_service, manager_artifact, launcher_pin,
-                                  with_mods_manager, movie_decoder)]
+                                  with_mods_manager, movie_decoder, revised_layer, allow_missing_revised_layer, public)]
     if linux_viewer is not None and platform != "linux-x64":
         raise ValueError("--linux-viewer is the Linux x64 viewer extension: it needs --platform linux-x64")
     install_viewer_extension(spec, linux_viewer, expect_identity)

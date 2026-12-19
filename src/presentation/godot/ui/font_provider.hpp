@@ -17,6 +17,7 @@
 #include <godot_cpp/variant/vector2.hpp>
 
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -29,6 +30,8 @@ namespace eawr::presentation::godot_backend {
 struct RetailText final {
     godot::Ref<godot::Font> font;
     bool smear{};
+    // SGC-17: whole-pixel advances by glyph at the drawn size; empty or null keeps the font's own.
+    std::shared_ptr<const std::vector<std::uint8_t>> widths{};
 };
 
 class FontProvider final {
@@ -53,6 +56,9 @@ public:
     [[nodiscard]] godot::Ref<godot::Font> gdi_font(const presentation::ui::ResolvedFont& resolved, int pixels);
     // GHUD-S66: the face of a text button line that is drawn with draw_retail_text.
     [[nodiscard]] RetailText retail_text(const presentation::ui::ResolvedFont& resolved, int pixels);
+    // SGC-17: the device widths of a system face's bold request at `pixels`, or null (a cached face, no such table).
+    [[nodiscard]] std::shared_ptr<const std::vector<std::uint8_t>> device_widths(
+        const presentation::ui::ResolvedFont& resolved, int pixels);
     // The FontFile of a cached face, or null.
     [[nodiscard]] godot::Ref<godot::FontFile> cached_font(std::string_view face) const;
 
@@ -64,8 +70,12 @@ private:
     std::map<std::string, godot::Ref<godot::Font>> command_fonts_;
     std::map<std::string, godot::Ref<godot::Font>> gdi_fonts_;
     std::map<std::string, RetailText> retail_texts_;
+    std::map<std::string, std::shared_ptr<const std::vector<std::uint8_t>>> device_widths_;
     [[nodiscard]] godot::Ref<godot::FontFile> command_file(const presentation::ui::CachedFace& cached) const;
 };
+
+// The advance width of a line as draw_retail_text places it.
+[[nodiscard]] double retail_text_width(const RetailText& retail, int pixels, const godot::String& text);
 
 // Draws one line of `text` from `baseline` (its left end on the baseline) through presentation::ui::text_passes:
 // the outline colour on every pixel neighbour of the ink first, then the ink (twice, a pixel apart, when `retail.smear`).

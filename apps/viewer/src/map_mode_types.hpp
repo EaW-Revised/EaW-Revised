@@ -291,6 +291,9 @@ struct MapMode::State final {
     int64_t game_menu_id{};
     bool game_menu_warm_done{};
     bool game_menu_prewarm_failed{};
+    // The menu's build and theme steps run in the frames after Begin, not in the load. An Escape before they end is held and opens the menu the moment they do.
+    bool game_menu_deferred{};
+    bool game_menu_open_wanted{};
     godot::Node3D* menu_host{};
     std::function<void()> menu_handler;
     StoryHooks story_hooks;
@@ -303,7 +306,9 @@ struct MapMode::State final {
     bool leave_to_menu{};
     // Escape / the options button. False when the battle is not in a state that has a menu.
     bool prepare_game_menu(bool finish);
-    bool queue_game_menu_prewarm(const EnqueueLoadStep& enqueue);
+    // The load asks for the menu's prewarm: queued as load steps, or (the default) left for service_deferred_game_menu.
+    void plan_game_menu_prewarm(godot::Node3D& host);
+    void service_deferred_game_menu();
     bool open_game_menu();
     // Once per frame: a closed menu resumes the battle, and a confirmed Quit Game leaves it.
     void service_game_menu();

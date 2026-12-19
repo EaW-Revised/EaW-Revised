@@ -36,6 +36,18 @@ inline bool admitted_object_script(std::string_view name) {
     return !name.empty();
 }
 
+// MAT-23: the setup's map objects that are no unit but run an object script, hint objects first, each list in its order.
+inline std::vector<const AiHintObject*> scripted_map_objects(const AiSetup& setup) {
+    std::vector<const AiHintObject*> out;
+    for (const auto* list : {&setup.hint_objects, &setup.map_objects})
+        for (const AiHintObject& object : *list)
+            if (is_hint_object(object.entity) && object.position && admitted_object_script(object.lua_script))
+                out.push_back(&object);
+    return out;
+}
+// Their script allocation: above every simulation identity and inside the bound a script creation's identity allows.
+inline constexpr std::uint64_t first_map_object_allocation = std::uint64_t{1} << 35;
+
 core::Result<void> service_objects(const sim::PartitionExecutor& executor, const HostPtr& host,
     authoritative::ScriptScheduler& scripts, std::uint64_t& sequence,
     std::vector<authoritative::ScriptDiagnostic>& diagnostics, std::uint32_t& active, std::uint32_t& pumps, bool schedule = true);

@@ -474,7 +474,7 @@ see also UFS-27. A positive object-turn grant still takes effect at the later co
 
 Completed-world dynamic-read audit (`EvaluatePerception` is the exception: SOS-48 runs it in the turn's serial round): `Evaluate_In_Galactic_Context`,
 `FindTarget` (including the reachable form), `Fire_Special_Weapon`, `Get_Build_Pad_Contents`,
-player-filtered `Find_Nearest` (raw fog), and the plan-only
+player-filtered `Find_Nearest` (raw fog; a direct call waits for the serial round like SOS-48, only a protected call trips), and the plan-only
 `Withdraw_Units` fail with an object-turn
 tripwire diagnostic before entering their completed-world readers. Static type/profile/player
 configuration remains readable. The underlying tactical-world capability also guards every

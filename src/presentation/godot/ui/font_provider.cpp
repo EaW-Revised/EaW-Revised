@@ -1,12 +1,16 @@
 #include "ui/font_provider.hpp"
 
+#include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/os.hpp>
+#include <godot_cpp/classes/text_server.hpp>
+#include <godot_cpp/classes/text_server_manager.hpp>
 #include <godot_cpp/classes/font_variation.hpp>
 #include <godot_cpp/classes/theme_db.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
 
 #include <cstring>
+#include <span>
 #include <utility>
 
 using namespace godot;
@@ -179,12 +183,72 @@ RetailText FontProvider::retail_text(const model::ResolvedFont& resolved, const 
     return result;
 }
 
+std::shared_ptr<const std::vector<std::uint8_t>> FontProvider::device_widths(const model::ResolvedFont& resolved,
+                                                                         const int pixels) {
+    if (resolved.source != model::FaceSource::system) return nullptr;
+    const auto key = resolved.face + ":" + std::to_string(pixels);
+    if (const auto found = device_widths_.find(key); found != device_widths_.end()) return found->second;
+    std::shared_ptr<const std::vector<std::uint8_t>> result;
+    if (const auto match = model::match_system_face(resolved.face, system_families_)) {
+        const String path = OS::get_singleton()->get_system_font_path(String::utf8(match->family.c_str()), 700);
+        if (!path.is_empty()) {
+            const PackedByteArray file = FileAccess::get_file_as_bytes(path);
+            auto widths = model::device_widths(
+                std::as_bytes(std::span(file.ptr(), static_cast<std::size_t>(file.size()))), pixels);
+            if (!widths.empty()) result = std::make_shared<const std::vector<std::uint8_t>>(std::move(widths));
+        }
+    }
+    device_widths_.emplace(key, result);
+    return result;
+}
+
+namespace {
+
+// The device width of one character, or -1 when the line keeps the font's own advances.
+[[nodiscard]] int device_advance(const RetailText& retail, const int pixels, const char32_t character) {
+    const TypedArray<RID> faces = retail.font->get_rids();
+    if (faces.is_empty()) return -1;
+    const auto glyph = TextServerManager::get_singleton()->get_primary_interface()->font_get_glyph_index(
+        faces[0], pixels, static_cast<std::int64_t>(character), 0);
+    return glyph > 0 && static_cast<std::size_t>(glyph) < retail.widths->size()
+        ? (*retail.widths)[static_cast<std::size_t>(glyph)] : -1;
+}
+
+// Every character has a device width: a line the table cannot place (a fallback face's glyph) is drawn as before.
+[[nodiscard]] bool device_placed(const RetailText& retail, const int pixels, const String& text) {
+    if (!retail.widths || retail.widths->empty()) return false;
+    for (int index = 0; index < text.length(); ++index)
+        if (device_advance(retail, pixels, text[index]) < 0) return false;
+    return true;
+}
+
+} // namespace
+
+double retail_text_width(const RetailText& retail, const int pixels, const String& text) {
+    if (!device_placed(retail, pixels, text))
+        return retail.font->get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, pixels).x;
+    double width = 0;
+    for (int index = 0; index < text.length(); ++index) width += device_advance(retail, pixels, text[index]);
+    return width;
+}
+
 void draw_retail_text(CanvasItem& item, const RetailText& retail, const int pixels, const String& text,
                       const Vector2 baseline, const Color& ink, const bool outline, const Color& outline_colour) {
     if (retail.font.is_null() || pixels <= 0 || text.is_empty()) return;
-    for (const model::TextPass& pass : model::text_passes(outline, retail.smear))
-        retail.font->draw_string(item.get_canvas_item(), baseline + Vector2(static_cast<float>(pass.dx), static_cast<float>(pass.dy)),
-            text, HORIZONTAL_ALIGNMENT_LEFT, -1, pixels, pass.outline ? outline_colour : ink);
+    const bool placed = device_placed(retail, pixels, text);
+    // Each pass covers the whole line, so a later glyph's outline never cuts into an earlier glyph's ink.
+    for (const model::TextPass& pass : model::text_passes(outline, retail.smear)) {
+        Vector2 at = baseline + Vector2(static_cast<float>(pass.dx), static_cast<float>(pass.dy));
+        const Color& colour = pass.outline ? outline_colour : ink;
+        if (!placed) {
+            retail.font->draw_string(item.get_canvas_item(), at, text, HORIZONTAL_ALIGNMENT_LEFT, -1, pixels, colour);
+            continue;
+        }
+        for (int index = 0; index < text.length(); ++index) {
+            retail.font->draw_char(item.get_canvas_item(), at, static_cast<std::int64_t>(text[index]), pixels, colour);
+            at.x += static_cast<float>(device_advance(retail, pixels, text[index]));
+        }
+    }
 }
 
 } // namespace eawr::presentation::godot_backend

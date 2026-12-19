@@ -629,7 +629,7 @@ void test_land_deploy() {
     const auto read = [&](sim::EntityId id) { return cards.deploy_state(id, lookup, controlled, allowed, land, abilities); };
     land.fire_deployments[11].body = {false, true};
     expect(read(10).status == Status::disabled, "an unclocked fire policy cannot deploy");
-    land.fire_deployments[11].clocks.emplace();
+    land.fire_deployments[11].clocks = tactical::LandFireDeployment::Clocks{}; // clang rejects emplace() here
     land.builders.try_emplace(31);
     expect(read(10).status == Status::ready && read(11).status == Status::ready && read(30).status == Status::ready,
         "physical second slot on both card shapes and the independent builder");

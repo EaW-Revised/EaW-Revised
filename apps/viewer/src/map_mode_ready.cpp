@@ -1581,8 +1581,7 @@ struct MapMode::State::ReadyLoad final {
             }
             if (!state.ready_land_population(map, instances, next_asset, next_entity, context.land_fog_rgb)) return false;
             if (context.incremental && state.live_session && !state.options.attract && !state.menu_handler) {
-                state.menu_host = &host;
-                context.enqueue([&state, enqueue = context.enqueue] { return state.queue_game_menu_prewarm(enqueue); });
+                state.plan_game_menu_prewarm(host);
             }
             return true;
         },

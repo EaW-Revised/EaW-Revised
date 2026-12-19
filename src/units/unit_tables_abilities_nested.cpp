@@ -131,7 +131,8 @@ void Loader::load_unit_abilities(Object& object, UnitType& unit) {
                     ability.projectile_override = value;
                     if (!land) want_projectile(value);
                 } else if ((ability.type == "HARMONIC_BOMB" || ability.type == "WEAKEN_ENEMY" || ability.type == "SELF_DESTRUCT"
-                    || ability.type == "FOW_REVEAL_PING")
+                    || ability.type == "FOW_REVEAL_PING"
+                    || (!land && (ability.type == "TARGETED_INVULNERABILITY" || ability.type == "AREA_EFFECT_HEAL"))) // #10843
                     && iequals(child.name, "Spawned_Object_Type")) {
                     data::tag_trace::used(child);
                     ability.spawned_object = value;

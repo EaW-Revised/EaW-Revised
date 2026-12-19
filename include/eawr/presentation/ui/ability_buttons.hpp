@@ -72,6 +72,8 @@ public:
     const data::Catalog* objects, const std::function<bool(std::string_view)>& available);
 // AB-09: abilities that take a target before they fire.
 [[nodiscard]] bool ability_targeted(std::uint32_t ability) noexcept;
+// WLAB-28: a targeted ability that is aimed at an own or allied unit; the others aim at an enemy.
+[[nodiscard]] bool ability_targets_friendly(std::uint32_t ability) noexcept;
 // CU-09, WHE-14, WHE-57: whether the authored target filter of the aimed ability admits a victim of this
 // exact type and category mask, so the pointer can refuse a target the order would refuse. `nested` is the
 // aiming unit's nested handlers; an ability without a handler of its kind has no filter to apply and admits

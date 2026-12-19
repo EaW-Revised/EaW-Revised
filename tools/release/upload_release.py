@@ -64,6 +64,12 @@ def setup_problems(tag: str, folder: Path, files: list[Path]) -> list[str]:
     return problems
 
 
+def mac_problems(tag: str, files: list[Path]) -> list[str]:
+    """A Mac app of another tag: its build is not compared with the other archives, so its name is checked."""
+    return [f"{path.name} is not the Mac app of {tag}" for path in files
+            if check_release_builds.MAC_APP.search(path.name) and path.name != f"eaw-revised-{tag}-macos-arm64.zip"]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("tag", help="the tag of the draft release, for example v0.3.15")
@@ -84,6 +90,12 @@ def main(argv: list[str] | None = None) -> int:
         print("upload_release: refused, the release is not one build; nothing was uploaded", file=sys.stderr)
         return 3
     files = assets(arguments.folder)
+    stray = mac_problems(arguments.tag, files)
+    if stray:
+        for problem in stray:
+            print(f"PROBLEM: {problem}", file=sys.stderr)
+        print("upload_release: refused, the folder holds a Mac app of another release; nothing was uploaded", file=sys.stderr)
+        return 3
     problems = setup_problems(arguments.tag, arguments.folder, files)
     if problems:
         for problem in problems:

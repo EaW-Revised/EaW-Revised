@@ -15,6 +15,8 @@ using namespace ability_tests;
 int main(int argc, char* argv[]) {
     if (argc == 2 && std::string_view(argv[1]) == "--mod-loadability") {
         test_spawned_hero_abilities();
+    test_space_spawned_object_abilities();
+    test_overlapping_invulnerability();
         test_self_destruct();
         test_hero_beams();
         if (failures != 0) return EXIT_FAILURE;
@@ -118,6 +120,8 @@ int main(int argc, char* argv[]) {
     test_hero_damage_after_escorts_die();
     test_hero_wingmen();
     test_spawned_hero_abilities();
+        test_space_spawned_object_abilities();
+        test_overlapping_invulnerability();
     test_buzz_team_request();
     test_buzz_solo_craft();
     test_buzz_droids();

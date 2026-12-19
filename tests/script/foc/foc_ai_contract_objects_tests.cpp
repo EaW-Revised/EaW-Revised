@@ -2681,7 +2681,8 @@ end
     }
     // Dynamic completed-world queries must diagnose rather than silently read t-1.
     const sim::InlineExecutor executor;
-    for (const auto* query : {"Find_Nearest(Object,Object.Get_Owner(),false)"}) {
+    // A protected call cannot suspend into the serial round, so the player-filtered search still trips there.
+    for (const auto* query : {"assert(pcall(Find_Nearest,Object,Object.Get_Owner(),false))"}) {
         auto guarded_modules = modules;
         guarded_modules["Data/Scripts/GameObject/RENAMED_TURN_PROBE.lua"] =
             std::string("function Base_Definitions() ServiceRate=0 end\n")
@@ -2692,6 +2693,19 @@ end
         auto tick = guarded.value().step(executor);
         expect(tick && !tick.value().scripts.diagnostics.empty() && guarded.value().record().object_turns.empty(),
             "SOS-42: stale-read tripwire faults the instance and drops its entire turn output");
+    }
+    // MAT-23: a direct player-filtered search waits for the serial round and answers there.
+    {
+        auto serial_modules = modules;
+        serial_modules["Data/Scripts/GameObject/RENAMED_TURN_PROBE.lua"] =
+            "function Base_Definitions() ServiceRate=0 end\n"
+            "function main() Find_Nearest(Object,Object.Get_Owner(),false) Object.Activate_Ability('INVULNERABILITY',true) end";
+        auto session = foc::create_session(std::move(fresh_world()).value(), config, serial_modules);
+        expect(session && session.value().step(executor), "MAT-23: serial search instance initializes");
+        if (!session) return;
+        auto tick = session.value().step(executor);
+        expect(tick && tick.value().scripts.diagnostics.empty() && !session.value().record().object_turns.empty(),
+            "MAT-23: the search in an object turn is no tripwire and the thread runs on");
     }
     {
         auto host=std::make_shared<foc::detail::Host>();
@@ -2727,6 +2741,47 @@ end
 
 
 void object_script_contracts() {
+    // MAT-23: a map marker that is no unit runs the object script of its setup entry, once the root is mounted; an entry
+    // without a position is a physical object and runs none, and a missing root only loses the attachment.
+    {
+        tactical::TacticalSetup initial;
+        initial.seed = 720;
+        initial.players = {{1, 1, 1, tactical::player_flag_commandable}};
+        initial.units = {{10, 100, 1}};
+        foc::AiSetup config;
+        config.seed = initial.seed;
+        config.players = {{1, "FIRST", false, false, ""}};
+        foc::AiType ship; ship.type_id = 100; ship.name = "SHIP";
+        config.content.types = {ship};
+        foc::AiHintObject marker;
+        marker.type = 5; marker.entity = foc::hint_object_namespace | 1U;
+        marker.position = sim::math::Vec3{}; marker.lua_script = "MenuMarker";
+        foc::AiHintObject physical = marker;
+        physical.entity = 10; physical.position.reset();
+        foc::AiHintObject missing = marker;
+        missing.entity = foc::hint_object_namespace | 2U; missing.lua_script = "MissingMarker";
+        config.hint_objects = {marker, physical, missing};
+        const std::map<std::string, std::string> modules{
+            {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={} FriendlyContrastTypes={} end"},
+            {"Data/Scripts/GameObject/MenuMarker.lua",
+                "function Base_Definitions() ServiceRate=0 end\n"
+                "function main() assert(Object.Is_Valid()) error('menu marker ran') end"}};
+        auto prepared = foc::prepare_session(config, modules);
+        auto world = tactical::TacticalSession::create(initial);
+        expect(prepared && world && prepared.value().load_notes.size() == 1, "MAT-23: the marker root is mounted, the missing one noted");
+        if (!prepared || !world) return;
+        auto session = auth::ScriptedTacticalSession::create(std::move(world).value(), std::move(prepared.value().scripts));
+        if (!session || !prepared.value().bind(session.value())) { expect(false, "MAT-23: scripted session binds"); return; }
+        const sim::InlineExecutor executor;
+        std::size_t ran = 0;
+        for (unsigned frame = 0; frame < 5; ++frame) {
+            const auto tick = session.value().step(executor);
+            if (!tick) { expect(false, "MAT-23: the battle advances"); return; }
+            for (const auto& diagnostic : tick.value().scripts.diagnostics)
+                if (diagnostic.message.find("menu marker ran") != std::string::npos) ++ran;
+        }
+        expect(ran == 1, "MAT-23: the marker's script runs once, on the marker itself");
+    }
     // SOS-46: production session creation keeps an unscripted object alongside
     // a working scripted control; the omission is immutable across worker counts.
     {

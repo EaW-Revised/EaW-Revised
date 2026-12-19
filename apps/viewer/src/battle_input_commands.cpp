@@ -500,14 +500,21 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
                 return hit_reticle ? matches_reticle(candidate, hit_reticle->selection, hit_reticle->entity)
                                    : picked && candidate.entity == *picked;
             });
-        if (unit == units_.end() || !unit->hostile) {
+        if (unit == units_.end()) {
             // BA-28: invalid targeted ability actions request refusal feedback; cancellation keys do not.
             negative_feedback();
-            cancel_ability_target(unit == units_.end() ? "empty space" : "not an enemy");
+            cancel_ability_target("empty space");
             return;
         }
         // A squadron is aimed at through the craft clicked (space-abilities AB-62).
         const auto aimed = unit->part != sim::invalid_entity_id ? unit->part : unit->entity;
+        const bool friendly_target = ui::ability_targets_friendly(ability_target_->ability);
+        const auto* victim = friendly_target ? live.snapshot_index().instance(aimed) : nullptr;
+        if (friendly_target ? victim == nullptr || !live.is_ally_of_local(victim->owner) : !unit->hostile) {
+            negative_feedback();
+            cancel_ability_target(friendly_target ? "not a friendly unit" : "not an enemy");
+            return;
+        }
         if (!ability_filter_admits(aimed, live)) {
             // #7186: the ability's authored target filter refuses this contact (WHE-14); same refusal as a non-enemy.
             negative_feedback();

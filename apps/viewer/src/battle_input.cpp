@@ -829,12 +829,16 @@ void BattleInput::cursor_frame(const LiveSessionView& live, const BattleCamera& 
             || kind == sim::tactical::AbilityKind::fow_reveal_ping
             || kind == sim::tactical::AbilityKind::weaken_enemy || kind == sim::tactical::AbilityKind::buzz_droids
             || kind == sim::tactical::AbilityKind::corrupt_systems;
-        input.ability = point_target ? ui::CursorTarget::space_position : ui::CursorTarget::enemy;
+        const bool friendly_target = ui::ability_targets_friendly(ability_target_->ability);
+        input.ability = point_target ? ui::CursorTarget::space_position
+            : friendly_target ? ui::CursorTarget::friendly : ui::CursorTarget::enemy;
         // CU-09: an object ability's pointer is valid over a hostile contact that the aimed ability's authored
         // target filter admits (#7186, WHE-14); the rest of the order admission stays with the simulation.
         const auto hover_target = hovered_ ? (units_[*hovered_].part != sim::invalid_entity_id
             ? units_[*hovered_].part : units_[*hovered_].entity) : sim::invalid_entity_id;
+        const auto* hover_instance = friendly_target && hovered_ ? live.snapshot_index().instance(hover_target) : nullptr;
         input.ability_valid = point_target ? pointer_ && ability_point(*pointer_, live).has_value()
+            : friendly_target ? hover_instance != nullptr && live.is_ally_of_local(hover_instance->owner)
             : hovered_hostile_ && (hover_target == sim::invalid_entity_id || ability_filter_admits(hover_target, live));
         // CU-12: movement passability must not replace the point ability's invalid pointer.
         if (point_target) input.passable = true;

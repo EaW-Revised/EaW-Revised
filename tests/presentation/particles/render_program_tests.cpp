@@ -45,11 +45,16 @@ void test_particle_program_cache() {
     for (const auto blend : {particles::Blend::additive, particles::Blend::alpha, particles::Blend::modulate,
             particles::Blend::opaque, particles::Blend::heat_distortion, particles::Blend::bump_alpha}) {
         for (const auto phase : {particles::DrawPhase::opaque, particles::DrawPhase::transparent, particles::DrawPhase::heat}) {
-            for (const bool depth : {false, true}) for (const bool base : {false, true}) for (const bool fog : {false, true}) {
+            for (const bool depth : {false, true}) for (const bool base : {false, true}) for (const bool repeat : {false, true})
+                for (const bool fog : {false, true}) {
                 plan.blend = blend;
                 plan.phase = phase;
                 plan.depth_test = depth;
                 plan.base_level_sampling = base;
+                plan.repeat_sampling = repeat;
+                if (plan.blend == particles::Blend::additive)
+                    expect((count(particle_program_source(plan, fog, 0.01F), "repeat_enable") == 1) == repeat,
+                        "only a repeating plan wraps the particle texture");
                 plan.texture = "first.tga";
                 const auto source = particle_program_source(plan, fog, 0.01F);
                 const auto create = [&] { ++builds; return source; };
@@ -62,7 +67,7 @@ void test_particle_program_cache() {
             }
         }
     }
-    expect(builds == 6U * 3U * 8U, "build once per blend, pass, depth, sampling and fog combination");
+    expect(builds == 6U * 3U * 16U, "build once per blend, pass, depth, sampling, addressing and fog combination");
 }
 
 void test_collapsed_opaque_quad() {

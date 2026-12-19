@@ -84,6 +84,10 @@ bool ability_targeted(const std::uint32_t ability) noexcept {
     return !name.empty() && std::find(targeted_abilities.begin(), targeted_abilities.end(), name) != targeted_abilities.end();
 }
 
+bool ability_targets_friendly(const std::uint32_t ability) noexcept {
+    return ability_name(ability) == "TARGETED_INVULNERABILITY";
+}
+
 bool ability_target_admitted(const std::span<const sim::tactical::SpecialAbilityProfile> nested,
     const std::uint32_t ability, const sim::tactical::TypeId victim_type, const std::uint64_t victim_categories) noexcept {
     using Kind = sim::tactical::SpecialAbilityKind;

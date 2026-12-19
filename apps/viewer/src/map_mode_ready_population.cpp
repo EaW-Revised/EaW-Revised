@@ -1244,10 +1244,7 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
             },
         });
         if (enqueue) {
-            if (live && !state.options.attract && !state.menu_handler) {
-                state.menu_host = &host;
-                enqueue([this, enqueue] { return queue_game_menu_prewarm(enqueue); });
-            }
+            if (live && !state.options.attract && !state.menu_handler) plan_game_menu_prewarm(host);
             enqueue([this, &host, &map, live, enqueue] {
                 if (live) load_report(presentation::ui::load_stage_interface, 0, 1);
                 if (!build_hud(host, map.context_name, &enqueue)) return fail_ready(failure);

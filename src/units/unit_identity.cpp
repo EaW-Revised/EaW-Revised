@@ -410,7 +410,9 @@ void encode(Encoder& out, const UnitType& unit) {
         if (ability.spawned_game_object) out.text("ability-spawn-game-object-v1"); // WFP-02 (#10210)
         else if (ability.spawned_projectile_index == no_index
             && (ability.type == "HARMONIC_BOMB" || ability.type == "WEAKEN_ENEMY"
-                || ability.type == "SELF_DESTRUCT" || ability.type == "FOW_REVEAL_PING")) {
+                || ability.type == "SELF_DESTRUCT" || ability.type == "FOW_REVEAL_PING"
+                || ((ability.type == "TARGETED_INVULNERABILITY" || ability.type == "AREA_EFFECT_HEAL")
+                    && !ability.spawned_object.empty()))) { // #10843: land rows read no object, their bytes stay
             out.text("unresolved-ability-spawn-v1");
             out.text(ability.spawned_object);
         }
@@ -614,6 +616,16 @@ void encode_core_table_rows(Encoder& out, const UnitTables& tables) {
             out.text("hero-weaken-v1"); out.fixed(weaken.radius); out.fixed(weaken.take_damage_increase);
             out.fixed(weaken.cause_damage_reduction); out.u32(weaken.duration_frames); out.u64(weaken.categories);
             out.text(weaken.status_effect);
+        }
+        if (projectile.invulnerability.on_detonation) { // #10843: conditional, so tables without it keep their bytes
+            const auto& invulnerability = projectile.invulnerability;
+            out.text("projectile-invulnerability-v1"); out.fixed(invulnerability.radius); out.u32(invulnerability.duration_frames);
+            out.u32(invulnerability.max_targets); out.u64(invulnerability.categories); out.text(invulnerability.status_effect); out.u32(invulnerability.status_frames);
+        }
+        if (projectile.heal.on_detonation) {
+            const auto& heal = projectile.heal;
+            out.text("projectile-instant-heal-v1"); out.fixed(heal.radius); out.fixed(heal.health_increase);
+            out.u64(heal.categories); out.text(heal.status_effect); out.u32(heal.status_frames);
         }
         if (projectile.combat_mod.enabled) {
             const auto& mod = projectile.combat_mod;

@@ -92,6 +92,8 @@ private:
     void want_projectile(const std::string& id);
     // WFP-02 (#10210): the type resolves to an object class other than Projectile (read from the catalog, never from a name).
     bool names_game_object_class(const std::string& id);
+    // #10843: a Spawn_Effect type's Particle_Lifetime_Frames; 0 when it has none or does not resolve.
+    std::uint32_t particle_lifetime(const std::string& id);
     // WSD-14: a game object that is neither a projectile nor a particle.
     bool names_unit_class(const std::string& id);
 

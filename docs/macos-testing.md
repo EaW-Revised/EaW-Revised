@@ -10,6 +10,8 @@ The preview requires macOS 14 or newer, Apple Silicon, and a legally obtained Fo
 
 An app with Revised Launcher opens that first; `Contents/MacOS/EAWR` always starts the game directly. `--choose-game` asks again, `--help` lists the other options. The app's settings, saves and logs are in `~/Library/Application Support/Godot/app_userdata/EAWR Viewer`; `launcher/launcher.log` there says what the launcher did.
 
+A release's download (`eaw-revised-<version>-macos-arm64.zip`, [releasing.md](releasing.md#the-mac-app)) is the same app with the mod manager, the movie decoder and the Revised layer (in `Contents/Resources/Revised`); nobody has tested it on a Mac.
+
 The app is unsigned and has not been notarized. macOS may refuse to open it; use the macOS security controls for an app you have chosen to trust. Do not treat this preview as a signed release. The zip carries the player's own steps beside the app ([readme-macos-app.md](../tools/release/readme-macos-app.md)).
 
 The packager refuses a launcher, mods service, load check or viewer extension that is not arm64, loads a library from outside the system (a Homebrew libc++, say) or needs a macOS newer than 14.0, so build them with `/usr/bin/clang` and `-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0`.

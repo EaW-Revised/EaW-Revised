@@ -1094,6 +1094,10 @@ bool BattleEffects::draw_ability_beams(const sim::tactical::TacticalSnapshot& la
                 plan.blend_selector = 1; plan.program = "Engine/PrimAdditive.fx"; plan.technique = "t1";
                 plan.blend = particles::Blend::additive; plan.phase = particles::DrawPhase::transparent;
                 plan.depth_test = true; plan.depth_write = false; plan.drawable = true; plan.texture = look.texture;
+                // WSPL-15: a mip chain would average the glow away on a line a few pixels wide; the addressing wraps, so
+                // the copies of the segmented line join.
+                plan.base_level_sampling = laser;
+                plan.repeat_sampling = laser;
                 look.batch.resource = backend_->create_emitter(plan);
                 if (look.batch.resource == 0) { failure_ = "hero beam " + look.texture + ": " + backend_->failure_cause(); return false; }
             }

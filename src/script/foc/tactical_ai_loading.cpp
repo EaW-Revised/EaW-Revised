@@ -350,6 +350,7 @@ std::vector<std::string> required_modules(const AiSetup& setup, const bool inclu
         const auto script = upper(type.lua_script);
         if (admitted_object_script(script)) objects.insert(script);
     }
+    for (const AiHintObject* marker : scripted_map_objects(setup)) objects.insert(upper(marker->lua_script));
     if (!objects.empty()) paths.push_back("Data/Scripts/Library/PGStateMachine.lua");
     // SOS-17: the stock Sundered Heart script also requires its hero-plan library.
     if (objects.contains("SUNDERED_HEART")) paths.push_back("Data/Scripts/GameObject/HeroPlanAttach.lua");
@@ -367,6 +368,10 @@ std::map<std::string, std::vector<std::string>> object_script_modules(const AiSe
         // An invalid logical path remains a hard admission failure, not a missing attachment.
         if (!authoritative::ModuleManifest::normalise(path)) continue;
         roots[path].push_back(type.name.empty() ? "type " + std::to_string(type.type_id) : type.name);
+    }
+    for (const AiHintObject* marker : scripted_map_objects(setup)) {
+        const auto path = "Data/Scripts/GameObject/" + upper(marker->lua_script) + ".lua";
+        if (authoritative::ModuleManifest::normalise(path)) roots[path].push_back("map object type " + std::to_string(marker->type));
     }
     for (auto& [path, types] : roots) {
         static_cast<void>(path);

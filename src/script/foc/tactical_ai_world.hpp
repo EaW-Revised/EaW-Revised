@@ -84,6 +84,37 @@ inline std::shared_ptr<const std::vector<ViewUnit>> build_hint_rows(const AiSetu
     return std::make_shared<const std::vector<ViewUnit>>(std::move(rows));
 }
 
+// #10843: the original creates the Spawn_Effect of an invulnerability or heal delivery as an object attached to each
+// recipient, so a script finds it (Find_First_Object) and searches from it. Rows like the hint rows, at the recipient's
+// position and owner, derived from the published deliveries; a newer delivery has the higher id.
+inline void add_status_rows(WorldView& view, const std::span<const tactical::AbilitySpawnState> spawns,
+    const std::map<tactical::TypeId, tactical::TypeId>& types) {
+    std::vector<ViewUnit> rows;
+    for (const auto& spawn : spawns) {
+        const auto type = types.find(spawn.type);
+        if (type == types.end()) continue;
+        for (const auto& recipient : spawn.recipients) {
+            if ((recipient.expires & tactical::status_particle_entry) == 0) continue;
+            const ViewUnit* host = view.find(recipient.target);
+            if (host == nullptr) continue;
+            constexpr sim::EntityId low = (sim::EntityId{1} << 20U) - 1U;
+            ViewUnit row;
+            row.id = status_object_namespace | ((spawn.id & low) << 20U) | (recipient.target & low);
+            row.type = type->second;
+            row.owner = host->owner;
+            row.position = host->position;
+            row.rotation = host->rotation;
+            row.visible_to = ~std::uint64_t{};
+            row.ai_excluded = true;
+            rows.push_back(std::move(row));
+        }
+    }
+    if (rows.empty()) return;
+    if (view.hint_rows) rows.insert(rows.end(), view.hint_rows->begin(), view.hint_rows->end());
+    std::sort(rows.begin(), rows.end(), [](const ViewUnit& left, const ViewUnit& right) { return left.id < right.id; });
+    view.hint_rows = std::make_shared<const std::vector<ViewUnit>>(std::move(rows));
+}
+
 // One spare per tactical host. Evaluator memos and other readers may retain a publication
 // across multiple barriers. Only its last owner's release can recycle the two large arrays.
 // Every publication has a fresh identity and fresh metadata, even on a failed preparation.
@@ -135,7 +166,8 @@ inline void size_view_rows(WorldView& view, std::size_t physical, std::size_t hi
 
 inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSession& world, const tactical::TacticalSnapshot& snapshot,
     const sim::PartitionExecutor* executor = nullptr,
-    std::shared_ptr<const std::vector<ViewUnit>> hint_rows = nullptr, const TacticalViewBuffers* buffers = nullptr) {
+    std::shared_ptr<const std::vector<ViewUnit>> hint_rows = nullptr, const TacticalViewBuffers* buffers = nullptr,
+    const std::map<tactical::TypeId, tactical::TypeId>* status_types = nullptr) {
     auto view = buffers ? buffers->acquire() : std::make_shared<WorldView>();
     view->hint_rows = std::move(hint_rows);
     view->tick = world.completed_tick();
@@ -312,6 +344,7 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
     view->physical_references.reserve(view->script_references.size());
     for (const auto& [reference, physical] : view->script_references) view->physical_references.emplace_back(physical, reference);
     std::sort(view->physical_references.begin(), view->physical_references.end());
+    if (status_types && !status_types->empty()) add_status_rows(*view, snapshot.ability_spawns(), *status_types);
     return view;
 }
 

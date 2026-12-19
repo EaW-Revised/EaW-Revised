@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ui/font_provider.hpp"
 #include "ui/kit.hpp"
 #include "eawr/presentation/ui/hud_shell.hpp"
 #include "eawr/presentation/ui/fonts.hpp"
@@ -110,6 +111,15 @@ public:
         queue_redraw();
     }
     void set_horizontal_alignment(const godot::HorizontalAlignment value) { alignment_ = value; queue_redraw(); }
+    // SGC-17: draws the line as the original's text button does (draw_retail_text): the face's device widths when it
+    // authors them, else `font`'s advances, and a solid one pixel black ring.
+    void set_ring_font(godot::Ref<godot::Font> font, std::shared_ptr<const std::vector<std::uint8_t>> widths) {
+        if (ring_font_ == font && ring_widths_ == widths) return;
+        ring_font_ = std::move(font);
+        ring_widths_ = std::move(widths);
+        update_minimum_size();
+        queue_redraw();
+    }
     [[nodiscard]] godot::HorizontalAlignment get_horizontal_alignment() const { return alignment_; }
     void set_colour(const godot::Color& colour) {
         look_.text.colour = {static_cast<std::uint8_t>(std::lround(colour.r * 255)),
@@ -124,17 +134,34 @@ public:
     }
     [[nodiscard]] godot::Vector2 _get_minimum_size() const override {
         // Height is the authored band, even when the glyph cell is taller.
+        if (ring_font_.is_valid() && pixels_ > 0)
+            return godot::Vector2(static_cast<float>(retail_text_width(ring_text(), pixels_, value_)), 0);
         return renderer_.font.is_valid() && pixels_ > 0
             ? godot::Vector2(renderer_.font->get_string_size(value_, godot::HORIZONTAL_ALIGNMENT_LEFT, -1, pixels_).x, 0)
             : godot::Vector2{};
     }
     void _draw() override {
+        if (ring_font_.is_valid() && pixels_ > 0) { draw_ring(); return; }
         renderer_.draw_cell(*this, look_, value_, godot::Rect2(godot::Vector2{}, get_size()),
             pixels_, alignment_, scale_, outline_pixels_);
     }
 protected:
     static void _bind_methods() {}
 private:
+    void draw_ring() {
+        const auto cell = renderer_.cell ? renderer_.cell(pixels_) : presentation::ui::TextCell{};
+        const float ascent = cell.ascent > 0 ? static_cast<float>(cell.ascent) : ring_font_->get_ascent(pixels_);
+        const float height = cell.ascent > 0 ? static_cast<float>(cell.ascent + cell.descent) : ring_font_->get_height(pixels_);
+        const float width = _get_minimum_size().x;
+        const float x = alignment_ == godot::HORIZONTAL_ALIGNMENT_RIGHT ? get_size().x - width
+            : alignment_ == godot::HORIZONTAL_ALIGNMENT_CENTER ? (get_size().x - width) / 2.0F : 0.0F;
+        draw_retail_text(*this, ring_text(), pixels_, value_,
+            godot::Vector2(std::round(x), std::round((get_size().y - height) / 2.0F + ascent)), colour(), true,
+            godot::Color(0, 0, 0, colour().a));
+    }
+    [[nodiscard]] RetailText ring_text() const { return {ring_font_, false, ring_widths_}; }
+    godot::Ref<godot::Font> ring_font_;
+    std::shared_ptr<const std::vector<std::uint8_t>> ring_widths_;
     HudIconTextRenderer renderer_;
     presentation::ui::HudIconText look_;
     godot::String value_;

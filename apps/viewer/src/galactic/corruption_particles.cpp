@@ -144,7 +144,7 @@ bool CorruptionParticles::service_effects(std::span<const viewer::galactic::Gala
 }
 
 bool CorruptionParticles::service_model_particles(const std::span<const GalacticModelParticle> desired,
-    const FixedCamera& camera, const double elapsed, std::string& failure) {
+    const bool backdrop, const FixedCamera& camera, const double elapsed, std::string& failure) {
     const auto key_of = [](const GalacticModelParticle& item) { return std::pair{item.object, item.ordinal}; };
     for (auto it = model_particles_.begin(); it != model_particles_.end();) {
         const auto found = std::find_if(desired.begin(), desired.end(), [&](const auto& item) {
@@ -165,24 +165,28 @@ bool CorruptionParticles::service_model_particles(const std::span<const Galactic
             if (inserted) {
                 if (auto bytes = filesystem_->open(item.effect)) {
                     if (auto loaded = particles::load_alo(bytes.value(), std::string(item.effect)); loaded) {
-                        if (std::none_of(loaded.value().emitters.begin(), loaded.value().emitters.end(),
-                                [](const auto& emitter) { return emitter.mesh_mode != particles::MeshSpawnMode::disabled; })) {
-                            // Backdrop model effects (layers above the planets) are the galaxy shooting-star path.
-                            loaded.value().base_level_sampling = true;
-                            entry->second = std::move(loaded.value());
-                        }
+                        // Backdrop model effects (layers above the planets) are the galaxy shooting-star path.
+                        loaded.value().base_level_sampling = backdrop;
+                        entry->second = std::move(loaded.value());
                     }
                 }
-                if (!entry->second) std::clog << "galactic model particle could not be loaded or needs a mesh binding: "
-                                              << item.effect << '\n';
+                if (!entry->second) std::clog << "galactic model particle could not be loaded: " << item.effect << '\n';
             }
             if (!entry->second || entry->second->emitters.empty()) continue;
+            const bool needs_mesh = std::any_of(entry->second->emitters.begin(), entry->second->emitters.end(),
+                [](const auto& emitter) { return emitter.mesh_mode != particles::MeshSpawnMode::disabled; });
+            if (needs_mesh && !item.mesh) continue;
             const auto capacity = particles::continuous_capacity(*entry->second, 4096);
-            auto spawned = budget_.spawn(*registry_, *entry->second, ++seed_, capacity);
+            auto spawned = budget_.spawn(*registry_, *entry->second, ++seed_, capacity,
+                needs_mesh ? std::optional(item.mesh->binding) : std::nullopt);
             if (!spawned) { failure = core::format_diagnostic(spawned.error()); return false; }
             if (!spawned.value()) continue;
             live = model_particles_.emplace(key, ModelParticle{*spawned.value(), std::string(item.model),
-                std::string(item.effect)}).first;
+                std::string(item.effect), needs_mesh}).first;
+        }
+        if (live->second.meshed) {
+            auto placed = registry_->set_mesh_frame(live->second.handle, item.mesh_frame);
+            if (!placed) { failure = core::format_diagnostic(placed.error()); return false; }
         }
         auto posed = registry_->set_frame(live->second.handle, item.frame);
         if (!posed) { failure = core::format_diagnostic(posed.error()); return false; }

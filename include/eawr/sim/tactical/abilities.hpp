@@ -251,6 +251,28 @@ struct WeakenProfile {
     std::string status_effect{};
     friend bool operator==(const WeakenProfile&, const WeakenProfile&) = default;
 };
+// #10843, LR11-12: Projectile_Cause_Invulnerability_*. The original target is handled first without the radius and mask;
+// further allies (and the owner) need capacity left, a positive radius and the mask. Duration is in logical frames.
+struct InvulnerabilityProfile {
+    bool on_detonation{};
+    math::Fixed radius{};
+    std::uint32_t duration_frames{}, max_targets{};
+    std::uint64_t categories{};
+    std::string status_effect{};
+    TypeId status_type{}; // the Spawn_Effect object each recipient gets, and its Particle_Lifetime_Frames
+    std::uint32_t status_frames{};
+    friend bool operator==(const InvulnerabilityProfile&, const InvulnerabilityProfile&) = default;
+};
+// #10843, LR11-13: Projectile_Instant_Heal_*. An instant hull-health write, no duration.
+struct InstantHealProfile {
+    bool on_detonation{};
+    math::Fixed radius{}, health_increase{};
+    std::uint64_t categories{};
+    std::string status_effect{};
+    TypeId status_type{};
+    std::uint32_t status_frames{};
+    friend bool operator==(const InstantHealProfile&, const InstantHealProfile&) = default;
+};
 struct SpawnedAbilityProfile {
     TypeId type{};
     math::Fixed damage{}, reach{}, z_offset{};
@@ -258,6 +280,8 @@ struct SpawnedAbilityProfile {
     bool shield_damage{true}, hitpoint_damage{true};
     BlastProfile blast;
     WeakenProfile weaken;
+    InvulnerabilityProfile invulnerability; // #10843
+    InstantHealProfile heal; // #10843
     // WCB-02 and WFP-01: ordinary projectile flight, and owner-only fog source data.
     math::Fixed speed{}, max_travel{};
     std::optional<math::Fixed> lifetime{};
@@ -271,6 +295,9 @@ struct WeakenRecipient {
     std::uint64_t expires{};
     friend constexpr bool operator==(const WeakenRecipient&, const WeakenRecipient&) = default;
 };
+// #10843: a recipient entry whose expiry carries this bit is the status particle object of an invulnerability or heal
+// delivery (attached to the target until the remaining bits' tick), not a timed effect on it.
+inline constexpr std::uint64_t status_particle_entry = std::uint64_t{1} << 63;
 // WHE-28/29/61: independent spawned object identity and its surviving timed recipients.
 struct AbilitySpawnState {
     std::uint64_t id{};
@@ -479,6 +506,11 @@ struct AbilityTable {
 };
 
 inline constexpr std::uint32_t max_ability_frames = 30U * 3600U;
+// #10843: the two spawned-object kinds a space unit carries beyond the 32 space kinds (the original takes the kind from the
+// type table in both domains). Their command payloads follow the land rule: an object when targeted (AB-09), else none.
+[[nodiscard]] constexpr bool space_spawned_object_kind(const AbilityKind kind) noexcept {
+    return kind == AbilityKind::targeted_invulnerability || kind == AbilityKind::area_effect_heal;
+}
 // WLD-02a: a LASER_DEFENSE run is the one time limit not held to an hour. The original counts it in a signed 32-bit
 // integer, and an authored duration that integer cannot hold leaves the shield up for good.
 inline constexpr std::uint32_t max_defence_frames = std::numeric_limits<std::int32_t>::max();

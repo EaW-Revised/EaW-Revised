@@ -536,6 +536,9 @@ inline constexpr sim::EntityId hint_object_namespace = sim::EntityId{1} << 62;
 // BHR-07: the references of AiSetup::map_objects, a part of the hint namespace the hint list never reaches.
 inline constexpr sim::EntityId map_object_namespace = hint_object_namespace | (sim::EntityId{1} << 40);
 // True for a reference inside the hint-object namespace (never a script-creation reference, bit 63).
+// #10843: the status particle objects of invulnerability and heal deliveries, rows of the script world only (inside the
+// hint namespace: no order or AI selection takes them).
+inline constexpr sim::EntityId status_object_namespace = hint_object_namespace | (sim::EntityId{1} << 41);
 [[nodiscard]] constexpr bool is_hint_object(const sim::EntityId id) noexcept {
     return (id & hint_object_namespace) != 0 && (id & sim::tactical::script_creation_namespace) == 0;
 }
@@ -551,6 +554,8 @@ struct AiHintObject {
     // Map hint objects only: where the placement stands. Absent for an entry whose object is a physical entity.
     std::optional<sim::math::Vec3> position;
     sim::math::Quat rotation{sim::math::identity_quat()};
+    // MAT-23: the object script a map object that is no unit runs (its type's Lua_Script), blank when it runs none.
+    std::string lua_script{};
 };
 
 // L-55 (#8532): a campaign battle's GlobalValue registry continues the campaign's, one store per game. The campaign owner
@@ -619,6 +624,8 @@ struct AiSetup {
     // or nebula, from the same unit tables the simulation reads for hazards. The objects are the live ones of the world view, so a
     // field the start admits (or a script spawns) is found whatever its path in. Never saved, hashed or a replay input.
     std::map<sim::tactical::TypeId, std::uint8_t> space_field_kinds;
+    // #10843: spawned ability projectile type -> the Spawn_Effect object type its recipients get, from the unit tables.
+    std::map<sim::tactical::TypeId, sim::tactical::TypeId> status_particle_types;
     // The galactic planets of the campaign this battle belongs to, ascending (FindPlanet.Get_All_Planets reads the first game
     // mode, the galaxy, in a campaign battle). Rebuilt from the campaign plan whenever the child is prepared; never saved, never
     // part of the closure hash or a replay input. Empty in a skirmish, which has no planet objects.

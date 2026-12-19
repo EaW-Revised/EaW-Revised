@@ -342,21 +342,32 @@ bool MapMode::State::prepare_game_menu(const bool finish) {
     return true;
 }
 
-bool MapMode::State::queue_game_menu_prewarm(const EnqueueLoadStep& enqueue) {
-    if (!menu_host || !menu_host->get_viewport()) {
-        game_menu_prewarm_failed = true;
-        return true;
+void MapMode::State::plan_game_menu_prewarm(Node3D& host) {
+    menu_host = &host;
+    game_menu_deferred = true;
+}
+
+// After Begin, a few steps of the menu's build and theme a frame, until it is built. The menu pauses the battle when it
+// opens, so an Escape that comes first waits for the end of these steps (a few frames at a larger budget) instead of
+// building the whole menu in one frame.
+void MapMode::State::service_deferred_game_menu() {
+    if (!game_menu_deferred) return;
+    if (menu_handler || game_menu_prewarm_failed || !live_session || !menu_host || !menu_host->get_viewport()) {
+        game_menu_deferred = false;
+        return;
     }
-    if (prepare_game_menu(false)) return true;
-    if (!game_menu) {
-        // The synchronous path also ignores a failed prewarm and keeps building the HUD.
-        game_menu_prewarm_failed = true;
-        return true;
-    }
-    // One build stage or a few theme steps per call: the pump calls it again for the rest of its frame budget (no yield:
-    // a frame per call made the in-game menu's several hundred small steps the longest part of a light battle's load).
-    enqueue([this, enqueue] { return queue_game_menu_prewarm(enqueue); });
-    return true;
+    if (live_session->phase() != LiveSessionView::Phase::running || (loading != nullptr && loading->shown())) return;
+    const auto budget = game_menu_open_wanted ? std::chrono::milliseconds(8) : std::chrono::microseconds(1500);
+    const auto deadline = std::chrono::steady_clock::now() + budget;
+    bool done = false;
+    do {
+        done = prepare_game_menu(false);
+        if (!done && !game_menu) { game_menu_prewarm_failed = true; break; }
+    } while (!done && std::chrono::steady_clock::now() < deadline);
+    if (!done && !game_menu_prewarm_failed) return;
+    game_menu_deferred = false;
+    if (done) UtilityFunctions::print("EAWR in-game menu prepared after Begin");
+    if (std::exchange(game_menu_open_wanted, false) && done) static_cast<void>(open_game_menu());
 }
 
 bool MapMode::State::open_game_menu() {
@@ -370,6 +381,10 @@ bool MapMode::State::open_game_menu() {
     if (menu_host == nullptr || !filesystem) return false;
     if (game_menu != nullptr && !UtilityFunctions::is_instance_id_valid(game_menu_id)) game_menu = nullptr;
     if (game_menu != nullptr && game_menu->shown()) return true;
+    if (game_menu_deferred) {
+        game_menu_open_wanted = true; // the prewarm ends in the next frames, then this opens the menu
+        return true;
+    }
     if (!prepare_game_menu(true)) return false;
     EawrOptionsScreen::Options screen_options;
     if (live_session->can_save()) {
@@ -427,6 +442,7 @@ bool MapMode::State::save_battle(const std::string& name, const bool overwrite) 
 }
 
 void MapMode::State::service_game_menu() {
+    service_deferred_game_menu();
     if (live_session) static_cast<void>(live_session->service_save());
     if (!menu_open) return;
     if (game_menu != nullptr && !UtilityFunctions::is_instance_id_valid(game_menu_id)) game_menu = nullptr;
@@ -479,7 +495,7 @@ bool MapMode::State::build_hud(Node3D& host, const std::optional<std::string>& c
     // #558: the overlay's parent; `--eawr-perf-overlay on` shows it from the first frame.
     perf_host = &host;
     menu_host = &host;
-    if (!options.attract && live_session && !menu_handler && !game_menu_prewarm_failed)
+    if (!options.attract && live_session && !menu_handler && !game_menu_prewarm_failed && !game_menu_deferred)
         static_cast<void>(prepare_game_menu(true));
     if (perf_requested) set_perf_overlay(true);
     if (!hud_options) return true;

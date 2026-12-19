@@ -3631,6 +3631,161 @@ static void controller_delayed_spawn_attribution() {
     }
 }
 
+// #10843, LR11-12/13, WLAB-25/28: TARGETED_INVULNERABILITY and AREA_EFFECT_HEAL are spawned-object abilities in space too. The
+// invulnerability object is created at the ally and flags it for the authored frames; the heal object writes hull at once.
+void test_space_spawned_object_abilities() {
+    using K = tactical::AbilityKind;
+    expect(tactical::ability_kind("TARGETED_INVULNERABILITY") == K::targeted_invulnerability
+            && tactical::ability_kind("AREA_EFFECT_HEAL") == K::area_effect_heal,
+        "#10843: the space kind table names both spawned-object kinds");
+    for (const auto kind : {K::targeted_invulnerability, K::area_effect_heal}) {
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            auto initial = setup();
+            initial.units = {{1, plain_type, 1, at(0, 0), math::identity_quat(), {}},
+                {2, frigate_type, 2, at(100, 0), math::identity_quat(), {}},
+                {3, corvette_type, 1, at(100, 0), math::identity_quat(), {}},
+                {4, corvette_type, 1, at(500, 0), math::identity_quat(), {}}};
+            auto health = durability();
+            for (auto& row : health.profiles) { row.max_shields = {}; row.shield_refresh = {}; }
+            tactical::AbilityProfile ability;
+            ability.kind = kind; ability.recharge_frames = 20;
+            ability.spawned = tactical::SpawnedAbilityProfile{};
+            auto& spawned = *ability.spawned;
+            spawned.type = 0x1122334455667788ULL; spawned.damage_type = 0;
+            if (kind == K::targeted_invulnerability) {
+                spawned.invulnerability.on_detonation = true; spawned.invulnerability.duration_frames = 4;
+                spawned.invulnerability.max_targets = 1; spawned.invulnerability.categories = 2;
+                spawned.invulnerability.status_type = 0x77; spawned.invulnerability.status_frames = 9;
+            } else {
+                spawned.heal.on_detonation = true; spawned.heal.radius = units(120);
+                spawned.heal.health_increase = units(5); spawned.heal.categories = 2;
+                spawned.heal.status_type = 0x77; spawned.heal.status_frames = 9;
+            }
+            tactical::AbilityTable table; table.profiles = {unit_of(plain_type, ability)};
+            tactical::CombatTable combat;
+            for (const auto type : {corvette_type, frigate_type, plain_type}) {
+                tactical::CombatProfile profile; profile.type_id = type; profile.category_bits = 2;
+                profile.collision = tactical::CollisionBox{at(-10, -10, -10), at(10, 10, 10)};
+                combat.profiles.push_back(profile);
+            }
+            auto created = tactical::TacticalSession::create(initial,
+                std::vector<tactical::SensorProfile>{{corvette_type, units(1000)}, {frigate_type, units(1000)}, {plain_type, units(1000)}},
+                health, {}, std::nullopt, combat, {}, table);
+            expect(static_cast<bool>(created), "#10843: spawned-object fixture creates");
+            if (!created) continue;
+            auto world = std::move(created).value();
+            tactical::AbilityPayload input{kind, tactical::AbilityAction::activate};
+            if (kind == K::targeted_invulnerability) input.target = 3;
+            // Unit 3 (and the far unit 4) lose hull first, so the heal has something to restore.
+            expect(static_cast<bool>(world.submit(command(0, 1, 0, 3, tactical::DamagePayload{units(20), tactical::hull_target}))),
+                "#10843: setup damage to the ally");
+            expect(static_cast<bool>(world.submit(command(0, 1, 1, 4, tactical::DamagePayload{units(20), tactical::hull_target}))),
+                "#10843: setup damage to the far unit");
+            expect(static_cast<bool>(world.submit(command(2, 1, 2, 1, input))), "#10843: the ability command submits");
+            // An enemy target is refused for the friendly-only kind; for the heal this probe lands inside its recharge.
+            tactical::AbilityPayload refused = input;
+            if (kind == K::targeted_invulnerability) refused.target = 2;
+            expect(static_cast<bool>(world.submit(command(10, 1, 3, 1, refused))), "#10843: the probe command submits");
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            std::vector<std::string> hashes;
+            const auto full = health.profiles.front().max_hull;
+            Fixed damaged_before{}, damaged_far{};
+            bool flagged_seen = false, flag_released = false;
+            std::map<eawr::sim::EntityId, unsigned> status_frames_seen; // published status particle entries per recipient
+            for (unsigned frame = 0; frame < 40; ++frame) {
+                const auto step = world.step(executor);
+                expect(static_cast<bool>(step), "#10843: step succeeds");
+                if (!step) break;
+                hashes.push_back(step.value().state_sha256);
+                for (const auto& delivery : step.value().snapshot->ability_spawns())
+                    for (const auto& recipient : delivery.recipients)
+                        if ((recipient.expires & tactical::status_particle_entry) != 0) ++status_frames_seen[recipient.target];
+                const auto checkpoint = world.save_checkpoint_state();
+                const bool flagged = checkpoint && !checkpoint.value().empty() && checkpoint.value()[0] == 40;
+                if (frame == 1) { damaged_before = world.durability_state(3)->hull; damaged_far = world.durability_state(4)->hull; }
+                if (kind == K::targeted_invulnerability) {
+                    flagged_seen = flagged_seen || flagged;
+                    if (flagged_seen && !flagged) flag_released = true;
+                    if (frame == 2) {
+                        const auto spawns = step.value().snapshot->ability_spawns();
+                        expect(spawns.size() == 1 && spawns.front().position == at(100, 0)
+                                && spawns.front().recipients == std::vector<tactical::WeakenRecipient>{{3, 0}},
+                            "WLAB-25: the object is created at the target with it as the original target");
+                    }
+                }
+            }
+            expect(damaged_before.raw() < full.raw() && damaged_far.raw() < full.raw(), "#10843: the setup damage landed");
+            if (kind == K::targeted_invulnerability)
+                expect(flagged_seen && flag_released, "LR11-12: the ally is flagged for the object's frames, then released");
+            else {
+                expect(world.durability_state(3)->hull.raw() == damaged_before.raw() + units(5).raw(),
+                    "LR11-13: a damaged ally in radius gains the authored health");
+                expect(world.durability_state(4)->hull == damaged_far,
+                    "LR11-13: an ally outside the radius is not healed");
+            }
+            expect(status_frames_seen.contains(3) && status_frames_seen[3] == 9 && !status_frames_seen.contains(4)
+                    && !status_frames_seen.contains(2),
+                "#10843: each recipient keeps its status particle for the particle's lifetime, others get none");
+            if (reference.empty()) reference = hashes;
+            else expect(hashes == reference, "#10843: spawned-object abilities hash equal on 1/2/4/8 workers");
+        }
+    }
+}
+
+// #10843: two casts on one ally add their frames (Add_Invulnerability_Frames), so the second is not lost.
+void test_overlapping_invulnerability() {
+    using K = tactical::AbilityKind;
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        std::array<unsigned, 2> flagged_frames{};
+        std::vector<std::string> hashes;
+        for (const unsigned casts : {1U, 2U}) {
+            auto initial = setup();
+            initial.units = {{1, plain_type, 1, at(0, 0), math::identity_quat(), {}},
+                {2, plain_type, 1, at(0, 100), math::identity_quat(), {}},
+                {3, corvette_type, 1, at(100, 0), math::identity_quat(), {}}};
+            tactical::AbilityProfile ability;
+            ability.kind = K::targeted_invulnerability; ability.recharge_frames = 100;
+            ability.spawned = tactical::SpawnedAbilityProfile{};
+            ability.spawned->type = 0x1122334455667788ULL;
+            ability.spawned->invulnerability.on_detonation = true;
+            ability.spawned->invulnerability.duration_frames = 6;
+            ability.spawned->invulnerability.max_targets = 1;
+            tactical::AbilityTable table; table.profiles = {unit_of(plain_type, ability)};
+            tactical::CombatTable combat;
+            for (const auto type : {corvette_type, plain_type}) {
+                tactical::CombatProfile profile; profile.type_id = type; profile.category_bits = 2;
+                profile.collision = tactical::CollisionBox{at(-10, -10, -10), at(10, 10, 10)};
+                combat.profiles.push_back(profile);
+            }
+            auto created = tactical::TacticalSession::create(initial,
+                std::vector<tactical::SensorProfile>{{corvette_type, units(1000)}, {plain_type, units(1000)}},
+                durability(), {}, std::nullopt, combat, {}, table);
+            expect(static_cast<bool>(created), "#10843: overlap fixture creates");
+            if (!created) continue;
+            auto world = std::move(created).value();
+            tactical::AbilityPayload input{K::targeted_invulnerability, tactical::AbilityAction::activate};
+            input.target = 3;
+            expect(static_cast<bool>(world.submit(command(0, 1, 0, 1, input))), "#10843: the first cast submits");
+            if (casts == 2) expect(static_cast<bool>(world.submit(command(3, 1, 1, 2, input))), "#10843: the second cast submits");
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            for (unsigned frame = 0; frame < 30; ++frame) {
+                const auto step = world.step(executor);
+                expect(static_cast<bool>(step), "#10843: overlap step succeeds");
+                if (!step) break;
+                hashes.push_back(step.value().state_sha256);
+                const auto checkpoint = world.save_checkpoint_state();
+                if (checkpoint && !checkpoint.value().empty() && checkpoint.value()[0] == 40) ++flagged_frames[casts - 1];
+            }
+        }
+        expect(flagged_frames[0] > 0 && flagged_frames[1] == flagged_frames[0] + 6,
+            "LR11-12: the second cast's frames are added to the running countdown");
+        if (reference.empty()) reference = hashes;
+        else expect(hashes == reference, "#10843: overlapping invulnerability hashes equal on 1/2/4/8 workers");
+    }
+}
+
 void test_spawned_hero_abilities() {
     controller_delayed_spawn_attribution();
     using K = tactical::AbilityKind;

@@ -128,7 +128,8 @@ public:
         scripts_ = &scripts;
         host_->world = &world;
         host_->snapshot = world.snapshot();
-        host_->view = build_view(world, *host_->snapshot, nullptr, hint_rows_);
+        host_->view = build_view(world, *host_->snapshot, nullptr, hint_rows_, nullptr,
+            &host_->setup.status_particle_types);
         const sim::InlineExecutor executor;
         // A root chunk may create threads before Base_Definitions/Object are
         // delivered. Fresh attachments still initialize at the first barrier.
@@ -285,7 +286,8 @@ public:
     }
 
     core::Result<void> initialize_fresh(const tactical::TacticalSession& world, ScriptScheduler& scripts) override {
-        host_->view = build_view(world, *world.snapshot(), nullptr, hint_rows_);
+        host_->view = build_view(world, *world.snapshot(), nullptr, hint_rows_, nullptr,
+            &host_->setup.status_particle_types);
         host_->world = &world;
         host_->snapshot = world.snapshot();
         // L-55: a campaign battle starts from the campaign's registry (#8532); the scorer's start writes follow. Both are
@@ -372,7 +374,8 @@ public:
             || has_scoring != unsigned(bool(host_->setup.scoring)) || has_goals != unsigned(bool(goals_))
             || (!has_scoring && !scoring.empty()) || (!has_goals && !native.empty())) return refuse();
         host_->world = &world; host_->snapshot = world.snapshot();
-        host_->view = build_view(world, *host_->snapshot, nullptr, hint_rows_);
+        host_->view = build_view(world, *host_->snapshot, nullptr, hint_rows_, nullptr,
+            &host_->setup.status_particle_types);
         scoring_seed_.clear(); // L-55: the saved registry already holds the scorer's start writes
         if (goals_) {
             const std::vector<std::uint8_t> state(native.begin(), native.end());
@@ -465,7 +468,8 @@ public:
         executor_ = &executor;
         host_->view = [&] {
             core::tick_profile::Scope scope("serial.ai.view");
-            return build_view(world, *tick.snapshot, &executor, hint_rows_, &view_buffers_);
+            return build_view(world, *tick.snapshot, &executor, hint_rows_, &view_buffers_,
+                &host_->setup.status_particle_types);
         }();
         host_->world = &world;
         host_->snapshot = tick.snapshot;
@@ -795,6 +799,15 @@ core::Result<void> tactical_ai_detail::service_objects(const sim::PartitionExecu
     if (!prepared) return prepared;
     std::vector<authoritative::ObjectScript> objects;
     for (auto& proposal : proposed) if (proposal) objects.push_back(std::move(*proposal));
+    // MAT-23: a scripted marker is a hidden view row, not a unit; it attaches like one and never dies.
+    std::uint64_t allocation = first_map_object_allocation;
+    for (const AiHintObject* marker : scripted_map_objects(host_->setup)) {
+        ++allocation;
+        auto module = "Data/Scripts/GameObject/" + upper(marker->lua_script) + ".lua";
+        if (host_->omitted_object_scripts.contains(module)) continue;
+        objects.push_back({{handle_game_object, marker->entity}, allocation, first_object_instance + allocation,
+            std::move(module)});
+    }
     auto reconciled = scripts.reconcile_objects(std::move(objects));
     if (!reconciled) return core::Result<void>::failure(reconciled.error());
     auto diagnostics = std::move(reconciled).value();

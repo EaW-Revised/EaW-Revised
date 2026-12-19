@@ -658,13 +658,16 @@ void object_turn_contracts() {
             && global_number(session, 2, "Count") == 1, "story barrier advances the same tick without pumping scoring twice");
     }
     {
-        // SSU-05: a handle is a physical object ID or a direct-creation reference; nothing between is accepted.
+        // SSU-05: a handle is a physical object ID, a direct-creation reference or (MAT-23) a map object that is no unit
+        // (from bit 62); nothing between is accepted.
         const std::uint64_t creation = std::uint64_t{1} << 63;
         Session session = make_object_session({3});
-        for (const std::uint64_t bad : {creation, std::uint64_t{1} << 37, (std::uint64_t{1} << 62) | 5U}) {
+        for (const std::uint64_t bad : {creation, std::uint64_t{1} << 37, (std::uint64_t{1} << 61) | 5U}) {
             const auto refused = session.scheduler->reconcile_objects({{auth::Handle{1, bad}, 1, bad, "Obj.lua"}});
             expect(!refused, "SSU-05: an object handle outside the physical IDs and the creation namespace is refused");
         }
+        expect(session.scheduler->reconcile_objects({{auth::Handle{1, (std::uint64_t{1} << 62) | 5U}, 1,
+            std::uint64_t{1} << 40, "Obj.lua"}}).has_value(), "MAT-23: a map object's handle is accepted");
         Session created = make_object_session({creation | 5U});
         const auto saved = created.scheduler->save();
         Session restored = make_object_session({creation | 5U});

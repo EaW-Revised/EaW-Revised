@@ -56,6 +56,8 @@ void test_cluster_bomb_and_reveal_ping();
 void test_mc30_object_script();
 void test_mc30_proximity_sample();
 void test_spawned_hero_abilities();
+void test_space_spawned_object_abilities();
+void test_overlapping_invulnerability();
 void test_buzz_team_request();
 void test_buzz_solo_craft();
 void test_buzz_droids();

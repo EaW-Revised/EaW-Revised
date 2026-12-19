@@ -192,6 +192,7 @@ struct ModelUpload final {
         std::size_t ordinal{}, bone{};
         std::string effect;
         int alternate{-1};
+        std::optional<particles::ProxyMeshBinding> mesh; // for emitters that spawn on the parent bone's mesh
     };
     std::vector<Proxy> proxies;
     std::optional<animation::Player> proxy_player;

@@ -3,6 +3,7 @@
 // (tests/presentation/renderer/test_input_routing.py).
 
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/presentation/ui/ability_buttons.hpp"
 #include "eawr/presentation/ui/command_sink.hpp"
 #include "eawr/presentation/audio/gift_notifications.hpp"
 #include "eawr/presentation/ui/input_routing.hpp"
@@ -229,6 +230,38 @@ void command_sink_contracts() {
             "targeted ability world click preserves target and hardpoint through the command sink");
         beam.target = sim::invalid_entity_id;
         expect(!ui::command_payload(beam), "targeted ability activation refuses a missing world target");
+    }
+    {
+        // #10843, WLAB-28: the button asks for a target, the pointer aims at a friendly unit, and the clicked unit
+        // travels through the sink into the command; without it the simulation refuses the command.
+        const auto index = ui::ability_index("TARGETED_INVULNERABILITY");
+        expect(ui::ability_targeted(index) && ui::ability_targets_friendly(index)
+                && !ui::ability_targets_friendly(ui::ability_index("ION_CANNON_SHOT")),
+            "the invulnerability button takes a friendly target first");
+        ui::AbilityButton button;
+        button.ability = index;
+        button.units = {4};
+        ui::ReadyAbilities ready;
+        ui::CardUnit card;
+        card.id = 4;
+        card.members = {4};
+        card.ability = index;
+        const std::vector<ui::CardUnit> cards{card};
+        ready.set_units(cards);
+        const auto request = ui::ability_click(button, false, ready);
+        expect(request && request->targeted && request->units == std::vector<sim::EntityId>{4},
+            "the ready invulnerability button raises a targeted request");
+        auto click = intent(ui::TacticalVerb::ability, {4}, {}, 12, 0, ui::CommandOrigin::world_click);
+        click.unit_ability = tactical::ability_kind(ui::ability_name(index));
+        ui::CommandScheduler sink(local_player);
+        expect(static_cast<bool>(sink.issue(click)), "the aimed invulnerability click is issued");
+        const auto issued = sink.take(0);
+        const auto* sent = issued.size() == 1 ? std::get_if<tactical::AbilityPayload>(&issued[0].payload) : nullptr;
+        expect(sent && sent->ability == tactical::AbilityKind::targeted_invulnerability
+                && sent->action == tactical::AbilityAction::activate && sent->target == 12,
+            "the clicked unit is the invulnerability command's target");
+        click.target = sim::invalid_entity_id;
+        expect(!sink.issue(click), "an unaimed invulnerability activation is refused at the sink");
     }
     // #531 (space-orders OR-20): an attack intent that names a hardpoint becomes an attack on it.
     auto on_hardpoint = intent(ui::TacticalVerb::attack, {4}, {}, 12, 0, ui::CommandOrigin::world_click);

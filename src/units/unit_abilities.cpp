@@ -476,7 +476,7 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
                 }
             } else if (kind == tactical::AbilityKind::harmonic_bomb || kind == tactical::AbilityKind::weaken_enemy
                 || kind == tactical::AbilityKind::self_destruct || kind == tactical::AbilityKind::cluster_bomb
-                || kind == tactical::AbilityKind::fow_reveal_ping) {
+                || kind == tactical::AbilityKind::fow_reveal_ping || tactical::space_spawned_object_kind(kind)) {
                 auto projectile_index = ability.spawned_projectile_index;
                 if (kind == tactical::AbilityKind::cluster_bomb) {
                     if (!unit.cluster_bomb || unit.cluster_bomb->name != ability.gui_activated_ability_name
@@ -513,6 +513,12 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
                     spawned.damage_type = damage_types.damage(projectile.damage_type);
                     spawned.blast = projectile.blast;
                     spawned.weaken = projectile.weaken;
+                    spawned.invulnerability = projectile.invulnerability; // #10843
+                    spawned.heal = projectile.heal;
+                    if (!spawned.invulnerability.status_effect.empty())
+                        spawned.invulnerability.status_type = assets::object_type_crc(spawned.invulnerability.status_effect);
+                    if (!spawned.heal.status_effect.empty())
+                        spawned.heal.status_type = assets::object_type_crc(spawned.heal.status_effect);
                     spawned.shield_damage = projectile.does_shield_damage;
                     spawned.hitpoint_damage = projectile.does_hitpoint_damage;
                     spawned.countdown_frames = frames(ability.bomb_countdown_seconds);

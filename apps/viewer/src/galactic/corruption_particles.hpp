@@ -3,6 +3,7 @@
 #include "corruption_visuals.hpp"
 #include "eawr/data/xml.hpp"
 #include "corruption_budget.hpp"
+#include "eawr/presentation/particles/proxy_binding.hpp"
 #include "particle_adapter.hpp"
 #include "scene_content.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -18,6 +19,9 @@ struct GalacticModelParticle final {
     std::string_view model;
     std::string_view effect;
     particles::EmitterFrame frame;
+    // Emitters that spawn on a mesh take the one on the proxy's parent bone (null: the model has none there).
+    const particles::ProxyMeshBinding* mesh{};
+    particles::MeshFrame mesh_frame{};
 };
 
 // WGP-19: the registry and backend live in the midground scene. This owner
@@ -37,7 +41,7 @@ public:
         const data::Catalog&, std::size_t layer, std::uint64_t logical_frame,
         const FixedCamera&, double elapsed, std::string& failure);
     [[nodiscard]] bool service_model_particles(std::span<const GalacticModelParticle>,
-        const FixedCamera&, double elapsed, std::string& failure);
+        bool backdrop, const FixedCamera&, double elapsed, std::string& failure);
     [[nodiscard]] std::size_t live_effects() const { return registry_->live_effects(); }
     [[nodiscard]] std::size_t resources() const { return registry_->live_backend_resources(); }
     [[nodiscard]] std::uint64_t particle_count() const { return particle_count_; }
@@ -67,7 +71,7 @@ private:
     std::map<viewer::galactic::ObjectId, Live> live_;
     std::map<std::uint64_t, Line> lines_;
     std::map<std::uint64_t, OneShot> one_shots_;
-    struct ModelParticle final { particles::EffectHandle handle{}; std::string model; std::string effect; };
+    struct ModelParticle final { particles::EffectHandle handle{}; std::string model; std::string effect; bool meshed{}; };
     std::map<std::pair<viewer::galactic::ObjectId, std::size_t>, ModelParticle> model_particles_;
     std::map<std::string, std::optional<particles::SystemDefinition>, std::less<>> model_systems_;
     std::uint64_t model_particle_count_{};
