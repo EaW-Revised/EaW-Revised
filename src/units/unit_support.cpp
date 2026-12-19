@@ -334,6 +334,8 @@ constexpr std::string_view hard_point_names[] = {"Engine", "Shield_Generator", "
     "Tractor_Beam", "Weapon_Laser", "Weapon_Missile", "Weapon_Torpedo", "Weapon_Ion_Cannon", "Weapon_Mass_Driver",
     "Weapon_Special", "Dummy_Art"};
 
+} // namespace
+
 // An enum value: `0x` hexadecimal or decimal, 64 bits.
 [[nodiscard]] std::optional<std::uint64_t> enum_number(const std::string_view text) {
     const auto value = trim(text);
@@ -345,6 +347,8 @@ constexpr std::string_view hard_point_names[] = {"Engine", "Shield_Generator", "
     if (error != std::errc{} || next != end || begin == end) return std::nullopt;
     return result;
 }
+
+namespace {
 
 void load_enum(const vfs::Vfs& filesystem, const std::string_view path, std::vector<EnumValue>& values,
                Report& report) {
@@ -687,12 +691,35 @@ std::optional<std::size_t> bone_index(const assets::Model& model, const std::str
     return std::nullopt;
 }
 
-std::optional<CollisionBounds> collision_bounds(
-    const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames, const bool model_box) {
+namespace {
+
+void include_point(std::optional<CollisionBounds>& box, const Vec3& point) {
+    if (!box) {
+        box = CollisionBounds{point, point};
+        return;
+    }
+    box->min = {std::min(box->min.x, point.x), std::min(box->min.y, point.y), std::min(box->min.z, point.z)};
+    box->max = {std::max(box->max.x, point.x), std::max(box->max.y, point.y), std::max(box->max.z, point.z)};
+}
+
+// The eight corners of a box, each moved by `frame` into `into`.
+void include_placed(std::optional<CollisionBounds>& into, const CollisionBounds& box, const sim::math::Mat3x4& frame) {
+    for (int corner = 0; corner < 8; ++corner) {
+        const Vec3 local{(corner & 1) != 0 ? box.max.x : box.min.x, (corner & 2) != 0 ? box.max.y : box.min.y,
+            (corner & 4) != 0 ? box.max.z : box.min.z};
+        if (const auto placed = sim::math::transform_point(frame, local)) include_point(into, placed.value());
+    }
+}
+
+enum class Meshes : std::uint8_t { collidable, model_box, every };
+
+std::optional<CollisionBounds> mesh_union(
+    const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames, const Meshes pick) {
     std::optional<CollisionBounds> result;
     for (const auto& mesh : model.meshes) {
         // FD-10: an authored model box wins over triangle collision, independently of its mask.
-        if (model_box ? !iequals(mesh.name, "COLLISIONBOX") : !mesh.collidable) continue;
+        if ((pick == Meshes::model_box && !iequals(mesh.name, "COLLISIONBOX"))
+            || (pick == Meshes::collidable && !mesh.collidable)) continue;
         const auto low = scene::fixed_from_binary32(mesh.bounds_min.x);
         const auto low_y = scene::fixed_from_binary32(mesh.bounds_min.y);
         const auto low_z = scene::fixed_from_binary32(mesh.bounds_min.z);
@@ -703,23 +730,14 @@ std::optional<CollisionBounds> collision_bounds(
         const auto frame = mesh.bone >= 0 && static_cast<std::size_t>(mesh.bone) < frames.size()
             ? frames[static_cast<std::size_t>(mesh.bone)]
             : sim::math::identity_matrix();
-        for (int corner = 0; corner < 8; ++corner) {
-            const Vec3 local{(corner & 1) != 0 ? high.value() : low.value(), (corner & 2) != 0 ? high_y.value() : low_y.value(),
-                (corner & 4) != 0 ? high_z.value() : low_z.value()};
-            const auto placed = sim::math::transform_point(frame, local);
-            if (!placed) continue;
-            const auto& point = placed.value();
-            if (!result) {
-                result = CollisionBounds{point, point};
-                continue;
-            }
-            result->min = {std::min(result->min.x, point.x), std::min(result->min.y, point.y), std::min(result->min.z, point.z)};
-            result->max = {std::max(result->max.x, point.x), std::max(result->max.y, point.y), std::max(result->max.z, point.z)};
-        }
-        if (model_box) break; // FD-10: the first authored named sub-object supplies the box
+        include_placed(result, {{low.value(), low_y.value(), low_z.value()}, {high.value(), high_y.value(), high_z.value()}},
+            frame);
+        if (pick == Meshes::model_box) break; // FD-10: the first authored named sub-object supplies the box
     }
     return result;
 }
+
+} // namespace
 
 bool rounded_model(const assets::Source& source) {
     const auto name = std::string_view(source.logical_path).substr(source.logical_path.find_last_of('/') + 1);
@@ -734,6 +752,21 @@ core::Result<Fixed> bone_value(const assets::Bone& bone, const std::size_t row, 
     const auto raw = value.value().raw();
     const auto steps = ((raw < 0 ? -raw : raw) + step / 2) / step * step;
     return core::Result<Fixed>::success(Fixed::from_raw(raw < 0 ? -steps : steps));
+}
+
+std::optional<CollisionBounds> collision_bounds(
+    const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames, const bool model_box) {
+    return mesh_union(model, frames, model_box ? Meshes::model_box : Meshes::collidable);
+}
+
+void add_attached_bounds(const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames,
+    const sim::math::Mat3x4& base, std::optional<CollisionBounds>& box) {
+    if (const auto attached = mesh_union(model, frames, Meshes::every)) include_placed(box, *attached, base);
+}
+
+void include_bounds(std::optional<CollisionBounds>& box, const CollisionBounds& added) {
+    include_point(box, added.min);
+    include_point(box, added.max);
 }
 
 void append_collision_meshes(const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames,
@@ -1021,6 +1054,13 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
             tables.constants.prediction_paths = data::retail::boolean(node->raw_text).value_or(false); // AU-82
         }
     }
+    {
+        // PU-15, AU-80..82: the built-in default is on, and only an authored boolean changes it.
+        bool placeholder_only = false;
+        const auto* node = constant_node(root, "Pay_As_You_Go", placeholder_only);
+        if (node != nullptr) data::tag_trace::used(node);
+        tables.constants.pay_as_you_go = node == nullptr || data::retail::boolean(node->raw_text).value_or(true);
+    }
     for (const auto space_tag : combat_scalars) {
         if (space_tag == "Under_Construction_Damage_Multiplier"
             && (tables.domain != sim::tactical::BattleDomain::space
@@ -1167,10 +1207,10 @@ std::optional<Fixed> clip_frames_per_second(const assets::Animation& clip) {
 
 // The model's collision bounds in the bind pose (the debug build's object-space bounds
 // recalculation, research E71-18): each collidable mesh's box moved by its bone's frame (the
-// centre transformed, each half extent the absolute row sums), united; the X and Y half
-// extents of the union. A model without a collidable mesh has the box +-1.
-std::optional<std::pair<Fixed, Fixed>> collision_half_extents(
-    const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames) {
+// centre transformed, each half extent the absolute row sums), united with the attached models'
+// box (#10434); the X and Y half extents of the union. With neither, the box is +-1.
+std::optional<std::pair<Fixed, Fixed>> collision_half_extents(const assets::Model& model,
+    const std::vector<sim::math::Mat3x4>& frames, const std::optional<CollisionBounds>& attached) {
     namespace math = sim::math;
     const Fixed one = Fixed::from_raw(Fixed::scale);
     std::optional<std::array<Fixed, 4>> box; // low x, low y, high x, high y
@@ -1225,6 +1265,14 @@ std::optional<std::pair<Fixed, Fixed>> collision_half_extents(
         for (std::size_t row = 0; row < 2; ++row) {
             b[row] = std::min(b[row], mesh_box[row]);
             b[row + 2] = std::max(b[row + 2], mesh_box[row + 2]);
+        }
+    }
+    if (attached) {
+        const std::array<Fixed, 4> added{attached->min.x, attached->min.y, attached->max.x, attached->max.y};
+        if (!box) box = added;
+        for (std::size_t row = 0; row < 2; ++row) {
+            (*box)[row] = std::min((*box)[row], added[row]);
+            (*box)[row + 2] = std::max((*box)[row + 2], added[row + 2]);
         }
     }
     if (!box) return std::pair{one, one};

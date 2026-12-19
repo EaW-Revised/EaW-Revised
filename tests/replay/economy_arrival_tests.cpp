@@ -1235,7 +1235,8 @@ void test_obey_rules_creation() {
         make.key = {0, human, 0};
         make.payload = tactical::ScriptCreateObjectPayload{ship_type, human, item.requested, reference, item.flags};
         expect(world->submit(make).has_value() && world->submit(poll(0, human, 1, {reference})).has_value(), item.name);
-        step_to(*world, 1);
+        // TL-20: the unit comes in through a reinforcement's hyperspace arrival and stands on its point at its end (PU-35).
+        step_to(*world, tactical::arrival_frames + 2);
         std::optional<tactical::UnitState> made;
         for (const auto& [held, unit] : world->script_references()) if (held == reference) made = world->unit_state(unit);
         expect(made && made->position.x == units(item.x) && made->position.y == units(item.y), item.name);
@@ -1304,7 +1305,8 @@ void test_obey_rules_cap_wait() {
             "TL-20 cap: Change_Owner frees the room");
         for (std::uint64_t tick = 455; tick < 458; ++tick)
             expect(battle->submit(poll(tick, human, 10 + tick, {reference})).has_value(), "TL-20 cap: the poll submits");
-        step_to(*battle, 458);
+        // TL-20: it stands on its point once its hyperspace arrival is over (PU-35).
+        step_to(*battle, 458 + tactical::arrival_frames + 2);
     }
     const auto landed = made(*world, reference);
     expect(landed && landed->position.x == units(-1000) && landed->position.y == units(2500),
@@ -1337,7 +1339,7 @@ void test_obey_rules_without_account() {
     expect(world.submit(tactical::PlayerCommand{{0, human, 0}, {},
                tactical::ScriptCreateObjectPayload{ship_type, 3, at(2000, 0), reference, tactical::script_creation_obey_rules}})
             .has_value() && world.submit(poll(0, human, 1, {reference})).has_value(), "TL-20: the account-less side's obeying creation submits");
-    step_to(world, 2);
+    step_to(world, tactical::arrival_frames + 2); // TL-20: on its point once its hyperspace arrival is over (PU-35)
     std::optional<tactical::UnitState> made;
     for (const auto& [held, unit] : world.script_references()) if (held == reference) made = world.unit_state(unit);
     expect(made && made->owner == 3 && made->position.x == units(1000) && made->position.y == units(0),
@@ -1590,7 +1592,6 @@ void test_reinforce_unit_poll_rounds() {
     if (!two || !three || !apart || !every) return;
     expect(!made(*two, 1) && made(*two, 2), "TL-20: two rounds are two tries, short of the third ring");
     const auto landed = made(*three, 1);
-    expect(landed && landed->position.x == units(1000) && landed->position.y == units(0), "TL-20: three rounds in one tick reach the third ring");
     for (auto* other : {&*apart, &*every}) {
         const auto same = made(*other, 1), open = made(*other, 2), first = made(*three, 2);
         expect(same && landed && same->entity_id == landed->entity_id && same->position == landed->position && open && first
@@ -1598,6 +1599,10 @@ void test_reinforce_unit_poll_rounds() {
             "TL-20: three orders and an order for every waiting creation end like one order of three rounds");
         expect(!made(*other, 3) && other->waiting_creation_owner(reference(3)) == ai, "TL-20: another player's creation still waits");
     }
+    // TL-20: the unit stands on the ring's point once its hyperspace arrival is over (PU-35).
+    step_to(*three, tactical::arrival_frames + 3);
+    const auto arrived = made(*three, 1);
+    expect(arrived && arrived->position.x == units(1000) && arrived->position.y == units(0), "TL-20: three rounds in one tick reach the third ring");
     // A full cap ends a try before it searches, so any number of rounds leaves the wait as one does.
     auto once = battle(1, {poll(1, human, 2, {}, 1)});
     auto often = battle(1, {poll(1, human, 2, {}, tactical::max_script_poll_rounds)});
@@ -1624,6 +1629,42 @@ void test_reinforce_unit_poll_rounds() {
     step_to(replayed.value(), 2);
     expect(replayed.value().state_sha256() == often->state_sha256() && resumed.value().state_sha256() == often->state_sha256(),
         "TL-20: the replay and the save of a wait with rounds reproduce the hash");
+}
+
+// TL-20: a Reinforce_Unit creation comes in as the original's space reinforcement brings it, through a reinforcement's
+// hyperspace arrival (PU-35..39): made at its poll D behind its point along its owner's facing (yaw 0: +X), hidden in its
+// first frame, standing on the point once the arrival is over. A Spawn_Unit creation is made on its point with no arrival.
+void test_reinforce_unit_arrival() {
+    auto world = session();
+    if (!world) return;
+    const auto reference = [](const std::uint64_t k) {
+        return tactical::script_creation_namespace | (k << tactical::script_reference_member_bits);
+    };
+    const auto point = at(-2000, 1000);
+    expect(world->submit(tactical::PlayerCommand{{0, human, 0}, {}, tactical::ScriptCreateObjectPayload{ship_type, human, point,
+               reference(1), tactical::script_creation_population}}).has_value()
+            && world->submit(tactical::PlayerCommand{{0, human, 1}, {}, tactical::ScriptCreateObjectPayload{ship_type, human,
+               at(-2000, -2500), reference(2), tactical::script_creation_faces_origin}}).has_value()
+            && world->submit(poll(0, human, 2, {reference(1)})).has_value(), "TL-20 arrival: the creations and the poll submit");
+    step_to(*world, 1);
+    const auto made = [&](const std::uint64_t k) -> std::optional<tactical::UnitState> {
+        for (const auto& [held, unit] : world->script_references()) if (held == reference(k)) return world->unit_state(unit);
+        return std::nullopt;
+    };
+    const auto reinforced = made(1), spawned = made(2);
+    const auto lane = tactical::arrival_tail(0);
+    expect(reinforced && reinforced->position.x.raw() == point.x.raw() - lane.raw() && reinforced->position.y == point.y,
+        "TL-20, PU-35: a Reinforce_Unit creation starts its hyperspace arrival D behind its point along its owner's facing");
+    const auto* arriving = reinforced ? instance(*world->snapshot(), reinforced->entity_id) : nullptr;
+    expect(arriving != nullptr && arriving->arrival == 0U && arriving->visible_to == 1U,
+        "TL-20, PU-36/37: it is in arrival frame 0 and hidden from the enemy");
+    const auto* placed = spawned ? instance(*world->snapshot(), spawned->entity_id) : nullptr;
+    expect(placed != nullptr && !placed->arrival, "SSU-06: a Spawn_Unit creation has no arrival");
+    step_to(*world, tactical::arrival_frames + 2);
+    const auto landed = made(1);
+    const auto* standing = landed ? instance(*world->snapshot(), landed->entity_id) : nullptr;
+    expect(landed && landed->position.x == point.x && landed->position.y == point.y && standing != nullptr && !standing->arrival,
+        "TL-20, PU-35: it stands on its point once the arrival is over");
 }
 
 // TL-20: what a poll order may name. Its shape: 1 to max_script_poll_rounds rounds and up to max_units_per_command base

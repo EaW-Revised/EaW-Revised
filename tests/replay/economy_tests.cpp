@@ -1245,6 +1245,7 @@ int main(const int argc, char** argv) {
     test_cancel();
     test_cancel_entry();
     test_station_lost();
+    test_pay_as_you_go();
     test_reinforce_ship();
     test_script_change_owner_population();
     test_reinforced_carrier();
@@ -1268,6 +1269,7 @@ int main(const int argc, char** argv) {
     test_obey_rules_faction_cap();
     test_reinforce_unit_polls();
     test_reinforce_unit_poll_rounds();
+    test_reinforce_unit_arrival();
     test_departure_flight();
     test_reinforce_unit_poll_refusals();
     test_arrival_placement();

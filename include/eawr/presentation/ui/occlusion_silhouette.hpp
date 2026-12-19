@@ -27,6 +27,7 @@ struct OcclusionSilhouetteInput {
     bool multiplayer_mode{}; // OS-05: LAN or online match; a solo game and a skirmish are not
     std::optional<std::array<std::uint8_t, 3>> lobby_colour; // the owner's lobby player colour
     std::optional<std::array<std::uint8_t, 3>> faction_colour; // the owner faction's resolver colour (WGUI-187)
+    bool land_player_view{}; // OS-R3: a player in a standalone land skirmish
 };
 
 struct OcclusionSilhouetteStyle {

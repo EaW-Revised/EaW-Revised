@@ -37,8 +37,10 @@ The folder it writes:
 
 `tools/release/package_release.py --movie-decoder <folder>` and `apps/viewer/tools/export_package.py --movie-decoder
 <folder>` put it into a package: the libraries beside the viewer's own, the licences under `licenses/ffmpeg/` and the
-archive under `sources/`. `package_cross.py --movie-decoder` (Windows or Linux player) and `cut_kit.py --movie-decoder`
-(Windows player) pass it on; each takes the package of the player's own system. A `--public` package without it is made
-with a warning.
+archive under `sources/`. In the macOS app (`--platform macos-arm64`, with `--launcher`) these are
+`Contents/Resources/project/bin`, `Contents/Resources/licenses/ffmpeg/` and `Contents/Resources/sources/`, and the packager checks
+that each library has a valid code signature (the linker's ad hoc one). `package_cross.py --movie-decoder` (Windows or Linux
+player) and `cut_kit.py --movie-decoder` (Windows player) pass it on; each takes the package of the player's own system. A
+`--public` package without it is made with a warning.
 
 See the [source offer](SOURCE-OFFER.md) for the source and how to replace the libraries.

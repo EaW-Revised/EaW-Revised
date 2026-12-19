@@ -91,24 +91,117 @@ behaviour on loss or transfer remain unverified.
 ## Standalone implementation
 
 [LC-93 and LC-108](../../behaviour/walks/land-combat.md) describe the checks
-between a menu entry and a paid purchase. The upper bound is **45 cards**
+between a menu entry and a paid purchase. The upper bound is **54 cards**
 across all factions and maps. A producer must offer the card, and the buyer
 must meet the price, queue, limit and prerequisite checks.
 
 | Family | Candidates | Disabled | Scope |
 | --- | ---: | ---: | --- |
 | Technology | 6 | 0 | Same-faction allied increments up to each player's cap. Held objects still gate purchases. |
-| Combat | 33 | 2 | Includes 11 movement bonuses. Both recharge cards stay disabled. |
+| Combat | 35 | 0 | Includes 11 movement bonuses and two conditional recharge tiers. |
 | Mine income | 6 | 0 | One effective automatic multiplier per card. |
-| Battlefield | 0 | 14 | Includes Secure Area, deployment, shields and support permissions. |
-| Named switches | 0 | 7 | Includes both Empire Light Reflective Armor levels. |
+| Battlefield | 3 | 11 | Secure Area requires an owned producer and a separate timed point. Deployment, shields and support permissions stay disabled. |
+| Named switches | 4 | 3 | Both Empire vehicle armour chains. The structure switches stay disabled. |
 | Weather and bounty | 0 | 3 | Weather immunity and Salvage stay disabled. |
-| **Total** | **45** | **26** | The six outfitter entries are among the disabled cards. |
+| **Total** | **54** | **17** | Three outfitter candidates still need a live stock purchase observation. |
+
+### Secure Area
+
+The three faction cards at the mercenary outfitter author an allied capture
+multiplier of 0.85 in category three. Each costs 1000 credits and names a
+25-second build time. Standalone play admits one enabled, forward ground
+capture handler. The placed producer supplies only a menu. Its static row
+still determines occupancy, sensors, collision and capture eligibility.
+A qualifying map requires an additional table load for the placed menus
+and their referenced types. The load-time cost has yet to be measured.
+Mixed effects cannot qualify through a partial handler. The normal price,
+time, upgrade queue and current allied limit still apply.
+
+`LandLiveGpu.test_naboo_outfitter_secure_area` specifies the Rebel live
+check on Naboo. A squad moves into capture range while the camera watches
+the placed model. Two clicks in one frame must yield one paid queue entry
+and one disabled click. At completion the Outfitter must hold the upgrade
+and the buyer must have 1000 fewer credits than the same-tick control.
+The case retains the neutral view, enabled and disabled cards, and
+`proof.json` for review. Live confirmation is pending.
+
+The following are conservative purchase rules pending land observations.
+At start the menu faction needs an admitted producer and another qualifying
+point outside its team's control. At debit the buyer must own the producer
+and a recipient must still have a living, unoccupied target outside the team. A script that disables capture removes that target from consideration.
+The multiplier must save at least one four-frame service on a full claim.
+Any nonzero live or held capture modifier in that recipient's category
+already occupies it. Even a more negative purchase cannot improve a signed
+maximum. Queued and locally pending cards reserve coverage. A second category must save a further service. Another eligible ally
+outside that coverage can still benefit. These checks do not predict path
+access or whether the target will remain available until completion.
+
+[WBR-02–05](../../behaviour/walks/heroes.md) reduce signed capture deltas
+separately from movement and ability recharge. This treatment of shared
+category numbers still needs observation on land. [FD-42](../../behaviour/frame-service-schedule.md)
+places capture before the economy pass. The service on a completion or
+holder-loss frame sees the prior ledger. The next service uses the completed
+objects after reassignment or removal. Neutralization uses the neutral
+ledger. Restore checks the saved player totals against those objects.
+
+Synthetic cases in `unit_land_static_contracts` and `land_pad_loader_contracts`
+cover menu isolation, mixed effects and lookup order. `land_start_contracts`
+checks admission, physical rows, identity and simultaneous recharge.
+`land_session_contracts` covers ownership, payment, allied deadlines,
+simultaneous mobility, holder loss and restore.
+The installed `land_combat_stock_map` case uses a controlled owner on Naboo
+and checks the queued price, completed holder and player adjustment.
+Stock purchase timing, allied sharing and transfer order still need observation.
+
+### Empire Reflective Armor
+
+The light and heavy vehicle factories sell the following research on
+`Tactical_Upgrades`. Each card has one current copy per alliance. The
+values come from the upgrade objects and the vehicle handlers.
+
+| Factory | Tier | Credits | Seconds | Required objects | Block chance | Yaw spread |
+| --- | --- | ---: | ---: | --- | ---: | ---: |
+| Light | I | 575 | 14 | None | 15% | ±10° |
+| Light | II | 850 | 22 | Light I and tech 2 | 30% | ±10° |
+| Heavy | I | 550 | 20 | Tech 2 | 15% | ±30° |
+| Heavy | II | 825 | 28 | Heavy I and tech 3 | 30% | ±30° |
+
+Each `Enable_Ability` names a disabled `Redirect_Blaster_Ability` on
+physical vehicles. Light names TIE Crawler, AT-ST and AT-AA. Heavy names
+AT-AT, SPMAT and M1 Repulsor Tank. At start, companies on the field or
+available from faction menus must supply both an eligible vehicle and an
+opposing member with a matching direct projectile. Later script spawns
+do not widen this set. A replacement must raise the chance on the same
+eligible bodies with the same shooter filter, arc and scatter angle.
+
+An ordinary factory can also be a capture point. Its vehicle cards
+still use the factory menu. A menu discovered only through the placed
+capture producer path can offer capture research alone. Different products
+that enable the same allied handler on the same resolved vehicles share
+one effective purchase. A local reservation, allied queue or held object
+blocks a second debit. A replacement also retires equivalent lower cards.
+For mod menus, a different product can still be worth buying when the
+same seller offers an available, distinct improvement that requires and
+removes that exact product. The buyer must pay for and complete the named
+prerequisite. An alias alone never unlocks the improvement. This comparison
+covers identical resolved switches only. Partially overlapping recipient
+lists can still incur separate charges.
+
+[WRB-03 to WRB-11](../../behaviour/walks/abilities.md) govern impact.
+All four use a full circle and zero aimed redirect. The shot checks the
+allied holding before that frame's production completes. A successful
+roll creates an untargeted return credited to the vehicle's owner.
+The original launch profile stays with the return. Moving vehicles
+still take direct damage. The blast follows the shared impact rules.
+The effect follows a transferred holding and ends when the last eligible
+holder is lost. The movement boundary, land audio and holder loss in
+the original game remain unverified.
 
 ### Combat and movement
 
 Every combat bonus needs at least one recipient outside its holder type.
-The loader considers starting units, bound company members and constructed
+Recharge uses the ability checks below. For ordinary combat stats,
+the loader considers starting units, bound company members and constructed
 pad products with positive base hull. A body must support every nonzero
 field in that bonus. Smuggled Droid Systems II needs both base shields and
 a damaging shot with positive range on the same Destroyer Droid. A shield
@@ -124,12 +217,11 @@ an unavailable middle object remains blocked. Only an actual prerequisite
 counts. While an ally holds a replacement, a direct order cannot buy back
 the level it removed, even though its current count has fallen to zero.
 
-The 33 candidate combat cards use stacking category three. For each stat,
+The 35 candidate combat cards use stacking category three. For each stat,
 the largest nonzero signed contribution in each category wins. Categories
 then add. [WHE-55](../../behaviour/walks/heroes.md) caps defence at 0.75
 and sets floors of −0.99 for health and movement and −1 for damage, energy
-and shields. Range and recharge remain unsupported. A card with either
-unsupported effect is refused in full.
+and shields. Range and mixed recharge effects remain unsupported.
 
 Nine cards affect speed alone. Improved AT-AT Reactors II and Rancor
 Stimulant II also require a damaging shot on the same moving member.
@@ -145,6 +237,43 @@ After completion and landings, movement reads the final roster for the
 next step. Losing a bonus clamps speeds to the reduced limits. Restore
 derives the limits from saved bonuses before checking member velocity.
 No new speed limit is stored in the save.
+
+### Ability recharge
+
+The Underworld barracks lists Recharge Special Abilities I for 900 credits
+and II for 1350. The authored durations are 20 and 28 seconds. Both tiers
+apply −0.15. I selects Infantry. II requires I and technology level three,
+replaces I and adds LandHero. A hero already counted through Infantry
+cannot justify the second payment on its own.
+
+[WHE-16](../../behaviour/walks/heroes.md) gives omitted combat bonuses
+and category a value of zero. Both cards omit `Initially_Enabled` and use
+the loader's enabled default. Explicit ally or reverse switches, unknown
+modifiers and mixed effects disable a combat research purchase. Battlefield
+handlers have their own owner or allied scope under WBR-01.
+
+The standalone admission check requires a bound ability with a registered
+land effect and a timer that actually shortens. Under
+[WLAB-03/09](../../behaviour/walks/land-abilities.md), ordinary switches
+use the member's own profile. A team switch uses the container's category
+or name mapped to the company ID. The timed SPREAD_OUT case is synthetic.
+Stock SPREAD_OUT has no timer and cannot justify payment. An authored hero ability
+without a land handler cannot unlock II. Each team sharing the seller's
+faction menu must have a qualifying starting company or available company
+offer. This is a conservative content check. It cannot guarantee that a
+producer survives, a company lands, or a particular target order succeeds.
+
+At an instant switch, expiration or early switch-off, the land session
+reads completed allied upgrades with live allied holders. The holder type
+is excluded. [WAB-05 and WAB-11](../../behaviour/walks/abilities.md) give the
+full count as the truncated product of authored seconds, one plus the
+combined modifier and logical frames per second. The modifier has a −0.99
+floor. Early switch-off then rounds the elapsed share half up. Commands
+and expiration precede combat and economy in this session. Completion,
+transfer or loss affects subsequent starts. Direct restore keeps the saved
+ready tick. A command one tick early is refused and the deadline itself
+is eligible. The exact land ordering and allied reach are project readings
+of the shared rules. Neither tier has a measured retail cooldown here.
 
 ### Mine research
 

@@ -2,6 +2,8 @@
 // and the replay contract that selection never reaches the simulation. The Godot half (events,
 // drag box, brackets) runs in the viewer (tests/presentation/renderer/test_battle_input.py).
 
+#include "eawr/presentation/live/land_minimap_input.hpp"
+#include "eawr/presentation/ui/minimap.hpp"
 #include "eawr/presentation/ui/ping_arrow.hpp"
 #include "eawr/presentation/camera/overview.hpp"
 #include "eawr/presentation/ui/command_sink.hpp"
@@ -229,6 +231,22 @@ void clicks_and_boxes() {
     expect(rect.min_x == 100.0F && rect.max_x == 300.0F && rect.min_y == 50.0F && rect.max_y == 250.0F,
            "a drag spans its rectangle whichever way it goes");
     expect(ui::drag_extent({0.0F, 0.0F}, {30.0F, -120.0F}) == 120.0F, "a drag is measured by its larger side");
+    // A held preview and a release that actually selects are different at the authored threshold.
+    constexpr float threshold = 37.0F;
+    expect(ui::selection_drag(false, true, 0, threshold) == ui::SelectionDrag::none
+        && ui::selection_drag(true, true, threshold, threshold) == ui::SelectionDrag::preview
+        && ui::selection_drag(true, false, threshold, threshold) == ui::SelectionDrag::none,
+        "a press alone draws nothing and the threshold itself still clicks");
+    for (const float dx : {-38.0F, 38.0F}) {
+        for (const float dy : {-12.0F, 12.0F}) {
+            const std::array<float, 2> start{127.5F, 80.5F}, end{start[0] + dx, start[1] + dy};
+            const auto bounds = ui::drag_rect(start, end);
+            expect(ui::selection_drag(true, false, ui::drag_extent(start, end), threshold) == ui::SelectionDrag::box
+                && bounds.contains_origin({start[0] + dx / 2, start[1] + dy / 2})
+                && !bounds.contains_origin({bounds.max_x, bounds.min_y}),
+                "all four viewport drag directions preview the same half-open box used on release");
+        }
+    }
 
     selection.retain_sorted(std::vector<sim::EntityId>{2, 3});
     expect(selection.units() == std::vector<sim::EntityId>{2, 3}, "destroyed units leave the selection");
@@ -897,6 +915,56 @@ void overview_pan_follows_the_screen() {
             }
         }
     }
+}
+
+// MM-11: the world point comes from a square radar over a rectangular height field.
+void land_minimap_orders() {
+    using presentation::live::land_minimap_ground;
+    using presentation::live::land_minimap_move_allowed;
+    const auto fixed = [](int v) { return sim::math::Fixed::from_integer(v).value(); };
+    tactical::LandTerrainInput field;
+    field.width = 3;
+    field.height = 2;
+    field.spacing = fixed(10);
+    field.heights = {fixed(2), fixed(4), fixed(6), fixed(6), fixed(8), fixed(10)};
+    field.surfaces.resize(6);
+    field.passability.resize(6);
+    const auto terrain = tactical::LandTerrain::build(field).value();
+    const auto extents = ui::minimap_extents(0, 20, 0, 10);
+    const auto at = [&](double u, double v) {
+        const auto xy = ui::minimap_world(extents, {u, v});
+        return land_minimap_ground(terrain, fixed(static_cast<int>(xy[0])), fixed(static_cast<int>(xy[1])));
+    };
+    expect(!at(0, -0.8) && !at(0, 0.8), "MM-11: both padded strips of a rectangular map reject input");
+    const auto corner = at(-1, 0.5);
+    expect(corner && corner->point.z == fixed(6), "north-west is the last terrain row");
+    field.map_bounds = tactical::LandBounds{fixed(2), fixed(1), fixed(18), fixed(9)};
+    const auto bounded = tactical::LandTerrain::build(field).value();
+    expect(!land_minimap_ground(bounded, fixed(1), fixed(5))
+           && land_minimap_ground(bounded, fixed(15), fixed(5)), "an explicit playable rectangle restricts sampled ground");
+    const auto pick = at(0.5, 0);
+    expect(pick && pick->point == sim::math::Vec3{fixed(15), fixed(5), fixed(7)}
+           && pick->entity == sim::invalid_entity_id && !pick->hostile, "radar orders target bilinear ground only");
+    if (!pick) return;
+    ui::CommandScheduler scheduler(1);
+    ui::OrderInput orders(scheduler);
+    expect(!orders.world_command(*pick, ui::CommandOrigin::minimap).value(), "empty selection orders nothing");
+    orders.set_selection({9, 3});
+    for (const auto mode : {ui::OrderMode::none, ui::OrderMode::move}) {
+        orders.arm(mode);
+        expect(land_minimap_move_allowed(mode, false, false)
+               && orders.world_command(*pick, ui::CommandOrigin::minimap).value(), "plain or armed move on land");
+        const auto sent = scheduler.take(scheduler.open_tick());
+        const auto* move = sent.size() == 1 ? std::get_if<tactical::MovePayload>(&sent.front().payload) : nullptr;
+        expect(move && move->destination == pick->point && !move->append && !move->through_hazards && !move->final_yaw
+               && sent.front().units == orders.selection() && orders.mode() == ui::OrderMode::none,
+               "one ground move for the group consumes Move and carries no unsupported flags");
+    }
+    for (const auto mode : {ui::OrderMode::attack, ui::OrderMode::guard, ui::OrderMode::attack_move, ui::OrderMode::waypoint})
+        expect(!land_minimap_move_allowed(mode, false, false), "unsupported radar modes cannot fall through to a move");
+    expect(!land_minimap_move_allowed(ui::OrderMode::none, true, false)
+           && !land_minimap_move_allowed(ui::OrderMode::none, true, true)
+           && !land_minimap_move_allowed(ui::OrderMode::none, false, true), "no attack-move, guard or queue modifiers on land");
 }
 
 // Selection gestures never reach the simulation: a run that selects, boxes and recalls groups
@@ -2107,6 +2175,7 @@ int main() {
     overview();
     overview_yaw();
     overview_pan_follows_the_screen();
+    land_minimap_orders();
     right_clicks();
     modifier_orders();
     replay_invariance();

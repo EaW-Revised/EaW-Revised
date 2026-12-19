@@ -22,8 +22,12 @@ struct PlacementBox final {
     friend constexpr bool operator==(const PlacementBox&, const PlacementBox&) noexcept = default;
 };
 
+// R-ROT-04: the fixed turn about +Z every object's model transform carries (the model nose is -Y, so
+// a box long in model Y blocks long along the facing).
+inline constexpr std::int64_t model_turn_degrees = 90;
+
 // PL-05: the world box an object at `position` facing `yaw_degrees` blocks, the axis-aligned box
-// around its turned placement box.
+// around its placement box turned by the model turn and then the facing.
 [[nodiscard]] core::Result<PlacementBox> blocker_bounds(
     const PlacementBox& box, math::Vec3 position, math::Fixed yaw_degrees);
 

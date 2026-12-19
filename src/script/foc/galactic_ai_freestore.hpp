@@ -107,6 +107,9 @@ public:
     [[nodiscard]] bool initialized(gc::PlayerId player) const noexcept { return stores_.contains(player); }
     [[nodiscard]] std::uint64_t object_count(gc::PlayerId, std::optional<bool> nontransport = {}) const;
     [[nodiscard]] QualifiedFreestore clone(Changed changed = {}, bool track_operations = false) const;
+    // A store with only what applying actor changes about `ids` reads: their facts and lost marks, and an empty pool for each
+    // initialized player. For a dry run whose only result is admission or refusal: a clone copies every actor (#10829).
+    [[nodiscard]] QualifiedFreestore subset(std::span<const sim::EntityId> ids) const;
     void replace(const QualifiedFreestore&);
     // GFS-A22: validate the immutable operation prefix first, then re-admit only this overlay's new intents.
     // The return value counts refusals; earlier admissions remain applied and no intent is retried.

@@ -9,6 +9,7 @@
 #include "eawr/assets/map.hpp"
 #include "eawr/data/xml_fwd.hpp"
 #include "eawr/presentation/animation/animation.hpp"
+#include "eawr/presentation/animation/land_treads.hpp"
 #include "eawr/presentation/animation/player_share.hpp"
 #include "eawr/presentation/godot/renderer.hpp"
 #include "eawr/presentation/lighting/lighting.hpp"
@@ -183,6 +184,7 @@ public:
     // `poses` does not list, then refreshes instances(). False (failure()
     // set) when a transform leaves the Q24 range.
     [[nodiscard]] bool pose_live(std::span<const LivePose> poses, const particles::StepExecutor* workers = nullptr) override;
+    void pose_land_treads(GodotRenderer& renderer) override;
     void trace_frames(bool enabled) noexcept override { trace_frames_ = enabled; }
     [[nodiscard]] double compose_ms() const noexcept { return compose_ms_; }
     [[nodiscard]] double refresh_ms() const noexcept { return refresh_ms_; }
@@ -205,9 +207,11 @@ public:
     [[nodiscard]] const animation::Player* live_clip(std::size_t ship, bool alternate = false) const noexcept override;
     [[nodiscard]] const animation::Player* live_build_clip(std::size_t ship) const noexcept;
     [[nodiscard]] const animation::Player* land_clip(std::size_t ship, std::size_t type) const noexcept override;
+    [[nodiscard]] std::span<const animation::BonePose> land_death_source(sim::EntityId entity,
+        std::size_t ship, std::size_t type, std::size_t clone) const noexcept override;
     [[nodiscard]] std::optional<animation::ClipPosition> land_idle_position(std::size_t ship, std::uint64_t tick) const noexcept override;
     // #81: poses those ships' skinned pieces at `position` of their clip,
-    // blended from the bind pose by `blend_from` (0 is the clip's pose).
+    // blended from a captured infantry stance or the bind pose by `blend_from` (0 is the clip's pose).
     // Bones the clip hides are collapsed to their origin. False (failure()
     // set) when the renderer refuses a pose.
     using LiveClipPose = BattleScene::LiveClipPose;
@@ -232,6 +236,7 @@ public:
     // The placed ships that compose drew; the others are listed with a reason
     // in the report.
     [[nodiscard]] bool live_ship_drawn(std::size_t ship) const noexcept override;
+    [[nodiscard]] bool live_attachment_bound(std::size_t ship, std::size_t slot) const override;
     bool hide_sub_object(sim::EntityId entity, std::string_view name, bool hidden) override;
     // Whether the unit emitters have anything to do for this slot besides stopping what it runs:
     // it is drawn and not retired, and is posed this frame or is a death clone (which they step
@@ -242,6 +247,8 @@ public:
     // last pose_live() gave it. Empty when it is not drawn or not posed.
     using LiveShipBox = BattleScene::LiveShipBox;
     [[nodiscard]] std::optional<LiveShipBox> live_ship_box(std::size_t ship) const override;
+    [[nodiscard]] std::optional<sim::math::Vec3> live_hardpoint_anchor(
+        sim::EntityId entity, std::size_t slot, std::uint32_t bone, const sim::math::Vec3& bind) const override;
     // MM-17: composition's model identity, independent of fog, posing or current visibility.
     // Missing population/placement information is unknown, not a model-free object.
     [[nodiscard]] std::optional<bool> live_ship_model_present(std::size_t ship) const noexcept override {
@@ -408,7 +415,7 @@ private:
     std::optional<std::size_t> bind_composed_idle(ComposeContext& context, ComposeBatch& batch,
         const scene::Placement& placement, const assets::Model& model);
     std::optional<std::size_t> bind_composed_clip(ComposeContext& context, const scene::Placement& placement,
-        const assets::Model& model, const std::string& path);
+        const assets::Model& model, const std::string& path, bool deployment = false);
     const SurfaceUpload* upload_composed_surface(ComposeContext& context, ComposeBatch& batch, const std::string& path,
         std::uint32_t mesh_index, std::uint32_t submesh_index,
         const scene::LegacySelector& selector, const std::string& texture_path);
@@ -518,6 +525,7 @@ private:
         std::optional<std::array<std::uint8_t, 3>> colour; // current tint, restored on slot reuse
         bool colorizable{};
         std::optional<std::uint32_t> model_mesh{};
+        bool skinned{}; // A model can mix plain surfaces with rigid-bone and weighted surfaces.
     };
     // False while a death clone's pose hides the bone this piece's attached model hangs on (UA-12).
     [[nodiscard]] bool attached_art_shown(const GatedInstance& piece) const;
@@ -538,6 +546,13 @@ private:
     std::vector<scene::SpacePlacementDecision> decisions_;
     // Every composed piece, and those the hardpoint states show.
     std::vector<GatedInstance> pieces_;
+    struct Tread {
+        sim::EntityId piece{};
+        std::uint32_t mesh{};
+        animation::land_treads::Drive drive{};
+        animation::land_treads::Motion motion{};
+    };
+    std::map<std::size_t, std::vector<Tread>> land_treads_;
     std::vector<std::uint32_t> live_alternates_;
     std::vector<std::uint32_t> live_alternate_counts_;
     space::PopulationIndex piece_index_;

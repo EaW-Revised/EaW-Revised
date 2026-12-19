@@ -294,6 +294,14 @@ public:
     [[nodiscard]] core::Result<void> apply_battle_despawns(std::span<const EntityId> despawned);
     // Scripted removal uses the same world cleanup without recording a battle death.
     [[nodiscard]] core::Result<void> despawn_script_object(EntityId, bool emptied_transports = true);
+    // WST-40 DESTROY_OBJECT: a damage kill with no attacker. The object and what it carries die as losses (score, story
+    // notices but no STORY_DESTROY); a hero goes through the script-kill handler. The caller journals the order.
+    using ScriptKillHandler = std::function<core::Result<void>(const HeroDefeat&, const PartitionExecutor&)>;
+    void set_script_kill_handler(ScriptKillHandler);
+    [[nodiscard]] core::Result<void> destroy_script_object(EntityId, const PartitionExecutor&);
+    // WST-42 / WGCH-30: a script's sabotage of a ground special structure on `planet`: removed, told to the story and
+    // counted in the planet's sabotage history; nobody pays and no actor is used. The caller journals the order.
+    [[nodiscard]] core::Result<void> sabotage_script_structure(PlanetId, EntityId structure);
     // WGP-97..103: the saved scoring counters, copied by the campaign end provider before shutdown.
     [[nodiscard]] const CampaignScoreLedger& score_ledger() const noexcept;
     // WGP-102/WGS-177: the forced-player-quit producer marks that player's score as zero.
@@ -428,6 +436,7 @@ public:
         PlanetId planet{};
         TypeId type{}, original_type{};
         EntityId actor{};
+        bool from_battle{true}; // false for a script's kill: STORY_DESTROY is sent for battle losses only
     };
     using LossStoryHandler = std::function<core::Result<void>(const LossStoryNotice&)>;
     void set_loss_story_handler(LossStoryHandler);
@@ -583,6 +592,13 @@ public:
     // `previous`'s forces. A replay calls them; false when the galaxy cannot take the change.
     [[nodiscard]] core::Result<bool> set_planet_site_owner(PlanetId planet, PlayerId new_owner);
     [[nodiscard]] core::Result<bool> send_planet_forces_away(PlanetId planet, PlayerId previous);
+    // WST-40: the owner of one world object changes where it is (its fleet, transport or surface slot keep it). A squadron
+    // and its craft change together, whichever of them is named. Returns false with nothing changed when the object or
+    // player is unknown, the object is a planet or a route, it already has that owner, or a native barrier is open. The
+    // caller journals a request that returned true (native effect story_reward).
+    [[nodiscard]] core::Result<bool> set_script_object_owner(EntityId object, PlayerId new_owner);
+    // Whether set_planet_site_owner would act now: asked before a caller clears the planet's forces for it.
+    [[nodiscard]] bool planet_site_can_change(PlanetId) const noexcept;
     // WGEP-139 GIVE_BLACK_MARKET: adds one registered item (its 1-based authored ordinal) to the player's independent,
     // deduplicated black-market unlock list. No debit, production, buyer despawn or purchase feedback. Returns false with
     // nothing changed when the galaxy has no corruption economy, the player or item is unknown, or a native barrier is
@@ -739,9 +755,15 @@ public:
             const NativeProductionRequest&, const NativeShadowForceBuilder&, const PartitionExecutor&);
         [[nodiscard]] std::optional<math::Fixed> credits(PlayerId) const;
         [[nodiscard]] const CensusObject* created_object(EntityId) const;
+        // Changes at every write to the batch (and differs between batches): what a caller derived from the batch stays good
+        // while this number does (IB5). Valid until the batch is written to.
+        [[nodiscard]] std::uint64_t write_generation() const noexcept;
         // Every row created_object answers, gathered in one pass: created_object searches the creations one after another,
         // so a caller that asks about many identities takes them all at once (IB1).
         [[nodiscard]] std::map<EntityId, const CensusObject*> created_objects() const;
+        // actor() for a caller that asks about many identities: the batch's rows are gathered once instead of the creations
+        // being searched for each one (IB4). Valid until the batch is written to.
+        [[nodiscard]] std::function<const CensusObject*(EntityId)> actor_reader() const;
         // script_removed for a caller that asks about many identities: it walks the same containers, with the batch's rows
         // gathered once instead of searched for each step (IB1). Valid until the batch is written to.
         [[nodiscard]] std::function<bool(EntityId)> script_removed_reader() const;

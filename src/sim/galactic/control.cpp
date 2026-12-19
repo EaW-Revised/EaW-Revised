@@ -709,6 +709,7 @@ void GalacticSession::Impl::clear_control_structures(const std::size_t index, co
     dirty[static_cast<std::size_t>(StateSection::production)] = true;
     population_stale = true;
     invalidate_observer_projection(); // also invalidates economic source gathers
+    reconcile_income_source_order();
 }
 
 void GalacticSession::Impl::refresh_ground_base_level(const std::size_t index) {
@@ -887,6 +888,7 @@ core::Result<void> GalacticSession::Impl::service_control(const PartitionExecuto
             rebind_income_sources(p.planet, planet.owner, value.state.current_player);
             planet.owner = value.state.current_player; dirty[static_cast<std::size_t>(StateSection::planets)] = true;
             invalidate_income_inputs();
+            reconcile_income_source_order();
             relocate_actor(p.planet, planet.owner, p.planet, 0);
             // GFS-08: ownership commit tests victory before cap/conquest consumers.
             const std::array kinds{VictoryKind::all_planets, VictoryKind::no_enemy_planets,
@@ -1192,6 +1194,7 @@ void GalacticSession::Impl::execute_land_units(const GameCommand& command, const
     publish_surface_arrivals(order.planet, std::span<const SurfaceForce>(planet.landed).last(selected.size()));
     dirty[static_cast<std::size_t>(StateSection::fleets)] = true;
     invalidate_observer_projection();
+    reconcile_income_source_order();
     dirty[static_cast<std::size_t>(StateSection::fleet_control)] = true;
     if (setup.movement) dirty[static_cast<std::size_t>(StateSection::movement)] = true;
     dirty[static_cast<std::size_t>(StateSection::control)] = true;
@@ -1285,6 +1288,7 @@ void GalacticSession::Impl::execute_landing(const GameCommand& command, const st
     }
     dirty[static_cast<std::size_t>(StateSection::fleets)] = true;
     invalidate_observer_projection();
+    reconcile_income_source_order();
     dirty[static_cast<std::size_t>(StateSection::fleet_control)] = true;
     if (setup.movement) dirty[static_cast<std::size_t>(StateSection::movement)] = true;
     dirty[9] = true;
@@ -1959,6 +1963,7 @@ core::Result<void> GalacticSession::apply_control_battle(const ControlBattleRetu
         impl.control_effects = {effect};
         // The callback may publish a snapshot of the committed return roster.
         impl.invalidate_income_inputs();
+        impl.reconcile_income_source_order();
         if (impl.control_handler) {
             const auto current_planets = impl.sorted_planets();
             if (auto applied = impl.control_handler(impl.control_effects, current_planets); !applied) return applied;
@@ -2047,7 +2052,8 @@ void encode_control(std::vector<std::uint8_t>& bytes, const PoliticalControlSetu
     }
     // Sparse extension: absent producer and retained source keep the stock control identity.
     const auto retained = std::count_if(s.state.begin(), s.state.end(), [](const auto& row) { return row.alignment_multiplier.has_value(); });
-    if (!s.alignment_modifiers.empty() || retained) {
+    const auto terminated = std::count_if(s.planets.begin(), s.planets.end(), [](const auto& row) { return row.income_ability_terminated; });
+    if (!s.alignment_modifiers.empty() || retained || terminated) {
         count(s.alignment_modifiers.size());
         for (const auto& row : s.alignment_modifiers) {
             put_u64(bytes, row.planet); put_u32(bytes, row.player); fixed(row.multiplier);
@@ -2056,6 +2062,10 @@ void encode_control(std::vector<std::uint8_t>& bytes, const PoliticalControlSetu
         for (const auto& row : s.state) if (row.alignment_multiplier) {
             put_u64(bytes, row.planet); fixed(*row.alignment_multiplier);
         }
+    }
+    if (terminated) {
+        count(static_cast<std::size_t>(terminated));
+        for (const auto& row : s.planets) if (row.income_ability_terminated) put_u64(bytes, row.planet);
     }
 }
 
@@ -2182,6 +2192,19 @@ core::Result<PoliticalControlSetup> decode_control(const std::span<const std::ui
                 [](const auto& row, auto id) { return row.planet < id; });
             if (at == s.state.end() || at->planet != planet) return fail();
             at->alignment_multiplier = value;
+        }
+    }
+    if (in.remaining()) {
+        if (!count(n, 8, s.planets.size()) || !n) return fail();
+        PlanetId previous{};
+        for (std::uint32_t i = 0; i < n; ++i) {
+            PlanetId planet{};
+            if (!in.read_u64(planet) || planet <= previous) return fail();
+            previous = planet;
+            auto at = std::lower_bound(s.planets.begin(), s.planets.end(), planet,
+                [](const auto& row, auto id) { return row.planet < id; });
+            if (at == s.planets.end() || at->planet != planet) return fail();
+            at->income_ability_terminated = true;
         }
     }
     if (in.remaining()) return fail();

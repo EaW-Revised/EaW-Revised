@@ -890,7 +890,7 @@ core::Result<GalacticSession> GalacticSession::create(const GalacticSetup& setup
         for (const auto& planet : setup.planets) access->planets.push_back({planet.id, false, {}});
         impl->planet_access = std::move(access);
     }
-    if (setup.income) impl->income = IncomeState{*setup.income, {}, 0, {}, {}};
+    if (setup.income) impl->income = IncomeState{*setup.income, {}, 0, {}, {}, {}};
     impl->economy_corruption = setup.economy_corruption;
     if (setup.ability_host) {
         impl->ability_host.emplace();

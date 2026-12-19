@@ -197,6 +197,19 @@ void contracts() {
     const sim::InlineExecutor serial;
     // LC-104: the whole garrison lost starts the refill timer once; when it ends, every listed type is in the pool, free.
     const auto whole_scene = make_scene(field.terrain, Variant::whole);
+    {
+        // WU-37: exactly the registered members are published as garrison units.
+        auto battle = take(TacticalSession::create(whole_scene.setup, whole_scene.content));
+        const auto frame = take(battle.step(serial));
+        const auto& registered = checkpoint_detail::Access::state_for_testing(battle).free_garrisons.front().registered;
+        std::size_t marked = 0;
+        for (const auto& instance : frame.snapshot->instances()) {
+            const bool member = std::binary_search(registered.begin(), registered.end(), instance.entity_id);
+            expect(instance.garrison_unit == member, "WU-37: the garrison mark follows the free-garrison registration");
+            marked += instance.garrison_unit ? 1 : 0;
+        }
+        expect(!registered.empty() && marked == registered.size(), "WU-37: every starting member is marked");
+    }
     const auto lost = run(whole_scene, false, 900, serial, false);
     expect(lost.timer_started.size() == 1, "LC-104: losing the whole garrison starts the refill timer exactly once");
     expect(lost.timer_due.size() == 1 && lost.timer_due.front() == lost.timer_started.front() - 1 + refill_frames,

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -48,11 +49,35 @@ void synthetic_placement() {
     auto wall = skirmish::find_free_space({at(0, 0), ship, whole(-45), whole(100)},
         std::vector<skirmish::PlacementBox>{{whole(-200), whole(-200), whole(200), whole(200)}});
     expect(wall && !wall.value(), "PL-07: nothing free within the distance");
-    // PL-05: a blocker is the axis-aligned hull of its turned box.
+    // PL-05: a blocker is the axis-aligned hull of its box turned by the model turn (R-ROT-04) and its facing. A box
+    // long in model Y blocks long along X at facing 0, and along Y at facing 90.
+    auto level = skirmish::blocker_bounds(ship, at(100, 0), whole(0));
+    expect(level && level.value().min_x == whole(80) && level.value().max_x == whole(120)
+               && level.value().min_y == whole(-10) && level.value().max_y == whole(10),
+           "PL-05: a 20 x 40 model box at facing 0 blocks 40 x 20");
     auto turned = skirmish::blocker_bounds(ship, at(100, 0), whole(90));
-    expect(turned && turned.value().min_x == whole(80) && turned.value().max_x == whole(120)
-               && turned.value().min_y == whole(-10) && turned.value().max_y == whole(10),
-           "PL-05: a 20 x 40 box turned 90 degrees blocks 40 x 20");
+    expect(turned && turned.value().min_x == whole(90) && turned.value().max_x == whole(110)
+               && turned.value().min_y == whole(-20) && turned.value().max_y == whole(20),
+           "PL-05: the same box at facing 90 blocks 20 x 40");
+    // The turn is counter-clockwise: a box reaching towards model +Y reaches towards world -X.
+    auto nose = skirmish::blocker_bounds({whole(-10), whole(0), whole(10), whole(40)}, at(0, 0), whole(0));
+    expect(nose && nose.value().min_x == whole(-40) && nose.value().max_x == whole(0)
+               && nose.value().min_y == whole(-10) && nose.value().max_y == whole(10),
+           "PL-05: the model turn is counter-clockwise");
+
+    // #10773 (SSU-13): a construction ship spawned at a large station long in model Y, at facing 0. The station's box
+    // then reaches far east and west, so no point of ring 1 is open and the ship lands on ring 2, past the 525 units a
+    // mod's station script asks for before it places a shipyard. Invented boxes with that shape.
+    const std::vector<skirmish::PlacementBox> station{
+        skirmish::blocker_bounds({whole(-330), whole(-750), whole(330), whole(750)}, at(0, 0), whole(0)).value()};
+    const skirmish::PlacementBox builder{whole(-50), whole(-195), whole(50), whole(145)};
+    const auto spawned = skirmish::find_free_space({at(0, 0), builder, whole(-88)}, station);
+    const auto away = [](const Vec3& point) {
+        return std::hypot(static_cast<double>(point.x.raw()), static_cast<double>(point.y.raw()))
+            / static_cast<double>(Fixed::scale);
+    };
+    expect(spawned && spawned.value() && std::abs(away(*spawned.value()) - 816.0) < 0.1,
+           "#10773: every ring 1 point meets the station, so the ship stands on ring 2");
 
     eawr::units::UnitTables tables;
     auto box_ship = unit_type("Box_Ship", UnitKind::ship, "Rebel", 10);
@@ -101,9 +126,9 @@ void synthetic_placement() {
     expect(units.size() == 7, "PL: four companies, the pad and two craft");
     if (units.size() != 7) return;
     // The pad takes the marker: the first ship goes to ring 1 at -45 degrees; the second finds
-    // -45, -22.5 and 0 degrees taken by the first and stops at 22.5.
+    // -45 and -22.5 degrees taken by the first, whose box lies 40 x 20 (PL-05), and stops at 0.
     expect(close_to(units[0].state.position, 33.941, -33.941), "PL-03: the first ship on ring 1 at -45 degrees");
-    expect(close_to(units[1].state.position, 44.346, 18.369), "PL-04: the second ship on ring 1 at 22.5 degrees");
+    expect(close_to(units[1].state.position, 48.0, 0.0), "PL-04: the second ship on ring 1 at 0 degrees");
     // PL-01: each craft is searched on its own (ring step 4.8), not put on its Squadron_Offsets slot.
     expect(close_to(units[5].state.position, 8.869, -3.674), "PL-01: the first craft on ring 2 at -22.5 degrees");
     expect(close_to(units[6].state.position, 8.869, 3.674), "PL-01: the second craft on ring 2 at 22.5 degrees");

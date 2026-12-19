@@ -407,7 +407,8 @@ void ruined_income_readers() {
                         "the breakdown rows sum to the ruined planet's income");
                     if (forecast.breakdown) {
                         const auto& rows = *forecast.breakdown;
-                        expect(rows[0] == IncomeLine{IncomeLine::Kind::base, 0, f(base)}, "the first row is the ruined base");
+                        expect(std::find(rows.begin(), rows.end(), IncomeLine{IncomeLine::Kind::base, 0, f(base)}) != rows.end(),
+                            "the ruined base has its own row");
                         expect(has_row(rows, IncomeLine::Kind::source), "the mining source has its own row");
                         // A zero gambling sample adds nothing and is not a row (the bonus sums only nonzero samples).
                         expect(has_row(rows, IncomeLine::Kind::gambling) == (expected.raw() != 0),
@@ -708,6 +709,44 @@ void lifecycle_and_queues() {
     auto placed = take(gc::GalacticSession::create(config)); take(placed.submit(buy(0, 1)));
     for (int i = 0; i < 4; ++i) (void)take(placed.step(serial));
     expect(placed.snapshot()->player_economy()->players[0].credits == f(950), "GFD-08 completion attaches mining source before same-frame fiscal read");
+}
+// The shared lookup context (one binding index, one category selection per ability) answers exactly as the plain call:
+// several players, several abilities, mixed-case names, a duplicate binding name (the first one wins) and a second type
+// through the same context.
+void shared_target_context_matches_plain_calls() {
+    eawr::units::GalacticTypeTable types;
+    const auto add = [&](const char* name, std::vector<std::string> categories, std::vector<std::string> affiliation) {
+        eawr::units::GalacticType type; type.name = name; type.category_mask = std::move(categories);
+        type.affiliation = std::move(affiliation); type.build_cost_credits = f(100); types.types.push_back(type);
+    };
+    add("Alpha", {"Vehicle"}, {"Side"}); add("Beta", {"Vehicle", "Hero"}, {"Other"}); add("Gamma", {"Capital"}, {"Side", "Other"});
+    add("Delta", {"Vehicle"}, {}); add("Epsilon", {"All"}, {"Third"});
+    eawr::units::GalacticEconomicType first, second;
+    first.name = "SourceOne"; first.object_class = "HeroUnit"; second.name = "SourceTwo"; second.object_class = "Planet";
+    eawr::units::GalacticReductionAbility ability; ability.price = true; ability.galaxy_wide = false;
+    ability.category = 1; ability.reduction = d("0.2"); ability.included_categories = {"vehicle"};
+    first.reductions.push_back(ability);
+    ability.price = false; ability.included_categories = {"All"}; ability.excluded_categories = {"Hero"}; ability.excluded_types = {"gamma"};
+    ability.included_types = {"EPSILON", "Missing"}; first.reductions.push_back(ability);
+    ability.price = true; ability.included_categories = {"Capital"}; ability.excluded_categories.clear(); ability.excluded_types.clear();
+    ability.included_types.clear(); second.reductions.push_back(ability);
+    const std::vector<eawr::campaign::EconomicTypeBinding> bindings{{"ALPHA", 2000}, {"beta", 2001}, {"Gamma", 2002}, {"alpha", 2009},
+        {"Delta", 2003}, {"epsilon", 2004}};
+    eawr::campaign::EconomicTargetContext shared(types, bindings);
+    for (const auto* source : {&first, &second, &first}) for (const char* faction : {"Side", "OTHER", "third", "", "Unknown"}) for (const auto owner : {1, 2}) {
+        const auto plain = take(eawr::campaign::prepare_economic_type(*source, 1000, faction, types, bindings, owner));
+        const auto reused = take(eawr::campaign::prepare_economic_type(*source, 1000, faction, shared, owner));
+        expect(plain.reductions == reused.reductions, "a shared target context selects exactly the plain call's targets");
+        expect(plain.technology_price_reduction == reused.technology_price_reduction, "a shared target context keeps the other fields");
+    }
+    // The first binding of a name wins, in either spelling of its case.
+    const auto picked = take(eawr::campaign::prepare_economic_type(first, 1000, "Side", shared, 1));
+    expect(!picked.reductions.empty() && std::any_of(picked.reductions.begin(), picked.reductions.end(), [](const auto& row) { return row.type == 2000; })
+        && std::none_of(picked.reductions.begin(), picked.reductions.end(), [](const auto& row) { return row.type == 2009; }),
+        "a duplicate binding name resolves to the first binding");
+    const std::vector<eawr::campaign::EconomicTypeBinding> partial{{"Alpha", 2000}};
+    eawr::campaign::EconomicTargetContext missing(types, partial);
+    expect(!eawr::campaign::prepare_economic_type(first, 1000, "Side", missing), "a target with no binding refuses through the context too");
 }
 // WGEP-73/74: one original source type can have different owner-filtered targets.
 void owner_qualified_reductions() {
@@ -1140,6 +1179,77 @@ void technology_price_planets() {
     expect(!eawr::campaign::prepare_economic_type(authored, 900, {}, {}, {}), "malformed percentage refuses setup");
     (void)technology_price_card(technology_profile("-0.25"), 1);
 }
+// WGEP-170/175: termination removes the retained source and a qualified callback appends it again.
+void planet_income_ruins_lifecycle() {
+    std::vector<std::string> baseline;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter pool(workers);
+        auto config = ability_fixture::ruins_setup(false);
+        config.debug_commands = true;
+        config.rules.fiscal_cycle_frames = 3;
+        config.economy_corruption->planets[0].corruption = gc::corruption_fixture::Type::none;
+        config.economy_corruption->planets[0].siphon = {};
+        config.control->planets[0].landed.clear();
+        config.movement->contents.clear();
+        std::erase_if(config.census->objects, [](const auto& row) {
+            return row.id == ability_fixture::transport || row.id == ability_fixture::hero;
+        });
+        config.observer->planets[0].landed_transports.clear();
+        for (auto& row : config.observer->records) row.sources.clear();
+        gc::EconomicType profile; profile.type = 3000;
+        profile.mining = gc::PlanetIncomeAbility{f(2), f(3), d("1.5")};
+        config.income.emplace(); config.income->types = {profile};
+        const auto planet = config.planets[0].id;
+        config.income->sources = {{planet, profile.type, planet, config.planets[0].owner, true, true}};
+        for (const auto& row : config.planets) config.income->planets.push_back({row.id});
+        std::vector<std::string> hashes;
+        for (const bool destroy : {false, true}) {
+            auto game = take(eawr::campaign::GameSession::create(config));
+            auto absent_config = config; absent_config.income->sources[0].enabled = false;
+            auto absent = take(eawr::campaign::GameSession::create(absent_config));
+            const auto has_source = [&](const auto& session) {
+                const auto& order = session.galaxy().snapshot()->income()->modifier_order;
+                return std::any_of(order.begin(), order.end(), [&](const auto& row) {
+                    return row.planet == planet && row.source == planet
+                        && row.kind == static_cast<std::uint8_t>(gc::PlanetIncomeForecast::Line::Kind::source);
+                });
+            };
+            expect(has_source(game), "planet mining registers in the income ledger");
+            auto destroyed_config = config;
+            destroyed_config.income->planets[0].destroyed = true;
+            auto initially_destroyed = take(eawr::campaign::GameSession::create(destroyed_config));
+            expect(!has_source(initially_destroyed), "destroyed planetary data prevents initial registration");
+            expect(take(game.request_planet_ruins(planet, destroy)), "planet income ruins applies");
+            expect(take(absent.request_planet_ruins(planet, destroy)), "disabled-source comparison ruins applies");
+            expect(!has_source(game), "ruins immediately removes the planet income ledger row");
+            const auto ids = eawr::checkpoint::game_identities(config);
+            const auto saved = take(eawr::checkpoint::save_game_checkpoint(game, ids));
+            auto loaded = take(eawr::checkpoint::load_game_checkpoint(saved, ids, {}, pool));
+            expect(!has_source(loaded.session), "checkpoint restores the terminated ledger");
+            expect(take(eawr::checkpoint::save_game_checkpoint(loaded.session, ids)) == saved, "termination checkpoint is canonical");
+            for (int tick = 0; tick < 4; ++tick) {
+                hashes.push_back(take(game.step(pool)).state_hash.get());
+                expect(take(loaded.session.step(pool)).state_hash.get() == hashes.back(), "terminated income survives continuation");
+                (void)take(absent.step(pool));
+            }
+            expect(!has_source(game), "idle income services do not recreate a terminated source");
+            expect(game.galaxy().snapshot()->player_economy()->players[0].credits
+                == absent.galaxy().snapshot()->player_economy()->players[0].credits,
+                "the retired source pays no income");
+            auto replay = take(eawr::campaign::GameSession::from_replay(game.recording().commands));
+            for (int tick = 0; tick < 4; ++tick) (void)take(replay.step(pool));
+            expect(replay.state_sha256() == game.state_sha256() && !has_source(replay),
+                "the ruins journal reproduces the retired source on replay");
+            for (auto* session : {&game, &loaded.session})
+                take(session->submit({{4, {1}, 1}, gc::DebugSetPlanetOwner{planet, 2}}));
+            hashes.push_back(take(game.step(pool)).state_hash.get());
+            expect(take(loaded.session.step(pool)).state_hash.get() == hashes.back(), "callback after restore is deterministic");
+            expect(has_source(game) == !destroy, "ownership callback reactivates only a non-destroyed planet");
+        }
+        if (baseline.empty()) baseline = hashes;
+        else expect(hashes == baseline, "income ruins and reactivation agree on 1/2/4/8 workers");
+    }
+}
 void technology_price_callbacks() {
     std::vector<std::string> baseline;
     for (const auto workers : {1U, 2U, 4U, 8U}) {
@@ -1357,12 +1467,14 @@ void publication_cache() {
         expect(step.work.income_sources_gathered == 0 && step.work.income_modifier_rebuilds == 0,
             "post-return unchanged frame reuses the rebuilt cache");
         auto built_config = config;
+        built_config.income->types[1].gambling = gc::GamblingIncomeAbility{f(1), {}, f(1), 1};
         gc::EconomicType structure; structure.type = 2000;
         structure.mining = gc::PlanetIncomeAbility{{}, f(5), f(1)};
         built_config.income->types.push_back(structure);
         for (auto& planet : built_config.production->planets) planet.offers[0].seconds = d("0.1");
         for (auto& offer : built_config.income->offers) offer.seconds = d("0.1");
         auto built = take(gc::GalacticSession::create(built_config));
+        for (int tick = 0; tick < 3; ++tick) (void)take(built.step(pool)); // refresh base before the later source
         bool notified = false;
         built.set_native_production_outcome_handler([&](const gc::GalacticSession::NativeProductionOutcome& result) {
             if (!result.completed) return;
@@ -1375,7 +1487,7 @@ void publication_cache() {
                 && modifiers_at_commit->back() == gc::PlanetIncomeForecast::Modifier{2000, f(5)},
                 "completion callback publication sees the newly committed economic source");
         });
-        take(built.submit(buy(0, 1)));
+        take(built.submit(buy(built.completed_tick(), 1)));
         bool completed = false;
         for (int tick = 0; tick < 8 && !completed; ++tick) {
             const auto produced = take(built.step(pool));
@@ -1387,12 +1499,60 @@ void publication_cache() {
         expect(built.snapshot()->economy_forecast()->planets[0].modifiers
             == std::optional(std::vector<gc::PlanetIncomeForecast::Modifier>{{1000, f(30)}, {2000, f(5)}}),
             "new economic structure is added to the retained source breakdown");
+        const auto ordered = [&]() {
+            std::vector<std::pair<IncomeLine::Kind, gc::TypeId>> result;
+            for (const auto& line : *built.snapshot()->economy_forecast()->planets[0].breakdown)
+                if (line.kind == IncomeLine::Kind::base || line.kind == IncomeLine::Kind::source)
+                    result.emplace_back(line.kind, line.source_type);
+            return result;
+        };
+        const std::vector expected_order{std::pair{IncomeLine::Kind::source, gc::TypeId{1000}},
+            std::pair{IncomeLine::Kind::base, gc::TypeId{}}, std::pair{IncomeLine::Kind::source, gc::TypeId{2000}}};
+        expect(ordered() == expected_order, "later source appends after the existing source and refreshed base");
+        const auto saved_order = take(built.save_checkpoint_state());
+        auto restored_order = take(gc::GalacticSession::create(built_config));
+        take(restored_order.load_checkpoint_state(saved_order));
+        expect(restored_order.snapshot()->economy_forecast()->planets[0].breakdown
+            == built.snapshot()->economy_forecast()->planets[0].breakdown, "checkpoint retains modifier order");
         if (!completed_reference) completed_reference = *built.snapshot()->economy_forecast();
         else expect(*built.snapshot()->economy_forecast() == *completed_reference,
             "production page facts are exact on 1/2/4/8");
         const auto unchanged = take(built.step(pool));
         expect(unchanged.work.income_sources_gathered == 0 && unchanged.work.income_modifier_rebuilds == 0,
             "completed structure does not cause repeated source gathers");
+        std::optional<std::pair<std::size_t, Fixed>> first_sample;
+        bool updated = false;
+        for (int tick = 0; tick < 30 && !updated; ++tick) {
+            (void)take(built.step(pool));
+            const auto& lines = *built.snapshot()->economy_forecast()->planets[0].breakdown;
+            const auto at = std::find_if(lines.begin(), lines.end(), [](const auto& line) {
+                return line.kind == IncomeLine::Kind::gambling && line.income.raw() != 0;
+            });
+            if (at == lines.end()) continue;
+            const auto index = static_cast<std::size_t>(at - lines.begin());
+            if (!first_sample) first_sample = std::pair{index, at->income};
+            else if (at->income != first_sample->second) {
+                expect(index == first_sample->first, "a changed gambling value keeps its insertion position");
+                updated = true;
+            }
+        }
+        expect(updated, "gambling sampled two distinct nonzero values in the bounded fixture");
+        take(built.submit(orbit(built.completed_tick(), {1}, 2, built_config.fleets[0].id, 3)));
+        take(built.submit(orbit(built.completed_tick(), {1}, 3, built_config.fleets[0].id, 1)));
+        (void)take(built.step(pool));
+        expect(ordered() == std::vector<std::pair<IncomeLine::Kind, gc::TypeId>>{
+            {IncomeLine::Kind::base, 0}, {IncomeLine::Kind::source, 2000}, {IncomeLine::Kind::source, 1000}},
+            "same-tick departure and return retains both lifecycle commits");
+        take(built.submit(orbit(built.completed_tick(), {1}, 4, built_config.fleets[0].id, 3)));
+        (void)take(built.step(pool));
+        expect(ordered() == std::vector<std::pair<IncomeLine::Kind, gc::TypeId>>{
+            {IncomeLine::Kind::base, 0}, {IncomeLine::Kind::source, 2000}},
+            "departure removes the mining source identity");
+        take(built.submit(orbit(built.completed_tick(), {1}, 5, built_config.fleets[0].id, 1)));
+        (void)take(built.step(pool));
+        expect(ordered() == std::vector<std::pair<IncomeLine::Kind, gc::TypeId>>{
+            {IncomeLine::Kind::base, 0}, {IncomeLine::Kind::source, 2000}, {IncomeLine::Kind::source, 1000}},
+            "returning source appends after the retained entries");
     }
 }
 void political_income_retention() {
@@ -1723,7 +1883,7 @@ void foreign_planet_publication() {
 }
 } // namespace
 int case_galactic_income_tests() {
-    try { income_breakdown_rows(); mod_space_mining(); several_mining_blocks_per_object(); malformed_service_restore(); math_rules(); owner_qualified_reductions(); filters(); planet_reduction_cards(); technology_price_planets(); technology_price_callbacks(); lifecycle_and_queues(); replay_checkpoint(); installed_data(); publication_cache(); political_income_retention(); land_return_publication();
+    try { income_breakdown_rows(); mod_space_mining(); several_mining_blocks_per_object(); malformed_service_restore(); math_rules(); shared_target_context_matches_plain_calls(); owner_qualified_reductions(); filters(); planet_reduction_cards(); technology_price_planets(); technology_price_callbacks(); planet_income_ruins_lifecycle(); lifecycle_and_queues(); replay_checkpoint(); installed_data(); publication_cache(); political_income_retention(); land_return_publication();
         gathered_reduction_categories(); nonplanet_galaxy_wide_time(); nested_sources(); ruined_income_readers(); income_memos_follow_inputs(); foreign_unit_income(); foreign_planet_publication(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return failures ? 1 : 0;

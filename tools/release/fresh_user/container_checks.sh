@@ -75,7 +75,7 @@ else case_ foc_missing FAIL "empty folder: exit $rc1, no argument: exit $rc2; $(
 #     args is an ARRAY so a game root with spaces ("Star Wars Empire at War") stays one argument; the FU_PLAY_ARGS override is split on spaces.
 if [ -n "${FU_PLAY_ARGS:-}" ]; then read -r -a args <<<"$FU_PLAY_ARGS"; else args=(--game-root "$GAME"); fi
 # run_closing <log> <ready pattern> <command...>: runs the command in a virtual display, waits for the pattern in its log, then
-# presses Escape in the game window and returns the game's own exit status (124 = still running at the 400 s limit).
+# presses Escape and clicks the quit box's Yes in the game window and returns the game's own exit status (124 = still running at the 400 s limit).
 run_closing() {
   # Robust under load (a loaded 4-CPU box once took longer than one fixed wait): wait for the ready marker (up to limit-180 s), settle 8 s,
   # then press Escape and keep pressing it every 15 s (up to 8 tries) for as long as the game is still running; the exit then has the
@@ -87,7 +87,15 @@ run_closing() {
     "$@" >"$log" 2>&1 & gpid=$!
     ( for i in $(seq 1 $((limit - 180))); do grep -q -- "$pat" "$log" 2>/dev/null && break; kill -0 $gpid 2>/dev/null || exit 0; sleep 1; done
       sleep 8
-      for n in 1 2 3 4 5 6 7 8; do kill -0 $gpid 2>/dev/null || break; python3 "$helper" >>"$log.esc" 2>&1; echo "press_escape exit $?" >>"$log.esc"; sleep 15; done ) &
+      for n in 1 2 3 4 5 6 7 8; do
+        kill -0 $gpid 2>/dev/null || break
+        # Escape opens the quit confirmation (#8284); a second Escape would CANCEL it, so it is only sent while no box is open, and the
+        # box (it takes Escape or a click, no Enter/Y) is answered Yes with a click on its Yes button (1280x720 screen, fixed layout).
+        opened=$(grep -c "EAWR front end quit confirmation opened" "$log" 2>/dev/null); closed=$(grep -cE "EAWR front end quit (confirmed|cancelled)" "$log" 2>/dev/null)
+        if [ "${opened:-0}" -le "${closed:-0}" ]; then python3 "$helper" >>"$log.esc" 2>&1; echo "press_escape exit $?" >>"$log.esc"; sleep 4; fi
+        kill -0 $gpid 2>/dev/null || break
+        python3 "$helper" --click "${QUIT_YES_X:-560}" "${QUIT_YES_Y:-400}" >>"$log.esc" 2>&1; echo "press_yes exit $?" >>"$log.esc"; sleep 15
+      done ) &
     helperpid=$!
     wait $gpid; rc=$?; kill $helperpid 2>/dev/null; exit $rc' _ "$log" "$pat" "$GATE_DIR/press_escape.py" "$limit" "$@"
 }
@@ -98,9 +106,11 @@ if [ $have_display -eq 1 ]; then
   else case_ start_reaches_screen FAIL "exit $rc, main menu not reported, see run/start.log: $(last_lines "$OUT/run/start.log")"; fi
   report="$HOMEDIR/.local/state/eaw-revised/last-run.json"
   reason=$(sed -n 's/.*"exit_reason": *"\([a-z_]*\)".*/\1/p' "$report" 2>/dev/null | head -1)
-  esc_ok=0; grep -q "^sent Escape to [1-9][0-9]* window" "$OUT/run/start.log.esc" && grep -q "^press_escape exit 0$" "$OUT/run/start.log.esc" && esc_ok=1
+  # The Escape and the Yes click both reached the window, and the game itself logged that the quit box was answered Yes.
+  esc_ok=0; grep -q "^sent Escape to [1-9][0-9]* window" "$OUT/run/start.log.esc" && grep -q "^press_escape exit 0$" "$OUT/run/start.log.esc" \
+    && grep -q "^press_yes exit 0$" "$OUT/run/start.log.esc" && grep -q "EAWR front end quit confirmed" "$OUT/run/start.log" && esc_ok=1
   if [ $rc -eq 0 ] && [ "$reason" = clean_quit ] && [ $esc_ok -eq 1 ]; then
-    case_ clean_quit PASS "exit 0 by the game itself after the Escape key, exit_reason clean_quit"
+    case_ clean_quit PASS "exit 0 by the game itself after Escape and a click on the quit box's Yes, exit_reason clean_quit"
   else case_ clean_quit FAIL "exit $rc (124 means killed by the timeout), exit_reason '${reason:-none}' (must be clean_quit), Escape helper ok: $esc_ok"; fi
 else need_tooling start_reaches_screen; need_tooling clean_quit; fi
 # 11. the Online route loads at runtime: the front end's scripted Internet-lobby walk reports the online lobby's source. The walk

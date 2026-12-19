@@ -173,10 +173,18 @@ core::Result<ValueList> find_nearest(const Host& host, BindingContext& context, 
     const bool unit_ai_only = host.setup.domain == tactical::BattleDomain::space;
     const ViewUnit* nearest = nullptr;
     std::optional<math::Fixed> best;
+    // The original creates a script's object at once, so a search right after Spawn_Unit finds it: the caller's own staged
+    // creations join the rows.
+    const auto created = pending_created_objects(host, context);
+    std::vector<const ViewUnit*> rows;
+    rows.reserve(host.view->units.size() + created.size());
+    for (const ViewUnit& unit : host.view->units) rows.push_back(&unit);
+    for (const ViewUnit& unit : created) rows.push_back(&unit);
     for (const ViewPlayer& player : host.view->players) {
         if (host.neutral(player.id)) continue;
         if (player_filter && host.allied(player.id, *player_filter) != ally) continue;
-        for (const ViewUnit& unit : host.view->units) {
+        for (const ViewUnit* row : rows) {
+            const ViewUnit& unit = *row;
             // WSW-01: persistent planetary sources are attachment handles, not combat targets.
             if (unit.owner != player.id || unit.id == excluded || unit.planetary_weapon) continue;
             const AiType* type = host.type(unit.type);
@@ -189,7 +197,9 @@ core::Result<ValueList> find_nearest(const Host& host, BindingContext& context, 
             if (property_mask != 0 && (property_mask & properties) == 0) continue;
             if ((category_mask & categories) == 0) continue;
             // WNO-11: this query forces raw object fog; SK-45 only relaxes unforced planning.
-            if (player_filter && object_fogged(*host.view, unit, *player_filter, never_fogged(type))) continue;
+            // A staged creation has no fog row yet; its own side always sees it.
+            if (player_filter && !((unit.id & tactical::script_creation_namespace) != 0 && host.allied(player.id, *player_filter))
+                && object_fogged(*host.view, unit, *player_filter, never_fogged(type))) continue;
             const auto length = distance(*origin, unit.position);
             if (!length) continue;
             if (!best || *length < *best) {
@@ -285,26 +295,29 @@ core::Result<ValueList> script_error_and_exit(BindingContext& context, std::stri
     return none();
 }
 
+// The serial round of an object turn reads the completed view; the turn's staged rows come back afterwards.
+struct CompletedScope {
+    Host& host;
+    std::shared_ptr<const WorldView> turn;
+    explicit CompletedScope(Host& value) : host(value), turn(std::move(value.view)) {
+        host.view = host.completed_view;
+        host.in_object_turn = false;
+    }
+    ~CompletedScope() {
+        host.view = std::move(turn);
+        host.in_object_turn = true;
+    }
+    CompletedScope(const CompletedScope&) = delete;
+    CompletedScope& operator=(const CompletedScope&) = delete;
+};
+
 // Runs only in the serial round of an object turn (Host::object_turn_serial_round): the equation is evaluated alone, in
 // ascending instance order, on the completed view the AI turn built, with the completed world readable, so a lookup that reads
 // the threat grid, the economy or a Script_ evaluator answers what it answers in the AI turn. The turn's staged rows come back
 // afterwards for the rest of the instance's service.
 core::Result<ValueList> evaluate_perception_in_turn(Host& host, BindingContext& context, const ValueList& arguments) {
     if (!host.completed_view) return fail_turn_read("object turn dynamic-read tripwire: EvaluatePerception has no completed view");
-    struct CompletedScope {
-        Host& host;
-        std::shared_ptr<const WorldView> turn;
-        explicit CompletedScope(Host& value) : host(value), turn(std::move(value.view)) {
-            host.view = host.completed_view;
-            host.in_object_turn = false;
-        }
-        ~CompletedScope() {
-            host.view = std::move(turn);
-            host.in_object_turn = true;
-        }
-        CompletedScope(const CompletedScope&) = delete;
-        CompletedScope& operator=(const CompletedScope&) = delete;
-    } scope(host);
+    const CompletedScope scope(host);
     if (arguments.size() != 2 && arguments.size() != 3)
         return script_error_and_exit(context, "EvaluatePerception -- expected 2 or 3 parameters, got " + std::to_string(arguments.size()));
     const std::string* name = as_text(arguments[0]);
@@ -508,7 +521,22 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
     add_tactical("Is_Campaign_Game", [host](BindingContext&, const ValueList&) {
         return one(boolean(host->setup.perception.campaign_game));
     });
-    add("Find_Nearest", [host](BindingContext& context, const ValueList& arguments) { return find_nearest(*host, context, arguments); });
+    // A player filter reads raw fog, which only the completed view holds: in an object turn the thread suspends and the
+    // search runs in the turn's serial round, like EvaluatePerception (SOS-48).
+    add("Find_Nearest", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const bool filtered = std::any_of(arguments.begin(), arguments.end(),
+            [](const Value& value) { return as_handle(value, handle_player) != nullptr; });
+        if (!host->in_object_turn || !filtered) return find_nearest(*host, context, arguments);
+        if (host->object_turn_serial_round && host->completed_view) {
+            const CompletedScope scope(*host);
+            return find_nearest(*host, context, arguments);
+        }
+        if (!host->object_turn_serial_round && context.serial_continuation_eligible()) {
+            context.request_serial();
+            return none();
+        }
+        return find_nearest(*host, context, arguments); // trips the raw-fog tripwire
+    });
     // legacy #1713 (RGC-119, RGC-113): the newest live object whose current type is the named one, any owner (see
     // first_object_of_type). nil when nothing matches or the name is unknown; a missing or non-string first argument is
     // an error and extra arguments are ignored.
@@ -1024,6 +1052,16 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], arguments[1]});
         return none();
     });
+    // MAT-23: Set_Importance(number) ranks the object for the original's presentation and AI. This host keeps no such rank,
+    // so a well-formed call changes nothing; without the name the calling thread of a mod's menu script would end here.
+    object("Set_Importance", [](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
+        const std::size_t count = arguments.size() - 1;
+        if (count != 1)
+            return fail("Set_Importance -- invalid number of parameters.  Expected 1, got " + std::to_string(count) + ".");
+        if (std::get_if<LuaNumber>(&arguments[1].data) == nullptr)
+            return fail("Set_Importance -- invalid type for parameter 1.  Expected number.");
+        return none();
+    });
     // SMS-01 (debug build): Override_Max_Speed(speed | false). No argument is a script error. A number sets the object's script
     // speed override (it replaces the type's Max_Speed before the other speed factors), false clears it, and any other value
     // (true, a string) changes nothing. A negative or out-of-range number is a script error here (the original takes any
@@ -1409,8 +1447,9 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         if (unit == nullptr) return none();
         const auto target = unit->formation_target != 0 ? unit->formation_target : unit->attack_target;
         if (target != 0 && host->view->find(target) != nullptr) return one(boolean(true));
+        // FH-23b: an escort or guard counts until it holds its station (the original's formation arrival).
         if (unit->container) {
-            return one(boolean(unit->formation_moving ||
+            return one(boolean(unit->formation_moving || unit->escort_underway ||
                 (unit->order == tactical::OrderKind::attack && host->view->find(unit->order_target) != nullptr)));
         }
         const AiType* type = host->type(unit->type);
@@ -1601,10 +1640,12 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
     object("Is_Ability_Ready", ability_query("Is_Ability_Ready", 1));
     object("Is_Ability_Active", ability_query("Is_Ability_Active", 2));
     object("Is_Ability_Autofire", ability_query("Is_Ability_Autofire", 3));
+    // FH-23a: the same target Get_Attack_Target answers, so a squadron reports its team's target.
     object("Has_Attack_Target", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
         const ViewUnit* unit = live_object(*host, arguments[0]);
         if (unit == nullptr) return none();
-        return one(boolean(unit->attack_target != 0 && host->view->find(unit->attack_target) != nullptr));
+        const auto target = unit->formation_target != 0 ? unit->formation_target : unit->attack_target;
+        return one(boolean(target != 0 && host->view->find(target) != nullptr));
     });
     object("Divert", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const ViewUnit* unit = live_object(*host, arguments[0]);

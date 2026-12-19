@@ -192,6 +192,7 @@ struct ModelUpload final {
         std::size_t ordinal{}, bone{};
         std::string effect;
         int alternate{-1};
+        std::optional<particles::ProxyMeshBinding> mesh; // for emitters that spawn on the parent bone's mesh
     };
     std::vector<Proxy> proxies;
     std::optional<animation::Player> proxy_player;
@@ -259,12 +260,14 @@ public:
     };
     bool initialize(const godot::RID& scenario, const vfs::Vfs& filesystem,
                     const std::string& texture, std::string& failure);
+    // #10790: the mesh is rebuilt only when the strips differ from the ones it holds.
     void update(const std::vector<Quad>& quads);
     void release();
     [[nodiscard]] float texture_width() const noexcept { return texture_width_; }
 private:
     godot::RID shader_, material_, texture_, mesh_, instance_;
     float texture_width_{};
+    std::vector<Quad> uploaded_;
 };
 
 } // namespace galactic_detail
@@ -1447,6 +1450,9 @@ struct GalacticMode::State final {
     struct Layer final {
         godot::SubViewport* viewport{};
         godot::TextureRect* image{};
+        // #10790: this layer's picture as an earlier layer's, drawn instead of the empty layers between (by source layer).
+        std::array<godot::TextureRect*, 4> bypass_images{};
+        bool bypassed{};
         godot::Node3D* host{};
         std::uint64_t scenario_id{}; // Retain report identity after engine tree exit.
         std::unique_ptr<GodotRenderer> renderer;
@@ -1461,6 +1467,7 @@ struct GalacticMode::State final {
     bool scene_refresh_connected{};
     static void refresh_scenes_thunk(std::int64_t address);
     void refresh_scenes();
+    void apply_layer_bypass(const std::array<bool, 4>& bypassed);
     void disconnect_scene_refresh();
     std::unique_ptr<GodotRenderer> capture_renderer;
     std::vector<galactic_detail::ModelUpload> models;
@@ -1474,6 +1481,12 @@ struct GalacticMode::State final {
     // instance light and colour state belongs to an object surface, not its list position.
     std::map<std::pair<galactic_view::ObjectId, sim::AssetId>, sim::EntityId> piece_entities;
     sim::EntityId next_piece_entity{1};
+    // #10790: a surface submit() hid (a planet's other camera target, the undiscovered shell) is not posed every
+    // frame. It is posed from its object's last idle sample when it shows again, or when a diagnostic reads it.
+    std::unordered_set<sim::EntityId> hidden_pieces;
+    struct IdlePose final { std::size_t model{}; std::vector<animation::BonePose> bones; };
+    std::unordered_map<galactic_view::ObjectId, IdlePose> idle_poses;
+    [[nodiscard]] bool pose_from_sample(galactic_view::ObjectId object, sim::EntityId entity, sim::AssetId asset);
     std::map<sim::AssetId, int> asset_alternates;
     int active_planet_alternate{};
     // WGP-09: the selected planet's galactic cursor, a world-scene render object
@@ -1515,7 +1528,7 @@ struct GalacticMode::State final {
         std::array<float, 12> authored_before{}, authored_after{};
     };
     std::vector<ZoomSample> zoom_samples;
-    [[nodiscard]] std::optional<std::array<float, 12>> zoom_pose(bool authored = false) const;
+    [[nodiscard]] std::optional<std::array<float, 12>> zoom_pose(bool authored = false);
     galactic_detail::Overlay overlay;
     std::optional<galactic_view::RouteStyles> route_styles;
     std::map<galactic_view::ObjectId, galactic_view::RouteLine> route_lines;
@@ -1765,7 +1778,8 @@ struct GalacticMode::State final {
 
     [[nodiscard]] bool build_view();
     [[nodiscard]] bool start_game(platform::LiveGameSession::Options live_options);
-    [[nodiscard]] bool refresh_game();
+    // `hud_follows`: the caller updates the HUD later in the same frame (apply_camera), so the refresh leaves it to that.
+    [[nodiscard]] bool refresh_game(bool hud_follows = false);
     [[nodiscard]] bool queue_requested_build();
     void request_pause(bool value);
     // #9031: the saved Options > galactic game speed, once, when a NEW game starts (a restored game keeps its saved speed).
@@ -1935,7 +1949,8 @@ struct GalacticMode::State final {
     // `observed` answers the endpoint rows from an index of displayed_snapshot; null scans the rows.
     [[nodiscard]] galactic_view::RouteOwners route_owners(const galactic_view::PlanetView& a,
         const galactic_view::PlanetView& b, const LocalObservationIndex* observed = nullptr) const;
-    [[nodiscard]] bool route_discovered(const galactic_view::PlanetView& a, const galactic_view::PlanetView& b) const;
+    [[nodiscard]] bool route_discovered(const galactic_view::PlanetView& a, const galactic_view::PlanetView& b,
+        const LocalObservationIndex* observed = nullptr) const;
     void submit();
     void apply_camera();
     void write_report_identity(std::ostringstream& output) const;

@@ -16,7 +16,8 @@ tables and is not stored. A new table reader of another model field must extend 
 
 FD-10 also reads the first case-insensitive named `COLLISIONBOX` mesh's bounds and bone placement, even when it is
 noncollidable. Format 2 keeps that metadata without its render geometry, plus bone visibility and each retained mesh's
-collision eligibility. Format-1 caches are refused and rebuilt from source on the first load; this causes a one-time cold
+collision eligibility. Format 4 keeps the bounds and bone of every other mesh as well (a hardpoint's attached model adds the box of
+all its meshes to its owner's model box, DG-41), still without render geometry. Format-1 caches are refused and rebuilt from source on the first load; this causes a one-time cold
 rebuild on first start. No old-format record reader is retained. Cold, warm and damaged-cache loads must produce identical
 tables, including the authored box and reference-pose collision visibility.
 
@@ -112,12 +113,12 @@ Counters: `file_hash_hits` and `file_hash_puts` in the load profile; `kind3_reco
 
 ## Setup map list facts (kind 2)
 
-The skirmish setup list (`skirmish::setup_maps`, `land_setup_maps`; the screens reach it through `SetupMapCache`) decodes every
-eligible map to build one entry each: its name, the teams and factions its start markers give, whether it can start, and its
+The skirmish setup list (`skirmish::setup_maps` for space maps; the screens reach it through `SetupMapCache`) decodes every
+eligible space map to build one entry each (land maps: see the end of this section): its name, the teams and factions its start markers give, whether it can start, and its
 preview. With the store configured the list keeps two kinds of record per map in the same folder (kind byte 2), so a second
 launch opens and decodes no map (legacy EAWR-6948):
 
-- **Header facts** (`map-header`): the map kind and the authored lobby metadata of the file's root header. Key: the map's
+- **Header facts** (`map-header`): the map kind and the authored lobby metadata, display-name id and planet name of the file's root header. Key: the map's
   canonical path. Stamp: the map file's stamp, as above. The picker's eligibility (kind, capacity, levels, custom, owner, terrain,
   game types, new markers) is answered from this record alone, so a map the picker rejects is not opened at all.
 - **Entry** (`space-entry`, `land-entry`): the finished list entry, without its preview file name (the list looks that up in the
@@ -134,6 +135,13 @@ land entry's availability text as it was; the match start never uses a list entr
 A record this build cannot decode, a stamp or context that differs, or a missing record is a miss: the entry is built exactly as
 before and stored again, so the store only saves work. `SetupMapFactsStore` (include/eawr/skirmish/setup_facts.hpp) is the
 interface the list sees; `platform::make_setup_map_facts_store` implements it over a `DerivedStore` (the viewer passes the
-process-wide model facts store). The land list decodes its maps on the same worker pool as the space list and merges the results
-in record order, so the list does not depend on the number of workers.
+process-wide model facts store).
+
+**Land maps are not decoded for the list** (legacy EAWR-10946): a mod can hold hundreds of large ones, and the menu must not wait for
+them. The setup list reads each land map's root header (a 64 KiB prefix; the whole file only when the header does not fit), on
+the same workers as the space list and merged in record order. A map with a stored entry is listed from it; any other is
+listed as *pending* with its name, planet and lobby metadata. The one map that is selected (or that a LAN room names) is then
+decoded by `land_setup_resolver`, which stores its entry. This follows the original's split: its picker names maps from their
+header (WSS-05, WSS-06) and takes start positions and teams from the selected map (WSS-09). `land_setup_maps` still reads every
+land map whole, for tools and tests; no screen calls it.
 

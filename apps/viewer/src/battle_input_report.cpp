@@ -177,8 +177,7 @@ void BattleInput::draw() {
     }
     // FoC's drag box (SelectBoxBorderColor / SelectBoxFillColor): once the drag passes the select
     // distance, or at once while nothing is selected.
-    if (overview_ui_.world_markers && left_ && left_->moved
-        && (ui::drag_extent(left_->start, left_->end) > *world_ui_settings_.drag_select_distance || selection_.empty())) {
+    if (overview_ui_.world_markers && left_ && selection_drag(left_->end) != ui::SelectionDrag::none) {
         const ui::ScreenRect rect = ui::drag_rect(left_->start, left_->end);
         const float width = std::max(3.0F, rect.max_x - rect.min_x);
         const float height = std::max(3.0F, rect.max_y - rect.min_y);
@@ -321,6 +320,9 @@ void BattleInput::write_report(std::ostream& output, const BattleCamera& space) 
         vector(sample.frame.eye);
         output << ", \"target\": ";
         vector(sample.frame.target);
+        if (sample.label.starts_with("scripted wheel ")) {
+            output << ", \"vertical_fov_degrees\": " << sample.frame.vertical_fov_degrees;
+        }
         output << "}";
     }
     // #425: the cards the HUD draws for the selection, and the card clicks taken.

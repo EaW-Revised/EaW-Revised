@@ -78,6 +78,13 @@ void GalacticSession::Impl::record_actor(CensusObject row, NativeActorChange::Ki
     update_victory_actor(row); // WGS-24: sparse qualified lifecycle/current-type write.
     published_actor_records.reset();
     invalidate_observer_projection();
+    if (income) {
+        const auto& types = income->inputs.types;
+        const auto type = std::lower_bound(types.begin(), types.end(), row.original_type,
+            [](const auto& value, auto id) { return value.type < id; });
+        if (type != types.end() && type->type == row.original_type && (type->mining || type->gambling))
+            reconcile_income_source_order();
+    }
     dirty[static_cast<std::size_t>(StateSection::census)] = true;
     if (native_actor_changes_handler) {
         pending_actor_changes.push_back({kind, row.id, kind == NativeActorChange::Kind::created ? row.generated_source : 0, {}, {}, {}, {}, {}});
@@ -1163,6 +1170,7 @@ core::Result<GalacticSession::NativeActionShadow> GalacticSession::continue_nati
         return invalid<NativeActionShadow>("native continuation requires its player owner and bounded requests");
     auto data = std::make_shared<NativeActionShadow::Data>(); const auto& before = *previous.data_;
     data->owner = before.owner; data->base = before.base; data->parent = previous.data_; data->player = before.player;
+    data->destroys_other_forces = before.destroys_other_forces;
     data->system_hold = before.system_hold;
     data->inherit_reads(previous.data_);
     data->first_id = data->next_id = before.next_id; data->live_objects = before.live_objects; data->max_requests = max_requests;
@@ -1457,6 +1465,7 @@ core::Result<GalacticSession::NativeActionShadow> GalacticSession::begin_native_
         return invalid<NativeActionShadow>("native shadow requires a live campaign and bounded requests");
     auto state = std::make_shared<NativeActionShadow::Data>();
     state->owner = impl_.get(); state->base = impl_->snapshot;
+    state->destroys_other_forces = impl_->setup.ability_host && impl_->ability_consumption_handler;
     state->system_hold = impl_->system_hold;
     state->population_schema = impl_->native_population_schema; state->income_schema = impl_->native_income_schema;
     state->observer_generation = state->base->observer_input_generation();
@@ -2476,10 +2485,11 @@ core::Result<void> GalacticSession::commit_native_actions(std::span<const Native
                 const auto& rows = impl_->control->planets;
                 const auto at = std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.planet == step.actor; });
                 if (at == rows.end()) { impl_->failed = true; return invalid<void>("script batch planet disappeared"); }
-                if (auto left = impl_->depart_planet_forces(step.actor, static_cast<std::size_t>(at - rows.begin()),
-                        static_cast<PlayerId>(step.target), owner_events); !left) {
-                    impl_->failed = true; return left;
-                }
+                impl_->hold_script_delivery = true; // destroyed forces reach the AI with the batch's other changes
+                auto left = impl_->depart_planet_forces(step.actor, static_cast<std::size_t>(at - rows.begin()),
+                    static_cast<PlayerId>(step.target), owner_events);
+                impl_->hold_script_delivery = false;
+                if (!left) { impl_->failed = true; return left; }
                 if (auto saved = append_native_effect(step.effect, step.departure); !saved) return saved;
                 movement = impl_->movement_inputs ? std::make_shared<MovementSetup>(*impl_->movement_inputs) : nullptr;
             } else if (step.kind == Step::Kind::launch) {

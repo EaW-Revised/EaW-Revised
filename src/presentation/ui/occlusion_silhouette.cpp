@@ -13,7 +13,9 @@ bool occlusion_silhouette_type_enabled(const data::EffectiveObject& object) {
 
 std::optional<OcclusionSilhouetteStyle> occlusion_silhouette_style(const OcclusionSilhouetteInput& input) {
     if (!input.type_enabled || !input.constant_enabled || input.death_clone || input.dead) return std::nullopt;
-    const auto& colour = input.multiplayer_mode ? input.lobby_colour : input.faction_colour;
+    // A land skirmish owner without a lobby entry (e.g. a neutral) retains the faction resolver.
+    const bool use_player = input.multiplayer_mode || (input.land_player_view && input.lobby_colour);
+    const auto& colour = use_player ? input.lobby_colour : input.faction_colour;
     if (!colour) return std::nullopt;
     return OcclusionSilhouetteStyle{*colour, occlusion_silhouette_alpha};
 }

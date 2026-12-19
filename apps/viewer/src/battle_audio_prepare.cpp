@@ -9,6 +9,7 @@
 #include "eawr/battle/start.hpp"
 #include "eawr/data/tag_trace.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/sim/tactical/land_abilities.hpp"
 
 #include <godot_cpp/classes/audio_effect_hard_limiter.hpp>
 #include <godot_cpp/classes/audio_server.hpp>
@@ -172,6 +173,15 @@ void BattleAudio::expand_initial_audio_types(const units::UnitTables& tables, st
         const auto add_index = [&](const std::uint32_t index) {
             if (index < tables.units.size()) first_types.insert(battle::type_id(tables.units[index].id));
         };
+        // LC-01: land starts and menus can name a company, while its
+        // selectable members carry the response events and sample variants.
+        if (options_.land) for (const auto& company : tables.land_companies) {
+            if (!first_types.contains(battle::type_id(company.id))) continue;
+            for (const auto& member : company.members) {
+                first_types.insert(battle::type_id(member.type));
+                if (!member.unique_ground_unit.empty()) first_types.insert(battle::type_id(member.unique_ground_unit));
+            }
+        }
         for (const auto& type : tables.units) {
             if (!first_types.contains(battle::type_id(type.id))) continue;
             for (const auto& member : type.members) add_index(member.craft_index);
@@ -213,8 +223,9 @@ void BattleAudio::prepare_event_registry() {
 
 template <typename Event>
 void BattleAudio::prepare_music_and_faction_cues(const std::string_view local_faction, Event& event) {
-    // BA-10: audio.xml's space factors and the peace time.
-    double peace_seconds = 15.0;
+    // BA-10, LC-69: the two modes have separate spatial factors and peace times.
+    std::optional<double> peace_seconds;
+    if (!options_.land) peace_seconds = 15.0; // existing space fallback
     std::array<std::string, 2> summary_names;
     if (auto document = data::load_document(*filesystem_, "data/xml/audio.xml")) {
         const data::XmlNode& root = document.value().root;
@@ -233,12 +244,18 @@ void BattleAudio::prepare_music_and_faction_cues(const std::string_view local_fa
             data::tag_trace::used(item);
             summary_names[static_cast<std::size_t>(side)] = trim(item.raw_text);
         }
-        const auto spatial = audio::space_3d(fields_of(root), problems_);
+        const auto spatial = options_.land ? audio::land_3d(fields_of(root), problems_)
+                                           : audio::space_3d(fields_of(root), problems_);
         spatial_audio_available_ = spatial.has_value();
         if (spatial) space_ = *spatial;
-        if (const auto value = number(child(root, "Music_Space_Battle_To_Ambient_Peace_Seconds"))) peace_seconds = *value;
+        const auto peace_tag = options_.land ? "Music_Land_Battle_To_Ambient_Peace_Seconds"
+                                             : "Music_Space_Battle_To_Ambient_Peace_Seconds";
+        if (const auto value = number(child(root, peace_tag)); value && *value >= 0.0
+            && *value < static_cast<double>(std::numeric_limits<long long>::max()) / tactical::logical_frames_per_second)
+            peace_seconds = *value;
+        else if (options_.land) problems_.push_back(std::string(peace_tag) + " missing or invalid; no timed return to ambient");
         for (const auto& item : root.children) {
-            if (!same(item.name, "Delay_Between_Space_Base_Attack_Announcement_Seconds")) continue;
+            if (options_.land || !same(item.name, "Delay_Between_Space_Base_Attack_Announcement_Seconds")) continue;
             data::tag_trace::used(item);
             if (const auto value = number(trim(item.raw_text)); value && *value >= 0.0
                 && *value <= static_cast<double>(std::numeric_limits<int>::max()) / 30.0) {
@@ -280,7 +297,7 @@ void BattleAudio::prepare_music_and_faction_cues(const std::string_view local_fa
     } else {
         problems_.push_back("data/xml/gameconstants.xml: " + core::format_diagnostic(document.error()));
     }
-    // BA-40: the music events and the local faction's space lists.
+    // BA-40: the music events and the local faction's tactical lists.
     if (auto document = data::load_document(*filesystem_, "data/xml/musicevents.xml")) {
         for (const data::XmlNode& node : document.value().root.children) {
             if (!same(node.name, "MusicEvent")) continue;
@@ -298,7 +315,7 @@ void BattleAudio::prepare_music_and_faction_cues(const std::string_view local_fa
         else problems_.push_back("summary music event " + summary_names[side] + " did not resolve to playable files");
     }
     std::vector<const audio::MusicEvent*> battle;
-    // WBF-38: the local faction chooses the space victory/defeat HUD sound.
+    // WBF-38: the local faction chooses the victory/defeat HUD sound.
     if (auto faction = catalog_->resolve(local_faction, data::Category::faction)) {
         constexpr std::array special_keys{"SFXEvent_HUD_Special_Weapon_Ready", "SFXEvent_HUD_Special_Weapon_Firing",
             "SFXEvent_HUD_Enemy_Special_Weapon_Ready", "SFXEvent_HUD_Enemy_Special_Weapon_Firing"};
@@ -316,7 +333,7 @@ void BattleAudio::prepare_music_and_faction_cues(const std::string_view local_fa
             }
         }
         // SND-40: a faction WAV request, independent of production speech streams.
-        if (const auto* field = faction.value().value("SFXEvent_Space_Base_Under_Attack_Announcement")) {
+        if (const auto* field = faction.value().value("SFXEvent_Space_Base_Under_Attack_Announcement"); !options_.land && field) {
             data::tag_trace::used(field->value);
             base_under_attack_ = event(trim(field->value.raw_text), std::string(local_faction));
         }
@@ -325,8 +342,8 @@ void BattleAudio::prepare_music_and_faction_cues(const std::string_view local_fa
             reinforcement_sounds_[index] = event(tag(faction.value(), keys[index]), std::string(local_faction));
         }
         for (std::size_t side = 0; side < outcome_events_.size(); ++side) {
-            // WGP-206: a corruption mission takes the faction's own win/lose pair instead of the space cue.
-            const std::string_view key = audio::battle_outcome_hud_tag(side == 0, false, options_.corruption_mission);
+            // WGP-206: a corruption mission takes the faction's own win/lose pair.
+            const std::string_view key = audio::battle_outcome_hud_tag(side == 0, options_.land, options_.corruption_mission);
             if (const auto* value = faction.value().value(key)) {
                 data::tag_trace::used(value->value);
                 outcome_events_[side] = event(trim(value->value.raw_text), std::string(local_faction));
@@ -338,7 +355,8 @@ void BattleAudio::prepare_music_and_faction_cues(const std::string_view local_fa
     if (const data::Definition* faction = catalog_->find(local_faction, data::Category::faction); faction != nullptr) {
         // SND-54: retain repeated overrides in source order, including blank event entries.
         tactical_music_fields_ = fields_of(faction->root);
-        if (const auto resolved = catalog_->resolve(local_faction, data::Category::faction)) {
+        const auto resolved = catalog_->resolve(local_faction, data::Category::faction);
+        if (resolved) {
             for (const auto key : {"Music_Event_Tactical_Win", "Music_Event_Tactical_Lose"}) {
                 tactical_music_fields_.emplace_back(key, tag(resolved.value(), key));
             }
@@ -350,15 +368,40 @@ void BattleAudio::prepare_music_and_faction_cues(const std::string_view local_fa
             problems_.push_back("music event " + name + " is not in musicevents.xml");
             return nullptr;
         };
-        for (const data::XmlNode& item : faction->root.children) {
-            std::vector<const audio::MusicEvent*>* list = same(item.name, "Music_Event_List_Ambient") ? &ambient
-                : same(item.name, "Music_Event_List_Battle") ? &battle : nullptr;
-            if (list == nullptr) continue;
-            if (const auto name = environment_entry(trim(item.raw_text), "Space")) {
-                if (const audio::MusicEvent* music = find_music(*name)) list->push_back(music);
+        if (options_.land) {
+            // Read each repeated list from the nearest faction definition that supplies it.
+            std::vector<audio::Field> rows;
+            if (resolved) {
+                for (const auto key : {"Music_Event_List_Ambient", "Music_Event_List_Battle"}) {
+                    for (const auto& layer : resolved.value().chain) {
+                        const auto* definition = catalog_->find(layer, data::Category::faction);
+                        if (!definition) continue;
+                        const auto before = rows.size();
+                        for (const auto& item : definition->root.children) if (same(item.name, key)) {
+                            data::tag_trace::used(item);
+                            rows.emplace_back(key, trim(item.raw_text));
+                        }
+                        if (rows.size() != before) break;
+                    }
+                }
             }
+            const auto lists = audio::land_music_lists(rows, options_.land_environment);
+            music_environment_ = lists.environment;
+            if (lists.fallback) problems_.push_back("unmapped land music environment; using faction selector " + music_environment_);
+            for (const auto& name : lists.ambient) if (const auto* cue = find_music(name)) ambient.push_back(cue);
+            for (const auto& name : lists.battle) if (const auto* cue = find_music(name)) battle.push_back(cue);
+            if (ambient.empty() || battle.empty()) problems_.push_back("incomplete land music lists for " + std::string(local_faction));
+        } else {
+            for (const data::XmlNode& item : faction->root.children) {
+                std::vector<const audio::MusicEvent*>* list = same(item.name, "Music_Event_List_Ambient") ? &ambient
+                    : same(item.name, "Music_Event_List_Battle") ? &battle : nullptr;
+                if (list == nullptr) continue;
+                if (const auto name = environment_entry(trim(item.raw_text), "Space")) {
+                    if (const audio::MusicEvent* music = find_music(*name)) list->push_back(music);
+                }
+            }
+            if (ambient.empty() || battle.empty()) problems_.push_back("faction " + std::string(local_faction) + " names no space music");
         }
-        if (ambient.empty() || battle.empty()) problems_.push_back("faction " + std::string(local_faction) + " names no space music");
     } else {
         problems_.push_back("faction '" + std::string(local_faction) + "' is not in the XML catalog");
     }
@@ -380,7 +423,8 @@ void BattleAudio::prepare_music_and_faction_cues(const std::string_view local_fa
         }
         music_ = std::make_unique<audio::MusicDirector>(
             std::move(ambient), std::move(battle),
-            static_cast<std::uint64_t>(std::llround(peace_seconds * tactical::logical_frames_per_second)));
+            peace_seconds ? static_cast<std::uint64_t>(std::llround(*peace_seconds * tactical::logical_frames_per_second))
+                          : std::numeric_limits<std::uint64_t>::max());
     }
 }
 
@@ -427,7 +471,10 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
     }
     binding_unit = true;
     for (const units::UnitType& type : tables.units) {
-        first_type = first_types.contains(battle::type_id(type.id));
+        // BA-L-01: land setup seeds can be company IDs. Warm the effective
+        // physical profiles that actually emit shots and attached loops.
+        first_type = first_types.contains(battle::type_id(type.id))
+            || (options_.preload && tables.domain == tactical::BattleDomain::land && combat.find(battle::type_id(type.id)));
         // WAB-75: the droid object's arming cue comes from the ability that creates it.
         for (const auto* buzz : {&type.buzz_droids, &type.team_buzz_droids}) {
             if (!*buzz || (*buzz)->object_type.empty()) continue;
@@ -522,6 +569,10 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
                 *sound = nullptr;
             }
         }
+        if (options_.land) {
+            const auto* loop = event(tag(value, "SFXEvent_Ambient_Loop"), where);
+            sounds.land_loop = audio::land_ambient_loop(loop, sounds.engine_idle, sounds.engine_moving);
+        }
         // SND-46: integer seconds, positive and ordered; defaults are five and ten seconds.
         if (sounds.ambient_moving) {
             const auto delays = audio::ambient_moving_delays(tag(value, "SFXEvent_Ambient_Moving_Min_Delay_Seconds"),
@@ -576,8 +627,11 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
         if (const data::EffectiveValue* abilities = value.value("Unit_Abilities_Data")) {
             for (const data::XmlNode& ability : abilities->value.children) {
                 if (!same(ability.name, "Unit_Ability")) continue;
-                if (same(child(ability, "Type"), "EJECT_VEHICLE_THIEF")) sounds.vehicle_thief = true;
-                const tactical::AbilityKind kind = tactical::ability_kind(child(ability, "Type"));
+                const auto ability_name = child(ability, "Type");
+                if (same(ability_name, "EJECT_VEHICLE_THIEF")) sounds.vehicle_thief = true;
+                // WLAB-01: the space vocabulary omits the land card's Spread Out.
+                const auto kind = options_.land && tactical::land_ability_kind(ability_name) == tactical::AbilityKind::spread_out
+                    ? tactical::AbilityKind::spread_out : tactical::ability_kind(ability_name);
                 if (kind == tactical::AbilityKind::none) continue;
                 sounds.ability_voices[kind] = {event(child(ability, "SFXEvent_GUI_Unit_Ability_Activated"), where),
                                                event(child(ability, "SFXEvent_GUI_Unit_Ability_Deactivated"), where)};
@@ -656,6 +710,8 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
                 : kind == tactical::ProjectileProfileKind::ability ? sounds.ability_detonate_armor
                 : kind == tactical::ProjectileProfileKind::barrage ? sounds.barrage_detonate_armor
                 : kind == tactical::ProjectileProfileKind::charged_blast ? sounds.charged_detonate_armor : sounds.detonate_armor;
+            if (tables.domain == tactical::BattleDomain::land && kind == tactical::ProjectileProfileKind::ordinary)
+                sounds.land_projectiles.emplace(slot, battle::type_id(projectile));
             plain[slot] = event(tag(shot.value(), "Projectile_SFXEvent_Detonate"), projectile);
             armor[slot] = event(tag(shot.value(), "Projectile_SFXEvent_Detonate_Reduced_By_Armor"), projectile);
         };
@@ -669,7 +725,8 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
                 // BA-14: the hardpoint's Fire_SFXEvent, else its parent's SFXEvent_Fire.
                 if (hardpoint.weapon && !hardpoint.weapon->projectile.empty()) {
                     const audio::SfxEvent* own = event(tag(point.value(), "Fire_SFXEvent"), hardpoint.id);
-                    sounds.fire[slot] = own != nullptr ? own : unit_fire;
+                    if (tables.domain != tactical::BattleDomain::land || !hardpoint.weapon->appearance_delay_frames.value_or(0))
+                        sounds.fire[slot] = own != nullptr ? own : unit_fire;
                     projectile_events(hardpoint.weapon->projectile, slot);
                     if (!hardpoint.weapon->charged_projectile.empty())
                         projectile_events(hardpoint.weapon->charged_projectile, slot, tactical::ProjectileProfileKind::charged_blast);
@@ -716,6 +773,30 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
             }
         }
         types_.emplace(battle::type_id(type.id), std::move(sounds));
+    }
+    // BA-24: the selected land team is a company key in the snapshot, separate
+    // from tables.units. Only a selectable container can supply a missing line.
+    if (!options_.land) return;
+    for (const auto& company : tables.land_companies) {
+        const auto id = battle::type_id(company.id);
+        if (types_.contains(id) || company.direct_object) continue;
+        const auto& name = company.team_type_authored ? company.team_type : company.id;
+        const auto object = catalog_->resolve(name, data::Category::game_object);
+        if (!object) continue;
+        const auto& value = object.value();
+        const auto selectable = [&](const std::string_view key) {
+            const auto behaviors = audio::split_list(tag(value, key));
+            return std::any_of(behaviors.begin(), behaviors.end(), [](const auto& entry) { return same(entry, "SELECTABLE"); });
+        };
+        if (!selectable("Behavior") && !selectable("LandBehavior")) continue;
+        first_type = first_types.contains(id);
+        TypeSounds sounds;
+        sounds.name = company.id;
+        sounds.selectable = true;
+        sounds.select = event(tag(value, "SFXEvent_Select"), name);
+        sounds.move = event(tag(value, "SFXEvent_Move"), name);
+        sounds.attack = event(tag(value, "SFXEvent_Attack"), name);
+        if (sounds.select || sounds.move || sounds.attack) types_.emplace(id, std::move(sounds));
     }
 }
 
@@ -834,6 +915,29 @@ std::set<BattleAudio::LoadKey> BattleAudio::scan(const units::UnitTables& tables
     };
     prepare_event_registry();
     prepare_music_and_faction_cues(local_faction, event);
+    if (options_.land) {
+        // BA-LA-01. Map markers are static world audio. All gameplay objects
+        // need a visible snapshot body, even if they also occur in the TED.
+        for (const auto& [name, points] : options_.land_markers) {
+            const auto object = catalog_->resolve(name, data::Category::game_object);
+            if (!object || !same(object.value().type_name, "Marker")) continue;
+            const auto* loop = event(tag(object.value(), "SFXEvent_Ambient_Loop"), name);
+            if (!audio::land_ambient_loop(loop)) continue;
+            for (const auto& point : points) marker_loops_.push_back({loop, point, {}});
+        }
+        options_.land_markers.clear();
+        std::optional<audio::LandWeather> opening;
+        if (!options_.land_scenario.empty()) {
+            if (auto scenarios = data::load_document(*filesystem_, "data/xml/weatherscenarios.xml"))
+                opening = audio::opening_weather(scenarios.value().root, options_.land_scenario);
+            if (!opening) problems_.push_back("unresolved land weather scenario " + options_.land_scenario);
+        }
+        if (auto document = data::load_document(*filesystem_, "data/xml/weatheraudio.xml")) {
+            land_bed_ = audio::land_bed(opening, options_.land_environment, fields_of(document.value().root), registry_);
+            if (land_bed_.loop) immediate_roots.insert(land_bed_.loop->name);
+            if (land_bed_.intermittent) immediate_roots.insert(land_bed_.intermittent->name);
+        } else problems_.push_back("land weather audio table unavailable");
+    }
     prepare_speech_registry();
     const auto selection_config = ui::load_selection_config(*filesystem_);
     std::vector<std::string> advisors;

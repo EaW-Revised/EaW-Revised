@@ -13,6 +13,10 @@ namespace eawr::sim::tactical::session_detail {
 [[nodiscard]] LiveUnit* land_live_unit(std::vector<LiveUnit>& live, EntityId id) noexcept;
 [[nodiscard]] const LiveUnit* land_live_unit(const std::vector<LiveUnit>& live, EntityId id) noexcept;
 
+// G-04: stop pending entries that lose common ownership before the transfer tick is published.
+void land_garrison_owner_changed(LandSession& land, std::vector<LiveUnit>& live, EntityId object, PlayerId owner,
+    std::uint64_t tick);
+
 // LC-101 (G-06): whether the occupants of the entry's host keep targeting and weapons. A structure keeps them; a transport
 // disables them. A host that is a static root of the land session is a structure.
 [[nodiscard]] bool land_garrison_keeps_weapons(const LandSession& land, const LandGarrisonEntry& entry) noexcept;

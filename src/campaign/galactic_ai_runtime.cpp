@@ -1495,7 +1495,11 @@ public:
                 // use the shared engine's separate first_plan_instance domain.
                 bool syntax_error = false;
                 if (auto created = active_scripts.get()->create_instance(player, "Data/Scripts/FreeStore/" + std::string(module) + ".lua", &syntax_error); !created) {
-                    if (!syntax_error) return created;
+                    // Owner rule 12-08 (never stricter than retail; audit S1): a freestore script that cannot load for any cause of its
+                    // own content (syntax, bytecode, a failing root chunk, a module outside the manifest, a missing file, a spent
+                    // budget) leaves that player without a freestore and the game goes on, exactly as for a syntax error. Only the
+                    // host's own refusals (session_abort, invalid_request, ...) still end the session.
+                    if (!syntax_error && !auth::codes::is_script_content_fault(created.error().code)) return created;
                     note_diagnostic("galactic freestore disabled for player " + std::to_string(player) + ": " + created.error().message);
                 } else if (auto attached = ga::attach_freestore(*active_scripts.get(), {player, player}, true); !attached) return attached;
                 else if (!retyped) lifecycle->open_startup_window(player); // WGA-496: the starting units arrive before the AI is initialized

@@ -60,7 +60,7 @@ MOVIE_DECODER = {f"project/bin/{name}" for name in ("eawr_movie.dll", "avcodec-e
 STAND_IN = "eawr_steam_start.exe"
 STAND_IN_MARK = b"EAWR-STEAM-STANDIN"
 IDENTITYLESS = {"EAWR.exe", "Revised Launcher.exe", STAND_IN, "project/common/eawr_bink_helper.exe"} | MOVIE_DECODER
-PDB_WARN_ONLY = {"eawr_loadcheck.exe", "eawr_mods_service.exe", "project/common/eawr_bink_helper.exe"} | MOVIE_DECODER
+PDB_WARN_ONLY = {"eawr_loadcheck.exe", "eawr_mods_service.exe", STAND_IN, "project/common/eawr_bink_helper.exe"} | MOVIE_DECODER
 
 
 def sha256_file(p):

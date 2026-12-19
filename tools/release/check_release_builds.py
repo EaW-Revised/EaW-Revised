@@ -37,6 +37,9 @@ SQUASHFS_MAGIC = b"hsqs"
 # "Start EAWR from Steam" when the kit lacks it. The stand-in embeds no build identity, so only its presence and mark are checked.
 WINDOWS_PLAYER = re.compile(r"-windows-x64-player\.zip$")
 STAND_IN = "eawr_steam_start.exe"
+# The Mac app is built by the public repository's job from the public tag and has no online play, so it never meets a
+# player of another platform: its files must name one unchanged build, not the build of the other archives.
+MAC_APP = re.compile(r"-macos-arm64\.zip$")
 STAND_IN_MARK = b"EAWR-STEAM-STANDIN"
 
 
@@ -126,8 +129,12 @@ def check(release: Path) -> tuple[list[str], list[str]]:
         if carriers == 0:
             problems.append(f"{path.name}: no file with a build identity")
         lines.append(f"{path.name}: {', '.join(sorted(found)) or 'none'}")
+        mac = MAC_APP.search(path.name)
+        if mac and len(found) > 1:
+            problems.append(f"{path.name}: its files are from different builds ({', '.join(sorted(found))})")
         for identity in found:
-            builds.setdefault(identity, []).append(path.name)
+            if not mac:
+                builds.setdefault(identity, []).append(path.name)
             if "+dirty" in identity:
                 problems.append(f"{path.name}: built from a changed tree ({identity})")
     if len(builds) > 1:

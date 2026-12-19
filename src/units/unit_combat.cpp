@@ -503,7 +503,10 @@ std::optional<core::Diagnostic> append_hardpoint_combat_profiles(const UnitType&
         bool shot_refused = false;
         const auto append_one = [&]() -> std::optional<core::Diagnostic> {
         profile.hardpoint_meshes.push_back(hardpoint.collision_mesh);
-        if (hardpoint.attachment.position) {
+        // Priority-set selection scans every entry. Only publish selectable land parts, never
+        // ordinary mount positions or non-targetable equipment. The ID remains the XML slot.
+        const bool land = shot_profile.tables.domain == tactical::BattleDomain::land;
+        if (hardpoint.attachment.position && (!land || (hardpoint.destroyable && hardpoint.targetable))) {
             auto position = place(*hardpoint.attachment.position);
             if (!position) return position.error();
             profile.hardpoints.push_back(
@@ -619,6 +622,9 @@ std::optional<core::Diagnostic> append_hardpoint_combat_profiles(const UnitType&
         auto shot = shot_profile(weapon, true);
         if (!shot) { shot_refused = true; return shot.error(); }
         entry.value().shot = std::move(shot).value();
+        if (shot_profile.tables.domain == tactical::BattleDomain::land
+            && (!entry.value().shot || (entry.value().manual_turret_required && !entry.value().manual_turret)))
+            return failure(unit.id + " " + hardpoint.id + ": incomplete land mount shot or turret");
         if (weapon.charged_projectile_index != no_index) {
             auto swapped = weapon;
             swapped.projectile_index = weapon.charged_projectile_index;
@@ -693,8 +699,13 @@ std::optional<core::Diagnostic> append_object_combat_weapon(const UnitType& unit
     const auto append_weapon = [&]() -> std::optional<core::Diagnostic> {
         auto entry = weapon_profile(*unit.weapon, tactical::object_weapon, unit.id + " object weapon");
         if (!entry) return entry.error();
-        entry.value().object_turret_required = unit.object_turret.has_value();
-        if (unit.object_turret && unit.object_turret->turret.position && unit.object_turret->turret.axes) {
+        // A required but unbound turret clears the shared attack target on every pointing call.
+        // Keep land bodies on their ordinary gun until we can actually drive the pivot.
+        const bool land = shot_profile.tables.domain == tactical::BattleDomain::land;
+        entry.value().object_turret_required = !land && unit.object_turret.has_value();
+        const auto bind_turret = [&]() -> std::optional<core::Diagnostic> {
+            if (!unit.object_turret || !unit.object_turret->turret.position || !unit.object_turret->turret.axes
+                || (land && !unit.object_turret->speed)) return std::nullopt;
             const auto& authored = *unit.object_turret;
             tactical::ManualTurretProfile turret;
             auto pivot = place(*authored.turret.position);
@@ -728,11 +739,15 @@ std::optional<core::Diagnostic> append_object_combat_weapon(const UnitType& unit
             if (!usable && !lenient) return failure(unit.id + ": ordinary turret has unusable bone axes (UA-05)");
             if (usable) {
                 entry.value().object_turret = turret;
+                entry.value().object_turret_required = true;
             } else {
-                // SKP-08 (UA-05): bone axes that cannot be normalised drive no ordinary turret; the weapon fires as one
-                // whose type authors no turret bones.
                 degrade_note(notes, "unit type '" + unit.id + "' ordinary turret has unusable bone axes: the turret geometry is dropped (SKP-08)");
             }
+            return std::nullopt;
+        };
+        if (auto error = bind_turret()) {
+            if (!land || !lenient) return error;
+            degrade_note(notes, "unit type '" + unit.id + "': " + error->message + ": the turret geometry is dropped (SKP-08)");
         }
         entry.value().range = detail::held_extent(unit.targeting_max_attack_distance.value_or(Fixed{}), tactical::max_combat_distance, weapon_profile.load_notes,
             unit.id + " object weapon", "Targeting_Max_Attack_Distance");
@@ -1161,7 +1176,7 @@ std::optional<core::Diagnostic> bind_combat_profile_identity(const UnitType& uni
 // payload or limit) with a note, and the check runs again, until it passes or nothing the refusal names is left to
 // neutralise. Returns whether the type could be kept; the caller drops the type only when it returns false.
 [[nodiscard]] bool neutralise_combat_profile(tactical::CombatTable& table, const std::string& name,
-    std::vector<core::Diagnostic>* const notes) {
+    std::vector<core::Diagnostic>* const notes, const tactical::BattleDomain domain) {
     const auto has = [](const std::string& text, const std::string_view part) { return text.find(part) != std::string::npos; };
     std::string previous;
     bool payload_cleared = false;
@@ -1250,6 +1265,7 @@ std::optional<core::Diagnostic> bind_combat_profile_identity(const UnitType& uni
             for (auto& weapon : profile.weapons) {
                 if (!id || weapon.hardpoint != *id) continue;
                 weapon.object_turret.reset();
+                if (domain == tactical::BattleDomain::land) weapon.object_turret_required = false;
                 weapon.manual_turret.reset();
                 changed = true;
             }
@@ -1615,7 +1631,7 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
                 if (type_selection.keeps(unit) && assets::object_type_crc(unit.id) == candidate.type_id) name = "'" + unit.id + "'";
             }
             // SKP-16: neutralise the part the refusal names before giving the type up.
-            if (neutralise_combat_profile(table, name, skipped)) {
+            if (neutralise_combat_profile(table, name, skipped, tables.domain)) {
                 kept.push_back(std::move(table.profiles.front()));
                 continue;
             }

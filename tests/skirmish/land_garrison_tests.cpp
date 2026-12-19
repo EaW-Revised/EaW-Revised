@@ -1,4 +1,5 @@
 #include "eawr/checkpoint/tactical.hpp"
+#include "eawr/core/object_type_crc.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/tactical/land_abilities.hpp"
 #include "land_test_support.hpp"
@@ -273,6 +274,9 @@ void console_garrison_contracts() {
         && take(session.save_land_checkpoint_state()) == take(restored.session.save_land_checkpoint_state()),
         "a restored console root and its body cannot enter or replace an earlier move");
     for (auto* game : {&session, &restored.session}) {
+        expect(game->land_garrison_units(1, fx.host, OrderKind::land_garrison,
+            std::vector<sim::EntityId>{1, root, root + 1}) == std::vector<sim::EntityId>{1},
+            "LC-97: a mixed selection keeps only the ordinary squad before and after restore");
         must(game->submit({{2, 1, 4}, {1, root}, LandGarrisonPayload{fx.host, 0}}));
         const auto mixed = take(game->step(serial));
         expect(mixed.diagnostics.size() == 1 && mixed.diagnostics.front().message.starts_with(land_console_refusal_prefix(1)),
@@ -293,6 +297,8 @@ void category_contracts() {
     const sim::InlineExecutor serial;
     auto fx = bunker_fixture(1, entrant_rule(1), host_rule(5, 100, 40, false, "Vehicle"), false);
     auto session = take(TacticalSession::create(fx.initial, fx.tables));
+    expect(session.land_garrison_units(1, fx.host, OrderKind::land_garrison, std::vector<sim::EntityId>{1}).empty(),
+        "LC-97: a vehicle-only bunker offers no boarding command to infantry");
     must(session.submit({{0, 1, 1}, {1}, LandGarrisonPayload{fx.host, 0}}));
     const auto first = take(session.step(serial));
     expect(first.diagnostics.size() == 1 && first.diagnostics.front().code == diagnostic_codes::command_rejected,
@@ -473,6 +479,105 @@ void resident_host_contracts() {
     }
 }
 
+void member_clearance_contracts() {
+    const sim::InlineExecutor serial;
+    auto fx = transport_fixture();
+    auto& company = fx.tables.land.companies.back().company;
+    company.members.front().locomotor = "FLYING_LOCOMOTOR";
+    company.locomotion.resize(1);
+    company.locomotion.front().clearance = whole(13);
+    LandTerrainInput ramp;
+    ramp.width = fx.field.columns; ramp.height = fx.field.rows; ramp.spacing = whole(20);
+    ramp.movement_masks = {{"walker", walker}, {"hover", hover}};
+    for (std::uint32_t y = 0; y < ramp.height; ++y) {
+        for (std::uint32_t x = 0; x < ramp.width; ++x) {
+            ramp.heights.push_back(whole(x)); ramp.surfaces.push_back(0); ramp.passability.push_back(clear);
+        }
+    }
+    fx.tables.land_terrain = std::make_shared<const LandTerrain>(take(LandTerrain::build(ramp)));
+    auto session = take(TacticalSession::create(fx.initial, fx.tables));
+    const auto host = transport_host(session).object;
+    const auto above = [&](sim::EntityId id, Fixed clearance) {
+        const auto position = session.unit_state(id).value().position;
+        const auto ground = fx.tables.land_terrain->height_at(position.x, position.y).value();
+        return position.z.raw() == ground.raw() + clearance.raw();
+    };
+    expect(above(host, whole(13)) && above(2, Fixed{}), "only the physical member spawns above the slope");
+    const auto initial = session.unit_state(host)->position;
+    static_cast<void>(take(session.step(serial)));
+    expect(above(host, whole(13)), "ordinary clearance survives idle publication without accumulating");
+    must(session.submit({{session.completed_tick(), 1, 1}, {2}, MovePayload{{whole(900), whole(300), {}}}}));
+    expect(run_until(session, serial, 300, [&] { return session.unit_state(host)->position.x > whole(540); })
+        && session.unit_state(host)->position.z > initial.z && above(host, whole(13)),
+        "movement samples ground at the new position");
+    roundtrip(session, fx, serial, "the airborne pose restores without a second height adjustment");
+    static_cast<void>(take(session.step(serial)));
+    expect(above(host, whole(13)), "restore rebuilds the member clearance lookup");
+
+    company.members.front().locomotor = "WALK_LOCOMOTOR";
+    company.locomotion.front().clearance = whole(27);
+    fx.tables.land.garrisons.back().data.hovering = true;
+    auto& riders = fx.tables.land.companies.front().company;
+    riders.locomotion.resize(riders.members.size());
+    for (auto& member : riders.members) member.locomotor = "WALK_LOCOMOTOR";
+    for (auto& row : riders.locomotion) row.clearance = whole(5);
+    session = take(TacticalSession::create(fx.initial, fx.tables));
+    const auto passenger = session.land_movement()->members().front().object;
+    expect(above(host, whole(27)) && above(passenger, whole(5)), "walk locomotors carry separate hover heights");
+    must(session.submit({{0, 1, 1}, {1}, LandGarrisonPayload{host, 0}}));
+    static_cast<void>(take(session.step(serial)));
+    expect(above(host, Fixed{}) && above(passenger, Fixed{}), "boarding takes place on the ground");
+    expect(run_until(session, serial, 900, [&] { return carried(session, host) == 3; })
+        && above(host, Fixed{}), "the host stays grounded through the boarding commit");
+    static_cast<void>(take(session.step(serial)));
+    expect(above(host, whole(27)) && !live(session, 1), "carried passengers do not keep the transport grounded");
+    must(session.submit({{session.completed_tick(), 1, 2}, {host}, LandUnloadPayload{0, true}}));
+    expect(run_until(session, serial, 300, [&] { return live(session, 1); }) && above(host, Fixed{}),
+        "unload grounds the host through release");
+    for (const auto& member : session.land_movement()->members())
+        if (member.object != host) expect(above(member.object, Fixed{}), "released members stand on their own terrain");
+
+    // At x=500 the submerged ground is 25. Distinguish a raised base from a final floor.
+    ramp.water = LandWaterPlane{whole(60), 1};
+    fx.tables.land_terrain = std::make_shared<const LandTerrain>(take(LandTerrain::build(std::move(ramp))));
+    const auto submerged = [&](const char* locomotor, bool from_water, Fixed clearance, Fixed expected) {
+        company.members.front().locomotor = locomotor;
+        company.members.front().movement_class = from_water ? "hover" : "walker";
+        company.locomotion.front().clearance = clearance;
+        company.locomotion.front().clearance_from_water = from_water;
+        auto wet = take(TacticalSession::create(fx.initial, fx.tables));
+        const auto id = transport_host(wet).object;
+        expect(wet.unit_state(id)->position.z == expected, "initial clearance respects the member's water rule");
+        static_cast<void>(take(wet.step(serial)));
+        expect(wet.unit_state(id)->position.z == expected, "publication preserves the water rule");
+    };
+    submerged("WALK_LOCOMOTOR", true, whole(13), whole(73));
+    submerged("WALK_LOCOMOTOR", false, whole(13), whole(38));
+    submerged("FLYING_LOCOMOTOR", false, whole(13), whole(60));
+    submerged("FLYING_LOCOMOTOR", false, whole(39), whole(64));
+    submerged("WALK_LOCOMOTOR", true, Fixed{}, whole(25));
+
+    auto armed = bunker_fixture(1, entrant_rule(1), host_rule(5, 100, 40), true);
+    for (auto& unit : armed.initial.units)
+        if (unit.entity_id == armed.enemy) unit.position = {whole(500), whole(400), {}};
+    auto& wing = armed.tables.land.companies.back().company;
+    wing.locomotion.resize(wing.members.size());
+    for (auto& member : wing.members) member.locomotor = "FLYING_LOCOMOTOR";
+    for (auto& row : wing.locomotion) row.clearance = whole(17);
+    armed.tables.combat.profiles.back().weapons.front().muzzles = {{{}, {}, whole(3)}};
+    auto encounter = take(TacticalSession::create(armed.initial, armed.tables));
+    for (int tick = 0; tick < 100; ++tick) {
+        const auto frame = take(encounter.step(serial));
+        for (const auto& event : frame.snapshot->combat_events()) {
+            if (event.kind != CombatEventKind::weapon_fired || event.target != armed.host) continue;
+            expect(event.origin.z == whole(20) && event.aim.z < event.origin.z,
+                "the aircraft fires from its raised muzzle toward the ground host");
+            return;
+        }
+    }
+    expect(false, "the airborne squad fires on the bunker");
+}
+
 // G-04 / G-07: a walking host stops when something enters, and its occupants wait for it to stand still before they leave.
 void transport_contracts() {
     const sim::InlineExecutor serial;
@@ -504,6 +609,71 @@ void transport_contracts() {
     const auto standing = state_of_host();
     expect(standing && (*standing == LandWalkState::stopped || *standing == LandWalkState::deployed),
         "G-07: the occupant leaves only when the transport is stopped or deployed");
+}
+
+void player_garrison_contracts() {
+    const sim::InlineExecutor serial;
+    using Ids = std::vector<sim::EntityId>;
+    const auto board = OrderKind::land_garrison;
+    const auto release = OrderKind::land_unload;
+    {
+        auto fx = bunker_fixture(2, entrant_rule(2), host_rule(3, 100, 40), false);
+        auto session = take(TacticalSession::create(fx.initial, fx.tables));
+        const auto before = session.canonical_state_bytes();
+        const auto entrants = session.land_garrison_units(1, fx.host, board, Ids{1, 2, fx.host, 0});
+        expect(entrants == Ids{1, 2} && session.land_garrison_units(2, fx.host, board, entrants).empty()
+            && session.land_garrison_units(1, fx.host, release, Ids{fx.host}).empty()
+            && session.land_garrison_units(1, 0, board, entrants).empty()
+            && session.land_garrison_units(1, fx.host, OrderKind::move, entrants).empty()
+            && before == session.canonical_state_bytes(), "LC-97: a selection read leaves orders and capacity untouched");
+        must(session.submit({{0, 1, 1}, entrants, LandGarrisonPayload{fx.host, 0}}));
+        run_until(session, serial, 700, [] { return false; });
+        const auto hosts = session.land_garrison_units(1, fx.host, release, Ids{fx.host});
+        expect(hosts == Ids{fx.host} && carried(session, fx.host) == 3 && hidden_count(session, entrants) == 1
+            && session.land_garrison_units(2, fx.host, release, Ids{fx.host}).empty(),
+            "LC-98: only the owner can release the one two-slot squad that fit");
+        must(session.submit({{session.completed_tick(), 1, 2}, hosts, LandUnloadPayload{0, true}}));
+        expect(run_until(session, serial, 30, [&] { return hidden_count(session, entrants) == 0; })
+            && session.land_garrison_units(1, fx.host, release, hosts).empty(),
+            "LC-98: a bunker becomes empty after releasing its squad");
+    }
+    for (const bool team_host : {false, true}) {
+        auto fx = transport_fixture();
+        if (team_host) {
+            auto& role = fx.tables.land.companies.back().company.team_garrison;
+            role = host_rule(4, 100, 30);
+            fx.tables.land.garrisons.clear();
+            add_garrison_rows(fx.tables, {{squad_company, entrant_rule(1)}, {vehicle_company, role}});
+        }
+        auto session = take(TacticalSession::create(fx.initial, fx.tables));
+        const auto body = transport_host(session).object;
+        const auto host = team_host ? sim::EntityId{2} : body;
+        const auto entrants = session.land_garrison_units(1, host, board, Ids{1, 2, body});
+        expect(entrants == Ids{1} && session.land_garrison_units(1, team_host ? body : 2, board, entrants).empty(),
+            "LC-97: use the authored host and the infantry root");
+        must(session.submit({{0, 1, 1}, entrants, LandGarrisonPayload{host, 0}}));
+        expect(run_until(session, serial, 900, [&] { return carried(session, host) == 3; }),
+            "LC-97: passengers enter the clicked carrier");
+        must(session.submit({{session.completed_tick(), 1, 2}, {2}, MovePayload{{whole(900), whole(300), {}}}}));
+        expect(run_until(session, serial, 120, [&] {
+            const auto& carrier = transport_host(session);
+            return carrier.speed == carrier.profile.maximum_speed;
+        }), "G-07: the loaded carrier reaches travelling speed");
+        const auto moving = transport_host(session).speed;
+        const auto hosts = session.land_garrison_units(1, host, release, Ids{2});
+        expect(hosts == Ids{host} && moving > Fixed{} && transport_host(session).speed == moving
+            && session.land_garrison_units(1, host, release, Ids{body}).empty(),
+            "LC-98: the carrier root can request release in motion without stopping it during the read");
+        must(session.submit({{session.completed_tick(), 1, 3}, hosts, LandUnloadPayload{0, true}}));
+        static_cast<void>(take(session.step(serial)));
+        expect(transport_host(session).speed > Fixed{} && transport_host(session).speed < moving
+            && !live(session, 1) && session.land_garrison_units(1, host, release, Ids{2}).empty(),
+            "G-07: the command stops the carrier and a waiting passenger cannot be ordered out twice");
+        roundtrip(session, fx, serial, "G-07: restore a release ordered from a moving selection");
+        expect(run_until(session, serial, 300, [&] { return live(session, 1); })
+            && transport_host(session).speed == Fixed{} && carried(session, host) == 0,
+            "G-07: team and member hosts release their passengers at rest");
+    }
 }
 
 void transition_transport_contracts() {
@@ -595,6 +765,85 @@ void death_contracts(const bool hovering) {
         if (!live(session, fx.host)) mixed_release_contract(fx, session.record());
         roundtrip(session, fx, serial, "G-09: released occupants restore byte for byte");
     }
+}
+
+enum class VehicleExit { unload, eject, destroy, dead_exit };
+
+void unique_vehicle_contract(const VehicleExit exit) {
+    const sim::InlineExecutor serial;
+    const bool hovering = exit == VehicleExit::destroy;
+    // Put even the outermost placement ring beyond the map for LG-DEADEXIT.
+    const bool dead_exit = exit == VehicleExit::dead_exit;
+    auto fx = bunker_fixture(1, entrant_rule(1), host_rule(5, 100, dead_exit ? 5000 : 40, hovering), true);
+    auto& binding = fx.tables.land.companies.front();
+    binding = infantry_binding(squad_company, squad_member, "synthetic-company", 1);
+    auto& hero = binding.company.members.front();
+    hero.type = "Synthetic_Officer";
+    hero.kind = units::LandObjectKind::hero;
+    hero.create_team = false;
+    hero.named_hero = true;
+    hero.unique_ground_unit = "Synthetic_Walker";
+    const auto vehicle_type = core::object_type_crc(hero.unique_ground_unit);
+    binding.members.front().type = vehicle_type;
+    auto session = take(TacticalSession::create(fx.initial, fx.tables));
+    const auto members = session.land_movement()->members();
+    const auto walker = std::find_if(members.begin(), members.end(),
+        [&](const auto& member) { return member.source == hero; });
+    if (walker == members.end()) throw std::runtime_error("missing unique vehicle");
+    const auto vehicle = walker->object;
+    CarriedObject passenger;
+    passenger.entity_id = vehicle + 1;
+    passenger.parent = vehicle;
+    passenger.type_id = core::object_type_crc(hero.type);
+    passenger.named_hero = true;
+    const auto off_field = [&] {
+        const auto view = session.snapshot()->instances();
+        return !live(session, passenger.entity_id) && std::none_of(view.begin(), view.end(), [&](const auto& row) {
+            return row.entity_id == passenger.entity_id || row.type_id == passenger.type_id;
+        });
+    };
+    must(session.submit({{0, 1, 1}, {1}, LandGarrisonPayload{fx.host, 0}}));
+    expect(run_until(session, serial, 900, [&] { return !live(session, 1); }), "G-05: the unique vehicle boards");
+    roundtrip(session, fx, serial, "LC-43a: the hidden vehicle and host restore together");
+    const auto boarded = session.snapshot()->instances();
+    expect(off_field() && !live(session, vehicle) && std::any_of(boarded.begin(), boarded.end(), [&](const auto& row) {
+        if (row.entity_id != fx.host || row.contained.size() != 1) return false;
+        const auto& body = row.contained.front();
+        return body.entity_id == vehicle && body.type_id == vehicle_type && body.parent == fx.host
+            && !body.named_hero && body.members.size() == 1 && body.members.front() == passenger;
+    }), "LC-43a: the host carries one vehicle with its original noncombat hero");
+    if (exit == VehicleExit::unload) {
+        must(session.submit({{session.completed_tick(), 1, 2}, {fx.host}, LandUnloadPayload{0, true}}));
+        expect(run_until(session, serial, 30, [&] { return live(session, 1); }) && carried(session, fx.host) == 0,
+            "G-07: unloading removes the entire carried tree");
+    } else {
+        must(session.submit({{session.completed_tick(), 2, 1}, {fx.enemy}, MovePayload{{whole(500), whole(400), {}}}}));
+        expect(run_until(session, serial, 1500, [&] { return !live(session, fx.host); }), "G-09: the host dies");
+    }
+    const auto events = session.snapshot()->events();
+    const auto losses = session.snapshot()->losses();
+    const auto deaths = std::count_if(events.begin(), events.end(), [&](const Event& event) {
+        return event.kind == EventKind::unit_destroyed && event.unit == passenger.entity_id;
+    });
+    std::uint64_t lost = 0, vehicles_lost = 0;
+    for (const auto& loss : losses) {
+        if (loss.type == passenger.type_id) {
+            lost += loss.count;
+            if (dead_exit) expect(loss.owner == 1 && loss.killer == PlayerId{},
+                "LG-DEADEXIT: the passenger loss belongs to the occupant owner with no killer");
+        }
+        if (loss.type == vehicle_type) vehicles_lost += loss.count;
+    }
+    const auto body = session.unit_state(vehicle);
+    if (hovering || dead_exit) {
+        expect(!body && !live(session, 1) && off_field() && deaths == 1 && lost == 1 && vehicles_lost == 1,
+            "G-09: a host death without release accounts for the hero exactly once");
+    } else {
+        expect(body && body->contained.size() == 1 && body->contained.front() == passenger
+            && off_field() && deaths == 0 && lost == 0 && vehicles_lost == 0,
+            "G-07/09: the released vehicle keeps its passenger");
+    }
+    roundtrip(session, fx, serial, "LC-43a: the resolved vehicle and passenger restore byte for byte");
 }
 
 void death_during_approach_contract() {
@@ -736,7 +985,7 @@ std::vector<sim::EntityId> members_of(const TacticalSession& session, const sim:
 }
 
 struct FireLog {
-    std::size_t inside{}, open{}, hits_on_occupants{}, at_host{};
+    std::size_t inside{}, open{}, hits_on_occupants{}, at_host{}, landed{};
 };
 
 // Steps `ticks` frames and counts the squad members' shots (while the squad is inside the host or standing in the open), the
@@ -752,6 +1001,7 @@ FireLog observe(TacticalSession& session, const sim::PartitionExecutor& executor
         const bool inside = !live(session, 1);
         for (const auto& event : output.snapshot->combat_events()) {
             if (event.kind == CombatEventKind::weapon_fired && is_member(event.shooter)) ++(inside ? log.inside : log.open);
+            if (event.kind == CombatEventKind::projectile_hit && is_member(event.shooter)) ++log.landed;
             if (event.target != 0 && is_member(event.target)) ++log.hits_on_occupants;
             if (event.target == host) ++log.at_host;
         }
@@ -809,7 +1059,49 @@ void passenger_ability_expiry() {
     }
 }
 
-// WLAB-09/15, LC-101: a timed weapon-delay modifier ends while its holder is still firing from a structure.
+// The company and two unarmed members switch on. Only one member has a damage mode (AB-20).
+void unarmed_member_damage() {
+    const sim::InlineExecutor serial;
+    auto fx = bunker_fixture(1, entrant_rule(1), host_rule(5, 100, 40), false);
+    auto& binding = fx.tables.land.companies.front();
+    constexpr TypeId third_entry = 13, no_slot = 14;
+    binding.members[1].type = third_entry;
+    binding.members[2].type = no_slot;
+    fx.tables.land.ability_effects = make_land_ability_effects();
+    for (const auto type : {squad_company, squad_member, third_entry, no_slot}) {
+        if (type != squad_company) {
+            DurabilityProfile health;
+            health.type_id = type;
+            health.max_hull = whole(100);
+            fx.tables.durability.profiles.push_back(health);
+        }
+        if (type == no_slot) continue;
+        AbilityProfile spread;
+        spread.kind = AbilityKind::spread_out;
+        spread.modifiers.take_damage = Fixed::from_ratio(1, 4).value();
+        spread.modifiers.cause_damage = whole(2);
+        if (type == third_entry) spread.list_entry = 2;
+        UnitAbilityProfile holder;
+        holder.type_id = type;
+        holder.abilities.push_back(spread);
+        fx.tables.abilities.profiles.push_back(holder);
+    }
+    auto session = take(TacticalSession::create(fx.initial, fx.tables));
+    const auto members = members_of(session, 1);
+    expect(members.size() == 3, "the mixed squad has three members");
+    must(session.submit({{0, 1, 1}, {1}, AbilityPayload{AbilityKind::spread_out, AbilityAction::activate}}));
+    must(session.submit({{0, 2, 1}, members, DamagePayload{whole(8)}}));
+    take(session.step(serial));
+    for (const auto id : members) {
+        const auto type = session.unit_state(id).value().type_id;
+        if (type == third_entry) expect(session.ability_state(id).value().slots.front().active,
+            "a third listed ability still switches on");
+        expect(session.durability_state(id).value().hull == whole(type == squad_member ? 98 : 92),
+            "sourceless damage takes only the member's own active primary or secondary factor");
+    }
+}
+
+// WLAB-09/13/14/15, LC-101: timed weapon and damage modes end while the shooter is still inside a structure.
 void bunker_ability_expiry() {
     passenger_ability_expiry();
     const sim::InlineExecutor serial;
@@ -820,10 +1112,29 @@ void bunker_ability_expiry() {
     stim.expiration_frames = 1200;
     stim.recharge_frames = 600;
     stim.modifiers.weapon_delay = Fixed::from_ratio(1, 2).value();
+    stim.modifiers.cause_damage = whole(3);
     UnitAbilityProfile profile;
     profile.type_id = squad_member;
     profile.abilities.push_back(stim);
     fx.tables.abilities.profiles.push_back(profile);
+    constexpr int interval = 120;
+    AbilityProfile spread, sprint;
+    spread.kind = AbilityKind::spread_out;
+    spread.modifiers.take_damage = Fixed::from_ratio(1, 2).value();
+    sprint.kind = AbilityKind::sprint;
+    sprint.expiration_frames = interval + 1;
+    sprint.modifiers.take_damage = Fixed::from_ratio(3, 4).value();
+    for (const auto type : {enemy_company, enemy_member}) {
+        UnitAbilityProfile defender;
+        defender.type_id = type;
+        defender.abilities = {spread, sprint};
+        if (type == enemy_company) defender.abilities.front().modifiers.take_damage = Fixed::from_ratio(1, 4).value();
+        fx.tables.abilities.profiles.push_back(defender);
+    }
+    // One extra Q24 unit distinguishes take then cause (round 0.75 to 1, then triple)
+    // from cause then take (round 2.25 to 2). All three shooters use this projectile.
+    const auto shot = Fixed::from_raw(whole(4).raw() + 1);
+    fx.tables.combat.profiles.front().weapons.front().shot->damage = shot;
     auto session = take(TacticalSession::create(fx.initial, fx.tables));
     const auto members = members_of(session, 1);
     must(session.submit({{0, 1, 1}, {1}, AbilityPayload{stim.kind, AbilityAction::activate}}));
@@ -834,12 +1145,33 @@ void bunker_ability_expiry() {
     }), "all three members have the stim weapon delay before boarding");
     must(session.submit({{session.completed_tick(), 1, 2}, {1}, LandGarrisonPayload{fx.host, 0}}));
     expect(run_until(session, serial, 900, [&] { return !live(session, 1); }), "stim squad enters before expiry");
-    constexpr int window = 240;
-    while (session.completed_tick() < stim.expiration_frames - window) take(session.step(serial));
-    roundtrip(session, fx, serial, "the bunker retains active slots across restore");
-    const auto boosted = observe(session, serial, fx.host, members, window);
-    const auto ordinary = observe(session, serial, fx.host, members, window);
-    expect(boosted.inside > ordinary.inside && ordinary.inside > 0, "stim fire slows while still inside the bunker");
+    const auto defenders = members_of(session, fx.enemy);
+    const auto hull = [&] {
+        std::int64_t total = 0;
+        for (const auto id : defenders) total += session.durability_state(id).value().hull.raw();
+        return total;
+    };
+    const auto check_hits = [&](const Fixed per_hit, const char* message) {
+        const auto before = hull();
+        const auto log = observe(session, serial, fx.host, members, interval);
+        expect(log.landed > 0 && before - hull() == static_cast<std::int64_t>(log.landed) * per_hit.raw(), message);
+        return log.inside;
+    };
+    while (session.completed_tick() < stim.expiration_frames - 2 * interval - 1) take(session.step(serial));
+    must(session.submit({{session.completed_tick(), 2, 1}, {fx.enemy}, AbilityPayload{sprint.kind, AbilityAction::activate}}));
+    take(session.step(serial));
+    roundtrip(session, fx, serial, "the bunker and sprinting defenders retain active slots across restore");
+    const auto sprinting = check_hits(Fixed::from_raw(whole(9).raw() + 3),
+        "each hit applies the sprinting member's take factor before the hidden shooter's cause factor");
+    const auto unprotected = check_hits(Fixed::from_raw(3 * shot.raw()),
+        "Sprint expires before impact while the shooter retains its cause factor");
+    must(session.submit({{session.completed_tick(), 2, 2}, {fx.enemy}, AbilityPayload{spread.kind, AbilityAction::activate}}));
+    const auto spreading = check_hits(whole(2),
+        "after hidden stim expiry only the member's Spread Out applies, once despite the company slot");
+    must(session.submit({{session.completed_tick(), 2, 3}, {fx.enemy}, AbilityPayload{spread.kind, AbilityAction::deactivate}}));
+    const auto normal = check_hits(shot, "cancelling Spread Out restores full projectile damage");
+    const auto ordinary = spreading + normal;
+    expect(sprinting + unprotected > ordinary && ordinary > 0, "stim fire slows while still inside the bunker");
     must(session.submit({{session.completed_tick(), 1, 3}, {fx.host}, LandUnloadPayload{0, true}}));
     expect(run_until(session, serial, 30, [&] { return live(session, 1); }), "stim squad leaves the bunker");
     for (const auto id : members) {
@@ -1180,6 +1512,176 @@ void direct_resident_contract(bool hovering) {
     }
 }
 
+// LC-53: one second needs eight four-frame services. The same eighth service must be
+// restorable whether it neutralizes the vacant point or leaves its residents inside.
+constexpr PlayerId neutral_owner = 3;
+Fixture capture_fixture(const bool block_exit = false) {
+    auto host = host_rule(1, 100, 40);
+    host.structure = true;
+    auto fx = bunker_fixture(3, entrant_rule(1), host, false, block_exit);
+    fx.initial.players.push_back({neutral_owner, 3, 3, 0});
+    fx.initial.units[1].owner = 2;
+    fx.initial.free_garrisons = {{1, 60, {squad_company}, {1}}};
+    auto& pads = fx.tables.economy.pads;
+    pads.neutral = neutral_owner;
+    pads.capture = {{bunker_type, whole(150), whole(1), {1, 2}, false}};
+    pads.influence = {{squad_member, true, true, true}, {blocker_type, false, true, true}};
+    auto& victory = fx.tables.victory;
+    victory.condition = VictoryCondition::all_enemy_units_destroyed;
+    victory.relevant_types = {squad_company};
+    victory.contenders = {1, 2};
+    victory.controlled_players = {1, 2};
+    victory.installed_players = {1, 2};
+    return fx;
+}
+
+bool captured(const TacticalSession& session, const sim::EntityId host, const PlayerId from, const PlayerId to) {
+    for (const auto& event : session.snapshot()->events())
+        if (event.kind == EventKind::pad_captured && event.unit == host)
+            return event.sequence == from && event.player == to && session.unit_state(host).value().owner == to;
+    return false;
+}
+
+void pending_capture_contracts() {
+    const sim::InlineExecutor serial;
+    for (const bool sticks : {false, true}) {
+        auto fx = capture_fixture();
+        fx.tables.economy.pads.capture.front().ownership_sticks = sticks;
+        auto session = take(TacticalSession::create(fx.initial, fx.tables));
+        const auto members = members_of(session, 1);
+        must(session.submit({{0, 1, 1}, {1}, LandGarrisonPayload{fx.host, 0}}));
+        run_until(session, serial, 31, [] { return false; });
+        const auto approaching = session.unit_state(1).value();
+        testing::require(approaching.order.kind == OrderKind::move && approaching.position.x < whole(350)
+            && session.unit_state(fx.host).value().owner == 1 && !carried(session, fx.host),
+            "LC-53: the entrant is still walking outside the empty bunker's capture radius");
+        take(session.step(serial));
+        if (sticks) {
+            testing::require(session.unit_state(fx.host).value().owner == 1
+                && session.unit_state(1).value().order.kind == OrderKind::move, "retaining ownership keeps the approach");
+        } else {
+            testing::require(captured(session, fx.host, 1, neutral_owner) && !carried(session, fx.host)
+                && squad_of(session, 1).value().order == LandMoveOrder::dropped
+                && session.unit_state(1).value().order.kind == OrderKind::stop && members.size() == 3
+                && std::all_of(members.begin(), members.end(), [&](auto id) {
+                    return session.unit_state(id).value().order.kind == OrderKind::stop;
+                }), "G-04: neutralization stops the pending squad and its members on service eight");
+        }
+        roundtrip(session, fx, serial, "the approach or cancellation restores on the capture tick");
+        const bool boarded = run_until(session, serial, 400, [&] { return !live(session, 1); });
+        expect(boarded == sticks && carried(session, fx.host) == (sticks ? 3U : 0U),
+            "only the squad approaching the retained bunker eventually boards");
+    }
+
+    for (const PlayerId owner : {PlayerId{1}, PlayerId{2}}) {
+        auto fx = capture_fixture();
+        fx.initial.units.front().position = {whole(440), whole(300), {}};
+        auto session = take(TacticalSession::create(fx.initial, fx.tables));
+        must(session.submit({{0, 1, 1}, {1}, LandGarrisonPayload{fx.host, 0}}));
+        testing::require(take(session.step(serial)).diagnostics.empty()
+            && session.unit_state(1).value().order.kind == OrderKind::stop && !carried(session, fx.host),
+            "G-05: the nearby entrant has started its fade");
+        // Land Change_Owner accepts a static pad root. The moving squad is ineligible.
+        must(session.submit({{1, 1, 2}, {1}, ScriptChangeOwnerPayload{2}}));
+        must(session.submit({{1, 1, 3}, {fx.host}, ScriptChangeOwnerPayload{owner}}));
+        take(session.step(serial));
+        testing::require(session.unit_state(fx.host).value().owner == owner && !carried(session, fx.host)
+            && session.unit_state(1).value().owner == 1 && session.unit_state(1).value().order.kind == OrderKind::stop,
+            "the script can transfer the bunker during the fade and leaves the entrant outside");
+        roundtrip(session, fx, serial, "the script tick restores before the fade would finish");
+        run_until(session, serial, 4, [] { return false; });
+        expect(live(session, 1) == (owner != 1) && carried(session, fx.host) == (owner == 1 ? 3U : 0U),
+            "only a same-owner script call preserves the fade through boarding");
+    }
+}
+
+void resident_capture_contracts() {
+    const sim::InlineExecutor serial;
+    auto vacant = capture_fixture();
+    auto empty = take(TacticalSession::create(vacant.initial, vacant.tables));
+    testing::require(run_until(empty, serial, 32, [&] { return captured(empty, vacant.host, 1, neutral_owner); })
+        && empty.completed_tick() == 32, "LC-53: without influence a nonsticky point returns to neutral on service eight");
+    roundtrip(empty, vacant, serial, "the vacant bunker restores on its neutralization tick");
+
+    for (const bool contested : {false, true}) {
+        auto fx = capture_fixture(true);
+        fx.initial.units[0].position = {whole(440), whole(300), {}};
+        fx.initial.units[1].position = {whole(500), whole(400), {}};
+        if (contested) fx.initial.units[2].position = {whole(500), whole(200), {}};
+        auto session = take(TacticalSession::create(fx.initial, fx.tables));
+        const auto members = members_of(session, 1);
+        const auto held = [&](int frames) {
+            for (int i = 0; i < frames; ++i) {
+                const auto step = take(session.step(serial));
+                testing::require(step.diagnostics.empty() && !session.outcome()
+                    && session.unit_state(fx.host).value().owner == 1, "the resident's player retains the bunker");
+                for (const auto& event : step.snapshot->events())
+                    expect(event.kind != EventKind::pad_captured, "no turnover event while the resident holds the point");
+            }
+        };
+        held(6);
+        const auto first = session.pads().at(fx.host).progress;
+        must(session.submit({{6, 1, 1}, {1}, LandGarrisonPayload{fx.host, 0}}));
+        held(2);
+        expect(first > Fixed{} && session.pads().at(fx.host).progress > first && live(session, 1)
+            && !carried(session, fx.host), "LC-53: the contested point still advances toward neutral during entry fade");
+        held(4);
+        expect(!live(session, 1) && session.pads().at(fx.host).progress == first,
+            "LC-53: boarding drains one step of partial neutralization even against an outside enemy");
+        held(20);
+        const auto host = session.unit_state(fx.host).value();
+        const auto timers = session.snapshot()->garrison_timers();
+        expect(session.completed_tick() == empty.completed_tick() && session.pads().at(fx.host).progress == Fixed{}
+            && session.pads().at(fx.host).target == 1 && live(session, 2) && !squad_of(session, 1)
+            && members.size() == 3 && hidden_count(session, members) == members.size()
+            && std::ranges::is_permutation(host.contained, members, {}, &CarriedObject::entity_id),
+            "LC-53: both hostile and contested surroundings leave the original squad inside");
+        expect(timers.size() == 1 && !timers.front().due_frame, "LC-104: the resident starts no free refill");
+        roundtrip(session, fx, serial, "the occupied bunker restores on the vacant world's turnover tick");
+        must(session.submit({{session.completed_tick(), 1, 2}, {fx.host}, LandUnloadPayload{0, true}}));
+        held(32);
+        expect(carried(session, fx.host) == 3 && !live(session, 1),
+            "LC-53: a blocked unload leaves the resident in control throughout another transition");
+        roundtrip(session, fx, serial, "the waiting resident and contested point restore together");
+    }
+}
+
+void outside_capture_contracts() {
+    const sim::InlineExecutor serial;
+    auto fx = capture_fixture();
+    fx.initial.units.front().position = {whole(440), whole(300), {}};
+    fx.initial.units.back().owner = neutral_owner;
+    auto session = take(TacticalSession::create(fx.initial, fx.tables));
+    testing::require(run_until(session, serial, 32, [&] { return captured(session, fx.host, neutral_owner, 1); }),
+        "LC-53: an outside squad captures an empty bunker");
+    must(session.submit({{session.completed_tick(), 1, 1}, {1}, LandGarrisonPayload{fx.host, 0}}));
+    run_until(session, serial, 36, [] { return false; });
+    testing::require(carried(session, fx.host) == 3 && session.unit_state(fx.host).value().owner == 1,
+        "LC-53: the sole squad keeps the nonsticky bunker after leaving the outside query");
+    must(session.submit({{session.completed_tick(), 1, 2}, {fx.host}, LandUnloadPayload{0, true}}));
+    run_until(session, serial, 36, [] { return false; });
+    testing::require(live(session, 1) && !carried(session, fx.host) && session.unit_state(fx.host).value().owner == 1,
+        "LC-53: the released squad still holds the empty point from within its radius");
+    must(session.submit({{session.completed_tick(), 1, 3}, {1}, MovePayload{{whole(900), whole(300), {}}}}));
+    expect(run_until(session, serial, 240, [&] { return captured(session, fx.host, 1, neutral_owner); }),
+        "LC-53: withdrawing the released squad leaves no resident or outside influence");
+
+    // Keep the host static in both cases. Neither the entrant nor its faction qualifies outside.
+    fx.initial.units.back().owner = 1;
+    fx.tables.economy.pads.influence.front().influences = false;
+    fx.tables.economy.pads.capture.front().affiliation = {2};
+    for (const bool structure : {false, true}) {
+        fx.tables.land.garrisons.back().data.structure = structure;
+        auto game = take(TacticalSession::create(fx.initial, fx.tables));
+        must(game.submit({{0, 1, 1}, {1}, LandGarrisonPayload{fx.host, 0}}));
+        run_until(game, serial, 8, [] { return false; });
+        const auto& pad = game.pads().at(fx.host);
+        expect(carried(game, fx.host) == 3 && (structure ? pad.progress == Fixed{}
+            : pad.progress > Fixed{} && pad.target == neutral_owner),
+            "LC-53: only the authored structure takes an otherwise ineligible resident's owner");
+    }
+}
+
 void resident_purchase_identity_contract() {
     const sim::InlineExecutor serial;
     auto fx = transport_fixture();
@@ -1236,10 +1738,14 @@ int main() {
         exit_contracts();
         fade_contracts();
         resident_host_contracts();
+        member_clearance_contracts();
         transport_contracts();
+        player_garrison_contracts();
         transition_transport_contracts();
         death_contracts(false);
         death_contracts(true);
+        for (const auto exit : {VehicleExit::unload, VehicleExit::eject, VehicleExit::destroy, VehicleExit::dead_exit})
+            unique_vehicle_contract(exit);
         death_during_approach_contract();
         for (const bool carrier_first : {false, true})
             for (const bool fading : {false, true})
@@ -1247,6 +1753,7 @@ int main() {
                     pending_arrival_contract(carrier_first, fading, with_profile);
         determinism_contracts();
         bunker_fire_contracts();
+        unarmed_member_damage();
         bunker_ability_expiry();
         transport_fire_contracts();
         release_fire_contracts();
@@ -1254,6 +1761,9 @@ int main() {
         for (const auto exit : {ResidentExit::unload, ResidentExit::blocked, ResidentExit::released, ResidentExit::lost})
             resident_production_contract(exit);
         resident_purchase_identity_contract();
+        pending_capture_contracts();
+        resident_capture_contracts();
+        outside_capture_contracts();
         direct_resident_contract(false);
         direct_resident_contract(true);
         return checks.finish();

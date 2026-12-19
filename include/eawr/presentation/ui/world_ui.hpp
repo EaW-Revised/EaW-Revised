@@ -3,6 +3,7 @@
 #include "eawr/sim/commands.hpp"
 #include "eawr/sim/tactical/snapshot.hpp"
 #include "eawr/presentation/ui/ability_buttons.hpp"
+#include "eawr/presentation/ui/selection.hpp"
 #include "eawr/vfs/vfs_fwd.hpp"
 
 #include <array>
@@ -200,7 +201,8 @@ struct DrapedSampleCache final {
     void reset() noexcept { valid = false; }
 };
 // Resolve the visible second texture of a named ShadowBlobMaterials material through the VFS.
-[[nodiscard]] std::optional<std::string> selection_blob_texture(const vfs::Vfs& filesystem, std::string_view material);
+[[nodiscard]] std::optional<std::string> selection_blob_texture(const vfs::Vfs& filesystem, std::string_view material,
+    std::string_view texture_tag = "Texture_Name_2");
 
 
 // --- Shield and health bars (WU-10 to WU-19) -----------------------------------------------------
@@ -261,6 +263,14 @@ struct BarVisibility {
 // unit gets no bars, whatever its health (the critical-health rule applies within these).
 [[nodiscard]] bool bar_candidate(bool hovered, bool selected) noexcept;
 [[nodiscard]] BarVisibility bar_visibility(const BarUnit& unit) noexcept;
+
+// Land command roots have no durability. Keep only the visible body slots
+// belonging to each selected root, in pick order, even after casualties.
+struct LandBarGroup {
+    sim::EntityId root{};
+    std::vector<std::size_t> slots;
+};
+[[nodiscard]] std::vector<LandBarGroup> land_bar_groups(std::span<const BattleUnit> visible, const Selection& selection);
 
 // WU-18: where the bars sit, in the view: the unit's world-space bounds centre moved along the
 // camera's up axis by the bounds' largest extent along it (GUI_Bounds_Scale 1), or by the length

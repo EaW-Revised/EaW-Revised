@@ -174,8 +174,10 @@ jobs:
           python .github/scripts/report_macos_skips.py "$junit" || status=1
           exit "$status"
 
-      # The Apple extension, app packaging and upload are non-blocking (macOS is experimental, docs/releasing.md): the extension does not
-      # build yet because the Apple libc++ has no std::jthread that src/net uses (legacy #10461). The required check proves the root build and CTest.
+      # The Apple extension, app packaging and upload are non-blocking (macOS is experimental, docs/releasing.md). The extension builds with
+      # Apple's own libc++, which has no std::jthread: src/net uses eawr::core::jthread (include/eawr/core/stop_thread.hpp, legacy #10461).
+      # Until a run shows the extension and the app green, the build keeps going past a failed file (-k 0) so one run lists every error.
+      # The required check proves the root build and CTest.
       - name: Fetch pinned bindings
         if: ${{ runner.os == 'macOS' }}
         continue-on-error: true
@@ -192,8 +194,17 @@ jobs:
           set -euo pipefail
           test "$(uname -m)" = arm64
           cmake -S apps/viewer -B out/build/macos-viewer -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build out/build/macos-viewer --target eawr_viewer --parallel 3
-          lipo -verify_arch arm64 apps/viewer/project/bin/libeawr_viewer.macos.template_release.arm64.dylib
+          cmake --build out/build/macos-viewer --target eawr_viewer --parallel 3 -- -k 0
+          lipo apps/viewer/project/bin/libeawr_viewer.macos.template_release.arm64.dylib -verify_arch arm64
+      # Apple's compiler: the launcher must not need Homebrew's C++ library on a player's Mac.
+      - name: Build the launcher of the app
+        if: ${{ runner.os == 'macOS' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B out/build/macos-app -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build out/build/macos-app --target eawr_launcher --parallel 3
+          if otool -L out/build/macos-app/apps/launcher/eawr | tail -n +2 | grep -v '^[[:space:]]*/usr/lib/'; then exit 1; fi
       - name: Package and headless smoke unsigned app
         if: ${{ runner.os == 'macOS' }}
         continue-on-error: true
@@ -204,9 +215,11 @@ jobs:
           curl --fail --location --retry 3 -o out/macos-preview/godot https://github.com/Thom-Ernst/godot/releases/download/eawr-4.7.2-5b733a90f/Godot_v4.7.2-stable-eawr-5b733a90f_macos.universal
           echo "8bb66ecb051180aec755dcb4d80e9c82cf589d569fe43a2887924658b3f33208  out/macos-preview/godot" | shasum -a 256 -c -
           # --build-dir is required by the CLI; the macOS app reads the viewer extension from apps/viewer/project/bin.
-          python tools/release/package_release.py --build-dir out/build/macos-viewer --platform macos-arm64 --version 0.0.0-preview --out out/macos-preview/artifacts --godot out/macos-preview/godot --expect-identity "$GITHUB_SHA"
+          python tools/release/package_release.py --build-dir out/build/macos-viewer --platform macos-arm64 --version 0.0.0-preview --out out/macos-preview/artifacts --godot out/macos-preview/godot --launcher out/build/macos-app/apps/launcher/eawr --expect-identity "$GITHUB_SHA"
           ditto -x -k out/macos-preview/artifacts/*-preview.zip out/macos-preview/extracted
-          EAWR_PREVIEW_SMOKE=1 out/macos-preview/extracted/EAWR.app/Contents/MacOS/EAWR > out/macos-preview/smoke.log 2>&1 || { cat out/macos-preview/smoke.log; exit 1; }
+          app=out/macos-preview/extracted/EAWR.app/Contents
+          "$app/MacOS/EAWR" --help > /dev/null
+          "$app/MacOS/godot" --headless --path "$app/Resources/project" --editor --quit > out/macos-preview/smoke.log 2>&1 || { cat out/macos-preview/smoke.log; exit 1; }
           cat out/macos-preview/smoke.log
           if grep -F 'ERROR:' out/macos-preview/smoke.log; then exit 1; fi
       - name: Upload unsigned preview

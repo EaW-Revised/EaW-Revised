@@ -742,6 +742,7 @@ core::Result<std::optional<GameSession::StoryBattleHooks>> GameSession::Impl::st
     hooks.link = runtime.value()->link();
     hooks.wrap = [owned = runtime.value()](script::authoritative::ScriptedTacticalSession& session,
         std::shared_ptr<script::authoritative::ScriptEngine> inner) { return owned->wrap(session, std::move(inner)); };
+    hooks.types = [owned = runtime.value()](auto types) { owned->set_types(std::move(types)); };
     return R::success(std::move(hooks));
 }
 
@@ -1580,7 +1581,8 @@ GameSession::GameSession(galactic::GalacticSession galaxy) : impl_(std::make_uni
     std::sort(initial_upgrades.begin(), initial_upgrades.end(), [&](const auto& a, const auto& b) { return upgrade_key(a) < upgrade_key(b); });
     initial_upgrades.erase(std::unique(initial_upgrades.begin(), initial_upgrades.end(), [&](const auto& a, const auto& b) { return upgrade_key(a) == upgrade_key(b); }), initial_upgrades.end());
     // WGCH-70/GFS-C-04: one saved return owner for tactical death and ability consumption.
-    impl_->world().set_ability_consumption_handler([owner = impl_.get()](const galactic::HeroDefeat& defeat) -> core::Result<void> {
+    const auto consume_hero = [](Impl* owner, const galactic::HeroDefeat& defeat,
+        const sim::PartitionExecutor* executor) -> core::Result<void> {
         const auto snapshot = owner->world().snapshot();
         auto scheduled = galactic::schedule_hero_return(owner->return_state.heroes, defeat,
             owner->world().clock().galactic_frame, snapshot->planets());
@@ -1590,12 +1592,23 @@ GameSession::GameSession(galactic::GalacticSession galaxy) : impl_(std::make_uni
         removed.insert(removed.end(), defeat.removed_objects.begin(), defeat.removed_objects.end());
         removed.push_back(defeat.id); std::sort(removed.begin(), removed.end());
         removed.erase(std::unique(removed.begin(), removed.end()), removed.end());
+        // WGM-78: a killed leader is checked for victory before the removal, as after a battle.
+        if (executor)
+            if (auto admitted = owner->world().apply_hero_defeat_victory(defeat, owner->return_state.heroes, *executor); !admitted)
+                return admitted;
         // Bounded action commit reuses canonical loss cleanup; never an idle/tick scan.
         // WGP-98: the defeated hero is credited to its recorded killer.
         const std::array killers{galactic::BattleKiller{defeat.id, defeat.killer}};
         return owner->world().apply_battle_losses(removed, defeat.killer ? std::span<const galactic::BattleKiller>(killers)
             : std::span<const galactic::BattleKiller>());
+    };
+    impl_->world().set_ability_consumption_handler([owner = impl_.get(), consume_hero](const galactic::HeroDefeat& defeat) {
+        return consume_hero(owner, defeat, nullptr);
     });
+    impl_->world().set_script_kill_handler(
+        [owner = impl_.get(), consume_hero](const galactic::HeroDefeat& defeat, const sim::PartitionExecutor& executor) {
+            return consume_hero(owner, defeat, &executor);
+        });
     impl_->world().set_corruption_mission_handler([owner = impl_.get()](const auto& mission, const auto& choice) -> core::Result<bool> {
         using R = core::Result<bool>;
         const auto entries = owner->replay_admissions.equal_range(owner->tick);
@@ -2446,7 +2459,7 @@ core::Result<void> GameSession::install_story(galactic::story::Config config, st
             const auto name = owner->story_planets.find(lost.planet);
             const auto type = owner->story_types.find(lost.type), original = owner->story_types.find(lost.original_type);
             const auto text = [&](const auto& at) { return at == owner->story_types.end() ? std::string{} : at->second; };
-            for (auto& notice : galactic::story::destruction(text(type), text(original),
+            if (lost.from_battle) for (auto& notice : galactic::story::destruction(text(type), text(original),
                     name == owner->story_planets.end() ? std::string{} : name->second, lost.owner))
                 if (auto told = owner->story_notice({std::nullopt, std::move(notice), 0, 0, lost.planet}); !told) return told;
             if (owner->story_heroes.count(lost.original_type) != 0 && original != owner->story_types.end()) {

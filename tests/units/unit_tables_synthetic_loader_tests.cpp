@@ -1263,6 +1263,32 @@ void synthetic_tables() {
                 "FD-10: explicit model boxes participate in content identity");
         }
     }
+    for (const bool collides : {true, false}) {
+        // #10434: a hardpoint's attached model is part of the owner's model box, all its meshes, whether or not any of
+        // them collides, and of the footprint's hard half extents.
+        TempTree tree;
+        write_fixture(tree.root, units_xml("3600", "Unit_Select_Test"));
+        auto assets = models(-40.0F);
+        eawr::assets::Mesh hull;
+        hull.name = "hull"; hull.bone = 0; hull.collidable = true;
+        hull.bounds_min = {-10, -10, -10}; hull.bounds_max = {10, 10, 10};
+        assets.at("data/art/models/test_frigate.alo").meshes.push_back(hull);
+        auto& turret = assets.at("data/art/models/test_turret.alo");
+        auto coll = hull; coll.name = "Coll"; coll.collidable = collides;
+        coll.bounds_min = {-1, -1, 0}; coll.bounds_max = {1, 1, 0}; turret.meshes.push_back(coll);
+        auto plume = coll; plume.name = "plume"; plume.collidable = false;
+        plume.bounds_min = {-30, -1, 0}; plume.bounds_max = {1, 1, 0}; turret.meshes.push_back(plume);
+        const auto loaded = load(tree.root, assets);
+        const auto* unit = loaded.tables ? loaded.tables->find("Test_Frigate") : nullptr;
+        // The attachment bone stands at (10, 20, 30), turned a quarter about +Z.
+        expect(unit && unit->collision
+                && unit->collision->min == point(raw(-10), raw(-10), raw(-10))
+                && unit->collision->max == point(raw(11), raw(21), raw(30)),
+            "#10434: an attached model joins the owner's box with all its meshes, collidable or not");
+        expect(unit && unit->footprint.collision_x == Fixed::from_raw(raw(21) / 2)
+                && unit->footprint.collision_y == Fixed::from_raw(raw(31) / 2),
+            "AV-05: the hard half extents take the attached model in");
+    }
     {
         // #10068 (DG-41): a skeleton-only owner (a mod's satellite grid: bones, no mesh) whose
         // hardpoints hang collidable meshes still collides. Its box comes from those attached meshes,
@@ -3192,6 +3218,31 @@ void synthetic_tables() {
             std::string{"WSQ-05: SpaceIdleMovementSpeed "} + text + " loads without the space speed multiplier");
         expect(count_motion_notes(captured, "EAWR-LOAD-0158", "SpaceIdleMovementSpeed") == (changed_value ? 1 : 0),
             "WSQ-05: only a negative idle speed is clamped, with one note");
+    }
+    // PU-15: Pay_As_You_Go is on unless GameConstants turns it off; content billed as it builds has its own identity.
+    {
+        TempTree payg_tree;
+        write_fixture(payg_tree.root, units_xml("3600", "Unit_Select_Test"));
+        const auto omitted = load(payg_tree.root, models(-40.0F));
+        expect(omitted.tables && omitted.tables->constants.pay_as_you_go, "PU-15: an omitted Pay_As_You_Go is on");
+        const auto path = payg_tree.root / "XML" / "GameConstants.xml";
+        std::string authored;
+        {
+            std::ifstream in(path, std::ios::binary);
+            authored.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        const auto end = authored.rfind("</GameConstants>");
+        expect(end != std::string::npos, "PU-15: the fixture has a GameConstants root");
+        if (end != std::string::npos) authored.insert(end, "<Pay_As_You_Go>false</Pay_As_You_Go>\n");
+        {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out << authored;
+        }
+        const auto off = load(payg_tree.root, models(-40.0F));
+        expect(off.tables && !off.tables->constants.pay_as_you_go, "PU-15: an authored false turns it off");
+        if (omitted.tables && off.tables)
+            expect(eawr::units::content_identity(*omitted.tables) != eawr::units::content_identity(*off.tables),
+                "PU-15: the billing rule is part of the content identity");
     }
     // WSQ-05 (#8117): a ship-class unit with the fighter locomotor is its own one-member squadron, the teamless idle's
     // condition, with or without the escort tags: the BFC Raider shape (Is_Escort, Number_per_Squadron 1, Min_Speed 0)

@@ -165,7 +165,7 @@ skipped. IDs from 0x8000 are never part of a state hash.
 | 15 | galactic-abilities | live ability preparations and lifecycle | galaxy sections |
 | 16 | campaign-scoring | ordered build, death and ownership counters | galaxy sections |
 | 17 | galactic-owner | full world/session barrier, consumed and future command/native cursors, admission queues, child owners and the story plot state, including pending actor changes and their AI-usage writes; each planet's production offer table is a pool index | galaxy v56 |
-| 18 | land-state | terrain identity, occupancy, squad paths, movement and retained contacts | optional v24, absent for space |
+| 18 | land-state | terrain identity, Domination hold, occupancy, squad paths, movement and retained contacts | optional v25, absent for space |
 | 20 | tactical-host | a standalone battle's script host: Lua scheduler, routed script commands, routing cursors, native AI | skirmish saves, v1, below |
 | 21 | offer-pool | the one copy of every planet's production offer table | required, galaxy v56, [Offer pool](#offer-pool) |
 | 22 | battle-debug | a battle used debug commands: first tick, count, last inner opcode (marker for the Load list); written only when used | optional, standalone battle saves, v1 |
@@ -248,7 +248,13 @@ tick of the battle; `RestoreWork` counts the ticks re-simulated and the bytes re
 child-state section replaces this once a battle's full state can be restored; a reader then
 accepts both.
 
-### Land state (ID 18, version 24)
+### Land state (ID 18, version 25)
+
+Version 25 adds the LC-71 Domination hold immediately after the Clear bit. A presence
+byte of 1 precedes the recipient (u32) and remaining service count (i64). A zero
+byte means no hold. These fields and the version enter the canonical land hash.
+Restore checks the objective roster against live owners and resumes the saved count.
+It never starts a hold from the roster. Both land version words must match version 25.
 
 Version 24 changes how a transport's deployed group count identifies the consumed prefix of
 `Company_Units` (LR5-11). For each successful call, start at the next authored entry. Consume one
@@ -303,7 +309,7 @@ A version 18 land section is refused (no upgrade path before 1.0). A map in the 
 Land tactical checkpoints add an optional `land-state` section; space checkpoints
 omit it entirely. A land reader requires it alongside child-state and never
 reconstructs a missing land section by replaying. The section begins with its
-u16 ID/version, the terrain identity and the content-supplied Clear bit, followed
+u16 ID/version, the terrain identity, the content-supplied Clear bit and the optional Domination hold, followed
 by occupancy sources/revision/changed cells, movement and retained contacts,
 the per-squad request ledger, shared combat target/next-scan ledger and in-flight search checkpoints.
 The version 11 tail adds the sorted ids of the objects the economy created after setup (a pad's construction site and its
@@ -448,7 +454,8 @@ Version **69** (child state section **11**) stores the campaign squadron a furth
 Version **70** adds each production player row's disabled types (WST-40 `DISABLE_BUILDABLE`).
 Version **75** adds the named-ability locks to the story state (WST-41 `NEW_POWER_FOR_ALL`, `REMOVE_POWER_FROM_ALL`).
 Version **78** adds the running battle's story plots to the story state (WST-35 `STORY_SPACE_TACTICAL`).
-The current galaxy section version is **78** (`galaxy_section_version` in `include/eawr/checkpoint/game.hpp`),
+Version **79** adds the retreat-disabled players to the story state (WST-43 `DISABLE_RETREAT`).
+The current galaxy section version is **79** (`galaxy_section_version` in `include/eawr/checkpoint/game.hpp`),
 with galactic rules **7**, GC state encoding **27** (domain `eawr-galactic-state-v16`) and galactic replay
 format **16**; the per-version notes below say what each version added. Since galaxy section
 version **7** the planets DTO ends with always-framed

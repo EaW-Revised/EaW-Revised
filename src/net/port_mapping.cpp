@@ -9,6 +9,7 @@
 #include <mutex>
 #include <random>
 #include <thread>
+#include "eawr/core/stop_thread.hpp"
 
 namespace eawr::net {
 namespace mapping {
@@ -219,7 +220,7 @@ bool soap_missing_mapping(std::string_view xml) {
 }
 Controller::Controller(RouterIo& io, Nonce nonce, std::uint16_t port) : io_(io), nonce_(nonce), port_(port) {}
 Controller::~Controller() { try { remove(); } catch (...) { /* Finite lease expires if cleanup I/O fails. */ } }
-core::Result<Lease> Controller::acquire(std::stop_token stop) {
+core::Result<Lease> Controller::acquire(core::stop_token stop) {
     if (!port_) return fail<Lease>("EAWR-NET-1100", "A listening TCP port is required for router mapping.");
     auto route = io_.route(); if (!route) return core::Result<Lease>::failure(route.error()); route_ = route.value();
     auto packet = io_.udp(route_.gateway, 5351, pcp_request(route_, nonce_, port_, port_, lifetime), stop);
@@ -266,7 +267,7 @@ core::Result<Lease> Controller::acquire(std::stop_token stop) {
     }
     return result;
 }
-core::Result<Lease> Controller::update(std::uint32_t seconds, std::stop_token stop) {
+core::Result<Lease> Controller::update(std::uint32_t seconds, core::stop_token stop) {
     if (lease_.protocol == Protocol::upnp) {
         if (active_ && !owns_upnp(stop))
             return fail<Lease>("EAWR-NET-1108", "UPnP mapping ownership changed; it will not be renewed or removed.");
@@ -301,7 +302,7 @@ core::Result<Lease> Controller::update(std::uint32_t seconds, std::stop_token st
     }
     return result;
 }
-bool Controller::owns_upnp(std::stop_token stop) {
+bool Controller::owns_upnp(core::stop_token stop) {
     auto xml = io_.http(service_.control, service_.type + "#GetSpecificPortMappingEntry",
         soap_body(service_, "GetSpecificPortMappingEntry", route_, port_, lease_.port, lifetime), stop);
     if (!xml || !soap_ok(xml.value(), "GetSpecificPortMappingEntry")) return false;
@@ -310,7 +311,7 @@ bool Controller::owns_upnp(std::stop_token stop) {
         && trim(find(doc, "NewInternalPort").text().get()) == std::to_string(port_)
         && trim(find(doc, "NewPortMappingDescription").text().get()) == owner_description(nonce_);
 }
-core::Result<Lease> Controller::refresh(std::stop_token stop) {
+core::Result<Lease> Controller::refresh(core::stop_token stop) {
     if (!active_) return fail<Lease>("EAWR-NET-1106", "There is no active router lease to refresh.");
     auto current_route = io_.route();
     if (!current_route) {
@@ -349,9 +350,9 @@ struct PortMapping::Impl {
     mutable std::mutex mutex;
     MappingView status{MappingPhase::discovering, {}, {}, "Trying router port mapping..."};
     std::unique_ptr<mapping::RouterIo> io;
-    std::jthread worker; // destroyed first, while io and status still exist
+    core::jthread worker; // destroyed first, while io and status still exist
     Impl(std::uint16_t port, std::unique_ptr<mapping::RouterIo> supplied) : io(supplied ? std::move(supplied) : mapping::make_router_io()) {
-        worker = std::jthread([this, port](std::stop_token stop) {
+        worker = core::jthread([this, port](core::stop_token stop) {
             mapping::Nonce nonce{};
             try {
                 // A late NAT-PMP deletion identifies only the client and TCP port.
@@ -367,8 +368,8 @@ struct PortMapping::Impl {
                 while (result && !stop.stop_requested()) {
                     { const std::lock_guard lock(mutex); status = {MappingPhase::mapped, mapping::mapping_endpoint(result.value()), {},
                         "Share " + mapping::mapping_endpoint(result.value()) + " (router mapping; Internet reachability is not verified)."}; }
-                    std::mutex wait_mutex; std::condition_variable_any wake; std::unique_lock lock(wait_mutex);
-                    wake.wait_for(lock, stop, std::chrono::seconds(std::max(1U, result.value().seconds / 2)), [] { return false; });
+                    std::mutex wait_mutex; std::unique_lock lock(wait_mutex);
+                    core::sleep_for(lock, stop, std::chrono::seconds(std::max(1U, result.value().seconds / 2)));
                     if (!stop.stop_requested()) result = controller.refresh(stop);
                 }
                 controller.remove();

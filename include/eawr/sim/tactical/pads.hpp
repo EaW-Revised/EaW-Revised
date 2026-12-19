@@ -28,6 +28,12 @@ struct CaptureProfile {
     friend bool operator==(const CaptureProfile&, const CaptureProfile&) = default;
 };
 
+// WBR-02. Apply the same lower bound in the player ledger and purchase check.
+inline constexpr auto player_modifier_floor = math::Fixed::from_raw(-(math::Fixed::scale / 100) * 99);
+// Compare the number of capture services to claim an empty point (LC-52).
+[[nodiscard]] bool capture_time_improves(const CaptureProfile& point, FactionId faction, math::Fixed delta,
+    math::Fixed current = {});
+
 struct ConstructionProfile {
     TypeId type{};
     TypeId constructed{};

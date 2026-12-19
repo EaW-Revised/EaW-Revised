@@ -293,6 +293,18 @@ void synthetic_placed_start() {
     pad.capture_seconds = whole(1);
     pad.influences_capture = false;
     capture_tables.units.push_back(std::move(pad));
+    // MAT-23: a scripted marker makes every authored faction a player, those that own nothing on the map included.
+    {
+        auto scripted_inputs = synthetic_inputs(capture_tables);
+        scripted_inputs.placements = {object(0, "Cruiser", "SpaceUnit", 0, "Rebel", at(0, 0), 0)};
+        auto controller = marker(1, "Menu_Marker", at(5, 5), 0);
+        controller.lua_script = "Menu_Battle";
+        scripted_inputs.placements.push_back(std::move(controller));
+        const auto scripted_start = skirmish::build_start(fixture, scripted_inputs);
+        expect(scripted_start && scripted_start.value().setup.players.size() == scripted_inputs.factions.size()
+            && scripted_start.value().setup.units.size() == 1U,
+            "MAT-23: every faction is a player, the marker is still no unit");
+    }
     for (const unsigned variant : {0U, 1U, 2U, 3U, 4U}) {
         auto capture_inputs = synthetic_inputs(capture_tables);
         capture_inputs.factions[0].space_unit_cap = 20;

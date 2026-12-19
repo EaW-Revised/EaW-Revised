@@ -86,7 +86,31 @@ void Tick::land_stage_quit(const PlayerQuit quit, const Player& enemy) {
         tick, invalid_entity_id, tick + 1U};
 }
 
+std::optional<PlayerId> service_domination(std::optional<LandDominationHold>& hold, const bool can_test) {
+    if (!hold) return {};
+    if (hold->remaining > std::numeric_limits<std::int64_t>::min()) --hold->remaining;
+    if (hold->remaining > 0 || !can_test) return {};
+    const auto player = hold->player;
+    hold.reset();
+    return player;
+}
+
 void Tick::land_commit_victory(std::vector<Event>& events) {
+    // LC-71, WFO-29: one service after income and the ordered handoffs. The shared delay starts only on registration.
+    if (impl_->victory.condition == VictoryCondition::control_point_domination) {
+        const auto player = service_domination(pending_domination_, !pending_outcome_);
+        if (player && !pending_starbases_.empty()) {
+            // The first surviving objective supplies a stable event/deferred-test reference, never the winner.
+            const auto witness = pending_starbases_.front().unit;
+            if (!hold_victory_test({TswDeferredKind::unit, *player, witness}))
+                victory_unit_test(*player, witness);
+            else {
+                impl_->story_world = std::move(story_world_);
+                impl_->tsw_world = std::move(tsw_world_);
+            }
+        }
+        impl_->land->domination = pending_domination_;
+    }
     // Publish the immutable loss history once, including G-09 losses from later pad sales.
     if (!pending_losses_.empty()) {
         auto losses = std::make_shared<std::vector<BattleLoss>>(*impl_->losses);
@@ -107,6 +131,10 @@ struct LandScan {
     std::optional<Fixed> priority{};
 };
 
+bool turret_only(const CombatProfile& profile) {
+    return profile.weapons.size() == 1 && profile.weapons.front().object_turret_required;
+}
+
 // LC-90 (R6/R7): the fog test of the target-suitability order, for the firing object's owner with the force flag
 // (the AI is tested too). It reads the published mask of the previous tick, the same view the shared weapon gates
 // read (visible_to_me), so a target no revealer of the owner covers is neither found nor kept nor fired at.
@@ -114,27 +142,24 @@ bool land_fogged(const detail::CombatUnit& source, const detail::CombatUnit& tar
     return target.team != source.team && (target.visible_to & (std::uint64_t{1} << source.player_index)) == 0U;
 }
 
-// LC-27 (the slice this step already ran): alive, hostile, valid and projectile-collidable, not fogged for the
-// scanner's owner (LC-90, in the retail order: after the never-target kinds, before the category and weapon
-// tests), not in the scanner's Attack_Category_Restrictions, and some weapon of the scanner may fire at its
-// category (retail: a target no weapon can fire at is unsuitable). The set's own exclusions (LC-28) come from
-// target_priority.
+// LC-27/29/90: autonomous acquisition and retention share the weapon test. Until a chase is
+// hosted, the current pose must admit a shot. The priority set still supplies its own exclusions.
 bool land_target_admitted(const detail::CombatWorld& world, const detail::CombatUnit& source,
-    const detail::CombatUnit* target) {
-    if (!target_alive(world, source, target) || land_fogged(source, *target)
-        || (source.profile->attack_category_restrictions & target->profile->category_bits) != 0) return false;
-    // A leader with no weapon at all keeps the earlier slice's behaviour (its squad's armed members still fire at the
-    // shared target), so the weapon test applies only to a leader that has weapons.
-    const auto& weapons = source.profile->weapons;
-    return weapons.empty() || std::any_of(weapons.begin(), weapons.end(),
-        [&](const WeaponProfile& weapon) { return (weapon.category_restrictions & target->profile->category_bits) == 0; });
+    const detail::CombatUnit* target, Judge& judge) {
+    return target_alive(world, source, target) && !land_fogged(source, *target) && judge.land_can_engage(*target);
 }
 
-// LC-102: the scanner's authored attack distance. A limbo shooter (an occupant) reads the reach the combat world armed it
-// with, which carries the garrisoned range multiplier; every other object keeps its profile's distance.
-std::optional<Fixed> land_attack_range(const detail::CombatUnit& source) {
-    if (!source.profile) return std::nullopt;
-    return source.in_limbo ? source.attack_distance() : source.profile->max_attack_distance;
+// LC-29/31: an explicit order does not compete with candidates on range or bearing.
+// A modal holder still needs permission for this form and category.
+bool land_order_admitted(const detail::CombatWorld& world, const detail::CombatUnit& source,
+    const detail::CombatUnit* target) {
+    if (!target_alive(world, source, target) || land_fogged(source, *target)) return false;
+    if (!source.deployment) return true;
+    if ((source.profile->attack_category_restrictions & target->profile->category_bits) != 0) return false;
+    return std::any_of(source.profile->weapons.begin(), source.profile->weapons.end(), [&](const WeaponProfile& weapon) {
+        return source.deployment_allows(weapon) && weapon.fires_in_mode(source.rocket_attack)
+            && source.mode_allows(weapon) && (weapon.category_restrictions & target->profile->category_bits) == 0;
+    });
 }
 
 // LC-102: occupants of a structure shoot farther by the data's multiplier, for the object weapon (the reach the shared fire
@@ -154,22 +179,6 @@ void arm_occupants(detail::CombatWorld& world, const LandOccupantFire& fire, con
     }
 }
 
-// WWP-20: the target lies within the scanner's planar attack reach (its range plus the target's loaded geometry).
-// This is the scan's narrow phase and, until a chase is hosted, also the test that keeps a held target (LC-29 note:
-// range stands in for the chase; the fog clear is land_target_admitted).
-bool land_in_reach(const detail::CombatWorld& world, const detail::CombatUnit& source, const detail::CombatUnit& target) {
-    const auto authored = land_attack_range(source);
-    if (!authored) return false;
-    const auto range = *authored;
-    math::Vec2 delta;
-    if (!math::try_subtract(target.position.x, source.position.x, delta.x)
-        || !math::try_subtract(target.position.y, source.position.y, delta.y)) return false;
-    auto distance = math::length(delta);
-    if (!distance) return false;
-    auto admitted = detail::target_attack_distance(world.motion, target, source.position, range, false);
-    return static_cast<bool>(admitted) && distance.value() <= admitted.value();
-}
-
 // LC-29/LC-30: Scan_For_New_Target_In_Attack_Range over this step's candidate gatherer. Players are visited
 // from one keyed random start; each hostile player's best candidate is chosen by Is_Better_Target (Judge::better)
 // against the best so far, stopping early on the held target at priority exactly 1.0. A later player's best
@@ -177,7 +186,7 @@ bool land_in_reach(const detail::CombatWorld& world, const detail::CombatUnit& s
 LandScan land_scan(const detail::CombatWorld& world, const detail::CombatUnit& source, Judge& judge,
     const EntityId held, const Fixed radius, CombatRandom& random) {
     LandScan result;
-    const auto authored = land_attack_range(source);
+    const auto authored = source.attack_distance(); // WRA-03/LC-102: active mode or occupant multiplier
     if (!authored || world.players.empty()) return result;
     const auto range = *authored;
     // Expand the broad phase by loaded target geometry; the narrow phase retains WWP-20's planar range.
@@ -199,8 +208,7 @@ LandScan land_scan(const detail::CombatWorld& world, const detail::CombatUnit& s
         std::sort(ids.begin(), ids.end());
         for (const auto id : ids) {
             const auto* candidate = world.find(id);
-            if (!land_target_admitted(world, source, candidate) || candidate->opportunity_fire_prevented) continue; // POF-02
-            if (!land_in_reach(world, source, *candidate)) continue;
+            if (!land_target_admitted(world, source, candidate, judge) || candidate->opportunity_fire_prevented) continue; // POF-02
             // LC-28: a set exclusion leaves the candidate with no priority, so it is not a target.
             const auto priority = judge.priority(*candidate);
             if (!priority || !judge.better(*candidate, priority, best, carried)) continue;
@@ -215,6 +223,17 @@ LandScan land_scan(const detail::CombatWorld& world, const detail::CombatUnit& s
     result.priority = carried;
     return result;
 }
+}
+
+bool land_deploy_attack(const detail::CombatWorld& world, EntityId member, EntityId target) {
+    const auto* source = world.find(member);
+    if (!source || !source->profile || !source->combat || !source->deployment) return false;
+    auto preview = *source;
+    preview.fire_form = detail::CombatUnit::FireForm::deployed;
+    const auto* physical = world.resolve_target(world.find(target), preview.position);
+    Judge judge(world, preview);
+    return land_order_admitted(world, preview, physical) && judge.visible_to_me(*physical)
+        && judge.in_immobile_reach(*physical) && judge.land_can_engage(*physical);
 }
 
 core::Result<detail::ProjectileStep> land_projectile_contact(const LandTerrain& terrain, detail::ProjectileStep flight,
@@ -371,12 +390,21 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
                 auto held = contained ? land.garrison_entries.at(occupants.squads[i - squads.size()].entrant).target
                                       : land.combat_state.targets.at(squads[i].object);
                 if (!leader || !leader->profile || (!root && !contained)) { selected[i] = held; continue; }
+                // LC-31: the launcher can track before its gun opens. Only targeting
+                // previews the stationary permission. The fire pass reads the real form.
+                std::optional<detail::CombatUnit> preview;
+                if (root && leader->deployment && rosters[i].size() == 1
+                    && land.order_artillery(squads[i], leader->type_id, impl_->combat, impl_->abilities)) {
+                    preview.emplace(*leader);
+                    preview->fire_form = detail::CombatUnit::FireForm::deployed;
+                    leader = &*preview;
+                }
                 if (root && root->state.order.kind == OrderKind::attack) {
                     // LC-90: an ordered target that is fogged for the owner is dropped like a held one (the retail
                     // service clears the held target on the fog test whether it was ordered or found); the order
                     // itself stays, so the squad scans as for a squad with no target.
                     const auto* ordered = world.resolve_target(world.find(root->state.order.target), leader->position);
-                    if (target_alive(world, *leader, ordered) && !land_fogged(*leader, *ordered)) {
+                    if (land_order_admitted(world, *leader, ordered)) {
                         selected[i] = {ordered->id, held.second}; continue;
                     }
                 }
@@ -402,7 +430,7 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
                 // Deviation from retail, until a chase is hosted: a held target outside planar attack reach is
                 // unsuitable (retail keeps it and walks to it). A held target that is fogged for the owner is
                 // dropped by land_target_admitted (LC-90).
-                if (land_target_admitted(world, *scanner, current) && land_in_reach(world, *scanner, *current))
+                if (current && land_target_admitted(world, *scanner, current, judged()))
                     current_priority = detail::target_priority(world, *scanner->profile, *current, scanner->priority_override);
                 // An absent, dead, excluded or otherwise unsuitable held target is dropped; the scan below
                 // then runs as for a squad with no target (LC-29: a valid candidate beats an unsuitable one).
@@ -438,7 +466,10 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
         const auto fired = executor.execute_phase("land-fire", tick_partition_count, [&](std::size_t partition) {
             const auto range = partition_range(partition, moving.size());
             for (auto i = range.begin; i < range.end; ++i) {
-                const auto& source = moving[i];
+                // WLAB-13/14, AB-20: stage each holder's own modes after expiry, including
+                // unarmed victims and LC-101 shooter copies. Shared hits scale once at delivery.
+                auto& source = moving[i];
+                if (source.abilities) impl_->refresh_damage_modes(source);
                 if (!source.combat || world.units.empty()) continue;
                 auto unit = world.units[i];
                 auto input = *source.combat;
@@ -451,14 +482,23 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
                 if ((shares || shares_inside) && land_share_leader_target) {
                     const auto choice = selected[shares ? member->squad : squads.size() + contained->squad];
                     input.attack_target = choice.first; input.next_scan_frame = choice.second;
-                    input.attack_hardpoint = no_hardpoint;
                     const auto* ordered = source.state.order.kind == OrderKind::attack
                         ? world.resolve_target(world.find(source.state.order.target), unit.position) : nullptr;
-                    input.direct = target_alive(world, unit, ordered) && !land_fogged(unit, *ordered);
+                    input.direct = target_alive(world, unit, ordered) && !land_fogged(unit, *ordered)
+                        && (!unit.deployment || ordered->id == choice.first);
+                    if (unit.deployment) unit.order_target = invalid_entity_id; // OR-12 cannot re-adopt a rejected order
+                    // A scan replacement must never inherit the old host's slot. Shared combat
+                    // drops a destroyed selector and resumes its normal aim-point search.
+                    input.attack_hardpoint = input.direct && source.state.order.target == choice.first
+                        ? source.state.order.hardpoint : no_hardpoint;
                     unit.target_prepared = true;
+                } else if (!shares && !shares_inside && unit.profile && turret_only(*unit.profile)) {
+                    // Standalone turrets scan here. Apply the shared immobile reach test before
+                    // priority/stickiness can pin a building to a target inside its minimum range.
+                    unit.immobile = true;
                 }
                 unit.combat = &input;
-                auto step = detail::step_combat(world, unit);
+                auto step = detail::step_combat(world, unit, BattleDomain::land);
                 if (!step) errors[i] = step.error();
                 else shots[i] = std::move(step).value();
             }

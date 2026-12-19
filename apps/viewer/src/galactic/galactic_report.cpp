@@ -771,6 +771,7 @@ void GalacticMode::State::write_report_scene(std::ostringstream& output) const {
                << ", \"submitted_instances\": " << scenes[index].submitted_instances
                << ", \"refresh_requests\": " << scene_refresh.requests(index)
                << ", \"cache_valid\": " << (scene_refresh.valid(index) ? "true" : "false")
+               << ", \"bypassed\": " << (scenes[index].bypassed ? "true" : "false")
                << ", \"resident_instances\": " << (index == 0 ? (renderer ? renderer->lifecycle_counts().instances : 0)
                    : (scenes[index].renderer ? scenes[index].renderer->lifecycle_counts().instances : 0))
                << ", \"colour_probe\": ";

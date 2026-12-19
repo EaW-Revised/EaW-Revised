@@ -907,6 +907,13 @@ private:
         if (neutral_faction != factions.end()) {
             owners.insert(static_cast<std::size_t>(neutral_faction - factions.begin()));
         }
+        // MAT-08, MAT-23: retail makes a player of every authored faction. A scripted marker names factions that may own
+        // nothing on the map (a mod's menu battle spawns all its fleets), so such a map gets every one of them.
+        if (std::any_of(inputs_.placements.begin(), inputs_.placements.end(),
+                [](const MapPlacement& placement) { return placement.marker && !placement.lua_script.empty(); })) {
+            for (std::size_t index = 0; index < factions.size() && index < sim::tactical::max_players; ++index)
+                owners.insert(index);
+        }
         std::map<std::size_t, PlayerId> player_of;
         for (const std::size_t index : owners) {
             const auto controlled = std::find_if(fixture_.placed->ai.begin(), fixture_.placed->ai.end(),
@@ -1232,7 +1239,7 @@ const Fixture& m2_fixture() {
 
 bool is_map_object_placement(const MapPlacement& placement) noexcept {
     // WHZ-01: authored hazard participation admits space props to the simulation.
-    return (!placement.marker || placement.reinforcement_point) && !placement.type.empty()
+    return (!placement.marker || placement.reinforcement_point || placement.ability_source) && !placement.type.empty()
         && (placement.space_hazard || !core::is_space_prop_element(placement.element));
 }
 

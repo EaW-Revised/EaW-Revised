@@ -292,6 +292,10 @@ core::Result<void> session_detail::Tick::projectile_inputs() {
     auto& flights = flights_.value().flights.emplace(flying.size());
     auto& weaken_recipients = flights_->weaken_recipients;
     weaken_recipients.resize(flying.size());
+    auto& heal_recipients = flights_->heal_recipients;
+    heal_recipients.resize(flying.size());
+    auto& invulnerability_recipients = flights_->invulnerability_recipients;
+    invulnerability_recipients.resize(flying.size());
     std::vector<std::optional<core::Diagnostic>> flight_errors(flying.size());
     auto& projectile_candidates = flights_.value().projectile_candidates.emplace(0);
     auto& projectile_exact_tests = flights_.value().projectile_exact_tests.emplace(0);
@@ -321,15 +325,17 @@ core::Result<void> session_detail::Tick::projectile_inputs() {
                     }
                     flights[index] = step;
                     const auto* profile = impl_->spawn_profile(spawn->type);
-                    if (step.expired && profile && profile->weaken.on_detonation) {
-                        const auto radius = profile->weaken.radius;
+                    // Recipients in a sphere against the transformed model box (U-10 boundary default). Weaken takes every other
+                    // player's collidable objects; #10843 heal and invulnerability take the owner's and its allies'.
+                    const auto collect = [&](const math::Fixed radius, const std::uint64_t categories, const bool allies,
+                                              std::vector<EntityId>& recipients) {
                         for (const auto& player : view.players) {
-                            // WHE-29: different owner, category and combat-modifier recipient.
-                            if (player.player_id == spawn->owner) continue;
+                            if (allies ? !(player.player_id == spawn->owner || impl_->allied(player.player_id, spawn->owner))
+                                       : player.player_id == spawn->owner) continue;
                             for (const auto id : view.candidates(spawn->position, radius, player.player_id)) {
                                 const auto* target = view.find(id);
                                 if (!target || !target->profile || !target->profile->collision
-                                    || (target->profile->category_bits & profile->weaken.categories) == 0) continue;
+                                    || (target->profile->category_bits & categories) == 0) continue;
                                 // U-10 boundary default: sphere against the transformed model box.
                                 const auto& matrix = target->transform.rows;
                                 const auto delta = math::Vec3{
@@ -351,10 +357,18 @@ core::Result<void> session_detail::Tick::projectile_inputs() {
                                 const math::Vec3 here{local[0], local[1], local[2]};
                                 const math::Vec3 nearest{std::clamp(here.x, box.min.x, box.max.x),
                                     std::clamp(here.y, box.min.y, box.max.y), std::clamp(here.z, box.min.z, box.max.z)};
-                                if (within_range(here, nearest, radius, RangeMetric::spatial)) weaken_recipients[index].push_back(id);
+                                if (within_range(here, nearest, radius, RangeMetric::spatial)) recipients.push_back(id);
                             }
                         }
-                    }
+                    };
+                    if (step.expired && profile && profile->weaken.on_detonation)
+                        collect(profile->weaken.radius, profile->weaken.categories, false, weaken_recipients[index]);
+                    if (step.expired && profile && profile->heal.on_detonation && profile->heal.radius.raw() > 0)
+                        collect(profile->heal.radius, profile->heal.categories, true, heal_recipients[index]);
+                    if (step.expired && profile && profile->invulnerability.on_detonation && profile->invulnerability.radius.raw() > 0
+                        && profile->invulnerability.max_targets > 1)
+                        collect(profile->invulnerability.radius, profile->invulnerability.categories, true,
+                            invulnerability_recipients[index]);
                     continue;
                 }
                 auto stepped = detail::step_projectile(view, flying[index], scratch);
@@ -750,6 +764,20 @@ std::vector<EntityId> session_detail::Tick::redirect_recipients(const EntityId t
 }
 
 
+namespace {
+// LC-21: sample only at delivery, after routing has selected a live body. A delayed
+// share uses the same lookup even when its projectile and shooter are gone.
+[[nodiscard]] math::Fixed impact_cover(const session_detail::LandSession* land, const UnitState& recipient) {
+    constexpr auto neutral = math::Fixed::from_raw(math::Fixed::scale);
+    if (!land) return neutral;
+    const auto& factors = land->content.cover_damage_factors;
+    const auto row = factors.find(recipient.type_id);
+    if (row == factors.end()) return neutral;
+    const auto& position = recipient.position;
+    return land->occupancy.terrain().provides_cover_at(position.x, position.y) ? row->second : neutral;
+}
+} // namespace
+
 core::Result<void> session_detail::Tick::deliver_redirected_impact(const EntityId& id, Hit& hit,
         const PlayerId& killer, const EntityId& attacker, UnitStage& staged,
         const std::map<EntityId, ArrivalState>& arrivals, const std::map<EntityId, math::Fixed>& craft_defense,
@@ -769,7 +797,8 @@ core::Result<void> session_detail::Tick::deliver_redirected_impact(const EntityI
     hit.target_script_invulnerable = unit.script_invulnerable;
     hit.target_cannot_be_killed = unit.script_view && unit.script_view->cannot_be_killed;
     const auto hull = unit.durability->hull, shields = unit.durability->shields;
-    auto taken = apply_hit(*impl_->health_profile(unit), *damage_rules, *unit.durability, hit, tick);
+    auto taken = apply_hit(*impl_->health_profile(unit), *damage_rules, *unit.durability, hit, tick,
+        impact_cover(impl_->land.get(), unit.state));
     if (!taken) return core::Result<void>::failure(taken.error());
     impl_->track_damage(unit, hull, shields);
     record_damage_change(unit, hull, attacker, &staged);
@@ -824,7 +853,8 @@ core::Result<void> session_detail::Tick::deliver_area_impact(const Projectile& p
     if (redirected.value()) return core::Result<void>::success();
     const auto hull = target->second.durability->hull;
     const auto shields = target->second.durability->shields;
-    auto taken = apply_hit(*profile, *damage_rules, *target->second.durability, hit.value(), tick);
+    auto taken = apply_hit(*profile, *damage_rules, *target->second.durability, hit.value(), tick,
+        impact_cover(impl_->land.get(), target->second.state));
     if (!taken) return core::Result<void>::failure(taken.error());
     impl_->track_damage(target->second, hull, shields);
     record_damage_change(target->second, hull, projectile.shooter, &staged);
@@ -923,7 +953,8 @@ core::Result<void> session_detail::CombatPhases::apply_direct_impact(const UnitS
         UnitStage& staged, auto& deliver_blast, std::size_t& flight_index) {
     const auto hull_before = target->second.durability->hull;
     const auto shields_before = target->second.durability->shields;
-    auto outcome = apply_hit(profile, *damage_rules, *target->second.durability, hit, context_.tick);
+    auto outcome = apply_hit(profile, *damage_rules, *target->second.durability, hit, context_.tick,
+        impact_cover(context_.impl_->land.get(), target->second.state));
     if (!outcome) {
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::worker_failure,
             "tick " + std::to_string(context_.tick) + " projectile " + std::to_string(projectile.id) + ": "
@@ -1075,7 +1106,14 @@ core::Result<bool> session_detail::Tick::redirect_projectile_impact(const UnitSt
             attacker.profile = shooter_profile;
             auto at_contact = projectile;
             at_contact.position = flight->contact;
-            const bool defender_moving = target->second.motion && target->second.motion->kind == MotionKind::path;
+            bool defender_moving = target->second.motion && target->second.motion->kind == MotionKind::path;
+            if (impl_->land) {
+                // WRB-03/08: land publishes a walk state on the physical member.
+                const auto members = impl_->land->movement.members();
+                const auto it = std::lower_bound(members.begin(), members.end(), defender.id,
+                    [](const auto& row, EntityId id) { return row.object < id; });
+                defender_moving = it != members.end() && it->object == defender.id && it->state == LandWalkState::moving;
+            }
             auto reaction = detail::redirect_blaster_reaction(at_contact, *shot, *handler, defender, attacker,
                 flights_.value().next_projectile.value(), random, direction_random, defender_moving);
             if (!reaction) return core::Result<bool>::failure(reaction.error());
@@ -1124,6 +1162,63 @@ core::Result<void> session_detail::Tick::commit_projectile_flight(std::size_t& f
             if (profile && profile->weaken.on_detonation) for (const auto id : flights_->weaken_recipients[flight_index]) {
                 if (const auto recipient = staged.find(id); recipient != staged.end() && recipient->second.combat)
                     spawn->recipients.push_back({id, tick + profile->weaken.duration_frames});
+            }
+            if (profile && profile->heal.on_detonation) {
+                // LR11-13 (#10843): one hull write per live damaged recipient: min(hull + increase, maximum); no timer.
+                for (const auto id : flights_->heal_recipients[flight_index]) {
+                    const auto recipient = staged.find(id);
+                    if (recipient == staged.end() || !recipient->second.durability
+                        || recipient->second.durability->hull.raw() <= 0) continue;
+                    // Every matching recipient gets the status object, healed or already full.
+                    if (profile->heal.status_type != 0 && profile->heal.status_frames != 0)
+                        spawn->recipients.push_back({id, status_particle_entry | (tick + profile->heal.status_frames)});
+                    const auto* health = impl_->health_profile(recipient->second);
+                    if (!health || recipient->second.durability->hull >= health->max_hull) continue;
+                    math::Fixed healed;
+                    if (!math::try_add(recipient->second.durability->hull, profile->heal.health_increase, healed)) continue;
+                    recipient->second.durability->hull = std::min(healed, health->max_hull);
+                }
+            }
+            if (profile && profile->invulnerability.on_detonation) {
+                // LR11-12 (#10843): the original target first, without radius or mask, when allied; then allied radius
+                // recipients while capacity is left. Overlapping deliveries add their frames on the one countdown
+                // (Add_Invulnerability_Frames); a unit only a script made invulnerable keeps its flag untouched.
+                std::vector<EntityId> targets;
+                std::erase_if(spawn->recipients, [&](const WeakenRecipient& pending) {
+                    if (pending.expires != 0) return false;
+                    const auto found = staged.find(pending.target);
+                    if (found != staged.end() && found->second.durability && found->second.durability->hull.raw() > 0
+                        && (found->second.state.owner == spawn->owner || impl_->allied(found->second.state.owner, spawn->owner)))
+                        targets.push_back(pending.target);
+                    return true;
+                });
+                const auto original = targets.empty() ? invalid_entity_id : targets.front();
+                if (profile->invulnerability.max_targets == 0 || profile->invulnerability.duration_frames == 0) targets.clear();
+                for (const auto id : flights_->invulnerability_recipients[flight_index]) {
+                    if (targets.size() >= profile->invulnerability.max_targets) break;
+                    if (id != original) targets.push_back(id);
+                }
+                for (const auto id : targets) {
+                    const auto recipient = staged.find(id);
+                    if (recipient == staged.end()) continue;
+                    if (profile->invulnerability.status_type != 0 && profile->invulnerability.status_frames != 0)
+                        spawn->recipients.push_back({id, status_particle_entry | (tick + profile->invulnerability.status_frames)});
+                    WeakenRecipient* running = nullptr; // the unit's one timed entry, on whichever delivery started it
+                    for (auto& other : impl_->ability_spawns) {
+                        const auto* delivered = impl_->spawn_profile(other.type);
+                        if (!delivered || !delivered->invulnerability.on_detonation) continue;
+                        for (auto& entry : other.recipients) if (entry.target == id && entry.expires != 0
+                                && (entry.expires & status_particle_entry) == 0) running = &entry;
+                        if (running) break;
+                    }
+                    if (running) {
+                        running->expires = std::max<std::uint64_t>(running->expires, tick) + profile->invulnerability.duration_frames;
+                        recipient->second.script_invulnerable = true;
+                    } else if (!recipient->second.script_invulnerable) {
+                        recipient->second.script_invulnerable = true;
+                        spawn->recipients.push_back({id, tick + profile->invulnerability.duration_frames});
+                    }
+                }
             }
         }
     }

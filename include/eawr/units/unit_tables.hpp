@@ -17,6 +17,8 @@
 #include "eawr/sim/tactical/combat.hpp"
 #include "eawr/sim/tactical/abilities.hpp"
 #include "eawr/sim/tactical/durability.hpp"
+#include "eawr/sim/tactical/land_surface.hpp"
+#include "eawr/sim/tactical/land_deployment.hpp"
 #include "eawr/sim/tactical/motion.hpp"
 #include "eawr/vfs/vfs_fwd.hpp"
 #include "eawr/units/population.hpp"
@@ -26,6 +28,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -341,6 +344,8 @@ struct UnitType final {
     std::uint32_t retreat_self_destruct_index{no_index};
     std::uint32_t max_squad_size{10}; // FL-06: debug-build default; positive authored team maximum
     bool creates_team{}; // PG-08: first member's Create_Team guards the tactical power clamp
+    // LC-21: the land adapter binds this effective body factor. Unity is the project's fallback.
+    Fixed land_cover_damage_factor{Fixed::from_raw(Fixed::scale)};
     bool operator==(const UnitType&) const = default;
 };
 
@@ -442,6 +447,14 @@ struct UnitNameIndex final {
 [[nodiscard]] core::Result<Fixed> tactical_bribe_cost(const UnitType& briber, const UnitType& target,
     std::optional<bool> corrupted_location = std::nullopt);
 
+// LC-16, WLEN-36. The behaviour and the effective sequence are independent inputs.
+struct LandSurfaceSelector {
+    bool surface_fx{};
+    sim::tactical::LandSurfaceState state{sim::tactical::LandSurfaceState::missing};
+    std::vector<std::string> names;
+    bool operator==(const LandSurfaceSelector&) const = default;
+};
+
 struct UnitTables final {
     sim::tactical::BattleDomain domain{sim::tactical::BattleDomain::space}; // BF-2: which variant of the domain tags was read
     bool campaign_scene{}; // opt-in identity for GC-only scene metadata
@@ -464,7 +477,14 @@ struct UnitTables final {
     std::vector<std::string> lookup_only_armor_types;
     [[nodiscard]] bool is_script_named(std::string_view id) const noexcept; // exact unit id
     std::vector<LandCompany> land_companies; // L2a (#1450): land company objects of a land load, in first-reference order
+    // LC-51: target inputs keyed by the effective landing type. Separate from units even when a member uses the same type.
+    std::vector<UnitType> land_landing_targets;
     std::vector<LandTraversalDefinition> land_movement_classes;
+    // Sparse by folded object name, including placed objects and direct companies without a UnitType.
+    std::map<std::string, LandSurfaceSelector> land_surface_selectors;
+    [[nodiscard]] const LandSurfaceSelector* land_surface_selector(std::string_view type) const;
+    std::vector<sim::tactical::LandSurfaceProfile> land_surface_profiles;
+    [[nodiscard]] const sim::tactical::LandSurfaceProfile* land_surface_profile(std::string_view name) const noexcept;
     std::vector<LandStaticObject> land_static_objects;
     std::vector<ObstacleType> obstacles; // pinned_m2_obstacles order (#71)
     std::vector<Projectile> projectiles;
@@ -538,9 +558,48 @@ struct LoadInput final {
 // gap becomes an Unresolved row instead.
 [[nodiscard]] core::Result<UnitTables> load_unit_tables(const LoadInput& input);
 
+// BHR-10: whether a type's Abilities list holds a handler with an explicit automatic Activation_Style for `domain`. A
+// placed marker of such a type is a live map object that serves the ability; any other marker stays a script view row.
+[[nodiscard]] bool authors_automatic_ability(const data::EffectiveObject& object, sim::tactical::BattleDomain domain);
+
 // Land-only scene/proxy decoding without combat, model or company expansion.
 [[nodiscard]] UnitTables load_land_static_tables(const data::Catalog&, std::span<const std::string> types,
     ModelLookup model = {}, FileDigest digest = {});
+
+// WLAB-17 / WBP-06: skirmish data for a mover that gains construction on deployment.
+// Read against the catalog that supplied the tables. No live pad or purchase permission.
+struct LandDeployedConstruction final {
+    struct Offer final {
+        std::string faction;
+        std::string unfinished_type; // its Production owns cost, time and prerequisites
+        std::string constructed_type;
+        bool valid_terms{};
+        bool tactical_sale{};
+        std::optional<Fixed> sell_percentage;
+    };
+    std::string attachment_bone; // model space and scale belong to the producer
+    std::optional<Fixed> deployment_anim_rate;
+    std::optional<Fixed> capture_radius;
+    std::optional<bool> child_persists;
+    std::optional<bool> visible_to_enemies_when_empty;
+    std::vector<Offer> offers; // resolved links in multiplayer menu order
+};
+[[nodiscard]] std::optional<LandDeployedConstruction> load_land_deployed_construction(
+    const data::Catalog&, const UnitTables&, std::string_view producer);
+
+// LR13-19. Elapsed logical frames from clip frame zero, before alignment or service phasing.
+struct LandDeployment final {
+    using Clip = sim::tactical::LandDeploymentClip;
+    LandDeployedConstruction construction;
+    Clip deploy, undeploy;
+    Vec3 held_attachment{}; // last playable DEPLOY frame in model space, before Scale_Factor
+};
+[[nodiscard]] std::optional<LandDeployment> load_land_deployment(
+    const LoadInput&, const UnitTables&, std::string_view producer);
+
+// LC-31. Resolve body and slot policies separately from deployed construction.
+[[nodiscard]] std::optional<sim::tactical::LandFireDeployment> load_land_fire_deployment(
+    const LoadInput&, const UnitType&);
 
 // The replay content identity of loaded tables: SHA-256 of their canonical
 // encoding (docs/unit-data.md). It changes when any loaded value changes and

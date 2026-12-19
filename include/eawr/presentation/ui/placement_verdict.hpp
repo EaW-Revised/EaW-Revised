@@ -1,5 +1,7 @@
 #pragma once
 
+#include "eawr/sim/math/fixed.hpp"
+
 #include <cstdint>
 #include <optional>
 
@@ -57,6 +59,19 @@ bool placement_frame(PlacementVerdict& verdict, std::optional<std::uint64_t>& ch
 
 // A turned deployment facing changes the verdict too: ask again, keep what is drawn until the answer comes.
 inline void placement_facing_changed(std::optional<std::uint64_t>& checked) noexcept { checked.reset(); }
+
+// LC-42: land always uses the player's yaw. Leave the per-battle override empty for both preview and issue.
+// WR-X01: only space accepts a wheel step. Input owns the gesture even when the facing stays unchanged.
+[[nodiscard]] inline bool rotate_placement(const bool land, const sim::math::Fixed facing, const sim::math::Fixed step,
+    std::optional<sim::math::Fixed>& deployment_facing, std::optional<std::uint64_t>& checked) noexcept {
+    if (land) return false;
+    constexpr auto turn = 360 * sim::math::Fixed::scale;
+    auto yaw = (facing.raw() % turn + step.raw()) % turn;
+    if (yaw < 0) yaw += turn;
+    deployment_facing = sim::math::Fixed::from_raw(yaw);
+    placement_facing_changed(checked);
+    return true;
+}
 
 // The drop (WR-15): the one authoritative query. It waits for the simulation (a single event, never a per-frame wait), so
 // a verdict the preview kept for a moved point can never allow or refuse a drop. The answer also becomes the drawn state.

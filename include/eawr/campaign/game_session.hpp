@@ -553,6 +553,8 @@ public:
         std::shared_ptr<const script::foc::StoryPlotLink> link;
         std::function<core::Result<std::shared_ptr<script::authoritative::ScriptEngine>>(script::authoritative::ScriptedTacticalSession&,
             std::shared_ptr<script::authoritative::ScriptEngine>)> wrap;
+        // The battle's object types by upper-case name (sorted), for the plot rewards that name one (CHANGE_OWNER).
+        std::function<void(std::shared_ptr<const std::vector<std::pair<std::string, sim::tactical::TypeId>>>)> types;
     };
     [[nodiscard]] core::Result<std::optional<StoryBattleHooks>> story_battle_hooks(const ConflictRecord&);
     // The same, bound to the session's heap state (safe to keep in a service the session owns).

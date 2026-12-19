@@ -153,18 +153,22 @@ cmake --build out/build/macos
 ctest --test-dir out/build/macos -LE "game-data|installed-required"
 ```
 
-That also builds the player launcher, `out/build/macos/apps/launcher/eawr` (the Linux launcher with kqueue, libproc and
-osascript dialogs in place of the Linux-only parts). The viewer extension builds with Apple's own clang, which keeps the
-dylib on the system libc++ that Godot itself uses. The build runs only on the godot-cpp commit CI pins
-(`GODOT_CPP_COMMIT` in `.github/workflows/ci.yml`): if the tag has moved, the check fails and nothing after it runs.
-`--fresh` drops a godot-cpp path an earlier configure of this build folder may have cached:
+What a player's Mac runs must not need Homebrew's libc++, so the app's programs build in a second tree with Apple's own
+clang: the launcher, and for an app with Revised Launcher the mods service and its helper.
+
+```sh
+cmake -S . -B out/build/macos-app -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+  -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
+cmake --build out/build/macos-app --target eawr_launcher eawr_mods_service eawr_loadcheck
+```
+
+The viewer extension builds with Apple's clang too, which keeps the dylib on the system libc++ that Godot itself uses:
 
 ```sh
 git clone --depth 1 --branch 10.0.0-stable https://github.com/godotengine/godot-cpp.git out/godot/deps/godot-cpp
-test "$(git -C out/godot/deps/godot-cpp rev-parse HEAD)" = 507ed9d840c01a3c5b2a39af8bb4000bfac30bf5 &&
-  cmake --fresh -S apps/viewer -B out/build/viewer-macos -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 &&
-  cmake --build out/build/viewer-macos
+cmake -S apps/viewer -B out/build/viewer-macos -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
+cmake --build out/build/viewer-macos
 ```
 
 That writes `apps/viewer/project/bin/libeawr_viewer.macos.template_release.arm64.dylib`. Fetch the patched engine
@@ -176,15 +180,11 @@ against the table above, extract the fonts ([Game fonts](#game-fonts)), import t
 <godot> --path apps/viewer/project -- --eawr-game-root <FoC install> --eawr-front-end --eawr-font-cache out/fonts
 ```
 
-Or start it through the launcher, which finds the install (the saved choice, Steam under `~/Library/Application
-Support/Steam`, else a picker) and extracts the fonts itself. From a build tree, name the engine and the project:
-
-```sh
-out/build/macos/apps/launcher/eawr --godot <godot> --project "$PWD/apps/viewer/project" --game-root <FoC install>
-```
-
-The game then shows the unverified-engine warning: a kit's `runtime.json` records the engine's hash, and a build tree
-has none.
+`tools/release/package_release.py --platform macos-arm64 --build-dir out/build/macos-app --version <v> --out <folder> --godot
+<godot> --launcher out/build/macos-app/apps/launcher/eawr` writes the app. `--with-mods-manager --mods-service
+out/build/macos-app/apps/mods_service/eawr_mods_service` adds Revised Launcher; the app then opens it, as the AppImage does.
+`--movie-decoder <folder>` (with `--launcher`) adds the [movie decoder](../third_party/ffmpeg/README.md), built on the Mac with
+`python3 tools/ffmpeg_package/package.py --build <folder> --platform macos-arm64`.
 
 ### macOS player app
 
@@ -213,7 +213,7 @@ python3 tools/release/macos_app.py --godot <godot> --eawr out/build/macos-player
 packaged commit with no uncommitted changes (`--expect-identity <commit>`, default git HEAD), and only the viewer
 project's committed files ship, so local replays and scene dumps stay behind.
 
-The game files must be the Windows release: Steam sells the game for Windows only. Download the Windows
+The game files must be the Windows release: on a Mac, Steam only installs a game's Mac build. Download the Windows
 depots of app 32470 (Empire at War Gold Pack) with a Steam depot tool, for example SteamRE's DepotDownloader with
 `-app 32470 -os windows`.
 

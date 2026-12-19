@@ -13,6 +13,7 @@
 #include "eawr/presentation/space/fog_field.hpp"
 #include "ui_test_support.hpp"
 #include "minimap_legacy_footprint.hpp"
+#include "../../apps/viewer/src/land_minimap.hpp"
 #include "../../apps/viewer/src/minimap_frame.hpp"
 #include "../../apps/viewer/src/minimap_squadrons.hpp"
 
@@ -64,11 +65,17 @@ void test_settings() {
     settings.children.push_back(dirt_colour);
     data::XmlNode radar = tag("RadarMap", "");
     radar.children = {settings};
+    radar.children.front().children.push_back(tag("Land_Backdrop_Texture_Name", "mod_grid.tga"));
+    radar.children.front().children.push_back(tag("Land_FOW_Color", "4, 8, 12, 144"));
+    radar.children.front().children.push_back(tag("Land_Is_Guide_Rectangle", "Yes"));
     data::XmlNode constants = tag("GameConstants", "");
     constants.children = {tag("Radar_Colorize_Selected_Units", "Yes"), tag("Radar_Selected_Units_Color", "209, 255, 209, 255"),
                           tag("Nebula_Effect_Color", "255, 255, 255, 64"),
                           tag("Radar_Colorize_Multiplayer_Enemy", "Yes"), tag("Radar_Multiplayer_Enemy_Color", "1, 2, 3, 255")};
     const ui::MinimapSettings read = ui::minimap_settings(&radar, &constants);
+    const auto land = ui::minimap_settings(&radar, &constants, nullptr, true);
+    expect(land.land && land.backdrop == "mod_grid.tga" && land.fog == data::ui::Rgba8{4, 8, 12, 144}
+        && land.guide_rectangle, "land selects its own authored backdrop, fog and guide");
     expect(read.diagnostics.empty(), "the FoC settings parse without warnings");
     expect(read.backdrop == "i_radar_map_grid.tga" && read.fog == data::ui::Rgba8{25, 66, 120, 100} && !read.guide_rectangle,
            "MM-01 space backdrop, fog colour and trapezoid guide");
@@ -651,7 +658,7 @@ void test_point_and_scale() {
     test::ui::TempTree tree("radar-style");
     test::ui::write_text(tree.root / "XML/GameObjectFiles.xml", "<Game_Object_Files><File>objects.xml</File></Game_Object_Files>");
     test::ui::write_text(tree.root / "XML/objects.xml", R"xml(<Objects>
-<Container Name="Fixed"><Is_Visible_On_Radar>Yes</Is_Visible_On_Radar><Visible_On_Radar_When_Fogged>Yes</Visible_On_Radar_When_Fogged><No_Colorization_Color>11,22,33,255</No_Colorization_Color><Radar_Icon_Scale_Space>200</Radar_Icon_Scale_Space></Container>
+<Container Name="Fixed"><Is_Visible_On_Radar>Yes</Is_Visible_On_Radar><Visible_On_Radar_When_Fogged>Yes</Visible_On_Radar_When_Fogged><No_Colorization_Color>11,22,33,255</No_Colorization_Color><Radar_Icon_Scale_Space>200</Radar_Icon_Scale_Space><Radar_Icon_Scale_Land>25</Radar_Icon_Scale_Land></Container>
 <Container Name="Point"><Variant_Of_Existing_Type>Fixed</Variant_Of_Existing_Type><Radar_Icon_Name></Radar_Icon_Name><Radar_Blip_Size>2.9</Radar_Blip_Size></Container>
 <Container Name="Scaled"><Variant_Of_Existing_Type>Fixed</Variant_Of_Existing_Type><Radar_Draw_To_Scale>Yes</Radar_Draw_To_Scale></Container>
 <Container Name="Bad"><Variant_Of_Existing_Type>Point</Variant_Of_Existing_Type><Radar_Blip_Size>NaN</Radar_Blip_Size></Container>
@@ -713,6 +720,10 @@ void test_point_and_scale() {
     blips = ui::minimap_blips(std::span(&unit, 1), looks, extents, {});
     expect(blips.size() == 1 && near(blips[0].half_size[0], 0.2) && near(blips[0].half_size[1], 0.2),
         "MM-17: model-free team scale is a world extent, not a multiplier of icon size");
+    ui::MinimapSettings land;
+    land.land = true;
+    blips = ui::minimap_blips(std::span(&unit, 1), looks, extents, land);
+    expect(blips.size() == 1 && near(blips[0].half_size[0], 0.025), "team icon uses inherited land radar scale");
     unit.team = false;
     unit.world_half_size = {3, 5};
     blips = ui::minimap_blips(std::span(&unit, 1), looks, extents, {});
@@ -1109,6 +1120,161 @@ void minimap_frame_types() {
         "a new frame must see new bindings and allow a missing table");
 }
 
+void test_land_minimap_surface() {
+    using namespace presentation::godot_backend;
+    using Fixed = sim::math::Fixed;
+    const auto fixed = [](std::int64_t n) { return Fixed::from_raw(n * Fixed::scale); };
+    sim::tactical::LandTerrainInput input;
+    input.width = 5;
+    input.height = 3;
+    input.spacing = fixed(100);
+    for (int y = 0; y < 3; ++y) input.heights.insert(input.heights.end(), 5, fixed(y * 10));
+    input.surfaces.resize(15);
+    input.passability.resize(15);
+    const auto built = sim::tactical::LandTerrain::build(std::move(input));
+    expect(static_cast<bool>(built), "land radar terrain fixture");
+    if (!built) return;
+    const auto& terrain = built.value();
+    const auto extents = land_minimap_extents(terrain);
+    expect(extents.playable_max_x == 400 && extents.playable_max_y == 200
+        && extents.min_y == -100 && extents.max_y == 300, "terrain sample bounds, square radar and vertical padding");
+    expect(ui::minimap_world(extents, {-0.5, 0.25}) == std::array<double, 2>{100, 150}
+        && ui::minimap_point(extents, 100, 150) == ui::MinimapPoint{-0.5, 0.25}, "land input and terrain share source XY");
+    const auto pixels = land_minimap_relief(terrain, extents, {4, 4});
+    expect(pixels.size() == 64 && pixels[3] == 0 && pixels[51] == 0
+        && pixels[19] == 255 && pixels[35] == 255 && pixels[16] > pixels[32],
+        "north is the high row, both bands beyond the terrain are transparent");
+    expect(land_minimap_relief(terrain, extents, {8, 8}).size() == 256
+        && land_minimap_relief(terrain, extents, {0, 0}).empty(), "resize and deferred layout");
+
+    presentation::FixedCamera camera;
+    camera.width = camera.height = 100;
+    camera.vertical_fov_degrees = 90;
+    camera.eye = {200, 80, -100};
+    camera.target = {200, 0, -100};
+    camera.up = {0, 0, -1};
+    const auto start = land_minimap_ground(camera, terrain);
+    // Top-left ray (200-t,100+t,80-t) hits z=y/10 at t=700/11.
+    expect(start && near((*start)[0][0], 200 - 700.0 / 11, 0.001)
+        && near((*start)[0][1], 100 + 700.0 / 11, 0.001), "guide intersects the pitched terrain");
+    camera.eye[0] = camera.target[0] = 220;
+    const auto moved = land_minimap_ground(camera, terrain);
+    camera.width = 150;
+    const auto wider = land_minimap_ground(camera, terrain);
+    expect(start && moved && wider && near((*moved)[0][0] - (*start)[0][0], 20, 0.001)
+        && (*wider)[0][0] < (*moved)[0][0], "guide follows camera pan and aspect independently of simulation ticks");
+
+    // LC-85: 5x3 cells extend to (500,300). Northern playable pixels
+    // sample row one, not row zero. Check the ramp and immediate retirement.
+    using Row = std::vector<std::uint8_t>;
+    using Rows = std::vector<std::shared_ptr<const Row>>;
+    Rows rows{std::make_shared<Row>(5, 0), std::make_shared<Row>(Row{255, 128, 0, 0, 0}), std::make_shared<Row>(5, 0)};
+    ui::MinimapFogCells cells{0, 300, 100, 5, 3, {}, std::make_shared<Rows>(rows)};
+    const data::ui::Rgba8 tint{2, 4, 6, 160};
+    ui::MinimapFog fog;
+    fog.resize(4, 4);
+    expect(fog.advance_land(extents, cells, tint, true) && fog.texels()[3] == 0 && fog.texels()[19] == 0
+        && fog.texels()[23] == 80 && fog.texels()[35] == 160, "land fog orientation, regrowth alpha and padding");
+    cells.rows = std::make_shared<Rows>(rows);
+    expect(!fog.advance_land(extents, cells, tint, true), "unchanged published rows need no upload");
+    rows[1] = rows[0];
+    cells.rows = std::make_shared<Rows>(rows);
+    expect(fog.advance_land(extents, cells, tint, true) && fog.texels()[19] == 160, "old sight clears on the same update");
+    fog.resize(8, 8);
+    expect(fog.advance_land(extents, cells, tint, true) && fog.fogged() == 32, "resize rebuilds every row");
+    expect(fog.advance_land(extents, cells, tint, false) && !fog.fogged(), "reveal clears only the radar overlay");
+    expect(fog.advance_land(extents, cells, tint, true) && fog.fogged() == 32, "normal fog is restored");
+}
+
+void test_land_minimap_contacts() {
+    using presentation::godot_backend::land_minimap_contact;
+    units::LandCompany company;
+    company.team_type = "ModTeam";
+    auto& member = company.members.emplace_back();
+    member.type = "ModInfantry";
+    member.create_team = true;
+    const std::array<sim::EntityId, 2> roster{13, 17};
+    std::map<sim::EntityId, ui::MinimapUnit> units_by_id;
+    for (const auto id : roster) {
+        auto& row = units_by_id[id];
+        row.id = id;
+        row.type = member.type;
+        row.x = id == 13 ? 10 : 30;
+        row.y = 25;
+        row.owner_colour = {28, 99, 150, 255};
+        row.team_radar_visible = true;
+    }
+    const auto lookup = [&](sim::EntityId id) -> std::optional<ui::MinimapUnit> {
+        if (!units_by_id.contains(id)) return std::nullopt;
+        return units_by_id.at(id);
+    };
+    const auto contact = [&] { return land_minimap_contact(7, &company, roster, lookup); };
+    auto team = contact();
+    expect(team && team->team && team->id == 7 && team->type == "ModTeam" && team->x == 20
+        && team->owner_colour == data::ui::Rgba8{28, 99, 150, 255}, "one authored team at the visible mean in its lobby colour");
+    units_by_id[17].radar.locally_visible = false;
+    units_by_id[17].x = 900;
+    team = contact();
+    expect(team && team->x == 10, "a hidden member cannot shift a visible marker");
+    units_by_id[17].radar.locally_visible = true;
+    units_by_id[13].radar.locally_visible = false;
+    expect(!contact(), "no team marker through a hidden leader");
+    units_by_id.erase(13);
+    team = contact();
+    expect(team && team->id == 7 && team->x == 900, "next surviving member takes over the same root");
+    units_by_id[17].team_radar_visible = false;
+    expect(!contact(), "team style alone cannot confer radar permission");
+    units_by_id[17].team_radar_visible = true;
+    const std::array<sim::EntityId, 1> single{17};
+    const auto solo = [&] { return land_minimap_contact(7, &company, single, lookup); };
+    const auto single_team = solo();
+    expect(single_team && single_team->id == 7, "a single created team member still uses its root");
+    member.create_team = false;
+    const auto vehicle = solo();
+    expect(vehicle && vehicle->id == 17 && !vehicle->team && vehicle->type == member.type,
+        "an unteamed vehicle keeps the physical identity instead of the command wrapper");
+    units_by_id.clear();
+    expect(!contact() && !solo(), "a stale roster has no blip after removal");
+
+    ui::MinimapSettings settings;
+    settings.land = true;
+    const auto bounds = ui::minimap_extents(0, 100, 0, 100);
+    ui::MinimapTypeLooks structure;
+    structure.visible = true;
+    const auto looks = [&](std::string_view) -> const ui::MinimapTypeLooks& { return structure; };
+    ui::MinimapUnit post{23, "ModStructure", {22, 56, 88, 255}, true, false};
+    post.x = 80;
+    post.y = 90;
+    post.radar.locally_visible = false;
+    ui::MinimapMemory prior;
+    prior.id = post.id;
+    prior.type = post.type;
+    prior.owner_colour = {180, 90, 50, 255};
+    prior.x = 25;
+    prior.y = 75;
+    prior.hostile = prior.previously_revealed = prior.retained_model = true;
+    const auto draw = [&] {
+        return ui::minimap_blips(std::span(&post, 1), looks, bounds, settings, std::span(&prior, 1));
+    };
+    const auto remembered = draw();
+    expect(remembered.size() == 1 && remembered.front().remembered && remembered.front().colour == prior.owner_colour
+        && remembered.front().centre == ui::MinimapPoint{-0.5, 0.5}, "hidden replacements cannot update a remembered post");
+    prior.display_enemies = false;
+    expect(draw().empty(), "a hostile memory respects the observer's radar permission");
+    prior.display_enemies = true;
+    prior.retained_model = false;
+    expect(draw().empty(), "retiring a remembered model removes its contact");
+    structure.visible_when_fogged = true;
+    post.radar.display_enemies = false;
+    expect(draw().empty(), "a fog exception alone never grants enemy radar permission");
+    post.capture = ui::MinimapCaptureColour{true, post.owner_colour, prior.owner_colour, 0.5};
+    const auto captured = draw();
+    expect(captured.size() == 1 && captured.front().id == post.id
+        && captured.front().colour == ui::neutral_faction_colour(settings), "raw fog hides the live capture colour");
+    post.radar.stealthed = true;
+    expect(draw().empty(), "capture permission never reveals a stealthed enemy");
+}
+
 void minimap_ordered_membership() {
     using Entity = std::uint64_t;
     using presentation::godot_backend::MinimapOrderedKeys;
@@ -1200,6 +1366,8 @@ int main() {
     test_signed_distance_never_flips();
     test_wheel_turns_the_field_of_view();
     minimap_frame_types();
+    test_land_minimap_surface();
+    test_land_minimap_contacts();
     minimap_ordered_membership();
     minimap_squadron_preparation();
     const std::array<ui::MinimapSquadronMember, 3> members{{{0, 0, 35, true},

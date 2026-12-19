@@ -321,7 +321,7 @@ void CampaignSetupScreen::rebuild_model_rows() {
 
 void CampaignSetupScreen::open() {
     if (!model_) return;
-    // WGP-40/66: nothing selected, normal difficulty, the last faction.
+    // WGP-40/66: nothing selected, normal difficulty; the first faction (DEV-52).
     model_->reset();
     pending_.reset();
     preview_set_.clear();

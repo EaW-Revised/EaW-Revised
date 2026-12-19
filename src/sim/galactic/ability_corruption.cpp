@@ -531,8 +531,34 @@ core::Result<void> GalacticSession::Impl::depart_planet_forces(PlanetId planet, 
     const auto& landed = control->planets[index].landed;
     const bool reserved = std::any_of(landed.begin(), landed.end(), [&](const auto& force) { return force.owner == previous; });
     const auto before = next_id;
-    if (auto left = retreat_planet_forces(planet, index, previous, events); !left) return left;
+    const auto owner = registry.get<session_detail::PlanetData>(planets.at(planet)).owner; // the change is already made
+    if (auto left = remove_planet_forces(planet, index, previous, owner, events); !left) return left;
     if (reserved && next_id == before) ++next_id;
+    return core::Result<void>::success();
+}
+core::Result<void> GalacticSession::Impl::remove_planet_forces(PlanetId planet, std::size_t index, PlayerId previous,
+    PlayerId new_owner, std::vector<GalacticEvent>& events) {
+    // Retail asks whether the previous owner is the local player. A galaxy session has no local machine, so this is a
+    // human seat, which every peer agrees on. A session without the hero facts and the return owner (a bare galaxy, never a
+    // campaign) has nobody to schedule a destroyed hero's return, so it only sends the old owner's forces away.
+    if (!setup.ability_host || !ability_consumption_handler || std::any_of(seats.begin(), seats.end(),
+            [&](const Seat& row) { return row.kind == SeatKind::human && row.player == previous; }))
+        return retreat_planet_forces(planet, index, previous, events);
+    const auto& landed = control->planets[index].landed;
+    bool forces = std::any_of(landed.begin(), landed.end(), [&](const auto& force) { return force.owner != new_owner; });
+    for (const auto& fleet : sorted_fleets())
+        forces = forces || (fleet.orbit == planet && !fleet.motion.transit && fleet.owner != new_owner);
+    if (!forces) return core::Result<void>::success();
+    std::vector<HeroDefeat> losses;
+    // Landed transports first, then the fleets: the order the heroes are queued in (debug build).
+    bool planned = true;
+    for (auto at = landed.rbegin(); planned && at != landed.rend(); ++at)
+        if (at->owner != new_owner) planned = plan_container_loss(at->id, at->type, at->owner, losses, {});
+    planned = planned && plan_orbit_loss(planet, {}, losses, new_owner);
+    if (!planned) return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,
+        "a planet change could not plan the removal of its forces"));
+    for (const auto& loss : losses)
+        if (auto lost = ability_consumption_handler(loss); !lost) return lost;
     return core::Result<void>::success();
 }
 core::Result<void> GalacticSession::Impl::corruption_revolt(PlanetId planet, const std::uint64_t tick, std::vector<GalacticEvent>& events) {
@@ -566,17 +592,15 @@ core::Result<void> GalacticSession::Impl::corruption_revolt(PlanetId planet, con
 }
 core::Result<void> GalacticSession::Impl::story_planet_faction(PlanetId planet, PlayerId new_owner, std::uint64_t tick,
     std::vector<GalacticEvent>& events, const bool departures) {
-    // WST-42: clear the special structures and the starbase, send the previous owner's forces away, remove the
-    // political-control modifiers, then give the planet to the named faction's player at full control. Whether the
-    // previous owner's forces are destroyed instead of sent away when that owner is not the local player is a
-    // documented gap (WST-U19): the sent-away path is the least visible one and is the same for every owner.
+    // WST-42: clear the special structures and the starbase, remove the previous owner's forces (remove_planet_forces),
+    // remove the political-control modifiers, then give the planet to the named faction's player at full control.
     const auto row = find(control->planets, planet, [](const auto& r) { return r.planet; });
     if (!row || !planets.contains(planet)) return core::Result<void>::success();
     const auto index = static_cast<std::size_t>(row - control->planets.data());
     const auto previous = registry.get<session_detail::PlanetData>(planets.at(planet)).owner;
     clear_planet_site(index);
     if (departures && previous != new_owner)
-        if (auto retreated = retreat_planet_forces(planet, index, previous, events); !retreated) return retreated;
+        if (auto removed = remove_planet_forces(planet, index, previous, new_owner, events); !removed) return removed;
     control->planets[index].transition_modifiers.clear();
     dirty[static_cast<std::size_t>(StateSection::control)] = true;
     const auto one = Fixed::from_integer(1);

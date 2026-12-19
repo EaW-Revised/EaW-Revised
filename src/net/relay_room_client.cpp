@@ -9,7 +9,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
-#include <stop_token>
+#include "eawr/core/stop_thread.hpp"
 #include <thread>
 
 // Room member client of slice N3 (docs/net-online-npeer.md section 2/3): a NetworkGnsRoom is one TLS connection to
@@ -21,7 +21,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr std::size_t room_signal_limit = 65536;
 // Hostnames in a room credential's TURN list become numeric addresses on the worker thread, as for Paired.
-Bytes numeric_room_turn(Bytes bytes, GnsTurnProvider provider, const TurnLog& log, TurnOrder& order, std::stop_token stop) {
+Bytes numeric_room_turn(Bytes bytes, GnsTurnProvider provider, const TurnLog& log, TurnOrder& order, core::stop_token stop) {
     if (bytes.size() < 2 || bytes[0] != 2) return bytes;
     const auto kind = static_cast<Kind>(bytes[1]);
     if (kind != Kind::room_opened && kind != Kind::room_attached && kind != Kind::renewed) return bytes;
@@ -99,7 +99,7 @@ struct NetworkGnsRoom::Impl {
     bool renew_wanted{};
     unsigned renew_attempts{};
     Clock::time_point renew_retry{};
-    std::jthread worker;
+    core::jthread worker;
     Impl(NetworkIntroductionOptions o, Bytes bytes, std::string identity)
         : options(std::move(o)), request(std::move(bytes)), request_kind(static_cast<Kind>(request[1])), expected_identity(std::move(identity)) {
         Reader reader{std::span(request).subspan(2)};
@@ -113,7 +113,7 @@ struct NetworkGnsRoom::Impl {
         condition.notify_all();
         if (worker.joinable()) worker.join();
     }
-    void start() { worker = std::jthread([this](std::stop_token stop) { run(stop); }); }
+    void start() { worker = core::jthread([this](core::stop_token stop) { run(stop); }); }
     core::Result<void> wait() {
         std::unique_lock lock(mutex);
         if (!condition.wait_for(lock, options.timeout, [&] { return admitted || failure; })) failure = error(1528, "Relay room request timed out");
@@ -244,7 +244,7 @@ struct NetworkGnsRoom::Impl {
         } else malformed();
         condition.notify_all();
     }
-    void run(std::stop_token stop) {
+    void run(core::stop_token stop) {
         while (!stop.stop_requested()) {
             run_connection(stop);
             // A repair request wakes this same TLS owner, even after an outage.
@@ -261,7 +261,7 @@ struct NetworkGnsRoom::Impl {
             renew_wanted = false; renew_attempts = 0;
         }
     }
-    void run_connection(std::stop_token stop) {
+    void run_connection(core::stop_token stop) {
         const auto deadline = Clock::now() + options.timeout;
         auto ctx = client_context(options.ca_file, options.certificate_sha256);
         if (!ctx) { fail(ctx.error()); return; }

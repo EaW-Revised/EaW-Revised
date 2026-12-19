@@ -200,6 +200,15 @@ void planet_heroes() {
         "an allied carried named hero sets the ally flag and its owner");
     // The hover tooltip lists the hero itself (WGSI-8/9, legacy #7177).
     expect(mine[0].heroes == std::vector<gc::ObservedPlanetHero>{{1, 200, true, true}}, "the tooltip lists the allied carried hero, marked as one that skips space combat (GHUD-S102)");
+    // A ship's contents come from the actor rows when the movement owner has no row for it, and its row overrides them.
+    auto inside = std::make_shared<std::vector<gc::CensusObject>>();
+    gc::CensusObject carried; carried.id = 50; carried.container = 11; carried.original_type = 200; carried.current_type = 200;
+    carried.combat_role = gc::ActorCombatRole::ordinary; inside->push_back(carried);
+    const std::vector<gc::Fleet> carrier{{1, 1, 10, {{11, 100}}}, {2, 2, 10, {{21, 100}}}};
+    const auto from_records = heroes(k, carrier, {}, {}, inside);
+    expect(from_records.size() == 1 && from_records[0].ally && from_records[0].heroes.size() == 1 && from_records[0].heroes[0].type == 200,
+        "a hero inside a ship is found through the actor rows");
+    expect(heroes(k, carrier, {{11, {}}}, {}, inside).empty(), "the movement owner's empty row means the ship carries nothing");
     // A stealth hero of a foreign fleet is hidden without major-stealth knowledge, and sets nothing.
     const std::vector<gc::Fleet> foreign{{1, 1, 10, {{11, 100}}}, {2, 2, 10, {{21, 100}, {22, 200}}}};
     expect(heroes(k, foreign).empty(), "a stealth foreign hero without major-stealth knowledge sets nothing");

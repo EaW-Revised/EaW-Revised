@@ -112,6 +112,9 @@ public:
     [[nodiscard]] std::shared_ptr<const sim::tactical::LandTerrain> land_terrain() const {
         return land_content_ ? land_content_->land_terrain : nullptr;
     }
+    // No intent leaves the ordinary path in charge. An empty unit list consumes a refused host click.
+    [[nodiscard]] std::optional<ui::TacticalIntent> land_garrison_click(const ui::BattleUnit& hit, ui::RightRelease gesture,
+        ui::OrderMode mode, ui::Modifiers modifiers, std::span<const sim::EntityId> selected);
     [[nodiscard]] bool finished_successfully() const noexcept {
         return finished_ && finish_status_ == "stopped" && simulation_error_.empty() && headless_equal_.value_or(true);
     }
@@ -171,6 +174,7 @@ public:
         [[nodiscard]] std::uint64_t refused() const noexcept { return refused_; }
 
     private:
+        [[nodiscard]] std::optional<ui::UnitAbilityState> land_state(sim::EntityId unit, std::uint32_t ability) const;
         LiveSessionView& view_;
         std::uint64_t issued_{};
         std::uint64_t refused_{};
@@ -275,6 +279,7 @@ public:
     }
     [[nodiscard]] const std::vector<std::uint32_t>& session_records() const noexcept { return session_records_; }
     [[nodiscard]] const std::vector<std::uint32_t>& land_session_records() const noexcept { return land_session_records_; }
+    [[nodiscard]] const auto& land_point_records() const noexcept { return land_point_records_; }
     // TSW-15: the battle's super weapon setup (the target props), null when it has no super weapon object.
     [[nodiscard]] const sim::tactical::TswSetup* tsw_setup() const noexcept { return setup_ && setup_->tsw ? &*setup_->tsw : nullptr; }
     // Presentation preload seeds: initial/contained force, both reserve bars,
@@ -335,8 +340,7 @@ public:
     [[nodiscard]] std::optional<std::array<std::uint8_t, 3>> owner_ui_colour(sim::tactical::PlayerId player) const;
     [[nodiscard]] ui::TacticalColourInput tactical_colour_input(sim::tactical::PlayerId player) const;
     // OS-01 to OS-05 (docs/behaviour/occlusion-silhouettes.md): the silhouette a live unit of `type` owned by `owner` shows
-    // behind other geometry, or nothing. The colour is the lobby colour in a LAN or online match, else the owner
-    // faction's resolver colour (the same helpers as the unit icon tint).
+    // behind other geometry, or nothing. OS-R3 also uses the chosen player colour in a played land skirmish.
     [[nodiscard]] std::optional<ui::OcclusionSilhouetteStyle> occlusion_silhouette_style(
         sim::tactical::TypeId type, sim::tactical::PlayerId owner) const;
     // Legacy #9305: the colour of the drag-select box (retail: the local faction's resolved colour, or Neutral_UI_Color
@@ -636,6 +640,10 @@ public:
     [[nodiscard]] const std::vector<sim::EntityId>& alive_units() const noexcept { return snapshot_index_.alive(); }
     [[nodiscard]] const std::vector<sim::EntityId>& sensor_visible_units() const noexcept { return snapshot_index_.visible(); }
     [[nodiscard]] bool reveal_all() const noexcept { return options_.reveal; }
+    // #10794: the multiplayer console reveal. It only changes what is drawn; picking, orders and the simulation keep the
+    // local player's real sight.
+    void set_local_reveal(bool shown) noexcept { options_.reveal = local_reveal_ = shown; }
+    [[nodiscard]] bool local_reveal() const noexcept { return local_reveal_; }
     [[nodiscard]] std::span<const sim::EntityId> unfogged_map_props() const noexcept { return unfogged_map_props_; }
     // One presentation frame: poses the population's live ships and says whether to capture.
     // After a simulation failure it keeps the last poses and carries the error instead. A unit
@@ -716,6 +724,16 @@ public:
     [[nodiscard]] double session_tail_ms() const noexcept { return session_tail_ms_; }
     [[nodiscard]] std::optional<BattleScene::LivePose> land_birth_pose(sim::EntityId entity,
         const sim::tactical::TacticalSnapshot& birth) const;
+    struct InfantryAim {
+        std::optional<float> yaw;
+        std::optional<std::uint32_t> bone;
+        sim::EntityId target{};
+        bool fired{};
+    };
+    [[nodiscard]] const InfantryAim* infantry_aim(sim::EntityId entity, std::uint64_t tick) const noexcept {
+        const auto row = land_playback_.find(entity);
+        return row != land_playback_.end() && row->second.tick == tick && row->second.aim.yaw ? &row->second.aim : nullptr;
+    }
     struct LandAnimationSample { std::size_t type; float rate; std::uint64_t position; };
     [[nodiscard]] std::optional<LandAnimationSample> land_animation_sample(sim::EntityId entity) const noexcept {
         const auto found = land_playback_.find(entity);
@@ -815,6 +833,14 @@ public:
     // order, so they reach the simulation at a tick boundary and enter the replay.
     [[nodiscard]] const sim::tactical::EconomyRules& economy() const noexcept { return economy_; }
     [[nodiscard]] const sim::tactical::EconomyView* local_economy() const;
+    [[nodiscard]] ui::PoolPopulation pool_population(const sim::tactical::EconomyView& ledger) const {
+        if (!standalone_land_session_ || !battle_frame_.latest || !land_content_)
+            return {ledger.population, ledger.population};
+        const auto& rules = land_content_->land.reinforcement;
+        const auto reserved = standalone_land_session_->land_reserved_population_at(
+            battle_frame_.latest->completed_tick(), player_, land_content_->land);
+        return ui::land_pool_population(ledger, reserved, rules.cap(player_), rules.allow_fraction);
+    }
     [[nodiscard]] bool command_pending(const ui::TacticalIntent& intent) const { return scheduler_ && scheduler_->consumed(intent); }
     [[nodiscard]] std::uint64_t pending_revision() const { return scheduler_ ? scheduler_->reservation_revision() : 0; }
     [[nodiscard]] const sim::tactical::GarrisonTimerView* local_garrison_timer() const noexcept;
@@ -907,6 +933,9 @@ public:
     [[nodiscard]] const sim::tactical::MotionTable* motion() const noexcept { return content_ ? &content_->motion : nullptr; }
     [[nodiscard]] const sim::tactical::DurabilityTable* durability() const noexcept {
         return content_ ? &content_->durability : nullptr;
+    }
+    [[nodiscard]] const sim::tactical::DurabilityTable* world_durability() const noexcept {
+        return land_content_ ? &land_content_->durability : durability();
     }
     [[nodiscard]] bool show_energy_bars() const noexcept { return show_energy_bars_; }
     // #424: the squadron (team container) of each craft of the registered squadrons (the start's
@@ -1058,8 +1087,6 @@ private:
     void prepare_beacon_models(const data::Catalog*);
     void bind_land_roster(const platform::LiveSession&);
     void advance_land_playback(BattleScene&, const platform::LiveLandMotion&);
-    // UA-04 on land: remembers the tick of each member's latest shot (weapon_fired events of `tick`).
-    void note_land_shots(std::uint64_t tick);
     std::optional<sim::tactical::TacticalContent> land_content_;
     Options options_;
     std::shared_ptr<skirmish::LandContentInputs> staged_land_bindings_;
@@ -1106,8 +1133,14 @@ private:
     std::unique_ptr<ui::CommandSink> input_sink_;
     std::string recovery_input_feedback_;
     std::shared_ptr<platform::TacticalFeed> session_;
+    // Owned by session_'s standalone feed for the lifetime of this view.
+    const platform::LiveSession* standalone_land_session_{};
     std::vector<BattleScene::PlacedUnit> placed_ships_;
     struct LandPlayback {
+        sim::tactical::TypeId member_type{};
+        [[nodiscard]] bool deployment_clip() const noexcept {
+            return type == animation::clip_types::deploy || type == animation::clip_types::undeploy;
+        }
         animation::LandClip active{animation::LandClip::idle};
         animation::LandTurnPhase phase{animation::LandTurnPhase::main};
         std::size_t type{}, outgoing_type{};
@@ -1115,7 +1148,8 @@ private:
         float facing{}, roll{}, rate{1}, outgoing_rate{1};
         bool initialized{}, blending{}, turning{}, loop{true}, outgoing_loop{true};
         units::LandLocomotionData data;
-        bool team{}, bike{};
+        bool team{}, bike{}, infantry{};
+        InfantryAim aim;
         std::uint64_t shot_seen{~std::uint64_t{}}; // the last shot tick this member's clip choice has reacted to
     };
     std::map<sim::EntityId, LandPlayback> land_playback_;
@@ -1336,11 +1370,14 @@ private:
     std::map<std::string, std::array<std::uint8_t, 3>> type_no_colorization_;
     bool colorization_enabled_{true};
     std::set<sim::tactical::PlayerId> neutral_model_owners_; // WGT-120: cached from authored faction neutrality
-    // OS-01: unit types that show an occlusion silhouette; and per composed ship the packed colour last sent to the renderer
-    // (absent: none), so the per-frame pass only touches the renderer when a colour changes.
+    // OS-01: enabled types and the last overlay sent for each composed slot. Land slots can be rebound.
     std::set<sim::tactical::TypeId> silhouette_types_;
     ui::MinimapSettings silhouette_settings_; // the game constant and the faction colours the silhouettes read (land loads its own)
-    std::map<std::size_t, std::uint32_t> silhouette_sent_;
+    struct SentSilhouette {
+        sim::EntityId entity;
+        ui::OcclusionSilhouetteStyle style;
+    };
+    std::map<std::size_t, SentSilhouette> silhouette_sent_;
     std::vector<std::pair<sim::tactical::PlayerId, std::optional<ui::OcclusionSilhouetteStyle>>> silhouette_frame_styles_;
     std::map<sim::tactical::TypeId, std::vector<animation::BonePose>> neutral_fog_poses_;
     std::map<sim::tactical::TypeId, std::pair<bool, bool>> fog_memory_types_;
@@ -1367,6 +1404,7 @@ private:
     std::size_t visible_units_{};
     std::size_t hidden_units_{};
     bool cheats_used_{};
+    bool local_reveal_{}; // #10794
     // DC-6 #9035: the console's sequence source on scheduler_ (local player only) and the spawnable types, built once.
     struct ConsoleSequences final : presentation::console::SequenceSource {
         ui::CommandScheduler* scheduler{};
@@ -1555,9 +1593,11 @@ private:
     // #6992: a land session's structure types a pad can complete into (under construction, finished). Such an entity appears
     // after tick zero without a planned slot; grow_launch_slot gives it one, unbudgeted, so it is drawn and pickable at once.
     std::set<sim::tactical::TypeId> land_structure_types_;
-    // #7192: a placed capture point with a model (a static row, not a unit type) -> the object type its slot composes, so a
-    // capture changes the drawn owner colour; filled at load from the start inputs' static rows.
+    // A placed capture point composes by object name so its live colour follows the new owner.
     std::map<sim::tactical::TypeId, std::string> land_capture_models_;
+    std::map<sim::EntityId, sim::tactical::TypeId> land_reinforcement_stations_;
+    // Display-only reinforcement slots by ship index. Keep the marker until its replacement passes scene admission.
+    std::map<std::size_t, std::uint32_t> land_point_records_;
     std::map<sim::tactical::TypeId, std::string> land_object_names_; // every static row's name, for the report and the undrawn log
     // #7251: the type of every member of every land company the tables hold (the selected ones and those a structure's menu sells).
     std::set<sim::tactical::TypeId> land_member_types_;

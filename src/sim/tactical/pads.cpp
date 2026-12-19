@@ -1,6 +1,7 @@
-#include "eawr/sim/tactical/pads.hpp"
+#include "pads_internal.hpp"
 
 #include <algorithm>
+#include <limits>
 
 namespace eawr::sim::tactical {
 namespace {
@@ -36,6 +37,28 @@ bool influences(const PadRules& rules, const TypeId type) {
 }
 
 const CaptureProfile* PadRules::point(const TypeId type) const noexcept { return find_type(capture, type); }
+
+bool capture_time_improves(const CaptureProfile& point, const FactionId faction, const math::Fixed delta,
+    const math::Fixed current) {
+    if (!point.captures || point.radius.raw() <= 0 || point.transition_seconds.raw() <= 0
+        || point.transition_seconds.raw() > std::numeric_limits<std::int64_t>::max() / 30
+        || delta.raw() >= 0 || delta.raw() <= -math::Fixed::scale
+        || !std::binary_search(point.affiliation.begin(), point.affiliation.end(), faction)) return false;
+    const auto next = math::add(current, delta);
+    if (!next || current.raw() > 0) return false;
+    const auto scaled = [&](const math::Fixed value) {
+        return math::multiply(point.transition_seconds,
+            math::Fixed::from_raw(math::Fixed::scale + std::max(value, player_modifier_floor).raw()));
+    };
+    const auto before = scaled(current);
+    const auto after = scaled(next.value());
+    if (!before || !after) return false;
+    const auto services = [](const math::Fixed seconds) {
+        return 1 + (math::Fixed::scale - 1) / step_of(seconds).raw();
+    };
+    return services(after.value()) < services(before.value());
+}
+
 const ConstructionProfile* PadRules::child(const TypeId type) const noexcept { return find_type(construction, type); }
 const CaptureInfluence* PadRules::candidate(const TypeId type) const noexcept { return find_type(influence, type); }
 const PadRules::RespawnProfile* PadRules::replacement(const TypeId type) const noexcept { return find_type(respawn, type); }
@@ -84,6 +107,12 @@ PlayerId service_capture(const CaptureProfile& profile, PadState& state, const P
         }
     }
     if (!present && profile.ownership_sticks) wanted = owner;
+    return detail::advance_capture(profile, state, owner, wanted, adjustments);
+}
+
+PlayerId detail::advance_capture(const CaptureProfile& profile, PadState& state,
+    const PlayerId owner, const PlayerId wanted,
+    const std::span<const std::pair<PlayerId, math::Fixed>> adjustments) {
     if (wanted == owner) {
         state.progress = math::Fixed::from_raw(std::max<std::int64_t>(0,
             state.progress.raw() - step_of(profile.transition_seconds).raw()));

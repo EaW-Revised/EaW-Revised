@@ -2660,6 +2660,23 @@ void ability_type_locks() {
         "a returned lock replaces its row or joins the sorted list");
 }
 
+// WST-43: a galactic plot's DISABLE_RETREAT lists the faction's player until it runs again with 0; a missing parameter or an
+// unknown faction changes nothing.
+void retreat_blocks() {
+    const auto retreat = [](std::string name, const char* level, const char* faction, const char* flag) {
+        auto row = make(std::move(name), "STORY_TECH_LEVEL", {level});
+        row.reward_type = "DISABLE_RETREAT"; row.reward_params[0] = {faction}; row.reward_params[1] = {flag};
+        return row;
+    };
+    st::Config config; config.factions = {{"REBEL", 1}, {"EMPIRE", 2}};
+    auto e = engine({sub("S.xml", 1, {retreat("A", "1", "Empire", "1"), retreat("B", "1", "rebel", "1"),
+        retreat("C", "1", "Nobody", "1"), retreat("D", "2", "Rebel", "0")})}, config);
+    take(e.notify(1, tech(1)));
+    expect(e.state().retreat_blocked == std::vector<st::Player>{1, 2}, "both factions are listed, ascending");
+    take(e.notify(1, tech(2)));
+    expect(e.state().retreat_blocked == std::vector<st::Player>{2}, "0 takes a faction off again");
+}
+
 // WST-35: a starting space battle asks for the plots of the events whose planet list is empty or holds the planet.
 void space_tactical_plots() {
     const auto event = [](std::string name, std::string plot, std::vector<std::string> planets) {
@@ -2776,7 +2793,7 @@ int case_galactic_story_engine_tests(int argc, char** argv) {
         loader(argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("story-engine"));
         campaign_story_routes(argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("story-engine"));
         check_destroyed_events(); battle_events(); battle_perpetual_and_classes(); conquest_events(); loss_events(); counters_save_and_digest(); counter_restart_after_lua_edit(); travel_events(); move_events(); hero_moves_per_arrival(); hero_defeat_events(); tactical_destroy_events(); construct_events();
-        session(); counters_in_the_game_checkpoint(); speech_queue(); speech_in_the_session(); text_and_corruption_events(); victory_and_forced_triggers(); landing_takeover(); land_mission_owner_side(); holocron_goals(); forced_clicks(); click_gates(); story_pause_toggle(); story_hud_requests(); story_tutorial_cursor_requests(); story_lock_release(); story_objectives(); story_goal_rewards(); story_summary_close_completes_goal(); planet_selection(); ability_type_locks(); space_tactical_plots(); click_every_control(); session_rewards(); published_story_fault(); hero_respawn_after_auto_resolve();
+        session(); counters_in_the_game_checkpoint(); speech_queue(); speech_in_the_session(); text_and_corruption_events(); victory_and_forced_triggers(); landing_takeover(); land_mission_owner_side(); holocron_goals(); forced_clicks(); click_gates(); story_pause_toggle(); story_hud_requests(); story_tutorial_cursor_requests(); story_lock_release(); story_objectives(); story_goal_rewards(); story_summary_close_completes_goal(); planet_selection(); ability_type_locks(); space_tactical_plots(); retreat_blocks(); click_every_control(); session_rewards(); published_story_fault(); hero_respawn_after_auto_resolve();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

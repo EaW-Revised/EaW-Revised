@@ -11,6 +11,13 @@
 namespace eawr::sim::tactical {
 namespace {
 
+// WLAB-20: the command switches a behaviour, with no player-supplied target.
+// The squad transition clears targets once and the leader selects the patrol point.
+class HuntEffect final : public LandAbilityEffect {
+public:
+    [[nodiscard]] AbilityTargetRule target_rule() const override { return {false, false}; }
+};
+
 // WLAB-12 (PR A): SPREAD_OUT. The slot flags of the container and of every member that holds the ability are G1's delegation
 // (WLAB-03); the formation rebuild has no runtime object in the land session yet (docs/behaviour/walks/land-pathing.md,
 // WLPA-27: runtime row reassignment is missing), so the switch changes the slot alone and the spacing factor is an input.
@@ -93,6 +100,7 @@ public:
 std::shared_ptr<const LandAbilityEffects> make_land_ability_effects() {
     auto effects = std::make_shared<LandAbilityEffects>();
     effects->rows = {
+        {AbilityKind::hunt, std::make_shared<HuntEffect>()},
         {AbilityKind::deploy, std::make_shared<DeployEffect>()},
         {AbilityKind::spread_out, std::make_shared<SpreadOutEffect>()},
         {AbilityKind::jet_pack, std::make_shared<JetPackEffect>()},

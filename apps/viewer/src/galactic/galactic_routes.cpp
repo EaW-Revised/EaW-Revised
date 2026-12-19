@@ -81,7 +81,8 @@ bool RouteGeometry::initialize(const RID& scenario, const vfs::Vfs& filesystem,
 
 void RouteGeometry::update(const std::vector<Quad>& quads) {
     auto* rendering = RenderingServer::get_singleton();
-    if (!rendering || !mesh_.is_valid()) return;
+    if (!rendering || !mesh_.is_valid() || quads == uploaded_) return;
+    uploaded_ = quads;
     rendering->mesh_clear(mesh_);
     if (quads.empty()) return;
     PackedVector3Array positions;
@@ -111,6 +112,7 @@ void RouteGeometry::release() {
         if (rid->is_valid()) rendering->free_rid(*rid);
         *rid = RID();
     }
+    uploaded_.clear();
 }
 }
 
@@ -294,12 +296,17 @@ galactic_view::RouteOwners GalacticMode::State::route_owners(const galactic_view
         first.faction, second.faction};
 }
 
-bool GalacticMode::State::route_discovered(const galactic_view::PlanetView& a, const galactic_view::PlanetView& b) const {
+bool GalacticMode::State::route_discovered(const galactic_view::PlanetView& a, const galactic_view::PlanetView& b,
+    const LocalObservationIndex* indexed) const {
     // WGUI-99: a trade line is visible exactly when both endpoints are
     // discovered for the local player; the synthetic stub has no observer.
     if (!displayed_snapshot || !displayed_snapshot->observer())
         return options.campaign == galactic_view::synthetic_campaign;
     const auto discovered = [&](const galactic_view::PlanetView& planet) {
+        if (indexed) {
+            const auto found = indexed->find(planet.id);
+            return found != indexed->end() && found->second->discovered;
+        }
         const auto row = std::find_if(displayed_snapshot->observations().begin(), displayed_snapshot->observations().end(),
             [&](const auto& item) { return item.player == galaxy->local.player && item.planet == planet.id; });
         return row != displayed_snapshot->observations().end() && row->discovered;
@@ -338,6 +345,8 @@ bool GalacticMode::State::update_routes() {
     const float zoom = flight.state() == galactic_view::CameraState::focused ? 1.0F :
         (flight.state() == galactic_view::CameraState::outward ? 1.0F - flight.alpha() :
          flight.state() == galactic_view::CameraState::overview ? 0.0F : flight.alpha());
+    // #10790: one pass over every player's observations, not one search per lane end.
+    const auto observed = local_observation_index();
     for (const auto& route : galaxy->routes) {
         auto found = route_lines.find(route.id);
         if (found == route_lines.end()) continue;
@@ -351,7 +360,7 @@ bool GalacticMode::State::update_routes() {
             [&](const auto& item) { return item.id == route.from; });
         const auto to = std::find_if(galaxy->planets.begin(), galaxy->planets.end(),
             [&](const auto& item) { return item.id == route.to; });
-        if (from == galaxy->planets.end() || to == galaxy->planets.end() || !route_discovered(*from, *to)) continue;
+        if (from == galaxy->planets.end() || to == galaxy->planets.end() || !route_discovered(*from, *to, &observed)) continue;
         const Vector3 a = point(galactic_view::route_lane_end(route.a)), b = point(galactic_view::route_lane_end(route.b));
         const Vector3 delta = b - a;
         if (delta.length_squared() == 0.0F) continue;

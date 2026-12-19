@@ -17,14 +17,19 @@ namespace eawr::presentation::godot_backend {
 struct LandFogGrid {
     std::shared_ptr<const platform::LiveFog> source;
     sim::fog::FogGridSet grids;
+    bool cleared{};
+    std::uint64_t switches{}; // added to the grid revision, which must rise when only `cleared` changes
 
     [[nodiscard]] bool update(const std::shared_ptr<const platform::LiveFog>& fog,
-                              sim::tactical::PlayerId player, std::uint64_t tick) {
+                              sim::tactical::PlayerId player, std::uint64_t tick, bool clear = false) {
         if (!fog || fog->player != player || fog->tick != tick) return false;
-        if (source == fog) return true;
+        // #10794: `clear` draws the whole grid lit (this screen's cheat reveal); the published rows stay untouched.
+        const bool same_look = std::exchange(cleared, clear) == clear;
+        if (!same_look) ++switches;
+        if (source == fog && same_look) return true;
         const auto& rules = fog->rules;
         // Immutable row handles are shared across idle ticks.
-        if (source && source->player == player && source->rules == rules && source->values == fog->values) {
+        if (same_look && source && source->player == player && source->rules == rules && source->values == fog->values) {
             source = fog;
             return true;
         }
@@ -34,14 +39,15 @@ struct LandFogGrid {
         auto bottom = rules.map_top.raw();
         for (auto row = fog->values.rbegin(); row != fog->values.rend(); ++row) {
             if (!*row || (*row)->size() != rules.cells_wide) return false;
-            pixels.insert(pixels.end(), (*row)->begin(), (*row)->end());
+            if (clear) pixels.insert(pixels.end(), rules.cells_wide, std::uint8_t{255});
+            else pixels.insert(pixels.end(), (*row)->begin(), (*row)->end());
             bottom -= rules.cell_size.raw(); // The installed rules validate both far edges.
         }
         const auto cell = rules.cell_size.raw();
         auto grid = sim::fog::FogGrid::create({
             .team_id = player, .width = rules.cells_wide, .height = rules.cells_tall,
             .origin_x_raw = rules.map_left.raw(), .origin_y_raw = bottom,
-            .cell_x_raw = cell, .cell_y_raw = cell, .revision = tick + 1}, pixels);
+            .cell_x_raw = cell, .cell_y_raw = cell, .revision = tick + 1 + switches}, pixels);
         if (!grid) return false;
         auto set = sim::fog::FogGridSet::create({std::move(grid).value()});
         if (!set) return false;

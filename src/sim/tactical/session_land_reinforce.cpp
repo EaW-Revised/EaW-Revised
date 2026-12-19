@@ -1,6 +1,7 @@
 #include "session_impl.hpp"
 #include "session_land_garrison.hpp"
 #include "session_land_direct.hpp"
+#include "pads_internal.hpp"
 #include "session_tick.hpp"
 #include "session_services.hpp"
 #include "tactical_internal.hpp"
@@ -363,9 +364,21 @@ core::Result<void> TacticalSession::Impl::execute_land_reinforcement(const Playe
     return finish(RejectReason::none);
 }
 
-// LC-52/53: the shared four-frame capture service over the land objects that carry a capture profile. The candidates are
-// every live land body; eligibility, radius, contest and ownership retention are the shared rules (pads.cpp). The serial
-// loop visits the capture points only, a handful per map, against the roster once per service frame.
+namespace {
+// LC-53: riders are appended in boarding order. The entry map is ordered by entrant id.
+std::optional<PlayerId> resident_capture_owner(const session_detail::LandSession& land, const UnitState& point) {
+    if (point.contained.empty()) return std::nullopt;
+    const auto* data = session_detail::land_garrison_data(land, point.type_id);
+    if (!data || !data->structure) return std::nullopt;
+    const auto* entry = land.garrison_hiding(point.contained.front().entity_id);
+    if (!entry || entry->host != point.entity_id) return std::nullopt;
+    const auto* entrant = session_detail::land_live_unit(entry->hidden, entry->entrant);
+    if (!entrant) return std::nullopt;
+    return entrant->state.owner;
+}
+}
+
+// LC-52/53: the four-frame service visits points in order and collects outside bodies only on demand.
 core::Result<void> session_detail::Tick::land_capture(std::vector<LiveUnit>& survivors, std::vector<Event>& events) {
     auto& pads = impl_->pad_stage.values;
     if ((tick + 1) % 4 != 0 || pads.empty()) return core::Result<void>::success();
@@ -384,10 +397,11 @@ core::Result<void> session_detail::Tick::land_capture(std::vector<LiveUnit>& sur
         if (point == nullptr || (point->durability && point->durability->hull.raw() <= 0)) continue;
         if (point->script_view && point->script_view->capture_disable_count != 0) continue; // SCP-01
         const auto* profile = impl_->economy.pads.point(point->state.type_id);
-        if (profile == nullptr) continue;
+        if (profile == nullptr || !profile->captures) continue;
         // LC-52: a single land battle opens capture after Land_Capture_Allowed_Countdown_Seconds, except a neutral point.
         if (!rules.multiplayer && tick < rules.capture_countdown_frames && point->state.owner != neutral) continue;
-        if (bodies.empty()) {
+        const auto resident = resident_capture_owner(*impl_->land, point->state);
+        if (!resident && bodies.empty()) {
             bodies.reserve(survivors.size());
             // LC-01: squad command wrappers are not physical bodies; their members carry influence.
             std::vector<EntityId> wrappers;
@@ -398,12 +412,17 @@ core::Result<void> session_detail::Tick::land_capture(std::vector<LiveUnit>& sur
                     bodies.push_back({SpaceBody{unit.state.entity_id, unit.state.owner, unit.state.position}, unit.state.type_id,
                         !unit.durability || unit.durability->hull.raw() > 0});
         }
-        near.clear();
-        for (const auto& candidate : bodies)
-            if (within_range(point->state.position, candidate.body.position, profile->radius, RangeMetric::spatial)) near.push_back(candidate);
+        if (!resident) {
+            near.clear();
+            for (const auto& candidate : bodies)
+                if (within_range(point->state.position, candidate.body.position, profile->radius, RangeMetric::spatial)) near.push_back(candidate);
+        }
         auto next = state;
-        const auto owner = service_capture(*profile, next, point->state.owner, neutral, impl_->setup.players, near,
-            impl_->economy.pads, id, point->state.position, impl_->command_ledger.capture_adjustments);
+        const auto& adjustments = impl_->command_ledger.capture_adjustments;
+        const auto owner = resident
+            ? detail::advance_capture(*profile, next, point->state.owner, *resident, adjustments)
+            : service_capture(*profile, next, point->state.owner, neutral, impl_->setup.players, near,
+                impl_->economy.pads, id, point->state.position, adjustments);
         if (next != state) { impl_->pad_stage.touch(id); state = next; }
         if (owner == point->state.owner) continue;
         const auto before = point->state;

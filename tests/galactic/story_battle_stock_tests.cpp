@@ -231,7 +231,7 @@ struct Overlay {
 
 // `tiny`: replace the mission's own plot with three events (hold ordinary victory, then win after three seconds, then
 // set the win flag on STORY_VICTORY) and no script, so the battle ends by itself.
-std::vector<eawr::vfs::MountSpec> overlay(const Overlay& folder, bool tiny) {
+std::vector<eawr::vfs::MountSpec> overlay(const Overlay& folder, bool tiny, const std::string& change_type = {}) {
     const auto base = base_mounts();
     const auto plain = std::make_shared<const eawr::vfs::Vfs>(must(eawr::vfs::Vfs::mount(base)));
     std::filesystem::create_directories(folder.directory / "xml");
@@ -249,6 +249,7 @@ std::vector<eawr::vfs::MountSpec> overlay(const Overlay& folder, bool tiny) {
             + event("Tiny_Begin", "STORY_ELAPSED", {"0"}, "ENABLE_VICTORY", {"0"})
             + event("Tiny_Win", "STORY_ELAPSED", {"3"}, "VICTORY", {"Underworld"})
             + event("Tiny_Flag", "STORY_VICTORY", {"Underworld"}, "SET_FLAG", {"Underworld_Mission_02_Win", "1"})
+            + (change_type.empty() ? std::string{} : event("Tiny_Change", "STORY_ELAPSED", {"1"}, "CHANGE_OWNER", {change_type, "Rebel"}))
             + "</Story>\n");
     }
     auto layered = base;
@@ -342,6 +343,58 @@ void story_battle(bool tiny) {
         expect(escaped_at && objectives_at && *objectives_at < *escaped_at + 150,
             "WST-122: Escape during the intro reaches the script's Story_Handle_Esc, which skips the intro to its objectives");
     }
+}
+
+// WST-40 CHANGE_OWNER in a story battle: the first run finds a type the Underworld fields, the second runs the tiny plot
+// with a reward that gives one object of that type to the Rebel.
+std::map<eawr::sim::EntityId, std::pair<tt::TypeId, tt::PlayerId>> battle_units(const std::string& change_type) {
+    const Overlay folder{std::filesystem::current_path() / ("story-change-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))};
+    const Installed installed(overlay(folder, true, change_type));
+    const auto plan = installed.plan();
+    const auto services = must(cp::prepare_live_campaign_services(*installed.files, installed.loaded.catalog, installed.data, installed.types, plan, "Normal_Default"));
+    auto root = must(cp::CampaignRoot::create(plan, services));
+    const auto space = must(cp::prepare_stock_space_entry(*installed.files, installed.loaded.catalog, installed.data, installed.types, *root.plan()));
+    must(cp::configure_live_campaign_conflicts(root, *installed.files, installed.loaded.catalog, installed.data, installed.types, space));
+    auto* game = root.game();
+    const auto underworld = installed.player_of(plan, "Underworld");
+    gc::TypeId team{};
+    for (const auto& binding : plan.type_bindings()) if (binding.original_type == "Tyber_Zann_Team_No_Peacebringer") team = binding.id;
+    eawr::sim::EntityId tyber{};
+    for (const auto& object : game->galaxy().snapshot()->actor_records())
+        if (!object.dead && object.owner == underworld && object.original_type == team) tyber = object.id;
+    if (!tyber) throw std::runtime_error("Tyber's company is not at Yavin");
+    gc::SeatId human{};
+    for (const auto& seat : installed.options.seats) if (seat.kind == gc::SeatKind::human) human = seat.seat_id;
+    must(game->submit({{game->completed_tick(), human, 1}, gc::LaunchFromSurface{{tyber}, 0, 0}}));
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    std::map<eawr::sim::EntityId, std::pair<tt::TypeId, tt::PlayerId>> units;
+    for (int i = 0; i < 6000; ++i) {
+        must(game->step(executor));
+        if (const auto* battle = game->battle(); battle && battle->completed_tick() >= 75) {
+            for (const auto& unit : battle->units()) units[unit.entity_id] = {unit.type_id, unit.owner};
+            break;
+        }
+    }
+    return units;
+}
+
+void story_change_owner() {
+    const Installed installed(base_mounts());
+    const auto plan = installed.plan();
+    const auto underworld = installed.player_of(plan, "Underworld");
+    const auto rebel = installed.player_of(plan, "Rebel");
+    const auto before = battle_units({});
+    const auto names = tactical_type_names(installed);
+    tt::TypeId type{};
+    for (const auto& [id, row] : before) if (row.second == underworld && names.contains(row.first)) { type = row.first; break; }
+    if (!type) throw std::runtime_error("the story battle fields no named Underworld type");
+    const auto name = names.at(type);
+    std::cout << "battle change owner: " << name << '\n';
+    const auto after = battle_units(name);
+    std::size_t changed{};
+    for (const auto& [id, row] : after)
+        if (row.first == type && row.second == rebel && before.contains(id) && before.at(id).second == underworld) ++changed;
+    expect(changed >= 1, "WST-40: the battle plot's CHANGE_OWNER gives a unit of the named type to the Rebel");
 }
 
 // The space missions' plots but Carida's, replaced by ones that win after three seconds (and set the mission's win flag, as the stock
@@ -525,7 +578,7 @@ struct Walk {
     std::vector<std::string> battle_log;
     // The fleet first holds where it starts and fights the ships that come at it there, as the player's fleet left there does in
     // the original (Kessel, MIS-C8): it moves on once a minute has passed without an enemy ship within 3000 of its start, or
-    // after two minutes when none has come.
+    // after two minutes when none has come. A unit fights an enemy only while it is within 1200 of the unit's own start (MIS-C12).
     bool hold_start{};
     std::uint64_t hold_limit{}; // the longest hold in ticks, however many ships keep coming; 0: no limit
     bool hold_over{};
@@ -818,12 +871,11 @@ struct Walk {
         }
         if (!goal) {
             // An escort that leads searches from its toughest ship; what is left to find when its search runs out is near what
-            // the search avoided, so it searches again without avoiding it. A point it gets no nearer to for 900 ticks (something
-            // in the way) is as near as it gets.
+            // the search avoided, so it searches again without avoiding it. A point the searcher gets no nearer to for 900 ticks
+            // (something in the way) is as near as it gets (MIS-C9, MIS-C11).
             const auto& searcher = escort_leads ? bulwark->position : from;
             if (sweep.empty()) sweep = sweep_points(*battle, searcher);
             const auto stuck = [&](const eawr::sim::math::Vec3& point) {
-                if (!escort_leads) return false;
                 const double apart = distance(point, searcher);
                 const auto id = (static_cast<std::uint64_t>(point.x.raw()) << 1) ^ static_cast<std::uint64_t>(point.y.raw());
                 if (sweep_progress.target != id || now > sweep_looked + 60) sweep_progress = {id, apart, now};
@@ -970,13 +1022,17 @@ struct Walk {
                 hold_over = true;
                 battle_log.push_back("tick " + std::to_string(now) + ": the fleet leaves its start");
             } else {
-                // The fleet fires together, at the ship nearest its start, kept until it dies or leaves.
+                // The fleet fires together, at the ship nearest its start, kept until it dies or goes 1200 or more from the start.
                 const tt::UnitState* aim{};
-                for (const auto* enemy : coming) if (enemy->entity_id == hold_target) aim = enemy;
+                for (const auto* enemy : coming) if (enemy->entity_id == hold_target && distance(enemy->position, post) < 1200.0) aim = enemy;
                 if (!aim) for (const auto* enemy : coming) if (!aim || distance(enemy->position, post) < distance(aim->position, post)) aim = enemy;
                 hold_target = aim ? aim->entity_id : eawr::sim::EntityId{};
                 for (const auto* unit : ours) {
                     if (aim && use_area_ability(*unit, *aim)) continue;
+                    if (aim && distance(aim->position, home.at(unit->entity_id)) >= 1200.0) {
+                        give(*conflict, me, *unit, "holds its start", tt::MovePayload{home.at(unit->entity_id)});
+                        continue;
+                    }
                     if (aim && armed(*unit) && !tyber(*unit)) {
                         const auto ability = std::find_if(fight_abilities.begin(), fight_abilities.end(), [&](const auto& row) { return upper(type_name(unit->type_id)) == row.first; });
                         auto& ready = ability_ready[unit->entity_id];
@@ -2383,6 +2439,19 @@ void stock_mission(const MissionCase& mission, const int minutes, const bool pla
         expect(restored.has_value(), label + ": the story battle's replay loads alone with the same tables"
             + (restored ? std::string{} : " (" + restored.error().message + ")"));
     }
+    if (const auto* conflict = walk.game.conflict(); conflict && walk.game.battle() && !mission.story_types.empty()) {
+        // MIS-C11: what the check created leaves again before the player gets control; a player has none of it.
+        std::vector<eawr::sim::EntityId> created;
+        for (const auto& unit : walk.game.battle()->units())
+            for (const auto name : mission.story_types)
+                if (unit.owner == underworld && unit.type_id == eawr::battle::type_id(std::string(name))) created.push_back(unit.entity_id);
+        walk.order(*conflict, underworld, created, tt::ScriptDespawnPayload{});
+        const auto gone = [&] {
+            const auto* battle = walk.game.battle();
+            return battle && std::none_of(created.begin(), created.end(), [&](const auto id) { return static_cast<bool>(battle->unit_state(id)); });
+        };
+        expect(walk.until(gone, 60, label + ": the created types leave"), label + ": the types the check created leave the battle again");
+    }
     const auto hand_back = [&] {
         if (mission.hand_back_to == 0) return;
         expect(walk.controls_released && *walk.controls_released >= mission.hand_back_from && *walk.controls_released <= mission.hand_back_to,
@@ -2656,6 +2725,7 @@ int main(int argc, char** argv) {
         check_original_raises_too();
         const std::string only = argc > 1 ? argv[1] : "";
         if (only.empty() || only == "battle") { story_battle(true); story_battle(false); }
+        if (only == "change_owner") story_change_owner();
         if (only.empty() || only == "walk") story_walk(true);
         if (only == "mandalore") story_walk(false, true); // the first space battle, played to its end
         if (only == "bespin") story_walk(true, false, true); // the walk to mission 7, then the Bespin piracy story mission played
@@ -2667,8 +2737,10 @@ int main(int argc, char** argv) {
         const int minutes = argc > 2 ? std::stoi(argv[2]) : 30;
         const bool play = !only.empty();
         const auto mission = [&](std::string_view key) { return only.empty() || only == "missions" || only == key; };
+        // MIS-C11: Yavin with Ryloth's starting squadrons and an Interceptor IV, which then carries Tyber.
         if (mission("m02")) stock_mission({"Mission 2 (Yavin)", "Underworld_ActI_M02_Start", "Yavin", "Tyber_Zann_Team_No_Peacebringer",
-            {}, {"UM01_MERCHANT_FREIGHTER", "Empire_Pirate_Frigate"}}, minutes, play);
+            {"StarViper_Squadron", "StarViper_Squadron", "StarViper_Squadron", "Skipray_Squadron", "Skipray_Squadron", "Skipray_Squadron",
+                "Interceptor4_Frigate"}, {"UM01_MERCHANT_FREIGHTER", "Empire_Pirate_Frigate"}}, minutes, play);
         if (mission("m09")) stock_mission({"Mission 9 (Carida)", "Underworld_ActII_M09_Start", "Carida", "Tyber_Zann_Team_No_Peacebringer",
             {"Vengeance_Frigate", "Vengeance_Frigate", "Vengeance_Frigate", "Crusader_Gunship", "Crusader_Gunship", "Crusader_Gunship",
                 "Crusader_Gunship", "Interceptor4_Frigate", "Interceptor4_Frigate", "Interceptor4_Frigate"}, {}, std::nullopt, {}, {}, 1800, 2000}, minutes, play);

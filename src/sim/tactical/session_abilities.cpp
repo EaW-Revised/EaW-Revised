@@ -207,8 +207,15 @@ bool TacticalSession::Impl::heal_in_range(const LiveUnit& source, const LiveUnit
 }
 
 bool TacticalSession::Impl::heal_source_serves(const LiveUnit& source) const {
-    if (source.durability) return source.durability->hull.raw() > 0;
-    return motion.squadrons.find_squadron(source.state.type_id) != nullptr;
+    return !source.durability || source.durability->hull.raw() > 0;
+}
+
+std::optional<PlayerId> TacticalSession::Impl::healing_player(const PlayerId owner) const {
+    const auto player = std::lower_bound(snapshot_players.begin(), snapshot_players.end(), owner,
+        [](const SnapshotPlayer& entry, const PlayerId value) { return entry.player_id < value; });
+    if (player == snapshot_players.end() || player->player_id != owner || !player->neutral) return owner;
+    if (setup.campaign && setup.campaign->defender) return *setup.campaign->defender;
+    return std::nullopt;
 }
 
 core::Result<void> TacticalSession::Impl::service_healing(std::vector<LiveUnit>& units,
@@ -258,6 +265,8 @@ core::Result<void> TacticalSession::Impl::service_healing(std::vector<LiveUnit>&
                 // WSH-06: a due empty scan advances too; arrivals never restart the interval.
                 state.next_service_frame = tick + handler.heal_interval_frames;
                 if (handler.heal_amount.raw() <= 0 && handler.heal_percent.raw() <= 0) continue;
+                const auto served = healing_player(source.state.owner);
+                if (!served) continue;
                 if (handler.heal_range.raw() == 0) {
                     if (scratch.fractions[i].raw() < math::Fixed::scale) output.push_back({i, i, slot});
                     continue;
@@ -268,7 +277,7 @@ core::Result<void> TacticalSession::Impl::service_healing(std::vector<LiveUnit>&
                     const auto& candidate = units[target];
                     const auto* fighting = combat.find(candidate.state.type_id);
                     if (scratch.fractions[target].raw() >= math::Fixed::scale || !fighting
-                        || !allied(source.state.owner, candidate.state.owner)
+                        || !allied(*served, candidate.state.owner)
                         || !special_type_matches(handler.filter, candidate.state.type_id, fighting->category_bits)
                         || !in_range(source, candidate, handler.heal_range)) continue;
                     if (!handler.single_target_heal) output.push_back({i, target, slot});
@@ -345,7 +354,8 @@ core::Result<void> TacticalSession::Impl::select_passive_damage(const UnitStage&
                     || !state.enabled || state.cancelled || tick < state.next_service_frame
                     || handler.heal_amount.raw() >= 0 || handler.heal_percent.raw() > 0) continue;
                 output.push_back({source.state.entity_id, invalid_entity_id, slot});
-                if (handler.heal_range.raw() <= 0) continue;
+                const auto served = healing_player(source.state.owner);
+                if (handler.heal_range.raw() <= 0 || !served) continue;
                 const LiveUnit* picked = nullptr;
                 auto lowest = math::Fixed::from_raw(math::Fixed::scale);
                 for (const auto* candidate : units) {
@@ -353,7 +363,7 @@ core::Result<void> TacticalSession::Impl::select_passive_damage(const UnitStage&
                         || arriving.contains(candidate->state.entity_id)) continue;
                     const auto* fighting = combat.find(candidate->state.type_id);
                     const auto* health = health_profile(*candidate);
-                    if (!fighting || !health || !players_hostile(snapshot_players, source.state.owner, candidate->state.owner)
+                    if (!fighting || !health || !players_hostile(snapshot_players, *served, candidate->state.owner)
                         || !special_type_matches(handler.filter, candidate->state.type_id, fighting->category_bits)
                         || !heal_in_range(source, *candidate, handler.heal_range)) continue;
                     if (!handler.single_target_heal) {
@@ -1025,6 +1035,28 @@ core::Result<void> TacticalSession::Impl::service_weaken(std::vector<LiveUnit>& 
         }
     });
     if (!serviced) return serviced;
+    // #10843, LR11-12: a timed invulnerability ends when its countdown is spent; the script flag it set goes with it. Serial: the
+    // recipients are units any partition could share.
+    for (auto& spawn : ability_spawns) {
+        if (!spawn.detonated) continue;
+        // A status particle object ends with its lifetime, or with the unit it is attached to.
+        std::erase_if(spawn.recipients, [&](const auto& recipient) {
+            if ((recipient.expires & status_particle_entry) == 0) return false;
+            const auto found = std::lower_bound(units.begin(), units.end(), recipient.target,
+                [](const LiveUnit& unit, const EntityId id) { return unit.state.entity_id < id; });
+            return tick >= (recipient.expires & ~status_particle_entry) || found == units.end()
+                || found->state.entity_id != recipient.target;
+        });
+        const auto* profile = spawn_profile(spawn.type);
+        if (!profile || !profile->invulnerability.on_detonation) continue;
+        std::erase_if(spawn.recipients, [&](const auto& recipient) {
+            if (recipient.expires == 0 || tick < recipient.expires) return false;
+            const auto found = std::lower_bound(units.begin(), units.end(), recipient.target,
+                [](const LiveUnit& unit, const EntityId id) { return unit.state.entity_id < id; });
+            if (found != units.end() && found->state.entity_id == recipient.target) found->script_invulnerable = false;
+            return true;
+        });
+    }
     std::erase_if(ability_spawns, [](const auto& spawn) { return spawn.detonated && spawn.recipients.empty(); });
     std::vector<ConcentrateEffect> next;
     for (const auto& effect : concentrate_effects) if (effect.kind != AbilityKind::weaken_enemy) next.push_back(effect);

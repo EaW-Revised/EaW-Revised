@@ -50,6 +50,12 @@ add_test(NAME core_exit_watchdog_contracts COMMAND core_exit_watchdog_tests)
 add_test(NAME core_exit_watchdog_wiring_contracts
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_exit_watchdog_armed.py")
 
+add_executable(core_stop_thread_tests stop_thread_tests.cpp)
+target_link_libraries(core_stop_thread_tests PRIVATE eawr::core Threads::Threads)
+target_compile_features(core_stop_thread_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(core_stop_thread_tests)
+add_test(NAME core_stop_thread_contracts COMMAND core_stop_thread_tests)
+
 add_executable(core_heap_compaction_tests heap_compaction_tests.cpp)
 target_link_libraries(core_heap_compaction_tests PRIVATE eawr::core Threads::Threads)
 target_compile_features(core_heap_compaction_tests PRIVATE cxx_std_20)

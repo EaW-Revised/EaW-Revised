@@ -86,6 +86,58 @@ void GalacticSession::Impl::prepare_sabotage(const GameCommand& command, const C
         if (auto told = ability_story_handler({AbilityStoryNotice::Kind::sabotage_opened, actor.owner, target, 0, {}}); !told) failed = true;
 }
 
+bool GalacticSession::Impl::remove_sabotaged_structure(const std::size_t index, const ProductionObject structure,
+    const PlayerId saboteur) {
+    auto& row = production->planets[index];
+    const auto planet = row.planet;
+    release_structure_object(row, structure);
+    std::erase_if(row.objects, [&](const auto& value) { return value.id == structure.id; });
+    std::erase_if(control->planets[index].ground_layout, [&](const auto& value) { return value.object == structure.id; });
+    if (structure.domain == ProductionDomain::ground) refresh_ground_base_level(index); // WGM-188
+    std::erase_if(control->planets[index].transition_modifiers, [&](const auto& m) { return m.source == structure.id; });
+    dirty[static_cast<std::size_t>(StateSection::production)] = true;
+    dirty[static_cast<std::size_t>(StateSection::control)] = true;
+    population_stale = true;
+    invalidate_observer_projection();
+    reconcile_income_source_order();
+    const std::array<EntityId, 1> gone{structure.id};
+    detach_observer_sources(gone);
+    // WST-113: the sabotaged structure's type reaches the story after its removal and before the payment.
+    if (ability_story_handler
+        && !ability_story_handler({AbilityStoryNotice::Kind::structure_sabotaged, saboteur, planet, structure.type, {}}))
+        return false;
+    if (ability_host) {
+        const auto* history = find(ability_host->sabotage_history, planet, [](const auto& r) { return r.planet; });
+        SabotageHistory updated{planet, (history ? history->count : 0U) + 1U};
+        put(ability_host->sabotage_history, updated, [](const auto& r) { return r.planet; });
+    }
+    return true;
+}
+
+core::Result<void> GalacticSession::sabotage_script_structure(const PlanetId planet, const EntityId structure) {
+    auto& impl = *impl_;
+    const auto refuse = [](const char* text) {
+        return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_setup, text));
+    };
+    if (impl.failed || !impl.production || !impl.control) return refuse("script sabotage has no live planet owner");
+    const auto* surface = find(impl.control->planets, planet, [](const auto& r) { return r.planet; });
+    if (!surface) return refuse("script sabotage names no planet");
+    const auto index = static_cast<std::size_t>(surface - impl.control->planets.data());
+    if (index >= impl.production->planets.size() || impl.production->planets[index].planet != planet)
+        return refuse("script sabotage names no production planet");
+    const auto& objects = impl.production->planets[index].objects;
+    const auto found = std::find_if(objects.begin(), objects.end(), [&](const auto& object) {
+        return object.id == structure && object.kind == ProductionKind::structure && object.domain == ProductionDomain::ground;
+    });
+    if (found == objects.end()) return refuse("script sabotage requires a ground special structure on the planet");
+    if (!impl.remove_sabotaged_structure(index, *found, PlayerId{})) {
+        impl.failed = true; return refuse("the sabotage story notice failed");
+    }
+    if (impl.ability_host) impl.touch_abilities();
+    impl.refresh_snapshot();
+    return impl.hold_script_delivery ? core::Result<void>::success() : impl.deliver_actor_changes();
+}
+
 void GalacticSession::Impl::execute_sabotage(const GameCommand& command, const CensusObject& actor,
     const PreparedAbility& prepared, const std::uint64_t tick, std::vector<GalacticEvent>& events) {
     GalacticEvent event{tick, GalacticEventKind::command_rejected, command.key.seat, actor.id, command.key.sequence};
@@ -113,25 +165,7 @@ void GalacticSession::Impl::execute_sabotage(const GameCommand& command, const C
     auto balance = math::subtract(account->credits, prepared.price), delta = math::negate(prepared.price);
     if (!balance || !delta) { failed = true; return; }
     // WGCH-29/30: the structure leaves first; payment, history and the actor follow only after removal.
-    const auto structure = *found;
-    release_structure_object(row, structure);
-    std::erase_if(row.objects, [&](const auto& value) { return value.id == structure.id; });
-    std::erase_if(control->planets[index].ground_layout, [&](const auto& value) { return value.object == structure.id; });
-    if (structure.domain == ProductionDomain::ground) refresh_ground_base_level(index); // WGM-188
-    std::erase_if(control->planets[index].transition_modifiers, [&](const auto& m) { return m.source == structure.id; });
-    dirty[static_cast<std::size_t>(StateSection::production)] = true;
-    dirty[static_cast<std::size_t>(StateSection::control)] = true;
-    population_stale = true;
-    invalidate_observer_projection();
-    const std::array<EntityId, 1> gone{structure.id};
-    detach_observer_sources(gone);
-    // WST-113: the sabotaged structure's type reaches the story after its removal and before the payment.
-    if (ability_story_handler)
-        if (auto told = ability_story_handler({AbilityStoryNotice::Kind::structure_sabotaged, actor.owner, prepared.planet, structure.type, {}}); !told) {
-            failed = true; return;
-        }
-    SabotageHistory updated{prepared.planet, (history ? history->count : 0U) + 1U};
-    put(ability_host->sabotage_history, updated, [](const auto& r) { return r.planet; });
+    if (!remove_sabotaged_structure(index, *found, actor.owner)) { failed = true; return; }
     if (credit_notification_handler) {
         auto notice = credit_notification_handler({CreditNotification::Kind::windfall, actor.owner, balance.value(), delta.value(), {}});
         if (!notice) { failed = true; return; }

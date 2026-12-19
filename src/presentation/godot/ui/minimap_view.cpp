@@ -383,6 +383,19 @@ Rect2 EawrMinimap::minimap_rect() const {
                  static_cast<float>(rect.height));
 }
 
+void EawrMinimap::set_terrain(const std::span<const std::uint8_t> texels, const std::array<std::uint32_t, 2> size) {
+    if (texels.empty() || texels.size() != static_cast<std::size_t>(size[0]) * size[1] * 4U) return;
+    PackedByteArray bytes;
+    bytes.resize(static_cast<int64_t>(texels.size()));
+    std::memcpy(bytes.ptrw(), texels.data(), texels.size());
+    const auto image = Image::create_from_data(static_cast<int32_t>(size[0]), static_cast<int32_t>(size[1]), false,
+                                                Image::FORMAT_RGBA8, bytes);
+    if (image.is_null() || image->is_empty()) return;
+    terrain_ = ImageTexture::create_from_image(image);
+    if (terrain_.is_valid()) terrain_size_ = size;
+    queue_redraw();
+}
+
 void EawrMinimap::set_hazards(const std::span<const model::MinimapHazard> hazards,
     const model::MinimapExtents& extents, const model::MinimapSettings& settings) {
     const auto size = pixel_size();
@@ -520,6 +533,7 @@ void EawrMinimap::_draw() {
     server->canvas_item_clear(layers_);
     // MM-14: the background layer, one colour in space.
     server->canvas_item_add_rect(layers_, rect, colour(setup_.background));
+    if (terrain_.is_valid()) server->canvas_item_add_texture_rect(layers_, rect, terrain_->get_rid());
     for (auto item = frame_.backgrounds.rbegin(); item != frame_.backgrounds.rend(); ++item) {
         const auto texture = setup_.texture ? setup_.texture(item->icon) : Ref<Texture2D>();
         if (texture.is_null()) continue;

@@ -2,8 +2,10 @@
 #include "perf_context.hpp"
 
 #include "diag_hub_host.hpp"
+#include "viewer_path.hpp"
 
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
@@ -321,7 +323,12 @@ std::string FrameDiag::report_json() const {
 
 void FrameDiag::write_files() {
     if (csv_path_.empty()) return;
-    std::ofstream frames(csv_path_, std::ios::binary | std::ios::trunc);
+    {
+        std::error_code ignored;
+        const std::filesystem::path parent = ViewerPath(csv_path_).native().parent_path();
+        if (!parent.empty()) std::filesystem::create_directories(parent, ignored);
+    }
+    std::ofstream frames(ViewerPath(csv_path_).native(), std::ios::binary | std::ios::trunc);
     if (frames) {
         frames << "frame,frame_ms,viewer_main_ms,outside_ms,lock_wait_ms,flags,render_cpu_ms,render_gpu_ms,render_setup_ms,have_cpu,have_gpu\n";
         frames << std::fixed << std::setprecision(4);
@@ -330,16 +337,19 @@ void FrameDiag::write_files() {
                    << s.main.lock_wait_ms << ',' << s.main.flags << ',' << s.render_cpu_ms << ',' << s.render_gpu_ms << ','
                    << s.render_setup_ms << ',' << (s.have_cpu ? 1 : 0) << ',' << (s.have_gpu ? 1 : 0) << '\n';
     }
-    std::ofstream raw(csv_path_ + ".render.csv", std::ios::binary | std::ios::trunc);
+    std::ofstream raw(ViewerPath(csv_path_ + ".render.csv").native(), std::ios::binary | std::ios::trunc);
     if (raw) {
         raw << "tag,cpu_ms,gpu_ms,setup_ms\n" << std::fixed << std::setprecision(4);
         for (const pd::RenderSample& s : raw_) raw << s.tag << ',' << s.cpu_ms << ',' << s.gpu_ms << ',' << s.setup_ms << '\n';
     }
     if (calibrate_) {
-        std::ofstream old(csv_path_ + ".old.csv", std::ios::binary | std::ios::trunc);
+        std::ofstream old(ViewerPath(csv_path_ + ".old.csv").native(), std::ios::binary | std::ios::trunc);
         old << "frame,old_cpu_ms,old_gpu_ms\n" << std::fixed << std::setprecision(4);
         for (const Old& s : old_) old << s.frame << ',' << s.cpu << ',' << s.gpu << '\n';
     }
+    UtilityFunctions::print(String("EAWR frame diag csv: ") + String::num_int64(static_cast<int64_t>(history_.size())) + " frames, "
+        + String::num_int64(static_cast<int64_t>(raw_.size())) + " render samples -> " + String::utf8(csv_path_.c_str())
+        + (frames ? "" : " (the file could not be opened)"));
 }
 
 } // namespace eawr::presentation::godot_backend

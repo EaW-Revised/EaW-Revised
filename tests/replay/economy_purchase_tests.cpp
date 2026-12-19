@@ -37,10 +37,11 @@ void test_credit_adjustments() {
             player.ai = computer;
             account.credits = units(1000);
             account.queues[0] = {{ship_type, ai_station, units(500), 100, 100}};
-            const auto removed = tactical::service_production(account, player, 1,
+            // Half built at the last service (frame 50).
+            const auto removed = tactical::service_production(account, player, 51,
                 [](const auto&) { return false; }, [](const auto&) { return tactical::BuildKind::unit; });
             expect(removed && account.queues[0].empty() && account.credits.raw() == units(1000).raw()
-                + (computer ? adjusted(units(500)).raw() : 0), "WPR-20/12: only AI validity removal refunds, at difficulty");
+                + (computer ? adjusted(units(250)).raw() : 0), "WPR-20/12: only AI validity removal refunds, at difficulty");
         }
         std::vector<std::string> expected;
         for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
@@ -61,8 +62,8 @@ void test_credit_adjustments() {
                 expect(static_cast<bool>(stepped), "WPR-12 credit tick succeeds");
                 if (!stepped) return;
                 hashes.push_back(stepped.value().state_sha256);
-                const auto ai_expected = units(5500).raw() + (tick >= 1 ? adjusted(units(500)).raw() : 0)
-                    + (tick >= 2 ? adjusted(units(20000)).raw() : 0) + static_cast<std::int64_t>(tick + 1) * adjusted(rate).raw();
+                // PU-17: the AI cancels before anything is built, so it gets nothing back.
+                const auto ai_expected = units(5500).raw() + (tick >= 2 ? adjusted(units(20000)).raw() : 0) + static_cast<std::int64_t>(tick + 1) * adjusted(rate).raw();
                 const auto human_expected = units(tick >= 2 ? 26000 : tick >= 1 ? 6000 : 5500).raw()
                     + static_cast<std::int64_t>(tick + 1) * rate.raw();
                 expect(ledger(*world, ai)->credits.raw() == ai_expected && ledger(*world, human)->credits.raw() == human_expected,
@@ -692,25 +693,96 @@ void test_cancel_entry() {
     expect(!tactical::write_replay(noncanonical), "opcode 22 reserved index must be zero");
 }
 
-// PU-18: a lost station's entries go; only an AI is refunded.
+// PU-18: a lost station's entries go; only an AI is refunded, the share already built.
 void test_station_lost() {
     auto world = session();
     if (!world) return;
     expect(static_cast<bool>(world->submit(buy(0, human, 0, human_station, ship_type))), "the human buys");
     expect(static_cast<bool>(world->submit(buy(0, ai, 0, ai_station, ship_type))), "the AI buys");
-    step_to(*world, 1);
+    step_to(*world, 226); // 225 of the 450 frames are built
     const auto human_before = ledger(*world, human)->credits;
+    const auto ai_before = ledger(*world, ai)->credits;
     expect(static_cast<bool>(world->stage_remove(human_station)) && static_cast<bool>(world->stage_remove(ai_station)),
         "both stations are removed");
-    step_to(*world, 2);
+    step_to(*world, 227);
     expect(ledger(*world, human)->queues[0].empty() && ledger(*world, human)->credits == human_before,
         "PU-18: the human's entry goes without refund");
-    expect(ledger(*world, ai)->queues[0].empty() && std::abs(real(ledger(*world, ai)->credits) - (6000 + 1.0 / 6)) < 1e-3,
-        "PU-18: the AI gets its price back");
+    expect(ledger(*world, ai)->queues[0].empty() && ledger(*world, ai)->credits.raw() == ai_before.raw() + units(250).raw(),
+        "PU-18: the AI gets the built half of its price back");
     const auto cues = world->snapshot()->economy_cues();
     expect(cues.size() == 4 && cues[2].kind == tactical::BattleEconomyCue::Kind::cancelled
         && cues[2].owner == human && cues[3].owner == ai,
         "WPR-20/31: validity removal retains cancellation feedback for each owner");
+}
+
+// PU-15, PU-17, PU-18 under Pay_As_You_Go: a human pays for the front entry as it builds.
+void test_pay_as_you_go() {
+    auto content = rules();
+    content.income.clear();
+    content.pay_as_you_go = true;
+    const auto queue_two = [](tactical::TacticalSession& world) {
+        expect(static_cast<bool>(world.submit(buy(0, human, 0, human_station, ship_type)))
+            && static_cast<bool>(world.submit(buy(0, human, 1, human_station, squadron_type))), "PAYG: two entries queued");
+    };
+    {
+        auto world = session(content);
+        if (!world) return;
+        queue_two(*world);
+        expect(static_cast<bool>(world->submit(cancel(226, human, 2, 0))), "PAYG: cancel the half-built ship");
+        step_to(*world, 1);
+        expect(ledger(*world, human)->credits == units(6000) && ledger(*world, human)->queues[0].size() == 2,
+            "PAYG: queueing takes nothing");
+        step_to(*world, 226);
+        expect(ledger(*world, human)->credits == units(5750) && ledger(*world, human)->queues[0][0].paid == units(250)
+                && ledger(*world, human)->queues[0][1].paid == Fixed{},
+            "PAYG: the front has paid its built half and the queued entry nothing");
+        step_to(*world, 227);
+        expect(ledger(*world, human)->credits == units(6000) && ledger(*world, human)->queues[0].size() == 1,
+            "PAYG: cancelling returns what was paid");
+        step_to(*world, 737);
+        expect(ledger(*world, human)->credits == units(5450)
+                && ledger(*world, human)->pool == std::vector<tactical::TypeId>{squadron_type},
+            "PAYG: the next front pays its whole price by the frame it completes");
+    }
+    // The producer is destroyed: only the front's paid share is lost. Equal on every worker count.
+    std::vector<std::string> expected;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        auto world = session(content);
+        if (!world) return;
+        queue_two(*world);
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        for (std::uint64_t tick = 0; tick < 230; ++tick) {
+            if (tick == 226) expect(static_cast<bool>(world->stage_remove(human_station)), "PAYG: the station is removed");
+            const auto stepped = world->step(executor);
+            expect(static_cast<bool>(stepped), "PAYG: the tick steps");
+            if (!stepped) return;
+            hashes.push_back(stepped.value().state_sha256);
+        }
+        expect(ledger(*world, human)->queues[0].empty() && ledger(*world, human)->credits == units(5750),
+            "PAYG: the destroyed producer loses the paid share and never charged the queued entry");
+        if (expected.empty()) expected = hashes;
+        expect(expected == hashes, "PAYG: billing agrees on 1/2/4/8 workers");
+    }
+    // Too few credits: the buy is accepted, the front pays what it can and waits for more.
+    auto poor_content = rules(400);
+    poor_content.income.clear();
+    poor_content.pay_as_you_go = true;
+    auto poor = session(poor_content);
+    if (!poor) return;
+    expect(static_cast<bool>(poor->submit(buy(0, human, 0, human_station, ship_type)))
+        && static_cast<bool>(poor->submit({{600, human, 1}, {}, tactical::CreditGrantPayload{units(100)}})),
+        "PAYG: a poor buy and a later grant");
+    step_to(*poor, 600);
+    expect(ledger(*poor, human)->credits == Fixed{} && ledger(*poor, human)->queues[0].size() == 1
+            && ledger(*poor, human)->queues[0].front().paid == units(400)
+            && ledger(*poor, human)->queues[0].front().complete_frame == 689,
+        "PAYG: without credits the front stands still at 360 of 450 frames");
+    step_to(*poor, 689);
+    expect(ledger(*poor, human)->pool.empty(), "PAYG: the stalled frames are not built");
+    step_to(*poor, 690);
+    expect(ledger(*poor, human)->pool == std::vector<tactical::TypeId>{ship_type} && ledger(*poor, human)->credits == Fixed{},
+        "PAYG: the grant finishes the remaining 90 frames");
 }
 
 // PC-05, PU-30 to PU-39: a ship.

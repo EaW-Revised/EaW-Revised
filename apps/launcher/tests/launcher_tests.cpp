@@ -3093,7 +3093,7 @@ void test_manager_self_check() {
             write_file(temporary_user / "probe", "temporary");
         }
 #else
-        const char* data = std::getenv("XDG_DATA_HOME");
+        const char* data = std::getenv(kDataHomeVariable);
         CHECK(data != nullptr);
         if (data) {
             temporary_user = fs::path(data);

@@ -34,6 +34,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 // A live tactical session for the game build (#80, docs/simulation.md "Game build"): the
@@ -143,6 +144,8 @@ struct LiveLandMemberMotion {
     // #7251: the member's squad root (0 without a squad). The roster grows after tick zero when a reinforcement company lands,
     // so the view reads each member's squad from the motion frame instead of a start-time list.
     sim::EntityId squad_object{};
+    // Integral logical ticks in the current DEPLOY or UNDEPLOY, including a held pose.
+    std::uint64_t deployment_ticks{};
 };
 // LC-51, LR5-05..18. Owner status, never a render instance. Waiting is hidden.
 // The session-wide sequence would disclose other players' arrivals. Leave it and
@@ -346,6 +349,11 @@ public:
     // Counts and ledger are read under one session lock, at the same completed tick.
     [[nodiscard]] ProductionView production_view(sim::tactical::PlayerId player,
         sim::tactical::TypeId type) const;
+    // Called under the session lock. Read the local scheduler only, never re-enter this session.
+    using PendingLandBuys = std::function<std::vector<sim::tactical::TypeId>(std::uint64_t)>;
+    // Include the live seller verdict in the same read as the card counts.
+    [[nodiscard]] std::pair<ProductionView, bool> land_research_view(sim::tactical::PlayerId player,
+        sim::EntityId seller, sim::tactical::TypeId type, const PendingLandBuys& pending) const;
     enum class Pacing : std::uint8_t {
         // The simulation thread keeps one tick due every wall-clock interval of the target rate
         // (1000 / target whole milliseconds, docs/behaviour/tactical-time-controls.md TM-02).
@@ -522,10 +530,23 @@ public:
     // Immutable startup membership of land members and their commandable squad roots.
     // #7251: (member, squad root) for every land member of the newest published motion frame, reinforcement companies included.
     [[nodiscard]] std::vector<std::pair<sim::EntityId, sim::EntityId>> land_roster() const;
+    // One completed-world read on a land command click only. Never polled by hover.
+    [[nodiscard]] std::vector<sim::EntityId> land_garrison_units(sim::tactical::PlayerId player,
+        sim::EntityId host, sim::tactical::OrderKind order, std::span<const sim::EntityId> selected) const;
     [[nodiscard]] std::optional<LiveLandMotion> land_motion() const;
+    // LC-48: whole companies still charged before passenger handoff. Only the
+    // configured landing owner and the economy snapshot's exact tick qualify.
+    [[nodiscard]] std::uint64_t land_reserved_population_at(std::uint64_t tick, sim::tactical::PlayerId player,
+        const sim::tactical::LandSessionContent& content) const;
     // Copies retained completed-tick motion in ascending order, strictly after tick.
     [[nodiscard]] std::vector<LiveLandMotion> land_motion_after(std::uint64_t tick) const;
     std::size_t land_motion_through(std::uint64_t after, std::uint64_t through, std::vector<LiveLandMotion>& output) const;
+    // WLAB-17: local physical admission for the exact HUD snapshot. The caller
+    // also checks visibility, control, content binding and the published slot.
+    [[nodiscard]] bool land_deploy_allowed(std::uint64_t tick, sim::EntityId root, sim::EntityId member) const;
+    // WLAB-03/06/07: exact local Hunt holders at this published tick, in member order.
+    [[nodiscard]] bool land_hunt_allowed(std::uint64_t tick, sim::EntityId root,
+                                         std::span<const sim::EntityId> holders, bool active) const;
     // Read-only debug copy of the land movement state (squad paths, slot targets, states) for the viewer overlay. Takes the
     // session lock only if free; null when it is busy or the world is not land. Nothing flows back into the simulation.
     [[nodiscard]] std::shared_ptr<const sim::tactical::LandOverlayData> land_overlay() const;

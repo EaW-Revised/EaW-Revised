@@ -373,7 +373,16 @@ const BuildOption* TacticalSession::build_option(const PlayerId player, const En
     unit.state.entity_id = producer;
     unit.state.type_id = identity.type_id;
     unit.state.owner = identity.owner;
-    if (const auto pad = impl_->pads.find(producer); pad != impl_->pads.end()) {
+    const auto pad = impl_->pads.find(producer);
+    if (impl_->setup.domain == BattleDomain::land && !impl_->setup.campaign) {
+        const auto* point = impl_->economy.pads.point(identity.type_id);
+        if (point && !point->build_pad) {
+            const auto* health = impl_->registry.try_get<Health>(found->second);
+            if (pad == impl_->pads.end() || (health && health->value.hull.raw() <= 0)) return nullptr;
+            return impl_->build_option(unit, player, type);
+        }
+    }
+    if (pad != impl_->pads.end()) {
         const auto* builder = impl_->player_of(player);
         const auto* menu = builder != nullptr ? impl_->economy.menu(identity.type_id, builder->faction_id) : nullptr;
         const auto* option = menu != nullptr ? menu->find(type) : nullptr;
@@ -381,16 +390,6 @@ const BuildOption* TacticalSession::build_option(const PlayerId player, const En
             && impl_->allied(player, identity.owner) ? option : nullptr;
     }
     return impl_->build_option(unit, player, type);
-}
-bool TacticalSession::build_allowed(const PlayerId player, const EntityId producer, const TypeId type) const {
-    const auto* option = build_option(player, producer, type);
-    if (option == nullptr) return false;
-    if (const auto pad = impl_->pads.find(producer); pad != impl_->pads.end()) {
-        return pad->second.under_construction == 0
-            && pad->second.constructed == 0 && impl_->completed_tick >= pad->second.cooldown_until;
-    }
-    return production_allowed(*option, true,
-        [&](const TypeId counted) { return production_counts(player, counted); });
 }
 const std::map<EntityId, PadState>& TacticalSession::pads() const noexcept { return impl_->pads; }
 const std::map<EntityId, ConstructionState>& TacticalSession::construction() const noexcept { return impl_->construction; }

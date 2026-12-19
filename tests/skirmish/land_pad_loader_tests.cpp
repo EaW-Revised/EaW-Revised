@@ -80,6 +80,9 @@ void inertness() {
     inert.type = 5; inert.radius = whole(200); inert.transition_seconds = whole(2); inert.captures = false;
     CaptureProfile live = inert;
     live.captures = true; live.affiliation = {1};
+    const auto half = Fixed::from_ratio(-1, 2).value();
+    expect(capture_time_improves(live, 1, half) && !capture_time_improves(live, 1, half, player_modifier_floor),
+        "the player ledger floor prevents a charge for an already maximal reduction");
     PadState state{};
     const std::vector<Player> players{{1, 1, 1, player_flag_commandable}, {2, 2, 1, player_flag_commandable}, {3, 3, 2, 0}};
     const auto none_before = state.under_construction;
@@ -137,9 +140,24 @@ void merge_rule() {
     builder.disabled_types = std::vector<TypeId>{77};
     UpgradeProfile tech; tech.type = 78; tech.increments_tech = true;
     UpgradeProfile unavailable; unavailable.type = 77;
-    builder.upgrades = {unavailable, tech};
+    UpgradeProfile first; first.type = 79;
+    UpgradeProfile last; last.type = 82;
+    UpgradeProfile live_only; live_only.type = 80;
+    builder.upgrades = {unavailable, tech, first, live_only, last};
+    CommandBonusProfile capture;
+    capture.type = last.type; capture.battlefield = true; capture.capture_delta = Fixed::from_ratio(-1, 2).value();
+    land.command_bonuses.push_back(capture);
+    capture.type = unavailable.type;
+    builder.command_bonuses.push_back(capture);
+    capture.type = first.type;
+    builder.command_bonuses.push_back(capture);
+    capture.type = live_only.type; capture.enabled_players = {1};
+    builder.command_bonuses.push_back(capture);
     builder.max_queue = 99;
     skirmish::merge_land_pad_rules(land, std::move(builder));
+    expect(land.command_bonuses.size() == 2 && land.capture_upgrade(first.type) == &land.command_bonuses.front()
+        && land.capture_upgrade(last.type) == &land.command_bonuses.back(),
+        "held capture sources merge in lookup order without disabled or live-only profiles");
     expect(land.players.size() == 1 && land.players.front() == own,
         "LC-46: the land EconomyPlayer row wins over the builder's on credits, cap, tech and multipliers");
     expect(land.pads.capture.size() == 1 && land.pads.capture.front().type == 5 && !land.pads.capture.front().captures
@@ -359,6 +377,19 @@ void research_menu() {
     movement.percentages[5] = Fixed::from_ratio(-1, 8).value();
     movement.percentages[1] = bonus.percentages[4];
     add(mobile, "Mobile");
+    units::BattlefieldBonus capture;
+    capture.enabled = true; capture.capture_delta = Fixed::from_ratio(-1, 2).value();
+    auto divided = mobile;
+    divided.production.battlefield_bonuses.push_back(capture);
+    add(divided, "Capture_Mobility");
+    divided = tech;
+    divided.production.production_queue = "Tactical_Upgrades";
+    divided.production.battlefield_bonuses.push_back(capture);
+    divided.inactive_abilities = {"Battlefield_Modifier_Ability Quick"};
+    add(divided, "Capture_Tech");
+    divided.production.increments_tech = false;
+    divided.production.income_bonuses.emplace_back();
+    add(divided, "Capture_Income");
     auto wrong = effect;
     wrong.special_abilities.front().style = SpecialActivationStyle::space_automatic;
     add(wrong, "Wrong_Mode");
@@ -388,7 +419,7 @@ void research_menu() {
     if (!built) return;
     const auto& rules = built.value();
     const auto* menu = rules.menu(skirmish::type_id("Lab"), skirmish::faction_id("Rebel"));
-    expect(menu && menu->station_producer && menu->options.size() == 10, "the menu retains all ten research rows");
+    expect(menu && menu->station_producer && menu->options.size() == 13, "the menu retains all research rows");
     if (!menu) return;
     const auto* tier = menu->find(skirmish::type_id("Tier"));
     expect(tier && tier->available && tier->kind == BuildKind::upgrade && tier->queue == BuildQueue::units
@@ -413,7 +444,8 @@ void research_menu() {
     }), "one held prerequisite does not substitute for another missing one");
     PlayerEconomy account; account.player = 1; account.credits = whole(500);
     EconomyPlayer player; player.player = 1;
-    for (const auto* id : {"No_Effect", "Mixed", "Wrong_Mode", "No_Target", "No_Queue", "No_Price", "Station_Level"}) {
+    for (const auto* id : {"No_Effect", "Mixed", "Wrong_Mode", "No_Target", "No_Queue", "No_Price", "Station_Level",
+            "Capture_Mobility", "Capture_Tech", "Capture_Income"}) {
         const auto* option = menu->find(skirmish::type_id(id));
         expect(option && !option->available && !option->disabled_reason.empty()
             && queue_build(account, player, rules, *option, 7, 0) == RejectReason::cannot_produce,

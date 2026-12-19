@@ -12,6 +12,7 @@
 #include "eawr/campaign/starting_forces.hpp"
 #include "../../src/campaign/battle_return_internal.hpp"
 #include "eawr/checkpoint/game.hpp"
+#include "eawr/core/gc_profile.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/script/numeric/q24_boundary.hpp"
 #include "eawr/script/authoritative/galactic_bridge.hpp"
@@ -3423,6 +3424,14 @@ void world_script_find_all_index_matches_full_view() {
                 expect(visited <= (1 + world.snapshot()->actor_records().size() + 16) * auth::host_record_visit_units,
                     "IB1 the query pays for the rows it visited, not for a copy of the world");
                 answers.push_back(indexed);
+                // IB4: Find_First_Object reads the same view: the newest of the type, or nothing.
+                if (filter.size() == 1 && std::get<auth::Handle>(filter.front().data).kind == eawr::script::foc::handle_type) {
+                    const auto first = take(batch->query("galactic.first_object_of_type", filter));
+                    expect(indexed.empty() ? first.empty()
+                               : first.size() == 1 && std::get<auth::Handle>(first.front().data).id == indexed.front(),
+                        (std::string("IB4 the first object of a type is the newest of the full view ") + when).c_str());
+                    static_cast<void>(batch->take_query_work());
+                }
             }
         };
         auto step = take(host->capture());
@@ -3436,6 +3445,14 @@ void world_script_find_all_index_matches_full_view() {
         check(step, "after a despawn");
         take(step->apply("galactic.story_change_owner", {object(2), side(2)}));
         check(step, "after an owner change");
+        {   // IB5: what a find-all kept of this batch is not shared with a copy that writes, nor lost to the copy
+            auto copy = step->clone();
+            take(copy->apply("galactic.spawn_unit", {side(1), object(2), type(1)}));
+            check(copy, "in a copy that spawned");
+            take(copy->apply("galactic.object_despawn", {object(21)}));
+            check(copy, "in a copy that despawned");
+            check(step, "in the batch the copy came from");
+        }
         take(step->apply("galactic.spawn_unit", {side(2), object(2), type(1)}));
         take(step->apply("galactic.object_despawn", {object(born)}));
         check(step, "after a spawn and the first spawn's despawn");
@@ -3447,8 +3464,8 @@ void world_script_find_all_index_matches_full_view() {
     }
 }
 
-// #9050: a Lua binding error raised in a galactic object script names the script and the line of the failing call (the owner's
-// log said only "Find_All_Objects_Of_Type: invalid filter 1"). Log text only: the failure itself and its rollback are unchanged.
+// #9050: a Lua binding error names the script and line. RS-01: an invalid object query warns and returns nil;
+// a subsequent Lua operation on that nil faults the thread rather than crashing the host or retiring the instance.
 void world_script_error_names_script_and_line() {
     namespace auth = eawr::script::authoritative;
     namespace campaign = eawr::campaign;
@@ -3464,27 +3481,42 @@ void world_script_error_names_script_and_line() {
     rules.ai_players.insert(1);
     campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), executor);
     auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
-    auth::SessionConfig config; config.galactic_clock = true;
+    auth::SessionConfig config; config.galactic_clock = true; config.retire_on_lua_error = false;
     auth::ModuleManifest modules;
     require(modules.add("Orbital_Standin.lua", R"LUA(
 function main()
-    local stand_in = nil
-    Find_All_Objects_Of_Type(stand_in)
+    Find_Object_Type(nil)
+end
+Create_Thread('main')
+)LUA"));
+    require(modules.add("Missing_Dummy.lua", R"LUA(
+function main()
+    local stand_in = Find_All_Objects_Of_Type(nil)
+    if stand_in ~= nil then error('invalid filter must answer nil') end
+    for _, unit in pairs(stand_in) do end
 end
 Create_Thread('main')
 )LUA"));
     auto scripts = take(auth::ScriptScheduler::create(config, std::move(modules)));
     require(campaign::register_galactic_object_bindings(scripts, {}));
-    require(scripts.set_immediate_effect_host(host, 1));
+    require(scripts.set_immediate_effect_host(host, 2));
     require(scripts.create_instance(7, "Orbital_Standin.lua"));
     auth::ServiceOptions options; options.time_tick = 1;
     const auto report = take(scripts.service(executor, options));
-    expect(report.diagnostics.size() == 1, "#9050 the failing binding is one diagnostic");
-    const auto& text = report.diagnostics.front().message;
-    expect(text.find("thread 0:") != std::string::npos && text.find("Find_All_Objects_Of_Type") != std::string::npos
-        && text.find("invalid filter 1") != std::string::npos, ("#9050 the binding error text is unchanged: " + text).c_str());
-    // The module name is the sandbox's canonical (upper case) spelling of the manifest path.
-    expect(text.ends_with("(at ORBITAL_STANDIN.LUA:4)"), ("#9050 the line names the script and the failing call: " + text).c_str());
+    expect(report.diagnostics.size() == 1 && report.diagnostics.front().message.find("ORBITAL_STANDIN.LUA:3") != std::string::npos,
+        "a hard binding error identifies the script and call line");
+    require(scripts.create_instance(8, "Missing_Dummy.lua"));
+    options.time_tick = 2;
+    const auto missing = take(scripts.service(executor, options));
+    const auto warning = std::count_if(missing.diagnostics.begin(), missing.diagnostics.end(), [](const auto& diagnostic) {
+        return diagnostic.code == auth::codes::script_warning
+            && diagnostic.message.find("FindAllObjectsOfType -- unknown filter parameter 1.") != std::string::npos;
+    });
+    const auto failure = std::count_if(missing.diagnostics.begin(), missing.diagnostics.end(), [](const auto& diagnostic) {
+        return diagnostic.code != auth::codes::script_warning && diagnostic.message.find("MISSING_DUMMY.LUA:5") != std::string::npos;
+    });
+    expect(warning == 1 && failure == 1 && scripts.retired_instances().empty(),
+        "an invalid filter warns and answers nil; the subsequent pairs call ends the thread without retiring the instance");
 }
 
 // #6704: a scripted Despawn runs the same removal commit as a battle casualty, at any barrier. Whatever it removes must leave
@@ -4820,6 +4852,18 @@ void world_script_owner_order_contract() {
         spawn(third_step, 2);
         require(host->publish(std::move(third_step)));
         replays(world, executor, "change then despawn, changes in a row");
+        // A landed company the step removes no longer counts for the creation after it, live and on replay (the cap of the surface).
+        auto fourth_step = take(host->capture());
+        const auto landed_one = spawn(fourth_step, 1);
+        require(host->publish(std::move(fourth_step)));
+        auto fifth_step = take(host->capture());
+        remove(fifth_step, landed_one);
+        const auto after_removal = spawn(fifth_step, 2);
+        require(host->publish(std::move(fifth_step)));
+        // The surface holds other players' companies from the earlier steps; what matters is that the creation counts the same
+        // forces live and on replay, which no longer include the removed one (replays compares every creation).
+        expect(live_seen.contains(after_removal), "the creation after the removal is placed");
+        replays(world, executor, "despawn of a landed company, then a creation");
         if (reference.empty()) reference = world.canonical_state_bytes();
         expect(world.canonical_state_bytes() == reference, "the mixed steps agree across worker counts");
     }
@@ -4922,6 +4966,70 @@ void world_script_birth_probe_contract() {
     expect(probes == 2 && after_accept == actors_before + 1,
         "a creation the AI can take publishes as before: probes " + std::to_string(probes) + ", actors "
             + std::to_string(actors_before) + " -> " + std::to_string(after_accept));
+}
+
+// #10829: a script's creations cost no more each as its batch grows: a creation copies no batch rows, and the publication
+// builds the snapshot as often for four creations as for one. A creation refused after an accepted one leaves that one.
+void world_script_spawn_work_contract() {
+    namespace auth = eawr::script::authoritative;
+    namespace campaign = eawr::campaign;
+    const auto take = [](auto result) {
+        if (!result) throw std::runtime_error(result.error().message);
+        return std::move(result).value();
+    };
+    const auto require = [](auto result) { if (!result) throw std::runtime_error(result.error().message); };
+    const eawr::sim::InlineExecutor executor;
+    const auth::Value player{auth::Handle{eawr::script::foc::handle_player, 1}};
+    const auth::Value planet{auth::Handle{eawr::script::foc::handle_game_object, 2}};
+    const auth::Value type{auth::Handle{eawr::script::foc::handle_type, 1}};
+    const auto host_for = [&](gc::GalacticSession& world, std::size_t refused_probe) {
+        campaign::GalacticWorldImmediateRules rules;
+        rules.credit_multipliers.emplace(1, f(1));
+        rules.placement = [](const auto&, const auto& view, auto first) {
+            gc::GalacticSession::NativeForcePlacement result; result.next_id = first + 1;
+            result.special_control = view.presence.special_control;
+            result.structures.push_back({first, 1, 1, {}, gc::ProductionDomain::ground, gc::ProductionKind::structure});
+            gc::CensusObject actor; actor.id = first; actor.original_type = actor.current_type = 1;
+            actor.owner = 1; actor.planet = actor.container = 2; actor.combat_role = gc::ActorCombatRole::ordinary;
+            result.originals.push_back(actor);
+            return eawr::core::Result<gc::GalacticSession::NativeForcePlacement>::success(std::move(result));
+        };
+        rules.birth_probe = [refused_probe, probes = std::size_t{0}](const auto&, const auto&, auto, const auto&) mutable {
+            if (++probes != refused_probe) return eawr::core::Result<void>::success();
+            eawr::core::Diagnostic error; error.code = "test.ai_type"; error.message = "no selection content for the type";
+            return eawr::core::Result<void>::failure(std::move(error));
+        };
+        campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), executor);
+        return campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
+    };
+    const auto builds = [] {
+        return eawr::gc_profile::snapshot()[static_cast<std::size_t>(eawr::gc_profile::Phase::make_snapshot)].calls;
+    };
+    const auto publication_builds = [&](std::size_t spawns) {
+        auto world = take(gc::GalacticSession::create(native_force_fixture()));
+        auto host = host_for(world, 0);
+        auto batch = take(host->capture());
+        for (std::size_t i = 0; i < spawns; ++i) require(batch->apply("galactic.spawn_unit", {player, planet, type}));
+        const auto* view = dynamic_cast<const campaign::GalacticWorldBatch*>(batch.get());
+        expect(view && view->shadow().work().copied_actor_rows == 0, "a creation copies no rows of the creations before it");
+        const auto before = builds();
+        require(host->publish(std::move(batch)));
+        return builds() - before;
+    };
+    const bool profiled = eawr::gc_profile::enabled.exchange(true);
+    const auto one = publication_builds(1), four = publication_builds(4);
+    eawr::gc_profile::enabled.store(profiled);
+    expect(one != 0 && one == four, "a batch of creations publishes with as many snapshot builds as one: "
+        + std::to_string(one) + " and " + std::to_string(four));
+
+    auto world = take(gc::GalacticSession::create(native_force_fixture()));
+    auto host = host_for(world, 2);
+    const auto actors_before = world.snapshot()->actor_records().size();
+    auto batch = take(host->capture());
+    require(batch->apply("galactic.spawn_unit", {player, planet, type}));
+    expect(!batch->apply("galactic.spawn_unit", {player, planet, type}), "the second creation is refused");
+    require(host->publish(std::move(batch)));
+    expect(world.snapshot()->actor_records().size() == actors_before + 1, "the refusal keeps the creation before it, and only that");
 }
 
 // A measurement, not a contract (#6702): wall time to spend the 4,000,000-unit service budget in three loops, so the weights of the
@@ -6786,7 +6894,7 @@ int main(int argc, const char* const argv[]) {
         if (argc == 2 && std::string_view(argv[1]) == "--capture-build-list") {
             capture_build_and_ground_views(); return galactic_test::failures == 0 ? 0 : 1;
         }
-        selected_landing_commands(); ground_layout_commands(); load_guard_contracts(); authored_mixed_surface_owners(); native_view_reuse_is_exact(); native_invasion_cash_reconciliation(); native_finish_orbit_reconciliation(); native_production_reconciliation(); native_force_reconciliation(); world_immediate_host_contract(); world_script_construction_story_contract(); world_script_despawn_contract(); script_despawn_leaves_no_dangling_rows(); script_despawn_removes_emptied_company_transport(); script_batch_despawn_removes_emptied_company_transports(); world_script_despawn_is_atomic(); world_script_force_failure_is_atomic(); world_script_lift_contract(); world_script_owner_order_contract(); world_script_fleet_move_contract(); world_script_journal_bound_contract(); world_script_birth_probe_contract(); world_script_sale_contract(); world_script_object_order_contract(); world_script_first_object_sees_own_spawn(); world_script_find_all_index_matches_full_view(); world_script_activate_ability(); object_host_is_human_and_game_message(); world_script_player_stance_contract(); stance_join_base_contract(); world_script_perception_diagnostic(); world_script_perception_contract(); orbital_stand_in_leaves_by_script_contract(); wide_galactic_lua_handles(); independent_native_barrier(); world_script_error_names_script_and_line(); script_despawn_takes_dead_rows_of_emptied_transport();
+        selected_landing_commands(); ground_layout_commands(); load_guard_contracts(); authored_mixed_surface_owners(); native_view_reuse_is_exact(); native_invasion_cash_reconciliation(); native_finish_orbit_reconciliation(); native_production_reconciliation(); native_force_reconciliation(); world_immediate_host_contract(); world_script_construction_story_contract(); world_script_despawn_contract(); script_despawn_leaves_no_dangling_rows(); script_despawn_removes_emptied_company_transport(); script_batch_despawn_removes_emptied_company_transports(); world_script_despawn_is_atomic(); world_script_force_failure_is_atomic(); world_script_lift_contract(); world_script_owner_order_contract(); world_script_fleet_move_contract(); world_script_journal_bound_contract(); world_script_birth_probe_contract(); world_script_spawn_work_contract(); world_script_sale_contract(); world_script_object_order_contract(); world_script_first_object_sees_own_spawn(); world_script_find_all_index_matches_full_view(); world_script_activate_ability(); object_host_is_human_and_game_message(); world_script_player_stance_contract(); stance_join_base_contract(); world_script_perception_diagnostic(); world_script_perception_contract(); orbital_stand_in_leaves_by_script_contract(); wide_galactic_lua_handles(); independent_native_barrier(); world_script_error_names_script_and_line(); script_despawn_takes_dead_rows_of_emptied_transport();
         native_control_reconciliation(); native_action_barrier_control(); capture_build_and_ground_views(); surface_roster_paths(); landfleet_observer_roster(); story_disabled_invasion(); captured_planet_observer_facts(); payload_ground_capability(); initial_control_provider(); control_and_outcome_extensions(); landed_census_checkpoint(); categories(); live_special_categories(); live_special_lifecycle(); space_only_conquest(); alignment_strength(); transitions(); replay_checkpoint_and_hooks(); political_fiscal_deadline(); station_production_presence(); first_capture_rewards(); signed_capture_rewards(); capture_structure_cleanup(); ground_structure_base_level(); hostile_landing_refreshes_ground_base_level(); tactical_built_persistence(); native_capture_notices(); landing_admission_and_result(); selected_units_invade_defended_ground(); child_battle_control(); adapter();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures == 0 ? 0 : 1;

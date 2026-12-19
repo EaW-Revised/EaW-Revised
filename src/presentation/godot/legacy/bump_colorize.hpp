@@ -59,6 +59,7 @@ uniform vec3 eawr_colorization = vec3(0.0, 1.0, 0.0);
 // WBP-50: negative alpha preserves the uploaded material colour.
 instance uniform vec4 eawr_unit_colorization = vec4(0.0, 0.0, 0.0, -1.0);
 uniform vec2 eawr_uv_offset = vec2(0.0);
+instance uniform vec2 eawr_tread_offset = vec2(0.0);
 uniform mat4 eawr_sph_fill_r;
 uniform mat4 eawr_sph_fill_g;
 uniform mat4 eawr_sph_fill_b;
@@ -102,6 +103,7 @@ inline constexpr std::string_view shader_tail = R"GODOT(    vec3 frame_tangent =
     eawr_vertex_diffuse = clamp(eawr_diffuse * fill * eawr_light_scale.rgb * eawr_unit_light_scale + eawr_emissive,
         0.0, 1.0);
     UV += eawr_uv_offset;
+    UV += eawr_tread_offset;
 }
 
 void fragment() {

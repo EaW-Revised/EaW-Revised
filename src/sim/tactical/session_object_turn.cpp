@@ -188,6 +188,11 @@ core::Result<void> session_detail::Tick::object_turn_seam() {
                     if (formation != craft_prep_->minds->end()) {
                         row.formation_target = formation->second.target;
                         row.formation_moving = formation->second.mode == SquadronMode::move;
+                        const auto& frames = craft_prep_->squadron_frames;
+                        const auto frame = frames ? frames->find(formation_id) : std::map<EntityId, SquadronFrame>::const_iterator{};
+                        const auto* leader = frames && frame != frames->end() && craft_prep_->craft_views
+                            ? craft_view(frame->second.leader) : nullptr;
+                        row.escort_underway = escort_underway(formation->second, leader ? &leader->position : nullptr);
                     }
                     if (unit.durability) {
                         row.has_durability = true;

@@ -261,8 +261,10 @@ void BattleInput::collect_pick_units(const LiveSessionView& live, const BattleSc
         // LC-27: a visible land member can be across the fog boundary from its
         // parent. Keep the member as the target if the parent is out of sight.
         const auto& seen = live.snapshot_index().visible();
+        // #10794: what only the multiplayer cheat reveal draws is not picked or ordered at.
+        if (live.local_reveal() && !std::binary_search(seen.begin(), seen.end(), visible.entity)) continue;
         if (const auto squadron = squadron_of.find(visible.entity); squadron != squadron_of.end()
-            && (!land || !visible.hostile || live.reveal_all()
+            && (!land || !visible.hostile || (live.reveal_all() && !live.local_reveal())
                 || std::binary_search(seen.begin(), seen.end(), squadron->second))) {
             const auto* container = live.snapshot_index().instance(squadron->second);
             if (container == nullptr) continue;  // the squadron left the session
@@ -405,6 +407,7 @@ void BattleInput::refresh(LiveSessionView& live, const BattleScene& population, 
         replacement_tick_ = tick.tick;
     }
     refresh_pick_units(live, population, presented);
+    if (live.land_terrain()) world_ui_->refresh_land_reticles(live, population, units_);
     own_selection_ = false;
     movable_selection_ = false;
     for (auto& unit : units_) {
@@ -508,12 +511,51 @@ void BattleInput::clear_selection() noexcept {
     selection_.clear();
 }
 
+bool BattleInput::land_targeting() const {
+    if (!live_ || !live_->land_terrain()) return false;
+    const auto* orders = live_->order_input();
+    return placing_ || pool_drag_ || ability_target_ || special_target_source_ || beacon_gate_.armed
+        || (orders && orders->mode() != ui::OrderMode::none);
+}
+
+ui::SelectionDrag BattleInput::selection_drag(const std::array<float, 2> end) const {
+    if (!left_ || land_targeting()) return ui::SelectionDrag::none;
+    return ui::selection_drag(left_->moved, selection_.empty(), ui::drag_extent(left_->start, end),
+                              *world_ui_settings_.drag_select_distance);
+}
+
 void BattleInput::observe_pointer(const Ref<InputEvent>& event) {
     if (event.is_null()) return;
     if (const auto* motion = Object::cast_to<InputEventMouseMotion>(event.ptr())) {
         pointer_ = {static_cast<float>(motion->get_position().x), static_cast<float>(motion->get_position().y)};
+        if (left_ && live_ && live_->land_terrain() && !land_targeting()
+            && surface_at(*pointer_) != ui::DropSurface::world)
+            left_.reset();
     } else if (const auto* button = Object::cast_to<InputEventMouseButton>(event.ptr())) {
         pointer_ = {static_cast<float>(button->get_position().x), static_cast<float>(button->get_position().y)};
+        // Observe delivery before GUI/world routing, whichever owns the held card.
+        if (camera_sample_pending_ && camera_sample_pending_->starts_with("scripted wheel ") && placing_
+            && !scripted_points_.empty() && scripted_points_.back().at == *pointer_
+            && button->get_factor() == 1.0) {
+            const auto index = button->get_button_index();
+            if (index == MOUSE_BUTTON_WHEEL_UP || index == MOUSE_BUTTON_WHEEL_DOWN) {
+                note(*camera_sample_pending_ + (index == MOUSE_BUTTON_WHEEL_UP ? " in" : " out")
+                    + (button->is_pressed() ? " press" : " release"));
+            }
+        }
+        // The HUD can consume the release before the world sees it. Never retain a
+        // world drag after releasing over a control or starting a camera gesture.
+        if (left_ && live_ && live_->land_terrain()) {
+            const auto index = button->get_button_index();
+            if ((index == MOUSE_BUTTON_LEFT && !button->is_pressed() && surface_at(*pointer_) != ui::DropSurface::world)
+                || (button->is_pressed() && index == MOUSE_BUTTON_MIDDLE))
+                left_.reset();
+        }
+        // The minimap consumes this release before world input. Read its own
+        // modifiers here, even when the previous world click had different ones.
+        if (button->get_button_index() == MOUSE_BUTTON_RIGHT && !button->is_pressed()
+            && scene_ && scene_->domain() == sim::tactical::BattleDomain::land)
+            right_modifiers_ = {button->is_shift_pressed(), button->is_ctrl_pressed(), button->is_alt_pressed()};
     }
 }
 
@@ -527,7 +569,7 @@ void BattleInput::frame(LiveSessionView& live, const BattleScene& population, Ba
     }
     const std::optional<std::uint64_t> overview_sample = overview_sample_pending_;
     overview_sample_pending_.reset();
-    // The frame after a scripted middle gesture: its events reached the camera, which stepped.
+    // Sample the drawn camera again after the scripted middle gesture or cursor wheel.
     if (camera_sample_pending_ && frame_) {
         camera_samples_.push_back({*camera_sample_pending_ + " after", *frame_});
         camera_sample_pending_.reset();
@@ -752,8 +794,7 @@ void BattleInput::cursor_frame(const LiveSessionView& live, const BattleCamera& 
     if (right_start_) right_held_seconds_ += std::max(delta, 0.0);
     compass_frame(live);
     ui::CursorInput input;
-    input.dragging = left_ && left_->moved
-        && (ui::drag_extent(left_->start, left_->end) > *world_ui_settings_.drag_select_distance || selection_.empty());
+    input.dragging = left_ && selection_drag(left_->end) != ui::SelectionDrag::none;
     if (const auto* viewport = host_->get_viewport()) input.hud = viewport->gui_get_hovered_control() != nullptr;
     input.own_selection = own_selection_;
     input.movable_selection = movable_selection_;
@@ -788,12 +829,16 @@ void BattleInput::cursor_frame(const LiveSessionView& live, const BattleCamera& 
             || kind == sim::tactical::AbilityKind::fow_reveal_ping
             || kind == sim::tactical::AbilityKind::weaken_enemy || kind == sim::tactical::AbilityKind::buzz_droids
             || kind == sim::tactical::AbilityKind::corrupt_systems;
-        input.ability = point_target ? ui::CursorTarget::space_position : ui::CursorTarget::enemy;
+        const bool friendly_target = ui::ability_targets_friendly(ability_target_->ability);
+        input.ability = point_target ? ui::CursorTarget::space_position
+            : friendly_target ? ui::CursorTarget::friendly : ui::CursorTarget::enemy;
         // CU-09: an object ability's pointer is valid over a hostile contact that the aimed ability's authored
         // target filter admits (#7186, WHE-14); the rest of the order admission stays with the simulation.
         const auto hover_target = hovered_ ? (units_[*hovered_].part != sim::invalid_entity_id
             ? units_[*hovered_].part : units_[*hovered_].entity) : sim::invalid_entity_id;
+        const auto* hover_instance = friendly_target && hovered_ ? live.snapshot_index().instance(hover_target) : nullptr;
         input.ability_valid = point_target ? pointer_ && ability_point(*pointer_, live).has_value()
+            : friendly_target ? hover_instance != nullptr && live.is_ally_of_local(hover_instance->owner)
             : hovered_hostile_ && (hover_target == sim::invalid_entity_id || ability_filter_admits(hover_target, live));
         // CU-12: movement passability must not replace the point ability's invalid pointer.
         if (point_target) input.passable = true;

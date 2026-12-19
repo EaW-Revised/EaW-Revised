@@ -239,6 +239,7 @@ public:
         return unit.part ? unit.part : unit.entity;
     }
     [[nodiscard]] std::optional<std::array<std::array<double, 2>, 4>> ground_corners(double height) const;
+    void land_minimap_look(double x, double y, bool double_click, const LiveSessionView& live, BattleCamera& view);
     bool minimap_move(double x, double y, bool double_click, LiveSessionView& live);
     // TT-6..TT-13 (#9832, docs/behaviour/tactical-camera-tether.md): the tether camera keeps the tactical camera looking at the
     // first selected unit. update_tether runs once per frame after the live step has composed the unit's presented position,
@@ -282,6 +283,8 @@ private:
         std::array<float, 2> end{};
         bool moved{};
     };
+    [[nodiscard]] bool land_targeting() const;
+    [[nodiscard]] ui::SelectionDrag selection_drag(std::array<float, 2> end) const;
     void collect_pick_units(const LiveSessionView& live, const BattleScene& population,
                             std::vector<ui::BattleUnit>& rows) const;
     void refresh_pick_units(const LiveSessionView& live, const BattleScene& population, bool presented);

@@ -677,9 +677,27 @@ void extraction_contracts() {
     eawr::testing::remove_temp_directory(root);
 }
 
+// SGC-17: the authored device widths of one pixel size; other sizes and damaged files give none.
+void device_width_contracts() {
+    std::vector<std::byte> file;
+    const auto put = [&](const std::uint32_t value, const int bytes) {
+        for (int shift = (bytes - 1) * 8; shift >= 0; shift -= 8) file.push_back(static_cast<std::byte>(value >> shift));
+    };
+    put(0x00010000U, 4); put(1U, 2); put(0U, 6);
+    put(0x68646D78U, 4); put(0U, 4); put(28U, 4); put(16U, 4);
+    put(0U, 2); put(1U, 2); put(8U, 4);
+    put(11U, 1); put(9U, 1); put(7U, 1); put(3U, 1); put(9U, 1); put(0U, 3);
+    const auto widths = fonts::device_widths(file, 11);
+    expect(widths.size() == 6U && widths[0] == 7U && widths[1] == 3U && widths[2] == 9U, "device widths are read by glyph");
+    expect(fonts::device_widths(file, 12).empty(), "a size the face does not author has no device widths");
+    file.resize(file.size() - 4U);
+    expect(fonts::device_widths(file, 11).empty(), "a truncated table has no device widths");
+}
+
 } // namespace
 
 void font_contracts() {
+    device_width_contracts();
     sfnt_contracts();
     cache_contracts();
     system_face_contracts();

@@ -8,6 +8,7 @@
 #include "eawr/presentation/ui/selection.hpp"
 #include "ui_test_support.hpp"
 #include "../../apps/viewer/src/squadron_pick_index.hpp"
+#include "../../apps/viewer/src/land_hardpoint_ui.hpp"
 
 #include <algorithm>
 #include <array>
@@ -67,6 +68,48 @@ void squadron_pick_order() {
     index.rebuild(rows);
     compare(20);
     compare(42);
+}
+
+void land_selection_bars() {
+    // Two members, a vehicle with its own wrapper and a separate squad of
+    // the same type. Each visible pick belongs to the command root it selects.
+    std::array<ui::BattleUnit, 4> picks{};
+    for (auto& pick : picks) {
+        pick.own = true;
+        pick.screen = std::array{110.0F, 80.0F};
+        pick.type = 9;
+    }
+    picks[0].entity = picks[2].entity = 20;
+    picks[1].entity = 30;
+    picks[3].entity = 40;
+    picks[0].part = 21;
+    picks[1].part = 31;
+    picks[2].part = 22;
+    picks[3].part = 41;
+    picks[2].screen = std::array{450.0F, 80.0F};
+    picks[3].screen = std::array{470.0F, 80.0F};
+    ui::Selection selected;
+    expect(ui::land_bar_groups(picks, selected).empty(), "idle land units have no selection bar");
+    expect(selected.click(20, {}, picks, {0, 0, 640, 480}), "a member click selects its land squad");
+    auto bars = ui::land_bar_groups(picks, selected);
+    expect(bars.size() == 1 && bars[0].root == 20 && bars[0].slots == std::vector<std::size_t>{0, 2},
+        "one bar keeps both visible members without requiring hover");
+    expect(selected.box(ui::drag_rect({200, 180}, {50, 20}), false, picks), "reverse drag selects the squad and vehicle");
+    bars = ui::land_bar_groups(picks, selected);
+    expect(bars.size() == 2 && bars[0].slots == std::vector<std::size_t>{0, 2}
+        && bars[1].root == 30 && bars[1].slots == std::vector<std::size_t>{1},
+        "the whole squad contributes even when only one member was boxed");
+    picks[0].hostile = true;
+    picks[1].controlled = false;
+    bars = ui::land_bar_groups(picks, selected);
+    expect(bars.size() == 1 && bars[0].slots == std::vector<std::size_t>{2},
+        "hostile or no-longer-controlled picks cannot contribute on a stale selection");
+    picks[0].hostile = false;
+    picks[0].own = false;
+    picks[1].neutral = true;
+    picks[1].controlled = true;
+    expect(ui::land_bar_groups(std::span(picks).first(2), selected).empty(),
+        "no selection bars remain after the last visible own bodies leave the pick list");
 }
 
 void owner_names() {
@@ -413,6 +456,8 @@ void authored_world_ui() {
     if (!stock || !override) return;
     expect(ui::selection_blob_texture(stock.value(), "custom") == "old.tga"
         && ui::selection_blob_texture(override.value(), "CUSTOM") == "modded.tga", "custom material and override choose authored second texture");
+    expect(ui::selection_blob_texture(override.value(), "custom", "Texture_Name") == "mask.tga",
+        "the land ring's cut-out is the first authored texture");
     expect(!ui::selection_blob_texture(override.value(), "Incomplete") && !ui::selection_blob_texture(override.value(), "missing"),
         "missing material or visible texture remains unresolved");
     const auto a = ui::world_ui_settings(stock.value()), b = ui::world_ui_settings(override.value());
@@ -787,6 +832,113 @@ void stable_icon_grid() {
     expect(!grid.position(cell, 110) && !grid.position({3, 4}, 200), "stable grid: no held cells releases all slots");
 }
 
+void land_reticles() {
+    namespace view = presentation::godot_backend;
+    namespace tactical = sim::tactical;
+    tactical::CombatProfile combat;
+    tactical::DurabilityProfile health;
+    health.hardpoints.resize(8);
+    for (auto& part : health.hardpoints) part.destroyable = true;
+    // Two passive generators, two main guns and four small guns. Aim rows are
+    // keyed by the original slot, independent of gun count or vector position.
+    for (const auto slot : {7U, 1U, 4U, 3U, 6U, 2U, 5U, 0U}) combat.hardpoints.push_back({slot, {}, true, 0});
+    for (std::uint32_t slot = 0; slot < 8; ++slot)
+        expect(view::land_reticle_bone(&combat, &health, slot, slot) == slot,
+            "a resolved targetable land slot includes passive equipment and bone zero");
+    combat.hardpoints.pop_back();
+    health.hardpoints[2].destroyable = false;
+    combat.hardpoints.front().targetable = false;
+    expect(!view::land_reticle_bone(&combat, &health, 0, 0)
+        && !view::land_reticle_bone(&combat, &health, 1, std::nullopt)
+        && !view::land_reticle_bone(&combat, &health, 2, 2)
+        && !view::land_reticle_bone(&combat, &health, 7, 7)
+        && !view::land_reticle_bone(nullptr, &health, 3, 3)
+        && !view::land_reticle_bone(&combat, nullptr, 3, 3)
+        && view::land_reticle_bone(&combat, &health, 6, 9U) == 9U,
+        "no marker for absent aim, socket, destroyability, targetability or host profile, without shifting later slots");
+
+    ui::BattleUnit member;
+    member.entity = 40;
+    member.type = 400;
+    member.part = 42;
+    member.part_type = 420;
+    member.hostile = true;
+    auto other = member;
+    other.part = 41;
+    expect(view::matches_reticle(member, 40, 42) && !view::matches_reticle(other, 40, 42)
+        && !view::matches_reticle(member, 40, 40), "hover tracks the exact visible body of the squad");
+    tactical::TacticalInstance body;
+    body.entity_id = 42;
+    body.type_id = 420;
+    const auto full = sim::math::Fixed::from_raw(sim::math::Fixed::scale);
+    auto& pool = body.durability.emplace();
+    pool.hull = full;
+    pool.hardpoints.resize(8);
+    for (auto& part : pool.hardpoints) part.health = part.max_health = full;
+    expect(view::land_reticle_standing(member, &body, 7)
+        && !view::land_reticle_standing(member, nullptr, 7)
+        && !view::land_reticle_standing(other, &body, 7)
+        && !view::land_reticle_standing(member, &body, 8), "missing host or slot cannot inherit another body's marker");
+    body.script_hidden = true;
+    expect(!view::land_reticle_standing(member, &body, 7), "a script-hidden body publishes no part target");
+    body.script_hidden = false;
+    body.arrival = 0;
+    expect(!view::land_reticle_standing(member, &body, 7), "a hidden arrival has no clickable equipment");
+    body.arrival.reset();
+    body.stealth_on = true;
+    expect(!view::land_reticle_standing(member, &body, 7), "a cloak hides its attachments");
+    body.stealth_on = false;
+    pool.hardpoints[0].state = tactical::HardpointState::destroyed;
+    pool.hardpoints[2].enabled = false;
+    pool.hardpoints[3].health = {};
+    expect(!view::land_reticle_standing(member, &body, 0) && !view::land_reticle_standing(member, &body, 2)
+        && !view::land_reticle_standing(member, &body, 3) && view::land_reticle_standing(member, &body, 1),
+        "destroyed, disabled hostile and zero-health parts lose hit targets independently");
+    pool.max_shields = full;
+    pool.shields_online = true;
+    expect(view::show_shield_pool(true, pool), "losing one generator leaves the published shield");
+    pool.hardpoints[1].state = tactical::HardpointState::destroyed;
+    pool.shields_online = false;
+    expect(!view::show_shield_pool(true, pool) && view::show_shield_pool(false, pool)
+        && view::land_reticle_standing(member, &body, 7), "last generator loss removes only the land shield bar");
+    pool.hull = {};
+    expect(!view::land_reticle_standing(member, &body, 7), "no wreck reticles");
+    pool.hull = full;
+    pool.hardpoints.clear();
+    expect(!view::land_reticle_standing(member, &body, 0), "gun-only vehicle has no equipment pool");
+
+    ui::CommandScheduler sink(1);
+    ui::OrderInput orders(sink);
+    orders.set_selection({9});
+    const auto attack = [&](const ui::BattleUnit& unit, const std::optional<std::uint32_t> slot) {
+        ui::WorldPick pick{{}, unit.entity, unit.hostile, unit.own, false};
+        if (slot) view::aim_reticle(pick, unit, *slot);
+        const auto issued = orders.world_command(pick);
+        expect(issued && issued.value(), "a hostile reticle or hull issues a world command");
+    };
+    attack(member, 7);
+    attack(member, std::nullopt);
+    ui::BattleUnit structure;
+    structure.entity = 60;
+    structure.hostile = true;
+    orders.arm(ui::OrderMode::attack);
+    attack(structure, 0);
+    attack(structure, 1);
+    const auto commands = sink.take(0);
+    expect(commands.size() == 4 && commands[0].units == std::vector<sim::EntityId>{9}
+        && commands[0].payload == tactical::CommandPayload{tactical::AttackPayload{42, 7}}
+        && commands[1].payload == tactical::CommandPayload{tactical::AttackPayload{40, tactical::attack_hull}}
+        && commands[2].payload == tactical::CommandPayload{tactical::AttackPayload{60, 0}}
+        && commands[3].payload == tactical::CommandPayload{tactical::AttackPayload{60, 1}},
+        "squad orders distinguish a member's slot, the wrapper hull and both independent Palace ability slots");
+    member.own = true;
+    member.hostile = false;
+    ui::WorldPick friendly{{}, member.entity, false, true, false};
+    view::aim_reticle(friendly, member, 1);
+    expect(friendly.entity == 40 && friendly.hardpoint == tactical::attack_hull,
+        "friendly equipment leaves the selection root and ordinary order intact");
+}
+
 void reticles() {
     expect(ui::hardpoint_reticle_tint(1.0F, false) == ui::Rgb{32, 255, 32}, "a healthy hardpoint is green");
     expect(ui::hardpoint_reticle_tint(0.5F, false) == ui::Rgb{255, 255, 32}, "a damaged one is yellow");
@@ -1010,6 +1162,7 @@ int main() {
     expect(ui::hero_world_identity(false, true), "WU-47: an explicit head admits an unnamed hero");
     expect(!ui::hero_world_identity(false, false), "WU-47: ordinary ships and generic identity alone get no head");
     squadron_pick_order();
+    land_selection_bars();
     owner_names();
     battle_side_rows();
     controller_owner_names();
@@ -1025,6 +1178,7 @@ int main() {
     dogfight_grid();
     stable_icon_grid();
     reticles();
+    land_reticles();
     reticle_size();
     reticle_xml();
     reticle_art_xml();

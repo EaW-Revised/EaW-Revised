@@ -52,8 +52,9 @@ as the [middle-button law](#middle-button-law-foc-pi-9) (PI-9). Implementation s
   and height as well. The wheel zooms and is ignored while the middle button is held.
 - **Held reinforcement unit (legacy EAWR-9910).** None of these camera controls (the middle drag and click, the Ctrl rotate and
   tilt, keyboard pan, edge scroll) is gated by a unit held out of the reinforcement pool; the middle button never
-  goes through the command bar that owns that drag. The wheel zooms there in the original; the remake gives it to
-  the held unit's facing (WR-X01, [reinforcements walk](walks/reinforcements.md#camera-controls-while-a-unit-is-held-legacy-9910)).
+  goes through the command bar that owns that drag. The wheel zooms there in the original. The remake consumes wheel
+  presses and releases until placement ends. Space units turn (WR-X01) and land companies keep the player's facing
+  (LC-42, [reinforcements walk](walks/reinforcements.md#camera-controls-while-a-unit-is-held-legacy-9910)).
 - **Scroll ramp and release (CAMIN-REL-1).** Keyboard pan and edge scroll are stepped once
   per rendered frame by the UI update. The wanted scroll speed for the frame already carries
   the frame's elapsed seconds (capped at one second), so holding a key or the edge pans at a

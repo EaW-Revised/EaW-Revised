@@ -114,7 +114,8 @@ bool DrapedSampleCache::update(const float x, const float y, const float new_sid
     return true;
 }
 
-std::optional<std::string> selection_blob_texture(const vfs::Vfs& filesystem, const std::string_view material) {
+std::optional<std::string> selection_blob_texture(const vfs::Vfs& filesystem, const std::string_view material,
+    const std::string_view texture_tag) {
     if (material.empty()) return std::nullopt;
     const auto doc = data::load_document(filesystem, "Data/XML/ShadowBlobMaterials.xml");
     if (!doc) return std::nullopt;
@@ -125,7 +126,7 @@ std::optional<std::string> selection_blob_texture(const vfs::Vfs& filesystem, co
         });
         if (match == node.attributes.end()) continue;
         for (const auto& child : node.children) {
-            if (!core::iequals(child.name, "Texture_Name_2")) continue;
+            if (!core::iequals(child.name, texture_tag)) continue;
             const auto value = core::trim(child.raw_text);
             if (!value.empty()) return std::string(value);
         }
@@ -243,6 +244,21 @@ BarVisibility bar_visibility(const BarUnit& unit) noexcept {
 
 bool bar_candidate(const bool hovered, const bool selected) noexcept {
     return hovered || selected;
+}
+
+std::vector<LandBarGroup> land_bar_groups(const std::span<const BattleUnit> visible, const Selection& selection) {
+    std::vector<LandBarGroup> groups;
+    if (selection.empty()) return groups;
+    std::unordered_map<sim::EntityId, std::size_t> by_root;
+    for (std::size_t slot = 0; slot < visible.size(); ++slot) {
+        const auto& unit = visible[slot];
+        if (unit.part == sim::invalid_entity_id || !unit.own || unit.neutral || unit.hostile
+            || !unit.controlled || !selection.contains(unit.entity)) continue;
+        const auto [found, inserted] = by_root.try_emplace(unit.entity, groups.size());
+        if (inserted) groups.push_back({unit.entity, {}});
+        groups[found->second].slots.push_back(slot);
+    }
+    return groups;
 }
 
 float bar_anchor_lift(const std::array<float, 3>& half_extent, const std::array<float, 3>& camera_up,

@@ -2,7 +2,7 @@
 
 #include "eawr/diagnostics/memory_capacity.hpp"
 
-// #455 (P2 gap 4, #83): the tactical space minimap of the command bar (docs/behaviour/foc-minimap.md).
+// #455 (P2 gap 4, #83): the tactical minimap of the command bar (docs/behaviour/foc-minimap.md).
 // Engine-free and presentation only: it reads what the local player sees in the newest snapshot and
 // where the camera looks. A left press or drag on it only moves the camera; a right click hands a
 // world point to the battle input, which orders the selection there as a right click on the world
@@ -49,7 +49,7 @@ struct RadarEventData {
 };
 [[nodiscard]] std::optional<RadarEventData> radar_event_data(const data::XmlNode* radar_map, std::string_view name);
 
-// MM-01, MM-05: RadarMap.xml's space settings and the GameConstants radar colours.
+// MM-01, MM-05: RadarMap.xml's tactical settings and the GameConstants radar colours.
 struct MinimapSettings {
     data::ui::Rgba8 background{12, 30, 51, 255};    // MM-14: <Color name="space"> under RadarMapSettings
     std::string backdrop{"i_radar_map_grid.tga"};   // Space_Backdrop_Texture_Name
@@ -79,11 +79,12 @@ struct MinimapSettings {
     // team mates in a campaign battle (1st mate first). Only factions with a valid, non-empty list have an entry.
     std::vector<std::pair<std::string, std::vector<data::ui::Rgba8>>> faction_coop_colours;
     std::vector<core::Diagnostic> diagnostics;
+    bool land{};
 };
-// Any root may be null (the file is missing); its values keep FoC's.
+// Any root may be null. Missing files keep the domain's fallback settings.
 [[nodiscard]] MinimapSettings minimap_settings(const data::XmlNode* radar_map, const data::XmlNode* game_constants,
-                                               const data::XmlNode* factions = nullptr);
-[[nodiscard]] MinimapSettings minimap_settings(const vfs::Vfs& filesystem);
+                                               const data::XmlNode* factions = nullptr, bool land = false);
+[[nodiscard]] MinimapSettings minimap_settings(const vfs::Vfs& filesystem, bool land = false);
 // A faction's colour (any case), or nothing.
 [[nodiscard]] std::optional<data::ui::Rgba8> faction_colour(const MinimapSettings& settings, std::string_view faction,
     bool no_colorization = false);
@@ -134,6 +135,7 @@ struct MinimapTypeLooks {
     std::uint8_t hazard_kind{};                      // presentation report: field 1, storm 2, nebula 4
     bool visible_when_fogged{};                     // WNO-41: only the two early presentation gates
     std::optional<data::ui::Rgba8> no_colorization;
+    std::optional<double> land_scale{}; // Radar_Icon_Scale_Land
 };
 [[nodiscard]] MinimapTypeLooks minimap_type_looks(std::string_view type, const data::Catalog* objects);
 
@@ -359,7 +361,8 @@ struct MinimapFogCells {
     std::uint32_t tall{};
     std::shared_ptr<const std::vector<std::uint8_t>> values;
     std::shared_ptr<const std::vector<std::shared_ptr<const std::vector<std::uint8_t>>>> rows{};
-    [[nodiscard]] bool revealed(double x, double y) const noexcept;
+    [[nodiscard]] std::uint8_t visibility(double x, double y) const noexcept;
+    [[nodiscard]] bool revealed(double x, double y) const noexcept { return visibility(x, y) != 0; }
 };
 class MinimapFog final {
 public:
@@ -373,6 +376,8 @@ public:
                  bool show);
     // The same frame read from the fog cells instead of the revealers' circles.
     bool advance(const MinimapExtents& extents, const MinimapFogCells& cells, data::ui::Rgba8 fog, bool show);
+    // LC-85/87: one coherent observer grid, including its regrowth ramp.
+    bool advance_land(const MinimapExtents& extents, const MinimapFogCells& cells, data::ui::Rgba8 fog, bool show);
     // The shown texels, RGBA8 row by row, the top row (largest world Y) first.
     [[nodiscard]] std::span<const std::uint8_t> texels() const noexcept { return front_; }
     [[nodiscard]] std::uint32_t width() const noexcept { return width_; }
@@ -400,6 +405,7 @@ private:
     std::uint64_t passes_{};
     std::vector<std::uint8_t> front_;
     std::vector<std::uint8_t> back_;
+    std::optional<MinimapFogCells> land_source_;
 };
 
 // MM-13: the backdrop texture repeats this many times across the minimap on each axis.

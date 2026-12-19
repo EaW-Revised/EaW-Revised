@@ -59,15 +59,15 @@ namespace tactical = sim::tactical;
 
 std::vector<BuildButton> layout_build_buttons(const tactical::StationMenu& menu, const sim::math::Fixed credits,
     const std::array<std::size_t, tactical::build_queue_count>& queue_sizes, const std::size_t max_queue,
-    const std::size_t slots, const BuildOptionStateOf& state_of) {
+    const std::size_t slots, const BuildOptionStateOf& state_of, const bool pay_as_you_go) {
     std::vector<BuildButton> buttons;
-    update_build_buttons(buttons, menu, credits, queue_sizes, max_queue, slots, state_of);
+    update_build_buttons(buttons, menu, credits, queue_sizes, max_queue, slots, state_of, pay_as_you_go);
     return buttons;
 }
 
 void update_build_buttons(std::vector<BuildButton>& buttons, const tactical::StationMenu& menu, const sim::math::Fixed credits,
     const std::array<std::size_t, tactical::build_queue_count>& queue_sizes, const std::size_t max_queue,
-    const std::size_t slots, const BuildOptionStateOf& state_of) {
+    const std::size_t slots, const BuildOptionStateOf& state_of, const bool pay_as_you_go) {
     std::size_t shown = 0;
     for (std::size_t index = 0; index < menu.options.size() && shown < slots; ++index) {
         const auto& option = menu.options[index];
@@ -86,7 +86,7 @@ void update_build_buttons(std::vector<BuildButton>& buttons, const tactical::Sta
         button.build_frames = option.build_frames;
         const auto queue = static_cast<std::size_t>(option.queue);
         const bool room = queue < queue_sizes.size() && queue_sizes[queue] < max_queue;
-        const bool affordable = credits.raw() >= option.price.raw();
+        const bool affordable = pay_as_you_go || credits.raw() >= option.price.raw();
         // PU-61: the state says what stops an affordable-or-not button; room first, as FoC sets it.
         if (!affordable) {
             button.state = BuildButtonState::unaffordable;

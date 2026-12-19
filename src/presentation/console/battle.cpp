@@ -333,8 +333,12 @@ BattleResult execute_battle_line(const std::string_view line, const BattleFacts&
     if (tokens.values.empty()) return {};
     const auto* command = find_command(battle_commands(), tokens.values.front());
     if (command == nullptr) return refuse("TEXT_EAWR_CONSOLE_ERROR_UNKNOWN");
+    // #10794: a multiplayer `reveal` is local to this screen; it needs the host's permission but queues nothing.
+    const bool local_reveal = command->name == "reveal" && facts.multiplayer;
+    if (local_reveal && !facts.local_permitted) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
     // Simulation commands need the battle's permission; nothing is queued without it (the session refuses it as well).
-    if (command->kind != CommandKind::local && (!facts.permitted || facts.sequences == nullptr)) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
+    if (command->kind != CommandKind::local && !local_reveal && (!facts.permitted || facts.sequences == nullptr))
+        return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
     // Refuse unsupported land orders before reserving a sequence on the live scheduler.
     if (!facts.space && command->kind == CommandKind::simulation && command->name != "money"
         && command->name != "complete" && command->name != "reveal" && command->name != "damage"
@@ -386,6 +390,14 @@ BattleResult execute_battle_line(const std::string_view line, const BattleFacts&
     if (command->name == "money") return run_money(parsed, facts);
     if (command->name == "spawn") return run_spawn(parsed, facts);
     if (command->name == "kill") return run_kill(parsed, facts, silent);
+    if (local_reveal) {
+        // Only the typist's own screen changes: another faction's fog is not theirs to lift.
+        if (static_cast<tactical::PlayerId>(*parsed.values[0].id) != facts.me) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
+        BattleResult result;
+        result.key = "TEXT_EAWR_CONSOLE_REVEAL";
+        result.reveal = !restore;
+        return result;
+    }
     if (command->name == "reveal") return run_reveal(parsed, facts, restore);
     if (command->name == "selected") return run_selected(facts);
     if (command->name == "balance") return run_balance(parsed, facts);
@@ -460,7 +472,7 @@ bool BattleConsole::active() const { return refresh(); }
 
 CheatStatus BattleConsole::cheats() const {
     if (!refresh()) return {};
-    return {facts_.permitted, link_.cheats_used()};
+    return {facts_.permitted || facts_.local_permitted, link_.cheats_used()};
 }
 
 const NameIndex& BattleConsole::names() const {
@@ -485,6 +497,10 @@ ConsoleHost::ModeOutcome BattleConsole::run(const std::string_view line, const C
     if (result.debug_ids) {
         if (!link_.set_debug_ids(*result.debug_ids)) return {true, text("TEXT_EAWR_CONSOLE_ERROR_CONTEXT")};
         return {false, text(*result.debug_ids ? "TEXT_EAWR_CONSOLE_DEBUG_IDS_ON" : "TEXT_EAWR_CONSOLE_DEBUG_IDS_OFF")};
+    }
+    if (result.reveal) {
+        if (!link_.set_reveal(*result.reveal)) return {true, text("TEXT_EAWR_CONSOLE_ERROR_CONTEXT")};
+        return {false, text(*result.reveal ? "TEXT_EAWR_CONSOLE_REVEAL_LOCAL_ON" : "TEXT_EAWR_CONSOLE_REVEAL_LOCAL_OFF")};
     }
     if (result.speed_rate) {
         if (!link_.set_speed(*result.speed_rate)) return {true, text("TEXT_EAWR_CONSOLE_ERROR_CONTEXT")};

@@ -61,6 +61,9 @@ enum class Phase : std::size_t {
     tick_object_scripts, tick_history,
     // Inside the object-script service (serial, wall): attachment reconcile, due-pump admission, the scheduler service.
     obj_reconcile, obj_admission, obj_service,
+    // Inside a story service (serial, wall; the start step's hitch): the engine's preparation, the script run, the engine's
+    // take, the global writes and the plot commit; a script's creation (its copy of the world, its probe) and the publication.
+    story_prepare, story_run, story_take, story_globals, story_commit, spawn_create, spawn_probe, native_publish,
     // Battle hand-off on the sim thread (#9640; serial, wall): the entry service call and what it and stage_battle spend it on.
     be_entry_service, be_stage, be_stage_scripts, be_stage_create, be_stage_scripted, be_stage_hash, be_res_prep, be_res_reach_possible, be_res_prepare, be_res_reach_selected, be_res_build, be_res_rules, be_res_reach_exact, be_res_content, be_res_bind,
     pub_capture_saves, pub_save_sections, pub_views, pub_battle_frame, pub_preparation,
@@ -105,6 +108,7 @@ inline constexpr std::array<std::string_view, static_cast<std::size_t>(Phase::co
     "tick_apply_returns", "tick_finish_step", "tick_publish",
     "tick_object_scripts", "tick_history",
     "obj_reconcile", "obj_admission", "obj_service",
+    "story_prepare", "story_run", "story_take", "story_globals", "story_commit", "spawn_create", "spawn_probe", "native_publish",
     "be_entry_service", "be_stage", "be_stage_scripts", "be_stage_create", "be_stage_scripted", "be_stage_hash", "be_res_prep", "be_res_reach_possible", "be_res_prepare", "be_res_reach_selected", "be_res_build", "be_res_rules", "be_res_reach_exact", "be_res_content", "be_res_bind",
     "pub_capture_saves", "pub_save_sections", "pub_views", "pub_battle_frame", "pub_preparation",
     "bld_prefix", "bld_upgrades", "bld_main", "bld_form", "bld_content", "bld_arrivals", "bce_start", "bce_content", "cec_identity", "cec_session", "cec_rest", "sc_sensors", "sc_durability", "sc_motion", "sc_combat", "sc_abilities", "sc_drop",

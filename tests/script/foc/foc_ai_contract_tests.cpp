@@ -2479,6 +2479,7 @@ int main(int argc, char** argv) {
         else if (mode == "--spending-pad-states") spending_pad_states();
         else if (mode == "--spending-wallet") spending_wallet_reservations();
         else if (mode == "--spending-pad-refunds") spending_pad_refunds();
+        else if (mode == "--pad-built-structure") pad_built_structure_joins_no_taskforce();
         else if (mode == "--reachable-target") { reachable_target_contract(); find_target_reach_contract(); retail_soft_error_contract(); }
         else if (mode == "--installed-galactic-freestore") installed_galactic_freestore();
         else if (mode == "--installed-tsw-plan") installed_stock_fire_death_star();
@@ -2568,6 +2569,7 @@ int main(int argc, char** argv) {
     hazard_plan_events();
     squadron_ability_context();
     squadron_lost_order_context();
+    squadron_escort_underway_context();
     squadron_target_in_range();
     buzz_droids_lua_point();
     buzz_droids_lua_point(true);
@@ -2611,6 +2613,7 @@ int main(int argc, char** argv) {
     production_lifecycle();
     spending_pad_states();
     spending_pad_refunds();
+    pad_built_structure_joins_no_taskforce();
     spending_wallet_reservations();
     allied_resource_upgrade_selection();
     completed_purchases_are_available();

@@ -80,6 +80,8 @@ void SpacePopulation::write_report(std::ostream& output, const std::string_view 
         for (std::size_t ship = 0; ship < live_decisions_.size(); ++ship) {
             if (!live_decisions_[ship]) continue;
             const Options::PlacedShip& placed = options_.placed_ships[ship];
+            if (placed.breakoff && domain() == sim::tactical::BattleDomain::land
+                && (!live_shown_[ship] || !live_transforms_[ship] || live_retired_[ship])) continue;
             ++(placed.death_clone ? clones_drawn
                : placed.breakoff  ? breakoffs_drawn
                : placed.launch_slot ? launch_slots_drawn
@@ -128,6 +130,7 @@ void SpacePopulation::write_report(std::ostream& output, const std::string_view 
         };
         for (std::size_t ship = 0; ship < live_decisions_.size(); ++ship) {
             if (!live_decisions_[ship]) continue;
+            if (domain() == sim::tactical::BattleDomain::land && options_.placed_ships[ship].breakoff) continue;
             output << (first_bounds ? "" : ", ") << "{\"entity\": " << options_.placed_ships[ship].live_entity
                    << ", \"type\": " << json(options_.placed_ships[ship].object_id) << ", \"low\": ";
             if (ship < live_bounds_.size() && live_bounds_[ship]) {
@@ -165,6 +168,7 @@ void SpacePopulation::write_report(std::ostream& output, const std::string_view 
         bool first_lod_unit = true;
         for (std::size_t ship = 0; ship < live_decisions_.size(); ++ship) {
             if (!live_decisions_[ship]) continue;
+            if (domain() == sim::tactical::BattleDomain::land && options_.placed_ships[ship].breakoff) continue;
             const auto& decision = decisions_[*live_decisions_[ship]];
             const auto& placement = scene_->placements[decision.scene_ordinal];
             std::map<int, std::size_t> counts;
@@ -230,35 +234,111 @@ void SpacePopulation::write_report(std::ostream& output, const std::string_view 
         }
         output << "}}";
     }
-    output << ", \"hardpoint_turrets\": [";
+    const bool land = domain() == sim::tactical::BattleDomain::land;
+    std::set<sim::EntityId> submitted;
+    if (land) for (const auto& instance : instances_) submitted.insert(instance.entity_id);
+    const auto shown = [&](const std::size_t ship) {
+        if (!live_transforms_[ship] || !live_shown_[ship] || live_retired_[ship]) return false;
+        if (!land) return true;
+        const auto& placed = options_.placed_ships[ship];
+        if (!live_ship_drawn(ship) || live_stealth_[ship] || live_death_clone_[ship]
+            || placed.death_clone || placed.placement_preview || placed.breakoff) return false;
+        // A destroyed attachment can be reported as absent only on a still submitted body.
+        const auto pieces = piece_index_.pieces(ship);
+        return std::any_of(pieces.begin(), pieces.end(), [&](const std::size_t index) {
+            const auto& piece = pieces_[index];
+            return !piece.shield && !piece.cloak && submitted.contains(piece.instance.entity_id);
+        });
+    };
+    if (land) {
+        output << ", \"hardpoint_attachments\": [";
+        bool first = true;
+        for (std::size_t ship = 0; ship < live_decisions_.size(); ++ship) {
+            if (!shown(ship)) continue;
+            const auto& placed = options_.placed_ships[ship];
+            const auto decision = *live_decisions_[ship];
+            const auto& parts = decisions_[decision].hardpoints;
+            const auto& states = hardpoint_states_[decision];
+            for (std::size_t slot = 0; slot < parts.size() && slot < states.size(); ++slot) {
+                if (parts[slot].model.empty() || !live_attachment_bound(ship, slot)) continue;
+                output << (first ? "" : ", ") << "{\"entity\": " << placed.live_entity
+                       << ", \"hardpoint\": " << slot << ", \"model\": " << json(parts[slot].model)
+                       << ", \"state\": " << json(scene::to_string(states[slot]))
+                       << ", \"shown\": " << (attachment_marks_.shown(decision, slot) ? "true" : "false") << "}";
+                first = false;
+            }
+        }
+        output << "]";
+    }
     bool first_turret = true;
+    const auto write_turret = [&](const std::size_t ship, const TurretBinding& binding,
+        const std::vector<animation::BonePose>& bones, const sim::math::Mat3x4& frame,
+        const std::optional<std::uint32_t> hardpoint) {
+        if (!binding.applied || binding.turret >= bones.size()) return;
+        if (land) {
+            if (hardpoint) {
+                const auto& states = hardpoint_states_[*live_decisions_[ship]];
+                if (*hardpoint >= states.size() || states[*hardpoint] == scene::HardpointState::destroyed) return;
+            }
+            // A slot can still own a palette when visibility removed its mesh from this frame.
+            const auto pieces = piece_index_.pieces(ship);
+            if (std::none_of(pieces.begin(), pieces.end(), [&](const std::size_t index) {
+                const auto& piece = pieces_[index];
+                if (!piece.skinned || !submitted.contains(piece.instance.entity_id)) return false;
+                if (!hardpoint || binding.parent_model) return !piece.gate && !piece.shield && !piece.cloak;
+                return piece.gate && piece.gate->art == HardpointGate::Art::attached_model
+                    && piece.gate->hardpoint == *hardpoint;
+            })) return;
+        }
+        const auto& angles = *binding.applied;
+        const auto driven = angles.barrel ? binding.barrel.value_or(binding.turret) : binding.turret;
+        const bool muzzle = binding.muzzle && *binding.muzzle < bones.size() && (!land || bones[*binding.muzzle].visible);
+        const auto axis = muzzle ? *binding.muzzle : driven;
+        if (axis >= bones.size() || (land && (!bones[binding.turret].visible || !bones[axis].visible))) return;
+        output << (first_turret ? "" : ", ") << "{\"entity\": " << options_.placed_ships[ship].live_entity;
+        if (hardpoint) output << ", \"hardpoint\": " << *hardpoint;
+        output << ", \"yaw\": " << static_cast<double>(angles.yaw.raw()) / sim::math::Fixed::scale
+               << ", \"pitch\": " << static_cast<double>(angles.pitch.raw()) / sim::math::Fixed::scale;
+        if (land) {
+            // The final local +X distinguishes aiming from turning the whole vehicle.
+            const auto& local = bones[binding.turret].local_asset;
+            output << ", \"local_forward\": [" << local[0] << ", " << local[1] << ", " << local[2] << "]";
+        }
+        const auto& model = bones[axis].model_asset;
+        for (const bool direction : {false, true}) {
+            if (!direction && !muzzle) continue;
+            output << (direction ? ", \"forward\": [" : ", \"muzzle\": [");
+            for (std::size_t row = 0; row < 3; ++row) {
+                double value = direction ? 0.0 : static_cast<double>(frame.rows[row][3].raw()) / sim::math::Fixed::scale;
+                for (std::size_t col = 0; col < 3; ++col)
+                    value += static_cast<double>(frame.rows[row][col].raw()) / sim::math::Fixed::scale
+                        * model[(direction ? 0U : 12U) + col];
+                output << (row == 0 ? "" : ", ") << value;
+            }
+            output << "]";
+        }
+        output << "}";
+        first_turret = false;
+    };
+    if (land) {
+        output << ", \"object_turrets\": [";
+        for (std::size_t ship = 0; ship < turret_bindings_.size(); ++ship) {
+            if (!shown(ship) || !turret_bindings_[ship]) continue;
+            // Inline guns may have edited the hull again after its object turret.
+            write_turret(ship, *turret_bindings_[ship], contact_bones_[ship], *live_transforms_[ship], std::nullopt);
+        }
+        output << "]";
+        first_turret = true;
+    }
+    output << ", \"hardpoint_turrets\": [";
     for (std::size_t ship = 0; ship < hardpoint_turret_bindings_.size(); ++ship) {
-        if (!live_transforms_[ship] || !live_shown_[ship] || live_retired_[ship]) continue;
+        if (!shown(ship)) continue;
         for (const auto& [hardpoint, binding] : hardpoint_turret_bindings_[ship]) {
-            if (!binding.applied || !binding.muzzle) continue;
+            if (!binding.applied || (!land && !binding.muzzle)) continue;
             const auto frame = sim::math::compose(*live_transforms_[ship], binding.attachment_frame);
             if (!frame) continue;
             const auto& palette = binding.parent_model ? parent_hardpoint_turret_bindings_[ship]->pose : binding.pose;
-            const auto& muzzle = palette.bones[*binding.muzzle].model_asset;
-            output << (first_turret ? "" : ", ") << "{\"entity\": " << options_.placed_ships[ship].live_entity
-                   << ", \"hardpoint\": " << hardpoint
-                   << ", \"yaw\": " << static_cast<double>(binding.applied->yaw.raw()) / sim::math::Fixed::scale
-                   << ", \"pitch\": " << static_cast<double>(binding.applied->pitch.raw()) / sim::math::Fixed::scale;
-            // Actual uploaded skeleton, placed through the same attachment/ship frame.
-            for (const bool direction : {false, true}) {
-                output << (direction ? ", \"forward\": [" : ", \"muzzle\": [");
-                for (std::size_t row = 0; row < 3; ++row) {
-                    double value = direction ? 0.0 : static_cast<double>(frame.value().rows[row][3].raw())
-                        / sim::math::Fixed::scale;
-                    for (std::size_t axis = 0; axis < 3; ++axis)
-                        value += static_cast<double>(frame.value().rows[row][axis].raw()) / sim::math::Fixed::scale
-                            * muzzle[(direction ? 0U : 12U) + axis];
-                    output << (row == 0 ? "" : ", ") << value;
-                }
-                output << "]";
-            }
-            output << "}";
-            first_turret = false;
+            write_turret(ship, binding, palette.bones, frame.value(), hardpoint);
         }
     }
     output << "]";

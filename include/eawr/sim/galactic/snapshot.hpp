@@ -77,11 +77,14 @@ struct PlanetIncomeForecast {
     // mechanism and per income source object. The rows sum exactly to `actual`; a difference the named mechanisms do
     // not explain is an `other` row. Derived from the same pure contribution the cycle pays; never encoded or hashed.
     struct Line {
-        enum class Kind : std::uint8_t { base, black_market, source, gambling, alignment, political, trade, other, blocked };
+        // The corresponding identities are checkpointed in IncomeState; these values are wire-stable.
+        enum class Kind : std::uint8_t { base = 0, black_market = 1, source = 2, gambling = 3,
+            alignment = 4, political = 5, trade = 6, other = 7, blocked = 8 };
         Kind kind{};
         TypeId source_type{}; // source and gambling rows: the income object's type
         math::Fixed income;
         std::uint32_t ability{}; // source rows: the block's authored position (WGEP-168); other rows: 0
+        EntityId source{}; // source and gambling rows: stable identity for ordering
         friend bool operator==(const Line&, const Line&) = default;
     };
     std::optional<std::vector<Line>> breakdown;
@@ -124,6 +127,7 @@ struct NativeSnapshotChanges {
     std::optional<PoliticalControlSetup> control{};
     std::optional<std::vector<PopulationTotal>> population{};
     std::optional<ObserverSetup> observer{};
+    std::optional<IncomeState> income{};
     std::optional<VictoryState> victory{};
     std::optional<std::vector<ObservedProductionOffer>> production_offers{};
     std::shared_ptr<const std::vector<ObservedPlanet>> observations{};
@@ -324,7 +328,10 @@ public:
         return population_;
     }
     [[nodiscard]] const IncomeState* income() const noexcept {
-        if (native_base_) return native_base_->income();
+        if (native_base_) {
+            if (const auto* changes = native_column(NativeColumn::income)) return &*changes->income;
+            return native_base_->income();
+        }
         return *income_ ? &**income_ : nullptr;
     }
     [[nodiscard]] const EconomyCorruptionState* economy_corruption() const noexcept {
@@ -515,7 +522,7 @@ private:
     std::shared_ptr<const NativeSnapshotChanges> native_changes_{};
     IncomeBasisCell income_basis_cell_{};
     // Flattened immutable column owners: no predecessor snapshot recursion.
-    enum class NativeColumn : std::size_t { fleets, events, fleet_control, movement, economy, production, control, population, observer, victory, production_offers, observations, economy_forecast, originals, actors, observer_generation, economy_generation, ability_services, count };
+    enum class NativeColumn : std::size_t { fleets, events, fleet_control, movement, economy, production, control, population, observer, income, victory, production_offers, observations, economy_forecast, originals, actors, observer_generation, economy_generation, ability_services, count };
     std::array<std::shared_ptr<const NativeSnapshotChanges>, static_cast<std::size_t>(NativeColumn::count)> native_columns_{};
     [[nodiscard]] const NativeSnapshotChanges* native_column(NativeColumn column) const noexcept {
         return native_columns_[static_cast<std::size_t>(column)].get();

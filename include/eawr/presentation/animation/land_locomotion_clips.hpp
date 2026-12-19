@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 namespace eawr::presentation::animation {
 
@@ -22,9 +23,15 @@ enum class LandMotion { stopped, starting, moving, turning, stopping };
 enum class LandStartFrame { random, zero, carried, normalized };
 enum class LandTurnPhase { main, begin, end };
 inline constexpr std::uint32_t land_no_shot = 0xFFFFFFFFu;
-// How long after its last shot a stationary member keeps its attack stance (ATTACKIDLE), in 30 Hz ticks. A seam: the
-// retail stance ends with the target, which the land snapshot does not publish.
+// The ATTACKIDLE fallback hold in 30 Hz ticks for units without body aim.
 inline constexpr std::uint32_t land_attack_hold_ticks = 90;
+
+// Q5. One committed step per motion sample, independent of render frequency.
+// No override until a visible bearing exists. Directions are planar, in world
+// space for the shot or target and in asset space for the posed muzzle's +X.
+struct LandAimDirection { double x{}, y{}; };
+[[nodiscard]] std::optional<float> land_aim_yaw(std::optional<float> previous, float movement_yaw,
+    float degrees_per_tick, bool moving, LandAimDirection bearing, LandAimDirection muzzle) noexcept;
 struct LandClipInputs {
     // WLAN-01 and LSL-02: the rates below compare XML speeds in authored units per frame.
     void set_linear_speeds(float world_speed, float world_maximum, float land_multiplier, std::uint32_t logical_fps) noexcept;
@@ -51,7 +58,10 @@ struct LandClipChoice {
     bool loop{true};
     std::uint32_t stop_index{}; // zero-based MOVE_END variant
 };
-[[nodiscard]] LandClipChoice select_land_clip(const LandClipInputs& input) noexcept;
+// UA-04. Body weapons with a visible-target check supply its result. Other
+// members retain the timed stance.
+[[nodiscard]] LandClipChoice select_land_clip(const LandClipInputs& input,
+    std::optional<bool> tracking = std::nullopt) noexcept;
 // #6976 B: the speed the clip choice and its rate read: the squad's (steady) speed while the squad moves, else the member's own
 // (no squad, or a halted squad whose members still walk to their slots).
 [[nodiscard]] float land_clip_speed(float member_speed, float team_speed, bool has_team_speed) noexcept;

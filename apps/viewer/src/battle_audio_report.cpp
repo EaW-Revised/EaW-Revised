@@ -106,7 +106,12 @@ void BattleAudio::write_report(std::ostream& output) const {
         output << "]";
     };
     output << "  \"battle_audio\": {\"muted\": " << (options_.muted ? "true" : "false") << ", \"frames\": " << frames_
-           << ", \"sfx_events\": " << registry_.size() << ", \"space_3d\": {\"saturation_factor\": "
+           << ", \"sfx_events\": " << registry_.size();
+    if (options_.land) {
+        output << ", \"listener_current\": " << (listener_current_ ? "true" : "false")
+               << ", \"music_environment\": " << json(music_environment_);
+    }
+    output << (options_.land ? ", \"land_3d\": " : ", \"space_3d\": ") << "{\"saturation_factor\": "
            << space_.saturation_factor << ", \"rolloff_factor\": " << space_.rolloff_factor << ", \"listener_z\": "
            << space_.listener_z << ", \"available\": " << (spatial_audio_available_ ? "true" : "false")
            << ", \"spatial_starts\": " << spatial_starts_ << ", \"two_d_starts\": " << two_d_starts_
@@ -167,7 +172,7 @@ void BattleAudio::write_report(std::ostream& output) const {
     for (const auto& [handle, state] : event_states_)
         if (state.reason == "engine_cinematic_focus" && events_.active(handle)) ++cinematic_focus_active;
     output << ", \"engines\": {\"idle_speed\": " << engine_idle_speed_
-           << ", \"visits\": " << engine_visits_ << ", \"sources\": " << engine_states_.size()
+           << ", \"visits\": " << engine_visits_ << ", \"sources\": " << engine_states_.size() + land_loops_.size()
            << ", \"peak_sources\": " << engine_peak_ << ", \"transitions\": " << engine_transitions_
            << ", \"stops\": " << engine_stops_ << ", \"retired\": " << engine_retired_
            << ", \"hidden_updates\": " << engine_hidden_updates_ << ", \"fade_updates\": " << engine_fade_updates_
@@ -185,6 +190,7 @@ void BattleAudio::write_report(std::ostream& output) const {
            << ", \"rows\": [";
     bool ambient_first = true;
     for (const auto& row : ambient_rows_) {
+        if (options_.land && row.hidden) continue;
         output << (ambient_first ? "" : ", ") << "{\"tick\": " << row.tick << ", \"unit\": " << row.unit
                << ", \"moving\": " << (row.moving ? "true" : "false")
                << ", \"hidden\": " << (row.hidden ? "true" : "false") << "}";
@@ -367,10 +373,10 @@ void BattleAudio::write_report(std::ostream& output) const {
     output << ", \"script_sounds_refused\": " << script_refused_;
     strings("responses", response_log_);
     strings("abilities", ability_log_);
-    const auto starts = [&output, this](const char* name, const bool announcements) {
+    const auto starts = [&output](const char* name, const bool announcements, const std::vector<StartRow>& rows) {
         output << ", \"" << name << "\": [";
         bool first_row = true;
-        for (const StartRow& row : start_rows_) {
+        for (const StartRow& row : rows) {
             const bool announcement = row.reason.starts_with("sighting_") || row.reason.starts_with("speech_");
             if (announcement != announcements) continue;
             output << (first_row ? "" : ", ") << "{\"reason\": " << json(row.reason) << ", \"event\": " << json(row.event)
@@ -386,8 +392,9 @@ void BattleAudio::write_report(std::ostream& output) const {
         }
         output << "]";
     };
-    starts("ability_starts", false);
-    starts("announcement_starts", true);
+    starts("ability_starts", false, start_rows_);
+    starts("announcement_starts", true, start_rows_);
+    if (land_sfx_through_) starts("land_sfx_starts", false, land_sfx_rows_);
     strings("problems", problems_);
     const auto spreads = [&output](const char* name, const std::map<std::string, Spread>& values) {
         output << ", \"" << name << "\": {";

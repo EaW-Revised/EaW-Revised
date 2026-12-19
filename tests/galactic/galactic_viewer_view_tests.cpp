@@ -39,6 +39,9 @@
 #include <vector>
 
 using namespace eawr::viewer::galactic;
+// #10794: the console reveal is free in single player and needs the host's permission with other humans; off always works.
+static_assert(console_reveal_allowed(true, false, false) && console_reveal_allowed(true, true, true)
+    && !console_reveal_allowed(true, true, false) && console_reveal_allowed(false, true, false));
 
 namespace {
 
@@ -171,6 +174,31 @@ void ggs_02_known_ground_counts_and_ggs_04_local_launches() {
     }
 }
 
+// #10790: the index a pass over every planet uses answers exactly as the scans do, for every seat's player and planet.
+void indexed_ground_rosters_match_the_scans(const eawr::sim::galactic::GalacticSnapshot& snapshot) {
+    for (const auto& player : snapshot.players()) {
+        const auto index = ground_roster_index(snapshot, player.player_id);
+        for (const auto& planet : snapshot.planets()) {
+            const auto scanned = ground_roster(snapshot, player.player_id, planet.id);
+            const auto indexed = ground_roster(snapshot, player.player_id, planet.id, &index);
+            assert(indexed.accessible == scanned.accessible && indexed.contents_known == scanned.contents_known);
+            assert(indexed.count_known == scanned.count_known && indexed.allied == scanned.allied);
+            assert(indexed.destroyed == scanned.destroyed && indexed.size_known == scanned.size_known);
+            assert(indexed.count == scanned.count && indexed.structure_capacity == scanned.structure_capacity);
+            assert(indexed.structures_known == scanned.structures_known);
+            assert(indexed.structures.size() == scanned.structures.size() && indexed.companies.size() == scanned.companies.size());
+            for (std::size_t at = 0; at < scanned.companies.size(); ++at)
+                assert(indexed.companies[at].id == scanned.companies[at].id && indexed.companies[at].type == scanned.companies[at].type
+                    && indexed.companies[at].owner == scanned.companies[at].owner);
+            const auto stack = ground_stack(snapshot, player.player_id, planet.id, 6, true);
+            const auto from_index = ground_stack(snapshot, player.player_id, planet.id, 6, true, false, &index);
+            assert(bool(stack) == bool(from_index));
+            if (stack) assert(stack->count == from_index->count && stack->owner == from_index->owner
+                && stack->allied == from_index->allied && stack->companies.size() == from_index->companies.size());
+        }
+    }
+}
+
 // GGS-05 (owner rule 2026-11-16): while a local orbit fleet holding landable ground units is dragged, its planet's
 // ground control is the drop target whoever holds the surface and whatever is known of it; an unknown enemy surface
 // shows an empty stack (nothing revealed) and is never a launch source.
@@ -187,6 +215,7 @@ void hostile_ground_slot_shows_while_a_landing_fleet_is_held() {
     const gc::GalacticSnapshot snapshot(0, {}, setup.players, setup.planets, setup.routes,
         setup.fleets, {}, {}, setup.fleet_control, {}, {}, {}, {}, {}, setup.control,
         {}, {}, setup.observer);
+    indexed_ground_rosters_match_the_scans(snapshot);
     const auto roster = ground_roster(snapshot, 1, 101);
     assert(roster.accessible && !roster.allied && !roster.contents_known && !roster.count_known);
     assert(!ground_stack(snapshot, 1, 101, 6));           // unknown enemy ground: no stack at rest
@@ -234,6 +263,7 @@ void empty_ground_slot_returns_only_while_ground_units_are_held() {
     assert(!ground_stack(*orbit, 1, 101, 6));
     assert(!ground_drop_stack(*orbit, 1, 101, 6, 0));
     assert(!ground_drop_stack(*orbit, 1, 101, 6, 602)); // Space-only fleet.
+    indexed_ground_rosters_match_the_scans(*orbit);
     const auto roster = ground_roster(*orbit, 1, 101);
     assert(roster.accessible);
     assert(roster.allied);
@@ -294,6 +324,7 @@ void empty_owned_planet_without_a_base_is_a_ground_receiver() {
     assert(game->wait_for(2, std::chrono::seconds(5)));
     const auto snapshot = game->frame(gc::SeatId{1}).latest;
     assert(snapshot);
+    indexed_ground_rosters_match_the_scans(*snapshot);
     const auto roster = ground_roster(*snapshot, 1, 101);
     assert(roster.accessible);
     assert(!ground_stack(*snapshot, 1, 101, 6));                       // nothing landed: no slot at rest

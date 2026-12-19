@@ -1,4 +1,5 @@
 #include "eawr/sim/galactic/fleet_intelligence.hpp"
+#include "container_contents.hpp"
 
 #include "observer_internal.hpp"
 
@@ -354,11 +355,7 @@ std::vector<ObservedPlanetHeroes> observed_planet_heroes(const GalacticSnapshot&
     FlatTable<TypeId, const FleetDisplayType*> types;
     for (const auto& row : traits) types.emplace_back(row.type, &row);
     seal(types);
-    // Container contents: the movement owner keeps membership order, actor rows fill in when it has no row.
-    std::map<EntityId, std::vector<FleetMember>> contents;
-    for (const auto& row : snapshot.actor_records())
-        if (row.container) contents[row.container].push_back({row.id, row.current_type});
-    if (snapshot.movement()) for (const auto& row : snapshot.movement()->contents) contents[row.container] = row.children;
+    const detail::ContainerContents contents(snapshot);
     // The first NAMED hero of a ship: the ship itself, else the first one among its contents (depth first).
     std::function<std::optional<FleetMember>(const FleetMember&, std::size_t)> named_hero;
     named_hero = [&](const FleetMember& member, const std::size_t depth) -> std::optional<FleetMember> {
@@ -366,16 +363,22 @@ std::vector<ObservedPlanetHeroes> observed_planet_heroes(const GalacticSnapshot&
         const auto type = true_type(snapshot, member);
         const auto trait = flat_find(types, type);
         if (trait != types.end() && trait->second->named_hero) return FleetMember{member.id, type};
-        if (const auto inside = contents.find(member.id); inside != contents.end())
-            for (const auto& child : inside->second)
-                if (const auto found = named_hero(child, depth + 1)) return found;
-        return std::nullopt;
+        std::optional<FleetMember> found;
+        contents.visit(member.id, [&](const FleetMember& child) {
+            found = named_hero(child, depth + 1);
+            return found.has_value();
+        });
+        return found;
     };
+    // One pass over the observations, not one scan per visible planet (#10790).
+    FlatTable<PlanetId, const ObservedPlanet*> observed;
+    for (const auto& observation : snapshot.observations())
+        if (observation.player == local_player) observed.emplace_back(observation.planet, &observation);
+    seal(observed);
     FlatTable<PlanetId, const ObservedPlanet*> planets;
     for (const auto& row : visibility) {
         if (!row.current_visible.value_or(false)) continue;
-        for (const auto& observation : snapshot.observations())
-            if (observation.player == local_player && observation.planet == row.planet) { planets.emplace_back(row.planet, &observation); break; }
+        if (const auto at = flat_find(observed, row.planet); at != observed.end()) planets.emplace_back(row.planet, at->second);
     }
     seal(planets);
     std::vector<std::pair<PlanetId, ObservedPlanetHeroes>> found;

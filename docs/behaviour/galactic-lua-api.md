@@ -260,13 +260,13 @@ capture or debug-build walk yet (fidelity list); a debug-build walk would settle
   unavailable. `GameRandom.Get_Float` in a story script draws from the game stream in the forms of L-54.
 - **GA-25 Planet `Change_Owner(player)` in a galactic story script.** Exactly one argument, checked first. On a planet it is
   the planet-faction change of the `PLANET_FACTION` reward (WST-42), done at the call: the same owner does nothing; otherwise
-  the ground special structures go, the old owner's forces leave, the political-control modifiers go and the new owner gets
+  the ground special structures go, a human old owner's forces leave (another's are destroyed, below), the political-control modifiers go and the new owner gets
   the planet. What the script creates there afterwards stands, and `Get_Owner()` answers the new owner at once; other reads
-  see it from the next step. Ours: the old owner's forces leave at the call, before what the script creates next. Debug build: the object wrapper takes a planet to the same faction-change routine as that
+  see it from the next step. Ours: the forces the change removes (below) are gone for the script at the call, before what it creates next: a human old owner's leave, and for any other old owner every destroyed one reads as gone. Debug build: the object wrapper takes a planet to the same faction-change routine as that
   reward, and any other object to an object owner change, which ours does not host in story scripts (a script error).
-  Deviation (open): when the old owner is not the local player, the original destroys every orbiting fleet and landed
-  transport not of the new faction, third parties included, and schedules their heroes' respawn (debug build); ours sends
-  only the old owner's forces away, as `PLANET_FACTION` does.
+  When the old owner is not the local player, every orbiting fleet and landed transport not of the new faction is destroyed,
+  third parties included, and their named heroes are scheduled to respawn (debug build). Ours does the same, taking a human
+  seat's player as the local one, so every peer agrees.
 - **GA-26 `Get_Distance(x)` on a galactic object** takes exactly one argument, an object, planet or AI target, and answers
   the single-precision length between the two galactic positions. A fleet is where it is; any other unit is at its planet.
   A dead object answers nothing. An argument without a position is reported and then measured from the origin, as the

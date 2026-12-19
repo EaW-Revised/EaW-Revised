@@ -26,11 +26,6 @@ std::vector<const data::Definition*> layers(const data::Catalog& c, std::string_
 const data::XmlNode* child(const data::XmlNode& n, std::string_view name) {
     const data::XmlNode* r = nullptr; for (const auto& c : n.children) if (key(c.name) == key(name)) r = &c; return r;
 }
-core::Result<Fixed> number(const data::XmlNode* n) {
-    if (!n || data::retail::is_placeholder(n->raw_text)) return fail<Fixed>("missing required number");
-    data::tag_trace::used(n); auto value = data::retail::leading_number(n->raw_text);
-    return value ? core::Result<Fixed>::success(value->value) : fail<Fixed>("invalid " + n->name);
-}
 core::Result<Fixed> retail_number(const data::XmlNode* n, core::LoadNoteBuffer* notes = nullptr, std::string_view object = {}) {
     if (!n || data::retail::is_placeholder(n->raw_text)) return fail<Fixed>("missing required number");
     data::tag_trace::used(n); auto value = data::retail::float_value(n->raw_text);
@@ -216,21 +211,6 @@ core::Result<gc::EconomyCorruptionState> prepare_corruption_economy(const data::
         item.tech = static_cast<int>(ordinary("Tech_Level", gc::corruption_fixture::one, true).trunc_to_integer());
         item.base_cost = ordinary("Base_Cost_Credits", Fixed{});
         item.uncommon_multiplier = ordinary("Uncommon_Price_Multiplier", Fixed{});
-        // WGEP-104: an omitted tutorial value is unset in the original, so no default is inferred. Tutorial play leaves such an
-        // item out of the market; ordinary play never reads the tutorial values.
-        if (result.tutorial || child(node, "Tutorial_Tech_Level") || child(node, "Tutorial_Base_Cost_Credits")) {
-            auto tutorial = number(child(node, "Tutorial_Tech_Level")); auto tutorial_cost = number(child(node, "Tutorial_Base_Cost_Credits"));
-            if (!tutorial || !tutorial_cost || tutorial.value().raw() % Fixed::scale
-                || tutorial.value().trunc_to_integer() < std::numeric_limits<int>::min() || tutorial.value().trunc_to_integer() > std::numeric_limits<int>::max()) {
-                if (result.tutorial) {
-                    campaign_load_note(notes, "EAWR-LOAD-1210", &node, std::to_string(item.id), "Tutorial_Tech_Level/Tutorial_Base_Cost_Credits",
-                        "skip item", "WGEP-104: tutorial values unset", core::LoadCategory::unknown_degrade, core::LoadAction::skipped_object);
-                    continue;
-                }
-            } else {
-                item.tutorial_tech = static_cast<int>(tutorial.value().trunc_to_integer()); item.tutorial_base_cost = tutorial_cost.value();
-            }
-        }
         const auto supported = [&](Fixed value, std::string_view tag, Fixed minimum) {
             const auto bounded = std::clamp(value, minimum, Fixed::from_raw(gc::economy_arithmetic_bound_raw));
             if (bounded != value) campaign_load_note(notes, "EAWR-LOAD-1209", child(node, tag) ? child(node, tag) : &node,
@@ -240,6 +220,18 @@ core::Result<gc::EconomyCorruptionState> prepare_corruption_economy(const data::
         };
         item.base_cost = supported(item.base_cost, "Base_Cost_Credits", Fixed::from_raw(-gc::economy_arithmetic_bound_raw));
         item.uncommon_multiplier = supported(item.uncommon_multiplier, "Uncommon_Price_Multiplier", Fixed{});
+        // WGEP-104 / DEV-51: the original never sets an omitted tutorial value and reads whatever the memory holds; this project
+        // uses the item's ordinary value, so every machine agrees.
+        const auto taught = [&](std::string_view tag, Fixed fallback) {
+            const auto* n = child(node, tag);
+            if (n && !data::retail::is_placeholder(n->raw_text)) return ordinary(tag, fallback, true);
+            if (result.tutorial) campaign_load_note(notes, "EAWR-LOAD-1210", n ? n : &node, std::to_string(item.id), tag,
+                std::to_string(fallback.raw()) + "/" + std::to_string(Fixed::scale), "WGEP-104: unset in the original; ordinary value",
+                core::LoadCategory::unknown_degrade, core::LoadAction::default_used);
+            return fallback;
+        };
+        item.tutorial_tech = static_cast<int>(taught("Tutorial_Tech_Level", Fixed::from_raw(static_cast<std::int64_t>(item.tech) * Fixed::scale)).trunc_to_integer());
+        item.tutorial_base_cost = taught("Tutorial_Base_Cost_Credits", item.base_cost);
         result.items.push_back(item);
     }
     return core::Result<gc::EconomyCorruptionState>::success(std::move(result));

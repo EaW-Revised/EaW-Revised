@@ -44,12 +44,12 @@ headless replay hashes do not change.
   the weapon fires from there. How the stance ends is not read here.
   **On land (viewer):** the view reads each member's `weapon_fired` events and, for a member that stands
   still, plays `ATTACK` (variant 00; once per shot, restarted by the next shot, first blend 0.4 s, retail's initial
-  value) and then holds `ATTACKIDLE` for 90 ticks after its last shot, then blends back to idle over the stance
-  blend. **The 90-tick hold is a seam, unverified:** retail ends the stance with the target, and the land
-  snapshot does not publish a member's target, so the view cannot follow that. A model without `ATTACKIDLE` (the
-  walkers) shows `ATTACK` then idle. A member that moves keeps its movement clip. Not reproduced: the stance end
-  with the target (the 90-tick hold above), the idle-to-stance step before the first shot (the simulation fires at
-  once), the random variant among several `ATTACK` clips (variant 00 only), the overlay form, and the stance blend
+  value). Ordinary infantry body weapons use the visible target for `ATTACKIDLE` between shots and
+  while waiting to fire (land combat Q5). Losing the target lets the current attack finish and
+  releases the stance. Other units retain the unverified 90-tick hold after the last shot.
+  Models without `ATTACKIDLE` play `ATTACK` then idle. A moving member keeps its movement clip.
+  Unverified differences include first-shot timing (the simulation can fire immediately),
+  the random variant among several `ATTACK` clips (variant 00 only), the overlay form, and the stance blend
   drawn from the synchronized generator (a fixed spread by entity here). Presentation only.
 
 - **UA-05 Turret turn.** The turret behaviour requests only `POWERDOWN` and `POWERUP`. Aiming turns
@@ -187,6 +187,20 @@ headless replay hashes do not change.
 - **UA-P3** The clone shows at the unit's last drawn pose, from the first frame the unit is gone,
   and only when the local player saw the unit on that frame. Its clip clock counts whole ticks of
   the presentation clock (30 Hz) from the unit's last tick.
+  For a land infantry copy of the same type, the viewer blends from the last visible
+  member pose, including any interrupted movement or firing blend. It checks the slot
+  occupant and skeleton before copying the pose. Without a compatible sample it uses
+  the death clip directly. The death clip controls bone visibility throughout.
+  A live land member awaiting its first motion sample or missing the requested clip
+  uses its own bound idle, then `ATTACKIDLE` if available. With neither standing loop,
+  an existing live clip can continue. A model without a usable clip can still show its
+  rest pose.
+  To check the handoff, `test_naboo_rebel_rifle_death_handoff` follows a visible
+  rifleman from a firing stance into his own `DIE` clip. At one tick per frame, the
+  driven viewer admits the clone at presented tick `D−1` for destruction tick `D`.
+  The land capture reads the previous frame, so compare the arms and rifle in images
+  `D−1` and `D`, the surrounding frames and the end of the blend at `D+15`.
+  The pose trace alone cannot show whether the arms briefly spread into bind pose.
 - **UA-P4** A bone the clip marks invisible has its geometry collapsed to the bone's origin; the
   palette has no visibility of its own (UA-11 hides the mesh; the result on screen is the same).
 - **UA-P5** The fade of UA-08 is shown as removal at the end of the fade time; the view then

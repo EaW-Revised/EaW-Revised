@@ -24,6 +24,7 @@
 #include <limits>
 #include <optional>
 #include <thread>
+#include "eawr/core/stop_thread.hpp"
 
 namespace eawr::net::mapping {
 namespace {
@@ -37,7 +38,7 @@ struct Socket {
 };
 using Clock = std::chrono::steady_clock;
 constexpr auto timeout = std::chrono::milliseconds(1500);
-bool pending(std::stop_token stop, Clock::time_point end) {
+bool pending(core::stop_token stop, Clock::time_point end) {
     return !stop.stop_requested() && Clock::now() < end;
 }
 void pause() { std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
@@ -89,7 +90,7 @@ public:
         return core::Result<Route>::success({gateway, ntohl(target.sin_addr.s_addr)});
     }
     core::Result<Bytes> udp(std::uint32_t address, std::uint16_t port,
-        std::span<const std::uint8_t> request, std::stop_token stop, bool discovery) override {
+        std::span<const std::uint8_t> request, core::stop_token stop, bool discovery) override {
         Socket stream{socket::udp_open("0.0.0.0", 0).handle};
         if (stream.fd == socket::invalid) return fail<Bytes>("Could not open router UDP socket.");
         const auto end = Clock::now() + timeout;
@@ -125,7 +126,7 @@ public:
         return fail<Bytes>("Router discovery timed out or was cancelled.");
     }
     core::Result<std::string> http(const Url& url, std::string_view action,
-        std::string_view body, std::stop_token stop) override {
+        std::string_view body, core::stop_token stop) override {
         Socket stream{socket::connect(ipv4(url.address), url.port)};
         if (stream.fd == socket::invalid) return fail<std::string>("Could not connect to the UPnP gateway.");
         const auto end = Clock::now() + timeout;

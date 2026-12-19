@@ -3,7 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
-#include <stop_token>
+#include "eawr/core/stop_thread.hpp"
 #include <string>
 #include <vector>
 
@@ -16,5 +16,5 @@ std::optional<std::chrono::microseconds> rtt_from_answers(std::vector<std::chron
 // three probes unanswered counts as unreachable for the order (three probes cannot tell 0% from 25% loss, so this is a coarse
 // demotion, not a loss estimate). Blocks for at most `cap` plus 20 ms (the last request leaves 20 ms after the first) and checks `stop`.
 std::optional<std::chrono::microseconds> stun_rtt(const std::string& ipv4, std::uint16_t port, std::chrono::milliseconds cap,
-    std::stop_token stop = {});
+    eawr::core::stop_token stop = {});
 } // namespace eawr::net::relay

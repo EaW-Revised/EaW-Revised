@@ -39,6 +39,7 @@ std::shared_ptr<const GalacticSnapshot> GalacticSnapshot::native_view(
     if (view->native_changes_->control) view->native_columns_[static_cast<std::size_t>(NativeColumn::control)] = view->native_changes_;
     if (view->native_changes_->population) view->native_columns_[static_cast<std::size_t>(NativeColumn::population)] = view->native_changes_;
     if (view->native_changes_->observer) view->native_columns_[static_cast<std::size_t>(NativeColumn::observer)] = view->native_changes_;
+    if (view->native_changes_->income) view->native_columns_[static_cast<std::size_t>(NativeColumn::income)] = view->native_changes_;
     if (view->native_changes_->victory) view->native_columns_[static_cast<std::size_t>(NativeColumn::victory)] = view->native_changes_;
     if (view->native_changes_->production_offers) view->native_columns_[static_cast<std::size_t>(NativeColumn::production_offers)] = view->native_changes_;
     if (view->native_changes_->observations) view->native_columns_[static_cast<std::size_t>(NativeColumn::observations)] = view->native_changes_;

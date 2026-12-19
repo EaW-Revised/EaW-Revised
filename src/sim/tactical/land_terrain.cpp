@@ -113,10 +113,15 @@ std::optional<std::uint32_t> LandTerrain::movement_mask(const std::string_view n
     return found->bits;
 }
 
-std::optional<Fixed> LandTerrain::height_at(const Fixed x, const Fixed y) const {
+bool LandTerrain::in_sample_grid(const Fixed x, const Fixed y) const noexcept {
     const auto spacing = input_.spacing.raw();
-    if (x.raw() < 0 || y.raw() < 0 || x.raw() > spacing * (input_.width - 1)
-        || y.raw() > spacing * (input_.height - 1)) return std::nullopt;
+    return x.raw() >= 0 && y.raw() >= 0 && x.raw() <= spacing * (input_.width - 1)
+        && y.raw() <= spacing * (input_.height - 1);
+}
+
+std::optional<Fixed> LandTerrain::height_at(const Fixed x, const Fixed y) const {
+    if (!in_sample_grid(x, y)) return std::nullopt;
+    const auto spacing = input_.spacing.raw();
     const auto column = std::min(static_cast<std::uint32_t>(x.raw() / spacing), input_.width - 2);
     const auto row = std::min(static_cast<std::uint32_t>(y.raw() / spacing), input_.height - 2);
     const auto fx = math::divide(Fixed::from_raw(x.raw() - column * spacing), input_.spacing);
@@ -127,6 +132,20 @@ std::optional<Fixed> LandTerrain::height_at(const Fixed x, const Fixed y) const 
     const auto high = interpolate(input_.heights[index + input_.width], input_.heights[index + input_.width + 1], fx.value());
     if (!low || !high) return std::nullopt;
     return interpolate(*low, *high, fy.value());
+}
+
+std::optional<std::int32_t> LandTerrain::vertex_surface_at(const Fixed x, const Fixed y) const {
+    if (!in_sample_grid(x, y)) return std::nullopt;
+    return nearest_vertex_surface(x, y);
+}
+
+bool LandTerrain::provides_cover_at(const Fixed x, const Fixed y) const {
+    const auto clipped = [&](const Fixed axis, const std::uint32_t count) {
+        return std::clamp(axis, Fixed{}, Fixed::from_raw(input_.spacing.raw() * (count - 1)));
+    };
+    // LC-21: WLEN-32 material surface IDs for forest floor, shrubbery and tall grass.
+    const auto material = nearest_vertex_surface(clipped(x, input_.width), clipped(y, input_.height));
+    return material == 9 || material == 10 || material == 11;
 }
 
 std::optional<std::int32_t> LandTerrain::surface_at(const Fixed x, const Fixed y) const {

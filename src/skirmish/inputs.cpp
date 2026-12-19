@@ -309,6 +309,7 @@ constexpr std::string_view colour_prefix = "MP_Color_";
     const auto& object = effective.value();
     placement.element = object.type_name;
     placement.marker = scene::space_object_tags(object).marker;
+    placement.lua_script = text_of(object, "Lua_Script");
     for (const auto tag : {"Behavior", "SpaceBehavior"}) for (const auto& behavior : detail::tokens(text_of(object, tag))) {
         if (land_map && detail::iequals(tag, "Behavior") && detail::iequals(behavior, "REINFORCEMENT_POINT")) placement.reinforcement_point = true;
         if (detail::iequals(behavior, "DUMMY_SPECIAL_WEAPON_SOURCE")) placement.special_weapon_source = true;
@@ -316,6 +317,8 @@ constexpr std::string_view colour_prefix = "MP_Color_";
         if (detail::iequals(tag, "Behavior") && detail::iequals(behavior, "MARKER")) placement.marker_behavior = true;
         if (detail::iequals(tag, "Behavior") && detail::iequals(behavior, "HINT")) placement.hint_behavior = true;
     }
+    placement.ability_source = !land_map && (placement.marker || placement.marker_behavior)
+        && units::authors_automatic_ability(object, sim::tactical::BattleDomain::space);
     placement.victory_relevant = detail::boolean(text_of(object, "Victory_Relevant")).value_or(false);
     if (placement.tactical_super_weapon_target) placement.death_by_tsw_replacements = detail::tokens(text_of(object, "Death_By_TSW_Replacements"));
     placement.hull = detail::number(text_of(object, "Tactical_Health"));

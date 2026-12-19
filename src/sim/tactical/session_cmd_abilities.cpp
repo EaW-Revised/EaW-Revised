@@ -306,6 +306,15 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_spawned_
                 && !payload.position) return core::Result<RejectReason>::success(RejectReason::ability_unavailable);
             const auto position = payload.position && *payload.position != math::Vec3{}
                 ? *payload.position : holder->state.position;
+            if (payload.ability == AbilityKind::targeted_invulnerability) {
+                // WLAB-28 (#10843): a live friendly object (Friendly_Ability); the object is created at its position.
+                const auto& staged_units = phase.tracked_.value().staged.value();
+                const auto found = staged_units.find(payload.target);
+                if (found == staged_units.end() || !found->second.durability || found->second.durability->hull.raw() <= 0
+                    || !(found->second.state.owner == holder->state.owner
+                        || phase.impl_->allied(holder->state.owner, found->second.state.owner)))
+                    return core::Result<RejectReason>::success(RejectReason::ability_unavailable);
+            }
             if (payload.ability == AbilityKind::weaken_enemy && ability.spawned && ability.spawned->reach.raw() > 0
                 && !within_range(holder->state.position, position, ability.spawned->reach, RangeMetric::planar))
                 return core::Result<RejectReason>::success(RejectReason::ability_unavailable);
@@ -330,9 +339,15 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_spawned_
         auto position = holder->state.position;
         if ((payload.ability == AbilityKind::fow_reveal_ping || payload.ability == AbilityKind::weaken_enemy)
             && *payload.position != math::Vec3{}) position = *payload.position;
+        EntityId original_target = invalid_entity_id;
+        if (payload.ability == AbilityKind::targeted_invulnerability) {
+            // WLAB-25: at the target's position, with the target as the object's original target.
+            original_target = payload.target;
+            position = staged.at(original_target).state.position;
+        }
         state.started_tick = command_tick;
         state.ready_tick = command_tick + ability.recharge_frames;
-        if (ability.spawned) phase.spawn_instant_ability(*holder, payload.ability, *ability.spawned, position);
+        if (ability.spawned) phase.spawn_instant_ability(*holder, payload.ability, *ability.spawned, position, original_target);
         else if (ability.spawned_object_type != 0) {
             if (auto made = create_ping_object(holder_id, ability.spawned_object_type, position, command_tick); !made)
                 return core::Result<RejectReason>::failure(made.error());
@@ -984,7 +999,8 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_ability(
         return apply_replenish_wingmen(unit_id, payload, command_tick, reinforcement_work, minds, crafts, arrivals, ledgers, pad_requests, shares, arrived_squadrons, earners, next_id, staged, squadron_table, pads, construction);
     }
     if (payload.ability == AbilityKind::harmonic_bomb || payload.ability == AbilityKind::weaken_enemy
-        || payload.ability == AbilityKind::cluster_bomb || payload.ability == AbilityKind::fow_reveal_ping) {
+        || payload.ability == AbilityKind::cluster_bomb || payload.ability == AbilityKind::fow_reveal_ping
+        || space_spawned_object_kind(payload.ability)) {
         return apply_spawned_ability(unit_id, payload, command_tick);
     }
     if (payload.ability == AbilityKind::energy_weapon || payload.ability == AbilityKind::tractor_beam

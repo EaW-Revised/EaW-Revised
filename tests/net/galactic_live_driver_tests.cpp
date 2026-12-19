@@ -25,6 +25,7 @@
 #include "eawr/skirmish/ai.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
 #include "../../apps/viewer/src/galactic/battle_seat_view.hpp"
+#include "../../apps/viewer/src/galactic/galactic_reveal.hpp"
 #include "../../apps/viewer/src/galactic/live_battle_dialog_view.hpp"
 
 #include <algorithm>
@@ -936,6 +937,33 @@ void private_views_and_digests(const std::array<std::size_t, 2> workers) {
     expect(pair.lives[0]->tick_hashes() == pair.lives[1]->tick_hashes(), "different live view players have equal per-tick digests");
     expect(require(galactic::write_replay(pair.lives[0]->record())) == require(galactic::write_replay(pair.lives[1]->record())),
         "different live view players produce identical replay bytes");
+}
+
+// #10794: one peer draws its publication revealed. That view is its own: the other peer's view, both peers' truth
+// publications, the per-tick digests (1 and 4 workers) and the replay bytes are those of a game without any reveal.
+void reveal_stays_on_one_screen() {
+    auto initial = versus_setup(); install_observer(initial);
+    Pair pair(initial, {1, 4});
+    expect(pair.run_to(16), "reveal: both peers advance");
+    const auto discovered = [](const galactic::GalacticSnapshot& view) {
+        std::size_t count = 0;
+        for (const auto& row : view.observations()) count += row.discovered ? 1 : 0;
+        return count;
+    };
+    const auto host = pair.lives[0]->frame(pair.humans[0]).latest;
+    const auto joined = pair.lives[1]->frame(pair.humans[1]).latest;
+    const auto host_before = discovered(*host), joined_before = discovered(*joined);
+    const auto revealed = eawr::viewer::galactic::reveal_snapshot(host);
+    expect(discovered(*revealed) == initial.planets.size() && host_before < initial.planets.size(),
+        "reveal: the revealing peer's view has every planet discovered");
+    expect(discovered(*host) == host_before && discovered(*joined) == joined_before
+            && discovered(*pair.lives[1]->frame(pair.humans[1]).latest) == joined_before,
+        "reveal: the publications and the other peer's view keep their own discovery");
+    expect(pair.run_to(40), "reveal: both peers keep advancing");
+    for (auto& live : pair.lives) live->stop();
+    expect(pair.lives[0]->tick_hashes() == pair.lives[1]->tick_hashes(), "reveal: equal per-tick digests at 1 and 4 workers");
+    expect(require(galactic::write_replay(pair.lives[0]->record())) == require(galactic::write_replay(pair.lives[1]->record())),
+        "reveal: identical replay bytes");
 }
 
 galactic::GalacticSetup multiplayer_child_setup(const std::uint32_t players = 3, const std::uint32_t human_sides = 2) {
@@ -7465,6 +7493,7 @@ int main(int argc, char** argv) {
             story_toggle_leaves_the_pause_debounce_alone(workers);
             story_summary_close_is_ordered(workers);
         }
+        reveal_stays_on_one_screen();
         real_time_follows_the_agreed_clock();
         refusals_never_stamp_locally();
         views_connect_wait_and_run();

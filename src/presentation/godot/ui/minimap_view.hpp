@@ -73,6 +73,9 @@ public:
         std::uint32_t player, std::uint64_t tick, std::uint64_t sequence, double age);
     // The fog layer's shown texels (MinimapFog::texels); re-uploaded when a pass completed.
     void set_fog(std::span<const std::uint8_t> texels, std::uint32_t width, std::uint32_t height, std::uint64_t pass);
+    // One static terrain layer per HUD, regenerated at the current radar resolution.
+    [[nodiscard]] std::array<std::uint32_t, 2> terrain_size() const { return terrain_size_; }
+    void set_terrain(std::span<const std::uint8_t> texels, std::array<std::uint32_t, 2> size);
     void set_hazards(std::span<const presentation::ui::MinimapHazard> hazards,
         const presentation::ui::MinimapExtents& extents, const presentation::ui::MinimapSettings& settings);
     // The second argument is true for the press that is the second click of a double click (TT-10, #9832).
@@ -141,6 +144,8 @@ private:
     // Fog and backdrop, drawn behind the control's own blips and outline with repeat and mipmaps.
     godot::RID layers_;
     godot::Ref<godot::ImageTexture> fog_;
+    godot::Ref<godot::ImageTexture> terrain_;
+    std::array<std::uint32_t, 2> terrain_size_{};
     godot::Ref<godot::ImageTexture> hazards_;
     std::vector<presentation::ui::MinimapHazard> hazard_inputs_;
     std::array<double, 4> hazard_extents_{};

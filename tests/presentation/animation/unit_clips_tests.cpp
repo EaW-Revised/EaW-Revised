@@ -260,6 +260,24 @@ void test_sample_death_frame() {
     expect(near(x_at({clips::ClipPosition{15, 30}, 0.5F}), 2.5F), "half blended in from the bind pose");
     expect(near(x_at({clips::ClipPosition{30, 30}, 1.0F}), 0.0F), "fully blended: the bind pose");
     expect(!clips::sample_death_frame(*player, {clips::ClipPosition{1, 0}, 0.5F}), "zero subdivisions fail");
+
+    // Interrupt a live transition at x=8. Blending from bind would submit x=0 on the first frame.
+    const auto source = synthetic_death_player();
+    expect(source && player->blend_compatible(*source), "same skeleton for live and death clips");
+    if (!source) return;
+    const auto live = source->sample_blend(30, *source, 18, 30, 0.5F);
+    expect(live && near(live.value().bones[1].skin_asset[12], 8.0F), "interrupted live pose");
+    if (!live) return;
+    clips::Pose output;
+    const auto transition = [&](const std::uint64_t position, const float weight, const float x) {
+        return player->sample_transition(position, 30, live.value().bones, weight, output)
+            && near(output.bones[1].model_asset[12], x) && near(output.bones[1].skin_asset[12], x)
+            && player->sampled(output);
+    };
+    expect(transition(0, 1.0F, 8.0F), "first frame preserves the submitted stance");
+    expect(transition(6, 0.5F, 5.0F), "mid-blend combines the stance with the advancing death clip");
+    expect(transition(12, 0.0F, 4.0F), "the authored clip takes over at the blend boundary");
+    expect(!player->sample_transition(31, 30, live.value().bones, 1.0F, output), "invalid death sample still fails");
 }
 
 } // namespace

@@ -379,6 +379,8 @@ struct EawrLanLobby::Resources final {
     Ref<Theme> theme;
     Vector2 theme_size;
     std::vector<skirmish::SetupMap> maps;
+    std::shared_ptr<skirmish::SetupMapResolver> resolve_map; // #10946: decodes a pending land entry of `maps` when it is chosen.
+    void decode_map(const std::size_t index) { if (resolve_map) resolve_map->resolve(maps[index]); }
     std::vector<battle::LobbyColour> palette;
     battle::MatchOptions defaults;
     std::optional<skirmish::CreditsBounds> credits_bounds; // MNU-22 / WSS-25: the options dialog's credits display

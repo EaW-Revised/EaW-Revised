@@ -150,14 +150,23 @@ struct EngineContractAccess {
         if (!e.select_units(p, g, *g.potential) || !e.production_time_allowed(p, g) || !e.galactic_fundable(p, g, false)) return false;
         e.reserve(p, g); return true;
     }
-    static PotentialPlan indexed_selection(Engine& e) {
+    static PotentialPlan indexed_selection(Engine& e, bool initial = false) {
         auto& p = player(e); auto& g = p.proposed.front();
         auto& definition = e.plans_.front(); definition.allow_free_store = true;
         definition.taskforces.front().teams.front().min_count = 4;
         definition.taskforces.front().teams.front().max_count = 4;
         definition.taskforces.front().minimum_size = 4;
         p.reserved[23] = 999; p.assigned[24] = 999;
-        if (!e.select_units(p, g, *g.potential)) throw std::runtime_error("typed pool selection failed");
+        if (!e.select_units(p, g, *g.potential, initial)) throw std::runtime_error("typed pool selection failed");
+        return *g.potential;
+    }
+    // One team that takes either of two types; 999 is another goal that holds unit 23.
+    static PotentialPlan held_type_choice(Engine& e) {
+        auto& p = player(e); auto& g = p.proposed.front();
+        auto& definition = e.plans_.front(); definition.allow_free_store = true;
+        definition.taskforces.front().teams.front().types = {100, 101};
+        p.reserved[23] = 999;
+        if (!e.select_units(p, g, *g.potential, true)) throw std::runtime_error("held type selection failed");
         return *g.potential;
     }
     static void add_tasks(Engine& e) {

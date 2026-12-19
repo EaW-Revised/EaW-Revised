@@ -489,6 +489,50 @@ void battle_plots_keep_their_player() {
         "WST-35: a mission plot is the local player's; an asked plot keeps the player who asked");
 }
 
+// WST-43: a galactic plot's retreat blocks reach a battle only for the battle's own players, so a save inside a story battle
+// reloads even when another faction is blocked.
+void story_retreat_blocks_reach_the_battle() {
+    namespace st = galactic::story;
+    const eawr::sim::InlineExecutor executor;
+    const auto setup = eawr::campaign::build_synthetic_campaign(coop_campaign()).value();
+    st::Config config; config.factions = {{"REBEL", 1}, {"OUTSIDER", 9}};
+    const auto block = [](std::string name, const char* faction) {
+        st::EventDef row; row.name = std::move(name); row.type = "STORY_ELAPSED"; row.params[0] = {"0"};
+        row.reward_type = "DISABLE_RETREAT"; row.reward_params[0] = {faction}; row.reward_params[1] = {"1"};
+        return row;
+    };
+    st::SubPlotDef plot; plot.name = "P.xml"; plot.owner = 1; plot.active = true; plot.events = {block("ONE", "Rebel"), block("TWO", "Outsider")};
+    auto record = conflict_record(setup);
+    record.tactical.campaign.emplace();
+    for (const tactical::PlayerId player : {1U, 2U}) {
+        tactical::EconomyPlayer account; account.player = player; account.population_cap = 10;
+        account.credit_cap = math::Fixed::from_integer(1000).value(); account.ai = player == 2;
+        record.tactical.campaign->players.push_back(account);
+    }
+    record.tactical.story = tactical::StoryBattleSetup{};
+    auto content = battle_content(record);
+    content.economy.campaign = true; content.economy.players = record.tactical.campaign->players;
+    const auto resolver = [content](const campaign::ConflictRecord&) { return eawr::core::Result<tactical::TacticalContent>::success(content); };
+    auto game = GameSession::create(setup).value();
+    expect(bool(game.install_story(config, {{1, "p.xml"}}, {plot})), "the retreat plot installs");
+    for (int i = 0; i < 3; ++i) expect(bool(game.step(executor)), "the galaxy steps");
+    expect(game.story_engine()->state().retreat_blocked == std::vector<st::Player>{1, 9}, "both factions are listed in the galaxy");
+    expect(bool(game.stage_battle(record, content, eawr::campaign::ScriptRequirement::none)), "the story battle stages");
+    expect(bool(game.step(executor)) && game.battle(), "the battle is entered");
+    const auto recorded = game.battle_record();
+    expect(recorded && recorded->setup.campaign && recorded->setup.campaign->retreat_blocked == std::vector<tactical::PlayerId>{1},
+        "WST-43: the battle is blocked only for its own player");
+    const auto saved = game.save_checkpoint_state();
+    expect(bool(saved), "a save inside the battle");
+    if (!saved) return;
+    auto loaded = GameSession::create(setup).value();
+    expect(bool(loaded.install_story(config, {{1, "p.xml"}}, {plot})), "the retreat plot installs again");
+    loaded.set_conflict_service({}, resolver, {}, eawr::campaign::ScriptRequirement::none);
+    const auto restored = loaded.load_checkpoint_state(saved.value());
+    expect(bool(restored), "the save inside the story battle reloads");
+    if (!restored) std::cerr << restored.error().code << ": " << restored.error().message << '\n';
+}
+
 void campaign_battle_debug_permission() {
     const eawr::sim::InlineExecutor executor;
     for (const bool multiplayer : {false, true}) {
@@ -896,6 +940,7 @@ int case_galactic_game_session_tests() {
     auto_resolve_seam();
     tactical_nesting();
     story_locks_reach_the_battle();
+    story_retreat_blocks_reach_the_battle();
     space_battle_loads_its_plot();
     battle_plots_keep_their_player();
     campaign_battle_debug_permission();

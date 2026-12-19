@@ -1,5 +1,6 @@
 #include "viewer_host_internal.hpp"
 #include "root_resize_settle.hpp"
+#include "frame_diag.hpp"
 
 #include "match_chat_overlay.hpp"
 #include "settings_store.hpp"
@@ -360,6 +361,8 @@ void ViewerHost::_notification(const int what) {
             exit_watchdog_exit_code() = 2;
             get_tree()->quit(2);
         }
+        // --eawr-frame-diag-csv: the recorded frames of the whole run (front end, galaxy and battles), once, at the end.
+        FrameDiag::instance().write_files();
         // #8382: the game keeps its own window place (monitor and position) for the next start.
         if (window_memory_settings_) save_window_memory(*window_memory_settings_);
         break;

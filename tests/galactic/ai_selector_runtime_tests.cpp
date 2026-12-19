@@ -1835,6 +1835,25 @@ int main() {
                     "typed cursors keep path/identity ties and skip reserved, assigned, foreign and absent actors");
                 expect(result.sources == std::vector<std::uint8_t>{0, 0, 0, 2} && result.producers.back() == 10
                     && result.cost == ai::real(100), "incremental queue estimate includes only the chosen production subset");
+                // PL-21: the first selection of a potential plan still offers what another goal holds.
+                const auto first = ai::EngineContractAccess::indexed_selection(*indexed.engine, true);
+                expect(first.freestore == std::vector<eawr::sim::EntityId>{23, 21, 22, 20},
+                    "a first selection offers the unit another goal holds, never assigned, foreign or absent actors");
+            }
+            {
+                // WGA-60: being held does not change a unit's distance weight.
+                auto session = must(gc::GalacticSession::create(setup())); Owner held(session, executor, true);
+                auto view = std::make_shared<foc::detail::WorldView>(*held.host->view);
+                for (const auto& [id, type] : {std::pair{23ULL, 100ULL}, {26ULL, 101ULL}}) {
+                    foc::detail::ViewUnit unit; unit.id = id; unit.owner = 1; unit.type = type; view->units.push_back(unit);
+                }
+                held.host->view = view;
+                held.facts->types.emplace(101, held.facts->types.at(100));
+                held.facts->freestore = {{23, ai::real(0), false, 100, false}, {26, ai::real(1), false, 101, false}};
+                must(held.engine->allocate_galactic_goal(1, 0, held.engine->target_of_object(10)->id));
+                const auto choice = ai::EngineContractAccess::held_type_choice(*held.engine);
+                expect(choice.freestore == std::vector<eawr::sim::EntityId>{23},
+                    "the nearer held unit beats a farther free one of another type");
             }
             auto combined = setup(); combined.planets.push_back({20, {f(12), {}, {}}, 1});
             combined.fiscal->planets.push_back({20, {}});

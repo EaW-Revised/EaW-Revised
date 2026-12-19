@@ -244,6 +244,13 @@ core::Result<void> GameSession::stage_battle(ConflictRecord record, const tactic
         locks.clear();
         for (const auto& row : impl_->story_engine->state().ability_locks)
             locks.push_back({row.player, battle::type_id(row.type), row.ability, row.locked});
+        // WST-43: only the battle's own players; a faction outside it has no retreat here, and a save could not name it.
+        auto& blocked = record.tactical.campaign->retreat_blocked;
+        blocked = impl_->story_engine->state().retreat_blocked;
+        std::erase_if(blocked, [&](const auto player) {
+            return std::none_of(record.tactical.players.begin(), record.tactical.players.end(),
+                [&](const auto& row) { return row.player_id == player; });
+        });
     }
     if (auto allowed = impl_->tactical_selection(record, true, true); !allowed)
         return core::Result<void>::failure(allowed.error());

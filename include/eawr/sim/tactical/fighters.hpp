@@ -249,6 +249,10 @@ struct SpawnEntryState {
     friend constexpr bool operator==(const SpawnEntryState&, const SpawnEntryState&) noexcept = default;
 };
 
+// FH-23b: an escort or guard is still on its way to its station until it holds an idle cell and its leader (null
+// for a squadron without a live craft) is inside FM-20's 90-unit circle of the cell's point.
+[[nodiscard]] bool escort_underway(const SquadronState& state, const math::Vec3* leader) noexcept;
+
 // WSL-16/19: a single ship an authored entry launched; the hangar frees its slot when the ship is gone.
 struct SpawnedShip {
     EntityId id{};

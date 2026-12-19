@@ -69,6 +69,7 @@ public:
         bool dismiss_story{}; // Capture: close the intro summary dialog before the frame is taken.
         bool advanced_map{}; // Capture: open the advanced planetary map on the focus planet (second zoom-in).
         std::uint32_t zoom_probe_planet{}; // Opt-in GPU continuity qualification.
+        bool layer_bypass{true}; // #10790: a layer with nothing in it is left out of the chain; "no" keeps all four (A/B diagnostic).
         bool zoom_timing{}; // Opt-in per-frame main-thread attribution in the report.
         std::uint32_t flight_milliseconds{};
         bool camera_options_invalid{};

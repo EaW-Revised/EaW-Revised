@@ -128,6 +128,10 @@ public:
     [[nodiscard]] core::Result<std::vector<std::uint8_t>> save_land_checkpoint_state() const;
     [[nodiscard]] core::Result<void> load_land_checkpoint_state(std::span<const std::uint8_t> bytes);
     [[nodiscard]] const LandMovement* land_movement() const noexcept;
+    // LC-97/98: read-only selection filter for a host. Returns entrant roots for boarding
+    // or the host itself for a selected carrier/structure with residents available to unload.
+    [[nodiscard]] std::vector<EntityId> land_garrison_units(PlayerId player, EntityId host,
+        OrderKind order, std::span<const EntityId> selected) const;
     [[nodiscard]] const LandOccupancy* land_occupancy() const noexcept;
     // LC-51, LR5-05..19: the companies of a land battle that are on their way down, ascending landing number (empty outside
     // land). `phase` is 0 waiting, 1 landing, 2 unloading, 3 departing; `phase_frame` the frame it began; `phase_length` the
@@ -305,7 +309,9 @@ public:
     // economy rules.
     [[nodiscard]] std::span<const PlayerEconomy> ledgers() const noexcept;
     // SAE-03: read-only admission uses the same menu, availability and requirements as buy.
-    [[nodiscard]] bool build_allowed(PlayerId player, EntityId producer, TypeId type) const;
+    // Local pending buys project capture gains only. They never enter a ledger.
+    [[nodiscard]] bool build_allowed(PlayerId player, EntityId producer, TypeId type,
+        std::span<const TypeId> pending_buys = {}) const;
     [[nodiscard]] const BuildOption* build_option(PlayerId player, EntityId producer, TypeId type) const;
     [[nodiscard]] ProductionCounts production_counts(PlayerId player, TypeId type) const;
     [[nodiscard]] const std::map<EntityId, PadState>& pads() const noexcept;
@@ -417,6 +423,9 @@ public:
         std::uint8_t projectile{};
     };
     [[nodiscard]] std::optional<LandAbilityMotionView> land_ability_motion(EntityId unit) const;
+    // WLAB-17/WBP-13: world socket of a live independent builder at held DEPLOY.
+    // A placement alone grants no permission to build.
+    [[nodiscard]] std::optional<math::Vec3> land_builder_attachment(EntityId member) const;
     // The unit's movement, or nothing when it is not live or its type has no motion profile.
     [[nodiscard]] std::optional<MotionState> motion_state(EntityId unit) const;
     // Diagnostic const query at a completed tick; caller excludes concurrent stepping.

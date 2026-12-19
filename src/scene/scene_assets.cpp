@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 #include <variant>
+#include "eawr/core/stop_thread.hpp"
 
 namespace eawr::scene {
 
@@ -554,7 +555,7 @@ std::shared_ptr<const VfsAssetCache::Loaded> VfsAssetCache::loaded_model(const s
         // The file hash of a larger model runs on its own thread beside the parse (both only read `bytes`); the join below
         // is the only place this thread waits for it. Declared after `bytes`, so it is joined before they are released.
         std::string beside_sha;
-        std::jthread sha_thread;
+        core::jthread sha_thread;
         // A hash the store already holds for this exact source: used instead of hashing the bytes (G6). Never in a view with a
         // content contract (a multiplayer preparation view hashes the verified bytes it reads).
         std::string cached_sha;
@@ -588,7 +589,7 @@ std::shared_ptr<const VfsAssetCache::Loaded> VfsAssetCache::loaded_model(const s
                 }
                 if (cached_sha.empty() && bytes->value().size() >= beside_sha_min_bytes) {
                     try {
-                        sha_thread = std::jthread([&beside_sha, &data = bytes->value()] {
+                        sha_thread = core::jthread([&beside_sha, &data = bytes->value()] {
                             beside_sha = sim::sha256_hex(std::span<const std::uint8_t>(
                                 reinterpret_cast<const std::uint8_t*>(data.data()), data.size()));
                         });

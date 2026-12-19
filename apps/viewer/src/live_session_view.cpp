@@ -90,10 +90,10 @@ LiveSessionView::~LiveSessionView() {
 }
 
 void LiveSessionView::attach_debris(DebrisProps& debris) {
-    if (!tables_ || !content_) return;
+    if (!tables_ || !effects_combat()) return;
     // The session's units are the first placed ships.
-    debris.prepare(*tables_, content_->combat, placed_ships_, ship_of_entity_.size(),
-                   tsw_setup());
+    debris.prepare(*tables_, *effects_combat(), placed_ships_, ship_of_entity_.size(),
+                   land_content_ ? nullptr : tsw_setup());
     debris_ = &debris;
 }
 

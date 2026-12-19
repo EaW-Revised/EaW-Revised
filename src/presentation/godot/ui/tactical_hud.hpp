@@ -211,6 +211,7 @@ public:
         // through the viewport (GUI first, then the world, UI-I1) and reports
         // where each one went.
         bool probe{};
+        bool land_radar{};
     };
 
     explicit TacticalHud(Options options);

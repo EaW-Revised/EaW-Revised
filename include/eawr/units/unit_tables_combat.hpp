@@ -139,6 +139,8 @@ struct Projectile final {
     std::optional<Fixed> rocket_curve_offset{};
     std::optional<Fixed> rocket_straight_distance{};
     sim::tactical::WeakenProfile weaken{};
+    sim::tactical::InvulnerabilityProfile invulnerability{}; // #10843, LR11-12
+    sim::tactical::InstantHealProfile heal{}; // #10843, LR11-13
     sim::tactical::CombatModProfile combat_mod{};
     std::string combat_mod_effect; // Projectile_Combat_Mod_Effect: the status particle attached to each recipient
     Fixed damage_delay{}; // Projectile_Damage_Delay_Secs, WAD-26
@@ -265,6 +267,8 @@ struct CombatConstants final {
     std::vector<DamageToArmor> damage_to_armor;
     // PL-01: load-time presentation opt-in; excluded from content identity.
     bool prediction_paths{};
+    // PU-15: Pay_As_You_Go. An omitted constant keeps the debug build's "on"; stock authors it off.
+    bool pay_as_you_go{};
     bool operator==(const CombatConstants&) const = default;
 };
 

@@ -129,9 +129,11 @@ void MapMode::stop_story_music() {
 void MapMode::close_requested() {
     if (state_->space && state_->live_session) state_->space->close();
     if (state_->land_population && state_->live_session) {
+        if (state_->battle_audio) state_->battle_audio->cancel_loading();
         state_->live_session->finish();
         state_->status = "land_live_closed";
         static_cast<void>(state_->write_report());
+        if (state_->battle_audio) state_->battle_audio->release();
     }
 }
 
@@ -1156,7 +1158,9 @@ std::optional<int> MapMode::process(const double delta) {
                 state.script_blip_clock};
         }
     }
-    if (state.live_session && state.battle_audio) {
+    if (state.live_session && state.battle_audio && (!state.live_options.land
+        || (state.live_session->phase() != LiveSessionView::Phase::loading
+            && state.live_session->phase() != LiveSessionView::Phase::ready))) {
         state.battle_audio->add_script_sound_drops(state.live_session->take_sound_drops());
         for (const auto& call : state.live_session->take_sound_calls()) state.battle_audio->script_audio(call);
     }
@@ -1238,7 +1242,11 @@ std::optional<int> MapMode::process(const double delta) {
         return 2;
     }
     if (!state.advance_map_camera(delta)) return 2;
-    if (state.land_population) return state.process_land_live(delta, ui_recording);
+    if (state.land_population) {
+        const auto result = state.process_land_live(delta, ui_recording);
+        if (result && state.battle_audio) state.battle_audio->release();
+        return result;
+    }
     if (!state.phases.empty()) return state.process_comparison_capture();
     if (const auto failed = state.draw_map_frame(delta)) return failed;
     if (state.frame == state.options.warmup_frames) {
@@ -1361,6 +1369,11 @@ struct MapMode::State::ConsoleLink final : presentation::console::BattleLink {
     }
     bool set_speed(const std::uint32_t rate) override { return state_.live_session && state_.live_session->console_speed(rate); }
     bool cheats_used() const override { return state_.live_session && state_.live_session->cheats_used(); }
+    bool set_reveal(const bool shown) override {
+        if (!state_.live_session) return false;
+        state_.live_session->set_local_reveal(shown);
+        return true;
+    }
     bool set_debug_ids(const bool shown) override {
         state_.debug_ids_on = shown;
         return true;

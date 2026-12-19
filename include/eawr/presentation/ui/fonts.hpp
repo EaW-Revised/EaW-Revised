@@ -151,4 +151,9 @@ struct TextPass final {
 // outline mask does with the largest coverage of the eight neighbouring texels; the ink passes themselves stay ink.
 [[nodiscard]] std::vector<TextPass> text_passes(bool outline, bool smear);
 
+// SGC-17: the whole-pixel advance of every glyph of a TrueType file at `pixels` per em, as its `hdmx` table authors
+// them (indexed by glyph). The original's system text advances by these, which the unhinted outline widths are not.
+// Empty when the file has no table for that size or is malformed.
+[[nodiscard]] std::vector<std::uint8_t> device_widths(std::span<const std::byte> font_file, std::int32_t pixels);
+
 } // namespace eawr::presentation::ui

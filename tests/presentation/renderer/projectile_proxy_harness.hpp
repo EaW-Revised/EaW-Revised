@@ -96,6 +96,7 @@ public:
         std::map<sim::EntityId, render_categories::Role> category_roles_;
         std::map<sim::EntityId, int> diagnostic_owners_;
         std::map<sim::EntityId, int> light_scales_, colorizations_, holograms_, opacities_, distance_fades_;
+        std::map<sim::EntityId, int> tread_offsets_;
         std::map<sim::EntityId, std::uint32_t> silhouettes_; // occlusion silhouettes (legacy #9822): forget_instance_pose clears them
         std::set<sim::AssetId> non_casting_;
         struct Reservations {
@@ -159,7 +160,9 @@ int main() {
     budget.set_limit(ResourceKind::gpu_proxy, 1024 * 1024, true);
     // Refuse after a real instance and skeleton have already been created.
     int attempts = 0;
+    renderer.impl_->tread_offsets_[proxies.front().entity] = 1;
     result = renderer.reserve_proxy_instances(proxies, [&] { return ++attempts < 3; });
+    assert(renderer.impl_->tread_offsets_.empty());
     assert(result.outcome == ProxyOutcome::allocation_failed && server->live.empty());
     assert(renderer.impl_->instances_.empty() && renderer.impl_->skin_poses_.empty());
     assert(renderer.impl_->light_scales_.empty() && renderer.impl_->colorizations_.empty() && renderer.impl_->holograms_.empty() && renderer.impl_->opacities_.empty() && renderer.impl_->distance_fades_.empty() && renderer.impl_->silhouettes_.empty());

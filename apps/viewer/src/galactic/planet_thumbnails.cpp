@@ -656,6 +656,9 @@ struct PlanetThumbnails::Impl final {
                             if (map_surface.bone != surface.bone || map_surface.status != "drawn") continue;
                             const auto entity = state.piece_entities.find({member.id, map_surface.asset});
                             if (entity == state.piece_entities.end()) continue;
+                            // #10790: a hidden map surface gets this frame's sample before it is read.
+                            if (state.hidden_pieces.contains(entity->second)
+                                && !state.pose_from_sample(member.id, entity->second, map_surface.asset)) continue;
                             const auto map = state.planet_renderer(member.id).bone_evidence(entity->second, surface.bone);
                             if (!map) continue;
                             const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();

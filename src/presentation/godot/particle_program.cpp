@@ -160,6 +160,14 @@ std::string particle_program_source(const particles::EmitterRenderPlan& plan, co
         for (std::size_t at = source.find(mip); at != std::string::npos; at = source.find(mip, at))
             source.replace(at, mip.size(), "filter_linear");
     }
+    if (plan.repeat_sampling) {
+        const std::size_t sampler = source.find("uniform sampler2D eawr_particle_texture");
+        if (sampler == std::string::npos) return {};
+        constexpr std::string_view clamp = "repeat_disable";
+        const std::size_t at = source.find(clamp, sampler);
+        if (at == std::string::npos) return {};
+        source.replace(at, clamp.size(), "repeat_enable");
+    }
     constexpr std::string_view marker = "%DEPTH_TEST%";
     const std::size_t position = source.find(marker);
     if (position == std::string::npos) return {};

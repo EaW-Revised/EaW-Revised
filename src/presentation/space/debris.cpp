@@ -41,6 +41,33 @@ namespace {
 
 } // namespace
 
+bool has_debris_behaviour(const std::string_view behaviours) {
+    std::string token;
+    for (const char character : behaviours) {
+        const auto value = static_cast<unsigned char>(character);
+        if (character == ',' || std::isspace(value)) {
+            if (token == "debris") return true;
+            token.clear();
+        } else {
+            token.push_back(static_cast<char>(std::tolower(value)));
+        }
+    }
+    return token == "debris";
+}
+
+std::optional<std::array<double, 3>> land_debris_mount(const bool destroyable, const std::string_view model,
+    const std::optional<sim::math::Vec3>& bind, const sim::math::Fixed scale) {
+    if (!destroyable || trim(model).empty() || !bind) return {};
+    const auto x = sim::math::multiply(bind->x, scale);
+    const auto y = sim::math::multiply(bind->y, scale);
+    const auto z = sim::math::multiply(bind->z, scale);
+    if (!x || !y || !z) return {};
+    // PointPlacement's model-to-unit turn. debris_spawn applies the event facing once.
+    constexpr double divisor = static_cast<double>(sim::math::Fixed::scale);
+    return std::array{-static_cast<double>(y.value().raw()) / divisor,
+        static_cast<double>(x.value().raw()) / divisor, static_cast<double>(z.value().raw()) / divisor};
+}
+
 std::optional<std::int64_t> debris_seconds(const std::string_view text) {
     const auto value = number(text);
     if (!value || std::abs(*value) > 1.0e9) return std::nullopt;
@@ -117,10 +144,17 @@ std::vector<SelfDestructHardpoint> self_destruct_hardpoints(const sim::tactical:
 
 std::optional<live::LiveUnitPose> debris_ship_at(const sim::tactical::TacticalSnapshot* const snapshot,
                                            const sim::EntityId unit, const sim::tactical::PlayerId viewer,
-                                           const bool reveal) {
+                                           const bool reveal, const std::optional<std::uint32_t> land_slot) {
     if (snapshot == nullptr) return std::nullopt;
     for (const live::LiveUnitPose& pose : live::interpolate_units(*snapshot, *snapshot, 1.0, viewer, reveal)) {
-        if (pose.entity == unit) return pose;
+        if (pose.entity != unit) continue;
+        if (land_slot) {
+            const auto* body = pose.instance;
+            if (!body || body->script_hidden || body->stealth_on || !body->durability
+                || *land_slot >= body->durability->hardpoints.size()
+                || body->durability->hardpoints[*land_slot].max_health.raw() <= 0) return {};
+        }
+        return pose;
     }
     return std::nullopt;
 }

@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include "eawr/core/stop_thread.hpp"
 
 namespace eawr::net {
 using namespace lockstep_detail;
@@ -14,7 +15,7 @@ namespace lockstep_detail {
 class BusyNotifier final {
 public:
     explicit BusyNotifier(const std::chrono::milliseconds interval)
-        : interval_(interval), thread_([this](const std::stop_token stop) { run(stop); }) {}
+        : interval_(interval), thread_([this](const eawr::core::stop_token stop) { run(stop); }) {}
 
     void begin(MessageTransport& transport, std::vector<PeerIndex> peers, Bytes frame) {
         const std::lock_guard lock(mutex_);
@@ -30,7 +31,7 @@ public:
     }
 
 private:
-    void run(const std::stop_token stop) {
+    void run(const eawr::core::stop_token stop) {
         std::unique_lock lock(mutex_);
         while (!stop.stop_requested()) {
             const auto now = std::chrono::steady_clock::now();
@@ -41,18 +42,17 @@ private:
             }
             // begin and end only set state, so a short step costs no wake-up: an idle helper looks again after one interval.
             const auto until = transport_ ? next_ : now + interval_;
-            static_cast<void>(wake_.wait_until(lock, stop, until, [] { return false; }));
+            eawr::core::sleep_until(lock, stop, until);
         }
     }
 
     const std::chrono::milliseconds interval_;
     std::mutex mutex_;
-    std::condition_variable_any wake_;
     MessageTransport* transport_{};
     std::vector<PeerIndex> peers_;
     Bytes frame_;
     std::chrono::steady_clock::time_point next_{};
-    std::jthread thread_; // last: it stops before anything it reads goes away
+    eawr::core::jthread thread_; // last: it stops before anything it reads goes away
 };
 } // namespace lockstep_detail
 

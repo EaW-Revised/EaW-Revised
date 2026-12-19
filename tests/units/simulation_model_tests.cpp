@@ -117,14 +117,20 @@ void projection_keeps_only_what_tables_read() {
         && kept.source.source_id == full.source.source_id, "the projection keeps the source identity");
     expect(kept.bones.size() == full.bones.size() && !kept.bones.empty() && !kept.bones.front().visible,
         "the projection keeps every bone and its reference-pose visibility");
-    expect(kept.meshes.size() == 3 && kept.meshes[0].name == "hull_collision" && kept.meshes[1].name == "skinned_collision",
-        "the projection keeps collision geometry and named box metadata in model order");
-    expect(kept.meshes.size() == 3 && !kept.meshes[2].collidable && kept.meshes[2].name == "cOlLiSiOnBoX"
-        && kept.meshes[2].bone == 1 && kept.meshes[2].bounds_min.x == -3 && kept.meshes[2].bounds_max.z == 1
-        && kept.meshes[2].submeshes.empty(), "noncollidable named boxes keep their bounds and placement without render geometry");
+    const auto find = [&](const std::string_view name) -> const assets::Mesh* {
+        for (const auto& item : kept.meshes) if (item.name == name) return &item;
+        return nullptr;
+    };
+    const auto* hull = find("hull_collision");
+    const auto* skinned = find("skinned_collision");
+    const auto* box = find("cOlLiSiOnBoX");
+    expect(kept.meshes.size() == full.meshes.size() && hull && skinned && box && hull < skinned,
+        "the projection keeps every mesh in model order (an attached model's box takes all its meshes in, DG-41)");
+    expect(box && !box->collidable && box->bone == 1 && box->bounds_min.x == -3 && box->bounds_max.z == 1
+        && box->submeshes.empty(), "noncollidable meshes keep their bounds and placement without render geometry");
     expect(kept.notices.empty(), "the projection drops notices");
-    if (kept.meshes.size() < 2) return;
-    const auto& part = kept.meshes[1].submeshes.at(0);
+    if (skinned == nullptr) return;
+    const auto& part = skinned->submeshes.at(0);
     expect(part.vertices.size() == 4 && part.indices.size() == 9 && part.skin_bones.size() == 2
         && part.shader.empty() && part.parameters.empty(),
         "collision submeshes keep geometry and the skin palette, not materials");

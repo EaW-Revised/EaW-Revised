@@ -190,10 +190,20 @@ core::Result<void> GalacticSession::Impl::execute_planet_ruins(const RuinsPlan& 
         dirty[static_cast<std::size_t>(StateSection::economy_corruption)] = true;
     }
     // WGEP-170: ruins terminates abilities even when the destroyed flag is not requested.
+    if (setup.income) {
+        const auto* source = find(setup.income->sources, planet, [](const auto& r) { return r.id; });
+        const auto* type = source ? find(setup.income->types, source->type, [](const auto& r) { return r.type; }) : nullptr;
+        if (source && source->planet_source && source->planet == planet && type && (type->mining || type->gambling)) {
+            control->planets[index].income_ability_terminated = true;
+            dirty[static_cast<std::size_t>(StateSection::control)] = true;
+            invalidate_income_inputs();
+        }
+    }
     if (auto refreshed = refresh_planet_technology_price(planet, false, true); !refreshed) { failed = true; return refreshed; }
     population_stale = true;
     ++income_control_generation; // the ruined flag selects the base value read by cached contributions
     invalidate_observer_projection();
+    reconcile_income_source_order();
     refresh_snapshot();
     auto delivered = deliver_actor_changes();
     if (!delivered) failed = true;

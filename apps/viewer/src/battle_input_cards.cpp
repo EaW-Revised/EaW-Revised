@@ -1,4 +1,5 @@
 #include "battle_input.hpp"
+#include "land_hardpoint_ui.hpp"
 #include "settings_store.hpp"
 #include "eawr/battle/start.hpp"
 #include "eawr/data/xml.hpp"
@@ -137,7 +138,7 @@ void BattleInput::refresh_cards(const LiveSessionView& live) {
                          limit(option.requirements.lifetime_allies), limit(option.requirements.current_allies)},
                         option.requirements.prerequisites.size()};
                     return state;
-                });
+                }, live.economy().pay_as_you_go);
             ability_bar_ = {};
             return;
         }
@@ -157,7 +158,7 @@ void BattleInput::refresh_cards(const LiveSessionView& live) {
         return type == nullptr || type->abilities.size() < 2 ? ui::ability_none : ui::ability_index(type->abilities[1].type);
     };
     // Get_Health_Percent: the display health (WSU-52, L-9), shared with the world bars.
-    const sim::tactical::DurabilityTable* durability_table = live.durability();
+    const sim::tactical::DurabilityTable* durability_table = live.world_durability();
     const auto health_of = [durability_table](const sim::tactical::TacticalInstance& instance) {
         if (!instance.durability || instance.durability->max_hull.raw() <= 0) return 1.0;
         return static_cast<double>(ui::display_health(*instance.durability,
@@ -185,8 +186,8 @@ void BattleInput::refresh_cards(const LiveSessionView& live) {
             unit.health = health_of(*instance);
             if (live.show_energy_bars()) unit.energy = energy_of(*instance);
             const auto& durability = instance->durability;
-            if (type != nullptr && type->shielded && durability && durability->shields && durability->max_shields
-                && durability->max_shields->raw() > 0) {
+            if (type != nullptr && type->shielded && durability && durability->shields
+                && show_shield_pool(live.land_terrain() != nullptr, *durability)) {
                 unit.shield = std::clamp(static_cast<double>(durability->shields->raw())
                                              / static_cast<double>(durability->max_shields->raw()), 0.0, 1.0);
             }
@@ -229,8 +230,8 @@ void BattleInput::refresh_cards(const LiveSessionView& live) {
         unit.health = health_of(*instance);
         if (live.show_energy_bars()) unit.energy = energy_of(*instance);
         const auto& durability = instance->durability;
-        if (type != nullptr && type->shielded && durability && durability->shields && durability->max_shields
-            && durability->max_shields->raw() > 0) {
+        if (type != nullptr && type->shielded && durability && durability->shields
+            && show_shield_pool(live.land_terrain() != nullptr, *durability)) {
             unit.shield = std::clamp(static_cast<double>(durability->shields->raw())
                                          / static_cast<double>(durability->max_shields->raw()), 0.0, 1.0);
         }
@@ -446,6 +447,9 @@ void BattleInput::refresh_abilities(const LiveSessionView& live) {
     ability_bar_ = card_slots_ == 0 ? ui::AbilityBar{} : ui::ability_bar(card_layout_, card_units_, state, ability_icon_);
     // RG-03: unsupported authored abilities retain their disabled button and a reason.
     for (auto& button : ability_bar_.buttons) {
+        // AB-09: active plus blocked has neither a ready unit nor an all-active group.
+        if (live.options().land && (button.ability == ui::ability_index("HUNT") || button.ability == ui::ability_index("DEPLOY"))
+            && (!ability_state_ || !ability_commands_ || !ui::ability_click(button, false, state))) button.disabled = true;
         for (const auto& unit : card_units_) {
             if (std::find(button.units.begin(), button.units.end(), unit.id) == button.units.end()) continue;
             const auto reason = skirmish::roster_ability_reason(unit.type, ui::ability_name(button.ability));
@@ -487,8 +491,18 @@ bool BattleInput::superlaser_click(LiveSessionView& live) {
 }
 
 bool BattleInput::ability_click(const std::size_t index, const bool right, const LiveSessionView& live) {
+    // A refresh can move a different ability under a stale release.
+    const auto manual_toggle = [&] {
+        return live.options().land && index < ability_bar_.buttons.size()
+            && (ability_bar_.buttons[index].ability == ui::ability_index("HUNT")
+                || ability_bar_.buttons[index].ability == ui::ability_index("DEPLOY"))
+            ? std::optional{ability_bar_.buttons[index].ability} : std::nullopt;
+    };
+    const auto manual = manual_toggle();
     refresh_cards(live);
-    if (index >= ability_bar_.buttons.size()) return false;
+    if (index >= ability_bar_.buttons.size() || manual != manual_toggle()) return false;
+    // Both land switches are manual. A refused press must leave other targeting intact.
+    if (manual && (right || !ability_state_ || !ability_commands_ || ability_bar_.buttons[index].disabled)) return false;
     const ui::AbilityState& state = ability_state_ != nullptr ? *ability_state_ : ready_abilities_;
     const auto request = ui::ability_click(ability_bar_.buttons[index], right, state);
     if (!request) {
@@ -539,6 +553,7 @@ bool BattleInput::card_click(const std::size_t slot, const bool shift, const Liv
     auto controlled = *next;
     if (live.controller_policy_enabled()) std::erase_if(controlled, [&](const auto id) { return !live.can_control(id); });
     const bool changed = selection_.replace(controlled);
+    if (changed && live.options().land) acknowledge(Acknowledgement::Kind::select);
     refresh_cards(live);
     note((shift ? "card deselect " : "card select ") + std::to_string(slot) + ": " + std::to_string(next->size())
          + " selected");

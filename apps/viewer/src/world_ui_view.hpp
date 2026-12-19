@@ -19,6 +19,8 @@
 #include <godot_cpp/classes/canvas_layer.hpp>
 #include <godot_cpp/classes/text_line.hpp>
 #include <godot_cpp/classes/plane_mesh.hpp>
+#include <godot_cpp/classes/shader.hpp>
+#include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/standard_material3d.hpp>
 #include <godot_cpp/variant/rid.hpp>
@@ -90,12 +92,14 @@ public:
     [[nodiscard]] std::optional<sim::EntityId> icon_at(std::array<float, 2> point) const;
     // The centre of squadron `squadron`'s icon in the last drawn frame.
     [[nodiscard]] std::optional<std::array<float, 2>> icon_centre(sim::EntityId squadron) const;
-    // The hardpoint reticle the last drawn frame put under `point` (#531, WU-41): its unit and the
-    // hardpoint's index in the unit type's HardPoints list.
+    // WU-41: entity owns the HardPoints slot. Selection can belong to a land squad instead.
     struct ReticleHit final {
         sim::EntityId entity{};
         std::uint32_t hardpoint{};
+        sim::EntityId selection{};
     };
+    void refresh_land_reticles(const LiveSessionView& live, const BattleScene& scene,
+                               const std::vector<ui::BattleUnit>& units);
     [[nodiscard]] std::optional<ReticleHit> reticle_at(std::array<float, 2> point) const;
     // The centre of that hardpoint's reticle in the last drawn frame.
     [[nodiscard]] std::optional<std::array<float, 2>> reticle_centre(sim::EntityId entity, std::uint32_t hardpoint) const;
@@ -163,6 +167,8 @@ private:
         std::string tooltip; // WU-51: localised HardPoint Tooltip_Text
         bool targetable{};
         std::array<float, 3> local{};
+        std::optional<std::uint32_t> land_bone;
+        sim::math::Vec3 land_bind{};
         float max_health{};
     };
     struct TypeUi final {
@@ -223,6 +229,7 @@ private:
         sim::EntityId entity{};
         std::uint32_t hardpoint{};
         float min_x{}, min_y{}, max_x{}, max_y{};
+        sim::EntityId selection{};
     };
     struct Flash final {
         sim::EntityId entity{};
@@ -241,6 +248,8 @@ private:
     void finish_icon_read_ahead();
     [[nodiscard]] std::optional<godot::Rect2> atlas_region(const std::string& name) const;
     void place_circles(const Frame& frame);
+    void draw_garrison_flag(godot::RID canvas_item, sim::EntityId entity, std::array<float, 2> bracket, float width,
+                            float bounds_scale, float ui_scale);
     void place_healing_blobs(const Frame& frame);
     void draw_bars(const Frame& frame, godot::RID canvas_item, float ui_scale);
     void draw_icons(const Frame& frame, godot::RID canvas_item, float ui_scale);
@@ -256,9 +265,18 @@ private:
     // WU-25: the dogfighting squadrons' combat cells from the latest snapshot.
     void update_grid(const Frame& frame);
     void draw_reticles(const Frame& frame, godot::RID canvas_item);
+    [[nodiscard]] std::optional<ui::Vec3f> land_anchor(const LiveSessionView& live, const BattleScene& scene,
+        const ui::BattleUnit& unit, const HardpointUi& part, std::size_t slot) const;
 
     godot::Node3D* host_{};
     std::map<sim::tactical::TypeId, TypeUi> types_;
+    struct LandTeamStyle {
+        ui::BarSize size{ui::BarSize::small};
+        bool hide_health_bar{};
+        std::optional<float> circle_side; // WU-02b: one ring round the whole team
+        float bounds_scale{1.0F};         // WU-39a: the flag's scale
+    };
+    std::map<sim::tactical::TypeId, LandTeamStyle> land_team_bars_;
     godot::Ref<godot::ImageTexture> ring_;
     ui::Rgb ring_tint_{0, 255, 0};
     godot::Ref<godot::StandardMaterial3D> ring_material_;
@@ -272,16 +290,26 @@ private:
     std::size_t healing_blobs_drawn_{};
     std::vector<TypeUi::HealingBlob> healing_blobs_last_;
     std::vector<godot::RID> healing_blob_instances_;
-    std::vector<std::pair<std::array<float, 3>, float>> circle_scratch_;
+    struct Circle final {
+        std::array<float, 3> at{};
+        float side{};
+        bool garrison{}; // WU-02c: a land garrison unit's own ring material
+    };
+    std::vector<Circle> circle_scratch_;
     std::vector<godot::RID> circles_;  // RenderingServer instances of ring_mesh_ (or of a draped mesh)
     // #7191: a land circle is a mesh draped on the ground, rebuilt when its unit or size changes.
-    godot::Ref<godot::ImageTexture> land_ring_;
-    godot::Ref<godot::StandardMaterial3D> land_ring_material_;
+    // WU-02b: the land ring materials. Each is the cut-out mask pass chained to the ring pass.
+    godot::Ref<godot::ShaderMaterial> land_ring_material_, land_garrison_material_;
+    std::vector<godot::Ref<godot::ImageTexture>> land_ring_art_;
+    std::vector<godot::Ref<godot::Shader>> land_ring_shaders_;
+    [[nodiscard]] godot::Ref<godot::ShaderMaterial> land_ring_material(const vfs::Vfs& filesystem, const std::string& material,
+        std::string* texture_name);
     struct DrapedCircleSlot final {
         godot::RID mesh;
         bool draped{};
         ui::DrapedSampleCache samples;
         float height_span{}; // highest minus lowest vertex of the draped mesh
+        godot::RID material; // the surface material the mesh was last given
     };
     std::vector<DrapedCircleSlot> draped_circles_; // parallel to circles_
     godot::Ref<godot::ImageTexture> atlas_;

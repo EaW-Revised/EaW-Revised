@@ -133,6 +133,8 @@ public:
     void land_ability_command(std::vector<LiveUnit>& live, const PlayerCommand& command,
         std::vector<core::Diagnostic>& diagnostics, bool objects_off);
     void land_ability_service(std::vector<LiveUnit>& live);
+    [[nodiscard]] std::uint32_t land_recharge(const std::vector<LiveUnit>& live, const LiveUnit& unit,
+        const AbilityProfile& ability) const;
     [[nodiscard]] bool land_force_disabled(EntityId unit, std::uint64_t tick) const;
     void land_force_disable_service(const std::vector<LiveUnit>& live);
     void land_weapon_swap_service(const std::vector<LiveUnit>& live); // WLAB-71 (#3239)
@@ -193,7 +195,7 @@ public:
             [](const auto& row) { return row.battlefield && row.reveal_delta != math::Fixed{}; });
     }
     // WBR-02/03: the stealth, capture-time and special-weapon player ledgers add checkpoint fields only for content
-    // whose live sources author one, so every other closure keeps the bytes it always had.
+    // whose live or held sources author one, so every other closure keeps the bytes it always had.
     [[nodiscard]] bool tracks_player_effects() const noexcept {
         return std::any_of(economy.command_bonuses.begin(), economy.command_bonuses.end(), [](const auto& row) {
             return row.battlefield && (row.stealth_delta != math::Fixed{} || row.capture_delta != math::Fixed{} || row.special_weapons);
@@ -211,7 +213,8 @@ public:
         return values;
     }
     [[nodiscard]] core::Result<CommandLedger> update_command_ledger(const std::vector<LiveUnit>& live,
-        const EntityId first_new, const PartitionExecutor& executor) const;
+        const EntityId first_new, const PartitionExecutor& executor,
+        const std::vector<PlayerEconomy>* staged_accounts = nullptr) const;
     [[nodiscard]] CombatBonuses command_bonuses_for(const LiveUnit& unit, const CommandLedger& ledger,
         const std::vector<PlayerEconomy>& accounts, const std::map<EntityId, TypeId>& containers,
         const std::span<CombatBonuses> categories, const UnitStage* effect_world = nullptr,
@@ -835,10 +838,12 @@ public:
     [[nodiscard]] bool jammer_reactivated(LiveUnit& unit, const AbilityProfile& ability) const;
     // WSH-05: the inclusive planar centre test, then the rolled model box; shared by healing and WSH-09 damage.
     [[nodiscard]] bool heal_in_range(const LiveUnit& source, const LiveUnit& target, math::Fixed reach) const;
-    // WSH-13: a healing source is alive by its hull; a squadron company (the team container) has no hull and serves while it exists.
-    // "While it exists" relies on an emptied company being erased (the team's destroy) before the systems stage of the next tick,
-    // so a company with no live member never reaches the service; a hangar-held squadron has no session entity until it launches.
+    // WSH-13: a healing source is alive by its hull; one without a hull (a squadron company, a map marker, BHR-10) serves while it
+    // exists. For a company that relies on an emptied company being erased (the team's destroy) before the systems stage of the
+    // next tick; a hangar-held squadron has no session entity until it launches.
     [[nodiscard]] bool heal_source_serves(const LiveUnit& source) const;
+    // WSH-01: the player an automatic healer serves: its owner, or for a neutral owner the conflict's defender (none: no one).
+    [[nodiscard]] std::optional<PlayerId> healing_player(PlayerId owner) const;
     // WSH-09: immutable selection of due negative-amount automatic handlers and their victims, in source order.
     core::Result<void> select_passive_damage(const UnitStage& staged, const std::map<EntityId, ArrivalState>& arrivals,
         std::uint64_t tick, const PartitionExecutor& executor, std::vector<PassiveDamagePulse>& pulses);

@@ -22,6 +22,18 @@ struct TeamResearchView {
     std::span<const sim::tactical::SnapshotPlayer> players;
     sim::tactical::PlayerId local{};
     std::uint64_t completed_tick{};
+
+    // HCB-61: only published levels count. The caller knows the lobby factions,
+    // which aren't part of SnapshotPlayer.
+    template<class SameFaction>
+    [[nodiscard]] std::uint32_t land_displayed_tech(std::uint32_t local_level, SameFaction same_faction) const {
+        for (const auto& ledger : ledgers) {
+            if (ledger.player != local && sim::tactical::players_allied(players, local, ledger.player)
+                && ledger.tech_level > local_level && same_faction(ledger.player))
+                local_level = ledger.tech_level;
+        }
+        return local_level;
+    }
 };
 
 // WPR-70..77: capture-derived choices kept outside simulation state.

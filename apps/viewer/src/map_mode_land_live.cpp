@@ -16,6 +16,7 @@
 #include <fstream>
 #include <sstream>
 #include <iomanip>
+#include <map>
 
 namespace eawr::presentation::godot_backend {
 
@@ -132,6 +133,12 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
         return particles::source_emitter_frame(posed->transform).origin;
     });
     battle_effects->prepare(*live_session->tables(), *live_session->effects_combat());
+    // Reserve authored breakoffs before the projectile pool takes its slots.
+    debris_props = std::make_unique<DebrisProps>(host, *filesystem, *catalog);
+    debris_props->set_workers(particle_workers.get());
+    if (auto detail = debris_props->set_particle_detail(live_options.particle_detail); !detail)
+        return fail_ready(core::format_diagnostic(detail.error()));
+    live_session->attach_debris(*debris_props);
     // The land session feeds the projectile observer (fog and visibility of each shot) and the model projectile pool
     // the way a space session does: without this call no land shot ever gets a visibility entry, so every flying shot
     // is counted hidden and only its ground impact is drawn (#5835 PR2, 11-15 capture: 4560 hidden, 0 drawn).
@@ -164,6 +171,9 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
     install_land_move_trace_log();
     battle = std::make_unique<BattleInput>(host);
     battle->prepare(*filesystem, *catalog, *live_session, options.shaders);
+    // Both loading paths finish the cue scan and publish the streams before Begin.
+    prepare_battle_audio(host, enqueue ? *enqueue : EnqueueLoadStep{}, &map);
+    battle_audio->trace_frames(perf_trace.has_value());
     const auto& session_options = live_session->options();
     if (!session_options.ability_demo && !session_options.borrowed_battle && !session_options.borrowed_feed
         && !live_session->observer_multiplayer()) {
@@ -171,7 +181,7 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
     }
     host.set_process_input(true); host.set_process_unhandled_input(true);
     // Retail land and space share one tactical shell. Land fills its selection cards from the squad roster and, since
-    // #7190, its reinforcement pane from the pool; the garrison timer and minimap stay inert until their tickets.
+    // #7190, its reinforcement pane from the pool. The shared radar is updated after the land camera and poses.
     load_report(presentation::ui::load_stage_interface, 0, 1);
     if (!build_hud(host, map.context_name, enqueue)) return fail_ready(failure);
     if (enqueue) {
@@ -188,7 +198,9 @@ bool MapMode::State::finish_ready_land_live(const bool complete_loading) {
 }
 
 void MapMode::State::complete_land_loading() {
+    battle_audio->finish_loading();
     live_session->loading_complete();
+    if (live_session->phase() == LiveSessionView::Phase::ready) battle_audio->loading_complete();
     load_progress.complete();
     if (loading) {
         if (live_session->phase() == LiveSessionView::Phase::ready) loading->show_ready();
@@ -217,7 +229,7 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
         instances.insert(instances.end(), state.instances->begin(), state.instances->end());
         const auto& battle_data = live_session->battle_frame();
         if (land_fog && (!battle_data.latest || !land_fog->update(battle_data.fog,
-                live_session->local_player(), battle_data.latest->completed_tick()))) {
+                live_session->local_player(), battle_data.latest->completed_tick(), live_session->local_reveal()))) {
             failure = "missing or mismatched local land fog for the presented snapshot";
             live_session->finish(); completed = true; status = "failed"; (void)write_report(); return 2;
         }
@@ -237,17 +249,30 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
                 if (!unit_emitters->frame(*land_population, battle_data.reached,
                         [this](const std::uint64_t at) { return live_session->snapshot_at(at); },
                         live_session->local_player(), *battle_data.previous, *battle_data.latest,
-                        {}, {}, {}, camera, battle_data.presented_tick, live_options.reveal,
+                        {}, {}, {}, camera, battle_data.presented_tick, live_session->reveal_all(),
                         [this](const sim::EntityId entity) { return live_session->unit_opacity(entity); })) {
                     failure = unit_emitters->failure(); completed = true;
                     live_session->finish(); status = "failed"; (void)write_report(); return 2;
                 }
+            }
+            if (shown && debris_props && !debris_props->effects(camera, battle_data.presented_tick)) {
+                failure = debris_props->failure(); completed = true;
+                live_session->finish(); status = "failed"; (void)write_report(); return 2;
             }
             GodotParticleBackend::flush_merged();
             if (!shown) {
                 failure = battle_effects->failure(); completed = true;
                 live_session->finish(); status = "failed"; (void)write_report(); return 2;
             }
+        }
+    }
+    // Service the listener and mixer even while held or paused. Only consume terminal
+    // sounds when the Begin barrier has opened and the combat half can present them.
+    if (!state.error && battle_audio) {
+        FrameTimer timer(perf_trace ? &audio_ms : nullptr);
+        if (battle_audio->frame_before_combat(*live_session, battle->take_acknowledgements(),
+                live_session->take_ability_clicks(), camera, delta, live_session->take_reinforcement_feedback())) {
+            battle_audio->frame_combat(*live_session, battle_effects->take_terminal_sounds());
         }
     }
     if (const auto failed = draw_map_frame(delta)) return failed;
@@ -315,8 +340,33 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
         }
     }
     if (!options.report_path.empty() && land_trace_tick != tick && land_pose_trace.size() < 8192) {
+        // Match the clip's completed tick, even when the newer snapshot is ahead.
+        const auto firing = live_session->snapshot_at(tick);
+        std::map<sim::EntityId, const sim::tactical::Projectile*> launches;
+        if (firing) for (const auto& bolt : firing->projectiles())
+            if (bolt.weapon == sim::tactical::object_weapon && bolt.travelled.raw() == 0 && !bolt.muzzle_delay_until)
+                launches.try_emplace(bolt.shooter, &bolt);
         land_trace_tick = tick;
-        for (const auto& unit : live_session->visible_units()) {
+        // The procedural turret uses the latest snapshot. Keep the first body shot per
+        // shooter in that sample with its own event tick (distinct from presented time).
+        std::map<sim::EntityId, const sim::tactical::CombatEvent*> body_shots;
+        if (const auto& latest = live_session->battle_frame().latest) {
+            for (const auto& event : latest->combat_events()) {
+                if (event.kind == sim::tactical::CombatEventKind::weapon_fired && event.weapon == sim::tactical::object_weapon)
+                    body_shots.try_emplace(event.shooter, &event);
+            }
+        }
+        // A retained aim or earlier shot can name a target that has left sight
+        // or been removed. Only expose IDs still shown in this frame.
+        const auto& visible = live_session->visible_units();
+        const auto visible_target = [&](const sim::EntityId id) {
+            const auto row = std::lower_bound(visible.begin(), visible.end(), id,
+                [](const auto& unit, const sim::EntityId target) { return unit.entity < target; });
+            if (row == visible.end() || row->entity != id || live_session->snapshot_index().is_script_hidden(id)
+                || !land_population->live_ship_drawn(row->ship)) return sim::invalid_entity_id;
+            return id;
+        };
+        for (const auto& unit : visible) {
             if (land_pose_trace.size() >= 8192) break;
             const auto root = live_session->squadron_of().find(unit.entity);
             if (root == live_session->squadron_of().end()) continue;
@@ -333,9 +383,47 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
             if (const auto clip = live_session->land_animation_sample(unit.entity))
                 row << clip->type << ",\"clip_rate\":" << clip->rate << ",\"clip_position_1024\":" << clip->position;
             else row << "null";
+            if (const auto* aim = live_session->infantry_aim(unit.entity, tick)) {
+                const auto view = land_population->live_ship_emitter_view(unit.ship);
+                if (view && view->model_to_world && !live_session->snapshot_index().is_script_hidden(unit.entity)) {
+                    // Report submitted world axes, independent of the requested yaw.
+                    const auto world = [](sim::math::Fixed v) { return static_cast<double>(v.raw()) / sim::math::Fixed::scale; };
+                    const auto& body = view->model_to_world->rows;
+                    const auto& shown = live_session->visible_units();
+                    const auto target = std::lower_bound(shown.begin(), shown.end(), aim->target,
+                        [](const auto& entry, auto id) { return entry.entity < id; });
+                    const bool tracked = target != shown.end() && target->entity == aim->target
+                        && !live_session->snapshot_index().is_script_hidden(aim->target) && land_population->live_ship_drawn(target->ship);
+                    row << ",\"infantry_aim\":{\"target\":" << (tracked ? aim->target : sim::invalid_entity_id)
+                        << ",\"body\":[" << -world(body[0][1]) << ',' << -world(body[1][1]) << ']';
+                    if (aim->bone) {
+                        if (const auto bone = land_population->live_bone_frame(unit.entity, *aim->bone, {})) {
+                            const auto& marker = bone->transform.rows;
+                            row << ",\"rifle\":[" << world(marker[0][0]) << ',' << world(marker[1][0])
+                                << "],\"muzzle\":[" << world(marker[0][3]) << ',' << world(marker[1][3]) << ']';
+                        }
+                    }
+                    if (const auto bolt = launches.find(unit.entity); tracked && aim->fired && bolt != launches.end()
+                        && bolt->second->target == aim->target) {
+                        const auto& step = bolt->second->step;
+                        row << ",\"bolt_step\":[" << world(step.x) << ',' << world(step.y) << ']';
+                    }
+                    row << '}';
+                }
+            }
             row << ",\"ground_height\":";
             if (height) row << static_cast<double>(height->raw()) / static_cast<double>(sim::math::Fixed::scale);
             else row << "null";
+            const auto* instance = live_session->snapshot_index().instance(unit.entity);
+            if (instance && instance->object_turret) {
+                const auto& turret = *instance->object_turret;
+                row << ",\"turret\":{\"target\":" << visible_target(turret.target)
+                    << ",\"ready\":" << (turret.ready ? "true" : "false")
+                    << ",\"yaw\":" << static_cast<double>(turret.yaw.raw()) / sim::math::Fixed::scale << '}';
+            }
+            if (const auto shot = body_shots.find(unit.entity); shot != body_shots.end())
+                row << ",\"body_shot\":{\"tick\":" << shot->second->tick
+                    << ",\"target\":" << visible_target(shot->second->target) << '}';
             row << '}';
             land_pose_trace.push_back(row.str());
         }
@@ -403,7 +491,12 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
     land_preview_type = placing;
     battle->cursor_frame(*live_session, view, delta, !options.capture_path.empty());
     live_session->retire_clones(*land_population, *renderer);
-    if (hud) { sync_battle_hud(); sync_cards(); sync_production(); }
+    if (hud) {
+        sync_battle_hud();
+        sync_cards();
+        sync_production();
+        sync_minimap();
+    }
     const auto capture = [&](std::filesystem::path path) {
         auto result = renderer->capture(camera);
         if (!result) { failure = core::format_diagnostic(result.error()); return false; }

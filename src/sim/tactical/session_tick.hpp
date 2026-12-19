@@ -282,8 +282,9 @@ private:
     core::Result<TacticalTick> finish();
     void mark(std::string_view section, bool begin) const;
     void register_jammer(EntityId source, bool active);
+    // #10843: original_target is the ally a TARGETED_INVULNERABILITY object carries; it waits as a recipient with no expiry.
     void spawn_instant_ability(LiveUnit& source, AbilityKind kind, const SpawnedAbilityProfile& spawn,
-        const math::Vec3& position);
+        const math::Vec3& position, EntityId original_target = invalid_entity_id);
     const LiveUnit* survivor(const EntityId id);
     static math::Vec3 roster_offset(const SquadronFrame& frame, const EntityId craft);
     static LiveUnit* live_unit(std::vector<LiveUnit>& units, const EntityId id);
@@ -344,6 +345,7 @@ private:
     const std::uint64_t tick;
     // Transactional victory state, updated by sparse ordered lifecycle hooks (VT-02).
     std::vector<StarbaseEntry> pending_starbases_;
+    std::optional<LandDominationHold> pending_domination_;
     std::optional<BattleOutcome> pending_outcome_;
     bool objects_off_{}; // console ObjectsDamaged off (read off the executed debug commands at the tick's start)
     bool cease_fire_{};  // console CeaseFire on
@@ -485,6 +487,8 @@ private:
     std::optional<Orders> orders_;
     struct Flights {
         std::vector<std::vector<EntityId>> weaken_recipients;
+        std::vector<std::vector<EntityId>> heal_recipients; // #10843: aligned with flights
+        std::vector<std::vector<EntityId>> invulnerability_recipients; // #10843: radius recipients, original target apart
         std::vector<std::vector<EntityId>> combat_mod_recipients; // aligned with flights; detonating shots only
         std::optional<const DamageRules*> damage_rules;
         std::optional<std::vector<std::optional<detail::ProjectileStep>>> flights;

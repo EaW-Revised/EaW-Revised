@@ -143,6 +143,8 @@ void WorldUiView::place_circles(const Frame& frame) {
             const bool squadron = squadrons.contains(selected);
             for (const ui::BattleUnit& unit : *frame.units) {
                 if (unit.entity != selected) continue;
+                // Land companies are placed below.
+                if (frame.live->land_terrain() && unit.part != sim::invalid_entity_id) continue;
                 sim::tactical::TypeId type = unit.type;
                 if (squadron) {
                     const auto view = frame.live->unit_frame(unit.part);
@@ -157,7 +159,34 @@ void WorldUiView::place_circles(const Frame& frame) {
                     at = {static_cast<float>(view->position[0]), static_cast<float>(view->position[1]),
                           static_cast<float>(view->position[2])};
                 }
-                circles.emplace_back(at, *found->second.circle_side);
+                circles.push_back({at, *found->second.circle_side, false});
+            }
+        }
+        // WU-02b: a land company with a team has one ring round the team; one without has a ring per body.
+        if (frame.live->land_terrain()) {
+            for (const auto& group : ui::land_bar_groups(*frame.units, *frame.selection)) {
+                if (frame.live->snapshot_index().is_script_hidden(group.root)) continue;
+                const auto team = land_team_bars_.find((*frame.units)[group.slots.front()].type);
+                Circle whole;
+                std::size_t members = 0;
+                for (const auto slot : group.slots) {
+                    const ui::BattleUnit& member = (*frame.units)[slot];
+                    const auto* body = frame.live->snapshot_index().instance(member.part);
+                    if (!body) continue;
+                    if (team != land_team_bars_.end()) {
+                        for (std::size_t axis = 0; axis < 3; ++axis) whole.at[axis] += member.position[axis];
+                        whole.garrison = whole.garrison || body->garrison_unit;
+                        ++members;
+                        continue;
+                    }
+                    const auto found = types_.find(body->type_id);
+                    if (found != types_.end() && found->second.circle_side)
+                        circles.push_back({member.position, *found->second.circle_side, body->garrison_unit});
+                }
+                if (members == 0 || !team->second.circle_side) continue;
+                for (auto& axis : whole.at) axis /= static_cast<float>(members);
+                whole.side = *team->second.circle_side;
+                circles.push_back(whole);
             }
         }
     }
@@ -179,7 +208,7 @@ void WorldUiView::place_circles(const Frame& frame) {
                 rendering->instance_set_visible(circles_[index], false);
                 continue;
             }
-            const auto& [at, side] = circles[index];
+            const auto& [at, side, garrison] = circles[index];
             DrapedCircleSlot& slot = draped_circles_[index];
             if (terrain) {
                 if (!slot.mesh.is_valid()) slot.mesh = rendering->mesh_create();
@@ -219,9 +248,15 @@ void WorldUiView::place_circles(const Frame& frame) {
                     arrays[Mesh::ARRAY_INDEX] = indices;
                     rendering->mesh_clear(slot.mesh);
                     rendering->mesh_add_surface_from_arrays(slot.mesh, RenderingServer::PRIMITIVE_TRIANGLES, arrays);
-                    const Ref<StandardMaterial3D>& art = land_ring_material_.is_valid() ? land_ring_material_ : ring_material_;
-                    rendering->mesh_surface_set_material(slot.mesh, 0, art->get_rid());
+                    slot.material = RID();
                     slot.height_span = draped.positions.empty() ? 0.0F : highest - lowest;
+                }
+                const Ref<ShaderMaterial>& art = garrison && land_garrison_material_.is_valid()
+                    ? land_garrison_material_ : land_ring_material_;
+                const RID material = art.is_valid() ? art->get_rid() : ring_material_->get_rid();
+                if (slot.material != material && rendering->mesh_get_surface_count(slot.mesh) > 0) {
+                    rendering->mesh_surface_set_material(slot.mesh, 0, material);
+                    slot.material = material;
                 }
                 if (!slot.draped) {
                     rendering->instance_set_base(circles_[index], slot.mesh);

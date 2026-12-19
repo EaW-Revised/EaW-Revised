@@ -266,16 +266,29 @@ CatalogResult load_plan_catalog(const AiSetup& setup, const ScriptModules& modul
             ++out.unused_plans;
             continue;
         }
+        // Owner rule 12-08 (never stricter than retail): one plan whose pause output is absent or not a number is skipped with a
+        // note like any other plan fault; it never refuses the catalog and so never the campaign start.
+        const auto pause = pacing->find(instance);
+        if (pause == pacing->end()) {
+            skip(error("no pacing output"));
+            continue;
+        }
+        const std::array<std::string, 3> levels{"Easy", "Normal", "Hard"};
+        std::array<Real, 3> pauses{};
+        bool numeric = true;
+        for (std::size_t index = 0; index < levels.size() && numeric; ++index) {
+            const auto value = field<Real>(pause->second, index);
+            if (value) pauses[index] = *value; else numeric = false;
+        }
+        if (!numeric) {
+            skip(error("nonnumeric difficulty pause"));
+            continue;
+        }
         if (const auto rows = contrast->find(instance); rows != contrast->end()) plan.value().contrast = rows->second;
         out.plans.push_back(std::move(plan).value());
-        const auto pause = pacing->find(instance);
-        if (pause == pacing->end()) return CatalogResult::failure(error(path + ": no pacing output"));
-        const std::array<std::string, 3> levels{"Easy", "Normal", "Hard"};
         for (std::size_t index = 0; index < levels.size(); ++index) {
-            const auto value = field<Real>(pause->second, index);
-            if (!value) return CatalogResult::failure(error(path + ": nonnumeric difficulty pause"));
-            const auto [existing, inserted] = out.minimum_pause_seconds.try_emplace(levels[index], *value);
-            if (!inserted && existing->second != *value) {
+            const auto [existing, inserted] = out.minimum_pause_seconds.try_emplace(levels[index], pauses[index]);
+            if (!inserted && existing->second != pauses[index]) {
                 out.pause_differences.push_back(path + ": " + levels[index] + " pause differs from the first plan's library");
                 break;
             }

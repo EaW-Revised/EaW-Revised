@@ -8,6 +8,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace eawr::viewer::galactic {
@@ -89,31 +90,62 @@ inline bool move_pad(PadLayout& layout, const std::size_t company, const std::si
     }
     return false;
 }
+// #10790: one publication's rows by planet, for a caller that asks for every planet. Without it each roster scans the
+// observer, observation, control and production columns, so a pass over all planets grows with planets squared.
+struct GroundRosterIndex {
+    std::unordered_map<ObjectId, const sim::galactic::ObserverPlanet*> facts;
+    std::unordered_map<ObjectId, const sim::galactic::ObservedPlanet*> knowledge; // the local player's rows
+    std::unordered_map<ObjectId, const sim::galactic::ControlPlanet*> presence;
+    std::unordered_map<ObjectId, const sim::galactic::PlanetProduction*> production;
+};
+[[nodiscard]] inline GroundRosterIndex ground_roster_index(const sim::galactic::GalacticSnapshot& snapshot, PlayerId local) {
+    GroundRosterIndex index;
+    // try_emplace keeps the first row of a planet, as the scans do.
+    if (const auto& observer = snapshot.observer())
+        for (const auto& row : observer->planets) index.facts.try_emplace(row.planet, &row);
+    for (const auto& row : snapshot.observations())
+        if (row.player == local) index.knowledge.try_emplace(row.planet, &row);
+    if (const auto* control = snapshot.control())
+        for (const auto& row : control->planets) index.presence.try_emplace(row.planet, &row);
+    if (const auto& production = snapshot.production())
+        for (const auto& row : production->planets) index.production.try_emplace(row.planet, &row);
+    return index;
+}
+template <class Row>
+[[nodiscard]] const Row* indexed_row(const std::unordered_map<ObjectId, const Row*>& rows, ObjectId planet) {
+    const auto found = rows.find(planet);
+    return found == rows.end() ? nullptr : found->second;
+}
 // WGUI-41: every identity is admitted by the observer's live transport list.
 // Control supplies a type only for that exact identity/owner. Missing provider
 // rows never become raw control-list contents (#2263/#1156).
 inline GroundRoster ground_roster(const sim::galactic::GalacticSnapshot& snapshot,
-    PlayerId local, ObjectId planet) {
+    PlayerId local, ObjectId planet, const GroundRosterIndex* index = nullptr) {
     GroundRoster result;
     if (!snapshot.observer() || !snapshot.control()) return result;
     const auto& observer = *snapshot.observer();
     const auto player = std::find_if(observer.players.begin(), observer.players.end(),
         [local](const auto& row) { return row.player == local; });
-    const auto facts = std::find_if(observer.planets.begin(), observer.planets.end(),
-        [planet](const auto& row) { return row.planet == planet; });
-    const auto observations = snapshot.observations();
-    const auto knowledge = std::find_if(observations.begin(), observations.end(),
-        [=](const auto& row) { return row.player == local && row.planet == planet; });
-    const auto& planets = snapshot.control()->planets;
-    const auto presence = std::find_if(planets.begin(), planets.end(),
-        [planet](const auto& row) { return row.planet == planet; });
-    if (player == observer.players.end() || facts == observer.planets.end()
-        || knowledge == observations.end() || !knowledge->discovered || presence == planets.end()) return result;
+    const sim::galactic::ObserverPlanet* facts = nullptr;
+    const sim::galactic::ObservedPlanet* knowledge = nullptr;
+    const sim::galactic::ControlPlanet* presence = nullptr;
+    if (index) {
+        facts = indexed_row(index->facts, planet);
+        knowledge = indexed_row(index->knowledge, planet);
+        presence = indexed_row(index->presence, planet);
+    } else {
+        for (const auto& row : observer.planets) if (row.planet == planet) { facts = &row; break; }
+        for (const auto& row : snapshot.observations())
+            if (row.player == local && row.planet == planet) { knowledge = &row; break; }
+        for (const auto& row : snapshot.control()->planets) if (row.planet == planet) { presence = &row; break; }
+    }
+    if (player == observer.players.end() || !facts || !knowledge || !knowledge->discovered || !presence) return result;
     // GHUD-S68 / WGUI-34: capacity is authored data; the filled list needs structure knowledge.
     if (const auto& production = snapshot.production()) {
-        const auto row = std::find_if(production->planets.begin(), production->planets.end(),
-            [planet](const auto& value) { return value.planet == planet; });
-        if (row != production->planets.end()) {
+        const sim::galactic::PlanetProduction* row = nullptr;
+        if (index) row = indexed_row(index->production, planet);
+        else for (const auto& value : production->planets) if (value.planet == planet) { row = &value; break; }
+        if (row) {
             result.structure_capacity = static_cast<std::size_t>(std::max<std::int64_t>(row->ground_slots, 0));
             result.structures_known = knowledge->knowledge.structures;
             if (result.structures_known) for (const auto& object : row->objects)

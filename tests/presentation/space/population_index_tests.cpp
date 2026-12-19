@@ -233,8 +233,12 @@ void test_attachment_marks() {
         marks.clear();
         marks.mark(2, 1); marks.mark(0, 0); marks.mark(2, 1); marks.mark(0, 0); marks.mark(2, 2);
         expect(marks.count() == 3, "nonadjacent surfaces count one attachment per decision and hardpoint");
+        expect(marks.shown(2, 1) && marks.shown(0, 0) && !marks.shown(0, 1) && !marks.shown(1, 0)
+            && !marks.shown(2, 3) && !marks.shown(3, 0), "reticles require that exact submitted host and slot");
         marks.clear();
         marks.mark(2, 2);
+        expect(!marks.shown(2, 1) && !marks.shown(0, 0) && marks.shown(2, 2),
+            "a hidden attachment cannot keep its reticle from the prior frame");
         expect(marks.count() == 1, "hidden and destroyed attachments leave no stale marks next frame");
     }
 }
