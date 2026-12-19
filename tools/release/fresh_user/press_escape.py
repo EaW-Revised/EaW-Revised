@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Gate helper (runs ON the clean box, inside the virtual display): gives the game window the input focus and sends it an
 Escape key press, which is the main menu's quit key, so the game is left through its own exit instead of a kill by `timeout`.
-Plain python3 + libX11 through ctypes (XSendEvent; no xdotool or XTest needed). Prints how many windows got the key."""
+Plain python3 + libX11 through ctypes (XSendEvent; no xdotool or XTest needed). Prints how many windows got the key.
+
+`press_escape.py --click X Y` sends a left-button click at window position X,Y instead (pointer move, press, release). Since #8284 the
+main menu's Escape only opens the quit confirmation (a second Escape cancels it) and that box takes Escape or a click, no Enter or Y,
+so the gate answers the box's Yes button with this click (see container_checks.sh, `quit_game`)."""
 from __future__ import annotations
 
 import ctypes
@@ -11,6 +15,29 @@ import sys
 import time
 
 XK_ESCAPE = 0xFF1B
+
+
+def click_event(kind: int, window: int, root: int, x: int, y: int) -> "ctypes.Array":
+    """An XButtonEvent / XMotionEvent for x86_64 (offsets: x @64, y @68, x_root @72, y_root @76, state @80, button @84, same_screen @88)."""
+    event = (ctypes.c_int64 * 24)()  # c_long is 8 bytes on the Linux box; c_int64 keeps the layout test valid anywhere
+    event[0] = kind
+    event[2] = 1
+    event[4] = window
+    event[5] = root
+    event[8] = x | (y << 32)
+    event[9] = x | (y << 32)
+    if kind in (4, 5):
+        event[10] = (0x100 if kind == 5 else 0) | (1 << 32)  # state (Button1Mask held at the release), button 1
+    event[11] = 1
+    return event
+
+
+def click(x11, display, root, windows, x: int, y: int) -> None:
+    for kind, mask in ((6, 1 << 6), (4, 1 << 2), (5, 1 << 3)):  # MotionNotify, ButtonPress, ButtonRelease
+        for window in windows:
+            x11.XSendEvent(display, window, 1, mask, ctypes.byref(click_event(kind, window, root, x, y)))
+        x11.XFlush(display)
+        time.sleep(0.4)
 
 
 def main() -> int:
@@ -41,6 +68,10 @@ def main() -> int:
         x11.XSetInputFocus(display, window, 2, 0)  # RevertToParent, CurrentTime
     x11.XFlush(display)
     time.sleep(1.0)
+    if len(sys.argv) == 4 and sys.argv[1] == "--click":
+        click(x11, display, root, windows, int(sys.argv[2]), int(sys.argv[3]))
+        print(f"clicked {sys.argv[2]},{sys.argv[3]} in {len(windows)} window(s)")
+        return 0 if windows else 1
     for kind, mask in ((2, 1), (3, 2)):  # KeyPress/KeyPressMask, KeyRelease/KeyReleaseMask
         for window in windows:
             event = (ctypes.c_long * 24)()  # an XEvent is 24 longs; an XKeyEvent is laid out as below on x86_64

@@ -265,6 +265,8 @@ struct CombatConstants final {
     std::vector<DamageToArmor> damage_to_armor;
     // PL-01: load-time presentation opt-in; excluded from content identity.
     bool prediction_paths{};
+    // PU-15: Pay_As_You_Go. An omitted constant keeps the debug build's "on"; stock authors it off.
+    bool pay_as_you_go{};
     bool operator==(const CombatConstants&) const = default;
 };
 

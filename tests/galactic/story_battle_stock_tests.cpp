@@ -231,7 +231,7 @@ struct Overlay {
 
 // `tiny`: replace the mission's own plot with three events (hold ordinary victory, then win after three seconds, then
 // set the win flag on STORY_VICTORY) and no script, so the battle ends by itself.
-std::vector<eawr::vfs::MountSpec> overlay(const Overlay& folder, bool tiny) {
+std::vector<eawr::vfs::MountSpec> overlay(const Overlay& folder, bool tiny, const std::string& change_type = {}) {
     const auto base = base_mounts();
     const auto plain = std::make_shared<const eawr::vfs::Vfs>(must(eawr::vfs::Vfs::mount(base)));
     std::filesystem::create_directories(folder.directory / "xml");
@@ -249,6 +249,7 @@ std::vector<eawr::vfs::MountSpec> overlay(const Overlay& folder, bool tiny) {
             + event("Tiny_Begin", "STORY_ELAPSED", {"0"}, "ENABLE_VICTORY", {"0"})
             + event("Tiny_Win", "STORY_ELAPSED", {"3"}, "VICTORY", {"Underworld"})
             + event("Tiny_Flag", "STORY_VICTORY", {"Underworld"}, "SET_FLAG", {"Underworld_Mission_02_Win", "1"})
+            + (change_type.empty() ? std::string{} : event("Tiny_Change", "STORY_ELAPSED", {"1"}, "CHANGE_OWNER", {change_type, "Rebel"}))
             + "</Story>\n");
     }
     auto layered = base;
@@ -342,6 +343,58 @@ void story_battle(bool tiny) {
         expect(escaped_at && objectives_at && *objectives_at < *escaped_at + 150,
             "WST-122: Escape during the intro reaches the script's Story_Handle_Esc, which skips the intro to its objectives");
     }
+}
+
+// WST-40 CHANGE_OWNER in a story battle: the first run finds a type the Underworld fields, the second runs the tiny plot
+// with a reward that gives one object of that type to the Rebel.
+std::map<eawr::sim::EntityId, std::pair<tt::TypeId, tt::PlayerId>> battle_units(const std::string& change_type) {
+    const Overlay folder{std::filesystem::current_path() / ("story-change-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))};
+    const Installed installed(overlay(folder, true, change_type));
+    const auto plan = installed.plan();
+    const auto services = must(cp::prepare_live_campaign_services(*installed.files, installed.loaded.catalog, installed.data, installed.types, plan, "Normal_Default"));
+    auto root = must(cp::CampaignRoot::create(plan, services));
+    const auto space = must(cp::prepare_stock_space_entry(*installed.files, installed.loaded.catalog, installed.data, installed.types, *root.plan()));
+    must(cp::configure_live_campaign_conflicts(root, *installed.files, installed.loaded.catalog, installed.data, installed.types, space));
+    auto* game = root.game();
+    const auto underworld = installed.player_of(plan, "Underworld");
+    gc::TypeId team{};
+    for (const auto& binding : plan.type_bindings()) if (binding.original_type == "Tyber_Zann_Team_No_Peacebringer") team = binding.id;
+    eawr::sim::EntityId tyber{};
+    for (const auto& object : game->galaxy().snapshot()->actor_records())
+        if (!object.dead && object.owner == underworld && object.original_type == team) tyber = object.id;
+    if (!tyber) throw std::runtime_error("Tyber's company is not at Yavin");
+    gc::SeatId human{};
+    for (const auto& seat : installed.options.seats) if (seat.kind == gc::SeatKind::human) human = seat.seat_id;
+    must(game->submit({{game->completed_tick(), human, 1}, gc::LaunchFromSurface{{tyber}, 0, 0}}));
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    std::map<eawr::sim::EntityId, std::pair<tt::TypeId, tt::PlayerId>> units;
+    for (int i = 0; i < 6000; ++i) {
+        must(game->step(executor));
+        if (const auto* battle = game->battle(); battle && battle->completed_tick() >= 75) {
+            for (const auto& unit : battle->units()) units[unit.entity_id] = {unit.type_id, unit.owner};
+            break;
+        }
+    }
+    return units;
+}
+
+void story_change_owner() {
+    const Installed installed(base_mounts());
+    const auto plan = installed.plan();
+    const auto underworld = installed.player_of(plan, "Underworld");
+    const auto rebel = installed.player_of(plan, "Rebel");
+    const auto before = battle_units({});
+    const auto names = tactical_type_names(installed);
+    tt::TypeId type{};
+    for (const auto& [id, row] : before) if (row.second == underworld && names.contains(row.first)) { type = row.first; break; }
+    if (!type) throw std::runtime_error("the story battle fields no named Underworld type");
+    const auto name = names.at(type);
+    std::cout << "battle change owner: " << name << '\n';
+    const auto after = battle_units(name);
+    std::size_t changed{};
+    for (const auto& [id, row] : after)
+        if (row.first == type && row.second == rebel && before.contains(id) && before.at(id).second == underworld) ++changed;
+    expect(changed >= 1, "WST-40: the battle plot's CHANGE_OWNER gives a unit of the named type to the Rebel");
 }
 
 // The space missions' plots but Carida's, replaced by ones that win after three seconds (and set the mission's win flag, as the stock
@@ -2656,6 +2709,7 @@ int main(int argc, char** argv) {
         check_original_raises_too();
         const std::string only = argc > 1 ? argv[1] : "";
         if (only.empty() || only == "battle") { story_battle(true); story_battle(false); }
+        if (only == "change_owner") story_change_owner();
         if (only.empty() || only == "walk") story_walk(true);
         if (only == "mandalore") story_walk(false, true); // the first space battle, played to its end
         if (only == "bespin") story_walk(true, false, true); // the walk to mission 7, then the Bespin piracy story mission played

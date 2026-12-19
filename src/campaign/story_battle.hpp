@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace eawr::script::foc { struct StoryPlotLink; }
@@ -41,6 +42,8 @@ public:
         script::authoritative::ScriptedTacticalSession& session, std::shared_ptr<script::authoritative::ScriptEngine> inner);
     [[nodiscard]] const sim::galactic::story::Engine& engine() const;
     [[nodiscard]] const std::string& plot() const;
+    // The battle's object types by upper-case name (sorted), for the rewards that name one.
+    void set_types(std::shared_ptr<const std::vector<std::pair<std::string, sim::tactical::TypeId>>> types);
     // What the runtime could not apply, once per reason, since the last call.
     [[nodiscard]] std::vector<std::string> take_notes();
     // WST-121: the presentation finished the battle's front speech line; it leaves the queue only while it is still the front

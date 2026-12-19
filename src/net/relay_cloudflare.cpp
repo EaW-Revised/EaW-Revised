@@ -5,6 +5,7 @@
 #include <memory>
 #include <utility>
 #include <vector>
+#include "eawr/core/stop_thread.hpp"
 
 namespace eawr::net::relay {
 namespace {
@@ -215,7 +216,7 @@ core::Result<GnsTurnCredentials> cloudflare_credentials(const HttpsResponse& res
     }
     return malformed("Cloudflare TURN response has no UDP TURN URL with credentials");
 }
-core::Result<GnsTurnCredentials> cloudflare_generate(const CloudflareTurnConfig& config, std::chrono::seconds ttl, std::stop_token stop) {
+core::Result<GnsTurnCredentials> cloudflare_generate(const CloudflareTurnConfig& config, std::chrono::seconds ttl, core::stop_token stop) {
     using Out = core::Result<GnsTurnCredentials>;
     auto request = base_request(config, "/v1/turn/keys/" + config.key_id + "/credentials/generate-ice-servers");
     request.body = "{\"ttl\":" + std::to_string(ttl.count()) + "}";
@@ -223,7 +224,7 @@ core::Result<GnsTurnCredentials> cloudflare_generate(const CloudflareTurnConfig&
     if (!response) return Out::failure(response.error());
     return cloudflare_credentials(response.value(), ttl);
 }
-core::Result<void> cloudflare_revoke(const CloudflareTurnConfig& config, const std::string& username, std::stop_token stop) {
+core::Result<void> cloudflare_revoke(const CloudflareTurnConfig& config, const std::string& username, core::stop_token stop) {
     auto request = base_request(config, "/v1/turn/keys/" + config.key_id + "/credentials/" + encode_path_segment(username) + "/revoke");
     auto response = https_request(request, stop);
     if (!response) return core::Result<void>::failure(response.error());
@@ -251,7 +252,7 @@ GnsTurnCredentials with_fallback(const CloudflareTurnConfig& config, GnsTurnCred
 }
 
 CloudflareTurnWorker::CloudflareTurnWorker(CloudflareTurnConfig config)
-    : config_(std::move(config)), worker_([this](std::stop_token stop) { run(stop); }) {}
+    : config_(std::move(config)), worker_([this](core::stop_token stop) { run(stop); }) {}
 CloudflareTurnWorker::~CloudflareTurnWorker() {
     { std::lock_guard lock(mutex_); worker_.request_stop(); }
     condition_.notify_all(); worker_.join();
@@ -267,7 +268,7 @@ std::optional<CloudflareTurnWorker::Completed> CloudflareTurnWorker::take() {
     if (completed_.empty()) return {};
     auto result = std::move(completed_.front()); completed_.pop_front(); --outstanding_; return result;
 }
-void CloudflareTurnWorker::run(std::stop_token stop) {
+void CloudflareTurnWorker::run(core::stop_token stop) {
     while (!stop.stop_requested()) {
         std::optional<Job> job;
         {

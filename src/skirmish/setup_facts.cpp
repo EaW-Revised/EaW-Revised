@@ -10,7 +10,7 @@
 namespace eawr::skirmish {
 namespace {
 
-constexpr std::uint8_t header_format = 1;
+constexpr std::uint8_t header_format = 2;
 constexpr std::uint8_t entry_format = 1;
 constexpr std::string_view context_tag = "eawr-setup-facts-context/v1";
 
@@ -193,6 +193,9 @@ std::vector<std::uint8_t> encode_setup_header_facts(const assets::Map& header) {
     out.u8(header_format);
     out.optional(header.kind, [&](const assets::MapKind kind) { out.u8(static_cast<std::uint8_t>(kind)); });
     write_lobby(out, header.lobby);
+    const auto text = [&](const std::string& value) { out.text(value); };
+    out.optional(header.display_name_key, text);
+    out.optional(header.context_name, text);
     return out.take();
 }
 
@@ -203,6 +206,8 @@ std::optional<assets::Map> decode_setup_header_facts(const std::span<const std::
     map.kind = in.optional<assets::MapKind>([&] { return static_cast<assets::MapKind>(in.u8()); });
     if (map.kind && *map.kind != assets::MapKind::land && *map.kind != assets::MapKind::space) return std::nullopt;
     map.lobby = read_lobby(in);
+    map.display_name_key = in.optional<std::string>([&] { return in.text(); });
+    map.context_name = in.optional<std::string>([&] { return in.text(); });
     if (!in.ok() || !in.done()) return std::nullopt;
     return map;
 }

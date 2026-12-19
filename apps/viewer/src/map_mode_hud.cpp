@@ -1982,7 +1982,7 @@ void MapMode::State::sync_minimap() {
     // FW-14: `--eawr-live-reveal on` draws no fog plane in the world, so the minimap's fog layer
     // stays consistent with it (MM-10) and draws nothing either, without touching the fog cells
     // or revealers the session actually published (the sim stays presentation-untouched).
-    view.fog = !live_options.reveal;
+    view.fog = !live.reveal_all();
     hud->set_minimap(view);
 }
 

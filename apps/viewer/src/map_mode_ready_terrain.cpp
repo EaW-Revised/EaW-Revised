@@ -38,8 +38,8 @@ const std::string terrain_lit_shader = land_look::terrain_shader(true);
 // Fixed variants of the authored terrain shaders. Only the fog declarations,
 // world-position varying and one RGB multiply are inserted; render modes,
 // lighting, alpha and pass order remain those of the source adapters.
-[[nodiscard]] std::string fog_terrain_shader(const bool lit) {
-    return land_look::with_map_fog(lit ? terrain_lit_shader : terrain_surface_shader);
+[[nodiscard]] std::string fog_terrain_shader(const bool lit, const bool live) {
+    return land_look::with_map_fog(lit ? terrain_lit_shader : terrain_surface_shader, live);
 }
 
 
@@ -57,7 +57,7 @@ const std::string terrain_lit_shader = land_look::terrain_shader(true);
 } // namespace
 
 std::string MapMode::State::terrain_material_program() const {
-    return (fog || land_fog) ? fog_terrain_shader(policy != lighting::Policy::off)
+    return (fog || land_fog) ? fog_terrain_shader(policy != lighting::Policy::off, land_fog.has_value())
         : std::string(policy == lighting::Policy::off ? terrain_surface_shader : terrain_lit_shader);
 }
 

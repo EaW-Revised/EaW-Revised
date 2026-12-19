@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
-#include <stop_token>
+#include "eawr/core/stop_thread.hpp"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,9 +46,9 @@ public:
     virtual ~RouterIo() = default;
     virtual core::Result<Route> route() = 0;
     virtual core::Result<Bytes> udp(std::uint32_t address, std::uint16_t port,
-        std::span<const std::uint8_t> request, std::stop_token stop, bool discovery = false) = 0;
+        std::span<const std::uint8_t> request, core::stop_token stop, bool discovery = false) = 0;
     virtual core::Result<std::string> http(const Url& url, std::string_view action,
-        std::string_view body, std::stop_token stop) = 0;
+        std::string_view body, core::stop_token stop) = 0;
 };
 std::unique_ptr<RouterIo> make_router_io();
 // Engine-free synchronous controller for fake-router tests. Its owner is the worker below.
@@ -56,12 +56,12 @@ class Controller {
 public:
     Controller(RouterIo& io, Nonce nonce, std::uint16_t port);
     ~Controller();
-    core::Result<Lease> acquire(std::stop_token stop = {});
-    core::Result<Lease> refresh(std::stop_token stop = {});
+    core::Result<Lease> acquire(core::stop_token stop = {});
+    core::Result<Lease> refresh(core::stop_token stop = {});
     void remove(); // best effort; never requests a permanent lease
 private:
-    bool owns_upnp(std::stop_token stop);
-    core::Result<Lease> update(std::uint32_t seconds, std::stop_token stop);
+    bool owns_upnp(core::stop_token stop);
+    core::Result<Lease> update(std::uint32_t seconds, core::stop_token stop);
     RouterIo& io_;
     Nonce nonce_;
     std::uint16_t port_;

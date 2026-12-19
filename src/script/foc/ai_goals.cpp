@@ -319,7 +319,7 @@ void Engine::propose(PlayerAi& player) {
             if (allocated.value()) {
                 auto& retained = player.proposed.back();
                 const SelectionWindow window(*this); // #7056: one selector input for the three checks of this goal
-                const auto refused = !select_units(player, retained, *retained.potential) ? std::optional{GalacticRefusal::units}
+                const auto refused = !select_units(player, retained, *retained.potential, true) ? std::optional{GalacticRefusal::units}
                     : !production_time_allowed(player, retained) ? std::optional{GalacticRefusal::time}
                     : !galactic_fundable(player, retained, false) ? std::optional{GalacticRefusal::funds} : std::nullopt;
                 if (refused) { player.count_refusal(*refused, function_index); player.proposed.pop_back(); }

@@ -911,6 +911,7 @@ core::Result<tactical::EconomyRules> economy_rules(
     // The effective count stays unsigned for the queue/UI consumers. Stock omits this tag.
     const auto queue_limit = read("Max_Build_Queue");
     rules.max_queue = queue_limit ? static_cast<std::uint32_t>(std::max<std::int64_t>(0, queue_limit->trunc_to_integer())) : 5;
+    rules.pay_as_you_go = tables.constants.pay_as_you_go; // PU-15
     rules.vulnerability = vulnerability;
     rules.vulnerability_frames = frames_of(duration(vulnerable_seconds, notes, "EAWR-LOAD-0351",
         "GameConstants", "Space_Elevated_Vulnerability_Duration", true));

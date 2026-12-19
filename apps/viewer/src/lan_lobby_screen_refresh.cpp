@@ -140,6 +140,7 @@ void EawrLanLobby::build_staging_rows(Impl& impl, Resources& resources, const La
             impl.offered = authoritative.value();
             if (impl.host) { impl.selection.map = *authoritative.value().map; impl.selection.slots = *authoritative.value().slots; impl.selection.open_slots = authoritative.value().open_slots; impl.selection.match = authoritative.value().match; }
             for (std::size_t i = 0; i < resources.maps.size(); ++i) if (resources.maps[i].path == room->snapshot.game.map) {
+                resources.decode_map(i);
                 map = &resources.maps[i]; impl.map_index = static_cast<int>(i);
             }
             if (map) visible = model::visible_staging_rows(network_row_count(*map), dialog_rows);

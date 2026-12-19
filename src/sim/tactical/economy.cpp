@@ -576,11 +576,13 @@ RejectReason queue_build(PlayerEconomy& state, const EconomyPlayer& player, cons
     }
     auto& queue = state.queues[static_cast<std::size_t>(option.queue)];
     if (!player.ai && queue.size() >= rules.max_queue) return RejectReason::queue_full;
-    if (!prepaid) {
+    // PU-15: a human under pay-as-you-go is billed by the queue service instead.
+    const bool billed_later = !player.ai && rules.pay_as_you_go;
+    if (!prepaid && !billed_later) {
         if (state.credits < option.price) return RejectReason::insufficient_credits;
         state.credits = math::Fixed::from_raw(state.credits.raw() - option.price.raw());
     }
-    QueueEntry entry{option.type, station, option.price,
+    QueueEntry entry{option.type, station, billed_later ? math::Fixed{} : option.price,
         player.ai ? scaled_ai_frames(option.ai_build_frames, player.ai_build_time_multiplier) : option.build_frames, 0};
     entry.entry_id = state.next_queue_entry_id++;
     if (queue.empty()) entry.complete_frame = frame + entry.frames;
@@ -622,10 +624,27 @@ core::Result<void> change_credits(PlayerEconomy& state, const EconomyPlayer& pla
     return core::Result<void>::success();
 }
 
+math::Fixed production_share(const math::Fixed price, const std::uint32_t built, const std::uint32_t frames) noexcept {
+    if (frames == 0 || built >= frames) return price;
+    // Quotient and remainder apart: the product of a large price and its frames would not fit.
+    const auto each = price.raw() / std::int64_t{frames};
+    const auto rest = price.raw() % std::int64_t{frames};
+    return math::Fixed::from_raw(each * built + rest * built / std::int64_t{frames});
+}
+
+math::Fixed built_share(const QueueEntry& entry, const std::size_t index, const std::uint64_t frame) noexcept {
+    if (index != 0 || frame == 0) return {};
+    const auto last = frame - 1;
+    const auto left = entry.complete_frame > last ? entry.complete_frame - last : 0U;
+    const auto built = entry.frames - static_cast<std::uint32_t>(std::min<std::uint64_t>(left, entry.frames));
+    return production_share(entry.paid, built, entry.frames);
+}
+
 core::Result<bool> cancel_build(PlayerEconomy& state, const EconomyPlayer& player, const BuildQueue which, const std::uint32_t index, const std::uint64_t frame) {
     auto& queue = state.queues[static_cast<std::size_t>(which)];
     if (index >= queue.size()) return core::Result<bool>::success(false);
-    const auto refunded = change_credits(state, player, queue[index].paid);
+    const auto refunded = change_credits(state, player,
+        player.ai ? built_share(queue[index], index, frame) : queue[index].paid);
     if (!refunded) return core::Result<bool>::failure(refunded.error());
     queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(index));
     if (index == 0 && !queue.empty()) queue.front().complete_frame = frame + queue.front().frames;

@@ -1356,7 +1356,7 @@ private:
     [[nodiscard]] bool plan_goal(PlayerAi& player, Goal& goal);
     // `initial`: the selection a goal's proposal makes (PL-21: it also offers units other goals hold).
     [[nodiscard]] bool select_units(PlayerAi& player, const Goal& goal, PotentialPlan& potential, bool initial = false);
-    [[nodiscard]] bool select_galactic_units(PlayerAi&, const Goal&, PotentialPlan&);
+    [[nodiscard]] bool select_galactic_units(PlayerAi&, const Goal&, PotentialPlan&, bool initial);
     [[nodiscard]] std::shared_ptr<const GalacticSelectionInput> galactic_selection(const PlayerAi&, const Goal&, const PlanDef&) const;
     // The free-store rows of that input, without building the rest of it (the reader is absent: the whole input).
     [[nodiscard]] std::vector<GalacticSelectionObject> galactic_freestore(const PlayerAi&, const Goal&, const PlanDef&) const;

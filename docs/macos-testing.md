@@ -10,7 +10,11 @@ The preview requires macOS 14 or newer, Apple Silicon, and a legally obtained Fo
 
 An app with Revised Launcher opens that first; `Contents/MacOS/EAWR` always starts the game directly. `--choose-game` asks again, `--help` lists the other options. The app's settings, saves and logs are in `~/Library/Application Support/Godot/app_userdata/EAWR Viewer`; `launcher/launcher.log` there says what the launcher did.
 
-The app is unsigned and has not been notarized. macOS may refuse to open it; use the macOS security controls for an app you have chosen to trust. Do not treat this preview as a signed release.
+The app is unsigned and has not been notarized. macOS may refuse to open it; use the macOS security controls for an app you have chosen to trust. Do not treat this preview as a signed release. The zip carries the player's own steps beside the app ([readme-macos-app.md](../tools/release/readme-macos-app.md)).
+
+The packager refuses a launcher, mods service, load check or viewer extension that is not arm64, loads a library from outside the system (a Homebrew libc++, say) or needs a macOS newer than 14.0, so build them with `/usr/bin/clang` and `-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0`.
+
+An app packaged with `--movie-decoder` plays the game's movies (logos, holograms, story movies) with the [movie decoder](../third_party/ffmpeg/README.md): its four libraries are in `Contents/Resources/project/bin` beside the viewer's own, the FFmpeg licences, build commands and source offer under `Contents/Resources/licenses/ffmpeg` and FFmpeg's source archive under `Contents/Resources/sources`. Without it the app plays only movies converted before. The log line `EAWR movies:` names the decoder's version, or why it is missing. Like the viewer's library and the engine, the decoder libraries carry only the ad hoc signature of the linker, which the packager checks; a downloaded app needs the same security step as above for all of them. The CI artifact has no movie decoder.
 
 Check that the front end opens, locates the game data, presents readable text, accepts mouse and keyboard input, and can enter and leave a small battle. Record the CI run, macOS version, Mac model, installation path arrangement, reproduction steps and any log or crash report. Do not attach retail assets. The CI packaging step checks the pinned engine hash and runs a headless project import and smoke; it does not verify graphics, audio, input, Finder launch, installation, performance, signing, notarization, or real gameplay. Report those separately from the headless result.
 
@@ -18,6 +22,7 @@ Check that the front end opens, locates the game data, presents readable text, a
 
 The hosted job has no installed game data. It excludes the following CTest names because they carry the `game-data` label; `installed_replay_recording` also carries `installed-required`. This inventory was generated from an arm64 Darwin-configured CTest catalog; the hosted job checks the actual configured list against it and fails if it changes. Other CTest skip results are reported by CTest and are not part of this label exclusion.
 
+- `compiled_scripts_stock`
 - `foc_ai_player_stream_profile`
 - `foc_ai_player_stream_reference`
 - `foc_ai_player_stream_restore`
@@ -56,6 +61,7 @@ The hosted job has no installed game data. It excludes the following CTest names
 - `galactic_ai_plan_loading_stock`
 - `galactic_ai_prepared_stealth_stock`
 - `galactic_ai_production_lane_stock`
+- `galactic_ai_profile_retail600`
 - `galactic_ai_runtime_start_stock`
 - `galactic_ai_s9_retail600_stock`
 - `galactic_ai_save_cycles_w4`
@@ -161,6 +167,7 @@ The hosted job has no installed game data. It excludes the following CTest names
 - `galactic_uninvolved_conflict_ui_stock`
 - `galactic_unresolved_location`
 - `galactic_unscouted_intel_stock`
+- `game_data_rules_stock`
 - `installed_replay_recording`
 - `land_ai_pad_build_stock`
 - `land_ai_plan_audit`
@@ -189,6 +196,7 @@ The hosted job has no installed game data. It excludes the following CTest names
 - `net_galactic_lobby_untagged_story_raw`
 - `net_galactic_lobby_untagged_story_remake`
 - `net_saved_battle_prepare_installed_contracts`
+- `release_rules_whole_game_stock`
 - `shader_route_census_game_data`
 - `shader_route_corpus_game_data`
 - `sim_headless_skirmish_installed_contract`
@@ -197,6 +205,7 @@ The hosted job has no installed game data. It excludes the following CTest names
 - `tactical_deploy_squad_installed`
 - `tactical_deploy_squad_mod`
 - `tactical_lucky_shot_installed`
+- `ui_movie_library_game_data`
 - `unit_ability_lists_stock`
 - `unit_fire_bones_installed`
 - `unit_formation_deceleration_installed_contracts`

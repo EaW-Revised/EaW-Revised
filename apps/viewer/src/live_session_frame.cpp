@@ -2158,6 +2158,8 @@ bool LiveSessionView::console_facts(presentation::console::BattleFacts& facts, c
     facts.space = setup_->domain == tactical::BattleDomain::space;
     facts.permitted = facts.space ? setup_->debug_permitted
         : !options_.lan && !options_.borrowed_feed && tactical::local_land_console_permitted(*setup_, player_);
+    facts.multiplayer = observer_multiplayer(); // #10794: a campaign battle borrows the campaign's session
+    facts.local_permitted = facts.multiplayer && setup_->debug_permitted;
     if (!console_types_) {
         std::vector<presentation::console::BattleType> types;
         // Land wrappers have no model of their own. Offer the mounted company names whose

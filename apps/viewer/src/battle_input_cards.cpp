@@ -137,7 +137,7 @@ void BattleInput::refresh_cards(const LiveSessionView& live) {
                          limit(option.requirements.lifetime_allies), limit(option.requirements.current_allies)},
                         option.requirements.prerequisites.size()};
                     return state;
-                });
+                }, live.economy().pay_as_you_go);
             ability_bar_ = {};
             return;
         }

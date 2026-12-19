@@ -10,7 +10,7 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <stop_token>
+#include "eawr/core/stop_thread.hpp"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -19,7 +19,7 @@ namespace eawr::net::relay {
 // Bounded DNS and TCP connection on a caller-owned I/O worker. IPv4 first,
 // at most two addresses; the returned socket belongs to the caller.
 socket::Handle connect_service(const std::string& host, std::uint16_t port,
-    std::chrono::steady_clock::time_point deadline, std::stop_token stop = {});
+    std::chrono::steady_clock::time_point deadline, core::stop_token stop = {});
 // Plain TLS byte channel over a nonblocking native socket, used by the outbound
 // HTTPS client (and by tests as a fake HTTPS endpoint). It never owns the socket.
 // Every call is nonblocking: wants_io means retry after the socket may have moved.
@@ -56,7 +56,7 @@ struct HttpsResponse { int status{}; std::string body; };
 // One bounded request/response exchange on a fresh connection. Blocks the calling
 // worker thread up to `timeout` and stops early on `stop`. Failures are typed
 // EAWR-NET-1556 and never contain the request, bearer token or response body.
-core::Result<HttpsResponse> https_request(const HttpsRequest& request, std::stop_token stop);
+core::Result<HttpsResponse> https_request(const HttpsRequest& request, core::stop_token stop);
 
 // Client side of a provider's `turn:` list: GNS takes numeric addresses only, so
 // hostnames (turn.cloudflare.com) become numeric `turn:<ip>:<port>` entries; numeric
@@ -66,7 +66,7 @@ core::Result<HttpsResponse> https_request(const HttpsRequest& request, std::stop
 // Input is capped at four entries before any lookup; every system lookup shares `budget` and honours `stop`.
 using TurnHostResolver = std::function<std::vector<std::string>(const std::string& host, std::uint16_t port)>;
 std::string numeric_turn_uris(std::string_view list, const TurnHostResolver& resolver = {},
-    std::chrono::milliseconds budget = std::chrono::seconds(5), std::stop_token stop = {});
+    std::chrono::milliseconds budget = std::chrono::seconds(5), core::stop_token stop = {});
 
 // The same rewrite for credentials that may hold several providers (a Cloudflare hostname list plus the operator's own coturn):
 // each listed entry keeps its own user and password through the hostname-to-address step, and `provider` first drops the
@@ -89,7 +89,7 @@ struct TurnStrings {
 // Round-trip time to a UDP endpoint that answers STUN, or nothing when it does not answer within `cap`. `ipv4` is a numeric
 // address. Never called from the game thread. stun_rtt is the real one; tests inject a fake.
 using RttProbe = std::function<std::optional<std::chrono::microseconds>(const std::string& ipv4, std::uint16_t port,
-    std::chrono::milliseconds cap, std::stop_token stop)>;
+    std::chrono::milliseconds cap, core::stop_token stop)>;
 struct TurnOrder {
     bool probed{};          // both providers were listed and a probe ran
     int own_ms{-1};         // median RTT, -1 = no answer
@@ -100,7 +100,7 @@ struct TurnOrder {
 };
 inline constexpr std::chrono::milliseconds turn_own_bias{15}, turn_probe_cap{100};
 TurnStrings numeric_turn_credentials(const TurnStrings& listed, GnsTurnProvider provider, const TurnHostResolver& resolver = {},
-    std::chrono::milliseconds budget = std::chrono::seconds(5), std::stop_token stop = {}, const RttProbe& probe = {},
+    std::chrono::milliseconds budget = std::chrono::seconds(5), core::stop_token stop = {}, const RttProbe& probe = {},
     TurnOrder* order = nullptr);
 // One log line (event "turn") with the chosen order and the measured RTTs; nothing without a probe result or a log.
 using TurnLog = std::function<void(std::string_view event, std::string_view text)>;

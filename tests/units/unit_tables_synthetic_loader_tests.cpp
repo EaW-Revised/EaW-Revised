@@ -3193,6 +3193,31 @@ void synthetic_tables() {
         expect(count_motion_notes(captured, "EAWR-LOAD-0158", "SpaceIdleMovementSpeed") == (changed_value ? 1 : 0),
             "WSQ-05: only a negative idle speed is clamped, with one note");
     }
+    // PU-15: Pay_As_You_Go is on unless GameConstants turns it off; content billed as it builds has its own identity.
+    {
+        TempTree payg_tree;
+        write_fixture(payg_tree.root, units_xml("3600", "Unit_Select_Test"));
+        const auto omitted = load(payg_tree.root, models(-40.0F));
+        expect(omitted.tables && omitted.tables->constants.pay_as_you_go, "PU-15: an omitted Pay_As_You_Go is on");
+        const auto path = payg_tree.root / "XML" / "GameConstants.xml";
+        std::string authored;
+        {
+            std::ifstream in(path, std::ios::binary);
+            authored.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        const auto end = authored.rfind("</GameConstants>");
+        expect(end != std::string::npos, "PU-15: the fixture has a GameConstants root");
+        if (end != std::string::npos) authored.insert(end, "<Pay_As_You_Go>false</Pay_As_You_Go>\n");
+        {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out << authored;
+        }
+        const auto off = load(payg_tree.root, models(-40.0F));
+        expect(off.tables && !off.tables->constants.pay_as_you_go, "PU-15: an authored false turns it off");
+        if (omitted.tables && off.tables)
+            expect(eawr::units::content_identity(*omitted.tables) != eawr::units::content_identity(*off.tables),
+                "PU-15: the billing rule is part of the content identity");
+    }
     // WSQ-05 (#8117): a ship-class unit with the fighter locomotor is its own one-member squadron, the teamless idle's
     // condition, with or without the escort tags: the BFC Raider shape (Is_Escort, Number_per_Squadron 1, Min_Speed 0)
     // and the BFC Hunter shape (neither tag, Min_Speed 0, no Max_Thrust). The authored SpaceIdleMovementSpeed 0.0

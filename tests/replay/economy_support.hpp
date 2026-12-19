@@ -67,6 +67,7 @@ void test_refusals();
 void test_cancel();
 void test_cancel_entry();
 void test_station_lost();
+void test_pay_as_you_go();
 void test_reinforce_ship();
 void test_script_change_owner_population();
 void test_reinforced_carrier();

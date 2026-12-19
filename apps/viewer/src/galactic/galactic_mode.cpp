@@ -1064,7 +1064,9 @@ void GalacticMode::State::apply_selection(const galactic_view::SelectionEffects&
     if (effects.position && target != galaxy->planets.end()) seat_flight().position(target->position);
     // WST-38: the original raises STORY_SELECT_PLANET on every selection of a planet, the same one again and an
     // undiscovered one included, before anything else about it.
+    // #10794: in multiplayer a planet only the cheat reveal lets this player select sends nothing into the campaign.
     if (effects.tutorial && target != galaxy->planets.end() && game
+        && (!options.galactic_reveal || !options.lan_match || planet_discovered_in(published_snapshot, target->id))
         && game->story_listens_for_click(sim::galactic::story::select_planet_click))
         submit_gui_click(std::string(sim::galactic::story::select_planet_click) + std::to_string(target->id));
     if (effects.changed) {
@@ -3087,8 +3089,9 @@ struct GalaxyConsoleLink final : presentation::console::GalaxyLink {
         const auto seats = state_.published_snapshot->seats();
         const auto humans = static_cast<std::size_t>(std::count_if(seats.begin(), seats.end(),
             [](const auto& seat) { return seat.active && seat.kind == sim::SeatKind::human; }));
-        // The draw-only reveal is single-player only (#3931): one seat must not see what the other humans hide.
-        if (galactic_view::reveal_refusal(shown, humans, false, static_cast<bool>(state_.options.lan_match)) != nullptr) return false;
+        // #3931, #10794: with other humans, only where the host allowed cheats. This screen only either way.
+        if (!galactic_view::console_reveal_allowed(shown, humans > 1 || state_.options.lan_match,
+                state_.game && state_.game->debug_permitted())) return false;
         if (state_.options.galactic_reveal != shown) state_.reveal_redraw_pending = true; // #10287
         state_.options.galactic_reveal = shown;
         return true;

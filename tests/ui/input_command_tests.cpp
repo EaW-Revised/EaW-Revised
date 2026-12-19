@@ -580,6 +580,9 @@ void paused_reservation_contracts() {
     ui::TacticalIntent buy; buy.verb = ui::TacticalVerb::buy; buy.units = {1}; buy.type = 11;
     ui::TacticalIntent drop; drop.verb = ui::TacticalVerb::reinforce; drop.type = 11;
     const std::vector<ui::PendingCommand> rows{{5, 0, buy}, {5, 1, drop}};
+    const auto billed_later = ui::pending_economy(ledger, rows, option_of, std::nullopt, true);
+    expect(billed_later.credits == ledger.credits && billed_later.queues[0].size() == 1
+        && billed_later.queues[0][0].paid == sim::math::Fixed{}, "PU-15: a pay-as-you-go buy previews no debit");
     const auto projected = ui::pending_economy(ledger, rows, option_of);
     expect(projected.credits.raw() == 500 * sim::math::Fixed::scale && projected.queues[0].size() == 1,
         "pending buy consumes money and queue capacity");

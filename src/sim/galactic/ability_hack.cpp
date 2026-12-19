@@ -45,10 +45,10 @@ std::optional<GalacticSession::Impl::HackWeapon> GalacticSession::Impl::find_hac
 
 // WGCH-141: hacking's orbital cleanup uses the reverse-container/named-hero pattern, every faction included.
 bool GalacticSession::Impl::plan_orbit_loss(const PlanetId planet, const std::span<const EntityId> excluded,
-    std::vector<HeroDefeat>& losses) {
+    std::vector<HeroDefeat>& losses, const std::optional<PlayerId> spared) {
     if (!setup.ability_host) return false;
     std::vector<Fleet> orbit;
-    for (auto& fleet : sorted_fleets()) if (fleet.orbit == planet && !fleet.motion.transit) orbit.push_back(std::move(fleet));
+    for (auto& fleet : sorted_fleets()) if (fleet.orbit == planet && !fleet.motion.transit && fleet.owner != spared) orbit.push_back(std::move(fleet));
     std::stable_sort(orbit.begin(), orbit.end(), [](const auto& a, const auto& b) { return a.motion.orbit_entry < b.motion.orbit_entry; });
     const auto skipped = [&](const EntityId id) { return std::find(excluded.begin(), excluded.end(), id) != excluded.end(); };
     for (auto fleet = orbit.rbegin(); fleet != orbit.rend(); ++fleet) {

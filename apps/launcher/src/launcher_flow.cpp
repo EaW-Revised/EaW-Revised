@@ -459,7 +459,12 @@ Options parse_command_line(const std::vector<std::wstring>& args) {
 std::vector<fs::path> godot_candidates(const fs::path& launcher_dir) {
     std::vector<fs::path> found;
     const fs::path name = path_from_utf8(kGodotExecutableName);
-    for (const fs::path& folder : {launcher_dir / "godot", launcher_dir}) {
+#ifdef __APPLE__
+    const std::vector<fs::path> folders{launcher_dir / "godot", launcher_dir, launcher_dir.parent_path() / "MacOS"}; // kit, kit, app
+#else
+    const std::vector<fs::path> folders{launcher_dir / "godot", launcher_dir};
+#endif
+    for (const fs::path& folder : folders) {
         if (!folder.empty() && is_file(folder / name)) found.push_back(folder / name);
     }
     return found;

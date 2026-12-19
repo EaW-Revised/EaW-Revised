@@ -49,18 +49,21 @@ bool consumes(const TacticalIntent& pending, const TacticalIntent& request) {
 
 tactical::EconomyView pending_economy(tactical::EconomyView view,
     const std::span<const PendingCommand> pending, const PendingBuildOption& option_of,
-    const std::optional<std::uint64_t> completed_tick) {
+    const std::optional<std::uint64_t> completed_tick, const bool pay_as_you_go) {
     for (const auto& row : pending) {
         if (completed_tick && row.execution_tick && *row.execution_tick < *completed_tick) continue;
         const auto& intent = row.intent;
         if (intent.verb == TacticalVerb::buy || intent.verb == TacticalVerb::pad_build) {
             const auto* option = option_of(intent.units.front(), intent.type);
             if (!option) continue;
-            view.credits = sim::math::Fixed::from_raw(std::max<std::int64_t>(0, view.credits.raw() - option->price.raw()));
+            // PU-15: a queued entry billed as it builds has taken nothing yet; a pad always pays at once.
+            const bool billed_later = pay_as_you_go && intent.verb == TacticalVerb::buy;
+            const auto taken = billed_later ? sim::math::Fixed{} : option->price;
+            view.credits = sim::math::Fixed::from_raw(std::max<std::int64_t>(0, view.credits.raw() - taken.raw()));
             if (intent.verb == TacticalVerb::buy) {
                 auto& queue = view.queues[static_cast<std::size_t>(option->queue)];
                 // Zero is deliberately not an authoritative cancellable queue identity.
-                queue.push_back({intent.type, intent.units.front(), option->price, option->build_frames,
+                queue.push_back({intent.type, intent.units.front(), taken, option->build_frames,
                     queue.empty() ? row.tick + option->build_frames : 0U, 0});
             }
         } else if (intent.verb == TacticalVerb::cancel && intent.queue_entry_id != 0) {

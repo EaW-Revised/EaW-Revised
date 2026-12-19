@@ -231,7 +231,17 @@ void LiveFogView::frame(const LiveSessionView& live, const std::optional<camera:
     const double tick = battle.presented_tick;
     const double frames = last_tick_ ? std::max(0.0, tick - *last_tick_) : 0.0;
     last_tick_ = tick;
-    if (source_ == "sensors") {
+    // #10794: this screen's cheat reveal lights every cell (fading in like a sensor's); the plane stays, so the
+    // reinforcement overlay still draws from the player's real fog.
+    if (live.local_reveal() && source_ == "sensors") {
+        const space::FogFieldRevealer everything{0.0, 0.0, 1.0e12};
+        field_->advance({&everything, 1}, frames);
+    } else if (live.local_reveal()) {
+        const auto& layout = field_->layout();
+        const std::vector<std::shared_ptr<const std::vector<std::uint8_t>>> lit(
+            layout.tall, std::make_shared<const std::vector<std::uint8_t>>(layout.wide, std::uint8_t{255}));
+        field_->advance_rows(lit, 0.0, frames);
+    } else if (source_ == "sensors") {
         field_->advance(revealers, frames);
     } else if (fog) {
         // FW-10: the frames since the local player's grid was last serviced (V-12's phase).

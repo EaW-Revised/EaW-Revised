@@ -343,6 +343,8 @@ public:
     // Opt-in for the staging screen. The legacy setup screen keeps its existing path.
     virtual bool lobby_enabled() const { return false; }
     virtual void configure_lobby(std::string, std::uint32_t, std::vector<skirmish::SetupMap>, LanLobbyBuilder) {}
+    // #10946: decodes a pending entry of the configured map list before the room reads its teams.
+    virtual void configure_map_resolver(std::shared_ptr<skirmish::SetupMapResolver>) {}
     virtual void configure_skirmish_content(std::function<core::Result<core::PreparedContentIdentity>()>) {}
     virtual bool lobby_select(net::LobbySelection) { return false; }
     virtual bool lobby_assign(net::PeerIndex, net::LobbySelection) { return false; }

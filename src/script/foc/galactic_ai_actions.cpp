@@ -189,7 +189,15 @@ core::Result<void> NativeActions::probe_births(const gc::GalacticSnapshot& base,
     std::span<const gc::GalacticSession::NativeActorChange> births, const sim::PartitionExecutor& workers) const {
     if (births.empty() || !freestore_births_ || !qualified_freestore_available()) return core::Result<void>::success();
     // #8599: never clone the live store while the lane body may be writing it (a torn std::map copy): the frozen view, when one is up.
-    auto staged = probe_view_ ? probe_view_->clone() : bound().freestore_->clone();
+    // Only admission or refusal comes out of this, so the dry run holds just the born actors and their sources: a clone per
+    // Spawn_Unit copied every actor the AI knows, twice (#10829).
+    std::vector<sim::EntityId> ids;
+    ids.reserve(births.size() * 2);
+    for (const auto& birth : births) {
+        ids.push_back(birth.actor);
+        if (birth.source) ids.push_back(birth.source);
+    }
+    auto staged = probe_view_ ? probe_view_->subset(ids) : bound().freestore_->subset(ids);
     auto quiet = staged.suspend_intents();
     return freestore_births_(staged, base, shadow, births, workers);
 }

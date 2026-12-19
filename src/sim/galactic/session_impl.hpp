@@ -152,6 +152,11 @@ public:
     // WST-42 in a script step: the previous owner's departure at its own place in the step. A previous owner with landed forces
     // uses up one identity whether or not a transport fleet forms, so the step's later creations keep the identities they were given.
     core::Result<void> depart_planet_forces(PlanetId, std::size_t planet_index, PlayerId previous, std::vector<GalacticEvent>& events);
+    // WST-42: what a forced faction change does with the forces at the planet. A human previous owner's forces are sent away;
+    // otherwise every orbiting fleet and landed transport not of `new_owner` is destroyed, third parties included, and their
+    // named heroes are scheduled to return.
+    core::Result<void> remove_planet_forces(PlanetId, std::size_t planet_index, PlayerId previous, PlayerId new_owner,
+        std::vector<GalacticEvent>& events);
     // WST-42 PLANET_FACTION: structures and starbase cleared, the previous owner's forces sent away, political
     // modifiers cleared, then the planet goes to the named faction's player through the shared owner commit.
     core::Result<void> story_planet_faction(PlanetId, PlayerId new_owner, std::uint64_t tick, std::vector<GalacticEvent>& events,
@@ -178,7 +183,8 @@ public:
     // WGCH-57/66/109..112: live hacking over the same host; excluded identities are already leaving.
     struct HackWeapon { EntityId id{}; TypeId type{}; PlayerId owner{}; };
     [[nodiscard]] std::optional<HackWeapon> find_hack_weapon(PlanetId) const;
-    [[nodiscard]] bool plan_orbit_loss(PlanetId, std::span<const EntityId> excluded, std::vector<HeroDefeat>& losses);
+    [[nodiscard]] bool plan_orbit_loss(PlanetId, std::span<const EntityId> excluded, std::vector<HeroDefeat>& losses,
+        std::optional<PlayerId> spared = {});
     [[nodiscard]] core::Result<void> force_planet_owner(PlanetId, PlayerId, std::uint64_t tick, std::vector<GalacticEvent>&,
         math::Fixed control = {});
     void prepare_hack(const GameCommand&, const CensusObject&, const GalacticAbilityProfile&, std::uint64_t, std::vector<GalacticEvent>&);

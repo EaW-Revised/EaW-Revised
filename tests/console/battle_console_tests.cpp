@@ -39,6 +39,9 @@ struct Link final : BattleLink {
     bool running{true};
     bool space{true};
     bool permitted{true}; // the agreed setup's debug flag: on in a single-player skirmish
+    bool multiplayer{};
+    bool local_permitted{}; // multiplayer: the host allowed cheats
+    std::vector<bool> reveals;
     bool used{};
     bool second_commandable{true};
     std::vector<std::string> late_refusals; // #9969: what the battle refused after the command was queued
@@ -57,11 +60,14 @@ struct Link final : BattleLink {
         out.cursor = eawr::sim::math::Vec3{Fixed::from_raw(100 * Fixed::scale), Fixed::from_raw(200 * Fixed::scale), Fixed{}};
         out.tick = scheduler.open_tick();
         out.permitted = permitted;
+        out.multiplayer = multiplayer;
+        out.local_permitted = local_permitted;
         out.sequences = &sequences;
         return true;
     }
     bool submit(std::vector<tactical::PlayerCommand> commands) override { return static_cast<bool>(scheduler.issue_debug(std::move(commands))); }
     bool set_speed(const std::uint32_t rate) override { speeds.push_back(rate); return true; }
+    bool set_reveal(const bool shown) override { reveals.push_back(shown); return true; }
     bool cheats_used() const override { return used; }
     std::vector<std::string> take_refusals() override { return std::exchange(late_refusals, {}); }
 };
@@ -185,6 +191,26 @@ int main() {
             && std::get<tactical::BattleCheatPayload>(others.front().payload)
                 == tactical::BattleCheatPayload{tactical::BattleCheatKind::grant_credits, 2, static_cast<tactical::TypeId>(100 * Fixed::scale)},
             "money for another faction is one debug grant under the typist's key: " + last_line(session));
+
+        // #10794: in multiplayer the reveal is this screen's alone: it reaches the link and nothing is queued for the battle.
+        link.multiplayer = link.local_permitted = true;
+        session.execute("reveal", host);
+        check(last_line(session) == "TEXT_EAWR_CONSOLE_REVEAL_LOCAL_ON", "multiplayer reveal is local: " + last_line(session));
+        session.execute("fow off me", host);
+        check(last_line(session) == "TEXT_EAWR_CONSOLE_REVEAL_LOCAL_OFF" && link.reveals == std::vector<bool>({true, false}),
+            "off restores this screen: " + last_line(session));
+        session.execute("reveal p2", host);
+        check(link.reveals.size() == 2 && link.scheduler.take(link.scheduler.open_tick()).empty(), "another faction's fog is not lifted and nothing is queued");
+        // A land battle queues no cheats in multiplayer, but the screen-only reveal still follows the host's switch.
+        link.permitted = false;
+        session.execute("reveal", host);
+        check(last_line(session) == "TEXT_EAWR_CONSOLE_REVEAL_LOCAL_ON" && link.reveals.size() == 3, "land reveal: " + last_line(session));
+        // Without the host's permission: refused as before.
+        link.local_permitted = false;
+        session.execute("reveal", host);
+        check(link.reveals.size() == 3 && link.scheduler.take(link.scheduler.open_tick()).empty(), "no permission, no reveal");
+        link.permitted = true;
+        link.multiplayer = false;
 
         // speed is local.
         session.execute("speed 2", host);

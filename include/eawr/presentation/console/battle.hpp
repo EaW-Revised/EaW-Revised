@@ -80,6 +80,8 @@ struct BattleFacts {
     std::optional<sim::math::Vec3> camera;
     std::uint64_t tick{};       // the tick the commands are stamped for (the next open one)
     bool permitted{};           // the battle permits debug commands (the agreed setup)
+    bool multiplayer{};         // other humans play this battle: `reveal` draws on this screen only and sends nothing (#10794)
+    bool local_permitted{};     // multiplayer: the lobby host allowed cheats (also where `permitted` is not, as in a land battle)
     bool space{true};           // land skirmishes take money, complete, reveal, damage, ceasefire, endbattle and spawn
     bool debug_ids{};           // the debug ID viewer is switched on in this battle (#10137)
     SequenceSource* sequences{};
@@ -102,6 +104,7 @@ struct BattleResult {
     std::vector<sim::tactical::PlayerCommand> commands; // debug commands to submit, in order
     std::optional<std::uint32_t> speed_rate; // `speed`: the requested logical frames per second (local, no command)
     std::optional<bool> debug_ids;           // `debug_ids`: the debug ID viewer's new state (local, no command)
+    std::optional<bool> reveal;              // multiplayer `reveal`: this screen's new state (local, no command; #10794)
     bool refused{};
     friend bool operator==(const BattleResult&, const BattleResult&) = default;
 };
@@ -125,6 +128,8 @@ public:
     [[nodiscard]] virtual bool set_speed(std::uint32_t rate) = 0;
     // The battle has used debug commands (its CHEATS marker).
     [[nodiscard]] virtual bool cheats_used() const = 0;
+    // Multiplayer `reveal` (#10794): draws the whole battle on this screen only; false when the mode cannot.
+    [[nodiscard]] virtual bool set_reveal(bool) { return false; }
     // `debug_ids`: switches the debug ID viewer of this battle (draw only); false when the mode has none.
     [[nodiscard]] virtual bool set_debug_ids(bool) { return false; }
     // #9969: the reasons (plain text, oldest first) the battle gave since the last call for debug commands this player queued and

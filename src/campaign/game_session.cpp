@@ -742,6 +742,7 @@ core::Result<std::optional<GameSession::StoryBattleHooks>> GameSession::Impl::st
     hooks.link = runtime.value()->link();
     hooks.wrap = [owned = runtime.value()](script::authoritative::ScriptedTacticalSession& session,
         std::shared_ptr<script::authoritative::ScriptEngine> inner) { return owned->wrap(session, std::move(inner)); };
+    hooks.types = [owned = runtime.value()](auto types) { owned->set_types(std::move(types)); };
     return R::success(std::move(hooks));
 }
 

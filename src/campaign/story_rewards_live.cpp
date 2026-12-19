@@ -12,9 +12,11 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 
@@ -36,6 +38,7 @@ constexpr std::uint8_t op_invade = 7; // uint32 player, uint64 planet, uint64 tr
 constexpr std::uint8_t op_invade_fleet = 8; // uint32 player, uint64 planet, uint32 count, count uint64 transports (WST-57 Invade)
 constexpr std::uint8_t op_planet_site = 9;       // uint32 new owner player, uint64 planet: site and owner only (GA-25)
 constexpr std::uint8_t op_planet_departure = 10; // uint32 old owner player, uint64 planet: that owner's forces leave
+constexpr std::uint8_t op_change_owner = 17;     // uint32 new owner player, uint64 object (WST-40 CHANGE_OWNER)
 // Every number is a case label of Rewards::replay's one switch, so using a number twice does not compile.
 constexpr std::uint8_t op_buildable_switch = 11; // uint32 player, uint64 type, uint8 disabled (WST-40)
 
@@ -156,6 +159,8 @@ private:
     core::Result<Outcome> reveal_all(gc::GalacticSession&, const st::Triggered&);
     core::Result<Outcome> enable_invasion(gc::GalacticSession&, const st::Triggered&);
     core::Result<Outcome> remove_unit(gc::GalacticSession&, const st::Triggered&);
+    core::Result<Outcome> change_owner(gc::GalacticSession&, const st::Triggered&);
+    core::Result<bool> take_planet(gc::GalacticSession&, gc::PlanetId, gc::PlayerId);
     core::Result<Outcome> invade(gc::GalacticSession&, const st::Triggered&);
     core::Result<Outcome> move_fleets(gc::GalacticSession&, const st::Triggered&);
     core::Result<std::optional<gc::PlanetId>> destination(const gc::GalacticSnapshot&, gc::PlayerId,
@@ -183,6 +188,7 @@ core::Result<Outcome> Rewards::apply(gc::GalacticSession& world, const st::Trigg
     if (kind == "ENABLE_INVASION") return enable_invasion(world, record);
     if (kind == "GIVE_BLACK_MARKET") return black_market(world, record);
     if (kind == "REMOVE_UNIT") return remove_unit(world, record);
+    if (kind == "CHANGE_OWNER") return change_owner(world, record);
     if (kind == "INVADE_PLANET") return invade(world, record);
     if (kind == "MOVE_FLEET") return move_fleets(world, record);
     return declined("this reward type has no live owner yet");
@@ -536,6 +542,79 @@ core::Result<Outcome> Rewards::planet_faction(gc::GalacticSession& world, const 
     return applied();
 }
 
+// WST-40, the planet half of CHANGE_OWNER: everything the old owner has there goes (orbiting fleets and landed transports with
+// what they carry, structures, starbase), with no retreat and no hero respawn, then the planet is forced to the new owner. The
+// original does this even when the new owner is the old one.
+core::Result<bool> Rewards::take_planet(gc::GalacticSession& world, const gc::PlanetId planet, const gc::PlayerId owner) {
+    auto snapshot = world.snapshot();
+    gc::PlayerId previous{};
+    for (const auto& row : snapshot->planets()) if (row.id == planet) previous = row.owner;
+    const auto* control = snapshot->control();
+    if (!control || !world.planet_site_can_change(planet)
+        || std::none_of(control->planets.begin(), control->planets.end(), [&](const auto& row) { return row.planet == planet; }))
+        return core::Result<bool>::success(false);
+    std::set<sim::EntityId> roots;
+    for (const auto& fleet : snapshot->fleets())
+        if (fleet.orbit == planet && !fleet.motion.transit && fleet.owner == previous)
+            for (const auto& actor : snapshot->actor_records())
+                if (actor.container == fleet.id && actor.id != fleet.id && !actor.dead && !actor.delete_pending) roots.insert(actor.id);
+    for (const auto& row : control->planets)
+        if (row.planet == planet)
+            for (const auto& force : row.landed) if (force.owner == previous) roots.insert(force.id);
+    for (const auto id : roots) {
+        const auto now = world.snapshot();
+        const auto actors = now->actor_records();
+        if (std::none_of(actors.begin(), actors.end(), [&](const auto& actor) { return actor.id == id && !actor.dead && !actor.delete_pending; }))
+            continue;
+        if (auto gone = world.despawn_script_object(id); !gone) return core::Result<bool>::failure(gone.error());
+    }
+    auto changed = world.set_planet_site_owner(planet, owner);
+    if (!changed || !changed.value()) return changed;
+    if (auto recorded = world.append_native_effect(gc::NativeEffectKind::story_reward, story_planet_site_journal(owner, planet)); !recorded)
+        return core::Result<bool>::failure(recorded.error());
+    return changed;
+}
+
+// WST-40: CHANGE_OWNER (1 type, 2 faction, 3 count). The count is 1 when two or more objects match and parameter 3 is empty;
+// parameter 3 is read as a leading whole number, 0 meaning all, and a negative one does nothing. A planet is taken as above;
+// any other object keeps its place and changes owner (with its fleet, or into a new one: set_script_object_owner). Objects are taken in ascending identity order (the original's object
+// list order is unverified).
+core::Result<Outcome> Rewards::change_owner(gc::GalacticSession& world, const st::Triggered& record) {
+    if (token(record, 0).empty() || token(record, 1).empty()) return declined("needs a type and a faction (WST-40)");
+    const auto owner = player_of(token(record, 1));
+    if (!owner) return declined("no active player of faction " + std::string(token(record, 1)));
+    const auto name = upper(token(record, 0));
+    std::vector<sim::EntityId> matches;
+    const bool planet = planets.contains(name);
+    if (planet) {
+        for (const auto& location : plan.locations())
+            if (location.planet && upper(location.original_type) == name) matches.push_back(location.planet->id);
+    } else {
+        const auto wanted = type(name);
+        if (!wanted) return declined("names no registered original type (WST-40)");
+        for (const auto& actor : world.snapshot()->actor_records())
+            if (!actor.dead && !actor.delete_pending && actor.original_type == *wanted) matches.push_back(actor.id);
+    }
+    std::sort(matches.begin(), matches.end());
+    matches.resize(change_owner_count(token(record, 2), matches.size()));
+    for (const auto id : matches) {
+        if (planet) {
+            auto taken = take_planet(world, id, *owner);
+            if (!taken) return core::Result<Outcome>::failure(taken.error());
+            if (!taken.value()) return declined("the galaxy cannot give the planet away now (WST-40)");
+            continue;
+        }
+        auto changed = world.set_script_object_owner(id, *owner);
+        if (!changed) return core::Result<Outcome>::failure(changed.error());
+        if (!changed.value()) continue; // already that owner (the original does nothing), or an earlier match's team took it
+        std::vector<std::uint8_t> bytes{op_change_owner};
+        put(bytes, *owner, 4); put(bytes, id, 8);
+        if (auto recorded = world.append_native_effect(gc::NativeEffectKind::story_reward, std::move(bytes)); !recorded)
+            return core::Result<Outcome>::failure(recorded.error());
+    }
+    return applied();
+}
+
 // WST-43: INVADE_PLANET (1 planet, 2 company type; empty means any) orders one invasion with the first transport of the plot
 // owner's or an ally's fleets in orbit that represents the company and carries a combat passenger. Nothing when the planet is
 // the owner's or an ally's. The order is the local player's: the plots hear the landing first (WST-118: a deploy or land-on
@@ -715,6 +794,11 @@ core::Result<void> Rewards::replay(gc::GalacticSession& world, const gc::NativeE
             : world.send_planet_forces_away(a, static_cast<gc::PlayerId>(player));
         return changed ? core::Result<void>::success() : core::Result<void>::failure(changed.error());
     }
+    case op_change_owner: {
+        if (!in.read(a, 8) || !in.done()) return failure<void>("invalid story object owner journal");
+        auto changed = world.set_script_object_owner(a, static_cast<gc::PlayerId>(player));
+        return changed ? core::Result<void>::success() : core::Result<void>::failure(changed.error());
+    }
     case op_planet_access: {
         std::uint64_t operation{}, flag{};
         if (!in.read(a, 8) || !in.read(operation, 1) || operation > 2 || !in.read(flag, 1) || flag > 1 || !in.done())
@@ -779,6 +863,13 @@ core::Result<void> replay_scripted_invasion(gc::GalacticSession& world, const gc
     for (auto& transport : transports) if (!in.read(transport, 8)) return failure<void>("invalid story fleet invasion journal");
     auto queued = world.queue_story_invasion(static_cast<gc::PlayerId>(player), planet, transports);
     return queued ? core::Result<void>::success() : core::Result<void>::failure(queued.error());
+}
+
+std::size_t change_owner_count(const std::string_view parameter, const std::size_t found) {
+    if (trimmed(parameter).empty()) return found < 2 ? found : 1;
+    const auto wanted = std::atoi(std::string(trimmed(parameter)).c_str());
+    if (wanted == 0) return found;
+    return wanted < 0 ? 0 : std::min(found, static_cast<std::size_t>(wanted));
 }
 
 std::vector<std::uint8_t> story_planet_site_journal(const gc::PlayerId player, const gc::PlanetId planet) {

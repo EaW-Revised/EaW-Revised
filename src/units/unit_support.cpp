@@ -1021,6 +1021,13 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
             tables.constants.prediction_paths = data::retail::boolean(node->raw_text).value_or(false); // AU-82
         }
     }
+    {
+        // PU-15, AU-80..82: the built-in default is on, and only an authored boolean changes it.
+        bool placeholder_only = false;
+        const auto* node = constant_node(root, "Pay_As_You_Go", placeholder_only);
+        if (node != nullptr) data::tag_trace::used(node);
+        tables.constants.pay_as_you_go = node == nullptr || data::retail::boolean(node->raw_text).value_or(true);
+    }
     for (const auto space_tag : combat_scalars) {
         if (space_tag == "Under_Construction_Damage_Multiplier"
             && (tables.domain != sim::tactical::BattleDomain::space

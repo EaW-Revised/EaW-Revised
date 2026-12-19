@@ -1060,6 +1060,7 @@ struct MapMode::State::ReadyLoad final {
         std::optional<terrain::BlendMap> land_blend;
         std::future<core::Result<land_look::PreparedTerrainBlend>> land_blend_job;
         std::optional<MaterialDescription> land_material;
+        std::optional<assets::Vec3f> land_fog_rgb;
         std::optional<assets::Texture> land_unused_texture;
         std::vector<sim::RenderInstance> land_instances;
         sim::AssetId land_next_asset{1};
@@ -1112,6 +1113,14 @@ struct MapMode::State::ReadyLoad final {
     static bool finish_terrain_blend(ReadyContext& context, std::vector<MaterialBinding> bindings) {
         auto& state = context.state;
         const terrain::Mesh& mesh = *context.terrain_mesh;
+        if (state.land_fog) {
+            context.land_fog_rgb = land_look::land_fog_colour(*state.filesystem);
+            if (!context.land_fog_rgb) {
+                UtilityFunctions::printerr("EAWR load note: missing or invalid LandFOWColor, retaining black fog");
+                context.land_fog_rgb = assets::Vec3f{};
+            }
+            bindings.push_back({"eawr_land_fog_rgb", *context.land_fog_rgb});
+        }
         MaterialDescription terrain_material{
             .schema_version = MaterialDescription::current_schema_version,
             .route = MaterialRoute::modern_spatial,
@@ -1524,7 +1533,7 @@ struct MapMode::State::ReadyLoad final {
             // Approximate water: the header's plane and every authored river.
             if (auto water = land_look::compose_water(*state.renderer, map, mesh, water_lookup_texture,
                     next_asset, next_entity, instances, state.water_capture_time, state.options.interactive,
-                    state.fog.has_value() || state.land_fog.has_value())) {
+                    state.fog.has_value(), context.land_fog_rgb)) {
                 state.water = std::move(water.value());
                 state.water_status = state.water.status;
                 state.water_cause = state.water.cause;

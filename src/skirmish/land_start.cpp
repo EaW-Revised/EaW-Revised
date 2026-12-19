@@ -11,6 +11,7 @@
 #include "eawr/sim/math/trig.hpp"
 #include "eawr/units/content_selection.hpp"
 #include "eawr/core/load_note.hpp"
+#include "eawr/core/load_profile.hpp"
 #include "skirmish_internal.hpp"
 #include "setup_workers.hpp"
 #include "eawr/skirmish/setup_facts.hpp"
@@ -370,6 +371,7 @@ void merge_land_pad_rules(sim::tactical::EconomyRules& land, sim::tactical::Econ
     land.pad_sales = std::move(builder.pad_sales);
     land.income = std::move(builder.income);
     land.max_queue = builder.max_queue;
+    land.pay_as_you_go = builder.pay_as_you_go;
     land.upgrades = std::move(builder.upgrades);
     // Keep normalization's disabled offers out of the land profile index too.
     std::erase_if(land.upgrades, [&](const auto& row) { return builder.disabled_types.contains(row.type); });
@@ -640,8 +642,50 @@ core::Result<std::vector<SetupMap>> land_setup_maps(const vfs::Vfs& filesystem,
     return land_setup_maps(filesystem, catalog, std::move(query), requested_workers, nullptr);
 }
 
-core::Result<std::vector<SetupMap>> land_setup_maps(const vfs::Vfs& filesystem,
-    const data::Catalog& catalog, SetupMapQuery query, const unsigned requested_workers, SetupMapFactsStore* const facts) {
+namespace {
+// The fields of a land entry that the map's header gives.
+SetupMap named_land_entry(const std::string& path, const assets::Map& header,
+    const core::Result<data::ui::TextDatabase>& texts) {
+    SetupMap entry;
+    entry.path = path; entry.name = header.display_name_key.value_or(path);
+    if (header.display_name_key && !header.display_name_key->empty()) {
+        const auto* text = texts ? texts.value().find(*header.display_name_key) : nullptr;
+        if (text) entry.name = data::ui::to_utf8(text->value);
+    }
+    entry.display_name = entry.name; entry.metadata = header.lobby; entry.context_name = header.context_name;
+    entry.domain = sim::tactical::BattleDomain::land;
+    return entry;
+}
+
+// The finished entry of one decoded land map: its teams from the authored spawn markers, or why it cannot be played.
+SetupMap build_land_entry(const vfs::Vfs& filesystem, const data::Catalog& catalog, const std::string& path,
+    const assets::Map& map, const core::Result<DataIdentity>& identity, const core::Result<data::ui::TextDatabase>& texts,
+    CampaignStartInputsCache& cache) {
+    const units::UnitTables empty;
+    Fixture fixture; fixture.map = path;
+    auto inputs = identity ? read_land_start_inputs(fixture, filesystem, catalog, empty, identity.value(), cache)
+                           : core::Result<LandStartInputs>::failure(identity.error());
+    auto entry = named_land_entry(path, map, texts);
+    if (!inputs) entry.unavailable = inputs.error().message;
+    else {
+        std::map<std::uint32_t, std::uint32_t> spawns;
+        for (const auto& p : inputs.value().common.placements)
+            if (p.marker && p.position && p.orientation_degrees)
+                if (const auto team = spawn_team(p.type)) ++spawns[*team];
+        for (const auto& [team, count] : spawns) {
+            SetupTeam side{team, {}, count};
+            for (const auto& faction : inputs.value().common.factions)
+                if (faction.playable) side.factions.push_back(faction.name);
+            entry.teams.push_back(std::move(side));
+        }
+        if (entry.teams.size() < 2) entry.unavailable = "Land map needs two authored spawn teams.";
+    }
+    return entry;
+}
+
+// The one list. `headers_only` (#10946) lists a map without a stored entry from its header instead of decoding it.
+core::Result<std::vector<SetupMap>> list_land_maps(const vfs::Vfs& filesystem, const data::Catalog& catalog,
+    SetupMapQuery query, const unsigned requested_workers, SetupMapFactsStore* const facts, const bool headers_only) {
     using Result = core::Result<std::vector<SetupMap>>;
     query.kind = assets::MapKind::land;
     auto records = filesystem.enumerate("data/art/maps/", ".ted");
@@ -649,11 +693,10 @@ core::Result<std::vector<SetupMap>> land_setup_maps(const vfs::Vfs& filesystem,
     auto custom = filesystem.enumerate("data/custommaps/", ".ted");
     if (!custom) return Result::failure(custom.error());
     records.value().insert(records.value().end(), custom.value().begin(), custom.value().end());
-    const units::UnitTables empty;
     // One object-type index (it resolves every game object of the catalog), one data identity and one language text
     // database for the whole list: every map below reads against the same mounted view. They are built by the first map
     // that is not served from the facts store, so a list served entirely from the store builds none of them.
-    std::once_flag shared_once;
+    std::once_flag shared_once, texts_once;
     std::optional<assets::ObjectTypeCatalog> shared_types;
     std::optional<core::Result<DataIdentity>> shared_identity;
     std::optional<decltype(data::ui::load_language_text_database(filesystem, "ENGLISH"))> shared_texts;
@@ -661,7 +704,7 @@ core::Result<std::vector<SetupMap>> land_setup_maps(const vfs::Vfs& filesystem,
         std::call_once(shared_once, [&] {
             shared_types.emplace(assets::object_type_catalog(catalog));
             shared_identity.emplace(read_data_identity(filesystem));
-            shared_texts.emplace(data::ui::load_language_text_database(filesystem, "ENGLISH"));
+            std::call_once(texts_once, [&] { shared_texts.emplace(data::ui::load_language_text_database(filesystem, "ENGLISH")); });
         });
     };
     constexpr std::uint64_t header_prefix_bytes = 64U * 1024U;
@@ -693,6 +736,7 @@ core::Result<std::vector<SetupMap>> land_setup_maps(const vfs::Vfs& filesystem,
                 stored_header = decode_setup_header_facts(*body);
         }
         std::optional<core::Result<std::vector<std::byte>>> bytes;
+        std::optional<assets::Map> read_header;
         if (stored_header) {
             if (!setup_map_eligible(*stored_header, query)) return;
         } else {
@@ -700,6 +744,7 @@ core::Result<std::vector<SetupMap>> land_setup_maps(const vfs::Vfs& filesystem,
             // whole decode. A header that does not fit the prefix, or any prefix failure, takes the whole-map path.
             if (!query.read_whole_headers && record.size > header_prefix_bytes) {
                 if (auto prefix = filesystem.open_prefix(record.canonical_path, header_prefix_bytes)) {
+                    core::load_profile::count(core::load_profile::Counter::map_list_read_bytes, prefix.value().size());
                     auto prefix_source = assets::source_from(record);
                     prefix_source.stored_size = 0;
                     auto header = assets::load_map_header(prefix.value(), std::move(prefix_source));
@@ -707,14 +752,23 @@ core::Result<std::vector<SetupMap>> land_setup_maps(const vfs::Vfs& filesystem,
                         remember_header(header.value());
                         return;
                     }
+                    // The header list needs nothing past the header, eligible or not.
+                    if (header && headers_only) {
+                        remember_header(header.value());
+                        read_header = std::move(header).value();
+                    }
                 }
             }
-            bytes = filesystem.open(record.canonical_path);
-            if (!*bytes) return;
-            auto header = assets::load_map_header(bytes->value(), assets::source_from(record));
-            if (!header) return;
-            remember_header(header.value());
-            if (!setup_map_eligible(header.value(), query)) return;
+            if (!read_header) {
+                bytes = filesystem.open(record.canonical_path);
+                if (!*bytes) return;
+                core::load_profile::count(core::load_profile::Counter::map_list_read_bytes, bytes->value().size());
+                auto header = assets::load_map_header(bytes->value(), assets::source_from(record));
+                if (!header) return;
+                remember_header(header.value());
+                if (!setup_map_eligible(header.value(), query)) return;
+                read_header = std::move(header).value();
+            }
         }
         // A finished entry from the store: nothing of the map is opened or decoded.
         if (stamp && !facts_context.empty()) {
@@ -726,6 +780,14 @@ core::Result<std::vector<SetupMap>> land_setup_maps(const vfs::Vfs& filesystem,
                 }
             }
         }
+        if (headers_only) {
+            bytes.reset();
+            std::call_once(texts_once, [&] { shared_texts.emplace(data::ui::load_language_text_database(filesystem, "ENGLISH")); });
+            auto entry = named_land_entry(record.canonical_path, stored_header ? *stored_header : *read_header, *shared_texts);
+            entry.pending = true;
+            candidates[index] = std::move(entry);
+            return;
+        }
         ensure_shared();
         const auto& types = *shared_types;
         const auto& identity = *shared_identity;
@@ -736,31 +798,8 @@ core::Result<std::vector<SetupMap>> land_setup_maps(const vfs::Vfs& filesystem,
         }
         auto map = assets::load_map(bytes->value(), assets::source_from(record), types);
         if (!map || !setup_map_eligible(map.value(), query)) return;
-        Fixture fixture; fixture.map = record.canonical_path;
-        auto inputs = identity ? read_land_start_inputs(fixture, filesystem, catalog, empty, identity.value(), cache_of_this_thread())
-                               : core::Result<LandStartInputs>::failure(identity.error());
-        SetupMap entry;
-        entry.path = fixture.map; entry.name = map.value().display_name_key.value_or(fixture.map);
-        if (map.value().display_name_key && !map.value().display_name_key->empty()) {
-            const auto* text = texts ? texts.value().find(*map.value().display_name_key) : nullptr;
-            if (text) entry.name = data::ui::to_utf8(text->value);
-        }
-        entry.display_name = entry.name; entry.metadata = map.value().lobby; entry.context_name = map.value().context_name;
-        entry.domain = sim::tactical::BattleDomain::land;
-        if (!inputs) entry.unavailable = inputs.error().message;
-        else {
-            std::map<std::uint32_t, std::uint32_t> spawns;
-            for (const auto& p : inputs.value().common.placements)
-                if (p.marker && p.position && p.orientation_degrees)
-                    if (const auto team = spawn_team(p.type)) ++spawns[*team];
-            for (const auto& [team, count] : spawns) {
-                SetupTeam side{team, {}, count};
-                for (const auto& faction : inputs.value().common.factions)
-                    if (faction.playable) side.factions.push_back(faction.name);
-                entry.teams.push_back(std::move(side));
-            }
-            if (entry.teams.size() < 2) entry.unavailable = "Land map needs two authored spawn teams.";
-        }
+        auto entry = build_land_entry(filesystem, catalog, record.canonical_path, map.value(), identity, texts,
+            cache_of_this_thread());
         if (stamp && !facts_context.empty())
             facts->put(setup_facts_land_kind, facts_context, record.canonical_path, *stamp, encode_setup_entry(entry));
         candidates[index] = std::move(entry);
@@ -781,12 +820,100 @@ core::Result<std::vector<SetupMap>> land_setup_maps(const vfs::Vfs& filesystem,
     std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.path < b.path; });
     return Result::success(std::move(result));
 }
+} // namespace
+
+core::Result<std::vector<SetupMap>> land_setup_maps(const vfs::Vfs& filesystem,
+    const data::Catalog& catalog, SetupMapQuery query, const unsigned requested_workers, SetupMapFactsStore* const facts) {
+    return list_land_maps(filesystem, catalog, std::move(query), requested_workers, facts, false);
+}
+
+core::Result<std::vector<SetupMap>> land_setup_map_headers(const vfs::Vfs& filesystem,
+    const data::Catalog& catalog, SetupMapQuery query, const unsigned requested_workers, SetupMapFactsStore* const facts) {
+    return list_land_maps(filesystem, catalog, std::move(query), requested_workers, facts, true);
+}
+
+namespace {
+// What one-map reads share for a mounted view. No decoded map is kept: only the indexes and the finished entries.
+struct LandResolver final : SetupMapResolver {
+    std::shared_ptr<const vfs::Vfs> filesystem;
+    std::shared_ptr<const data::Catalog> catalog;
+    std::shared_ptr<SetupMapFactsStore> facts;
+    std::optional<assets::ObjectTypeCatalog> types;
+    std::optional<core::Result<DataIdentity>> identity;
+    std::optional<core::Result<data::ui::TextDatabase>> texts;
+    std::optional<std::string> context;
+    CampaignStartInputsCache cache;
+    std::map<std::string, SetupMap> done;
+
+    SetupMap read(const SetupMap& listed) {
+        const auto refused = [&](const std::string& why) {
+            auto entry = listed;
+            entry.pending = false;
+            entry.unavailable = why;
+            return entry;
+        };
+        auto record = filesystem->stat(listed.path);
+        if (!record) return refused(record.error().message);
+        if (record.value().size > 512U * 1024U * 1024U) return refused("TED exceeds 512 MiB safety limit");
+        const auto stamp = facts ? setup_facts_stamp(*filesystem, record.value()) : std::nullopt;
+        if (facts && !context) context = setup_facts_context(*filesystem, *catalog, setup_facts_land_kind);
+        const bool stored_kind = stamp && context && !context->empty();
+        if (stored_kind) {
+            if (const auto body = facts->lookup(setup_facts_land_kind, *context, listed.path, *stamp))
+                if (auto stored = decode_setup_entry(*body); stored && stored->path == listed.path
+                    && stored->domain == sim::tactical::BattleDomain::land) return std::move(*stored);
+        }
+        if (!types) {
+            types.emplace(assets::object_type_catalog(*catalog));
+            identity.emplace(read_data_identity(*filesystem));
+            texts.emplace(data::ui::load_language_text_database(*filesystem, "ENGLISH"));
+            cache.object_types = &*types;
+        }
+        auto bytes = filesystem->open(listed.path);
+        if (!bytes) return refused(bytes.error().message);
+        auto map = assets::load_map(bytes.value(), assets::source_from(record.value()), *types);
+        if (!map) return refused(map.error().message);
+        auto entry = build_land_entry(*filesystem, *catalog, listed.path, map.value(), *identity, *texts, cache);
+        if (stored_kind) {
+            facts->put(setup_facts_land_kind, *context, listed.path, *stamp, encode_setup_entry(entry));
+            facts->flush();
+        }
+        return entry;
+    }
+
+    void resolve(SetupMap& map) override {
+        if (!map.pending) return;
+        auto found = done.find(map.path);
+        if (found == done.end()) {
+            SetupMap entry;
+            try {
+                entry = read(map);
+            } catch (const std::exception& error) {
+                entry = map;
+                entry.pending = false;
+                entry.unavailable = error.what();
+            }
+            found = done.emplace(map.path, std::move(entry)).first;
+        }
+        map = found->second;
+    }
+};
+} // namespace
+
+std::shared_ptr<SetupMapResolver> land_setup_resolver(std::shared_ptr<const vfs::Vfs> filesystem,
+    std::shared_ptr<const data::Catalog> catalog, std::shared_ptr<SetupMapFactsStore> facts) {
+    auto state = std::make_shared<LandResolver>();
+    state->filesystem = std::move(filesystem);
+    state->catalog = std::move(catalog);
+    state->facts = std::move(facts);
+    return state;
+}
 
 core::Result<std::vector<SetupMap>> setup_domain_maps(const vfs::Vfs& filesystem, const data::Catalog& catalog,
     const SetupMapQuery& query, const bool land, std::string* const land_failure, SetupMapFactsStore* const facts) {
     auto maps = setup_maps(filesystem, catalog, query, std::thread::hardware_concurrency(), facts);
     if (!land || !maps || query.kind != assets::MapKind::space) return maps;
-    auto lands = land_setup_maps(filesystem, catalog, query, std::thread::hardware_concurrency(), facts);
+    auto lands = land_setup_map_headers(filesystem, catalog, query, std::thread::hardware_concurrency(), facts);
     if (!lands) {
         if (land_failure) *land_failure = "EAWR land setup maps: " + core::format_diagnostic(lands.error());
         return maps;

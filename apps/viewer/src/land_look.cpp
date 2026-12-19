@@ -1,12 +1,15 @@
 #include "land_look.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/core/text.hpp"
+#include "eawr/data/tag_trace.hpp"
+#include "eawr/data/xml.hpp"
 #include "land_look_shaders.hpp"
 #include "sky_additive.hpp"
 
 #include "eawr/presentation/camera/constants_source.hpp"
 #include "eawr/presentation/camera/controller.hpp"
 #include "eawr/presentation/space/environment_scene.hpp"
+#include "eawr/presentation/ui/battle_messages.hpp"
 #include "eawr/sim/replay.hpp"
 
 #include <algorithm>
@@ -133,21 +136,55 @@ constexpr Rigid identity_rigid{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
 
 } // namespace
 
-std::string with_map_fog(std::string shader) {
+std::optional<assets::Vec3f> land_fog_colour(const vfs::Vfs& filesystem) {
+    const auto document = data::load_document(filesystem, "data/xml/gameconstants.xml");
+    if (!document) return std::nullopt;
+    const auto& children = document.value().root.children;
+    for (auto it = children.rbegin(); it != children.rend(); ++it) {
+        if (!ieq(it->name, "LandFOWColor")) continue;
+        data::tag_trace::used(*it);
+        // Same comma-separated RGBA bytes as the other GameConstants colours.
+        // Map fog modulates stored RGB. Water retains its own coverage.
+        const auto colour = ui::parse_countdown_colour(it->raw_text);
+        if (!colour) return std::nullopt;
+        return assets::Vec3f{colour->r / 255.0F, colour->g / 255.0F, colour->b / 255.0F};
+    }
+    return std::nullopt;
+}
+
+std::string with_map_fog(std::string shader, const bool live) {
     const bool has_vertex = shader.find("void vertex() {") != std::string::npos;
-    constexpr std::string_view declarations = R"GODOT(
+    std::string declarations = live ? R"GODOT(
+uniform sampler2D eawr_fog_texture : filter_linear, repeat_disable;
+uniform vec3 eawr_land_fog_rgb;
+)GODOT" : R"GODOT(
 uniform sampler2D eawr_fog_texture : filter_nearest, repeat_disable;
+)GODOT";
+    declarations += R"GODOT(
 uniform vec2 eawr_fog_origin = vec2(0.0);
 uniform vec2 eawr_fog_extent = vec2(1.0);
 uniform vec2 eawr_fog_size = vec2(1.0);
 uniform bool eawr_fog_bound = false;
 varying vec3 eawr_fog_world_position;
-float eawr_fog_attenuation() {
+vec3 eawr_fog_attenuation() {
     vec2 source = vec2(eawr_fog_world_position.x, -eawr_fog_world_position.z);
     vec2 uv = (source - eawr_fog_origin) / eawr_fog_extent;
-    if (!eawr_fog_bound || uv.x < 0.0 || uv.y < 0.0 || uv.x >= 1.0 || uv.y >= 1.0) return 0.0;
+    if (!eawr_fog_bound || uv.x < 0.0 || uv.y < 0.0 || uv.x >= 1.0 || uv.y >= 1.0) return vec3(0.0);
+)GODOT";
+    // At cell centres the four bilinear taps give FW-12's [1 2 1] weights
+    // on each axis. Between centres they follow the fragment continuously.
+    // Only the surface reads this result. The uploaded observer bytes stay raw.
+    declarations += live ? R"GODOT(
+    vec2 d = vec2(0.5) / eawr_fog_size;
+    float sight = 0.25 * (texture(eawr_fog_texture, uv - d).r
+                        + texture(eawr_fog_texture, uv + d).r
+                        + texture(eawr_fog_texture, uv + vec2(d.x, -d.y)).r
+                        + texture(eawr_fog_texture, uv + vec2(-d.x, d.y)).r);
+    return mix(eawr_land_fog_rgb, vec3(1.0), sight);
+}
+)GODOT" : R"GODOT(
     vec2 texel = min(floor(uv * eawr_fog_size), eawr_fog_size - vec2(1.0));
-    return texture(eawr_fog_texture, (texel + vec2(0.5)) / eawr_fog_size).r;
+    return vec3(texture(eawr_fog_texture, (texel + vec2(0.5)) / eawr_fog_size).r);
 }
 )GODOT";
     const std::size_t declaration_point = shader.find(has_vertex ? "void vertex() {" : "void fragment() {");
@@ -663,18 +700,19 @@ core::Result<WaterComposition> compose_water(
     GodotRenderer& renderer, const assets::Map& map, const terrain::Mesh& mesh,
     const TextureLookup& lookup, sim::AssetId& next_asset, sim::EntityId& next_entity,
     std::vector<sim::RenderInstance>& instances, const float flow_time, const bool flow_animate,
-    const bool fog) {
+    const bool diagnostic_fog, const std::optional<assets::Vec3f> live_fog) {
     using Result = core::Result<WaterComposition>;
+    const bool fog = diagnostic_fog || live_fog.has_value();
     WaterComposition result;
     result.plane = terrain::water_plane(map);
     const auto upload = [&](const assets::Model& model, assets::Texture texture, const assets::Vec4f color,
                             const float bank_fade, const float flow_rate,
                             const float texture_alpha, const float water_ribbon) -> core::Result<void> {
-        const MaterialDescription material{
+        MaterialDescription material{
             .schema_version = MaterialDescription::current_schema_version,
             .route = MaterialRoute::modern_spatial,
             .pass = RenderPass::transparent,
-            .program = fog ? with_map_fog(std::string(water_shader)) : std::string(water_shader),
+            .program = fog ? with_map_fog(std::string(water_shader), live_fog.has_value()) : std::string(water_shader),
             .technique = {},
             .pass_name = {},
             .bindings = {{"eawr_diffuse", std::string{"asset"}}, {"eawr_water_color", color},
@@ -683,6 +721,7 @@ core::Result<WaterComposition> compose_water(
                          {"eawr_flow_animate", flow_animate ? 1.0F : 0.0F},
                          {"eawr_water_ribbon", water_ribbon}},
         };
+        if (live_fog) material.bindings.push_back({"eawr_land_fog_rgb", *live_fog});
         if (auto uploaded = renderer.upload(next_asset, model, texture, material); !uploaded) return uploaded;
         if (fog) {
             if (auto declared = renderer.declare_fog_consumer(next_asset); !declared) return declared;

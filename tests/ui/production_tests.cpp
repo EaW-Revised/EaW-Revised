@@ -84,6 +84,9 @@ void test_buttons() {
     const auto both = ui::layout_build_buttons(menu(), credits(100), {5, 0}, 5, 24);
     expect(both[0].state == ui::BuildButtonState::unaffordable && !both[0].room,
            "PU-61, PU-62: unaffordable wins over a full queue; the price still shows no room");
+    const auto billed_later = ui::layout_build_buttons(menu(), Fixed{}, {0, 0}, 5, 24, {}, true);
+    expect(billed_later[0].enabled && billed_later[0].state == ui::BuildButtonState::normal,
+           "PU-15: under pay-as-you-go no option is unaffordable");
     expect(ui::layout_build_buttons(menu(), credits(6000), {0, 0}, 5, 2).size() == 2, "PU-60: no more than the slots");
 }
 

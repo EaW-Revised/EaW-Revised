@@ -39,6 +39,9 @@
 #include <vector>
 
 using namespace eawr::viewer::galactic;
+// #10794: the console reveal is free in single player and needs the host's permission with other humans; off always works.
+static_assert(console_reveal_allowed(true, false, false) && console_reveal_allowed(true, true, true)
+    && !console_reveal_allowed(true, true, false) && console_reveal_allowed(false, true, false));
 
 namespace {
 

@@ -3,6 +3,7 @@
 #include "native_income_projection.hpp"
 #include "eawr/sim/galactic/session.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -57,6 +58,19 @@ struct GalacticSession::NativeActionShadow::Data {
     std::map<EntityId, std::optional<CensusObject>> actor_rows;
     // Private script-batch tombstones. They are not actor-change notifications.
     std::set<EntityId> script_removed;
+    // A number no other write state of any batch has: every write goes through detach(), which takes a new one. A reader that
+    // derived something from the batch (script find-all) keeps it for as long as the number stands.
+    static std::uint64_t next_generation() noexcept {
+        static std::atomic<std::uint64_t> last{0};
+        return ++last;
+    }
+    std::uint64_t generation{next_generation()};
+
+    // What a staged owner change destroys (WST-42: an old owner that is no human seat loses every orbiting fleet and landed
+    // force not of the new owner). Removed for every later read of the batch; the commit's owner step removes them, so they
+    // stage no removal of their own.
+    std::set<EntityId> script_destroyed;
+    bool destroys_other_forces{}; // the world has the hero facts and the return handler (remove_planet_forces)
     struct ScriptStep {
         enum class Kind { force, cash, journal, despawn, launch, fleet, owner } kind{};
         std::size_t force{};

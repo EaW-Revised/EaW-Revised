@@ -6,6 +6,7 @@
 
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace eawr::campaign {
@@ -20,6 +21,8 @@ namespace eawr::campaign {
 //   SWITCH_CONTROL            WST-49/75, WGS-136  (#6917) hands the AI player type change to the native AI's inbox
 // Every other reward type is declined by name (the doc lists them). Each applied reward is a journaled native
 // effect (kinds 12, 19, 20), so a recording replays it without the engine; the replayer is registered here.
+// WST-40: how many of the `found` objects a CHANGE_OWNER reward takes, from its third parameter.
+[[nodiscard]] std::size_t change_owner_count(std::string_view parameter, std::size_t found);
 // The native journal entry of one applied planet owner change, which a replay applies as the reward's.
 [[nodiscard]] std::vector<std::uint8_t> story_planet_faction_journal(sim::galactic::PlayerId, sim::galactic::PlanetId);
 // A story script's Change_Owner journals its two halves apart (GA-20).

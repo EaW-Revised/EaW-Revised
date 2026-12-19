@@ -1361,6 +1361,11 @@ struct MapMode::State::ConsoleLink final : presentation::console::BattleLink {
     }
     bool set_speed(const std::uint32_t rate) override { return state_.live_session && state_.live_session->console_speed(rate); }
     bool cheats_used() const override { return state_.live_session && state_.live_session->cheats_used(); }
+    bool set_reveal(const bool shown) override {
+        if (!state_.live_session) return false;
+        state_.live_session->set_local_reveal(shown);
+        return true;
+    }
     bool set_debug_ids(const bool shown) override {
         state_.debug_ids_on = shown;
         return true;

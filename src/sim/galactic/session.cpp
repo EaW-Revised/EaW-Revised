@@ -1591,7 +1591,7 @@ core::Result<void> GalacticSession::remove_actors(const std::span<const EntityId
     impl_->refresh_snapshot();
     for (const auto& row : story_losses) // WST-34: after the commit, in ascending object id
         if (auto told = impl_->loss_story_handler(row); !told) return told;
-    return deliver ? impl_->deliver_actor_changes() : core::Result<void>::success();
+    return deliver && !impl_->hold_script_delivery ? impl_->deliver_actor_changes() : core::Result<void>::success();
 }
 void GalacticSession::set_loss_story_handler(LossStoryHandler handler) { impl_->loss_story_handler = std::move(handler); }
 
@@ -1729,9 +1729,12 @@ core::Result<bool> GalacticSession::set_planet_faction(PlanetId planet, PlayerId
     impl_->snapshot = impl_->publish_native_snapshot(std::move(events));
     return core::Result<bool>::success(true);
 }
+bool GalacticSession::planet_site_can_change(PlanetId planet) const noexcept {
+    return !impl_->failed && impl_->control && impl_->planets.contains(planet) && !native_shadow();
+}
 core::Result<bool> GalacticSession::set_planet_site_owner(PlanetId planet, PlayerId new_owner) {
     if (impl_->failed) return fail<bool>(diagnostic_codes::invalid_setup, "planet faction change requires a live session");
-    if (!impl_->control || !impl_->planets.contains(planet) || native_shadow()) return core::Result<bool>::success(false);
+    if (!planet_site_can_change(planet)) return core::Result<bool>::success(false);
     const auto current = impl_->snapshot->events();
     std::vector<GalacticEvent> events(current.begin(), current.end());
     if (auto changed = impl_->story_planet_faction(planet, new_owner, impl_->completed_tick, events, false); !changed) {
@@ -1750,6 +1753,117 @@ core::Result<bool> GalacticSession::send_planet_forces_away(PlanetId planet, Pla
     if (at == rows.end()) return core::Result<bool>::success(false);
     if (auto left = impl_->depart_planet_forces(planet, static_cast<std::size_t>(at - rows.begin()), previous, events); !left) {
         impl_->failed = true; return core::Result<bool>::failure(left.error());
+    }
+    impl_->snapshot = impl_->publish_native_snapshot(std::move(events));
+    return core::Result<bool>::success(true);
+}
+core::Result<bool> GalacticSession::set_script_object_owner(EntityId object, PlayerId new_owner) {
+    if (impl_->failed) return fail<bool>(diagnostic_codes::invalid_setup, "object owner change requires a live session");
+    auto at = impl_->actor_records.find(object);
+    if (at == impl_->actor_records.end() || at->second.dead || at->second.delete_pending || at->second.owner == new_owner
+        || impl_->planets.contains(object) || impl_->routes.contains(object) || native_shadow()
+        || std::none_of(impl_->setup.players.begin(), impl_->setup.players.end(),
+            [&](const GalacticPlayer& row) { return row.player_id == new_owner; }))
+        return core::Result<bool>::success(false);
+    // The original walks a team both ways: a member moves its parent team, a team moves each member.
+    const auto squadron = [&](EntityId id) {
+        const auto row = impl_->actor_records.find(id);
+        if (row == impl_->actor_records.end()) return false;
+        const auto* nested = impl_->production && impl_->production->nested_creation ? &*impl_->production->nested_creation : nullptr;
+        return row->second.combat_role == ActorCombatRole::squadron || (nested && nested->squadron_type && row->second.current_type == nested->squadron_type);
+    };
+    EntityId top = object;
+    for (auto parent = at->second.container; parent && parent != top && squadron(parent); parent = impl_->actor_records.at(top).container)
+        top = parent;
+    std::vector<EntityId> team{top};
+    if (squadron(top))
+        for (const auto& [id, actor] : impl_->actor_records)
+            if (id != top && actor.container == top && !actor.dead && !actor.delete_pending) team.push_back(id);
+    std::sort(team.begin(), team.end());
+    // The original changes only the unit and its squadron (debug build). Ours keeps one owner per fleet, landed force and
+    // loose orbital unit, as every reader of them assumes, so whatever carries a changed unit goes over with all aboard.
+    std::set<EntityId> whole;
+    std::map<FleetId, std::set<EntityId>> taken;
+    for (const auto id : team) {
+        EntityId carrier = id;
+        for (std::size_t depth = 0; depth < impl_->actor_records.size(); ++depth) {
+            const auto above = impl_->actor_records.at(carrier).container;
+            if (!above || above == carrier || impl_->fleets.contains(above) || impl_->planets.contains(above)
+                || !impl_->actor_records.contains(above)) break;
+            carrier = above;
+        }
+        const auto container = impl_->actor_records.at(carrier).container;
+        const bool landed = impl_->control && std::any_of(impl_->control->planets.begin(), impl_->control->planets.end(), [&](const auto& planet) {
+            return std::any_of(planet.landed.begin(), planet.landed.end(), [&](const auto& force) { return force.id == carrier; });
+        });
+        if (impl_->fleets.contains(container)) taken[container].insert(carrier);
+        else whole.insert(landed || impl_->detached_units.contains(carrier) ? carrier : id);
+    }
+    const auto members_of = [&](FleetId id) -> std::vector<FleetMember>& { return impl_->registry.get<FleetData>(impl_->fleets.at(id)).members; };
+    const auto splits = [&](FleetId id) {
+        return std::any_of(members_of(id).begin(), members_of(id).end(), [&](const auto& member) { return !taken.at(id).contains(member.id); });
+    };
+    // Every new fleet is checked for room before the first change.
+    std::size_t created = 0;
+    for (const auto& [id, carriers] : taken) created += splits(id);
+    if (created && (impl_->live_object_count + created > galactic_max_objects
+            || impl_->next_id >= std::numeric_limits<EntityId>::max() - created)) return core::Result<bool>::success(false);
+    const auto snapshot_events = impl_->snapshot->events();
+    std::vector<GalacticEvent> events(snapshot_events.begin(), snapshot_events.end());
+    const auto emit = [&](GalacticEventKind kind, EntityId subject, std::uint64_t value) {
+        events.push_back({impl_->completed_tick, kind, {}, subject, 0, value, GalacticRejectReason::none});
+    };
+    const auto move = [&](EntityId id, EntityId parent) {
+        const auto row = impl_->actor_records.at(id);
+        impl_->relocate_actor(id, new_owner, row.planet, parent);
+    };
+    for (const auto id : whole) {
+        move(id, impl_->actor_records.at(id).container);
+        if (const auto loose = impl_->detached_units.find(id); loose != impl_->detached_units.end()) loose->second.owner = new_owner;
+        if (!impl_->control) continue;
+        for (auto& planet : impl_->control->planets)
+            for (auto& force : planet.landed)
+                if (force.id == id) {
+                    force.owner = new_owner; impl_->dirty[static_cast<std::size_t>(StateSection::control)] = true;
+                }
+    }
+    for (const auto& [id, carriers] : taken) {
+        const bool split = splits(id);
+        auto& source = impl_->registry.get<FleetData>(impl_->fleets.at(id));
+        if (!split) {
+            source.owner = new_owner; source.motion.land_on_arrival = false; source.raid_destination.reset();
+            if (impl_->actor_records.contains(id)) move(id, impl_->actor_records.at(id).container);
+            for (const auto& member : source.members) move(member.id, id);
+        } else {
+            // A part of the fleet leaves it for a new fleet of the new owner, in the same place and on the same way.
+            const auto target = impl_->next_id++;
+            Fleet fleet{target, new_owner, source.orbit, {}, source.orbit_slot};
+            fleet.motion = source.motion; fleet.motion.land_on_arrival = false;
+            std::vector<FleetMember> kept;
+            for (const auto& member : source.members) (carriers.contains(member.id) ? fleet.members : kept).push_back(member);
+            source.members = std::move(kept);
+            if (fleet.motion.transit) std::erase_if(fleet.motion.transit->packed, [&](const auto packed) { return !carriers.contains(packed); });
+            if (source.motion.transit) std::erase_if(source.motion.transit->packed, [&](const auto packed) { return carriers.contains(packed); });
+            impl_->insert(fleet); ++impl_->live_object_count;
+            impl_->record_fleet_shell(target, new_owner, fleet.orbit);
+            impl_->declare_fresh_fleet_blocker(target);
+            emit(GalacticEventKind::fleet_created, target, fleet.orbit);
+            for (const auto& member : fleet.members) {
+                emit(GalacticEventKind::member_detached, member.id, id);
+                move(member.id, target);
+                emit(GalacticEventKind::member_attached, member.id, target);
+            }
+            impl_->refresh_fleet_combat_skip(target);
+        }
+        impl_->refresh_fleet_combat_skip(id);
+    }
+    if (!taken.empty()) {
+        impl_->population_stale = true;
+        impl_->invalidate_observer_projection();
+        impl_->dirty[static_cast<std::size_t>(StateSection::session)] = true;
+        impl_->dirty[static_cast<std::size_t>(StateSection::fleets)] = true;
+        impl_->dirty[static_cast<std::size_t>(StateSection::fleet_control)] = true;
+        if (impl_->setup.movement) impl_->dirty[static_cast<std::size_t>(StateSection::movement)] = true;
     }
     impl_->snapshot = impl_->publish_native_snapshot(std::move(events));
     return core::Result<bool>::success(true);

@@ -1,6 +1,6 @@
 #include "relay_hash_worker.hpp"
 namespace eawr::net::relay {
-PasswordHashWorker::PasswordHashWorker(Hash hash) : hash_(std::move(hash)), worker_([this](std::stop_token stop) { run(stop); }) {}
+PasswordHashWorker::PasswordHashWorker(Hash hash) : hash_(std::move(hash)), worker_([this](eawr::core::stop_token stop) { run(stop); }) {}
 PasswordHashWorker::~PasswordHashWorker() {
     { std::lock_guard lock(mutex_); worker_.request_stop(); }
     condition_.notify_all(); worker_.join();
@@ -15,7 +15,7 @@ std::optional<PasswordHashWorker::Completed> PasswordHashWorker::take() {
     if (completed_.empty()) return {};
     auto result = std::move(completed_.front()); completed_.pop_front(); --outstanding_; return result;
 }
-void PasswordHashWorker::run(std::stop_token stop) {
+void PasswordHashWorker::run(eawr::core::stop_token stop) {
     while (!stop.stop_requested()) {
         std::optional<Job> job;
         {

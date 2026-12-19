@@ -2231,6 +2231,7 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
     }
     configure_space_ai(setup, record);
     if (story) { setup.story_plots = story->link; setup.wrap_engine = story->wrap; } // WST-45/55
+    if (story && story->types) story->types(setup.content.catalog_types);
     setup.campaign_can_retreat = [](const tt::TacticalSnapshot& snapshot, tt::PlayerId player) {
         return std::any_of(snapshot.retreat_views().begin(), snapshot.retreat_views().end(), [&](const auto& view) {
             return view.player == player && view.state.phase == tt::RetreatPhase::idle && view.refusal == tt::RetreatRefusal::none;

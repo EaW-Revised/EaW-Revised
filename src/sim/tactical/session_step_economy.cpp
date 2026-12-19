@@ -680,6 +680,13 @@ core::Result<void> session_detail::Tick::economy() {
                     }
                 }
                 if (upgrade->increments_tech) increase_tech(ledger.player, true);
+            },
+            // PU-15: a human's entries are billed as they build; an AI's reservation already paid (WAS-26).
+            [&](const QueueEntry& entry) -> std::optional<math::Fixed> {
+                if (player->ai || !impl_->economy.pay_as_you_go) return std::nullopt;
+                const auto* station = survivor(entry.station);
+                const auto* option = station != nullptr ? impl_->build_option(*station, ledger.player, entry.type) : nullptr;
+                return option != nullptr ? std::optional{option->price} : std::nullopt;
             });
         if (!produced) return produced;
     }

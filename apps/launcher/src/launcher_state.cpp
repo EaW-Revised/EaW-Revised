@@ -38,15 +38,13 @@ fs::path default_user_data_dir() {
     fs::path path(roaming);
     CoTaskMemFree(roaming);
     return path / kGodotDataFolder / "app_userdata" / path_from_utf8(kViewerProjectName);
-#elif defined(__APPLE__)
-    if (const char* home = std::getenv(kGodotDataHomeVariable); home != nullptr && *home != '\0')
-        return path_from_utf8(home) / kGodotDataFolder / "app_userdata" / path_from_utf8(kViewerProjectName);
-    return {};
 #else
-    if (const char* data = std::getenv("XDG_DATA_HOME"); data != nullptr && *data != '\0')
+    if (const char* data = std::getenv(kDataHomeVariable); data != nullptr && *data != '\0')
         return path_from_utf8(data) / kGodotDataFolder / "app_userdata" / path_from_utf8(kViewerProjectName);
+#ifndef __APPLE__
     if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0')
         return path_from_utf8(home) / ".local" / "share" / kGodotDataFolder / "app_userdata" / path_from_utf8(kViewerProjectName);
+#endif
     return {};
 #endif
 }

@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -262,6 +263,82 @@ void authored_open_ground_rear(const skirmish::LandStart& built) {
         return;
     }
     expect(false, "installed authored companies supply a nonzero rear-extent regression witness");
+}
+
+// #10946: the menu lists a mod's land maps from their headers. A decode (and the whole read it needs) happens for the one
+// map that is then chosen, never for the list. Counts work, not time.
+void lazy_land_list_contract() {
+    namespace lp = eawr::core::load_profile;
+    constexpr std::size_t map_count = 64;
+    constexpr std::uint32_t body_bytes = 256U * 1024U;
+    const auto directory = std::filesystem::temp_directory_path()
+        / ("eawr-land-list-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(directory / "art/maps");
+    for (std::size_t index = 0; index < map_count; ++index) {
+        std::string file_bytes, root;
+        const auto integer = [](std::string& out, const std::uint32_t value) {
+            for (unsigned i = 0; i < 4; ++i) out.push_back(static_cast<char>((value >> (8U * i)) & 255U));
+        };
+        const auto field = [&](const char id, const std::uint32_t value) { root.push_back(id); root.push_back(4); integer(root, value); };
+        field(0, 0x0201); field(1, 1); field(2, 4); field(3, 1);
+        root.push_back(11); root.push_back(1); root.push_back(0);
+        const std::string name = "M" + std::to_string(index);
+        root.push_back(8); root.push_back(static_cast<char>(2 * (name.size() + 1)));
+        for (const char c : name) { root.push_back(c); root.push_back(0); }
+        root.push_back(0); root.push_back(0);
+        integer(file_bytes, 0); integer(file_bytes, static_cast<std::uint32_t>(root.size())); file_bytes += root;
+        integer(file_bytes, 99); integer(file_bytes, body_bytes); file_bytes.append(body_bytes, '\0');
+        std::ofstream file(directory / "art/maps" / ("_mp_land_many_" + std::to_string(index) + ".ted"), std::ios::binary);
+        file.write(file_bytes.data(), static_cast<std::streamsize>(file_bytes.size()));
+    }
+    const vfs::MountSpec mount{.layer_id = "synthetic-land-list", .data_root = directory, .loose_logical_prefix = "data", .active_archives = {}};
+    auto filesystem = std::make_shared<const vfs::Vfs>(take(vfs::Vfs::mount(std::span(&mount, 1))));
+    const auto catalog = std::make_shared<const data::Catalog>();
+    const auto store = std::make_shared<setup_facts_test::MemoryFacts>();
+    const auto counted = [](const lp::Recording& recording, const lp::Counter counter) {
+        return recording.counters[static_cast<std::size_t>(counter)];
+    };
+
+    lp::Recording listing;
+    lp::active = &listing;
+    auto listed = take(skirmish::land_setup_map_headers(*filesystem, *catalog, {}, 1, store.get())); // one worker: the recorder is per thread
+    lp::active = nullptr;
+    expect(listed.size() == map_count, "every land map of the fixture is listed");
+    expect(std::all_of(listed.begin(), listed.end(), [](const auto& map) {
+        return map.pending && map.domain == BattleDomain::land && map.teams.empty() && map.unavailable.empty()
+            && map.metadata.capacity == 4U && map.name.starts_with("M");
+    }), "a listed land map carries its header's name and metadata and is pending");
+    expect(counted(listing, lp::Counter::map_decodes) == 0, "listing the land maps decodes no map");
+    expect(counted(listing, lp::Counter::map_list_read_bytes) <= map_count * 64U * 1024U,
+        "listing reads at most a header prefix of each map");
+    const auto domain = take(skirmish::setup_domain_maps(*filesystem, *catalog, {}, true));
+    expect(domain.size() == map_count && std::all_of(domain.begin(), domain.end(), [](const auto& map) { return map.pending; }),
+        "the setup list carries the land maps as pending entries");
+    expect(store->puts["land-entry"] == 0, "no land entry is built for the list");
+
+    const auto resolve = skirmish::land_setup_resolver(filesystem, catalog, store);
+    lp::Recording selecting;
+    lp::active = &selecting;
+    auto chosen = listed.front();
+    resolve->resolve(chosen);
+    const auto first_read = counted(selecting, lp::Counter::map_decodes);
+    auto again = listed.front();
+    resolve->resolve(again);
+    lp::active = nullptr;
+    expect(!chosen.pending && chosen.name == listed.front().name, "choosing a map reads it");
+    // The fixture has no XML, so the read ends in the map's own reason; the entry says so instead of staying pending.
+    expect(!chosen.unavailable.empty() && chosen.unavailable == again.unavailable && !again.pending,
+        "a map that cannot start says why, the same way the second time");
+    // One map's read opens that map's file more than once (entry, land inputs, shared start inputs); the other 63 stay unread.
+    expect(first_read >= 1 && first_read <= 4, "choosing decodes only the chosen map");
+    expect(counted(selecting, lp::Counter::map_decodes) == first_read, "choosing it again decodes nothing");
+    expect(store->puts["land-entry"] == 1, "only the chosen map's entry is stored");
+    const auto relisted = take(skirmish::land_setup_map_headers(*filesystem, *catalog, {}, 1, store.get()));
+    expect(relisted.size() == map_count && std::count_if(relisted.begin(), relisted.end(), [](const auto& map) { return map.pending; })
+            == static_cast<std::ptrdiff_t>(map_count - 1),
+        "the next list serves the stored entry and keeps the others pending");
+    std::error_code ignored;
+    std::filesystem::remove_all(directory, ignored);
 }
 
 // #3776 L3: a setup selection over a land map yields land options; a space map keeps its rows as chosen.
@@ -1674,6 +1751,22 @@ void domain_lists(const vfs::Vfs& filesystem, const data::Catalog& catalog, cons
     const auto land = take(skirmish::land_setup_maps(filesystem, catalog, query));
     expect(!land.empty() && on.size() == space.size() + land.size(), "flag on: the land maps follow the space maps");
     {
+        // #10946: the setup list's land entries are pending; reading one gives the eager list's entry.
+        const auto resolve = skirmish::land_setup_resolver(
+            std::shared_ptr<const vfs::Vfs>(std::shared_ptr<const vfs::Vfs>(), &filesystem),
+            std::shared_ptr<const data::Catalog>(std::shared_ptr<const data::Catalog>(), &catalog), nullptr);
+        for (std::size_t index = 0; index < land.size(); ++index) {
+            auto map = on[space.size() + index];
+            expect(map.pending && map.path == land[index].path && map.name == land[index].name
+                    && map.context_name == land[index].context_name,
+                "a setup list land entry is pending and named from its header");
+            resolve->resolve(map);
+            expect(!map.pending && land_row(map) == land_row(land[index])
+                    && map.metadata.start_positions.has_value() == land[index].metadata.start_positions.has_value(),
+                "a chosen land map's entry is the whole list's entry");
+        }
+    }
+    {
         // The frozen pre-change list: every land entry (teams, factions, spawn capacity, unavailable, names, context) of the
         // stock land maps is the one main d009bb47d listed, and no map is missing or added.
         std::map<std::string, std::string> frozen;
@@ -3028,6 +3121,6 @@ int main(int argc, char** argv) {
         if (argc == 2 && (std::string_view(argv[1]) == "--endor" || std::string_view(argv[1]) == "--vehicles-only"))
             return installed({}, argv[1]);
         if (argc >= 2 && std::string_view(argv[1]) == "--installed") return installed(argc >= 3 ? std::filesystem::path(argv[2]) : std::filesystem::path());
-        contracts(); return checks.finish();
+        contracts(); lazy_land_list_contract(); return checks.finish();
     } catch (const std::exception& e) { std::cerr << "FAIL: " << e.what() << '\n'; return 1; }
 }

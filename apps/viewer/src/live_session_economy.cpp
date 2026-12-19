@@ -396,7 +396,7 @@ bool LiveSessionView::pad_action_allowed(const sim::EntityId entity) const {
     const auto faction = local_faction_id();
     if (pad == nullptr || instance == nullptr || !faction || !setup_ || !pad_visible(entity)
         || !is_ally_of_local(instance->owner)
-        || (!options_.reveal && !std::binary_search(snapshot_index_.visible().begin(), snapshot_index_.visible().end(), entity))) return false;
+        || ((!options_.reveal || local_reveal_) && !std::binary_search(snapshot_index_.visible().begin(), snapshot_index_.visible().end(), entity))) return false;
     const auto* profile = economy_.pads.point(instance->type_id);
     const auto* menu = economy_.menu(instance->type_id, *faction);
     if (profile == nullptr || !profile->build_pad || menu == nullptr || menu->options.empty()) return false;
@@ -580,7 +580,7 @@ const tactical::EconomyView* LiveSessionView::local_economy() const {
                 }
                 for (const auto& menu : economy_.menus) if (const auto* option = menu.find(type)) return option;
                 return nullptr;
-            }, battle_frame_.latest->completed_tick());
+            }, battle_frame_.latest->completed_tick(), economy_.pay_as_you_go);
             pending_economy_state_.tick = battle_frame_.latest->completed_tick();
             pending_economy_state_.revision = revision;
         }
@@ -786,7 +786,9 @@ bool LiveSessionView::buy(const sim::EntityId station, const tactical::TypeId ty
     const auto* menu = instance ? producer_menu(*instance) : nullptr;
     const auto* option = menu ? menu->find(type) : nullptr;
     const auto* ledger = local_economy();
-    if (!option || !ledger || ledger->credits < option->price
+    // PU-15: a queued purchase billed as it builds needs no credits up front; a pad does.
+    const bool billed_later = economy_.pay_as_you_go && intent.verb == ui::TacticalVerb::buy;
+    if (!option || !ledger || (!billed_later && ledger->credits < option->price)
         || !build_menu_state(*option, intent.verb == ui::TacticalVerb::buy ? station : sim::invalid_entity_id).enabled
         || (intent.verb == ui::TacticalVerb::buy && ledger->queues[static_cast<std::size_t>(option->queue)].size() >= economy_.max_queue)) {
         ++economy_requests_.refused; return false;

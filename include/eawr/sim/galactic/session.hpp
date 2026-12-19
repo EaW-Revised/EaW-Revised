@@ -583,6 +583,13 @@ public:
     // `previous`'s forces. A replay calls them; false when the galaxy cannot take the change.
     [[nodiscard]] core::Result<bool> set_planet_site_owner(PlanetId planet, PlayerId new_owner);
     [[nodiscard]] core::Result<bool> send_planet_forces_away(PlanetId planet, PlayerId previous);
+    // WST-40: the owner of one world object changes where it is (its fleet, transport or surface slot keep it). A squadron
+    // and its craft change together, whichever of them is named. Returns false with nothing changed when the object or
+    // player is unknown, the object is a planet or a route, it already has that owner, or a native barrier is open. The
+    // caller journals a request that returned true (native effect story_reward).
+    [[nodiscard]] core::Result<bool> set_script_object_owner(EntityId object, PlayerId new_owner);
+    // Whether set_planet_site_owner would act now: asked before a caller clears the planet's forces for it.
+    [[nodiscard]] bool planet_site_can_change(PlanetId) const noexcept;
     // WGEP-139 GIVE_BLACK_MARKET: adds one registered item (its 1-based authored ordinal) to the player's independent,
     // deduplicated black-market unlock list. No debit, production, buyer despawn or purchase feedback. Returns false with
     // nothing changed when the galaxy has no corruption economy, the player or item is unknown, or a native barrier is
@@ -739,9 +746,15 @@ public:
             const NativeProductionRequest&, const NativeShadowForceBuilder&, const PartitionExecutor&);
         [[nodiscard]] std::optional<math::Fixed> credits(PlayerId) const;
         [[nodiscard]] const CensusObject* created_object(EntityId) const;
+        // Changes at every write to the batch (and differs between batches): what a caller derived from the batch stays good
+        // while this number does (IB5). Valid until the batch is written to.
+        [[nodiscard]] std::uint64_t write_generation() const noexcept;
         // Every row created_object answers, gathered in one pass: created_object searches the creations one after another,
         // so a caller that asks about many identities takes them all at once (IB1).
         [[nodiscard]] std::map<EntityId, const CensusObject*> created_objects() const;
+        // actor() for a caller that asks about many identities: the batch's rows are gathered once instead of the creations
+        // being searched for each one (IB4). Valid until the batch is written to.
+        [[nodiscard]] std::function<const CensusObject*(EntityId)> actor_reader() const;
         // script_removed for a caller that asks about many identities: it walks the same containers, with the batch's rows
         // gathered once instead of searched for each step (IB1). Valid until the batch is written to.
         [[nodiscard]] std::function<bool(EntityId)> script_removed_reader() const;

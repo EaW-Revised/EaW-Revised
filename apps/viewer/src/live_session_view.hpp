@@ -636,6 +636,10 @@ public:
     [[nodiscard]] const std::vector<sim::EntityId>& alive_units() const noexcept { return snapshot_index_.alive(); }
     [[nodiscard]] const std::vector<sim::EntityId>& sensor_visible_units() const noexcept { return snapshot_index_.visible(); }
     [[nodiscard]] bool reveal_all() const noexcept { return options_.reveal; }
+    // #10794: the multiplayer console reveal. It only changes what is drawn; picking, orders and the simulation keep the
+    // local player's real sight.
+    void set_local_reveal(bool shown) noexcept { options_.reveal = local_reveal_ = shown; }
+    [[nodiscard]] bool local_reveal() const noexcept { return local_reveal_; }
     [[nodiscard]] std::span<const sim::EntityId> unfogged_map_props() const noexcept { return unfogged_map_props_; }
     // One presentation frame: poses the population's live ships and says whether to capture.
     // After a simulation failure it keeps the last poses and carries the error instead. A unit
@@ -1367,6 +1371,7 @@ private:
     std::size_t visible_units_{};
     std::size_t hidden_units_{};
     bool cheats_used_{};
+    bool local_reveal_{}; // #10794
     // DC-6 #9035: the console's sequence source on scheduler_ (local player only) and the spawnable types, built once.
     struct ConsoleSequences final : presentation::console::SequenceSource {
         ui::CommandScheduler* scheduler{};

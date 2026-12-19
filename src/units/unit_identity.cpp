@@ -667,6 +667,8 @@ void encode_capture_lifecycle_extensions(Encoder& out, const UnitTables& tables)
         out.text("AI-CREDITS-v1");
         out.fixed(tables.ai_credit_multiplier);
     }
+    // PU-15: stock bills at queue time and keeps its identity; content billed as it builds binds it.
+    if (tables.constants.pay_as_you_go) out.text("PAY-AS-YOU-GO-v1");
     // WAD-14: collision eligibility matters even in content without live capture points.
     // WCC-25: bind nondefault suitability content without changing default-only fixtures.
     if (std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) {

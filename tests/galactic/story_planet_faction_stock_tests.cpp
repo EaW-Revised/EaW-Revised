@@ -85,6 +85,15 @@ struct Installed {
 
 struct Choice { std::string planet, from_faction, to_faction; gc::PlanetId id{}; gc::PlayerId from{}, to{}; std::string disabled, enabled; };
 
+// WST-40 CHANGE_OWNER targets: two ship types a faction holds in fleets away from the two planets (`one` at least twice, so
+// the default count takes a single one), and a second planet with forces to take whole.
+struct Transfer {
+    std::string one, all, faction, planet;
+    gc::TypeId one_type{}, all_type{};
+    gc::PlayerId to{}, planet_from{};
+    gc::PlanetId planet_id{};
+};
+
 // Any planet a playable faction owns, handed to a different playable faction: the first by planet id.
 bool has_forces(const gc::GalacticSnapshot& snapshot, gc::PlanetId planet) {
     for (const auto& fleet : snapshot.fleets()) if (fleet.orbit == planet) return true;
@@ -123,7 +132,57 @@ Choice choose(const Installed& installed, const cp::CampaignSetupPlan& plan, con
     throw std::runtime_error(std::string("the campaign has no ") + (forces ? "playable-owned planet with" : "neutral planet without") + " forces");
 }
 
-std::string plot_text(const Choice& pick) {
+Transfer choose_transfer(const cp::CampaignSetupPlan& plan, const gc::GalacticSnapshot& snapshot, const Choice& pick) {
+    Transfer out;
+    out.faction = pick.to_faction;
+    out.to = pick.to;
+    std::set<gc::PlayerId> neutral;
+    if (const auto* control = snapshot.control()) for (const auto& row : control->players) if (row.neutral) neutral.insert(row.player);
+    for (const auto& location : plan.locations()) {
+        if (!location.planet || location.planet->id == pick.id || !has_forces(snapshot, location.planet->id)) continue;
+        for (const auto& row : snapshot.planets())
+            if (row.id == location.planet->id && row.owner != pick.to && !neutral.contains(row.owner)) {
+                out.planet = location.original_type; out.planet_id = row.id; out.planet_from = row.owner;
+            }
+        if (out.planet_id) break;
+    }
+    std::set<eawr::sim::EntityId> fleets;
+    for (const auto& fleet : snapshot.fleets())
+        if (fleet.orbit != pick.id && fleet.orbit != out.planet_id) fleets.insert(fleet.id);
+    // The reward takes objects in identity order, whoever owns them: use types the target faction holds none of.
+    std::map<gc::TypeId, unsigned> held;
+    std::set<gc::TypeId> owned_by_target;
+    for (const auto& actor : snapshot.actor_records()) {
+        if (actor.dead) continue;
+        if (actor.owner == pick.to) owned_by_target.insert(actor.original_type);
+        else if (fleets.contains(actor.container) && actor.container != actor.id) ++held[actor.original_type];
+    }
+    for (const auto type : owned_by_target) held.erase(type);
+    // Nor a type with an object at either planet the plot changes: the reward takes the lowest identity, which the later
+    // planet change would then remove with the old owner's fleet.
+    for (const auto& actor : snapshot.actor_records())
+        if (actor.planet == pick.id || actor.planet == out.planet_id) held.erase(actor.original_type);
+    const auto name_of = [&](gc::TypeId id) {
+        for (const auto& binding : plan.type_bindings()) if (binding.id == id) return binding.original_type;
+        return std::string{};
+    };
+    for (const auto& [id, count] : held) if (count >= 2 && !out.one_type) { out.one_type = id; out.one = name_of(id); }
+    for (const auto& [id, count] : held) if (id != out.one_type && !out.all_type) { out.all_type = id; out.all = name_of(id); }
+    if (!out.planet_id || out.one.empty() || out.all.empty()) throw std::runtime_error("the campaign has no CHANGE_OWNER targets");
+    return out;
+}
+
+std::string change_owner_events(const Transfer& transfer) {
+    const auto event = [&](std::string name, const std::string& type, const char* count) {
+        return "\t<Event Name=\"" + name + "\">\n\t\t<Event_Type>STORY_ELAPSED</Event_Type>\n\t\t<Event_Param1>1</Event_Param1>\n"
+            "\t\t<Reward_Type>CHANGE_OWNER</Reward_Type>\n\t\t<Reward_Param1>" + type + "</Reward_Param1>\n"
+            "\t\t<Reward_Param2>" + transfer.faction + "</Reward_Param2>\n"
+            + (*count ? "\t\t<Reward_Param3>" + std::string(count) + "</Reward_Param3>\n" : std::string{}) + "\t</Event>\n";
+    };
+    return event("Change_One", transfer.one, "") + event("Change_All", transfer.all, "0") + event("Change_Planet", transfer.planet, "");
+}
+
+std::string plot_text(const Choice& pick, const Transfer& transfer) {
     const auto event = [](std::string name, const std::string& planet, const std::string& faction) {
         return "\t<Event Name=\"" + name + "\">\n\t\t<Event_Type>STORY_ELAPSED</Event_Type>\n\t\t<Event_Param1>1</Event_Param1>\n"
             "\t\t<Reward_Type>PLANET_FACTION</Reward_Type>\n\t\t<Reward_Param1>" + planet + "</Reward_Param1>\n"
@@ -142,7 +201,7 @@ std::string plot_text(const Choice& pick) {
         + event("Flip_Empty_Planet", "", pick.to_faction)
         // WST-42, #10206: the same plot reveals the whole galaxy.
         + "\t<Event Name=\"Reveal_Galaxy\">\n\t\t<Event_Type>STORY_ELAPSED</Event_Type>\n\t\t<Event_Param1>1</Event_Param1>\n"
-          "\t\t<Reward_Type>REVEAL_ALL_PLANETS</Reward_Type>\n\t</Event>\n</Story>\n";
+          "\t\t<Reward_Type>REVEAL_ALL_PLANETS</Reward_Type>\n\t</Event>\n" + change_owner_events(transfer) + "</Story>\n";
 }
 
 // One line per planet owner, fleet and actor: the first difference between two sessions names what diverged.
@@ -218,7 +277,7 @@ bool all_revealed(const gc::GalacticSnapshot& snapshot) {
     return true;
 }
 
-struct Run { std::string state; std::string chosen, missing, empty, reveal; gc::PlayerId owner_after{}, bystander_after{}; };
+struct Run { std::string state; std::string chosen, missing, empty, reveal, change_one, change_all, change_planet; gc::PlayerId owner_after{}, bystander_after{}; };
 
 } // namespace
 
@@ -235,8 +294,11 @@ int run_case(bool forces) {
         pick.disabled = plain_plan.type_bindings()[0].original_type;
         pick.enabled = plain_plan.type_bindings()[1].original_type;
         std::cout << "planet faction stock (" << (forces ? "with" : "without") << " forces): " << pick.planet << ' ' << pick.from_faction << " -> " << pick.to_faction << '\n';
+        const auto transfer = choose_transfer(plain_plan, *plain_root.game()->galaxy().snapshot(), pick);
+        std::cout << "change owner stock: one " << transfer.one << ", all " << transfer.all << ", planet " << transfer.planet << '\n';
         gc::PlanetId bystander{};
-        for (const auto& row : plain_root.game()->galaxy().snapshot()->planets()) if (row.id != pick.id) { bystander = row.id; break; }
+        for (const auto& row : plain_root.game()->galaxy().snapshot()->planets())
+            if (row.id != pick.id && row.id != transfer.planet_id) { bystander = row.id; break; }
         const auto bystander_before = [&] {
             for (const auto& row : plain_root.game()->galaxy().snapshot()->planets()) if (row.id == bystander) return row.owner;
             return gc::PlayerId{};
@@ -247,7 +309,7 @@ int run_case(bool forces) {
         std::filesystem::create_directories(directory / "xml");
         {
             std::ofstream out(directory / "xml" / "story_sandbox_56_underworld.xml", std::ios::binary);
-            out << plot_text(pick);
+            out << plot_text(pick, transfer);
             if (!out) throw std::runtime_error("plot overlay write failed");
         }
         auto layered = base_mounts();
@@ -270,6 +332,12 @@ int run_case(bool forces) {
                 return gc::PlayerId{};
             };
             expect(owner_of(pick.id) == pick.from, "before the plot the chosen planet belongs to its start owner");
+            // Where each ship of the two types sits and whose it is, before the plot.
+            std::map<eawr::sim::EntityId, std::pair<gc::PlayerId, eawr::sim::EntityId>> ships_one, ships_all;
+            for (const auto& actor : game->galaxy().snapshot()->actor_records()) {
+                if (actor.original_type == transfer.one_type) ships_one[actor.id] = {actor.owner, actor.container};
+                if (actor.original_type == transfer.all_type) ships_all[actor.id] = {actor.owner, actor.container};
+            }
             eawr::platform::ThreadWorkerAdapter executor(workers);
             Run run;
             for (int i = 0; i < 40; ++i) {
@@ -279,6 +347,9 @@ int run_case(bool forces) {
                     if (row.event == "FLIP_MISSING_PLANET") run.missing = row.outcome;
                     if (row.event == "FLIP_EMPTY_PLANET") run.empty = row.outcome;
                     if (row.event == "REVEAL_GALAXY") run.reveal = row.outcome;
+                    if (row.event == "CHANGE_ONE") run.change_one = row.outcome;
+                    if (row.event == "CHANGE_ALL") run.change_all = row.outcome;
+                    if (row.event == "CHANGE_PLANET") run.change_planet = row.outcome;
                 }
             }
             run.owner_after = owner_of(pick.id);
@@ -292,6 +363,35 @@ int run_case(bool forces) {
             expect(run.empty.rfind("refused:", 0) == 0 && run.empty.find("needs a planet") != std::string::npos,
                 "an empty planet parameter is refused rather than guessed (" + run.empty + ")");
             const auto snapshot = game->galaxy().snapshot();
+            expect(run.change_one == "applied" && run.change_all == "applied" && run.change_planet == "applied",
+                "WST-40: the CHANGE_OWNER rewards apply (" + run.change_one + ", " + run.change_all + ", " + run.change_planet + ")");
+            {
+                unsigned one_changed{}, all_kept{}, mixed{};
+                for (const auto& actor : snapshot->actor_records()) {
+                    const auto one = ships_one.find(actor.id);
+                    if (one != ships_one.end() && actor.owner == transfer.to && one->second.first != transfer.to) ++one_changed;
+                    if (ships_all.contains(actor.id) && actor.owner != transfer.to) ++all_kept;
+                }
+                // Battles, orders and the AI read the fleet's owner: it must be the owner of every ship in it.
+                unsigned listed{};
+                for (const auto& fleet : snapshot->fleets()) for (const auto& member : fleet.members) {
+                    listed += ships_all.contains(member.id);
+                    for (const auto& actor : snapshot->actor_records())
+                        if (actor.id == member.id && (actor.owner != fleet.owner || actor.container != fleet.id)) ++mixed;
+                }
+                expect(one_changed == 1, "WST-40: without a count one ship of the type changes owner (" + std::to_string(one_changed) + ")");
+                expect(all_kept == 0, "WST-40: count 0 takes every ship of the type");
+                expect(mixed == 0, "WST-40: every fleet has one owner, its ships' own (" + std::to_string(mixed) + " do not)");
+                expect(listed == ships_all.size(), "WST-40: every transferred ship is still in a fleet");
+                expect(owner_of(transfer.planet_id) == transfer.to, "WST-40: the CHANGE_OWNER planet belongs to the new faction");
+                bool left = false;
+                for (const auto& fleet : snapshot->fleets()) left = left || (fleet.orbit == transfer.planet_id && fleet.owner == transfer.planet_from);
+                if (const auto* control = snapshot->control())
+                    for (const auto& row : control->planets)
+                        if (row.planet == transfer.planet_id)
+                            for (const auto& force : row.landed) left = left || force.owner == transfer.planet_from;
+                expect(!left, "WST-40: nothing of the old owner is left at the taken planet");
+            }
             {
                 std::vector<gc::TypeId> listed;
                 if (snapshot->production())

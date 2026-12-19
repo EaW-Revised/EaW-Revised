@@ -315,6 +315,7 @@ struct EconomyRules {
     std::vector<FactionId> campaign_playable_factions; // WGT-116: includes background allies without a command seat
     TypeFlags disabled_types;                 // RG-04: indexed flags, sorted IDs for validation
     std::uint32_t max_queue{5};                // PU-14: human queue limit; 0 denies human purchases
+    bool pay_as_you_go{};                      // PU-15: GameConstants Pay_As_You_Go; bills a human's front entry as it builds
     // PU-31: the playable bounds in the plane, when the map declares them.
     std::optional<std::array<math::Fixed, 4>> bounds; // min x, min y, max x, max y
     math::Fixed vulnerability{};               // PU-38: the arrival's defense modifier (FoC -3)
@@ -490,38 +491,67 @@ template <typename Counts>
     return false;
 }
 
-// PU-15: queues `option` at `station` for `player` at `frame` and pays its price. Returns the
-// reason it was refused (queue full for a human, too few credits), or none.
+// PU-15: queues `option` at `station` for `player` at `frame` and pays its price. A human under
+// pay-as-you-go pays nothing here and needs no credits: service_production bills the front entry.
+// Returns the reason it was refused (queue full for a human, too few credits), or none.
 [[nodiscard]] RejectReason queue_build(PlayerEconomy& state, const EconomyPlayer& player, const EconomyRules& rules,
     const BuildOption& option, EntityId station, std::uint64_t frame, bool prepaid = false);
 
 // WPR-12: positive AI changes scale by difficulty; debits floor at zero. Skirmish is uncapped.
 [[nodiscard]] core::Result<void> change_credits(PlayerEconomy& state, const EconomyPlayer& player, math::Fixed amount);
-// PU-17: removes entry `index` of `queue` at `frame` and refunds its price; the next entry
-// becomes the front when the front was removed. False when there is no such entry.
+// PU-15: the part of `price` due once `built` of `frames` frames are done; all of it at `frames`.
+[[nodiscard]] math::Fixed production_share(math::Fixed price, std::uint32_t built, std::uint32_t frames) noexcept;
+// PU-17: removes entry `index` of `queue` at `frame` and refunds it: a human gets back what the
+// entry has paid, an AI player the built share of the price. The next entry becomes the front when
+// the front was removed. False when there is no such entry.
 [[nodiscard]] core::Result<bool> cancel_build(PlayerEconomy& state, const EconomyPlayer& player, BuildQueue queue, std::uint32_t index, std::uint64_t frame);
 // PU-17, PU-63, WPR-31: a stale identity is refused, without falling back to its former slot.
 [[nodiscard]] core::Result<bool> cancel_build_entry(PlayerEconomy& state, const EconomyPlayer& player, BuildQueue queue, std::uint64_t entry_id, std::uint64_t frame);
 
-// PU-18, PU-16: one frame's service of both queues. `producible` says whether an entry can still
-// be produced; one that cannot is removed (refunded for an AI player). `kind` says what an
-// entry's type is: a completed unit joins the pool, anything else the completed list, in queue
-// order.
-template <typename Producible, typename Kind, typename Complete>
+// PU-18: an AI player's refund for the entry at `index`: the share of its price built by the last
+// service before `frame`. Only the front entry ever builds.
+[[nodiscard]] math::Fixed built_share(const QueueEntry& entry, std::size_t index, std::uint64_t frame) noexcept;
+
+// No entry is billed while it builds: every price was paid when it was queued.
+struct PaidWhenQueued {
+    [[nodiscard]] std::optional<math::Fixed> operator()(const QueueEntry&) const noexcept { return std::nullopt; }
+};
+
+// PU-18, PU-15, PU-16: one frame's service of both queues. `producible` says whether an entry can
+// still be produced; one that cannot is removed (an AI player gets the built share back, a human
+// nothing). `billed` gives the full price of an entry paid as it builds: the front pays each
+// frame's share and stands still for a frame its owner cannot pay. `kind` says what an entry's
+// type is: a completed unit joins the pool, anything else the completed list, in queue order.
+template <typename Producible, typename Kind, typename Complete, typename Billed = PaidWhenQueued>
 core::Result<void> service_production(PlayerEconomy& state, const EconomyPlayer& player, const std::uint64_t frame,
-    Producible&& producible, Kind&& kind, Complete&& complete) {
+    Producible&& producible, Kind&& kind, Complete&& complete, Billed&& billed = Billed{}) {
     for (auto& queue : state.queues) {
         for (std::size_t index = queue.size(); index-- > 0;) {
             if (producible(queue[index])) continue;
             if (player.ai) {
-                const auto refunded = change_credits(state, player, queue[index].paid);
+                const auto refunded = change_credits(state, player, built_share(queue[index], index, frame));
                 if (!refunded) return refunded;
             }
             const bool front = index == 0;
             queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(index));
             if (front && !queue.empty()) queue.front().complete_frame = frame + queue.front().frames;
         }
-        if (queue.empty() || frame < queue.front().complete_frame) continue;
+        if (queue.empty()) continue;
+        if (const auto price = billed(queue.front())) {
+            auto& front = queue.front();
+            const auto left = front.complete_frame > frame ? front.complete_frame - frame : 0U;
+            const auto built = front.frames - static_cast<std::uint32_t>(std::min<std::uint64_t>(left, front.frames));
+            const auto due = math::Fixed::from_raw(production_share(*price, built, front.frames).raw() - front.paid.raw());
+            if (due.raw() > 0) {
+                if (state.credits < due) {
+                    ++front.complete_frame;
+                    continue;
+                }
+                state.credits = math::Fixed::from_raw(state.credits.raw() - due.raw());
+                front.paid = math::Fixed::from_raw(front.paid.raw() + due.raw());
+            }
+        }
+        if (frame < queue.front().complete_frame) continue;
         ++state.lifetime[queue.front().type]; // WPR-22, before creating the completed object
         if (kind(queue.front()) == BuildKind::unit) {
             state.pool.push_back(queue.front().type);

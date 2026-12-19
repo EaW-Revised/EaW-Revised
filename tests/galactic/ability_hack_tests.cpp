@@ -1,4 +1,5 @@
 #include "ability_ruins_support.hpp"
+#include "eawr/campaign/story_rewards_live.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/galactic/observer.hpp"
 
@@ -150,6 +151,96 @@ void refusals(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>
             "an unmatched required type opens no menu and records no preparation");
     }
 }
+// WST-42: a forced faction change. An AI previous owner's planet keeps only the new owner's forces: every other fleet and
+// landed transport is destroyed, third parties included, and a named hero among them is scheduled to return. A human previous
+// owner only sends its own forces away. `scripted` takes the story script's path: a staged batch (GA-25) that reads the
+// destroyed forces as gone at once, then its ordered commit, which the journal alone must reproduce.
+void faction_change(std::vector<std::string>& hashes) {
+    for (const int scene : {0, 1, 2}) for (const bool scripted : {false, true}) {
+        auto config = hack_setup();
+        const auto planet = config.planets[0].id;
+        const gc::PlayerId previous = config.planets[0].owner, other = previous == 1 ? 2 : 1;
+        for (auto& seat : config.seats) {
+            const bool human = seat.player == (scene == 2 ? previous : other);
+            seat.kind = human ? gc::SeatKind::human : gc::SeatKind::ai;
+            seat.human_side_id = human ? gc::HumanSideId{1} : gc::HumanSideId{};
+        }
+        // WGEP-28/50: the production and corruption rows carry the same human fact as the seats.
+        const auto is_human = [&](gc::PlayerId player) { return player == (scene == 2 ? previous : other); };
+        for (auto& row : config.production->players) {
+            row.human = is_human(row.player); row.uses_population_cap = true; row.pay_as_you_go = true;
+        }
+        for (auto& row : config.economy_corruption->players) row.human = is_human(row.player);
+        if (config.observer) { config.observer->human_observers = {scene == 2 ? previous : other};
+            config.observer->solo_reference_human = scene == 2 ? previous : other; }
+        const gc::PlayerId taker = scene == 0 ? other : neutral_player;
+        auto world = take(gc::GalacticSession::create(config)); std::vector<gc::HeroReturnRecord> returns;
+        const auto losses = [](gc::GalacticSession& target, std::vector<gc::HeroReturnRecord>& records) {
+            return [&target, &records](const gc::HeroDefeat& defeat) {
+                auto scheduled = gc::schedule_hero_return(records, defeat, target.clock().galactic_frame, target.snapshot()->planets());
+                if (!scheduled) return eawr::core::Result<void>::failure(scheduled.error());
+                std::vector<eawr::sim::EntityId> removed = scheduled.value().destroyed_companions;
+                removed.insert(removed.end(), defeat.removed_objects.begin(), defeat.removed_objects.end());
+                removed.push_back(defeat.id); std::sort(removed.begin(), removed.end());
+                removed.erase(std::unique(removed.begin(), removed.end()), removed.end());
+                return target.apply_battle_losses(removed);
+            };
+        };
+        world.set_ability_consumption_handler(losses(world, returns));
+        std::map<eawr::sim::EntityId, gc::PlayerId> orbiting;
+        for (const auto& fleet : world.snapshot()->fleets()) if (fleet.orbit == planet)
+            for (const auto& member : fleet.members) orbiting[member.id] = fleet.owner;
+        if (scripted) {
+            auto batch = take(world.begin_native_actions(32));
+            expect(static_cast<bool>(batch.stage_script_planet_owner(planet, taker, gc::NativeEffectKind::story_reward,
+                eawr::campaign::story_planet_site_journal(taker, planet),
+                eawr::campaign::story_planet_departure_journal(previous, planet))), "the script change is staged");
+            eawr::sim::EntityId destroyed{};
+            for (const auto& [id, owner] : orbiting) {
+                const bool gone = scene != 2 && owner != taker;
+                expect(batch.script_removed(id) == gone, "the step reads a destroyed ship as gone, and no other");
+                if (gone) destroyed = id;
+            }
+            // A script that removes a unit the change destroyed adds nothing a replay would refuse.
+            if (destroyed) expect(static_cast<bool>(batch.stage_script_removal(destroyed)) && batch.script_journal_entries() == 2,
+                "a later Despawn of a destroyed ship is silent");
+            expect(static_cast<bool>(world.commit_native_actions(batch, false, true)), "the batch publishes");
+            auto replay = take(gc::GalacticSession::from_replay(world.record()));
+            std::vector<gc::HeroReturnRecord> replayed_returns;
+            replay.set_ability_consumption_handler(losses(replay, replayed_returns));
+            replay.set_native_effect_replayer(gc::NativeEffectKind::story_reward,
+                [](gc::GalacticSession& target, const gc::NativeEffect& effect, const eawr::sim::PartitionExecutor&) {
+                    std::uint32_t owner = 0; std::uint64_t at = 0;
+                    for (unsigned i = 0; i < 4; ++i) owner |= std::uint32_t{effect.payload.at(1 + i)} << (8 * i);
+                    for (unsigned i = 0; i < 8; ++i) at |= std::uint64_t{effect.payload.at(5 + i)} << (8 * i);
+                    auto changed = effect.payload.at(0) == eawr::campaign::story_planet_site_journal(1, 1).at(0)
+                        ? target.set_planet_site_owner(at, static_cast<gc::PlayerId>(owner))
+                        : target.send_planet_forces_away(at, static_cast<gc::PlayerId>(owner));
+                    return changed ? eawr::core::Result<void>::success() : eawr::core::Result<void>::failure(changed.error());
+                });
+            eawr::platform::ThreadWorkerAdapter replayer(1);
+            expect(static_cast<bool>(replay.replay_native_barrier(replayer))
+                && replay.canonical_state_bytes() == world.canonical_state_bytes() && replayed_returns.size() == returns.size(),
+                "scene " + std::to_string(scene) + ": the journal replays the script's change to the same world");
+        } else {
+            const auto changed = take(world.set_planet_faction(planet, taker));
+            expect(static_cast<bool>(changed), "the planet change is accepted");
+        }
+        expect(world.snapshot()->planets()[0].owner == taker, "the planet goes to the new faction");
+        for (const auto& [id, owner] : orbiting) {
+            const bool kept = scene == 2 ? true : owner == taker;
+            expect(present(world, id) == kept, "scene " + std::to_string(scene) + ": only the new faction's orbiting ships stay alive");
+        }
+        const auto landed = world.snapshot()->control()->planets[0].landed;
+        // The fixture's transport and hero belong to player 2.
+        const bool transport_kept = scene == 2 ? previous != 2 : taker == 2;
+        if (scene != 2 || previous != 2) {
+            expect(present(world, transport) == transport_kept, "the landed transport follows the same rule");
+            expect(returns.empty() == transport_kept, "a destroyed named hero is scheduled to return");
+        }
+        hashes.push_back(world.state_sha256());
+    }
+}
 void ai_route(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
     const auto config = hack_setup(false); auto game = take(eawr::campaign::GameSession::create(config));
     const auto prepared = prepare(game, config, pool, hashes);
@@ -190,10 +281,10 @@ int case_galactic_ability_hack_tests() {
     battle_loss_layout_projection();
     try {
         std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1);
-        paid(one, baseline); voiced(one, baseline); refusals(one, baseline); ai_route(one, baseline); spy_transfer(one, baseline);
+        paid(one, baseline); voiced(one, baseline); refusals(one, baseline); ai_route(one, baseline); spy_transfer(one, baseline); faction_change(baseline);
         for (std::size_t count : {2U, 4U, 8U}) {
             eawr::platform::ThreadWorkerAdapter workers(count); std::vector<std::string> hashes;
-            paid(workers, hashes); voiced(workers, hashes); refusals(workers, hashes); ai_route(workers, hashes); spy_transfer(workers, hashes);
+            paid(workers, hashes); voiced(workers, hashes); refusals(workers, hashes); ai_route(workers, hashes); spy_transfer(workers, hashes); faction_change(hashes);
             expect(hashes == baseline, "hack command, lock, ruins and restore hashes equal on 1/2/4/8");
         }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

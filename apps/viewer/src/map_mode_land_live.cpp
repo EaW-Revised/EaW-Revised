@@ -217,7 +217,7 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
         instances.insert(instances.end(), state.instances->begin(), state.instances->end());
         const auto& battle_data = live_session->battle_frame();
         if (land_fog && (!battle_data.latest || !land_fog->update(battle_data.fog,
-                live_session->local_player(), battle_data.latest->completed_tick()))) {
+                live_session->local_player(), battle_data.latest->completed_tick(), live_session->local_reveal()))) {
             failure = "missing or mismatched local land fog for the presented snapshot";
             live_session->finish(); completed = true; status = "failed"; (void)write_report(); return 2;
         }
@@ -237,7 +237,7 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
                 if (!unit_emitters->frame(*land_population, battle_data.reached,
                         [this](const std::uint64_t at) { return live_session->snapshot_at(at); },
                         live_session->local_player(), *battle_data.previous, *battle_data.latest,
-                        {}, {}, {}, camera, battle_data.presented_tick, live_options.reveal,
+                        {}, {}, {}, camera, battle_data.presented_tick, live_session->reveal_all(),
                         [this](const sim::EntityId entity) { return live_session->unit_opacity(entity); })) {
                     failure = unit_emitters->failure(); completed = true;
                     live_session->finish(); status = "failed"; (void)write_report(); return 2;

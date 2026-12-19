@@ -653,6 +653,17 @@ struct GalacticActorIndex {
     std::shared_ptr<const sim::galactic::GalacticSnapshot> snapshot;
     std::map<sim::galactic::TypeId, std::vector<std::uint32_t>> by_type;
     std::map<sim::galactic::PlayerId, std::vector<std::uint32_t>> by_owner;
+    // What the batch itself created, as its find-all sees it (without what it removed), for the batch's current write
+    // generation: a script that asks again between writes does not gather it again (IB5). Rebuilt at the next write.
+    struct Created {
+        std::uint64_t generation{};
+        bool built{};
+        std::map<sim::EntityId, const sim::galactic::CensusObject*> all;
+        std::map<sim::galactic::TypeId, std::vector<const sim::galactic::CensusObject*>> by_type;
+        std::map<sim::galactic::PlayerId, std::vector<const sim::galactic::CensusObject*>> by_owner;
+        std::function<bool(sim::EntityId)> removed;
+    };
+    mutable Created created;
 };
 
 namespace {
@@ -692,26 +703,51 @@ core::Result<auth::ValueList> batch_find_all(const GalacticWorldBatch& batch, co
     if (filter.value().type) narrow(index.by_type, *filter.value().type);
     if (filter.value().player) narrow(index.by_owner, *filter.value().player);
 
-    const auto removed = shadow.script_removed_reader();
-    std::map<sim::EntityId, const sim::galactic::CensusObject*> created;
-    if (!shadow.actor_changes().empty()) {
-        const auto births = shadow.created_objects();
-        for (const auto& change : shadow.actor_changes())
-            if (const auto born = births.find(change.actor); born != births.end() && !removed(change.actor))
-                created.insert_or_assign(born->first, born->second);
+    auto& created = index.created;
+    if (!created.built || created.generation != shadow.write_generation()) {
+        created = {};
+        created.removed = shadow.script_removed_reader();
+        if (!shadow.actor_changes().empty()) {
+            const auto births = shadow.created_objects();
+            for (const auto& change : shadow.actor_changes())
+                if (const auto born = births.find(change.actor); born != births.end() && !created.removed(change.actor))
+                    created.all.insert_or_assign(born->first, born->second);
+        }
+        for (const auto& [id, row] : created.all) {
+            created.by_type[row->original_type].push_back(row);
+            created.by_owner[row->owner].push_back(row);
+        }
+        created.generation = shadow.write_generation();
+        created.built = true;
+    }
+    const auto& removed = created.removed;
+    // The batch's own rows the filter can name, as the world's: the smaller of the type's and the owner's.
+    static const std::vector<const sim::galactic::CensusObject*> no_births;
+    std::vector<const sim::galactic::CensusObject*> every_birth;
+    const std::vector<const sim::galactic::CensusObject*>* births = nullptr;
+    const auto pick = [&](const auto& buckets, const auto key) {
+        const auto found = buckets.find(key);
+        const auto* rows = found == buckets.end() ? &no_births : &found->second;
+        if (!births || rows->size() < births->size()) births = rows;
+    };
+    if (filter.value().type) pick(created.by_type, *filter.value().type);
+    if (filter.value().player) pick(created.by_owner, *filter.value().player);
+    if (!births) {
+        for (const auto& [id, row] : created.all) every_birth.push_back(row);
+        births = &every_birth;
     }
     const auto rows = bucket ? bucket->size() : records.size();
     std::vector<sim::galactic::CensusObject> actors; // ascending identity, as the view takes them
-    actors.reserve((bucket ? rows : 0) + created.size());
-    auto birth = created.begin();
+    actors.reserve(births->size() + (bucket ? 0 : rows));
+    auto birth = births->begin();
     for (std::size_t at = 0; at < rows; ++at) {
         const auto& actor = records[bucket ? (*bucket)[at] : at];
-        for (; birth != created.end() && birth->first < actor.id; ++birth) actors.push_back(*birth->second);
-        if (birth != created.end() && birth->first == actor.id) continue; // the batch's own row answers
+        for (; birth != births->end() && (*birth)->id < actor.id; ++birth) actors.push_back(**birth);
+        if (created.all.contains(actor.id)) continue; // the batch's own row answers
         if (!removed(actor.id)) actors.push_back(actor);
     }
-    for (; birth != created.end(); ++birth) actors.push_back(*birth->second);
-    batch.note_query_work((1 + rows + shadow.actor_changes().size()) * auth::host_record_visit_units);
+    for (; birth != births->end(); ++birth) actors.push_back(**birth);
+    batch.note_query_work((1 + rows + births->size()) * auth::host_record_visit_units);
     // A short list is not worth a phase of the pool; the answer is the same either way.
     const sim::InlineExecutor inline_executor;
     return query_galactic_object_view("galactic.object_find_all", args, actors, catalog,
@@ -774,16 +810,20 @@ void add_galactic_despawn_rule(GalacticWorldImmediateRules& rules) {
         if (!type || type->kind != script::foc::handle_type) return Values::failure(problem("Find_First_Object requires an object type"));
         const auto& shadow = batch.shadow();
         std::uint64_t visited = 0;
+        // The batch's rows, gathered once: a step that spawned thousands must not be searched for every actor visited (IB4).
+        const auto removed = shadow.script_removed_reader();
+        const auto actor = shadow.actor_reader();
+        const auto births = shadow.actor_changes().empty()
+            ? std::map<sim::EntityId, const sim::galactic::CensusObject*>{} : shadow.created_objects();
         const auto matches = [&](sim::EntityId id) {
             ++visited;
-            if (shadow.script_removed(id)) return false;
-            const auto* row = shadow.actor(id);
-            if (!row) row = shadow.created_object(id);
+            if (removed(id)) return false;
+            const auto* row = actor(id);
+            if (!row)
+                if (const auto born = births.find(id); born != births.end()) row = born->second;
             return row && !row->dead && !row->delete_pending && row->current_type == type->id;
         };
         sim::EntityId newest{};
-        const auto births = shadow.actor_changes().empty()
-            ? std::map<sim::EntityId, const sim::galactic::CensusObject*>{} : shadow.created_objects();
         for (const auto& change : shadow.actor_changes())
             if (change.actor > newest && births.contains(change.actor) && matches(change.actor)) newest = change.actor;
         if (!newest) {

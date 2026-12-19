@@ -120,7 +120,7 @@ struct PendingCommand {
 using PendingBuildOption = std::function<const sim::tactical::BuildOption*(sim::EntityId, sim::tactical::TypeId)>;
 [[nodiscard]] sim::tactical::EconomyView pending_economy(sim::tactical::EconomyView snapshot,
     std::span<const PendingCommand> pending, const PendingBuildOption& option_of,
-    std::optional<std::uint64_t> completed_tick = std::nullopt);
+    std::optional<std::uint64_t> completed_tick = std::nullopt, bool pay_as_you_go = false);
 [[nodiscard]] sim::tactical::ProductionCounts pending_production_counts(
     sim::tactical::ProductionCounts base, const sim::tactical::EconomyView& ledger,
     std::uint64_t completed_tick, std::span<const PendingCommand> pending,

@@ -194,14 +194,15 @@ void update_pad_buttons(std::vector<BuildButton>& buttons, const sim::tactical::
 
 // PU-60, PU-61, WPR-60..63: visible options in authored order, in `slots` card slots. An option the
 // session never builds (PU-20) shows disabled. `credits` and `queue_sizes` are the local player's.
+// Under pay-as-you-go no option is unaffordable (PU-15).
 [[nodiscard]] std::vector<BuildButton> layout_build_buttons(const sim::tactical::StationMenu& menu,
     sim::math::Fixed credits, const std::array<std::size_t, sim::tactical::build_queue_count>& queue_sizes,
-    std::size_t max_queue, std::size_t slots, const BuildOptionStateOf& state_of = {});
+    std::size_t max_queue, std::size_t slots, const BuildOptionStateOf& state_of = {}, bool pay_as_you_go = false);
 
 // Update existing storage across snapshots without copying unchanged owning reasons.
 void update_build_buttons(std::vector<BuildButton>& buttons, const sim::tactical::StationMenu& menu,
     sim::math::Fixed credits, const std::array<std::size_t, sim::tactical::build_queue_count>& queue_sizes,
-    std::size_t max_queue, std::size_t slots, const BuildOptionStateOf& state_of = {});
+    std::size_t max_queue, std::size_t slots, const BuildOptionStateOf& state_of = {}, bool pay_as_you_go = false);
 
 inline constexpr std::size_t queue_slot_count = 5; // per queue: tqueue00..04, tqueue05..09
 

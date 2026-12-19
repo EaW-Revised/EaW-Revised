@@ -39,7 +39,7 @@ inline constexpr unsigned kFirstHostPort = 47624; // LAN game port of instance 1
 // --- process identity (PID + creation time guards against PID reuse) ---
 struct ProcessIdentity {
     unsigned pid = 0;
-    std::string start_time;   // decimal FILETIME ticks; empty when unknown
+    std::string start_time;   // digits only (the state files and the mods service need that), in the system's own unit; empty when unknown
 };
 [[nodiscard]] ProcessIdentity current_process_identity();
 [[nodiscard]] std::optional<std::string> process_start_time(unsigned pid);

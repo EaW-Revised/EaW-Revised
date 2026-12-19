@@ -1357,14 +1357,20 @@ void spending_wallet_reservations() {
         wallet(600 + 100 * multiplier);
         expect(world.ledgers()[1].queues[0].size() == 1 && world.ledgers()[1].queues[0].front().paid == q(300),
             "WAS-26: prepaid queue entry keeps its ordinary cancellation price");
+        // PU-17: an AI cancel returns the built share of the price (100 frames, 300 credits: 3 per built frame).
+        const auto& started = world.ledgers()[1].queues[0].front();
+        const auto cancel_tick = world.completed_tick();
+        const auto left = started.complete_frame > cancel_tick - 1 ? started.complete_frame - (cancel_tick - 1) : 0U;
+        const std::int64_t refunded = 3 * static_cast<std::int64_t>(started.frames - std::min<std::uint64_t>(left, started.frames));
+        expect(refunded < 300, "PU-17: the cancelled AI entry is only partly built");
         const t::PlayerCommand cancel{{world.completed_tick(), 2, command_sequence++}, {}, t::CancelPayload{0, 0}};
         replay.commands.push_back(cancel);
         expect(world.submit(cancel).has_value()
             && world.step(executor).has_value(), "WPR-31: started queue cancellation commits"); refresh();
-        wallet(600 + 400 * multiplier);
-        ai::EngineContractAccess::release(engine, player, goal); wallet(600 + 500 * multiplier); deliver();
-        wallet(600 + 500 * multiplier);
-        const auto prior = 600 + 500 * multiplier;
+        wallet(600 + (100 + refunded) * multiplier);
+        ai::EngineContractAccess::release(engine, player, goal); wallet(600 + (200 + refunded) * multiplier); deliver();
+        wallet(600 + (200 + refunded) * multiplier);
+        const auto prior = 600 + (200 + refunded) * multiplier;
         ai::Goal partial; partial.id = 3; partial.potential = ai::PotentialPlan{};
         partial.potential->valid = true; partial.potential->cost = ai::real(600);
         ai::EngineContractAccess::reserve(engine, player, partial); deliver();

@@ -261,8 +261,10 @@ void BattleInput::collect_pick_units(const LiveSessionView& live, const BattleSc
         // LC-27: a visible land member can be across the fog boundary from its
         // parent. Keep the member as the target if the parent is out of sight.
         const auto& seen = live.snapshot_index().visible();
+        // #10794: what only the multiplayer cheat reveal draws is not picked or ordered at.
+        if (live.local_reveal() && !std::binary_search(seen.begin(), seen.end(), visible.entity)) continue;
         if (const auto squadron = squadron_of.find(visible.entity); squadron != squadron_of.end()
-            && (!land || !visible.hostile || live.reveal_all()
+            && (!land || !visible.hostile || (live.reveal_all() && !live.local_reveal())
                 || std::binary_search(seen.begin(), seen.end(), squadron->second))) {
             const auto* container = live.snapshot_index().instance(squadron->second);
             if (container == nullptr) continue;  // the squadron left the session

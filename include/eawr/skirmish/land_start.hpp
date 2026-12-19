@@ -85,6 +85,14 @@ struct LandStart {
 // view's fingerprint is listed without opening or decoding it. The list is the same either way.
 [[nodiscard]] core::Result<std::vector<SetupMap>> land_setup_maps(
     const vfs::Vfs&, const data::Catalog&, SetupMapQuery query, unsigned requested_workers, SetupMapFactsStore* facts);
+// #10946: the menu's list. Each eligible map is listed from its header (or its stored finished entry) without a decode;
+// an entry without a stored one is `pending` (setup.hpp) until land_setup_resolver() reads that one map.
+[[nodiscard]] core::Result<std::vector<SetupMap>> land_setup_map_headers(
+    const vfs::Vfs&, const data::Catalog&, SetupMapQuery query, unsigned requested_workers, SetupMapFactsStore* facts);
+// Reads pending land entries one at a time. It keeps the catalog-wide indexes and the resolved entries, never a decoded
+// map. Caller thread only.
+[[nodiscard]] std::shared_ptr<SetupMapResolver> land_setup_resolver(std::shared_ptr<const vfs::Vfs>,
+    std::shared_ptr<const data::Catalog>, std::shared_ptr<SetupMapFactsStore> facts);
 [[nodiscard]] core::Result<LandStartInputs> read_land_start_inputs(
     const Fixture&, const vfs::Vfs&, const data::Catalog&, const units::UnitTables&);
 // The same read for a caller that reads many land maps against one mounted view (the setup list): the map-independent
