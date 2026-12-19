@@ -623,7 +623,8 @@ void test_hardpoint_turret() {
         if (bound) {
             const auto published = [&](const bool available) {
                 const auto snapshot = bound.value().snapshot();
-                const auto& views = snapshot->instances().front().hardpoint_turrets;
+                const auto instances_rows = snapshot->instances(); // named: clang -Wdangling-gsl
+                const auto& views = instances_rows.front().hardpoint_turrets;
                 return views.size() == 1 && views.front().available == available;
             };
             expect(published(true) && bound.value().submit({{0, 1, 0}, {1}, tactical::DamagePayload{units(100), 0}})

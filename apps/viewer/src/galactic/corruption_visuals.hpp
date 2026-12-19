@@ -60,7 +60,7 @@ inline void configure_corruption(CorruptionPlanetFact& fact, const CorruptionPar
     fact.scale = interpolate(parameters.scale);
     fact.energy = interpolate(parameters.energy);
 }
-enum class GalacticEffectKind { sabotage, planet_destruction, superweapon_hack };
+enum class GalacticEffectKind { sabotage, planet_destruction, superweapon_hack, script_particle };
 struct GalacticEffectFact final {
     std::uint64_t sequence{}; // Monotonic within this presentation stream.
     ObjectId planet{};
@@ -71,6 +71,7 @@ struct GalacticEffectFact final {
     std::optional<float> lifetime_seconds;
     std::optional<std::uint64_t> born_frame{};
     float scale{1};
+    bool turned{}; // script particle on a world planet model, which is turned a quarter about +Z
 };
 struct CorruptionPublication final {
     SeatId seat{};

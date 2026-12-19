@@ -373,6 +373,9 @@ inline constexpr std::string_view verb_letter_box = "galactic.letter_box";
 inline constexpr std::string_view verb_stop_all_music = "galactic.stop_all_music";
 // Transient story GUI output; the session routes it to the calling plot's owner.
 inline constexpr std::string_view verb_story_gui = "galactic.story_gui";
+// GOL-21: a story script's particle object on a planet or object (arguments: the object's identity, the upper-case type name).
+// Presentation only: the session publishes it beside the step, outside the world, saves and hashes.
+inline constexpr std::string_view verb_particle_attach = "galactic.particle_attach";
 // The story host's per-instance, per-service bound on staged commands and on staged presentation requests (GUI requests count after
 // coalescing: one per call kind and component). A bound against a runaway loop, not a rule: past it commands end the script's service
 // with a named quota fault and presentation requests are dropped with one warning per service. The Tactics Reborn selector menu stages

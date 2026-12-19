@@ -164,7 +164,7 @@ struct UnitType final {
     std::optional<Fixed> passive_missile_shield_radius;
     std::optional<Fixed> ranged_target_z_adjust;
     std::optional<Fixed> fire_inaccuracy_fixed_radius; // DG-24: Targeting_Fire_Inaccuracy_Fixed_Radius
-    bool powered{};  // POWERED in its Behavior or SpaceBehavior list: it has an energy pool (#361)
+    bool powered{};  // POWERED in its Behavior or domain behaviour list: it has an energy pool (#361)
     bool requires_base_power{}; // Requires_Base_Power, space tables only (BP-01)
     bool provides_base_power{}; // an automatic space Base_Power_Ability (BP-01)
     bool ion_stun_effect{}; // ION_STUN_EFFECT in its Behavior or SpaceBehavior list: it can be ion stunned (#561)

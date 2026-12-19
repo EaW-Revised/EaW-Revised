@@ -47,6 +47,12 @@ leaves pitch on the pivot. An unresolved pivot or missing drive speed leaves
 the existing body gun usable without a readiness gate. Turret diagnostics
 do not remove a building's obstacle geometry.
 
+A land type with `POWERED` in `LandBehavior` or `Behavior` enters with a full
+`Energy_Capacity` pool ([EN-01](space-damage.md#energy-pool)), and its object
+gun draws the projectile's energy cost from it
+([EN-05](space-damage.md#energy-pool)). Stock tanks and anti-vehicle turrets
+pay 5 to 10 a shot, so without the pool they never fire.
+
 A squad leader with only this gun skips autonomous targets below minimum
 range. Standalone buildings with only this gun use the shared immobile reach
 test. Ordered attacks keep their requested target. Each gun tracks the live

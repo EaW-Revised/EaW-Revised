@@ -123,6 +123,14 @@ public:
         return goals_ && found != host_->players.end() && found->second->ai && !found->second->player_type.empty();
     }
 
+    // WGS-136: the plot switches a prepared side to its AI player; its goals start with its next turn.
+    bool admit_battle_ai(const tactical::PlayerId player, const std::string_view type) override {
+        const auto found = host_->players.find(player);
+        if (found == host_->players.end() || !found->second->ai || upper(found->second->player_type) != upper(type)) return false;
+        host_->switch_pending.erase(player);
+        return true;
+    }
+
     core::Result<std::shared_ptr<tactical::ObjectTurnService>> object_turn_service(
         const tactical::TacticalSession& world, ScriptScheduler& scripts) override {
         scripts_ = &scripts;
@@ -886,6 +894,7 @@ core::Result<PreparedAiSession> prepare_session(
     using SessionResult = core::Result<PreparedAiSession>;
     auto host = std::make_shared<Host>();
     host->setup = setup;
+    host->switch_pending = {setup.switch_players.begin(), setup.switch_players.end()};
     host->story_plots = setup.story_plots; // WST-56: Get_Story_Plot and Story_Event reach the battle's own plot
     auto load_notes = object_script_load_notes(setup, modules);
     for (const auto& note : load_notes) host->omitted_object_scripts.insert(*note.logical_path);
@@ -1025,6 +1034,7 @@ core::Result<PreparedAiSession> prepare_session(
     auto bind = [host, goals, closure, notes = std::move(notes)](authoritative::ScriptedTacticalSession& session) -> core::Result<void> {
         // SOS-46: native stand-ins are implementations of the omitted attachment,
         // not independent abilities. Reapply admission when rebuilding a checkpoint.
+        host->switch_pending = {host->setup.switch_players.begin(), host->setup.switch_players.end()}; // the story restore re-admits
         if (!host->omitted_object_scripts.empty()) {
             std::vector<tactical::TypeId> omitted_types;
             for (const auto& type : host->setup.content.types)

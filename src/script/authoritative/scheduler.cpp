@@ -641,6 +641,30 @@ void Instance::rollback(const Mark& mark) {
     return out;
 }
 
+::std::optional<::std::string> ModuleManifest::fold_parent_steps(::std::string_view logical_path) {
+    ::std::vector<::std::string> parts;
+    ::std::string flat(logical_path);
+    for (char& character : flat) if (character == '\\') character = '/';
+    ::std::size_t start = 0;
+    while (start <= flat.size()) {
+        const ::std::size_t end = ::std::min(flat.find('/', start), flat.size());
+        ::std::string part = flat.substr(start, end - start);
+        start = end + 1;
+        if (part == "..") {
+            if (parts.empty()) return ::std::nullopt;
+            parts.pop_back();
+        } else {
+            parts.push_back(::std::move(part));
+        }
+    }
+    ::std::string out;
+    for (const auto& part : parts) {
+        if (!out.empty()) out.push_back('/');
+        out += part;
+    }
+    return out;
+}
+
 core::Result<void> ModuleManifest::add(::std::string_view logical_path, ScriptText script) {
     auto path = normalise(logical_path);
     if (!path) {

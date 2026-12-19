@@ -196,7 +196,8 @@ Real Engine::category_budget(const PlayerAi& player, const std::string& category
 std::int64_t Engine::proposal_budget(std::int64_t count) const {
     std::int64_t humans = 0;
     for (const AiPlayer& entry : host_->setup.players)
-        humans += entry.human || (entry.ai && !host_->ai_admitted(entry.player)) ? 1 : 0;
+        humans += entry.human || (entry.ai && !host_->ai_admitted(entry.player)
+            && !host_->switch_pending.contains(entry.player)) ? 1 : 0;
     const std::int64_t others = std::max<std::int64_t>(1, static_cast<std::int64_t>(host_->setup.players.size()) - humans);
     const Real share = to_single(real(count) / to_single(real(fps) * real(5)));
     std::int64_t per_frame = truncate(share);

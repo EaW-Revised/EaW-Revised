@@ -3107,6 +3107,14 @@ end
         expect(text_of(run, "PlanetTypeName") == "PROBE_PLANET" && flag_global(run, "PlanetTypeIsLookup") && text_of(run, "ShipTypeName") == "PROBE_SHIP",
             "Get_Type answers a planet's original type and a unit's, the wrapper Find_Object_Type returns, and its Get_Name the stored upper-case type name (WGA-312, RGC-30)");
         expect(flag_global(run, "ParticleAttached"), "the story host binds Attach_Particle_Effect on a planet (GOL-21)");
+        std::size_t particles = 0;
+        for (const auto& command : run.first.presentation) {
+            if (command.verb != cpn::verb_particle_attach) continue;
+            const auto* object = command.arguments.size() == 2 ? std::get_if<std::string>(&command.arguments[0].data) : nullptr;
+            const auto* type = command.arguments.size() == 2 ? std::get_if<std::string>(&command.arguments[1].data) : nullptr;
+            if (object && *object == std::to_string(ids.front()) && type && *type == "PROBE_SHIP") ++particles;
+        }
+        expect(particles == 1, "and publishes that planet and the particle type for the galaxy map, as presentation only (GOL-21)");
         expect(flag_global(run, "PlanetFrigate"), "planet Is_Category uses its authored type mask");
         expect(flag_global(run, "ShipCorvette") && flag_global(run, "ShipUnion") && flag_global(run, "ShipNotFrigate")
                 && flag_global(run, "UnknownCategoryFails"),

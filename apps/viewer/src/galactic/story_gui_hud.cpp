@@ -167,6 +167,8 @@ void GalacticMode::State::reset_story_gui() {
     hud_text_styles.clear(); // its keys are the freed labels
     story_gui_properties = {};
     story_gui_cursor = 0;
+    script_particle_cursor = 0;
+    script_particle_backlog.clear();
     forced_click_cursor = 0;
     story_click_gate = {}; // WST-136: another timeline starts with everything allowed
     // EawrTray: the other game's filter goes; the refresh order brings this one's back.

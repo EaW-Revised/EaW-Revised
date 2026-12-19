@@ -107,14 +107,21 @@ bool CorruptionParticles::service_effects(std::span<const viewer::galactic::Gala
         auto [definition, inserted] = systems_.try_emplace(effect.particle_type);
         if (inserted) definition->second = viewer::galactic::load_galactic_particle(*filesystem_, catalog, effect.particle_type);
         if (!definition->second) continue;
-        auto spawned = budget_.spawn(*registry_, *definition->second, ++seed_);
+        // GOL-21: a script may hold hundreds of particle objects, so each reserves what its emitters can fill.
+        const auto capacity = effect.kind == viewer::galactic::GalacticEffectKind::script_particle
+            ? particles::continuous_capacity(*definition->second, 4096) : std::size_t{4096};
+        auto spawned = budget_.spawn(*registry_, *definition->second, ++seed_, capacity);
         if (!spawned) { failure = core::format_diagnostic(spawned.error()); return false; }
         if (!spawned.value()) continue;
         const auto handle = *spawned.value();
         particles::EmitterFrame frame;
         frame.origin = {effect.position->x, effect.position->y, effect.position->z};
+        // GOL-21: an attached particle object's authored offsets turn with its planet. Its Scale_Factor changes neither
+        // them nor the particle sizes (matched against the original's picture).
+        const bool attached = effect.kind == viewer::galactic::GalacticEffectKind::script_particle;
+        if (attached && effect.turned) frame.basis = {{0.0F, 1.0F, 0.0F}, {-1.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 1.0F}};
         const auto posed = registry_->set_frame(handle, frame);
-        const auto scaled = registry_->set_dynamic(handle, effect.scale, 1);
+        const auto scaled = registry_->set_dynamic(handle, attached ? 1.0F : effect.scale, 1);
         if (!posed || !scaled) { failure = core::format_diagnostic(!posed ? posed.error() : scaled.error()); return false; }
         // Catch up once only when the WGP-03 animation clock is advancing.
         const auto caught_up = viewer::galactic::catch_up_corruption_effect(
@@ -123,9 +130,12 @@ bool CorruptionParticles::service_effects(std::span<const viewer::galactic::Gala
         one_shots_.emplace(effect.sequence, OneShot{handle, born, effect.lifetime_seconds, false});
         ++one_shots_started_;
     }
+    // Objects attached together expire together; end them in the same slices they are created in.
+    std::size_t endings = viewer::galactic::script_particles_per_service;
     for (auto it = one_shots_.begin(); it != one_shots_.end();) {
         auto& effect = it->second;
-        if (!effect.draining && effect.lifetime && age(effect.born) >= *effect.lifetime) {
+        if (!effect.draining && endings > 0 && effect.lifetime && age(effect.born) >= *effect.lifetime) {
+            --endings;
             const auto detached = budget_.detach(*registry_, effect.handle);
             if (!detached) { failure = core::format_diagnostic(detached.error()); return false; }
             if (detached.value() == particles::EffectDetachState::released) { it = one_shots_.erase(it); continue; }

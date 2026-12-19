@@ -1090,7 +1090,8 @@ core::Result<void> GoalStateContributor::validate(const Engine& e, const detail:
         tactical::PlayerId previous{};
         for (const auto& p : e.players_) {
             const auto admission = e.host_->setup.player_ai_start_ticks.find(p.player);
-            check(!p.admission_pending || (admission != e.host_->setup.player_ai_start_ticks.end() && admission->second != 0));
+            check(!p.admission_pending || (admission != e.host_->setup.player_ai_start_ticks.end() && admission->second != 0)
+                || std::ranges::find(e.host_->setup.switch_players, p.player) != e.host_->setup.switch_players.end());
             check(p.player > previous && p.galactic == galactic && (!galactic || !p.mode_template) && p.type && p.next_goal_id && p.per_frame >= 1
                 && p.sleep_frames >= 0 && p.nontrivial >= 0 && p.next_function <= p.functions.size() && p.next_target <= p.targets.size());
             previous = p.player;

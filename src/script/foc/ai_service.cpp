@@ -396,7 +396,8 @@ core::Result<void> Engine::before_service(const World& world,
             // GFS-A24: reuse the galactic stream mix; tactical identities stay in the ordered drain.
             player.sync.set_seed(galactic_stream_seed(game_seed_, setup.player));
             const auto admission = host_->setup.player_ai_start_ticks.find(setup.player);
-            player.admission_pending = admission != host_->setup.player_ai_start_ticks.end() && admission->second != 0;
+            player.admission_pending = (admission != host_->setup.player_ai_start_ticks.end() && admission->second != 0)
+                || host_->switch_pending.contains(setup.player); // WGS-136: its goals start at the switch
             player.type = &type->second;
             if (const auto& templates = ai::mode_templates(type->second, host_->setup.domain); !templates.empty()) {
                 const auto found = data_.templates.find(templates.front());

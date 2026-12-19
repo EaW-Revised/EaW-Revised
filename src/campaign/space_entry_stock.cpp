@@ -851,6 +851,7 @@ struct StockSpaceEntry::Impl {
     // WGT-124: the AI player type each player's galactic AI player has (its campaign assignment, WGA-02), when that type is
     // authored; a player missing here holds no AI player.
     std::map<gc::PlayerId, std::string> battle_ai_types;
+    std::set<std::string> authored_ai_types; // upper-cased
     script::ScriptModules ai_modules;
     std::map<std::string, core::Diagnostic> ai_module_refusals;
     // WST-45: the object types a story battle's script names (its quoted names that are object types), by upper-cased plot
@@ -1468,6 +1469,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
         auto authored = script::foc::ai::load_ai_data_files(impl->ai_xml,
             [](auto, auto) { return std::optional<script::foc::ai::Real>{}; }, paths);
         if (!authored) return Result::failure(authored.error());
+        for (const auto& [name, type] : authored.value().players) impl->authored_ai_types.insert(name);
         for (const auto& binding : plan.player_bindings()) {
             const auto choice = ai_controller_choice(data, *campaign, plan.rules_flavour(), binding.faction);
             if (!choice.missing.empty() || choice.type.empty()) continue;
@@ -2218,6 +2220,17 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
         if (type != impl_->battle_ai_types.end()) { entry.player_type = type->second; continue; }
         entry.ai = false; entry.player_type.clear(); entry.difficulty = tt::AiLevel::normal;
     }
+    // WGS-136: a side with no AI player that the mission plot switches to one has it prepared, dormant until the reward runs.
+    if (story)
+        for (const auto& [faction, type] : story->control_switches) {
+            if (!impl_->authored_ai_types.contains(script::foc::ai::upper_case(type))) continue;
+            for (auto& entry : setup.players) {
+                if (entry.ai || entry.human || entry.faction != script::foc::ai::upper_case(faction)) continue;
+                entry.ai = true; entry.player_type = type;
+                if (!impl_->campaign_difficulty.empty()) entry.difficulty = impl_->campaign_level; // WGT-128
+                setup.switch_players.push_back(entry.player);
+            }
+        }
     setup.journal = std::move(journal);
     setup.xml = impl_->ai_xml;
     setup.evaluate_in_galactic_context = std::move(parent_query);

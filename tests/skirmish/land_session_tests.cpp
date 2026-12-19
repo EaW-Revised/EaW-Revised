@@ -2676,7 +2676,8 @@ void capture_research(EconomyCase input) {
         sim::EntityId object{};
         for (unsigned frame = 1; frame <= 32; ++frame) {
             take(session.step(serial));
-            const auto& held = session.ledgers().front().completed;
+            const auto ledgers_rows = session.ledgers(); // named: clang -Wdangling-gsl
+            const auto& held = ledgers_rows.front().completed;
             if (frame == 4 && !held.empty()) object = held.front().object;
             if (frame >= 16) expect(object && (alternate
                 ? held.size() == 1 && held.front().station == 7 && held.front().object == object : held.empty()),

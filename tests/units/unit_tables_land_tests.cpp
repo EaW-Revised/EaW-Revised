@@ -777,7 +777,8 @@ void land_object_turrets() {
     auto xml = units_xml("3600", "Unit_Select_Test");
     xml.insert(xml.rfind("</Objects>"), combat_xml() + R"xml(
 <GroundVehicle Name="Pivot_Tank"><Variant_Of_Existing_Type>Shoot_Tank</Variant_Of_Existing_Type>
-  <LandBehavior>HOVER_LOCOMOTOR, WEAPON, tUrReT</LandBehavior>
+  <LandBehavior>HOVER_LOCOMOTOR, WEAPON, tUrReT, pOwErEd</LandBehavior>
+  <Energy_Capacity>300</Energy_Capacity><Energy_Refresh_Rate>20</Energy_Refresh_Rate>
   <Land_Model_Name>test_turret</Land_Model_Name><Muzzle_Bone_Name>FP_F-L</Muzzle_Bone_Name>
   <Turret_Bone_Name>root</Turret_Bone_Name><Barrel_Bone_Name>FP_F-L_00</Barrel_Bone_Name>
   <Turret_Rotate_Speed>7</Turret_Rotate_Speed>
@@ -789,7 +790,7 @@ void land_object_turrets() {
   <Turret_Rotate_To_Rest_Delay_Sec>4</Turret_Rotate_To_Rest_Delay_Sec>
 </GroundVehicle>
 <GroundVehicle Name="Space_Only"><Variant_Of_Existing_Type>Shoot_Tank</Variant_Of_Existing_Type>
-  <SpaceBehavior>TURRET</SpaceBehavior><Turret_Bone_Name>Root</Turret_Bone_Name><Turret_Rotate_Speed>6</Turret_Rotate_Speed>
+  <SpaceBehavior>TURRET, POWERED</SpaceBehavior><Turret_Bone_Name>Root</Turret_Bone_Name><Turret_Rotate_Speed>6</Turret_Rotate_Speed>
 </GroundVehicle>
 <GroundVehicle Name="No_Pivot"><Variant_Of_Existing_Type>Pivot_Tank</Variant_Of_Existing_Type>
   <Turret_Bone_Name>Absent</Turret_Bone_Name>
@@ -831,6 +832,17 @@ void land_object_turrets() {
         && mod->object_turret->yaw_extent == number(65) && mod->object_turret->pitch_extent == number(23)
         && mod->object_turret->rest.z == number(17) && mod->object_turret_rest_delay == number(4),
         "effective land turret inherits its pivot and speed and uses the variant's limits and rest settings");
+    const auto durability = eawr::units::durability_table(tables);
+    expect(static_cast<bool>(durability), "land object turrets bind durability");
+    if (!durability) return;
+    for (const auto* id : {"Pivot_Tank", "Pivot_Mod"}) {
+        const auto* pool = durability_row(durability.value(), id);
+        expect(pool && pool->powered && pool->max_energy == number(300) && pool->energy_refresh == number(20),
+            std::string("EN-01: a POWERED land type keeps its energy pool: ") + id);
+    }
+    const auto* unpowered = durability_row(durability.value(), "Space_Only");
+    expect(unpowered && !unpowered->powered && unpowered->max_energy == Fixed{},
+        "EN-01: a space-only POWERED behaviour gives a land type no pool");
     const auto* tower = gun("Tower");
     expect(tower && tower->object_turret_required && tower->object_turret && !tower->object_turret->barrel
         && has_row(tables.unresolved, "Tower", "Barrel_Bone_Name") && eawr::skirmish::land_combat_field("Barrel_Bone_Name"),

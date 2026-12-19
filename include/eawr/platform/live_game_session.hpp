@@ -12,6 +12,7 @@
 #include "eawr/sim/galactic/story_goals.hpp"
 #include "eawr/sim/state_hash.hpp"
 #include "eawr/campaign/campaign_switch.hpp"
+#include "eawr/campaign/particle_attach.hpp"
 #include "eawr/campaign/conflict.hpp"
 #include "eawr/campaign/invasion_offer.hpp"
 #include "eawr/campaign/conflict_policy.hpp"
@@ -488,6 +489,11 @@ private:
     std::uint64_t steps_{};
 };
 
+struct LiveParticleAttaches {
+    std::uint64_t through{};
+    std::vector<std::pair<std::uint64_t, campaign::GameParticleAttach>> rows; // cursor, attachment
+};
+
 class LiveGameSession final {
 public:
     enum class Pacing { real_time, driven };
@@ -613,6 +619,9 @@ public:
     [[nodiscard]] LiveGalacticEvents galactic_events_after(std::uint64_t cursor, sim::galactic::SeatId) const;
     // WST-58: the seat's holocron goal requests after `cursor` (0 for all retained).
     [[nodiscard]] LiveStoryPresentations story_presentation_after(std::uint64_t cursor, sim::galactic::SeatId) const;
+    // GOL-21: the script particle attachments after `cursor` (the newest retained ones), in a bounded feed of their own so
+    // that a script which attaches to every planet cannot push story requests out of theirs.
+    [[nodiscard]] LiveParticleAttaches particle_attaches_after(std::uint64_t cursor) const;
     // #5857: true when a STORY_CLICK_GUI event of the loaded plots lists the component (case-insensitive). The HUD
     // raises a GuiClick only for such a component, so a campaign whose plots name no control sends no click command.
     [[nodiscard]] bool story_listens_for_click(std::string_view component) const;

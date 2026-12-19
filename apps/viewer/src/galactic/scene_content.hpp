@@ -28,6 +28,8 @@ struct DestructionEffectArt final {
 };
 [[nodiscard]] DestructionEffectArt load_destruction_effect_art(
     const data::Catalog&, std::string_view source_type, std::string_view ability_name);
+// A particle object type's layer, lifetime and scale; target_particle is the type itself.
+[[nodiscard]] DestructionEffectArt load_particle_object_art(const data::Catalog&, std::string_view type);
 
 // Idle_Anim_00_Rate_Mod: the idle clock of an object whose clip plays at `rate`. A zero rate freezes the clip at its first
 // frame (a planet has no random start frame); the exact decimal fraction keeps rate 1 bit-identical to the unscaled clock.

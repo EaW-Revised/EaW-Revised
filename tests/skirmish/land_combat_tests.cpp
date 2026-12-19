@@ -634,7 +634,8 @@ void reflect_admission(const Scenario& field, const auto& check_unmatched_hit) {
         must(session.submit({{0, 1, 1}, {3}, BuyPayload{41}}));
         take(session.step(serial));
         session = restore(session, purchase.content, serial);
-        const auto& paid = session.ledgers().front().queues[1];
+        const auto ledgers_rows = session.ledgers(); // named: clang -Wdangling-gsl
+        const auto& paid = ledgers_rows.front().queues[1];
         testing::require(paid.size() == 1 && paid.front().paid == whole(100) && paid.front().entry_id,
             "a paid vehicle block keeps its entry identity across restore");
         must(session.submit({{1, 1, 2}, {}, CancelPayload{1, 0, paid.front().entry_id}}));
@@ -687,7 +688,8 @@ void reflect_admission(const Scenario& field, const auto& check_unmatched_hit) {
         must(session.submit({{0, 1, 1}, {3}, BuyPayload{first}}));
         must(session.submit({{0, 1, 2}, {3}, BuyPayload{other}}));
         take(session.step(serial));
-        const auto& queue = session.ledgers().front().queues[1];
+        const auto ledgers_rows = session.ledgers(); // named: clang -Wdangling-gsl
+        const auto& queue = ledgers_rows.front().queues[1];
         expect(queue.size() == 1 && queue.front().type == first && session.ledgers().front().credits == whole(900)
             && !session.build_allowed(1, 3, other) && !session.build_allowed(3, 4, other),
             "a staged or queued block prevents a second debit by another card");
@@ -815,7 +817,8 @@ void reflect_holder_loss(const Scenario& field) {
         for (int i = 0; i < 100 && session.unit_state(3); ++i) take(session.step(serial));
         testing::require(!session.unit_state(3), "the first factory was destroyed");
         session = restore(session, data, serial);
-        const auto& held = session.ledgers().front().completed;
+        const auto ledgers_rows = session.ledgers(); // named: clang -Wdangling-gsl
+        const auto& held = ledgers_rows.front().completed;
         expect(alternate ? held.size() == 1 && held.front().station == 4 && held.front().object == object : held.empty(),
             "a vehicle block transfers intact or is withdrawn on holder loss");
         must(session.submit({{session.completed_tick(), 2, 2}, {2}, AttackPayload{1}}));
@@ -874,7 +877,8 @@ void land_reflect_impacts(const TacticalContent* stock = nullptr) {
             const auto frame = take(session.step(executor));
             result.hashes.push_back(frame.state_sha256);
             if (duration && (tick == duration || (replace && tick == 2 * duration + 1))) {
-                const auto& held = session.ledgers().front().completed;
+                const auto ledgers_rows = session.ledgers(); // named: clang -Wdangling-gsl
+                const auto& held = ledgers_rows.front().completed;
                 expect(held.size() == 1 && held.front().type == (tick == duration ? lower : upper),
                     "research enters the ledger after combat and replaces the previous level");
             }

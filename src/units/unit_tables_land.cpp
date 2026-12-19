@@ -197,6 +197,10 @@ void Loader::load_land_body(Object& object, UnitType& unit, const bool landing_t
             unit.land_jump = jump;
         }
     }
+    // EN-01, EN-05: a POWERED type has the energy pool its object weapon draws from; without it that gun never fires.
+    unit.powered = land_behavior(object, "POWERED");
+    unit.energy_capacity = object.fixed("Energy_Capacity", report_, false);
+    unit.energy_refresh_rate = object.fixed("Energy_Refresh_Rate", report_, false);
     unit.shield_points = object.fixed("Shield_Points", report_, false);
     const bool shielded = unit.shielded && unit.shield_points && unit.shield_points->raw() > 0;
     unit.shield_refresh_rate = object.fixed("Shield_Refresh_Rate", report_, shielded);

@@ -494,6 +494,32 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
     if (overlap) {
         step.reset();
         if (auto loaded = unit_work.get(); loaded) shared_tables = std::move(loaded).value();
+    }
+    // The galactic AI runtime preparation reads only the files, catalog, data, types, plan and the shared unit tables (never the
+    // space provider, the services, the root or the session), and it publishes nothing until its result is consumed at its
+    // original point below. A fresh start therefore starts it as soon as the shared tables are there, beside the resolver
+    // inputs and the wait for the space preparation, instead of after them. Its inputs and arguments are the ones the consuming
+    // step would pass; only the thread differs. With tag tracing, a checkpoint restore, a reseed beside a running campaign or a
+    // campaign without a native AI seat it stays where it was.
+    using AiRuntimeResult = core::Result<std::shared_ptr<const campaign::GalacticAiRuntimeSetup>>;
+    std::future<AiRuntimeResult> ai_runtime_work;
+    if (overlap && exact_checkpoint.empty() && services_only == nullptr && install_native_ai
+        && campaign::galactic_ai_selects_any_player(data, plan)) {
+        const auto* fog = data.constant("AIUsesFogOfWarGalactic");
+        const auto uses_fog = fog ? data::retail::boolean(fog->text) : std::optional<bool>{false};
+        if (uses_fog) {
+            const bool classic_schedule = script::foc::galactic_ai_lane_setting() == "classic";
+            ai_runtime_work = std::async(std::launch::async, [&filesystem, &catalog, &data, &types, &plan, difficulty = std::string(difficulty),
+                ai_service_periods, classic_schedule, uses_fog = *uses_fog, tables = shared_tables]() {
+                core::gc_load::Scope scope("prep.ai_runtime.overlapped");
+                return campaign::prepare_stock_galactic_ai_runtime(filesystem, catalog, data, types, plan, {},
+                    std::make_shared<sim::InlineExecutor>(), uses_fog, galactic::galactic_max_objects, galactic::galactic_max_objects, difficulty,
+                    ai_service_periods, classic_schedule ? script::foc::galactic_ai::standard_async_schedule : script::foc::galactic_ai::lane_async_schedule,
+                    tables, false);
+            });
+        }
+    }
+    if (overlap) {
         step.emplace("prep.resolver_inputs");
         if (auto built = campaign::prepare_auto_resolver_inputs(filesystem, catalog, data, types, plan, shared_tables); built) resolver_inputs = std::move(built).value();
     }
@@ -777,7 +803,8 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
             const bool classic_schedule = script::foc::galactic_ai_lane_setting() == "classic";
             // A reseed prepares beside a running campaign, whose preparation registered the process-wide lane pool.
             if (!services_only) configure_galactic_ai_lane_executor();
-            auto runtime = campaign::prepare_stock_galactic_ai_runtime(filesystem, catalog, data, types, campaign_plan, {},
+            // Started beside the space preparation above when its inputs allowed it (same arguments; only the thread differs).
+            auto runtime = ai_runtime_work.valid() ? ai_runtime_work.get() : campaign::prepare_stock_galactic_ai_runtime(filesystem, catalog, data, types, campaign_plan, {},
                 std::make_shared<sim::InlineExecutor>(), *uses_fog, galactic::galactic_max_objects, galactic::galactic_max_objects, difficulty,
                 ai_service_periods, classic_schedule ? script::foc::galactic_ai::standard_async_schedule : script::foc::galactic_ai::lane_async_schedule,
                 shared_tables, story_only);
@@ -1505,6 +1532,10 @@ public:
     void publish_story_notices(core::Result<campaign::GameTick>& stepped, const galactic::PlayerId observer) {
         refresh_click_listeners();
         refresh_story_speech();
+        for (auto& attach : stepped.value().particle_attaches) {
+            particle_feed_.emplace_back(++particle_cursor_, std::move(attach));
+            if (particle_feed_.size() > particle_retention) particle_feed_.pop_front(); // a presentation bound
+        }
         // WST-58: unhashed holocron goal requests; the feed also keeps each owner's objective state for a reader that falls behind.
         story_feed_.publish(stepped.value().story_presentation, [this](sim::galactic::story::Player owner) {
             return session_ ? session_->story_goals(owner) : nullptr;
@@ -2720,6 +2751,9 @@ public:
     std::uint64_t galactic_cursor_{};
     std::deque<LiveGalacticEvent> galactic_events_;
     LiveStoryFeed story_feed_;
+    static constexpr std::size_t particle_retention = 4096;
+    std::uint64_t particle_cursor_{};
+    std::deque<std::pair<std::uint64_t, campaign::GameParticleAttach>> particle_feed_;
     std::uint64_t click_revision_{};
     std::uint64_t session_starts_{};
     std::atomic<std::uint64_t> tray_refresh_epoch_{};
@@ -3688,6 +3722,13 @@ LiveStoryPresentations LiveGameSession::story_presentation_after(const std::uint
     const auto view = impl_->view_frames_.find(seat);
     if (view == impl_->view_frames_.end() || !view->second.latest) return impl_->story_feed_.after(cursor, std::nullopt);
     return impl_->story_feed_.after(cursor, view->second.latest->view_player());
+}
+LiveParticleAttaches LiveGameSession::particle_attaches_after(const std::uint64_t cursor) const {
+    const std::lock_guard lock(impl_->mutex_);
+    LiveParticleAttaches result{impl_->particle_cursor_, {}};
+    for (const auto& row : impl_->particle_feed_)
+        if (row.first > cursor) result.rows.push_back(row);
+    return result;
 }
 std::uint64_t LiveGameSession::tray_refresh_epoch() const noexcept {
     return impl_->tray_refresh_epoch_.load(std::memory_order_relaxed);

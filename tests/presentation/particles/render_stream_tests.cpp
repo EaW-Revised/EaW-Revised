@@ -95,6 +95,30 @@ void test_corruption_actual_reservation_budget() {
     }
 }
 
+// GOL-21: a burst of script attaches is created over several services, in order and without loss.
+void test_script_particle_spawn_slices() {
+    std::deque<int> waiting;
+    for (int row = 0; row < 70; ++row) waiting.push_back(row);
+    std::vector<int> created;
+    std::vector<std::size_t> sizes;
+    while (!waiting.empty()) {
+        const std::size_t before = created.size();
+        eawr::viewer::galactic::take_spawn_slice(waiting, created, eawr::viewer::galactic::script_particles_per_service,
+            [](int) { return false; });
+        sizes.push_back(created.size() - before);
+    }
+    expect(sizes == std::vector<std::size_t>{32, 32, 6}, "a burst is created in bounded slices");
+    bool ordered = created.size() == 70;
+    for (std::size_t row = 0; ordered && row < created.size(); ++row) ordered = created[row] == static_cast<int>(row);
+    expect(ordered, "every waiting row is created once, oldest first");
+    for (int row = 0; row < 140; ++row) waiting.push_back(row);
+    created.clear();
+    eawr::viewer::galactic::take_spawn_slice(waiting, created, eawr::viewer::galactic::script_particles_per_service,
+        [](int row) { return row < 100; });
+    expect(created.size() == 32 && created.front() == 100 && created.back() == 131 && waiting.size() == 8,
+        "expired rows are dropped without using up the slice");
+}
+
 void test_legacy_sort_triangles_and_atlas() {
     // Interleaved system storage, ineligible slots and equal-distance ties:
     // partitioning by emitter must preserve every geometry bit and sort key.

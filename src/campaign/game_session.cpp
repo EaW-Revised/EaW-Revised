@@ -1,5 +1,6 @@
 #include "game_session_impl.hpp"
 #include "story_battle.hpp"
+#include "eawr/battle/start.hpp"
 #include "story_tray.hpp"
 #include "game_session_diagnostic.hpp"
 #include "eawr/campaign/story_gui_request.hpp"
@@ -732,6 +733,17 @@ core::Result<std::optional<GameSession::StoryBattleHooks>> GameSession::Impl::st
     }
     if (spec.subplots.empty()) return R::success(std::nullopt);
     spec.flags = impl.story_engine->state().flags;
+    // A reward naming a faction acts on the battle's own side of that faction. The galactic table holds the lowest active player of
+    // each faction, which is not a side of this battle when the campaign holds two players of the faction.
+    for (auto& [name, player] : spec.config.factions) {
+        const auto& sides = record.tactical.players;
+        const auto is_side = [&](const auto& side) { return side.player_id == player; };
+        if (std::any_of(sides.begin(), sides.end(), is_side)) continue;
+        const auto holder = std::find_if(sides.begin(), sides.end(), [&, id = battle::faction_id(name)](const auto& side) {
+            return side.faction_id == id;
+        });
+        if (holder != sides.end()) player = holder->player_id;
+    }
     for (const auto& seat : impl.world().snapshot()->seats())
         if (seat.kind == galactic::SeatKind::human && seat.active) { spec.owner = seat.player; break; }
     if (!spec.owner) return R::success(std::nullopt);
@@ -740,6 +752,7 @@ core::Result<std::optional<GameSession::StoryBattleHooks>> GameSession::Impl::st
     impl.child_story = runtime.value();
     StoryBattleHooks hooks;
     hooks.link = runtime.value()->link();
+    hooks.control_switches = runtime.value()->control_switches();
     hooks.wrap = [owned = runtime.value()](script::authoritative::ScriptedTacticalSession& session,
         std::shared_ptr<script::authoritative::ScriptEngine> inner) { return owned->wrap(session, std::move(inner)); };
     hooks.types = [owned = runtime.value()](auto types) { owned->set_types(std::move(types)); };
@@ -2649,6 +2662,18 @@ core::Result<void> GameSession::connect_story_link(const std::shared_ptr<Galacti
                         impl->story_presentation.push_back({owner, galactic::story::ConsumerRequest{
                             galactic::story::Consumer::gui, request.name, request.parameters}});
                 }
+            }
+        }
+        // GOL-21: script particle objects, for every player to see. Presentation only.
+        if (!impl->world().replaying_native_effects()) {
+            std::optional<std::uint64_t> frame;
+            for (const auto& command : report.presentation) {
+                if (command.verb != verb_particle_attach || command.arguments.size() != 2) continue;
+                const auto* object = std::get_if<std::string>(&command.arguments[0].data);
+                const auto* type = std::get_if<std::string>(&command.arguments[1].data);
+                if (!object || !type) continue;
+                if (!frame) frame = impl->world().snapshot()->clock().galactic_frame;
+                impl->particle_attaches.push_back({std::strtoull(object->c_str(), nullptr, 10), *type, *frame});
             }
         }
         // docs/ui/tray-lua-api.md: EawrTray requests, in call order, for the player each one names. Presentation only.

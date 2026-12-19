@@ -36,6 +36,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <span>
 #include <mutex>
 #include <set>
 #include <tuple>
@@ -130,6 +131,43 @@ std::string lower(std::string_view text) {
     std::string out(text);
     for (char& character : out) if (character >= 'A' && character <= 'Z') character = static_cast<char>(character + ('a' - 'A'));
     return out;
+}
+
+// UB1: the original builds each candidate file name from a LUA_PATH directory and the require name verbatim and opens it through its
+// file layer, so a literal require that climbs with ".." (a Library script requiring "../../CustomFactionName") reaches the loose file
+// it names. The session manifest is a fixed set of files; this adds exactly the files that a literal require of a pinned module names
+// after the parent steps are folded and that the mounted layers hold, never a directory and never a name built at run time.
+void admit_parent_requires(const vfs::Vfs& files, script::ScriptModules& modules, std::span<const std::string_view> directories) {
+    for (bool added = true; added;) {
+        added = false;
+        std::set<std::string> wanted;
+        for (const auto& [path, script] : modules) {
+            const script::SearchableScript searchable(script);
+            const std::string_view text = searchable.text();
+            for (auto at = text.find("require"); at != std::string_view::npos; at = text.find("require", at + 7)) {
+                auto i = at + 7;
+                const auto skip_blank = [&] { while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) ++i; };
+                skip_blank();
+                if (i < text.size() && text[i] == '(') { ++i; skip_blank(); }
+                if (i >= text.size() || (text[i] != '"' && text[i] != '\'')) continue;
+                const char quote = text[i++];
+                const auto end = text.find(quote, i);
+                if (end == std::string_view::npos) continue;
+                const auto name = text.substr(i, end - i);
+                if (name.find("..") == std::string::npos || name.find('\n') != std::string::npos) continue;
+                for (const auto directory : directories)
+                    if (auto folded = auth::ModuleManifest::fold_parent_steps(std::string(directory) + std::string(name) + ".lua"))
+                        wanted.insert(lower(*folded));
+            }
+        }
+        for (const auto& path : wanted) {
+            if (modules.contains(path)) continue;
+            auto script = script::read_script(files, path);
+            if (!script) continue; // not mounted: the original finds no file either
+            modules.emplace(path, std::move(script).value());
+            added = true;
+        }
+    }
 }
 
 std::string trimmed(std::string_view text) {
@@ -1298,6 +1336,7 @@ core::Result<std::shared_ptr<const GalacticObjectScripts>> GalacticObjectScripts
         if (!script) return Result::failure(script.error());
         out->modules_.emplace(path, std::move(script).value());
     }
+    admit_parent_requires(files, out->modules_, std::array<std::string_view, 2>{library_prefix_directory, "Data/Scripts/GameObject/"});
     std::set<sim::galactic::TypeId> seen_types;
     for (const auto& [type, authored] : scripts) {
         auto name = trimmed(authored);
@@ -1611,15 +1650,22 @@ static core::Result<void> register_player_stances(auth::ScriptScheduler& schedul
 }
 
 // GOL-21: object.Attach_Particle_Effect(type or type name[, bone name]) on the galactic hosts, with the original's argument
-// rules: a bad call is reported and answers nothing. The galaxy map draws no script particle yet, so a good call is reported
-// too; the original creates a particle object on the receiver and answers its wrapper.
-static core::Result<void> register_particle_attach(auth::ScriptScheduler& scheduler, const GalacticStoryPlayers& players) {
+// rules: a bad call is reported and answers nothing. The original creates a particle object on the receiver and answers its
+// wrapper; we create none and answer nothing. On the story host (`draws`) a good call is published for the galaxy map to
+// draw; the object host's presentation is not published, so there a good call is reported.
+static core::Result<void> register_particle_attach(auth::ScriptScheduler& scheduler, const GalacticStoryPlayers& players,
+    const bool draws) {
     using Values = core::Result<auth::ValueList>;
     std::set<std::string> types;
+    std::map<std::uint64_t, std::string> names;
     for (const auto* table : {&players.types, &players.unplaced_types})
-        for (const auto& [name, id] : *table) types.insert(upper_text(name));
+        for (const auto& [name, id] : *table) {
+            types.insert(upper_text(name));
+            names.emplace(id, upper_text(name));
+        }
     return scheduler.register_method(script::foc::handle_game_object, "Attach_Particle_Effect",
-            [types = std::move(types)](auth::BindingContext& context, const auth::ValueList& args) -> Values {
+            [types = std::move(types), names = std::move(names), draws](auth::BindingContext& context,
+                const auth::ValueList& args) -> Values {
         const auto refuse = [&](const std::string& what) {
             context.report(auth::codes::script_error, "Attach_Particle_Effect: " + what);
             return Values::success({});
@@ -1630,8 +1676,18 @@ static core::Result<void> register_particle_attach(auth::ScriptScheduler& schedu
         if (!name && !(type && type->kind == script::foc::handle_type)) return refuse("parameter 1 is not a type or a type name");
         if (name && !types.contains(upper_text(*name))) return refuse("unknown game object type " + *name);
         if (args.size() == 3 && !std::get_if<std::string>(&args[2].data)) return refuse("parameter 2 is not a bone name");
-        context.report(auth::codes::unsupported_api,
-            "Attach_Particle_Effect: the galaxy map does not draw script particles; the script continues");
+        if (!draws) {
+            context.report(auth::codes::unsupported_api,
+                "Attach_Particle_Effect: an object script's particle is not drawn on the galaxy map; the script continues");
+            return Values::success({});
+        }
+        const auto* receiver = std::get_if<auth::Handle>(&args[0].data);
+        std::string particle = name ? upper_text(*name) : std::string{};
+        if (type)
+            if (const auto found = names.find(type->id); found != names.end()) particle = found->second;
+        if (receiver && !particle.empty())
+            context.issue_presentation(std::string(verb_particle_attach),
+                {auth::Value::text(std::to_string(receiver->id)), auth::Value::text(particle)});
         return Values::success({});
     });
 }
@@ -1768,7 +1824,7 @@ core::Result<void> register_galactic_object_bindings(auth::ScriptScheduler& sche
     if (auto added = register_player_name(scheduler, players); !added) return added;
     if (auto added = register_player_stances(scheduler, {}); !added) return added;
     if (auto added = register_type_reach(scheduler, players); !added) return added;
-    if (auto added = register_particle_attach(scheduler, players); !added) return added;
+    if (auto added = register_particle_attach(scheduler, players, false); !added) return added;
     if (auto added = register_type_tech_level(scheduler, players); !added) return added;
     // Game_Message: one text key, shown to the local player as urgent advisor text. The advisor/text presentation consumer is
     // not hosted (the same seam as Enable_Advisor_Hints), so the call validates its argument, reports and continues.
@@ -2196,6 +2252,7 @@ core::Result<std::shared_ptr<const GalacticStoryScripts>> GalacticStoryScripts::
         if (!script) return Result::failure(script.error());
         out->modules_.emplace(path, std::move(script).value());
     }
+    admit_parent_requires(files, out->modules_, std::array<std::string_view, 2>{library_prefix_directory, story_directory});
     const auto names_symbol = [](const std::string_view text, std::string_view symbol) {
         const auto word = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
         for (auto at = text.find(symbol); at != std::string_view::npos; at = text.find(symbol, at + 1)) {
@@ -3011,7 +3068,7 @@ static core::Result<auth::ScriptScheduler> build_story_scheduler(const GalacticS
         }); !added) return Result::failure(added.error());
     if (auto added = register_story_world_reads(scheduler.value(), players, reader); !added) return Result::failure(added.error());
     if (auto added = register_player_stances(scheduler.value(), reader); !added) return Result::failure(added.error());
-    if (auto added = register_particle_attach(scheduler.value(), players); !added) return Result::failure(added.error());
+    if (auto added = register_particle_attach(scheduler.value(), players, true); !added) return Result::failure(added.error());
     // GOL-11: Find_All_Objects_Of_Type for the story scripts. The same filter and original-type identity match as the object
     // scripts' query (parse_galactic_object_filter / matches_galactic_object_filter), over the completed world's actors in
     // newest first (RGC-113), like Find_First_Object; births the same story step staged show after the step publishes.

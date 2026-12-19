@@ -285,7 +285,7 @@ private:
 namespace live_session { struct SlotIdentity final { std::size_t ship{}; bool held{}; }; }
 
 struct LiveSessionView {
-    struct { std::uint32_t purchase_slots = 10, warm_launches = 64, arrival_slot_budget = 8; bool land = false; } options_;
+    struct { std::uint32_t purchase_slots = 10, warm_launches = 64, arrival_slot_budget = 8; bool land = false; std::string fixture = "skirmish"; } options_;
     bool trace_frames_ = false;
     enum class Phase { loading, ready, running } phase_ = Phase::loading;
     bool warm_recipe_read_ = false;

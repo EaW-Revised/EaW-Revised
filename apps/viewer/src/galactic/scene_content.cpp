@@ -352,10 +352,17 @@ DestructionEffectArt load_destruction_effect_art(const data::Catalog& catalog,
     if (!selected) return result;
     const Fields ability(*selected);
     result.target_sfx = ability.text("SFXEvent_Target_Affected");
-    result.target_particle = ability.text("Target_Particle_Effect");
-    if (result.target_particle.empty()) return result;
-    result.layer = galactic_particle_layer(catalog, result.target_particle);
-    const Fields particle(catalog, result.target_particle, data::Category::game_object);
+    const std::string target = ability.text("Target_Particle_Effect");
+    if (target.empty()) return result;
+    auto art = load_particle_object_art(catalog, target);
+    art.target_sfx = std::move(result.target_sfx);
+    return art;
+}
+DestructionEffectArt load_particle_object_art(const data::Catalog& catalog, const std::string_view type) {
+    DestructionEffectArt result;
+    result.target_particle = type;
+    result.layer = galactic_particle_layer(catalog, type);
+    const Fields particle(catalog, type, data::Category::game_object);
     if (const auto frames = particle.number("Particle_Lifetime_Frames"); frames && *frames > 0)
         result.lifetime_seconds = *frames / sim::galactic::galactic_frames_per_second;
     if (const auto scale = particle.number("Scale_Factor"); scale && *scale > 0) result.scale = *scale;

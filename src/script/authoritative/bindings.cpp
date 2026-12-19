@@ -1051,6 +1051,11 @@ const ScriptText* find_module(const Instance& instance, ::std::string_view reque
                 candidate.push_back(character);
             }
         }
+        if (candidate.find("..") != ::std::string::npos) {
+            auto folded = ModuleManifest::fold_parent_steps(candidate);
+            if (!folded) continue;
+            candidate = ::std::move(*folded);
+        }
         const ScriptText* script = instance.shared->manifest.find(candidate);
         if (script == nullptr) continue;
         const ::std::string name = "@" + *ModuleManifest::normalise(candidate);

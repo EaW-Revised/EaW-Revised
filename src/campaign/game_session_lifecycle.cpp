@@ -2419,6 +2419,7 @@ core::Result<GameTick> GameSession::finish_step(StepContext& tick_context) {
     out.story_triggers = std::move(impl.story_triggers);
     out.story_presentation = std::move(impl.story_presentation);
     impl.story_presentation.clear();
+    out.particle_attaches = std::exchange(impl.particle_attaches, {});
     out.campaign_switch = std::exchange(impl.campaign_switch_fresh, std::nullopt); // WST-95: published with the tick that recorded it
     for (auto& warning : std::exchange(impl.script_warnings, {})) { // a refused LOAD_CAMPAIGN reward, once per reason
         core::Diagnostic line; line.code = std::string(campaign_switch_warning_code); line.severity = core::Severity::warning;

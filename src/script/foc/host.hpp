@@ -247,6 +247,7 @@ struct Host {
         const auto found = players.find(id);
         return found != players.end() && found->second->neutral;
     }
+    std::set<tactical::PlayerId> switch_pending; // AiSetup::switch_players the plot has not switched yet (WGS-136)
     // A seat took the faction over: the AI no longer plays it.
     [[nodiscard]] bool ai_controller_taken(tactical::PlayerId id) const {
         if (snapshot && snapshot->controller_policy()) {
@@ -256,7 +257,7 @@ struct Host {
         return false;
     }
     [[nodiscard]] bool ai_admitted(tactical::PlayerId id) const {
-        if (ai_controller_taken(id)) return false;
+        if (ai_controller_taken(id) || switch_pending.contains(id)) return false;
         const auto start = setup.player_ai_start_ticks.find(id);
         return start == setup.player_ai_start_ticks.end() || start->second == 0
             || (view != nullptr && start->second <= view->tick);

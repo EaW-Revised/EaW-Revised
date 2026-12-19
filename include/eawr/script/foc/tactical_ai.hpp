@@ -642,6 +642,9 @@ struct AiSetup {
     // WST-45/55: a story battle's plot, for Get_Story_Plot and Story_Event; null in every other battle. With it, `wrap_engine`
     // receives the host's engine when the child binds (fresh or restored) and returns the engine the session runs.
     std::shared_ptr<const StoryPlotLink> story_plots;
+    // WGS-136: sides a plot's SWITCH_CONTROL may give an AI player during the battle. Their `players` rows already carry the
+    // named type, so scripts and goals are prepared; the AI stays dormant until ScriptEngine::admit_battle_ai.
+    std::vector<sim::tactical::PlayerId> switch_players;
     std::function<core::Result<std::shared_ptr<authoritative::ScriptEngine>>(authoritative::ScriptedTacticalSession&,
         std::shared_ptr<authoritative::ScriptEngine>)> wrap_engine;
 };

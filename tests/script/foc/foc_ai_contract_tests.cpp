@@ -1623,6 +1623,46 @@ void player_ai_admission_contract() {
 }
 
 
+// WGS-136: a side a story plot may switch to an AI player runs nothing until the switch, then plays.
+void switch_control_admission_contract() {
+    tactical::TacticalSetup setup;
+    setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+    std::shared_ptr<auth::ScriptEngine> engine;
+    foc::AiSetup ai_setup;
+    ai_setup.players = {{1, "SYNTHETIC", false, true, ""}, {2, "SYNTHETIC", false, true, ""}};
+    ai_setup.switch_players = {2};
+    ai_setup.freestore_module = "AdmissionProbe.lua";
+    ai_setup.wrap_engine = [&engine](auth::ScriptedTacticalSession&, std::shared_ptr<auth::ScriptEngine> inner) {
+        engine = inner;
+        return eawr::core::Result<std::shared_ptr<auth::ScriptEngine>>::success(std::move(inner));
+    };
+    const std::map<std::string, std::string> modules{
+        {"AdmissionProbe.lua", "function Base_Definitions() ServiceRate=0; UnitServiceRate=0; pumps=0 end\n"
+            "function main() while true do pumps=pumps+1; coroutine.yield(true) end end"},
+        {"data/scripts/library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"}};
+    auto world = tactical::TacticalSession::create(setup);
+    auto session = foc::create_session(std::move(world).value(), ai_setup, modules);
+    expect(session.has_value() && engine, "WGS-136: the switch fixture creates");
+    if (!session || !engine) return;
+    const eawr::sim::InlineExecutor executor;
+    for (unsigned frame = 1; frame <= 8; ++frame) {
+        if (frame == 4) {
+            expect(!engine->admit_battle_ai(2, "OTHER") && !engine->admit_battle_ai(9, ""),
+                "WGS-136: a switch to a type or side that was not prepared is refused");
+            expect(engine->admit_battle_ai(2, ""), "WGS-136: the prepared switch is taken");
+        }
+        expect(session.value().step(executor).has_value(), "WGS-136: the switch fixture steps");
+        auto saved = session.value().save_scripts();
+        auto inspector = foc::prepare_session(ai_setup, modules);
+        expect(saved && inspector && inspector.value().scripts.load(saved.value().scheduler), "WGS-136: freestore state inspects");
+        if (!saved || !inspector) return;
+        auto count = inspector.value().scripts.read_global(foc::freestore_instance(2), "pumps");
+        const unsigned expected = frame < 4 ? 0 : frame - 3;
+        expect(count && count.value() && std::get<Real>(count.value()->data) == ai::real(expected),
+            "WGS-136: the side's free store runs only from the switch on; frame=" + std::to_string(frame));
+    }
+}
+
 void scoring_startup_contract() {
     using Scoring = eawr::platform::BattleScoring;
     {
@@ -2492,6 +2532,7 @@ int main(int argc, char** argv) {
     }
     mode_world_contract();
     player_ai_admission_contract();
+    switch_control_admission_contract();
     scoring_startup_contract();
     tactical_player_streams();
     player_runtime_ownership();

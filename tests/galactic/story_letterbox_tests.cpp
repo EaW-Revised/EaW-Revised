@@ -406,6 +406,70 @@ end
         expect(digest == reference, "the overflow digest is equal on " + std::to_string(workers) + " workers");
     }
 }
+
+// GOL-21: a story script's Attach_Particle_Effect on a planet reaches the step's output with that planet and the galaxy
+// frame, and the simulation hashes nothing of it. The run without the type refuses the same call, so it publishes none.
+void particle_attach_reaches_the_step(const std::filesystem::path& root) {
+    constexpr std::string_view script = R"LUA(
+function Base_Definitions() end
+function main()
+    coroutine.yield(true)
+    FindPlanet("Probe_Planet").Attach_Particle_Effect("Probe_Marker")
+end
+)LUA";
+    gc::SyntheticGalaxyOptions shape; shape.players = 2; shape.planets = 4;
+    const auto setup = gc::synthetic_galaxy(shape);
+    const auto planet = setup.planets[1].id;
+    const auto run_attach = [&](const bool known_type) {
+        const std::string tag = known_type ? "particle" : "particle-refused";
+        const auto folder = root / tag;
+        std::filesystem::remove_all(folder);
+        write(folder / "loose" / "scripts" / "story" / "Letterbox_Particle.lua", std::string(script));
+        eawr::vfs::MountSpec mount; mount.layer_id = "letterbox-" + tag; mount.data_root = folder / "loose";
+        const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+        st::SubPlotDef single;
+        single.name = "Single.xml"; single.script = "Letterbox_Particle"; single.owner = 1;
+        const std::vector<st::SubPlotDef> subs{single};
+        const auto content = take(cpn::GalacticStoryScripts::load(files, subs));
+
+        st::Config config;
+        config.factions = {{"ALPHA", 1}, {"BETA", 2}};
+        cpn::GalacticStoryPlayers players;
+        players.factions = {"Alpha", "Beta"};
+        players.players = {{1, "Alpha"}, {2, "Beta"}};
+        players.planets = {{"Probe_Planet", planet}};
+        if (known_type) players.types = {{"Probe_Marker", 70}};
+        auth::SessionConfig scheduler_config;
+        scheduler_config.seed = setup.seed; scheduler_config.galactic_clock = true; scheduler_config.tick_duration = {1, 30};
+        const auto link = std::make_shared<cpn::GalacticStoryLink>();
+        auto ai = take(auth::ScriptScheduler::create(scheduler_config, {}));
+        auto story = take(cpn::create_galactic_story_scheduler(*content, scheduler_config, false, players, {}, {}, link));
+        std::vector<std::string> notes;
+        take(cpn::start_galactic_story_scripts(story, *content, notes));
+        expect(notes.empty(), "the particle script starts");
+
+        const eawr::platform::ThreadWorkerAdapter executor(2);
+        auto game = take(cpn::GameSession::create(setup));
+        take(game.install_story(config, {{1, "plot.xml"}}, subs));
+        take(game.install_galactic_scripts(std::move(ai), std::move(story)));
+        game.bind_story_scripts(content);
+        take(game.connect_story_link(link));
+        std::size_t attaches{};
+        for (int i = 0; i < 6; ++i) {
+            const auto tick = take(game.step(executor));
+            for (const auto& attach : tick.particle_attaches) {
+                ++attaches;
+                expect(attach.object == planet && attach.type == "PROBE_MARKER" && tick.galaxy
+                        && attach.galactic_frame == tick.galaxy->clock().galactic_frame,
+                    "the step publishes the planet, the type and its galaxy frame (planet " + std::to_string(attach.object)
+                        + ", frame " + std::to_string(attach.galactic_frame) + ")");
+            }
+        }
+        expect(attaches == (known_type ? 1U : 0U), tag + ": one row for the accepted call, none for the refused one (" + std::to_string(attaches) + ")");
+        return game.state_sha256();
+    };
+    expect(run_attach(true) == run_attach(false), "the published particle is no part of the state hash");
+}
 } // namespace
 
 int case_galactic_story_letterbox_tests(int argc, char** argv) {
@@ -414,6 +478,7 @@ int case_galactic_story_letterbox_tests(int argc, char** argv) {
         const auto root = argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("story-letterbox");
         coalescing_keeps_final_state_and_bounds_a_flood(root);
         presentation_overflow_is_reported_and_dropped(root);
+        particle_attach_reaches_the_step(root);
         Outcome reference;
         bool first = true;
         // The recorded-session run: the same scripts, every request dropped, the faults unchanged.

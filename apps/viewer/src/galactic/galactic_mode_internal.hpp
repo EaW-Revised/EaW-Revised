@@ -305,6 +305,12 @@ struct GalacticMode::State final {
     std::array<std::unique_ptr<CorruptionParticles>, 4> model_particles;
     std::map<sim::galactic::TypeId, galactic_view::DestructionEffectArt> destruction_effect_art;
     std::uint64_t effect_event_cursor{}, destruction_effect_events{};
+    // GOL-21: the script particle feed's cursor, the art of each type it named and this frame's effects.
+    // Attaches wait here until a frame creates them (script_particles_per_service).
+    std::uint64_t script_particle_cursor{};
+    std::map<std::string, galactic_view::DestructionEffectArt, std::less<>> script_particle_art;
+    std::vector<galactic_view::GalacticEffectFact> script_particle_effects;
+    std::deque<galactic_view::GalacticEffectFact> script_particle_backlog;
     std::unique_ptr<CorruptionParticles> corruption_lines;
     std::unique_ptr<galactic_detail::RouteGeometry> corruption_paths;
     std::vector<galactic_detail::RouteGeometry::Quad> corruption_quads, corruption_uploaded_quads;

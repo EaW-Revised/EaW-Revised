@@ -99,6 +99,7 @@ public:
     // could disagree on. The presentation vector is the current publication only.
     std::map<galactic::story::Player, galactic::story::Goals> story_goals;
     std::vector<galactic::story::PresentationEvent> story_presentation;
+    std::vector<GameParticleAttach> particle_attaches; // GOL-21, as story_presentation
     void apply_story_dialog(const galactic::story::Triggered& record);
     galactic::GalacticSession::TechnologyNoticeHandler technology_handler; // caller's, run after the story saw the notice
     std::vector<std::string> story_notes; // published once as diagnostics of the next step
