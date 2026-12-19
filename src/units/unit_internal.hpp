@@ -24,10 +24,11 @@ namespace eawr::units::detail {
     const std::optional<Fixed>& scale_factor, const SpaceFootprint& data, core::LoadNoteBuffer& load_notes);
 
 // #71: the X and Y half extents of a model's collision bounds in the bind pose, before
-// Scale_Factor (research E71-18); +-1 without a collidable mesh. Converts the ALO's binary32
-// bounds here, in the units converter file.
-[[nodiscard]] std::optional<std::pair<Fixed, Fixed>> collision_half_extents(
-    const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames);
+// Scale_Factor (research E71-18). `attached` is the box of the hardpoints' attached models in model space
+// (add_attached_bounds): the original reads the extents from the same model box (#10434). +-1 without a
+// collidable mesh or an attached box. Converts the ALO's binary32 bounds here, in the units converter file.
+[[nodiscard]] std::optional<std::pair<Fixed, Fixed>> collision_half_extents(const assets::Model& model,
+    const std::vector<sim::math::Mat3x4>& frames, const std::optional<CollisionBounds>& attached = std::nullopt);
 [[nodiscard]] std::optional<Fixed> clip_frames_per_second(const assets::Animation& clip);
 // WDP-01: where the wanted bones stand at each shown frame of a clip (model space); converts the clip's binary32 here.
 [[nodiscard]] std::optional<std::vector<std::vector<Vec3>>> clip_pose_points(const assets::Model& model,
@@ -163,6 +164,12 @@ struct Object final {
 // the model has no collidable mesh (#74).
 [[nodiscard]] std::optional<CollisionBounds> collision_bounds(
     const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames, bool model_box = false);
+// #10434 (SSU-13): grows `box` by a hardpoint's attached model. The attached model is one collision-enabled sub-object
+// of the owner's model, whatever its meshes are: the box of all its meshes, placed at `base`, joins the box.
+void add_attached_bounds(const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames,
+    const sim::math::Mat3x4& base, std::optional<CollisionBounds>& box);
+// Grows `box` to hold `added`.
+void include_bounds(std::optional<CollisionBounds>& box, const CollisionBounds& added);
 // #536: the model's collidable meshes with their triangles, each vertex placed by its bone's bind
 // frame and then by `base` (the owner's attachment frame for a hardpoint's model), appended in
 // mesh order; `hardpoint` tags the meshes of a hardpoint's attached model.
@@ -171,11 +178,14 @@ void append_collision_meshes(const assets::Model& model, const std::vector<sim::
 
 // The GameObjectCategoryType and GameObjectPropertiesType dynamic enums (#270).
 void load_enums(const vfs::Vfs& filesystem, UnitTables& tables, Report& report);
+[[nodiscard]] std::optional<std::uint64_t> enum_number(std::string_view text);
 // A case-insensitive enum lookup; nullopt when the name is not in the enum.
 [[nodiscard]] std::optional<std::uint64_t> enum_value(const std::vector<EnumValue>& values, std::string_view name);
 // The OR of named enum bits; each unknown name is reported and adds nothing.
 [[nodiscard]] std::uint64_t enum_bits(const std::vector<EnumValue>& values, const std::vector<std::string>& names,
                                       const std::string& owner, std::string_view field, Report& report);
+// LC-16..20: land-only trigger enum and logical material settings.
+void load_land_surfaces(const vfs::Vfs& filesystem, UnitTables& tables, Report& report);
 // Needs load_enums first: Attack_Priorities names are classified against both enums.
 void load_priority_sets(const vfs::Vfs& filesystem, const std::vector<std::string>& wanted,
                         UnitTables& tables, Report& report);

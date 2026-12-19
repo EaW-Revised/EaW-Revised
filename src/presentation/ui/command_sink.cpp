@@ -36,6 +36,9 @@ bool consumes(const TacticalIntent& pending, const TacticalIntent& request) {
     if (request.verb == TacticalVerb::intentional_quit) return true;
     if (!overlap) return false;
     switch (request.verb) {
+    case TacticalVerb::land_garrison:
+        return pending.target == request.target && pending.units == request.units && pending.index == request.index;
+    case TacticalVerb::land_unload: return true;
     case TacticalVerb::ability: return pending.unit_ability == request.unit_ability;
     case TacticalVerb::repair_hardpoint: return pending.hardpoint == request.hardpoint;
     case TacticalVerb::special_fire:
@@ -94,10 +97,20 @@ tactical::EconomyView pending_economy(tactical::EconomyView view,
                 }
                 continue;
             }
-            const auto found = std::find(view.pool.begin(), view.pool.end(), intent.type);
-            if (found == view.pool.end()) continue;
-            const auto index = static_cast<std::size_t>(found - view.pool.begin());
-            view.pool.erase(found);
+            // An earlier drop can be refused while a later copy is still pending. Keep the
+            // refused token available for retry and reserve exactly the one in the command.
+            std::size_t index{};
+            if (intent.reinforcement_token != 0) {
+                const auto token = std::find(view.pool_tokens.begin(), view.pool_tokens.end(), intent.reinforcement_token);
+                if (token == view.pool_tokens.end()) continue;
+                index = static_cast<std::size_t>(token - view.pool_tokens.begin());
+                if (index >= view.pool.size() || view.pool[index] != intent.type) continue;
+            } else {
+                const auto found = std::find(view.pool.begin(), view.pool.end(), intent.type);
+                if (found == view.pool.end()) continue;
+                index = static_cast<std::size_t>(found - view.pool.begin());
+            }
+            view.pool.erase(view.pool.begin() + static_cast<std::ptrdiff_t>(index));
             if (index < view.pool_tokens.size()) view.pool_tokens.erase(view.pool_tokens.begin() + static_cast<std::ptrdiff_t>(index));
             const auto* option = option_of(sim::invalid_entity_id, intent.type);
             if (option) view.population += option->population;
@@ -155,6 +168,15 @@ std::vector<PendingCommand> CommandScheduler::reservations() const {
     const std::lock_guard lock(mutex_);
     return reservations_;
 }
+std::vector<tactical::TypeId> CommandScheduler::pending_buys(const std::uint64_t completed_tick) const {
+    const std::lock_guard lock(mutex_);
+    std::vector<tactical::TypeId> types;
+    for (const auto& row : reservations_) {
+        if (row.intent.verb == TacticalVerb::buy && (!row.execution_tick || *row.execution_tick >= completed_tick))
+            types.push_back(row.intent.type);
+    }
+    return types;
+}
 bool CommandScheduler::consumed(const TacticalIntent& intent) const {
     const std::lock_guard lock(mutex_);
     return std::any_of(reservations_.begin(), reservations_.end(), [&](const auto& row) { return consumes(row.intent, intent); });
@@ -172,6 +194,15 @@ core::Result<tactical::CommandPayload> command_payload(const TacticalIntent& int
             return Payload::failure(failure(diagnostic_codes::invalid_intent, "gift needs a recipient seat"));
         return Payload::success(tactical::GiftPayload{intent.gift_recipient});
     case TacticalVerb::stop: return Payload::success(tactical::StopPayload{});
+    case TacticalVerb::land_garrison:
+        if (intent.units.empty() || intent.target == sim::invalid_entity_id
+            || std::find(intent.units.begin(), intent.units.end(), intent.target) != intent.units.end())
+            return Payload::failure(failure(diagnostic_codes::invalid_intent, "boarding needs entrants and a separate host"));
+        return Payload::success(tactical::LandGarrisonPayload{intent.target, intent.index});
+    case TacticalVerb::land_unload:
+        if (intent.units.size() != 1 || intent.units.front() == sim::invalid_entity_id || intent.target != sim::invalid_entity_id)
+            return Payload::failure(failure(diagnostic_codes::invalid_intent, "unload all needs one host"));
+        return Payload::success(tactical::LandUnloadPayload{sim::invalid_entity_id, true});
     case TacticalVerb::beacon: return Payload::success(tactical::BeaconPayload{intent.destination});
     case TacticalVerb::move: return Payload::success(tactical::MovePayload{intent.destination, intent.through_hazards, intent.append, intent.final_yaw});
     case TacticalVerb::attack:
@@ -324,6 +355,7 @@ core::Result<void> CommandScheduler::issue(const TacticalIntent& intent) {
         queue_.back().issuing_seat = controller_seat_;
     }
     const bool reserves = economy || quitting || intent.verb == TacticalVerb::ability
+        || intent.verb == TacticalVerb::land_garrison || intent.verb == TacticalVerb::land_unload
         || intent.verb == TacticalVerb::repair_hardpoint || intent.verb == TacticalVerb::special_fire
         || intent.verb == TacticalVerb::tactical_superweapon;
     if (reservations_enabled_ && reserves) {

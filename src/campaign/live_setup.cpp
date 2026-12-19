@@ -22,6 +22,7 @@
 #include <set>
 #include <span>
 #include <sstream>
+#include <unordered_map>
 
 namespace eawr::campaign {
 namespace {
@@ -121,6 +122,12 @@ struct Prepared {
     InitialCampaignRelations relations;
     CampaignPlacementContext context;
     units::GalacticEconomicTable economics;
+    // key(name) -> row of `economics` (the first row of that name, as a front-to-back scan finds it); filled with economics.
+    std::unordered_map<std::string, std::size_t> economics_by_name;
+    const units::GalacticEconomicType* economic_for(const std::string_view name) const {
+        const auto at = economics_by_name.find(key(name));
+        return at == economics_by_name.end() ? nullptr : &economics.types[at->second];
+    }
     std::map<std::string, gc::TypeId> identities;
     Fixed production_speed, ai_time;
     std::array<Fixed, 5> base_time;
@@ -914,6 +921,9 @@ core::Result<void> prepare_live_resources(Prepared& p, const vfs::Vfs& filesyste
     if (!context) return core::Result<void>::failure(context.error());
     p.context = std::move(context).value();
     p.economics = units::galactic_economic_table(catalog);
+    p.economics_by_name.clear();
+    p.economics_by_name.reserve(p.economics.types.size());
+    for (std::size_t row = 0; row < p.economics.types.size(); ++row) p.economics_by_name.try_emplace(key(p.economics.types[row].name), row);
     p.constants = std::move(constants).value();
     auto market = data::load_document(filesystem, "data/xml/blackmarketitems.xml");
     if (!market) return core::Result<void>::failure(market.error());
@@ -1179,9 +1189,7 @@ void install_live_ability_services(CampaignSetupServices& services,
             }
             const auto* original_metadata = input.original_type(binding.id);
             const auto* original_type = owned->starting.types.find(binding.original_type);
-            const auto economic = std::find_if(owned->economics.types.begin(), owned->economics.types.end(),
-                [&](const auto& row) { return original_type && key(row.name) == key(original_type->name); });
-            const auto* spy_metadata = economic == owned->economics.types.end() ? nullptr : &*economic;
+            const auto* spy_metadata = original_type ? owned->economic_for(original_type->name) : nullptr;
             const data::galactic::SystemSpyDefinition* spy = nullptr;
             if (spy_metadata) for (const auto& candidate : spy_metadata->system_spies)
                 if (key(candidate.activation_style) == "GROUND_ACTIVATED") {
@@ -1559,6 +1567,9 @@ void install_live_income_service(CampaignSetupServices& services,
         for (const auto& binding : input.type_bindings()) {
             if (const auto* original = input.original_type(binding.id)) targets.types.push_back(*original);
         }
+        targets.rebuild_name_index(); // the explicit Applicable_Unit_Types names below resolve through the index
+        // One lookup of the bindings and one category selection per reduction ability, shared by every player's call below.
+        EconomicTargetContext economic_targets(targets, bindings);
         std::map<gc::TypeId, const units::GalacticEconomicType*> profiles;
         for (const auto& type : owned->economics.types) {
             const auto id = owned->identity(type.name);
@@ -1572,12 +1583,12 @@ void install_live_income_service(CampaignSetupServices& services,
             for (const auto& ability : type.reductions) for (const auto& name : ability.included_types)
                 if (!targets.find(name)) owned->note("campaign_unresolved_economic_target", type.name
                     + ": Applicable_Unit_Types names " + owned->unresolved(name) + "; it is left out (CGS-21)");
-            auto economic = prepare_economic_type(type, id, {}, targets, bindings);
+            auto economic = prepare_economic_type(type, id, {}, economic_targets);
             if (!economic) return core::Result<gc::IncomeSetup>::failure(economic.error());
             if (!planet_source) {
                 economic.value().reductions.clear();
                 for (const auto& player : input.player_bindings()) {
-                    auto selected = prepare_economic_type(type, id, player.faction, targets, bindings, player.player.player_id);
+                    auto selected = prepare_economic_type(type, id, player.faction, economic_targets, player.player.player_id);
                     if (!selected) return core::Result<gc::IncomeSetup>::failure(selected.error());
                     auto& rows = economic.value().reductions;
                     rows.insert(rows.end(), selected.value().reductions.begin(), selected.value().reductions.end());
@@ -1595,9 +1606,8 @@ void install_live_income_service(CampaignSetupServices& services,
         for (const auto& planet : setup.planets) {
             const auto* source = planet_source(*owned, input, planet.id);
             if (!source) return refuse<gc::IncomeSetup>("missing income planet source");
-            const auto economic = std::find_if(owned->economics.types.begin(), owned->economics.types.end(),
-                [&](const auto& row) { return key(row.name) == key(source->name); });
-            if (economic == owned->economics.types.end()) return refuse<gc::IncomeSetup>("missing economic planet metadata");
+            const auto* economic = owned->economic_for(source->name);
+            if (!economic) return refuse<gc::IncomeSetup>("missing economic planet metadata");
             auto prepared_planet = prepare_economic_planet(*economic, planet.id, false, false);
             if (!prepared_planet) return core::Result<gc::IncomeSetup>::failure(prepared_planet.error());
             result.planets.push_back(prepared_planet.value());

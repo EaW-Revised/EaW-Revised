@@ -3464,8 +3464,8 @@ void world_script_find_all_index_matches_full_view() {
     }
 }
 
-// #9050: a Lua binding error raised in a galactic object script names the script and the line of the failing call (the owner's
-// log said only "Find_All_Objects_Of_Type: invalid filter 1"). Log text only: the failure itself and its rollback are unchanged.
+// #9050: a Lua binding error names the script and line. RS-01: an invalid object query warns and returns nil;
+// a subsequent Lua operation on that nil faults the thread rather than crashing the host or retiring the instance.
 void world_script_error_names_script_and_line() {
     namespace auth = eawr::script::authoritative;
     namespace campaign = eawr::campaign;
@@ -3481,27 +3481,42 @@ void world_script_error_names_script_and_line() {
     rules.ai_players.insert(1);
     campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), executor);
     auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
-    auth::SessionConfig config; config.galactic_clock = true;
+    auth::SessionConfig config; config.galactic_clock = true; config.retire_on_lua_error = false;
     auth::ModuleManifest modules;
     require(modules.add("Orbital_Standin.lua", R"LUA(
 function main()
-    local stand_in = nil
-    Find_All_Objects_Of_Type(stand_in)
+    Find_Object_Type(nil)
+end
+Create_Thread('main')
+)LUA"));
+    require(modules.add("Missing_Dummy.lua", R"LUA(
+function main()
+    local stand_in = Find_All_Objects_Of_Type(nil)
+    if stand_in ~= nil then error('invalid filter must answer nil') end
+    for _, unit in pairs(stand_in) do end
 end
 Create_Thread('main')
 )LUA"));
     auto scripts = take(auth::ScriptScheduler::create(config, std::move(modules)));
     require(campaign::register_galactic_object_bindings(scripts, {}));
-    require(scripts.set_immediate_effect_host(host, 1));
+    require(scripts.set_immediate_effect_host(host, 2));
     require(scripts.create_instance(7, "Orbital_Standin.lua"));
     auth::ServiceOptions options; options.time_tick = 1;
     const auto report = take(scripts.service(executor, options));
-    expect(report.diagnostics.size() == 1, "#9050 the failing binding is one diagnostic");
-    const auto& text = report.diagnostics.front().message;
-    expect(text.find("thread 0:") != std::string::npos && text.find("Find_All_Objects_Of_Type") != std::string::npos
-        && text.find("invalid filter 1") != std::string::npos, ("#9050 the binding error text is unchanged: " + text).c_str());
-    // The module name is the sandbox's canonical (upper case) spelling of the manifest path.
-    expect(text.ends_with("(at ORBITAL_STANDIN.LUA:4)"), ("#9050 the line names the script and the failing call: " + text).c_str());
+    expect(report.diagnostics.size() == 1 && report.diagnostics.front().message.find("ORBITAL_STANDIN.LUA:3") != std::string::npos,
+        "a hard binding error identifies the script and call line");
+    require(scripts.create_instance(8, "Missing_Dummy.lua"));
+    options.time_tick = 2;
+    const auto missing = take(scripts.service(executor, options));
+    const auto warning = std::count_if(missing.diagnostics.begin(), missing.diagnostics.end(), [](const auto& diagnostic) {
+        return diagnostic.code == auth::codes::script_warning
+            && diagnostic.message.find("FindAllObjectsOfType -- unknown filter parameter 1.") != std::string::npos;
+    });
+    const auto failure = std::count_if(missing.diagnostics.begin(), missing.diagnostics.end(), [](const auto& diagnostic) {
+        return diagnostic.code != auth::codes::script_warning && diagnostic.message.find("MISSING_DUMMY.LUA:5") != std::string::npos;
+    });
+    expect(warning == 1 && failure == 1 && scripts.retired_instances().empty(),
+        "an invalid filter warns and answers nil; the subsequent pairs call ends the thread without retiring the instance");
 }
 
 // #6704: a scripted Despawn runs the same removal commit as a battle casualty, at any barrier. Whatever it removes must leave

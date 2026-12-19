@@ -92,6 +92,7 @@ void test_script_creation_population();
 void test_obey_rules_faction_cap();
 void test_reinforce_unit_polls();
 void test_reinforce_unit_poll_rounds();
+void test_reinforce_unit_arrival();
 void test_departure_flight();
 void test_reinforce_unit_poll_refusals();
 void test_arrival_placement();

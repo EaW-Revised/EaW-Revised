@@ -1500,7 +1500,13 @@ increasing order; the existing replay container versions 2/3/4/5 are unchanged.
 
 Campaign setup tag 10 uses payload version 7 without a reserve order and version 8
 with an explicit reserve order. Versions 9 and 10 are those two layouts followed by one
-int64 Q24 retreat heading in degrees (WR-90; absent = versions 7/8). A uint32 location flag word immediately follows the payload
+int64 Q24 retreat heading in degrees (WR-90; absent = versions 7/8). In general the payload version is 7
+plus a sum of optional-section bits, each section appended in bit order after the fixed body:
+1 the reserve order, 2 the retreat heading, 4 the difficulty scales (WGT-128), 8 the named-ability
+locks (WST-41), 16 the retreat block list (WST-43: a uint32 count and that many ascending
+uint32 players), 32 one uint32 nonzero player, the conflict defender a neutral healer serves
+(WSH-01, BHR-10). Versions 7 through 70 are read; a setup without a section writes the same
+bytes as before that section existed. A uint32 location flag word immediately follows the payload
 version: bit 1 the location is corrupted, bit 2 the conflict planet was destroyed before the battle (WSW-07); other bits are
 rejected. These copied flags survive child replays and checkpoints independently of the retained parent. Each account stores its Q24 AI build-time multiplier
 immediately after its credit multiplier. Replay and checkpoint loading retain this

@@ -85,9 +85,11 @@ orders, as next-tick commands.
   counts as that mode, and what panel retail shows for an allied community object.
 - S-2 (SEL-5, SEL-6). A left drag is measured by the larger side of its rectangle. Larger than
   `MinimumDragSelectDistance` (100 cursor pixels) it box-selects on release; otherwise the release
-  is a click at the release point. The box is drawn once it passes that distance, or at once while
-  nothing is selected. Outline RGBA (200, 50, 50, 255), fill RGBA (200, 50, 50, 50), at least
-  3 pixels.
+  is a click at the release point. The box is drawn once it passes that distance, or on first motion
+  while nothing is selected. The viewer draws the outline and translucent fill in viewport pixels
+  using the resolved local faction or neutral UI colour, with a minimum side of 3 pixels. Land uses
+  the same palette rule as space. A land drag ends on Escape, focus loss or entering the HUD.
+  A camera gesture, placement or targeting mode does not preview a land selection.
 - S-3 (SEL-4; walk WSU-19, WSU-21, WSU-22). A box adds the local player's selectable squadron
   icons whose entire quads are inside it first. Its model pass then selects own selectable
   non-decoration models with locomotion behaviour, by their projected model origins in the

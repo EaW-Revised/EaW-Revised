@@ -83,7 +83,9 @@ struct Installed {
     }
 };
 
-struct Choice { std::string planet, from_faction, to_faction; gc::PlanetId id{}; gc::PlayerId from{}, to{}; std::string disabled, enabled; };
+struct Choice { std::string planet, from_faction, to_faction; gc::PlanetId id{}; gc::PlayerId from{}, to{}; std::string disabled, enabled;
+    std::string destroy_type{}, sabotage_type{}, sabotage_planet{}; gc::TypeId destroy_id{}, sabotage_id{}; gc::PlanetId sabotage_at{};
+}; // destroy: a named hero the plot spawns, then kills
 
 // WST-40 CHANGE_OWNER targets: two ship types a faction holds in fleets away from the two planets (`one` at least twice, so
 // the default count takes a single one), and a second planet with forces to take whole.
@@ -194,7 +196,24 @@ std::string plot_text(const Choice& pick, const Transfer& transfer) {
             + (*prerequisite ? "\t\t<Prereq>" + std::string(prerequisite) + "</Prereq>\n" : std::string("\t\t<Event_Param1>1</Event_Param1>\n"))
             + "\t\t<Reward_Type>" + reward + "</Reward_Type>\n\t\t<Reward_Param1>" + type + "</Reward_Param1>\n\t</Event>\n";
     };
-    return "<?xml version=\"1.0\" ?>\n<Story>\n" + buildable("Disable_A", "DISABLE_BUILDABLE", pick.disabled, "")
+    // WST-40/42: a named hero killed, a ground structure sabotaged and a hero type refused as one; the events listening
+    // for what the original sends then (WST-34/35/113). STORY_DESTROY is for battle losses only. A listener needs a reward:
+    // the engine records nothing for an event with neither reward nor dialog.
+    const auto one = [](std::string name, const char* kind, const std::string& param1, const char* reward, const std::string& reward1,
+        const std::string& reward2) {
+        return "\t<Event Name=\"" + name + "\">\n\t\t<Event_Type>" + kind + "</Event_Type>\n\t\t<Event_Param1>" + param1
+            + "</Event_Param1>\n" + (*reward ? "\t\t<Reward_Type>" + std::string(reward) + "</Reward_Type>\n\t\t<Reward_Param1>" + reward1
+            + "</Reward_Param1>\n\t\t<Reward_Param2>" + reward2 + "</Reward_Param2>\n" : std::string{}) + "\t</Event>\n";
+    };
+    const auto removal = one("Spawn_Hero", "STORY_ELAPSED", "1", "SPAWN_HERO", pick.destroy_type, pick.sabotage_planet)
+        + one("Destroy_One", "STORY_ELAPSED", "2", "DESTROY_OBJECT", pick.destroy_type, "")
+        + one("Sabotage_One", "STORY_ELAPSED", "1", "SABOTAGE_STRUCTURE", pick.sabotage_planet, pick.sabotage_type)
+        + one("Sabotage_Unit", "STORY_ELAPSED", "1", "SABOTAGE_STRUCTURE", pick.sabotage_planet, pick.destroy_type)
+        + one("Heard_Tactical", "STORY_TACTICAL_DESTROY", pick.destroy_type, "REVEAL_ALL_PLANETS", "", "")
+        + one("Heard_Defeat", "STORY_DEFEAT_HERO", pick.destroy_type, "REVEAL_ALL_PLANETS", "", "")
+        + one("Heard_Destroy", "STORY_DESTROY", pick.destroy_type, "REVEAL_ALL_PLANETS", "", "")
+        + one("Heard_Sabotage", "STORY_GALACTIC_SABOTAGE", pick.sabotage_type, "REVEAL_ALL_PLANETS", "", "");
+    return "<?xml version=\"1.0\" ?>\n<Story>\n" + removal + buildable("Disable_A", "DISABLE_BUILDABLE", pick.disabled, "")
         + buildable("Disable_B", "DISABLE_BUILDABLE", pick.enabled, "")
         + buildable("Enable_B", "ENABLE_BUILDABLE", pick.enabled, "Disable_B") + event("Flip_Chosen_Planet", pick.planet, pick.to_faction)
         + event("Flip_Missing_Planet", "Not_A_Planet_In_This_Galaxy", pick.to_faction)
@@ -202,6 +221,42 @@ std::string plot_text(const Choice& pick, const Transfer& transfer) {
         // WST-42, #10206: the same plot reveals the whole galaxy.
         + "\t<Event Name=\"Reveal_Galaxy\">\n\t\t<Event_Type>STORY_ELAPSED</Event_Type>\n\t\t<Event_Param1>1</Event_Param1>\n"
           "\t\t<Reward_Type>REVEAL_ALL_PLANETS</Reward_Type>\n\t</Event>\n" + change_owner_events(transfer) + "</Story>\n";
+}
+
+std::size_t live_count(const gc::GalacticSnapshot& snapshot, gc::TypeId type, gc::PlanetId planet = {}) {
+    std::size_t count = 0;
+    for (const auto& actor : snapshot.actor_records())
+        if (!actor.dead && !actor.delete_pending && actor.original_type == type && (!planet || actor.planet == planet)) ++count;
+    return count;
+}
+
+// A ground special structure away from the planets whose owner the plot changes, and a named hero: the campaign places
+// none, so the plot spawns one of these stock hero ships and then kills it.
+void choose_removals(Choice& pick, const cp::CampaignSetupPlan& plan, const gc::GalacticSnapshot& snapshot, const Transfer& transfer) {
+    std::map<gc::PlanetId, std::string> names;
+    for (const auto& location : plan.locations()) if (location.planet) names.emplace(location.planet->id, location.original_type);
+    for (const auto* name : {"Home_One", "Accuser_Star_Destroyer", "Sundered_Heart"}) {
+        for (const auto& binding : plan.type_bindings()) {
+            const auto* type = plan.original_type(binding.id);
+            if (!pick.destroy_id && binding.original_type == name && type && type->named_hero.value_or(false)) {
+                pick.destroy_type = binding.original_type; pick.destroy_id = binding.id;
+            }
+        }
+    }
+    if (!pick.destroy_id) throw std::runtime_error("the campaign binds none of the named hero ships");
+    if (const auto* production = snapshot.production() ? &*snapshot.production() : nullptr)
+        for (const auto& row : production->planets) {
+            if (row.planet == pick.id || row.planet == transfer.planet_id || !names.contains(row.planet)) continue;
+            for (const auto& object : row.objects) {
+                if (object.kind != gc::ProductionKind::structure || object.domain != gc::ProductionDomain::ground) continue;
+                const auto* type = plan.original_type(object.type);
+                if (!type) continue;
+                pick.sabotage_type = type->name; pick.sabotage_id = object.type;
+                pick.sabotage_at = row.planet; pick.sabotage_planet = names.at(row.planet);
+                return;
+            }
+        }
+    throw std::runtime_error("the campaign places no ground structure to sabotage");
 }
 
 // One line per planet owner, fleet and actor: the first difference between two sessions names what diverged.
@@ -277,7 +332,11 @@ bool all_revealed(const gc::GalacticSnapshot& snapshot) {
     return true;
 }
 
-struct Run { std::string state; std::string chosen, missing, empty, reveal, change_one, change_all, change_planet; gc::PlayerId owner_after{}, bystander_after{}; };
+struct Run {
+    std::string state; std::string chosen, missing, empty, reveal, change_one, change_all, change_planet;
+    gc::PlayerId owner_after{}, bystander_after{};
+    std::string spawned{}, destroyed{}, sabotaged{}, sabotaged_unit{}; std::set<std::string> heard{};
+};
 
 } // namespace
 
@@ -293,9 +352,13 @@ int run_case(bool forces) {
         if (plain_plan.type_bindings().size() < 2) throw std::runtime_error("the campaign binds no two types");
         pick.disabled = plain_plan.type_bindings()[0].original_type;
         pick.enabled = plain_plan.type_bindings()[1].original_type;
+        const auto start = plain_root.game()->galaxy().snapshot();
         std::cout << "planet faction stock (" << (forces ? "with" : "without") << " forces): " << pick.planet << ' ' << pick.from_faction << " -> " << pick.to_faction << '\n';
         const auto transfer = choose_transfer(plain_plan, *plain_root.game()->galaxy().snapshot(), pick);
         std::cout << "change owner stock: one " << transfer.one << ", all " << transfer.all << ", planet " << transfer.planet << '\n';
+        choose_removals(pick, plain_plan, *start, transfer);
+        std::cout << "removals: kill " << pick.destroy_type << ", sabotage " << pick.sabotage_type << " at " << pick.sabotage_planet << '\n';
+        const auto sabotage_before = live_count(*start, pick.sabotage_id, pick.sabotage_at);
         gc::PlanetId bystander{};
         for (const auto& row : plain_root.game()->galaxy().snapshot()->planets())
             if (row.id != pick.id && row.id != transfer.planet_id) { bystander = row.id; break; }
@@ -340,7 +403,7 @@ int run_case(bool forces) {
             }
             eawr::platform::ThreadWorkerAdapter executor(workers);
             Run run;
-            for (int i = 0; i < 40; ++i) {
+            for (int i = 0; i < 100; ++i) {
                 auto tick = must(game->step(executor));
                 for (const auto& row : tick.story_triggers) {
                     if (row.event == "FLIP_CHOSEN_PLANET") run.chosen = row.outcome;
@@ -350,6 +413,11 @@ int run_case(bool forces) {
                     if (row.event == "CHANGE_ONE") run.change_one = row.outcome;
                     if (row.event == "CHANGE_ALL") run.change_all = row.outcome;
                     if (row.event == "CHANGE_PLANET") run.change_planet = row.outcome;
+                    if (row.event == "SPAWN_HERO") run.spawned = row.outcome;
+                    if (row.event == "DESTROY_ONE") run.destroyed = row.outcome;
+                    if (row.event == "SABOTAGE_ONE") run.sabotaged = row.outcome;
+                    if (row.event == "SABOTAGE_UNIT") run.sabotaged_unit = row.outcome;
+                    if (row.event.rfind("HEARD_", 0) == 0) run.heard.insert(row.event);
                 }
             }
             run.owner_after = owner_of(pick.id);
@@ -401,6 +469,25 @@ int run_case(bool forces) {
                 expect(listed == std::vector<gc::TypeId>{expected},
                     "WST-40: the plot owner's disabled list holds the disabled type and not the re-enabled one");
             }
+            expect(run.spawned == "applied" && live_count(*snapshot, pick.destroy_id) == 0,
+                "WST-40: DESTROY_OBJECT kills the spawned " + pick.destroy_type + " (spawn " + run.spawned + ", "
+                    + std::to_string(live_count(*snapshot, pick.destroy_id)) + " left)");
+            expect(live_count(*snapshot, pick.sabotage_id, pick.sabotage_at) + 1 == sabotage_before,
+                "WST-42: SABOTAGE_STRUCTURE removes exactly one such object on the planet (" + pick.sabotage_type + " at " + pick.sabotage_planet
+                    + ": " + std::to_string(sabotage_before) + " -> " + std::to_string(live_count(*snapshot, pick.sabotage_id, pick.sabotage_at)) + ")");
+            expect(run.destroyed == "applied" && run.sabotaged == "applied", "the removal rewards apply (" + run.destroyed + ", " + run.sabotaged + ")");
+            expect(run.sabotaged_unit.rfind("refused:", 0) == 0, "WST-42: SABOTAGE_STRUCTURE refuses what is no structure (" + run.sabotaged_unit + ")");
+            const auto& returns = game->return_state().heroes;
+            expect(std::any_of(returns.begin(), returns.end(), [&](const auto& row) { return row.type == pick.destroy_id; }),
+                "WGM-78: the hero DESTROY_OBJECT killed is scheduled to respawn");
+            expect(run.heard.contains("HEARD_TACTICAL"), "WST-34: the kill sends STORY_TACTICAL_DESTROY");
+            expect(run.heard.contains("HEARD_DEFEAT"), "WST-35: the kill sends STORY_DEFEAT_HERO");
+            expect(!run.heard.contains("HEARD_DESTROY"), "WST-34: STORY_DESTROY is for battle losses only");
+            expect(run.heard.contains("HEARD_SABOTAGE"), "WST-113: the sabotage sends STORY_GALACTIC_SABOTAGE");
+            unsigned sabotages{};
+            if (const auto* host = game->galaxy().ability_state())
+                for (const auto& row : host->sabotage_history) if (row.planet == pick.sabotage_at) sabotages = row.count;
+            expect(sabotages == 1, "WGCH-30: the planet's sabotage history counts it (" + std::to_string(sabotages) + ")");
             expect(run.reveal == "applied" && all_revealed(*snapshot), "WST-42: REVEAL_ALL_PLANETS discovers every planet (" + run.reveal + ")");
             expect(std::any_of(snapshot->events().begin(), snapshot->events().end(), [&](const auto& event) {
                 return event.kind == gc::GalacticEventKind::planet_owner_changed && event.subject == pick.id; })

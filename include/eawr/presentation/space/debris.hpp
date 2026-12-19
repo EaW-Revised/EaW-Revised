@@ -15,12 +15,30 @@
 
 // Breakoff props (#391, docs/behaviour/battle-presentation.md BP-30 to BP-36): the piece of a
 // ship that a destroyed hardpoint throws off when its XML names a Death_Breakoff_Prop. The prop
-// is a SpaceProp with SpaceBehavior DEBRIS. It appears at the hardpoint's attachment point with
+// has DEBRIS in its battle domain. It appears at the hardpoint's attachment point with
 // its ship's facing, then every logical frame it moves by Debris_Movement_Vector in world axes
 // and its facing triple grows by Debris_Facing_Rotate_Vector degrees. After a lifetime of whole
 // seconds drawn in [Debris_Min_Lifetime_Seconds, Debris_Max_Lifetime_Seconds] it dies. The
 // viewer draws it; the simulation never sees it. Pure functions, no engine types.
 namespace eawr::presentation::space {
+
+[[nodiscard]] bool has_debris_behaviour(std::string_view behaviours);
+
+// The XML object category alone does not select the domain. Read the
+// behaviour and model from the same effective object in that battle.
+template<class Tag>
+[[nodiscard]] const char* debris_prop_error(bool land, const Tag& tag) {
+    if (!has_debris_behaviour(tag(land ? "LandBehavior" : "SpaceBehavior")))
+        return land ? "prop type has no DEBRIS LandBehavior" : "prop type has no DEBRIS SpaceBehavior";
+    if (tag(land ? "Land_Model_Name" : "Space_Model_Name").empty())
+        return land ? "prop type has no Land_Model_Name" : "prop type has no Space_Model_Name";
+    return nullptr;
+}
+
+// Land's combat aim list excludes non-targetable equipment. Use the actual mounted
+// model's bind socket, including for passive parts, in the unit frame of debris_spawn.
+[[nodiscard]] std::optional<std::array<double, 3>> land_debris_mount(
+    bool destroyable, std::string_view model, const std::optional<sim::math::Vec3>& bind, sim::math::Fixed scale);
 
 // A DEBRIS type's motion. The facing triple is FoC's (x roll, y pitch, z yaw) in degrees, as
 // the R-ROT-01 transform takes it.
@@ -96,7 +114,7 @@ struct SelfDestructHardpoint {
 // `snapshot`. `reveal` (--eawr-live-reveal) draws the ship regardless of visibility.
 [[nodiscard]] std::optional<live::LiveUnitPose> debris_ship_at(const sim::tactical::TacticalSnapshot* snapshot,
                                                          sim::EntityId unit, sim::tactical::PlayerId viewer,
-                                                         bool reveal = false);
+                                                         bool reveal = false, std::optional<std::uint32_t> land_slot = {});
 
 // The presented tick the props' effect clock starts at, on the first frame (#401 review 2):
 // that frame's presented tick, or earlier at the birth (tick - 1) of the oldest tick the frame
@@ -142,6 +160,21 @@ public:
     // serial, or none when the prop is busy.
     [[nodiscard]] std::optional<std::uint64_t> launch(const DebrisFlight& flight, std::vector<Ended>& ended);
     [[nodiscard]] const std::map<std::uint64_t, DebrisFlight>& flights() const noexcept { return flights_; }
+    // A land hull slot can be reassigned before this frame's events are consumed.
+    // Keep an old set of prop models until its pending losses and flights are gone.
+    template<class Records>
+    [[nodiscard]] bool reusable(sim::EntityId previous, std::span<const std::size_t> props, const Records& reached) const {
+        if (props.empty()) return true;
+        for (const auto& record : reached) for (const auto& event : record.events) {
+            if (event.unit == previous && (event.kind == sim::tactical::EventKind::unit_destroyed
+                || event.kind == sim::tactical::EventKind::hardpoint_destroyed)) return false;
+        }
+        for (const auto& flight : flights_) for (const auto prop : props)
+            if (flight.second.prop == prop) return false;
+        return true;
+    }
+    // A land piece lost to fog leaves without an expiry explosion.
+    void discard(std::uint64_t serial) { flights_.erase(serial); }
     void clear() noexcept { flights_.clear(); }
 
 private:

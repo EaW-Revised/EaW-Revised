@@ -743,11 +743,12 @@ void GalacticMode::State::rebuild_ground_badges() {
             return sim::galactic::GroundDisplayType{galactic_view::stack_health_rank(look.max_health),
                 look.named_hero, look.generic_hero, !look.icon.empty(), look.hero_rank};
         });
+    const auto roster_index = galactic_view::ground_roster_index(*displayed_snapshot, galaxy->local.player);
     for (const auto& planet : galaxy->planets) {
         const bool surface_held = !dragged_ground_units.empty()
             || (ground_hud.pressed_object && map_input.box_end);
         const auto icon = galactic_view::ground_drop_stack(*displayed_snapshot, galaxy->local.player,
-            planet.id, stacks.size(), dragged_fleet, dragged_stack, surface_held, dragged_members);
+            planet.id, stacks.size(), dragged_fleet, dragged_stack, surface_held, dragged_members, &roster_index);
         if (!icon || stacks.empty()) continue;
         // GFDH-04 (#8553): while a ground stack is held, an allied empty surface is a receiver only where the stack's path reaches.
         const galactic_view::EmptyReceiverInput receiver{surface_held && dragged_fleet == 0 && icon->count == 0 && icon->texture == 0,

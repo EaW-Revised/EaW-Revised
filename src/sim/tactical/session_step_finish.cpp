@@ -87,6 +87,28 @@ void session_detail::Tick::sync_radar_creations(const UnitStage& staged, const E
     }
 }
 
+bool session_detail::domination_control(const VictoryRules& rules, const std::span<const SnapshotPlayer> players,
+    const std::span<const StarbaseEntry> points, const PlayerId player, const EntityId switching) {
+    if (points.empty() || !std::binary_search(rules.contenders.begin(), rules.contenders.end(), player)) return false;
+    const auto recipient = std::lower_bound(players.begin(), players.end(), player,
+        [](const SnapshotPlayer& row, PlayerId id) { return row.player_id < id; });
+    if (recipient == players.end() || recipient->player_id != player || recipient->neutral) return false;
+    // LC-71: ignore the switching instance's old owner only during the handoff.
+    return std::all_of(points.begin(), points.end(), [&](const StarbaseEntry& point) {
+        return point.unit == switching || players_allied(players, player, point.owner);
+    });
+}
+
+void session_detail::domination_transfer(std::optional<LandDominationHold>& hold, const VictoryRules& rules,
+    const std::span<const SnapshotPlayer> players, const std::span<const StarbaseEntry> points,
+    const StarbaseEntry transfer, const std::optional<std::int64_t> services) {
+    // Empty installed_players means the legacy contender list. Installation for this recipient matters only at expiry.
+    if (!services || (rules.installed_players.empty() && rules.contenders.empty())) return;
+    if (domination_control(rules, players, points, transfer.owner, transfer.unit))
+        hold = LandDominationHold{transfer.owner, *services};
+    else hold.reset();
+}
+
 void session_detail::Tick::track_victory_change(const UnitState* before, const UnitState* after, const bool evaluate) {
     if (!before && after) born_entity_ids_.push_back(after->entity_id);
     const auto& roster = radar_roster_ ? *radar_roster_ : impl_->radar_roster;
@@ -123,8 +145,8 @@ void session_detail::Tick::track_victory_change(const UnitState* before, const U
     }
     const auto& rules = impl_->victory;
     if (rules.condition == VictoryCondition::none) return;
-    // LC-71 domination awaits the land capture-point service.
-    if (rules.condition == VictoryCondition::control_point_domination) return;
+    const bool domination = rules.condition == VictoryCondition::control_point_domination;
+    if (domination && !impl_->land) return;
     // WGT-29/WGM-51: campaign installs these alongside all-enemy-units, without a lobby choice.
     if (!pending_outcome_ && evaluate && before && !after && impl_->setup.campaign) {
         const auto leader = [&](auto&& self, const CarriedObject& object) -> bool {
@@ -187,7 +209,18 @@ void session_detail::Tick::track_victory_change(const UnitState* before, const U
             pending_starbases_.insert(position, StarbaseEntry{after->entity_id, after->owner});
         }
     }
-    if (pending_outcome_ || !evaluate || !before || (!all_units && !lost_base)) return;
+    if (pending_outcome_) return;
+    if (domination) {
+        // LC-71: only an actual handoff arms or cancels. Births and removals just update the expiry roster.
+        if (!lost_base || !before || !relevant(after) || before->entity_id != after->entity_id
+            || before->owner == after->owner) return;
+        auto relations = impl_->snapshot_players;
+        apply_story_teams(relations);
+        domination_transfer(pending_domination_, rules, relations, pending_starbases_,
+            {after->entity_id, after->owner}, impl_->land->content.domination_services);
+        return;
+    }
+    if (!evaluate || !before || (!all_units && !lost_base)) return;
     // TSW-09, WGS-18: while a super weapon sequence or the story holds the victory tests, record this one for the release.
     if (hold_victory_test(TswDeferredVictory{TswDeferredKind::unit, before->owner, before->entity_id})) return;
     victory_unit_test(before->owner, before->entity_id);
@@ -352,6 +385,12 @@ void session_detail::Tick::victory_unit_test(const PlayerId owner, const EntityI
         }
         winner = all_units_destroyed_winner(rules, players, owner,
             std::span<const OwnerUnitCount>{counts.data(), impl_->setup.players.size()});
+    } else if (rules.condition == VictoryCondition::control_point_domination) {
+        if (!impl_->land || (!rules.installed_players.empty()
+            && !std::binary_search(rules.installed_players.begin(), rules.installed_players.end(), owner))) return;
+        auto relations = impl_->snapshot_players;
+        apply_story_teams(relations);
+        if (domination_control(rules, relations, pending_starbases_, owner)) winner = owner;
     } else if (rules.condition == VictoryCondition::enemy_hq_destroyed
         || rules.condition == VictoryCondition::enemy_base_components_destroyed) {
         const auto lost = std::find_if(impl_->setup.players.begin(), impl_->setup.players.end(),

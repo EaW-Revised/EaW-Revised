@@ -443,13 +443,14 @@ std::string speech_sample_path(const std::string_view language_directory, const 
     return path;
 }
 
-std::optional<Space3D> space_3d(const std::span<const Field> fields, std::vector<std::string>& problems) {
+static std::optional<Space3D> tactical_3d(const std::span<const Field> fields, std::vector<std::string>& problems,
+                                          const bool land) {
     Space3D result;
     bool valid = true;
     for (const auto& [tag, destination] : std::array{
-        std::pair{"Audio_Space_3D_Saturation_Distance_Mod", &result.saturation_factor},
-        std::pair{"Audio_Space_3D_Rolloff_Distance_Mod", &result.rolloff_factor},
-        std::pair{"Audio_Space_3D_Listener_Z_Pullback_Dist", &result.listener_z}}) {
+        std::pair{land ? "Audio_Land_3D_Saturation_Distance_Mod" : "Audio_Space_3D_Saturation_Distance_Mod", &result.saturation_factor},
+        std::pair{land ? "Audio_Land_3D_Rolloff_Distance_Mod" : "Audio_Space_3D_Rolloff_Distance_Mod", &result.rolloff_factor},
+        std::pair{land ? "Audio_Land_3D_Listener_Z_Pullback_Dist" : "Audio_Space_3D_Listener_Z_Pullback_Dist", &result.listener_z}}) {
         std::optional<double> value;
         for (const auto& [name, text] : fields) if (upper(name) == upper(tag)) {
             const auto raw = trim(text);
@@ -464,6 +465,14 @@ std::optional<Space3D> space_3d(const std::span<const Field> fields, std::vector
         } else *destination = *value;
     }
     return valid ? std::optional<Space3D>(result) : std::nullopt;
+}
+
+std::optional<Space3D> space_3d(const std::span<const Field> fields, std::vector<std::string>& problems) {
+    return tactical_3d(fields, problems, false);
+}
+
+std::optional<Space3D> land_3d(const std::span<const Field> fields, std::vector<std::string>& problems) {
+    return tactical_3d(fields, problems, true);
 }
 
 std::optional<std::array<int, 2>> ambient_moving_delays(const std::string_view minimum,
@@ -1054,6 +1063,33 @@ MusicEvent parse_music_event(const std::string_view name, const std::span<const 
         }
     }
     return event;
+}
+
+LandMusicLists land_music_lists(const std::span<const Field> fields, const std::string_view environment) {
+    std::vector<LandMusicLists> lists;
+    for (const auto& [key, raw] : fields) {
+        const bool ambient = equals(key, "Music_Event_List_Ambient");
+        if (!ambient && !equals(key, "Music_Event_List_Battle")) continue;
+        const auto row = split_list(raw);
+        if (row.size() != 2 || equals(row[0], "Space") || equals(row[0], "Galactic")) continue;
+        auto found = std::find_if(lists.begin(), lists.end(), [&](const auto& list) { return equals(list.environment, row[0]); });
+        if (found == lists.end()) {
+            lists.emplace_back().environment = row[0];
+            found = lists.end() - 1;
+        }
+        (ambient ? found->ambient : found->battle).push_back(row[1]);
+    }
+    if (lists.empty()) return {};
+    for (const auto& list : lists) if (equals(list.environment, trim(environment))) return list;
+    for (const auto& list : lists) if (equals(list.environment, "Land")) return list;
+    // The viewer does not decode a separate terrain enum. Keep a coherent
+    // authored pair in source order instead of mixing unrelated environments.
+    auto chosen = std::find_if(lists.begin(), lists.end(), [](const auto& list) {
+        return !list.ambient.empty() && !list.battle.empty();
+    });
+    if (chosen == lists.end()) chosen = lists.begin();
+    chosen->fallback = true;
+    return *chosen;
 }
 
 std::string tactical_music_event(const std::span<const Field> fields, const bool won,

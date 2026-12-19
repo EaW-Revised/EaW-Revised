@@ -294,6 +294,14 @@ public:
     [[nodiscard]] core::Result<void> apply_battle_despawns(std::span<const EntityId> despawned);
     // Scripted removal uses the same world cleanup without recording a battle death.
     [[nodiscard]] core::Result<void> despawn_script_object(EntityId, bool emptied_transports = true);
+    // WST-40 DESTROY_OBJECT: a damage kill with no attacker. The object and what it carries die as losses (score, story
+    // notices but no STORY_DESTROY); a hero goes through the script-kill handler. The caller journals the order.
+    using ScriptKillHandler = std::function<core::Result<void>(const HeroDefeat&, const PartitionExecutor&)>;
+    void set_script_kill_handler(ScriptKillHandler);
+    [[nodiscard]] core::Result<void> destroy_script_object(EntityId, const PartitionExecutor&);
+    // WST-42 / WGCH-30: a script's sabotage of a ground special structure on `planet`: removed, told to the story and
+    // counted in the planet's sabotage history; nobody pays and no actor is used. The caller journals the order.
+    [[nodiscard]] core::Result<void> sabotage_script_structure(PlanetId, EntityId structure);
     // WGP-97..103: the saved scoring counters, copied by the campaign end provider before shutdown.
     [[nodiscard]] const CampaignScoreLedger& score_ledger() const noexcept;
     // WGP-102/WGS-177: the forced-player-quit producer marks that player's score as zero.
@@ -428,6 +436,7 @@ public:
         PlanetId planet{};
         TypeId type{}, original_type{};
         EntityId actor{};
+        bool from_battle{true}; // false for a script's kill: STORY_DESTROY is sent for battle losses only
     };
     using LossStoryHandler = std::function<core::Result<void>(const LossStoryNotice&)>;
     void set_loss_story_handler(LossStoryHandler);

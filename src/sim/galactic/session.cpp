@@ -87,6 +87,10 @@ core::Result<std::vector<std::uint8_t>> GalacticSession::save_checkpoint_state(O
         // The not yet applied part of a staged recording (native_replay) stays here: no recording carries it.
         out(static_cast<std::uint64_t>(impl_->native_effects.size()));
         out(impl_->snapshot->events());
+        std::vector<PlanetId> terminated;
+        if (impl_->control) for (const auto& row : impl_->control->planets)
+            if (row.income_ability_terminated) terminated.push_back(row.planet);
+        if (!terminated.empty()) out(terminated); // sparse tail preserves the released owner layout
         return core::Result<std::vector<std::uint8_t>>::success(std::move(out.bytes));
     } catch (const Invalid& error) {
         return fail<std::vector<std::uint8_t>>(diagnostic_codes::invalid_setup, error.what());
@@ -185,6 +189,19 @@ core::Result<void> GalacticSession::load_checkpoint_state(std::span<const std::u
             throw Invalid("owner journal differs from the recording it restores");
         impl_->native_effects = std::move(journal);
         std::vector<GalacticEvent> events; in(events);
+        if (in.remaining()) {
+            std::vector<PlanetId> terminated; in(terminated);
+            if (terminated.empty() || !impl_->control || !std::is_sorted(terminated.begin(), terminated.end())
+                || std::adjacent_find(terminated.begin(), terminated.end()) != terminated.end())
+                throw Invalid("invalid terminated income ability tail");
+            for (const auto planet : terminated) {
+                auto at = std::lower_bound(impl_->control->planets.begin(), impl_->control->planets.end(), planet,
+                    [](const auto& row, auto id) { return row.planet < id; });
+                if (at == impl_->control->planets.end() || at->planet != planet)
+                    throw Invalid("terminated income ability names an absent planet");
+                at->income_ability_terminated = true;
+            }
+        }
         if (in.remaining() || impl_->completed_tick > galactic_max_ticks
             || !impl_->next_id
             || impl_->applied_outcomes > impl_->setup.outcomes.size()
@@ -218,7 +235,8 @@ core::Result<void> GalacticSession::load_checkpoint_state(std::span<const std::u
         impl_->production_offer_hashes.reset(); impl_->production_offer_rows.reset(); impl_->view_publications.clear();
         impl_->published_economy_input_generation.reset();
         impl_->income_forecast_cache.reset(); impl_->gathered_income_inputs.reset(); impl_->shared_offer_basis.reset();
-        impl_->income_inputs_stored = 0; impl_->reduction_sources_key.reset(); impl_->reduction_sources_cache.clear();
+        impl_->income_inputs_stored = 0; impl_->income_order_generation = 0;
+        impl_->reduction_sources_key.reset(); impl_->reduction_sources_cache.clear();
         impl_->movement_access_generation = std::numeric_limits<std::uint64_t>::max();
         impl_->control_stealth_inputs.clear(); impl_->control_stealth_generation = 0;
         impl_->dirty.fill(true); impl_->cached_hash_present = false;
@@ -531,6 +549,7 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
         if (auto refreshed = refresh_planet_technology_price(order->planet, true); !refreshed) { failed = true; return; }
         transfer_planet_spies(order->planet, previous_owner, data.owner);
         invalidate_income_inputs();
+        reconcile_income_source_order();
         relocate_actor(order->planet, data.owner, order->planet, 0);
         population_stale = true;
         refresh_credit_caps();
@@ -568,6 +587,7 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
         }
         dirty[static_cast<std::size_t>(StateSection::fleets)] = true;
         invalidate_observer_projection();
+        reconcile_income_source_order();
         event.kind = GalacticEventKind::fleet_orbit_changed;
         events.push_back(event);
         // #9970: the console puts the fleet into the orbit as an arrival; the same orbit test as any arrival queues the battle.
@@ -1008,6 +1028,21 @@ core::Result<void> GalacticSession::Impl::service_tick_fiscal(const PartitionExe
         if (!contributions) {
             impl.failed = true;
             return fail<void>(diagnostic_codes::worker_failure, contributions.error().message);
+        }
+        // WGEP-177: the actual reader refreshes these identities in this order;
+        // the pure forecast must never change their history.
+        using IncomeKind = PlanetIncomeForecast::Line::Kind;
+        for (std::size_t i = 0; i < income_planets.size(); ++i) {
+            const auto& row = contributions.value()[i];
+            if (row.blocked) continue;
+            const auto owner = std::lower_bound(fiscal.players.begin(), fiscal.players.end(), income_planets[i].owner,
+                [](const auto& value, auto id) { return value.player < id; });
+            if (owner == fiscal.players.end() || owner->player != income_planets[i].owner || !owner->earns_planet_income) continue;
+            const auto planet = income_planets[i].id;
+            impl.set_income_modifier_order(planet, IncomeKind::base, {}, true);
+            impl.set_income_modifier_order(planet, IncomeKind::alignment, {}, row.alignment.raw() != 0);
+            impl.set_income_modifier_order(planet, IncomeKind::political, {}, row.political.raw() != 0);
+            impl.set_income_modifier_order(planet, IncomeKind::trade, {}, row.trade.raw() != 0);
         }
         // WGEP-75: only actual fiscal evaluation commits the retained source.
         if (impl.control && fiscal.contributions) for (std::size_t i = 0; i < income_planets.size(); ++i) {
@@ -1467,6 +1502,49 @@ std::vector<EntityId> GalacticSession::script_removal_family(EntityId id, bool e
     return {family.begin(), family.end()};
 }
 
+void GalacticSession::set_script_kill_handler(ScriptKillHandler handler) { impl_->script_kill_handler = std::move(handler); }
+
+core::Result<void> GalacticSession::destroy_script_object(EntityId id, const PartitionExecutor& executor) {
+    if (impl_->failed || !impl_->actor_records.contains(id) || impl_->planets.contains(id) || impl_->routes.contains(id))
+        return fail<void>(diagnostic_codes::invalid_setup, "script kill requires a live non-planet actor");
+    auto family = script_removal_family(id, false);
+    const auto with_transports = script_removal_family(id, true);
+    // Carried objects die first, so a hero sees only the companions that are still alive (WGM-79).
+    const auto depth = [&](EntityId at) {
+        std::size_t steps = 0;
+        for (auto found = impl_->actor_records.find(at); at != id && found != impl_->actor_records.end()
+            && steps <= impl_->actor_records.size(); found = impl_->actor_records.find(at), ++steps) at = found->second.container;
+        return steps;
+    };
+    std::vector<std::pair<std::size_t, EntityId>> order;
+    for (const auto member : family) order.emplace_back(depth(member), member);
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+    const auto live = [&](EntityId member) {
+        const auto found = impl_->actor_records.find(member);
+        return found != impl_->actor_records.end() && !found->second.dead && !found->second.delete_pending;
+    };
+    const auto was_kill = std::exchange(impl_->script_kill, true);
+    struct Restore { bool& flag; bool value; ~Restore() { flag = value; } } restore{impl_->script_kill, was_kill};
+    for (const auto& [level, member] : order) {
+        (void)level;
+        if (!live(member)) continue;
+        std::optional<HeroDefeat> defeat;
+        if (impl_->setup.ability_host && impl_->script_kill_handler)
+            defeat = impl_->prepare_ability_defeat(impl_->actor_records.at(member), math::Fixed{}, false);
+        if (defeat && (defeat->named || defeat->structure)) {
+            if (auto killed = impl_->script_kill_handler(*defeat, executor); !killed) return killed;
+        } else {
+            const std::array<EntityId, 1> lost{member};
+            if (auto removed = remove_actors(lost, {}, true); !removed) return removed;
+        }
+    }
+    // A transport left empty is bookkeeping, not a second death.
+    std::vector<EntityId> emptied;
+    for (const auto member : with_transports)
+        if (!std::binary_search(family.begin(), family.end(), member) && live(member)) emptied.push_back(member);
+    return emptied.empty() ? core::Result<void>::success() : remove_actors(emptied, {}, false);
+}
+
 core::Result<void> GalacticSession::remove_actors(const std::span<const EntityId> destroyed,
     const std::span<const BattleKiller> killers, bool score, bool deliver) {
     if (impl_->failed || destroyed.size() > galactic_max_objects
@@ -1526,6 +1604,7 @@ core::Result<void> GalacticSession::remove_actors(const std::span<const EntityId
             impl_->record_death(victim.first, blow != killers.end() && blow->id == id ? blow->killer : PlayerId{}, victim.second);
         }
     }
+    if (impl_->script_kill) for (auto& row : story_losses) row.from_battle = false;
     // WAR-45: this is a bounded conflict-return commit, not per-frame entity work.
     std::set<EntityId> removed_fleets;
     for (auto it = impl_->fleets.begin(); it != impl_->fleets.end();) {
@@ -1586,6 +1665,7 @@ core::Result<void> GalacticSession::remove_actors(const std::span<const EntityId
     if (impl_->setup.census) impl_->dirty[static_cast<std::size_t>(StateSection::census)] = true;
     impl_->dirty[static_cast<std::size_t>(StateSection::fleets)] = true;
     impl_->invalidate_observer_projection();
+    impl_->reconcile_income_source_order();
     if (impl_->setup.fleet_control) impl_->dirty[static_cast<std::size_t>(StateSection::fleet_control)] = true;
     if (impl_->setup.movement) impl_->dirty[static_cast<std::size_t>(StateSection::movement)] = true;
     impl_->refresh_snapshot();

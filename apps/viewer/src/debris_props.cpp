@@ -70,19 +70,12 @@ constexpr sim::EntityId tsw_replacement_gap = 0x100000U;
     return text;
 }
 
-// SpaceBehavior is a comma or space separated list; DEBRIS makes a prop drift (BP-31).
-[[nodiscard]] bool has_debris_behaviour(const std::string& behaviours) {
-    std::string token;
-    const auto match = [&token] { return lower(token) == "debris"; };
-    for (const char character : behaviours) {
-        if (character == ',' || std::isspace(static_cast<unsigned char>(character))) {
-            if (match()) return true;
-            token.clear();
-        } else {
-            token.push_back(character);
-        }
-    }
-    return match();
+[[nodiscard]] bool visible_land_point(const space::DebrisPose& pose, const sim::EntityId unit,
+    const tactical::PlayerId owner, const DebrisProps::Visible& visible) {
+    const auto x = scene::fixed_from_binary32(static_cast<float>(pose.position[0]));
+    const auto y = scene::fixed_from_binary32(static_cast<float>(pose.position[1]));
+    const auto z = scene::fixed_from_binary32(static_cast<float>(pose.position[2]));
+    return x && y && z && visible(unit, owner, {x.value(), y.value(), z.value()});
 }
 
 } // namespace
@@ -133,7 +126,9 @@ const DebrisProps::ParticleType* DebrisProps::particle_type(const std::string& n
     if (!object) {
         type.cause = "not in the XML catalog";
     } else {
-        const std::string model = tag(object.value(), "Space_Model_Name");
+        // Land props can reference the same particle objects as space.
+        std::string model = land_ ? tag(object.value(), "Land_Model_Name") : std::string{};
+        if (model.empty()) model = tag(object.value(), "Space_Model_Name");
         const auto lifetime = space::debris_seconds(tag(object.value(), "Particle_Lifetime_Frames"));
         type.minimum_detail = particle_detail_threshold(object.value());
         type.lifetime_frames = lifetime && *lifetime > 0 ? static_cast<std::uint32_t>(*lifetime) : 0U;
@@ -159,28 +154,33 @@ const DebrisProps::ParticleType* DebrisProps::particle_type(const std::string& n
 std::vector<DebrisProps::Staged> DebrisProps::stage(const units::UnitType& unit_type, const tactical::CombatTable& combat,
                                                    const SpacePopulation::Options::PlacedShip& owner) {
     std::vector<Staged> staged;
-    const tactical::CombatProfile* profile = combat.find(battle::type_id(unit_type.id));
+    const tactical::CombatProfile* profile = land_ ? nullptr : combat.find(battle::type_id(unit_type.id));
     for (std::uint32_t hardpoint = 0; hardpoint < unit_type.hardpoints.size(); ++hardpoint) {
-        const std::string& id = unit_type.hardpoints[hardpoint].id;
+        const auto& part = unit_type.hardpoints[hardpoint];
+        const std::string& id = part.id;
+        if (land_ && (!part.destroyable || !part.health || part.health->raw() <= 0)) continue;
         auto object = catalog_->resolve(id, data::Category::hardpoint);
         const std::string prop_type = object ? tag(object.value(), "Death_Breakoff_Prop") : std::string{};
         if (prop_type.empty()) continue;
         std::string status = "ready";
         Prop prop{.unit = owner.live_entity, .hardpoint = hardpoint, .ship = 0, .type = prop_type, .fire = {}, .explosion = {}};
         auto prop_object = catalog_->resolve(prop_type, data::Category::game_object);
-        const tactical::TargetHardpoint* point = nullptr;
-        if (profile != nullptr) {
+        std::optional<std::array<double, 3>> mount;
+        if (land_) {
+            mount = space::land_debris_mount(part.destroyable, part.model_to_attach, part.attachment.position,
+                unit_type.scale_factor.value_or(sim::math::Fixed::from_raw(sim::math::Fixed::scale)));
+        } else if (profile != nullptr) {
             for (const tactical::TargetHardpoint& entry : profile->hardpoints) {
-                if (entry.hardpoint == hardpoint) point = &entry;
+                if (entry.hardpoint == hardpoint)
+                    mount = std::array{to_double(entry.position.x), to_double(entry.position.y), to_double(entry.position.z)};
             }
         }
         if (!prop_object) {
             status = "prop type not in the catalog";
-        } else if (!has_debris_behaviour(tag(prop_object.value(), "SpaceBehavior"))) {
-            status = "prop type has no DEBRIS SpaceBehavior";
-        } else if (tag(prop_object.value(), "Space_Model_Name").empty()) {
-            status = "prop type has no Space_Model_Name";
-        } else if (point == nullptr) {
+        } else if (const auto* error = space::debris_prop_error(land_,
+                [&](const std::string_view name) { return tag(prop_object.value(), name); })) {
+            status = error;
+        } else if (!mount) {
             // FoC falls back to Fire_Bone_A without an attachment bone; the M2 roster's
             // breakoff hardpoints all have one (fidelity list).
             status = "hardpoint has no attachment point";
@@ -194,13 +194,14 @@ std::vector<DebrisProps::Staged> DebrisProps::stage(const units::UnitType& unit_
             prop.motion.rotation = vector("Debris_Facing_Rotate_Vector");
             prop.motion.min_lifetime_seconds = space::debris_seconds(tag(value, "Debris_Min_Lifetime_Seconds")).value_or(0);
             prop.motion.max_lifetime_seconds = space::debris_seconds(tag(value, "Debris_Max_Lifetime_Seconds")).value_or(0);
-            prop.attachment = {to_double(point->position.x), to_double(point->position.y), to_double(point->position.z)};
+            prop.attachment = *mount;
             prop.fire = tag(value, "Debris_Attached_Particle");
             // Death_Explosions may list alternatives; the first is shown, as for units.
             const std::string explosions = tag(value, "Death_Explosions");
             prop.explosion = trim(std::string_view(explosions).substr(0, explosions.find(',')));
         }
-        prepared_rows_.push_back("{\"unit\": " + std::to_string(owner.live_entity) + ", \"hardpoint\": " + std::to_string(hardpoint)
+        // A land roster includes unseen opponents and slot placeholders. Report observed losses only.
+        if (!land_) prepared_rows_.push_back("{\"unit\": " + std::to_string(owner.live_entity) + ", \"hardpoint\": " + std::to_string(hardpoint)
             + ", \"hardpoint_type\": " + json(id) + ", \"prop\": " + json(prop_type) + ", \"fire\": " + json(prop.fire)
             + ", \"explosion\": " + json(prop.explosion) + ", \"status\": " + json(status) + "}");
         if (status != "ready") continue;
@@ -217,6 +218,7 @@ std::vector<DebrisProps::Staged> DebrisProps::stage(const units::UnitType& unit_
 void DebrisProps::prepare(const units::UnitTables& tables, const tactical::CombatTable& combat,
                           std::vector<SpacePopulation::Options::PlacedShip>& placed_ships, const std::size_t units,
                           const tactical::TswSetup* tsw) {
+    land_ = tables.domain == tactical::BattleDomain::land;
     std::map<std::string, const units::UnitType*> types;
     for (const units::UnitType& type : tables.units) types.emplace(lower(type.id), &type);
     const std::size_t count = std::min(units, placed_ships.size());
@@ -225,16 +227,21 @@ void DebrisProps::prepare(const units::UnitTables& tables, const tactical::Comba
     for (std::size_t index = 0; index < composed; ++index) {
         // #10721: after the start's units, the first model slot of each type a later unit can take.
         const bool slot = index >= count;
+        if (land_ && (slot || placed_ships[index].placement_preview || placed_ships[index].death_clone)) continue;
         if (slot && (!placed_ships[index].launch_slot || placed_ships[index].death_clone)) continue;
         const SpacePopulation::Options::PlacedShip owner = placed_ships[index];
         const auto type = types.find(lower(owner.object_id));
         if (owner.live_entity == 0 || type == types.end() || (slot && !slot_types.insert(type->first).second)) continue;
         for (Staged& staged : stage(*type->second, combat, owner)) {
+            staged.prop.host_ship = index;
             staged.prop.ship = placed_ships.size();
             staged.ship.live_entity = first_prop_entity - props_.size();
             prop_ships_.try_emplace(staged.prop.type, placed_ships.size());
-            if (slot) slots_[index].props.push_back(props_.size());
-            else prop_of_.emplace(std::pair{staged.prop.unit, staged.prop.hardpoint}, props_.size());
+            if (slot) {
+                auto& sets = slots_[index];
+                if (sets.empty()) sets.emplace_back();
+                sets.front().props.push_back(props_.size());
+            } else prop_of_.emplace(std::pair{staged.prop.unit, staged.prop.hardpoint}, props_.size());
             placed_ships.push_back(std::move(staged.ship));
             props_.push_back(std::move(staged.prop));
         }
@@ -262,10 +269,15 @@ void DebrisProps::prepare(const units::UnitTables& tables, const tactical::Comba
 
 void DebrisProps::bind(const sim::EntityId unit, const std::size_t ship, const units::UnitTables& tables,
                        const tactical::CombatTable& combat, std::vector<SpacePopulation::Options::PlacedShip>& placed_ships,
-                       BattleScene& population, GodotRenderer& renderer, const vfs::Vfs& filesystem) {
+                       BattleScene& population, GodotRenderer& renderer, const vfs::Vfs& filesystem,
+                       const std::span<const platform::LiveTickEvents> reached) {
     if (released_ || ship >= placed_ships.size()) return;
-    const auto [entry, fresh] = slots_.try_emplace(ship);
-    Slot& slot = entry->second;
+    auto& sets = slots_[ship];
+    const auto available = std::find_if(sets.begin(), sets.end(), [&](const Slot& candidate) {
+        return !land_ || candidate.unit == unit || flights_.reusable(candidate.unit, candidate.props, reached);
+    });
+    const bool fresh = available == sets.end();
+    Slot& slot = fresh ? sets.emplace_back() : *available;
     if (fresh) {
         const SpacePopulation::Options::PlacedShip owner = placed_ships[ship];
         const std::string name = lower(owner.object_id);
@@ -273,9 +285,11 @@ void DebrisProps::bind(const sim::EntityId unit, const std::size_t ship, const u
             [&](const units::UnitType& row) { return lower(row.id) == name; });
         if (type != tables.units.end()) {
             for (Staged& staged : stage(*type, combat, owner)) {
+                if (land_ && !population.live_attachment_bound(ship, staged.prop.hardpoint)) continue;
                 const std::size_t at = placed_ships.size();
                 staged.prop.ship = at;
-                staged.ship.live_entity = first_prop_entity - props_.size();
+                staged.prop.host_ship = ship;
+                staged.ship.live_entity = first_prop_entity - (land_ ? at : props_.size());
                 if (const auto recipe = prop_ships_.find(staged.prop.type); recipe != prop_ships_.end()) {
                     // Shares the standing prop's assets: nothing is read or decoded in this frame.
                     if (population.append_model_proxies(renderer, recipe->second, std::span(&staged.ship, 1)).outcome
@@ -411,19 +425,25 @@ space::DebrisPose DebrisProps::pose_at(const space::DebrisFlight& flight, const 
     return space::debris_pose(flight.spawn, props_[flight.prop].motion, frames);
 }
 
-void DebrisProps::retire(const space::DebrisFlights::Ended& ended) {
-    // BP-34: the lifetime has run out. FoC destroys the attached fire and kills the prop, which
-    // shows its Death_Explosions and is removed (Remove_Upon_Death).
-    const Prop& prop = props_[ended.flight.prop];
-    pending_.push_back({prop.explosion, ended.death_tick, pose_at(ended.flight, ended.death_tick)});
+void DebrisProps::stop_fire(const std::uint64_t serial) {
     for (auto effect = effects_.begin(); effect != effects_.end();) {
-        if (effect->follows != ended.serial) {
+        if (effect->follows != serial) {
             ++effect;
             continue;
         }
         static_cast<void>(registry_->release(effect->handle));
         effect = effects_.erase(effect);
     }
+}
+
+void DebrisProps::retire(const space::DebrisFlights::Ended& ended, const Visible& visible) {
+    // BP-34: the lifetime has run out. FoC destroys the attached fire and kills the prop, which
+    // shows its Death_Explosions and is removed (Remove_Upon_Death).
+    const Prop& prop = props_[ended.flight.prop];
+    stop_fire(ended.serial);
+    const auto pose = pose_at(ended.flight, ended.death_tick);
+    if (land_ && !visible_land_point(pose, prop.unit, prop.owner, visible)) return;
+    pending_.push_back({prop.explosion, ended.death_tick, pose});
     if (expired_rows_.size() < row_limit) {
         expired_rows_.push_back("{\"unit\": " + std::to_string(prop.unit) + ", \"hardpoint\": "
             + std::to_string(prop.hardpoint) + ", \"tick\": " + std::to_string(ended.flight.tick) + ", \"death_tick\": "
@@ -433,7 +453,8 @@ void DebrisProps::retire(const space::DebrisFlights::Ended& ended) {
 
 void DebrisProps::pose(const std::span<const platform::LiveTickEvents> reached, const SnapshotAt& snapshot_at,
                        const tactical::PlayerId viewer, const double presented_tick,
-                       std::vector<SpacePopulation::LivePose>& live, const bool reveal) {
+                       std::vector<SpacePopulation::LivePose>& live, const bool reveal, const BattleScene& population,
+                       const Visible& visible) {
     particles::lane::guard_main(); // L1.2: counts a main-thread call while a lane job owns this state; never aborts
     if (released_) return;
     // #401 review 2: the effect clock starts at the first frame, or at the birth of the oldest
@@ -449,12 +470,15 @@ void DebrisProps::pose(const std::span<const platform::LiveTickEvents> reached, 
     const auto throw_prop = [&](const auto found, const std::uint64_t tick,
                                 const std::shared_ptr<const tactical::TacticalSnapshot>& snapshot,
                                 const bool self_destruct) {
-        const Prop& prop = props_[found->second];
+        Prop& prop = props_[found->second];
         if (!snapshot) {
             ++unknown_;
             return;
         }
-        const auto ship = space::debris_ship_at(snapshot.get(), prop.unit, viewer, reveal);
+        if (land_ && (!population.live_attachment_bound(prop.host_ship, prop.hardpoint)
+            || !population.live_ship_drawn(prop.ship) || population.live_hull_entities(prop.ship).empty())) return;
+        const auto ship = space::debris_ship_at(snapshot.get(), prop.unit, viewer, reveal,
+            land_ ? std::optional{prop.hardpoint} : std::nullopt);
         if (!ship) {
             ++not_seen_;
             return;
@@ -463,18 +487,20 @@ void DebrisProps::pose(const std::span<const platform::LiveTickEvents> reached, 
         flight.prop = found->second;
         flight.tick = tick;
         flight.spawn = space::debris_spawn(ship->position, ship->yaw_degrees, ship->roll_degrees, prop.attachment, ship->pitch_degrees);
+        if (land_ && !visible_land_point(flight.spawn, prop.unit, ship->owner, visible)) return;
         flight.lifetime = space::debris_lifetime_frames(prop.motion, prop.unit, prop.hardpoint, tick,
                                                         tactical::logical_frames_per_second);
         // The flights that ran out before this event's birth end first, in tick order, so a
         // stall that reaches a destroy, repair and destroy again throws both (#401 review 3).
         const auto serial = flights_.launch(flight, ended);
-        for (const space::DebrisFlights::Ended& gone : ended) retire(gone);
+        for (const space::DebrisFlights::Ended& gone : ended) retire(gone, visible);
         ended.clear();
         if (!serial) {
             // A repaired hardpoint destroyed again while its first prop still flies.
             ++busy_;
             return;
         }
+        prop.owner = ship->owner;
         max_live_ = std::max<std::uint64_t>(max_live_, flights_.flights().size());
         if (spawn_rows_.size() < row_limit) {
             spawn_rows_.push_back("{\"unit\": " + std::to_string(prop.unit) + ", \"hardpoint\": "
@@ -537,7 +563,8 @@ void DebrisProps::pose(const std::span<const platform::LiveTickEvents> reached, 
         }
     }
     flights_.expire(presented_tick, ended);
-    for (const space::DebrisFlights::Ended& gone : ended) retire(gone);
+    for (const space::DebrisFlights::Ended& gone : ended) retire(gone, visible);
+    std::vector<std::uint64_t> lost;
     for (const auto& entry : flights_.flights()) {
         const space::DebrisFlight& flight = entry.second;
         const Prop& prop = props_[flight.prop];
@@ -553,13 +580,19 @@ void DebrisProps::pose(const std::span<const platform::LiveTickEvents> reached, 
             finite = finite && static_cast<bool>(fixed);
             if (fixed) values[index] = fixed.value();
         }
-        if (finite) {
+        if (land_ && (!finite || !visible(prop.unit, prop.owner, {values[0], values[1], values[2]}))) {
+            lost.push_back(entry.first);
+        } else if (finite) {
             placed.position = {values[0], values[1], values[2]};
             placed.yaw_degrees = values[3];
             placed.pitch_degrees = values[4];
             placed.roll_degrees = values[5];
             live.push_back(std::move(placed));
         }
+    }
+    for (const auto serial : lost) {
+        stop_fire(serial);
+        flights_.discard(serial);
     }
 }
 
@@ -789,6 +822,16 @@ void DebrisProps::write_report(std::ostream& output) const {
         }
         output << "}";
     };
+    if (land_) {
+        output << "  \"breakoff_props\": {\"live\": " << flights_.flights().size();
+        rows("spawned", spawn_rows_);
+        rows("expired", expired_rows_);
+        counts("effects_started", started_);
+        counts("effects_failed", start_failed_);
+        counts("detail_suppressed", detail_suppressed_);
+        output << ", \"error\": " << (failure_.empty() ? std::string("null") : json(failure_)) << "},\n";
+        return;
+    }
     output << "  \"breakoff_props\": {\"props\": " << props_.size() << ", \"live\": " << flights_.flights().size()
            << ", \"max_live\": " << max_live_ << ", \"not_seen\": " << not_seen_ << ", \"unknown\": " << unknown_
            << ", \"busy\": " << busy_ << ", \"live_effects\": " << effects_.size()

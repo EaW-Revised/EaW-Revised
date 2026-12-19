@@ -136,6 +136,9 @@ struct SquadronIcon {
 // The rectangle a drag from `start` to `end` spans, and its larger side (FoC measures drags by it).
 [[nodiscard]] ScreenRect drag_rect(std::array<float, 2> start, std::array<float, 2> end) noexcept;
 [[nodiscard]] float drag_extent(std::array<float, 2> start, std::array<float, 2> end) noexcept;
+// S-2: a preview while the selection is empty can still resolve to a click.
+enum class SelectionDrag { none, preview, box };
+[[nodiscard]] SelectionDrag selection_drag(bool moved, bool empty, float extent, float threshold) noexcept;
 
 // Where the ray enters the box (world coordinates), or nothing when it misses or the box is empty.
 [[nodiscard]] std::optional<Vec3f> ray_box_contact(const PickRay& ray, const UnitBox& box) noexcept;

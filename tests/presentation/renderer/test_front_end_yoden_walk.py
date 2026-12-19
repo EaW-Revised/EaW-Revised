@@ -20,6 +20,7 @@ var step = 0
 var shots = 0
 var last_shot = 0.0
 var queue = []
+var homed = false
 func _initialize(): call_deferred("_start")
 func _start():
     var walk = OS.get_environment("EAWR_WALK")
@@ -61,6 +62,18 @@ func _process(delta):
         shot("t" + str(int(clock)))
     if clock < next_at: return false
     if queue.is_empty():
+        # #10918: a rig desktop has no readable pointer, so the map edge-scrolls away from the home planet while the walk
+        # waits. Press Home (CAMERA_HOME) just before the last picture, so it shows the home planet.
+        if OS.get_environment("EAWR_WALK") == "gc" and not homed:
+            for pressed in [true, false]:
+                var key = InputEventKey.new()
+                key.keycode = KEY_HOME
+                key.physical_keycode = KEY_HOME
+                key.pressed = pressed
+                root.push_input(key, true)
+            homed = true
+            next_at = clock + 0.2
+            return false
         shot("end")
         print("EAWR-WALK done")
         quit(0)

@@ -77,7 +77,8 @@ inline constexpr std::uint16_t child_state_section_version = 11; // Combined cam
 // number of groups deployed and the objects still pending completion (a u64 count and the ids, ascending).
 // Version 23 (LP-14): each pending path search stores its pass's starting work count after its statistics.
 // Version 24 (LR5-11, coordinator-reserved): each counted unload group takes its size from its first authored entry.
-inline constexpr std::uint16_t land_state_section_version = 24;
+// Version 25 (LC-71, coordinator-reserved): optional Domination recipient and remaining services after clear_bit.
+inline constexpr std::uint16_t land_state_section_version = 25;
 // Section 22 (DC-4 #8372): u32 tag 1, u64 command count, u64 first tick, u64 last tick, u32 last inner opcode. Written only by a
 // battle that used debug commands, so a clean save has no such section; a load checks it against the battle's own log.
 inline constexpr std::uint16_t battle_debug_section_version = 1;

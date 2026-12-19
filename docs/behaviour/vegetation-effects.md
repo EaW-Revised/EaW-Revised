@@ -39,7 +39,7 @@ drives.
 | G-06 | Normal = object +z through the world matrix. Colour = saturate(irradiance × lerp(Diffuse.rgb, Diffuse1.rgb, a) × LIGHT_SCALE.rgb + Emissive); alpha = Diffuse.a × LIGHT_SCALE.a × distance fade. |
 | G-07 | Pixel RGB = 2 × texel.rgb × fog-of-war.rgb × colour; alpha = texel.a × colour alpha. |
 | G-08 | Alpha test GREATER, reference 8; SRCALPHA/INVSRCALPHA blending with Z write, LESSEQUAL; point min/mag, linear mip. |
-| G-09 | Project policy: no distance fade or fog-of-war stage, and no clump billboard (G-03's centre rule is not established), so cards draw as authored with culling off. TIME and the wind follow W-09. |
+| G-09 | Project policy: live land scenery receives the [LC-87 surface multiplier](walks/land-combat.md) on stored RGB. Cards draw with culling off, without distance fade or clump billboard (G-03's centre rule is not established). TIME and the wind follow W-09. |
 
 <a id="engine-wind-feed-147"></a>
 

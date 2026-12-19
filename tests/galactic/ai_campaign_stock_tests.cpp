@@ -1984,6 +1984,8 @@ int main(int argc, char** argv) {
         real_factory_contracts();
         real_factory_contracts(true);
         real_factory_contracts(false, true);
+        real_factory_contracts(false, true, false, 1); // audit S1: a failing freestore root chunk disables that freestore only
+        real_factory_contracts(false, true, false, 2); // audit S1: a freestore name with no mounted file likewise
         real_factory_contracts(false, false, true);
     } catch (const std::exception& error) {
         if (argc > 1 && (std::string_view(argv[1]) == "--release" || std::string_view(argv[1]) == "--release-benchmark")) {

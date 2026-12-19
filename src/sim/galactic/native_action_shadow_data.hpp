@@ -132,6 +132,7 @@ struct GalacticSession::NativeActionShadow::Data {
     std::vector<MovementContents> script_contents;
     std::uint64_t observer_generation{};
     mutable std::shared_ptr<const GalacticSnapshot> publication;
+    std::optional<std::vector<IncomeModifierIdentity>> income_order_seed;
     [[nodiscard]] std::shared_ptr<const GalacticSnapshot> view() const;
     [[nodiscard]] const Fleet* fleet(FleetId) const;
     [[nodiscard]] const CensusObject* actor(EntityId) const;

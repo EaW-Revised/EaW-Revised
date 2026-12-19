@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -407,7 +408,12 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
         profile.armor_type = types.armor(unit.armor_type);
         profile.shield_armor_type = types.armor(unit.shield_armor_type);
         bool zero_health_hardpoint = false;
-        for (const auto& hardpoint : unit.hardpoints) {
+        // Mixed hosts need a full index-aligned span, including non-destroyable weapons
+        // and holes. Ordinary land mounts alone still allocate no part state.
+        const bool has_parts = tables.domain != tactical::BattleDomain::land
+            || std::any_of(unit.hardpoints.begin(), unit.hardpoints.end(), [](const auto& part) { return part.destroyable; });
+        const auto parts = has_parts ? std::span<const Hardpoint>{unit.hardpoints} : std::span<const Hardpoint>{};
+        for (const auto& hardpoint : parts) {
             tactical::HardpointProfile entry;
             entry.role = role(hardpoint.type);
             entry.destroyable = hardpoint.destroyable;

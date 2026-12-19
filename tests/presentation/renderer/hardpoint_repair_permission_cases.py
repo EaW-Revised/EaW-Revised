@@ -46,6 +46,7 @@ struct Index {
 struct LiveSessionView {
     Index snapshot_index_;
     int player_ = 1;
+    bool land_content_ = false;
     bool has_account = true, pending = false;
     bool command_pending(const ui::TacticalIntent&) const { return pending; }
     Type type;
@@ -62,6 +63,7 @@ int main() {
     auto& slot = instance.durability->hardpoints[0];
     auto emit = [&](const char* name) { std::cout << name << '=' << view.hardpoint_repair_allowed(1, 0) << '\n'; };
     emit("own");
+    view.land_content_ = true; emit("land_battle"); view.land_content_ = false;
     view.pending = true; emit("pending_repair"); view.pending = false;
     instance.owner = 3; emit("ally_community");
     view.type.station_community_property = false; emit("ally_private");
@@ -109,7 +111,7 @@ class HardpointRepairPermissionCases:
         actual = dict(line.split("=") for line in ran.stdout.splitlines())
         allowed = {"own", "ally_community", "disabled_positive", "disabled_full", "other_payer", "missing_type_own"}
         expected = {name: "1" if name in allowed else "0" for name in (
-            "own", "pending_repair", "ally_community", "ally_private", "enemy", "neutral", "undamaged", "destroyed",
+            "own", "land_battle", "pending_repair", "ally_community", "ally_private", "enemy", "neutral", "undamaged", "destroyed",
             "disabled_positive", "disabled_full", "indestructible_disabled", "already_paying", "other_payer", "missing_account", "missing_type_ally",
             "missing_type_own", "not_station", "missing_entity", "invalid_slot", "missing_durability")}
         self.assertEqual(actual, expected)

@@ -89,9 +89,20 @@ TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const S
             if (initialization_error) break;
             owner_profiles.push_back(std::move(scaled));
         }
-        for (const auto& profile : combat.profiles) for (const auto& weapon : profile.weapons)
-            if (weapon.requires_manual_target || weapon.manual_turret_required) manual_admission_profiles.emplace(
+        for (const auto& profile : combat.profiles) for (const auto& weapon : profile.weapons) {
+            if (!weapon.requires_manual_target && !weapon.manual_turret_required) continue;
+            // Land's automatic turret slots identify mounts on the hull, with no damageable parts.
+            const auto* health = durability.find(profile.type_id);
+            const bool hull_mount = source.domain == BattleDomain::land && !weapon.requires_manual_target
+                && health && health->hardpoints.empty();
+            if (weapon.hardpoint == object_weapon || (health && !hull_mount && weapon.hardpoint >= health->hardpoints.size())) {
+                initialization_error = detail::diagnostic(diagnostic_codes::invalid_setup,
+                    "manual weapon or turret has no matching hardpoint");
+                return;
+            }
+            manual_admission_profiles.emplace(
                 std::pair{profile.type_id, weapon.hardpoint}, std::make_shared<const WeaponProfile>(weapon));
+        }
         // WPR-55: content-indexed counters and bonus profiles; storage is reused by every phase.
         std::vector<TypeId> types;
         // SAE-02: perceptions also count starting structures and completed pad children.
@@ -239,6 +250,7 @@ TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const S
             for (const auto& lock : source.campaign->ability_locks)
                 if (const auto* handlers = abilities.find(lock.type))
                     static_cast<void>(set_named_ability_lock(named_ability_locks, lock.player, *handlers, lock.ability, lock.locked));
+        if (source.campaign) story_world.retreat_blocked = source.campaign->retreat_blocked; // WST-43
         auto radar = publish_named_abilities(live, named_ability_locks, radar_roster, InlineExecutor{});
         if (!radar) initialization_error = radar.error();
         else snapshot_players = std::move(radar).value();

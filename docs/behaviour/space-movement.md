@@ -516,7 +516,8 @@ avoids other ships and static objects. Ships in other layers are invisible to it
   the Q24 values (a quadratic in the span's fraction, signs from exact 192-bit products).
 - **AV-05** (research E71-15, E71-18, E71-19; measured) The footprint's half extents are the
   type's custom hard extents if set, else the half extents of its model's collision bounds (the
-  union of its collidable meshes' boxes in the bind pose), times `Scale_Factor`. The soft
+  union of its collidable meshes' boxes and each hardpoint's attached model's box in the bind
+  pose, DG-41), times `Scale_Factor`. The soft
   radius (the search's occupation radius and an obstacle's square) is
   `Custom_Soft_Footprint_Radius`, else `Space_Obstacle_Radius`, else the larger half extent,
   times `Scale_Factor`. Measured on the FoC data ([unit data](../unit-data.md#motion-table)):
@@ -1073,7 +1074,7 @@ start runs it for each starting company, which before the free-space starting pl
 - **PL-02** (research E597-01) The searched box is the type's model bounding box, in model axes,
   not turned by the facing. A type without a model is created on the point, and so is a type in
   the `SuperCapital` space layer. The remake's box is the model's collision bounds (the union of
-  its collidable meshes, [unit data](../unit-data.md#motion-table) AV-05) times `Scale_Factor`,
+  its collidable meshes and attached models, [unit data](../unit-data.md#motion-table) AV-05) times `Scale_Factor`,
   in X and Y (PL-U1); a type without collision bounds is created on the point.
 - **PL-03** (research E597-01, E597-05) The candidates lie on rings around the point, from radius 0
   in steps of 1.2 times the box's larger side (X or Y), while the radius is below 2500. On each
@@ -1092,11 +1093,21 @@ start runs it for each starting company, which before the free-space starting pl
   each blocker is moved to the candidate's height before the test. The remake tests open
   intervals, so boxes that only touch do not block (PL-U2).
 - **PL-05** (research E597-01) Every collidable object blocks with its world-space bounds (the
-  axis-aligned box around its turned model box), except decorations, objects of the background
+  axis-aligned box around its model box carried through its model transform: scaled, turned by the fixed
+  quarter turn of R-ROT-04 and then by its facing, so a box long in model Y is long along the facing), except decorations, objects of the background
   scene, objects in the `SuperCapital` layer, land obstacles, two further behaviour kinds (PL-U3)
-  and an object the caller names (the one the new object leaves from). In the remake's start the
+  and an object the caller names (the one the new object leaves from). Retail capture 2026-12-17, AotR on The Maw
+  (legacy EAWR-10773): a level 3 station with a 665 x 1509 model box, on a marker of facing 0, leaves no first-ring
+  point open for the ship the station script spawns (it lands on ring 2, 820 away with its 80 of height), and
+  shipyards spawned at one empty point put three on ring 1 and the next on ring 2. Both need the quarter turn.
+  A second capture the same day read the box edges by probing around three spawned objects: a level 3 station at
+  facing 0, a medium shipyard at 90 and an Acclamator at 180 each block their model box turned by facing + 90,
+  within 1 unit on every edge read (the station's +X edge was hidden behind something farther off), the same just
+  after creation and half a minute later. In the remake's start the
   blockers are the map objects with a footprint ([unit data](../unit-data.md#motion-table)), the
-  stations, and each ship and craft already placed (PL-U4).
+  stations, and each ship and craft already placed (PL-U4). The same box is used wherever a placed body blocks:
+  an arrival, a hangar launch (WSL-16, whose candidate box is the launched craft's own, so it turns the same
+  way) and a destruction survivor's flyout search (DS-07), for the live bodies and the newborn ones alike.
 - **PL-06** (research E597-01; Coruscant) Because the new box is tested unturned while the placed
   object is then turned (PL-02), turned footprints can clip at the edges. On the Coruscant start
   no two ships or stations overlap; with the remake's boxes (and the start angle of PL-03) an

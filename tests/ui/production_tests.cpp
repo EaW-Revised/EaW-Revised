@@ -294,6 +294,120 @@ void test_pool() {
            "PU-67: rows past the first");
 }
 
+void test_pending_drop_retry() {
+    // The first drop is refused at tick 0. A second press and release arrive after
+    // handoff, before the next snapshot. The authoritative pool never changed.
+    for (const tactical::TypeId second : {5U, 6U}) {
+        tactical::EconomyView ledger;
+        ledger.pool = {1, 2, 3, 4, 5, second};
+        ledger.pool_tokens = {11, 12, 13, 14, 15, 16};
+        ledger.population_cap = 2;
+        tactical::BuildOption option;
+        option.population = 1;
+        const auto option_of = [&](sim::EntityId, tactical::TypeId) { return &option; };
+        ui::CommandScheduler scheduler(1);
+        scheduler.present_snapshot(0);
+        ui::TacticalIntent drop;
+        drop.verb = ui::TacticalVerb::reinforce;
+        drop.type = 5;
+        drop.reinforcement_token = 15;
+        expect(static_cast<bool>(scheduler.issue(drop)), "first pool drop queued");
+        const auto before = ui::pending_economy(ledger, scheduler.reservations(), option_of, 0);
+        ui::PoolLayoutCache cache;
+        expect(cache.refresh(before, scheduler.reservation_revision())
+            && before.pool_tokens == std::vector<std::uint64_t>{11, 12, 13, 14, 16},
+            "first drop leaves the second company available");
+        static_cast<void>(scheduler.take(0));
+        drop.type = second;
+        drop.reinforcement_token = 16;
+        expect(static_cast<bool>(scheduler.issue(drop)), "second pool drop queued after handoff");
+        const auto both = ui::pending_economy(ledger, scheduler.reservations(), option_of, 0);
+        expect(both.population == ledger.population_cap && both.pool.size() == 4,
+            "two pending drops reserve both companies and all room");
+        scheduler.present_snapshot(1);
+        const auto retry = ui::pending_economy(ledger, scheduler.reservations(), option_of, 1);
+        expect(retry.population == 1 && retry.pool_tokens == std::vector<std::uint64_t>{11, 12, 13, 14, 15}
+            && retry.pool == std::vector<tactical::TypeId>{1, 2, 3, 4, 5},
+            "a refused token returns even with a later copy pending");
+        expect(cache.refresh(retry, scheduler.reservation_revision())
+            && !cache.refresh(retry, scheduler.reservation_revision()),
+            "one pending company replaces another of equal population and invalidates the pane once");
+        const auto slots = ui::layout_pool(retry.pool, retry.population, retry.population_cap, [](auto) { return 1U; });
+        expect(slots.size() == 5 && slots[4].slot == 4 && slots[4].type == 5 && slots[4].enabled,
+            "the first company can be picked again on the second row");
+
+        auto stale = scheduler.reservations();
+        stale.push_back({1, 2, drop}); // duplicate token
+        drop.reinforcement_token = 11; // belongs to another type
+        stale.push_back({1, 3, drop});
+        const auto unchanged = ui::pending_economy(ledger, stale, option_of, 1);
+        expect(unchanged.pool == retry.pool && unchanged.pool_tokens == retry.pool_tokens
+            && unchanged.population == retry.population, "stale or mismatched tokens cannot reserve another company");
+
+        if (slots.size() != 5 || retry.pool_tokens.size() != 5) continue;
+        drop.type = slots[4].type;
+        drop.reinforcement_token = retry.pool_tokens[4];
+        expect(static_cast<bool>(scheduler.issue(drop)), "retry queued while the second drop is pending");
+        const auto commands = scheduler.take(1);
+        expect(commands.size() == 2 && std::get<tactical::ReinforcePayload>(commands[0].payload).pool_token == 16
+            && std::get<tactical::ReinforcePayload>(commands[1].payload).pool_token == 15,
+            "the retry and the second drop name distinct paid entries");
+    }
+}
+
+void test_land_drop_population() {
+    tactical::EconomyView ledger;
+    ledger.population_cap = 3;
+    ledger.pool = {5, 5};
+    ledger.pool_tokens = {15, 16};
+    tactical::BuildOption option;
+    option.population = 2;
+    const auto option_of = [&](sim::EntityId, tactical::TypeId) { return &option; };
+    ui::PoolLayoutCache cache;
+    const auto fits = [&](const auto& view) {
+        const auto slots = ui::layout_pool(view.pool, cache.population, cache.cap, [&](auto) { return option.population; });
+        return slots.size() == 1 && slots.front().enabled;
+    };
+    expect(cache.refresh(ledger) && cache.population == 0 && fits(ledger), "paid companies in the pool use no room");
+    ui::TacticalIntent drop;
+    drop.verb = ui::TacticalVerb::reinforce;
+    drop.type = 5;
+    drop.reinforcement_token = 15;
+    const std::array pending{ui::PendingCommand{0, 1, drop, true, 0}};
+    const auto local = ui::pending_economy(ledger, pending, option_of, 0);
+    expect(cache.refresh(local, 1) && cache.population == 2 && !fits(local), "local drop reserves room before execution");
+    ledger.pool = {5};
+    ledger.pool_tokens = {16};
+    ++ledger.pool_version;
+    const auto accepted = ui::pending_economy(ledger, pending, option_of, 1);
+    const auto flight = ui::land_pool_population(accepted, 2, 3, {});
+    expect(cache.refresh(accepted, 0, flight.for_slots) && ui::population_text(flight.displayed, cache.cap) == "2/3"
+        && !fits(accepted) && !cache.refresh(accepted, 0, flight.for_slots),
+        "accepted flight keeps its charge and the second copy stays disabled");
+    const auto higher_curve = ui::land_pool_population(accepted, 2, 4, {});
+    expect(higher_curve.displayed == 2 && higher_curve.for_slots == 0,
+        "a lower start ceiling cannot add a new pick restriction");
+    drop.reinforcement_token = 16;
+    auto wide = ledger;
+    wide.population_cap = 4;
+    const std::array later{ui::PendingCommand{1, 2, drop, true, 1}};
+    const auto overlap = ui::pending_economy(wide, later, option_of, 1);
+    const auto refused = ui::pending_economy(wide, later, option_of, 2);
+    expect(ui::land_pool_population(overlap, 2, 4, {}).displayed == 4 && overlap.pool.empty()
+        && ui::land_pool_population(refused, 2, 4, {}).displayed == 2 && refused.pool_tokens == wide.pool_tokens,
+        "refusing a later token releases only its local charge while the first company is in flight");
+    ledger.population = 2;
+    expect(!cache.refresh(ledger) && cache.population == 2, "full delivery transfers the same charge with no rebuild");
+    ledger.population = 1;
+    expect(cache.refresh(ledger) && fits(ledger), "survivor shares free room without a pool change");
+    const auto mixed = ui::land_pool_population(ledger, 2, 3, {});
+    expect(cache.refresh(ledger, 0, mixed.for_slots) && cache.population == 3 && !fits(ledger)
+        && cache.refresh(ledger) && fits(ledger), "flight changes alone invalidate the pane");
+    const auto fractional = ui::land_pool_population(ledger, 2, 3, sim::math::Fixed::from_ratio(1, 2).value());
+    expect(fractional.displayed == 3 && fractional.for_slots == 1,
+        "a nonzero survivor threshold leaves admission to the land check");
+}
+
 void test_campaign_pool() {
     const std::vector<tactical::ReserveView> rows{{110, x_wing, 1, true},
         {111, x_wing, 8, false}, {112, x_wing, 1, false}, {120, y_wing, 3, false}};
@@ -669,6 +783,8 @@ int main() {
     test_land_research();
     test_queue();
     test_pool();
+    test_pending_drop_retry();
+    test_land_drop_population();
     test_campaign_pool();
     test_texts();
     test_retained_hover_work();

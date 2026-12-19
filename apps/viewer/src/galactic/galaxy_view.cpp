@@ -6,6 +6,7 @@
 #include <map>
 #include <numbers>
 #include <set>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -203,7 +204,7 @@ ViewResult build_live_view(const sim::galactic::GalacticSnapshot& snapshot,
         display.fleets.push_back(std::move(row));
         if (!fleet.members.empty()) shown.push_back({fleet.id, fleet.owner});
     }
-    auto result = build_view(display, seat);
+    auto result = build_view(std::move(display), seat);
     if (result.view) {
         std::sort(shown.begin(), shown.end(), [](const ShownFleet& a, const ShownFleet& b) { return a.fleet < b.fleet; });
         result.view->shown_fleets = std::move(shown);
@@ -220,7 +221,16 @@ std::string_view to_string(const Relation relation) noexcept {
     return "neutral";
 }
 
-ViewResult build_view(const GalaxySnapshotStub& snapshot, const SeatId local_seat) {
+namespace {
+
+// A temporary snapshot hands its planets' strings and metadata to the view; a kept one is copied. The live view is built
+// for every published tick, and copied each planet record twice (#10790).
+template <class Value> [[nodiscard]] decltype(auto) take(Value& value) noexcept {
+    if constexpr (std::is_const_v<Value>) return (value);
+    else return std::move(value);
+}
+
+template <class Snapshot> ViewResult view_of(Snapshot& snapshot, const SeatId local_seat) {
     ViewResult result;
     const auto fail = [&](std::string message) {
         result.failure = std::move(message);
@@ -257,18 +267,19 @@ ViewResult build_view(const GalaxySnapshotStub& snapshot, const SeatId local_sea
 
     std::unordered_map<ObjectId, std::size_t> planet_index;
     planet_index.reserve(snapshot.planets.size());
-    for (const StubPlanet& planet : snapshot.planets) {
+    for (auto& planet : snapshot.planets) {
         if (planet.owner && !players.contains(*planet.owner)) {
             return fail("planet " + std::to_string(planet.id) + " is owned by an unknown player");
         }
         PlanetView item;
-        item.ability = planet.ability;
-        item.weather = planet.weather;
-        item.info = planet.info;
+        item.ability = take(planet.ability);
+        item.weather = take(planet.weather);
+        item.info = take(planet.info);
         item.id = planet.id;
-        item.name = planet.name;
-        item.model = planet.destroyed && !planet.destroyed_model.empty() ? planet.destroyed_model : planet.model;
+        item.name = take(planet.name);
         item.destroyed_model = planet.destroyed_model;
+        if (planet.destroyed && !planet.destroyed_model.empty()) item.model = planet.destroyed_model;
+        else item.model = take(planet.model);
         item.position = to_vec(planet.position);
         item.scale = to_float(planet.scale);
         if (!(item.scale > 0.0F) || !std::isfinite(item.scale)) {
@@ -386,6 +397,11 @@ ViewResult build_view(const GalaxySnapshotStub& snapshot, const SeatId local_sea
     result.view = std::move(view);
     return result;
 }
+
+} // namespace
+
+ViewResult build_view(const GalaxySnapshotStub& snapshot, const SeatId local_seat) { return view_of(snapshot, local_seat); }
+ViewResult build_view(GalaxySnapshotStub&& snapshot, const SeatId local_seat) { return view_of(snapshot, local_seat); }
 
 Bounds pan_bounds(const GalaxyView& view) {
     Bounds box = view.bounds;

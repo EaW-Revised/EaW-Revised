@@ -990,7 +990,7 @@ void native_provider_isolation_contracts() {
 
 // Supporting composition fixture, with explicitly empty gameplay inputs. All
 // retained owners are production implementations; this is not opponent proof.
-void real_factory_contracts(bool configured_cadence, bool invalid_freestore, bool broken_library) {
+void real_factory_contracts(bool configured_cadence, bool invalid_freestore, bool broken_library, int freestore_fault) {
     std::string baseline, switch_baseline, broken_library_baseline;
     for (const auto workers : eawr::platform::determinism_worker_counts()) {
         auto executor = std::make_shared<eawr::platform::ThreadWorkerAdapter>(workers);
@@ -1048,8 +1048,14 @@ void real_factory_contracts(bool configured_cadence, bool invalid_freestore, boo
         }
         if (invalid_freestore) {
             setup->lifecycle.xml["data/xml/ai/players/fixture.xml"] = R"(<AIPlayerType><Name>Fixture</Name><GalacticFreeStoreScript>Broken</GalacticFreeStoreScript><Templates><Galactic>Default</Galactic></Templates><Difficulty_Adjustments><Normal>Normal</Normal></Difficulty_Adjustments></AIPlayerType>)";
-            setup->modules.emplace("Data/Scripts/FreeStore/Broken.lua", "require('BrokenChild')");
-            setup->modules.emplace("Data/Scripts/FreeStore/BrokenChild.lua", "T = { A = {nil, true}\n B = {nil, false} }");
+            // 0: a required child with a syntax error. 1 (audit S1): a failing root chunk. 2 (audit S1): the named file is not mounted.
+            // Each leaves player 1 without a freestore and the campaign goes on.
+            if (freestore_fault == 0) {
+                setup->modules.emplace("Data/Scripts/FreeStore/Broken.lua", "require('BrokenChild')");
+                setup->modules.emplace("Data/Scripts/FreeStore/BrokenChild.lua", "T = { A = {nil, true}\n B = {nil, false} }");
+            } else if (freestore_fault == 1) {
+                setup->modules.emplace("Data/Scripts/FreeStore/Broken.lua", "error('freestore root chunk fails')");
+            }
         }
         cp::GalacticAiRuntimeProviders providers;
         providers.execution_input = [](auto player, const auto&, const auto&, const auto&, const auto*) {

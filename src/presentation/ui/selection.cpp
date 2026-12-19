@@ -102,6 +102,12 @@ float drag_extent(const std::array<float, 2> start, const std::array<float, 2> e
     return std::max(std::abs(start[0] - end[0]), std::abs(start[1] - end[1]));
 }
 
+SelectionDrag selection_drag(const bool moved, const bool empty, const float extent, const float threshold) noexcept {
+    if (!moved) return SelectionDrag::none;
+    if (extent > threshold) return SelectionDrag::box;
+    return empty ? SelectionDrag::preview : SelectionDrag::none;
+}
+
 namespace {
 
 // The ray in a frame's model space: the frame may carry a uniform scale, so directions are solved

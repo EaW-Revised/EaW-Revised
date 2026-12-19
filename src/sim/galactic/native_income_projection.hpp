@@ -20,6 +20,8 @@ struct IncomeSourceTables {
     std::span<const EconomicSource> sources;
     std::span<const IncomeWithdrawal> withdrawn;
 };
+// Reconcile a staged or live roster without changing input tables or values.
+[[nodiscard]] bool reconcile_income_order(IncomeState&, const IncomeSourceTables&, std::span<const Planet>);
 [[nodiscard]] core::Result<std::vector<math::Fixed>> project_native_income_bonuses(
     const IncomeSourceTables*, std::span<const GamblingIncomeState>, std::span<const Planet>,
     std::span<const math::Fixed>, const PartitionExecutor&);
@@ -57,6 +59,7 @@ namespace eawr::sim::galactic {
 // to, and the per-planet income those sources give. Derived cache, never state: excluded from every hash and byte stream.
 struct IncomeProjectionBasis {
     std::shared_ptr<const session_detail::IncomeSourceRows> fleets, detached, landed, production, actors;
+    std::shared_ptr<const std::vector<PlanetId>> inactive_planets;
     std::shared_ptr<const std::vector<EconomicSource>> sources;
     std::optional<std::vector<std::pair<PlanetId, math::Fixed>>> income;
 };

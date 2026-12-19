@@ -98,6 +98,7 @@ struct CombatBonus final {
     bool enabled{true};
     std::vector<sim::tactical::TypeId> excluded_containers;
     bool apply_to_self{}; // WHE-53: source creation notification defaults off.
+    Fixed ability_recharge{}; // WAB-11, separate from the live combat stat array
     bool operator==(const CombatBonus&) const = default;
 };
 

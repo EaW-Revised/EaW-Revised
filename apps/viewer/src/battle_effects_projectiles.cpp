@@ -679,6 +679,10 @@ bool BattleEffects::draw_flying_projectiles(const sim::tactical::TacticalSnapsho
             centre = add(start, scale(sub(now, start), static_cast<float>(alpha)));
         } else if (visual.land_launch && latest.completed_tick() == visual.launch_tick) {
             centre = *visual.land_launch;
+            // The newer snapshot can show a bolt while the floor tick still
+            // poses the previous clip and facing. Don't freeze that preview
+            // as the origin of the upcoming firing tick's first segment.
+            if (alpha < 1.0 && previous.completed_tick() < visual.launch_tick) visual.land_launch.reset();
         }
         const auto direction = normalized(vec(projectile.step));
         if (!direction) continue;

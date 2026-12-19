@@ -156,6 +156,7 @@ struct MapMode::State final {
     std::unique_ptr<BattleEffects> battle_effects;
     // #84: the live battle's sound; `--eawr-audio on|off` (default on when interactive).
     std::unique_ptr<BattleAudio> battle_audio;
+    void prepare_battle_audio(Node3D& host, const EnqueueLoadStep& queue, const assets::Map* land_map = nullptr);
     std::string audio_argument;
     // RP-06/RP-07: the retreat countdown line is rebuilt only when the faction, the phase or the tick changes;
     // the parsed faction presentation and its localized text are read once per faction.
@@ -375,7 +376,6 @@ struct MapMode::State final {
     std::vector<std::uint64_t> pool_tokens;
     EawrProductionPanel::View production_view;
     presentation::ui::PoolLayoutCache production_pool_cache;
-    std::size_t production_pool_pending{};
     presentation::ui::BuildMenuCache production_menu_cache;
     // #944: the hero roster revision the HUD's tray last showed (none yet).
     std::optional<std::uint64_t> hero_tray_revision;
@@ -548,6 +548,7 @@ struct MapMode::State final {
     std::vector<std::pair<std::string, double>> minimap_height_units;
     MinimapSquadrons<sim::EntityId, sim::tactical::TypeId> minimap_squadrons;
     std::map<sim::tactical::TypeId, std::string> minimap_type_names;
+    std::map<sim::tactical::TypeId, std::size_t> minimap_land_companies;
     std::map<sim::tactical::TypeId, std::array<double, 3>> minimap_hazard_sizes;
     std::vector<presentation::ui::MinimapBackground> minimap_backgrounds;
     std::optional<FixedCamera> minimap_background_camera;
@@ -785,7 +786,8 @@ struct MapMode::State final {
     [[nodiscard]] bool finish_ready_space(bool ready);
     void install_land_move_trace_log();
     [[nodiscard]] bool ready_land_population(const assets::Map& map, std::vector<sim::RenderInstance>& instances,
-                                             sim::AssetId& next_asset, sim::EntityId& next_entity);
+                                             sim::AssetId& next_asset, sim::EntityId& next_entity,
+                                             std::optional<assets::Vec3f> land_fog_rgb);
     [[nodiscard]] std::string terrain_material_program() const;
     void record_terrain_slots(const terrain::Mesh& mesh);
     [[nodiscard]] bool upload_terrain_surface(const terrain::Mesh& mesh, const terrain::Chunk& chunk,
@@ -936,7 +938,7 @@ struct MapMode::State final {
     void compose_placement_instances(scene::VfsAssetCache& cache, PlacementComposition& work, std::vector<sim::RenderInstance>& instances, sim::EntityId& next_entity);
     [[nodiscard]] bool compose_placements(const assets::Map& map,
         std::vector<sim::RenderInstance>& instances, sim::AssetId& next_asset,
-        sim::EntityId& next_entity);
+        sim::EntityId& next_entity, std::optional<assets::Vec3f> land_fog_rgb);
     [[nodiscard]] bool verify_units(const std::vector<std::byte>& populated,
         const std::vector<std::byte>& terrain_only);
     void write_attached_owner(std::ostream& output, std::size_t index,

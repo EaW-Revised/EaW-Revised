@@ -1,4 +1,5 @@
 #include "legacy_family_support.hpp"
+#include "eawr/presentation/animation/land_treads.hpp"
 
 #include <array>
 #include <cmath>
@@ -171,8 +172,71 @@ void vegetation_contracts() {
         "MeshAdditive does not read the scene wind");
 }
 
+static void land_tread_contracts() {
+    namespace tread = presentation::animation::land_treads;
+    check(tread::enabled("Walk_Locomotor, tread_scroll, IDLE") && !tread::enabled("NO_TREAD_SCROLL")
+            && tread::tread_mesh("trEad_L") && tread::tread_mesh("TREAD_r")
+            && !tread::tread_mesh("tread sparks") && !tread::tread_mesh("hull"),
+        "only exact land behaviour and belt names qualify");
+    // A mod belt with a reversed upper run and a deliberately unrelated bone offset.
+    eawr::assets::Submesh belt;
+    belt.shader = "MeshBumpColorize.fx";
+    belt.vertices.resize(6);
+    for (std::size_t base : {0U, 3U}) {
+        const float z = base == 0 ? 2.0F : 0.0F;
+        belt.vertices[base].position = {-1, 0, z};
+        belt.vertices[base + 1].position = {1, 0, z};
+        belt.vertices[base + 2].position = {1, -4, z};
+        belt.vertices[base].texcoord[0] = {0, 1};
+        belt.vertices[base + 2].texcoord[0] = {base == 0 ? -2.0F : 2.0F, 0};
+    }
+    belt.indices = {0, 1, 2, 3, 4, 5};
+    std::array<float, 16> basis{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 2, 0, 0, 1};
+    const auto left = tread::bind(belt, basis, "0.25");
+    basis[12] = -2;
+    const auto right = tread::bind(belt, basis, "0.25");
+    const auto mapped = tread::bind(belt, basis, "");
+    check(left && right && mapped && mapped->cycles == 0.5 && left->cycles == 0.25
+            && left->lateral == 2 && right->lateral == -2 && !left->along_v,
+        "lower UV run, authored rate, model spacing and opposed track centres");
+    if (!left || !right) return;
+    tread::Motion a, b;
+    const tread::Sample start{}, moved{2, 0, 0}, turned{2, 0, 0.25};
+    check(a.advance(*left, 10, start, 2) && b.advance(*right, 10, start, 2),
+        "first visible samples start at authored offsets");
+    const auto straight = a.advance(*left, 10, moved, 2);
+    check(straight && (*straight)[0] == 0.25F && (*straight)[1] == 0 && b.phase == 0,
+        "scaled travel moves only the submitted instance");
+    check(!a.advance(*left, 10, moved, 2) && a.phase == 0.25, "pause and rest hold without a write");
+    static_cast<void>(b.advance(*right, 10, moved, 2));
+    const auto inner = a.advance(*left, 10, turned, 2);
+    const auto outer = b.advance(*right, 10, turned, 2);
+    check(inner && outer && near((*inner)[0], 0.125F) && near((*outer)[0], 0.375F),
+        "a pivot runs the two tracks in opposite directions");
+    b.previous.reset();
+    const tread::Sample revealed{1000, 3, 0};
+    const auto shown = b.advance(*right, 10, revealed, 2);
+    check(shown && near((*shown)[0], 0.375F), "no hidden travel on reappearance");
+    const auto reused = b.advance(*right, 11, start, 2);
+    check(reused && (*reused)[0] == 0, "another occupant cannot inherit a belt phase");
+    const auto reverse = b.advance(*right, 11, {-2, 0, 0}, 2);
+    check(reverse && (*reverse)[0] == 0.75F, "reverse travel wraps the phase backwards");
+    belt.vertices[5].texcoord[0] = {0, -2};
+    const auto mirrored = tread::bind(belt, basis, "0.25");
+    check(mirrored && mirrored->along_v && mirrored->cycles == -0.25,
+        "mod UV orientation selects the signed V axis");
+    check(!tread::bind(belt, basis, "0") && !tread::bind(belt, basis, "bad"),
+        "zero and invalid rates never opt into geometric spacing");
+    belt.vertices[5].texcoord[0] = {};
+    check(!tread::bind(belt, basis, "1"), "no guessed direction from the opposite run");
+    belt.vertices[5].texcoord[0] = {0, -2};
+    belt.shader = "MeshAdditive.fx";
+    check(!tread::bind(belt, basis, "1"), "ordinary effect clocks remain independent");
+}
+
 // MeshBumpColorize / RSkinBumpColorize sph_t2 (#199).
 void bump_colorize_contracts() {
+    land_tread_contracts();
     const legacy::Family& mesh = legacy::bump_colorize::mesh_family;
     const legacy::Family& rskin = legacy::bump_colorize::rskin_family;
     for (const legacy::Family* family : {&mesh, &rskin}) {
@@ -246,6 +310,11 @@ void bump_colorize_contracts() {
                     != std::string::npos
                 && source.find("instance uniform vec3 eawr_unit_light_scale = vec3(1.0);") != std::string::npos
                 && source.find("UV += eawr_uv_offset;") != std::string::npos
+                && source.find("instance uniform vec2 eawr_tread_offset = vec2(0.0);") != std::string::npos
+                && source.find("UV += eawr_tread_offset;") < source.find("texture(BaseTexture, UV)")
+                && source.find("UV += eawr_tread_offset;") < source.find("texture(NormalTexture, UV)")
+                && source.find("texture(BaseTexture, UV)") != std::string::npos
+                && source.find("texture(NormalTexture, UV)") != std::string::npos
                 && source.find("pow(n_dot_h, 16.0) * normal_texel.a") != std::string::npos
                 && source.find("mix(base.rgb, colorization * base.rgb, base.a)") != std::string::npos
                 && source.find("eawr_srgb_to_linear") == std::string::npos,

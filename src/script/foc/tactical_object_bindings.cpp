@@ -431,8 +431,8 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
     // Reinforce_Unit(type, position, player[, flag[, flag]]) (debug build, #8632). At least three arguments; the player must be
     // a player and the type an object type handle (a name string is a script error), the position anything that gives one.
     // A battle with no parent galactic mode (a skirmish) takes the unit into the player's reinforcement pool and brings it
-    // in at the position: here the same ordered creation Spawn_Unit makes (the nearest free spot, the arrival sequence of a
-    // reinforcement). The call answers a block and brings nothing in by itself: each IsFinished tries once while the unit
+    // in at the position: here the same ordered creation Spawn_Unit makes (the nearest free spot), arriving through a
+    // reinforcement's hyperspace arrival. The call answers a block and brings nothing in by itself: each IsFinished tries once while the unit
     // has not arrived, so a block no script polls never arrives. IsFinished is true once the unit's arrival flight is over, Result
     // then answers the units (a list of objects). The fifth argument (obey the reinforcement rules; true unless the script passes false) marks the
     // creation script_creation_obey_rules: the unit arrives only at a point its owner may bring a unit in at, the requested

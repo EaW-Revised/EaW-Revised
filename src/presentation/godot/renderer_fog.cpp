@@ -106,7 +106,8 @@ void GodotRenderer::Impl::reset_fog_stream(const std::uint64_t stream) {
     fog_->last_rejection.reset();
 }
 
-[[nodiscard]] core::Result<void> GodotRenderer::Impl::declare_fog_consumer(const sim::AssetId asset_id) {
+[[nodiscard]] core::Result<void> GodotRenderer::Impl::declare_fog_consumer(const sim::AssetId asset_id,
+    const std::optional<assets::Vec3f> land_prop_rgb) {
     const auto resource = resources_.find(asset_id);
     if (resource == resources_.end()) {
         return failure(diagnostic_codes::missing_asset,
@@ -125,7 +126,8 @@ void GodotRenderer::Impl::reset_fog_stream(const std::uint64_t stream) {
         return failure(fog_diagnostic_codes::unsupported_consumer,
             "asset " + std::to_string(asset_id) + " is not a fog-stub-v1 consumer: " + reason);
     }
-    FogConsumer& consumer = fog_consumers_.emplace(asset_id, FogConsumer{.kind = *kind}).first->second;
+    FogConsumer& consumer = fog_consumers_.emplace(asset_id,
+        FogConsumer{.kind = *kind, .land_prop_rgb = land_prop_rgb}).first->second;
     // A consumer declared while fog is enabled receives the current grid.
     // One whose fog variant fails is not declared: its default material
     // stays and the declarations are unchanged.
@@ -248,12 +250,14 @@ void GodotRenderer::Impl::unregister_external_fog_material(const GodotRenderer::
             evidence.fog_shader_code = utf8(rendering->shader_get_code(consumer.shader));
         }
         const RID& drawn = evidence.attached ? consumer.material : resource.material;
-        for (const std::string_view parameter : GodotFogBackend::parameters) {
+        const auto read_parameter = [&](const std::string_view parameter) {
             const Variant value = rendering->material_get_param(drawn,
                 StringName(String::utf8(parameter.data(), static_cast<int64_t>(parameter.size()))));
             evidence.fog_parameters.emplace_back(std::string(parameter),
                 utf8(Variant::get_type_name(value.get_type())) + ":" + utf8(value.stringify()));
-        }
+        };
+        for (const std::string_view parameter : GodotFogBackend::parameters) read_parameter(parameter);
+        if (consumer.land_prop_rgb) read_parameter("eawr_land_fog_rgb");
         result.push_back(std::move(evidence));
     }
     return result;
@@ -320,10 +324,11 @@ void GodotRenderer::Impl::apply_fog() {
 
 // The derived fog variant of a legacy adapter (see derived_legacy_fog_variant),
 // in the same shadow variant its default material was compiled in.
-[[nodiscard]] std::optional<std::string> GodotRenderer::Impl::derived_fog_source(const Resource& resource) {
+[[nodiscard]] std::optional<std::string> GodotRenderer::Impl::derived_fog_source(
+    const Resource& resource, const bool land_prop) {
     const auto selected = legacy_shader_source(resource.description);
     if (!selected) return std::nullopt;
-    auto derived = derived_legacy_fog_variant(*selected);
+    auto derived = derived_legacy_fog_variant(*selected, land_prop);
     if (!derived || !resource.shadow_receiving) return derived;
     return shadow_receiving_variant(*derived);
 }
@@ -387,8 +392,8 @@ void GodotRenderer::Impl::set_surface_material(
         const std::string family = derived ? resource.description.program
             : (alpha ? "BatchMeshAlpha" : "BatchMeshGloss");
         std::string source(alpha ? fixed_mesh_shader_alpha_fog : fixed_mesh_shader_opaque_fog);
-        if (derived) {
-            auto variant = derived_fog_source(resource);
+        if (derived || consumer.land_prop_rgb) {
+            auto variant = derived_fog_source(resource, consumer.land_prop_rgb.has_value());
             if (!variant) {
                 return pushed(diagnostic_codes::shader_compile_failed,
                     family + " has no derived fog-stub-v1 variant for asset " + std::to_string(asset_id));
@@ -456,6 +461,10 @@ void GodotRenderer::Impl::set_surface_material(
         rendering->material_set_shader(consumer.material, consumer.shader);
         configure_material(*rendering, resource.description, consumer.material, resource.texture,
             resource.binding_textures);
+        if (consumer.land_prop_rgb) {
+            const auto& rgb = *consumer.land_prop_rgb;
+            rendering->material_set_param(consumer.material, StringName("eawr_land_fog_rgb"), Vector3(rgb.x, rgb.y, rgb.z));
+        }
         if (resource.priority) rendering->material_set_render_priority(consumer.material, *resource.priority);
         set_surface_material(*rendering, resource, consumer.material);
     } else {

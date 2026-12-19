@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "eawr/core/script_profile.hpp"
 #include "sflua_metering.hpp"
 #include "sflua_sandbox_internal.hpp"
 
@@ -30,6 +31,17 @@ lua_CFunction sflua_metered_gfind();
 lua_CFunction sflua_metered_gsub();
 
 namespace sandbox_internal {
+
+int sandbox_pairs_body(lua_State* state);
+int sandbox_next_body(lua_State* state);
+int sandbox_foreach_body(lua_State* state);
+int sandbox_foreachi_body(lua_State* state);
+int sandbox_sort_body(lua_State* state);
+int sandbox_insert_body(lua_State* state);
+int sandbox_remove_body(lua_State* state);
+int sandbox_concat_body(lua_State* state);
+int sandbox_tostring_body(lua_State* state);
+int sandbox_loadstring_body(lua_State* state);
 
 const Table* check_table(lua_State* state, int index) {
     luaL_checktype(state, index, LUA_TTABLE);
@@ -73,12 +85,13 @@ int pairs_iterator(lua_State* state) {
 
 // pairs(t): iterates a snapshot of t's keys in canonical order, skipping keys
 // deleted since and reading current values; keys added since are not visited.
-int sandbox_pairs(lua_State* state) {
+int sandbox_pairs_body(lua_State* state) {
     Sandbox::Impl& sandbox = require_active(state);
     check_table(state, 1);
     lua_settop(state, 1);
     lua_pushvalue(state, 1);
     const ::std::size_t count = push_keys(sandbox, state, 1);
+    ::eawr::core::script_profile::set_units(count);
     lua_pushnumber(state, static_cast<lua_Number>(0));
     lua_pushnumber(state, static_cast<lua_Number>(static_cast<int>(count)));
     lua_pushcclosure(state, pairs_iterator, 4);
@@ -89,7 +102,7 @@ int sandbox_pairs(lua_State* state) {
 
 // next(t, k): the least current key greater than k (the least key for nil),
 // whether or not k is still present.
-int sandbox_next(lua_State* state) {
+int sandbox_next_body(lua_State* state) {
     Sandbox::Impl& sandbox = require_active(state);
     const Table* table = check_table(state, 1);
     lua_settop(state, 2);
@@ -119,6 +132,7 @@ int sandbox_next(lua_State* state) {
         if (best == nullptr || key_less(sandbox, key, best)) best = key;
     }
     charge(sandbox, state, visited);
+    ::eawr::core::script_profile::set_units(visited);
     if (best == nullptr) {
         lua_pushnil(state);
         return 1;
@@ -131,7 +145,7 @@ int sandbox_next(lua_State* state) {
 }
 
 // table.foreach(t, f) over the same snapshot as pairs.
-int sandbox_foreach(lua_State* state) {
+int sandbox_foreach_body(lua_State* state) {
     Sandbox::Impl& sandbox = require_active(state);
     check_table(state, 1);
     luaL_checktype(state, 2, LUA_TFUNCTION);
@@ -156,7 +170,7 @@ int sandbox_foreach(lua_State* state) {
 
 // table.sort: the upstream algorithm on a private copy, so a comparator can
 // neither see nor mutate a half-sorted table. Comparators may not write tables.
-int sandbox_sort(lua_State* state) {
+int sandbox_sort_body(lua_State* state) {
     Sandbox::Impl& sandbox = require_active(state);
     check_table(state, 1);
     const int count = luaL_getn(state, 1);
@@ -205,7 +219,7 @@ int argument_int(lua_State* state, int index) { return static_cast<int>(lua_tonu
 
 // luaB_tinsert: n = getn + 1, grown to a later position; elements pos..n-1
 // move up one.
-int sandbox_insert(lua_State* state) {
+int sandbox_insert_body(lua_State* state) {
     sflua_metering::StepUnits moves = 0;
     if (lua_istable(state, 1) && lua_gettop(state) != 2 && lua_isnumber(state, 2)) {
         const ::std::int64_t position = argument_int(state, 2);
@@ -216,7 +230,7 @@ int sandbox_insert(lua_State* state) {
 }
 
 // luaB_tremove: when n >= 1, elements pos+1..n move down one.
-int sandbox_remove(lua_State* state) {
+int sandbox_remove_body(lua_State* state) {
     sflua_metering::StepUnits moves = 0;
     if (lua_istable(state, 1) && lua_isnumber(state, 2)) {
         const ::std::int64_t size = luaL_getn(state, 1);
@@ -229,7 +243,7 @@ int sandbox_remove(lua_State* state) {
 // str_concat appends t[i..n] (n = getn for 0) and raises at the first value
 // that is not a string or number, so its loop never runs past the table's
 // entries plus one. Charges the elements it will visit.
-int sandbox_concat(lua_State* state) {
+int sandbox_concat_body(lua_State* state) {
     sflua_metering::StepUnits visited = 0;
     const bool valid_range = (lua_isnoneornil(state, 3) || lua_isnumber(state, 3)) &&
         (lua_isnoneornil(state, 4) || lua_isnumber(state, 4));
@@ -250,7 +264,7 @@ int sandbox_concat(lua_State* state) {
 
 // table.foreachi(t, f): luaB_foreachi, charging each call before making it,
 // so a C function f cannot run a table.setn-sized loop unmetered.
-int sandbox_foreachi(lua_State* state) {
+int sandbox_foreachi_body(lua_State* state) {
     Sandbox::Impl& sandbox = require_active(state);
     luaL_checktype(state, 1, LUA_TTABLE);
     const int count = luaL_getn(state, 1);
@@ -292,7 +306,7 @@ void append_hex(char*& out, ::std::uint64_t value, int digit_count = 16) noexcep
 // userdata print their identity in the retail "%p" shape (16 upper-case hex
 // digits), never an address. Host handles print (kind, id) as 8 and 16 hex
 // digits and take no identity, so their strings sort in canonical key order.
-int sandbox_tostring(lua_State* state) {
+int sandbox_tostring_body(lua_State* state) {
     luaL_checkany(state, 1);
     if (luaL_callmeta(state, 1, "__tostring")) return 1;
     switch (lua_type(state, 1)) {
@@ -355,7 +369,7 @@ int sandbox_gcinfo(lua_State* state) {
 // source byte, before it runs, so the same text exhausts the budget at the same point on every peer. The chunk runs
 // in the calling thread's globals, which are the sandbox's own: forbidden names are stubs there. Its prototypes are
 // not recorded, so a function still reachable at a save is refused by the saver, not saved as an unloadable chunk.
-int sandbox_loadstring(lua_State* state) {
+int sandbox_loadstring_body(lua_State* state) {
     Sandbox::Impl& sandbox = require_active(state);
     ::std::size_t length = 0;
     const char* text = luaL_checklstring(state, 1, &length);
@@ -411,6 +425,19 @@ Table* new_registry_table(lua_State* state, const char* name) {
     lua_rawset(state, LUA_REGISTRYINDEX);
     return table;
 }
+
+// #10939 script profile: each built-in is timed from outside. The wrappers hold no object with a destructor, because the
+// built-ins raise Lua errors with longjmp (an error skips the sample instead of unwinding a frame).
+int sandbox_pairs(lua_State* state) { return ::eawr::core::script_profile::timed_builtin(::eawr::core::script_profile::Builtin::pairs, sandbox_pairs_body, state); }
+int sandbox_next(lua_State* state) { return ::eawr::core::script_profile::timed_builtin(::eawr::core::script_profile::Builtin::next, sandbox_next_body, state); }
+int sandbox_foreach(lua_State* state) { return ::eawr::core::script_profile::timed_builtin(::eawr::core::script_profile::Builtin::foreach_, sandbox_foreach_body, state); }
+int sandbox_foreachi(lua_State* state) { return ::eawr::core::script_profile::timed_builtin(::eawr::core::script_profile::Builtin::foreachi, sandbox_foreachi_body, state); }
+int sandbox_sort(lua_State* state) { return ::eawr::core::script_profile::timed_builtin(::eawr::core::script_profile::Builtin::sort, sandbox_sort_body, state); }
+int sandbox_insert(lua_State* state) { return ::eawr::core::script_profile::timed_builtin(::eawr::core::script_profile::Builtin::insert, sandbox_insert_body, state); }
+int sandbox_remove(lua_State* state) { return ::eawr::core::script_profile::timed_builtin(::eawr::core::script_profile::Builtin::remove, sandbox_remove_body, state); }
+int sandbox_concat(lua_State* state) { return ::eawr::core::script_profile::timed_builtin(::eawr::core::script_profile::Builtin::concat, sandbox_concat_body, state); }
+int sandbox_tostring(lua_State* state) { return ::eawr::core::script_profile::timed_builtin(::eawr::core::script_profile::Builtin::tostring, sandbox_tostring_body, state); }
+int sandbox_loadstring(lua_State* state) { return ::eawr::core::script_profile::timed_builtin(::eawr::core::script_profile::Builtin::loadstring, sandbox_loadstring_body, state); }
 
 } // namespace sandbox_internal
 

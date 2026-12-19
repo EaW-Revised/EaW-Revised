@@ -204,6 +204,24 @@ const UpgradeProfile* EconomyRules::upgrade(const TypeId type) const noexcept {
     return found != upgrades.end() && found->type == type ? &*found : nullptr;
 }
 
+const CommandBonusProfile* EconomyRules::capture_upgrade(const TypeId type) const noexcept {
+    const auto found = std::lower_bound(command_bonuses.begin(), command_bonuses.end(), type,
+        [](const CommandBonusProfile& row, TypeId id) { return row.type < id; });
+    // A held effect has no live-body registrations. Never pay for a subset of a
+    // mixed card, even when a caller supplies already assembled economy rules.
+    if (found == command_bonuses.end() || found->type != type || !found->battlefield
+        || !found->enabled_players.empty() || (found + 1 != command_bonuses.end() && (found + 1)->type == type)
+        || found->capture_delta.raw() >= 0 || found->capture_delta.raw() <= -math::Fixed::scale
+        || found->specific_faction || found->apply_to_self || found->retreat_prevention || found->special_weapons
+        || found->reveal_delta.raw() || found->stealth_delta.raw() || found->bonus.ability_recharge.raw()
+        || !found->bonus.applicable.empty() || found->bonus.percentages != CombatBonuses{}) return nullptr;
+    const auto* card = upgrade(type);
+    return card && !card->level_up && !card->increments_tech && !card->removes_previous && card->bonuses.empty()
+        && card->income_modifiers.empty() && card->stealth_duration.empty() && card->ability_enables.empty()
+        && card->special_unlocks.empty() && !card->consume_after_special_fire && card->bounties.empty()
+        && !earner_stream(type) ? &*found : nullptr;
+}
+
 void normalize_economy(EconomyRules& rules, core::LoadNoteBuffer& notes) {
     constexpr auto unit = math::Fixed::scale;
     constexpr auto coordinate = max_motion_coordinate * unit;

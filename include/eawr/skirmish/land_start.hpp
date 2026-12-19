@@ -22,9 +22,11 @@ struct LandStartInputs {
     assets::Map map;
     std::vector<LandFactionStart> factions;
     bool human_vehicles_only{}; // one-switch vehicles-only land start for human slots; land only, no rules change
-    units::UnitTables static_tables; // scene types and every authored pre-built marker candidate
+    // Physical rows live in land_static_objects. The units vector holds only
+    // isolated menus for placed capture producers, never physical bindings.
+    units::UnitTables static_tables;
     // LE-LOADER: the build pads of static_tables (a type with TACTICAL_BUILD_OBJECTS) decoded as land types with their
-    // menus, prices, construction children and constructed types; empty when the map and its marker candidates have no pad.
+    // menus, prices, construction children and constructed types, plus the cards sold at placed capture points.
     // A caller that builds the physical bindings from its own tables adds these rows to them (see merge_land_pad_types).
     units::UnitTables pad_tables;
     // LC-44..52 (#5894): the GameConstants rows the land reinforcement reads, filled by read_land_start_inputs. The
@@ -32,7 +34,10 @@ struct LandStartInputs {
     sim::tactical::LandReinforcementRules reinforcement_constants;
     // LC-45 candidates only. The start checks the actual structure offers, bodies and static overrides.
     std::map<sim::tactical::TypeId, sim::math::Fixed> pad_prevention_radii;
+    std::optional<sim::math::Fixed> domination_seconds{}; // LC-71
 };
+// Decode isolated capture research from directly placed points.
+[[nodiscard]] core::Result<void> load_land_capture_menus(LandStartInputs& inputs, units::LoadInput load);
 // The pad types of `pads` that `tables` does not already hold, appended in `pads` order. Needed so the durability, combat and
 // sensor rows of pads, construction children and constructed structures reach the physical bindings.
 void merge_land_pad_types(units::UnitTables& tables, const units::UnitTables& pads);
@@ -49,6 +54,27 @@ struct LandStaticBinding {
     sim::math::Fixed scale_factor{sim::math::Fixed::from_raw(sim::math::Fixed::scale)};
     std::vector<units::CollisionMesh> collision_meshes;
 };
+
+// Setup-only WLAB-17 / WBP-06 data. The live member owns its pose and any future child links.
+struct LandDeployedSeller {
+    struct Offer {
+        sim::tactical::FactionId faction{};
+        sim::tactical::TypeId unfinished{}, replacement{};
+        std::optional<sim::math::Fixed> credits, seconds;
+        sim::tactical::BuildRequirements requirements;
+        std::optional<sim::tactical::PadSaleProfile> sale;
+        bool valid_terms{};
+    };
+    sim::tactical::TypeId type{};
+    units::LandDeployment::Clip deploy, undeploy;
+    sim::math::Fixed rate{};
+    sim::math::Vec3 attachment{}; // held DEPLOY point in the member's local frame
+    std::optional<sim::math::Fixed> blocking_radius;
+    std::optional<bool> child_persists, visible_when_empty;
+    std::vector<Offer> offers;
+    [[nodiscard]] std::optional<sim::math::Vec3> attachment_at(const sim::tactical::UnitState& member) const;
+};
+using LandDeployedSellers = std::map<sim::tactical::TypeId, LandDeployedSeller>;
 
 // L2b supplies effective profiles, movement masks, static occupations and their digest.
 // No stock locomotion, geometry, passability or capacity defaults are inferred here.
@@ -67,6 +93,7 @@ struct LandStartBindings {
     // WLAB-01 (#3238): the land ability rows of the selected companies, their members and the unlisted types. Bound to the
     // session's ability table; empty when no land row authors a kind of the vocabulary.
     sim::tactical::AbilityTable abilities;
+    LandDeployedSellers deployed_sellers; // optional, reconciled with product rules and live body profiles at setup
 };
 struct LandStart {
     SkirmishStart start;
@@ -127,8 +154,15 @@ struct LandContentInputs;
 // The collision ordering gate lists the classes of the selected companies only; the classes the offered companies add follow it in sorted
 // order (the assignment is unverified either way, see authored_land_content_inputs). A class of a selected company is not added.
 void add_offered_collision_classes(LandContentInputs& gates, const LandStartInputs&, std::span<const std::string> offered);
+
+// Pass the merged company and pad tables with the same mounted assets that supplied them.
+[[nodiscard]] LandDeployedSellers bind_land_deployed_sellers(const units::UnitTables&, const units::LoadInput&);
+
 // Authored path: derive physical bindings from the land tables; explicit test path stays above.
 [[nodiscard]] core::Result<LandStart> build_land_start(
     const Fixture&, const LandStartInputs&, const LandContentInputs&);
+// Compile clocks, held attachment and eligible offers into land content. Also return the raw seller inputs.
+[[nodiscard]] core::Result<LandStart> build_land_start(
+    const Fixture&, const LandStartInputs&, const LandContentInputs&, const units::LoadInput&, LandDeployedSellers&);
 
 } // namespace eawr::skirmish

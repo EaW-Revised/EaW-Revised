@@ -539,6 +539,10 @@ void encode(Encoder& out, const UnitType& unit) {
         // The fire-range slot is hashed only when authored, so tables without it keep their identity.
         for (std::size_t slot = 0; slot < 6; ++slot) out.fixed(bonus.percentages[slot]);
         if (bonus.percentages[6].raw() != 0) out.fixed(bonus.percentages[6]);
+        if (bonus.ability_recharge != Fixed{}) {
+            out.text("land-ability-recharge-v1");
+            out.fixed(bonus.ability_recharge);
+        }
         if (bonus.apply_to_self) out.text("command-bonus-creation-self-v1");
     });
     out.fixed(unit.follow_distance);
@@ -1310,6 +1314,19 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
             });
         });
     }
+    // #10877: keep the old bytes for tables without ordinary land clearance, including jump-only offsets.
+    if (tables.domain == sim::tactical::BattleDomain::land) {
+        const auto has_clearance = [](const LandCompany& company) {
+            return std::any_of(company.locomotion.begin(), company.locomotion.end(),
+                [](const LandLocomotionData& row) { return row.clearance.has_value(); });
+        };
+        if (std::any_of(tables.land_companies.begin(), tables.land_companies.end(), has_clearance)) {
+            out.text("land-member-clearance-v1");
+            out.each(tables.land_companies, [&](const LandCompany& company) {
+                out.each(company.locomotion, [&](const LandLocomotionData& row) { out.fixed(row.clearance); });
+            });
+        }
+    }
     // LR4-05/06 (#6993): what a producer's menu charges for a company is gameplay content. A trailing record, written only when a
     // company authors a purchase row, so a table without one keeps its bytes.
     if (tables.domain == sim::tactical::BattleDomain::land) {
@@ -1340,7 +1357,12 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
     // G-01: containment inputs are part of the land content identity.
     if (tables.domain == sim::tactical::BattleDomain::land) {
         out.text("land-garrison-v2");
+        // LC-53: identify the structure rows in the same team, member and static order.
+        std::vector<std::uint32_t> structures;
+        std::uint32_t ordinal{};
         const auto garrison = [&](const LandGarrisonData& row) {
+            if (row.structure) structures.push_back(ordinal);
+            ++ordinal;
             out.flag(row.entrant); out.flag(row.host); out.flag(row.hovering);
             out.texts(row.categories); out.u32(row.value); out.u32(row.slots); out.u32(row.guns);
             out.fixed(row.radius); out.fixed(row.enter_distance); out.fixed(row.exit_distance); out.fixed(row.scale);
@@ -1353,6 +1375,10 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
         out.each(tables.land_static_objects, [&](const LandStaticObject& row) {
             out.text(row.id); garrison(row.garrison);
         });
+        if (!structures.empty()) {
+            out.text("land-garrison-structures-v1");
+            out.each(structures, [&](std::uint32_t index) { out.u32(index); });
+        }
     }
     if (tables.domain == sim::tactical::BattleDomain::land && !tables.land_movement_classes.empty()) {
         out.text("land-movement-classes-v1");
@@ -1391,6 +1417,11 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
             out.fixed(row.capture_radius); out.fixed(row.capture_seconds);
             out.u64(static_cast<std::uint64_t>(row.additional_population_capacity));
         });
+        if (std::any_of(tables.land_static_objects.begin(), tables.land_static_objects.end(),
+                [](const auto& row) { return row.domination_relevant; })) {
+            out.text("land-domination-points-v1");
+            out.each(tables.land_static_objects, [&](const auto& row) { out.flag(row.domination_relevant); });
+        }
         if (std::any_of(tables.land_static_objects.begin(), tables.land_static_objects.end(),
                 [](const auto& row) { return !row.lua_script.empty(); })) {
             out.text("land-object-scripts-v1");

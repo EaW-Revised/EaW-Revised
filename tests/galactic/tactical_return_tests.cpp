@@ -1154,6 +1154,14 @@ void countdown_turn() {
         auto unlocked = setup; unlocked.campaign->ability_locks.clear();
         expect(checked(tactical::TacticalSession::create(unlocked, binding)).state_sha256()
             != checked(tactical::TacticalSession::create(setup, binding)).state_sha256(), "WST-41: the battle applies the lock");
+        auto blocked = setup; blocked.campaign->retreat_blocked = {1};
+        const auto blocked_replay = checked(tactical::TacticalSession::create(blocked, binding)).record();
+        expect(checked(tactical::parse_replay(checked(tactical::write_replay(blocked_replay)))).setup.campaign->retreat_blocked
+            == blocked.campaign->retreat_blocked, "WST-43: the retreat blocks survive the replay encoding");
+        auto held = checked(tactical::TacticalSession::create(blocked, binding));
+        okay(held.submit({{0, 1, 1}, {}, tactical::RetreatPayload{tactical::RetreatAction::start}}));
+        static_cast<void>(checked(held.step(executor)));
+        expect(held.retreat_state().phase == tactical::RetreatPhase::idle, "WST-43: a blocked player's retreat does not start");
         // WST-41: the battle plot's own lock acts from the tick it is issued, and the recording replays it.
         auto story_setup = unlocked; story_setup.story = tactical::StoryBattleSetup{};
         auto plain = checked(tactical::TacticalSession::create(story_setup, binding));

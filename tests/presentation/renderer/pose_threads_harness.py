@@ -43,6 +43,7 @@ template<class T> struct Result {
 };
 }
 namespace sim {
+namespace tactical { enum class BattleDomain { space, land }; }
 using EntityId = std::uint64_t; using AssetId = std::uint64_t;
 struct RenderInstance {
     EntityId entity_id{}; AssetId asset_id{};
@@ -196,8 +197,10 @@ struct HardpointArt { bool attached_model,damage_decal; };
 HardpointArt hardpoint_art(HardpointState state) { return {state!=HardpointState::destroyed,state==HardpointState::damaged}; }
 }
 struct SpacePopulation {
+    sim::tactical::BattleDomain battle=sim::tactical::BattleDomain::space;
+    sim::tactical::BattleDomain domain() const { return battle; }
     struct LivePose {
-        struct TurretPose { sim::math::Fixed yaw{},pitch{}; bool barrel{},xy_only{}; };
+        struct TurretPose { sim::math::Fixed yaw{},pitch{}; bool xy_only{},barrel{}; };
         struct Hardpoint { std::uint32_t hardpoint{}; TurretPose angles; };
         std::size_t ship{}; std::optional<TurretPose> turret; std::vector<Hardpoint> hardpoint_turrets;
     };
@@ -221,6 +224,7 @@ struct SpacePopulation {
         bool shield{},cloak{},cloak_hidden{};
         std::optional<HardpointGate> gate;
         std::optional<std::uint32_t> model_mesh{};
+        bool skinned=true;
     };
     using GatedInstance = Piece;
     struct Index {
@@ -343,8 +347,84 @@ SpacePopulation turret_population() {
 }
 std::vector<SpacePopulation::LivePose> requests() {
     using Angles=SpacePopulation::LivePose::TurretPose;
-    const Angles a{{1024},{512},true,false};
+    const Angles a{{1024},{512},false,true};
     return {{0,a,{{7,a},{8,a}}},{1,a,{{9,a}}},{2,a,{}}};
+}
+void check_land_turrets(const particles::StepExecutor* workers) {
+    auto p=turret_population();
+    p.battle=sim::tactical::BattleDomain::land;
+    GodotRenderer r;
+    auto units=requests();
+    units.resize(1);
+    auto& tank=units.front();
+    tank.hardpoint_turrets.clear();
+    // Mixed surfaces on both hull and attachment. The renderer refuses skin uploads to plain meshes.
+    const auto attached=p.pieces_.back();
+    for (auto piece : {p.pieces_.front(),attached}) {
+        piece.skinned=false;
+        piece.instance.entity_id+=1000;
+        p.piece_index_.rows[0].push_back(p.pieces_.size());
+        p.pieces_.push_back(piece);
+    }
+    // The clip has just sampled the hull. Its translation must survive yaw and barrel pitch.
+    const std::array<SpacePopulation::LiveClipPose,1> clips{{{0}}};
+    auto& hull=p.contact_bones_[0];
+    hull[0].model_asset[12]=17;
+    assert(p.pose_live_turrets(r,units,clips,workers));
+    const auto& body=*p.turret_bindings_[0];
+    assert(body.applied && body.applied->yaw.raw()==tank.turret->yaw.raw());
+    assert(hull[0].model_asset[12]==17 && hull[0].model_asset[1]>0 && hull[1].model_asset[2]<0);
+    assert(r.uploads.size()==1 && r.uploads[0].bones==bytes(body.pose.bones));
+    const auto aimed=hull[0].model_asset[1];
+    // No clip on the next sample. Restore bind, even after an omitted (fogged) frame.
+    r.uploads.clear();
+    assert(p.pose_live_turrets(r,{},{},workers) && r.uploads.empty());
+    assert(p.pose_live_turrets(r,units,{},workers));
+    assert(hull[0].model_asset[12]==0 && hull[0].model_asset[1]==aimed);
+    if (workers) {
+        auto rejected=turret_population();
+        rejected.battle=sim::tactical::BattleDomain::land;
+        GodotRenderer failing;
+        failing.fail_entity=10;
+        assert(!rejected.pose_live_turrets(failing,units,{},workers));
+        assert(!rejected.turret_bindings_[0]->applied);
+    }
+
+    // An unresolved object bone must not compound a valid inline mount's previous rotation.
+    p.turret_bindings_[0].reset();
+    tank.hardpoint_turrets={{8,*tank.turret}};
+    r.uploads.clear();
+    assert(p.pose_live_turrets(r,units,{},workers));
+    assert(p.pose_live_turrets(r,units,{},workers));
+    assert(r.uploads.size()==2 && r.uploads[0]==r.uploads[1]);
+
+    // A mount-only body with two inert slots and six independently posed attached guns.
+    tank.turret.reset();
+    tank.hardpoint_turrets.clear();
+    auto& mounts=p.hardpoint_turret_bindings_[0];
+    for (std::uint32_t slot=2;slot<=7;++slot) {
+        if (slot!=7) {
+            auto piece=attached;
+            piece.gate->hardpoint=slot;
+            piece.instance.entity_id=100+slot;
+            p.piece_index_.rows[0].push_back(p.pieces_.size());
+            p.pieces_.push_back(piece);
+            mounts[slot]=binding();
+        }
+        SpacePopulation::LivePose::TurretPose angles;
+        angles.yaw.value=static_cast<int>(slot)*sim::math::Fixed::scale;
+        tank.hardpoint_turrets.push_back({slot,angles});
+    }
+    r.uploads.clear();
+    assert(p.pose_live_turrets(r,units,{},workers) && r.uploads.size()==6);
+    float previous=0;
+    for (std::uint32_t slot=2;slot<=7;++slot) {
+        const auto& mount=mounts.at(slot);
+        const auto& upload=r.uploads[slot-2];
+        assert(upload.entity==(slot==7 ? 11 : 100+slot) && upload.bones==bytes(mount.pose.bones));
+        assert(mount.applied && mount.pose.bones[0].model_asset[1]>previous);
+        previous=mount.pose.bones[0].model_asset[1];
+    }
 }
 SpacePopulation visibility_population() {
     SpacePopulation p;
@@ -439,6 +519,7 @@ int main() {
         && turret_renderer.uploads[2].entity==11 && turret_renderer.uploads[3].entity==10);
     auto visibility=visibility_population(); visibility.refresh_instances(nullptr);
     assert(GodotRenderer::builds==0 && visibility.piece_visibility_.empty());
+    check_land_turrets(nullptr);
     {
         auto p=visibility_population(); p.live_script_hidden_meshes_.resize(3);
         p.pieces_[3].model_mesh=8; p.refresh_instances(nullptr);
@@ -497,6 +578,7 @@ int main() {
         assert(retry.idle_sample_failures_==0 && retry_renderer.uploads==idle_renderer.uploads);
         same_contacts(retry,idle); // resets failed preparation before serial rebuild
         check_idle_reuse(executor,failed);
+        check_land_turrets(&executor);
 
         auto t=turret_population(); GodotRenderer r; GodotRenderer::builds=0;
         assert(t.pose_live_turrets(r,poses,{},&executor));

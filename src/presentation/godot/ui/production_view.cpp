@@ -446,8 +446,11 @@ void EawrProductionPanel::update_text() {
     if (setup_.population) tactical_population_.update(*this, *setup_.population,
         String::utf8(view_.tactical_population.c_str()), setup_.placement(), setup_.space());
     tech_text_ = view_.tactical_tech ? model::tactical_tech_text(setup_.tech_label, *view_.tactical_tech) : std::string{};
+    // The left-aligned land label shares a row with the right-aligned credit readout.
+    const bool land_credits = view_.tactical_tech && !view_.tactical_tech->space && setup_.credits;
     if (setup_.tactical_tech) tactical_tech_.update(*this, *setup_.tactical_tech,
-        String::utf8(tech_text_.c_str()), setup_.placement(), setup_.space());
+        String::utf8(tech_text_.c_str()), setup_.placement(), setup_.space(), 1.0F, false,
+        land_credits ? &tactical_credits_.text_rect : nullptr);
     // PU-66: the pool slots' "x<n>" and the population, on the open pane only.
     if (setup_.pane) {
         const model::HudReinforcePane& pane = *setup_.pane;

@@ -1919,8 +1919,10 @@ void test_spawn_unit_open_position() {
             {{-3000, -1000, 3000, 5000}}},
         {"a unit sent into hyperspace in the same tick still blocks where it stood", at(0, 2000), {-150, -150, 150, 150},
             {{-150, 1850, 150, 2150}}, tactical::script_creation_faces_origin, true},
+        // TL-20: it arrives through a reinforcement's hyperspace arrival, so in its first frame it is D behind its point along
+        // its owner's facing (+x here, PU-35).
         {"a Reinforce_Unit single ship stays on the blocked point (PL-08)", at(4000, 4000), {-150, -150, 150, 150}, {},
-            tactical::script_creation_reinforcement, false, std::array<double, 2>{4000, 4000}},
+            tactical::script_creation_reinforcement, false, std::array<double, 2>{4000 - real(tactical::arrival_tail(0)), 4000}},
     };
     for (auto& row : cases) {
         if (!row.expected) row.expected = first_free(real(row.point.x), real(row.point.y), made_model_box, row.blockers);

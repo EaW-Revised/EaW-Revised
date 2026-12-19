@@ -46,8 +46,16 @@ Nothing here reaches the simulation.
   the unit between anchors; the lift does not guarantee clearance on every possible terrain.
   The faction's `Land_Mode_Selection_Blob_Material_Name` resolves to the material's authored
   `Texture_Name_2`; missing material or texture emits a load note and uses the space ring. The
-  land material's stencil mask is not drawn (project policy as WU-02). How FoC conforms the blob
+  land material's stencil mask is WU-02b. How FoC conforms the blob
   to uneven ground is not captured.
+- WU-02b (land; data: `ShadowBlobMaterials.xml`, `BlobStencilMasked.fx`; retail stills, Naboo). A selected company with a team has
+  one ring round the team, its side the team type's `Select_Box_Scale` x `Scale_Factor` (stock Stormtrooper team 65); a company
+  without a team has a ring per body. The material's first texture is a cut-out disc just inside the ring: rings are not drawn
+  inside any selected unit's disc, so the rings of neighbouring squads merge into one outline. The remake marks the discs in
+  the stencil and draws each ring outside them. Space rings are not masked (project policy, WU-02).
+- WU-02c (land; debug build GSM-01..04; data). A garrison unit (WU-37) uses the faction's
+  `Land_Mode_Garrison_Selection_Blob_Material_Name` (`Selection_Garrison_Land`, a thinner green ring) instead of the ordinary
+  one. A multiplayer skirmish's starting squads are garrison units (LC-104).
 - WU-03. A selected squadron shows the circle of each of its craft (fighter 70 x 0.7 = 49 units).
 - Not drawn: the hover highlight blob of own units (`SpaceModeHighlightBlob`; its material is not
   identified, fidelity list).
@@ -148,6 +156,17 @@ The viewer reads `Health_Bar_Scale`, `Min_Health_Bar_Scale` and `Health_Bar_Spac
 from effective GameConstants XML (WSU-51/53). Team brackets replace the bounds lift
 with `Team_Healthbar_Offset` (WSU-54); squadron containers still have no space bracket.
 Missing or malformed constants are diagnosed and their dependent display is omitted.
+
+On land, an original Naboo close-up shows one short green bar over the selected infantry
+squad with the pointer away. The viewer groups visible pick bodies by the selected squad
+root. The command wrapper has no hull. For a team the viewer takes the mean display health
+of visible members, centres the bracket over their posed bounds and applies the team offset.
+It reads the team's bracket size and hide flag, using the small bar when no size is authored.
+A vehicle with its own command wrapper uses the body's bounds, health and any authored shield
+pool. The viewer caps member bars at reference size unless the authored minimum is larger.
+The averaging, close-zoom cap and exact placement are presentation choices pending comparison
+with damaged teams at different zoom levels. No team shield pool is inferred from member health.
+
 Selection reads both authored drag distances for box drawing, release and the
 right-button compass/cancel classification (selection S-2/O-2).
 - WU-49 (debug build) (legacy EAWR-8668). One collection feeds both identity displays: the space grab-bar update walks
@@ -405,7 +424,10 @@ by this path: AO-02 sets the texture directly through the ability art lookup. Th
   unit: for each starting object it creates one new escort object per entry of the object type's
   `Space_Escort_Unit_Types`, flagged as an escort, and the battlefield object placed for any
   escort-flagged parent (also each member ship of an escort-flagged fleet) is set as a garrison unit.
-  Skirmish starts use a separate path that creates no escorts, so their starting units stay unmarked.
+  Space skirmish starts use a separate path that creates no escorts, so their starting units stay unmarked. Land starting
+  forces are the player's free garrison (LC-104) and their members are marked, as are the members of a company landed
+  from a pending garrison entry (LC-105): the retail still on Naboo shows the flag on all four starting squads. The remake
+  publishes the mark from the registration.
   The remake marks the escort objects of a space entry the same way, from the type data (no fixed
   type list), and records the initial marks in the replay header (extension 22) so a replay restores
   them. Evidence: debug build, starting-force creation for both sides of a space conflict and the
@@ -520,6 +542,11 @@ by this path: AO-02 sets the texture directly through the ability art lookup. Th
   reticle under the pointer keeps its unit hovered, so moving onto a reticle beyond the hull's pick
   volume keeps the reticles. A right click on it orders the selection to attack that hardpoint of its
   unit ([space orders](space-orders.md) OR-20); a left click selects its unit (project choice, unverified).
+  In land skirmish a hostile reticle targets the marked body and slot. As a project control, a plain
+  right click on an owned carrier or structure's reticle uses the same boarding or unload rules as
+  its hull ([land combat](walks/land-combat.md) LC-97 and LC-98). The marker identifies the body
+  even over empty ground or another unit. If no selected entrant qualifies or there is nobody to
+  unload, the host refuses the order and the click does not also move the selection.
 - WU-42 (specific-hardpoint attack orders, debug build). After an attack order on a hardpoint its reticle flashes for 60 render
   services: it shows the `_Tracked` art, half its width and height for the first three services and
   then toggling between half and full size every three, whether or not the pointer is over the unit.

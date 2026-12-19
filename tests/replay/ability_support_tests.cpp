@@ -581,6 +581,133 @@ void test_passive_damage_aura() {
     }
 }
 
+// BHR-10, WSH-01, WSH-13: a placed map marker that authors automatic healing has no hull, no motion and a neutral owner. It
+// serves while it exists and heals for the conflict's defender, the campaign setup's recorded defender: allies of that player
+// inside the range, the lowest first. Without a recorded defender it heals no one, though its due deadline still advances.
+// The defender survives the replay and a checkpoint; a campaign setup without one writes the same bytes after a round trip.
+void test_neutral_marker_healing() {
+    constexpr tactical::TypeId marker_type = 50, ship_type = 100;
+    constexpr eawr::sim::EntityId marker = 10, first_ship = 20, second_ship = 21, far_ship = 22;
+    constexpr tactical::FactionId neutral_faction = 13;
+    for (const std::optional<tactical::PlayerId> defender : {std::optional<tactical::PlayerId>{1}, std::optional<tactical::PlayerId>{2},
+                                                             std::optional<tactical::PlayerId>{}}) {
+        tactical::TacticalSetup initial;
+        initial.seed = 7912;
+        initial.players = {{1, 1, 11, tactical::player_flag_commandable}, {2, 2, 12, tactical::player_flag_commandable},
+            {3, 3, neutral_faction, 0}};
+        initial.units = {{marker, marker_type, 3, at(0, 0), math::identity_quat(), {}},
+            {first_ship, ship_type, 1, at(300, 0), math::identity_quat(), {}},
+            {second_ship, ship_type, 2, at(200, 100), math::identity_quat(), {}},
+            {far_ship, ship_type, 1, at(1500, 0), math::identity_quat(), {}}};
+        initial.first_free_entity_id = 23;
+        tactical::EconomyRules economy;
+        economy.campaign = true;
+        for (const tactical::PlayerId id : {1U, 2U}) {
+            tactical::EconomyPlayer account; account.player = id; account.population_cap = 99;
+            account.start_tech = 1; account.max_tech = 5; account.credit_cap = units(10000);
+            economy.players.push_back(account);
+        }
+        initial.campaign = tactical::CampaignBattleSetup{};
+        initial.campaign->players = economy.players;
+        initial.campaign->defender = defender;
+        auto health = durability();
+        health.profiles.clear(); // the marker type has no durability row, as in the loaded data
+        tactical::DurabilityProfile hull_row; hull_row.type_id = ship_type; hull_row.max_hull = units(1000);
+        health.profiles.push_back(hull_row);
+        tactical::CombatTable combat;
+        combat.pad_neutral_factions = {neutral_faction};
+        tactical::CombatProfile ship; ship.type_id = ship_type; ship.category_bits = 1;
+        combat.profiles.push_back(ship);
+        tactical::AbilityTable abilities;
+        tactical::UnitAbilityProfile bay; bay.type_id = marker_type;
+        tactical::SpecialAbilityProfile heal; heal.name = "Bay_Heal"; heal.kind = tactical::SpecialAbilityKind::force_healing;
+        heal.style = tactical::SpecialActivationStyle::space_automatic; heal.initially_enabled = true;
+        heal.heal_range = units(500); heal.heal_amount = units(25); heal.heal_interval_frames = 30; heal.single_target_heal = true;
+        heal.filter.applicable_categories = 1;
+        bay.special.push_back(heal); abilities.profiles.push_back(bay);
+        expect(static_cast<bool>(tactical::validate_abilities(abilities)), "BHR-10: the marker healing table is valid");
+        const auto submit_all = [&](tactical::TacticalSession& target) {
+            for (const eawr::sim::EntityId id : {first_ship, second_ship, far_ship})
+                expect(static_cast<bool>(target.submit(command(1, 1, id, id, tactical::DamagePayload{units(400), tactical::hull_target}))),
+                    "BHR-10: ship damage submits");
+        };
+        const auto create = [&] {
+            return tactical::TacticalSession::create(initial, {}, health, {}, std::nullopt, combat, {}, abilities, economy);
+        };
+        auto made = create();
+        expect(static_cast<bool>(made), "BHR-10: the marker healing session creates");
+        if (!made) { std::cerr << made.error().message << '\n'; continue; }
+        auto session = std::move(made.value());
+        expect(!session.durability_state(marker), "BHR-10: the marker has no hull");
+        submit_all(session);
+        const eawr::platform::ThreadWorkerAdapter executor(2);
+        std::vector<std::string> hashes;
+        std::size_t pulses_first = 0, pulses_second = 0;
+        for (std::uint64_t tick = 0; tick <= 150; ++tick) {
+            const auto stepped = session.step(executor);
+            expect(static_cast<bool>(stepped), "BHR-10: the marker healing tick advances");
+            if (!stepped) break;
+            hashes.push_back(stepped.value().state_sha256);
+            for (const auto& event : stepped.value().snapshot->combat_events()) {
+                if (event.kind != tactical::CombatEventKind::heal_pulse) continue;
+                expect(event.shooter == marker && event.target != far_ship, "BHR-10: the marker heals inside its range only");
+                pulses_first += event.target == first_ship ? 1U : 0U;
+                pulses_second += event.target == second_ship ? 1U : 0U;
+            }
+        }
+        const auto hull = [&](const eawr::sim::EntityId id) { return session.durability_state(id)->hull.raw(); };
+        if (!defender) {
+            expect(pulses_first == 0 && pulses_second == 0 && hull(first_ship) == units(600).raw() && hull(second_ship) == units(600).raw(),
+                "WSH-01: a neutral healer with no conflict defender heals no one");
+            expect(session.ability_state(marker)->special.slots[0].next_service_frame > 120,
+                "WSH-06: the neutral healer's due deadline advances without a recipient");
+        } else {
+            const auto served = *defender == 1 ? first_ship : second_ship;
+            const auto other = *defender == 1 ? second_ship : first_ship;
+            const auto pulses = *defender == 1 ? pulses_first : pulses_second;
+            expect(pulses >= 4 && (*defender == 1 ? pulses_second : pulses_first) == 0,
+                "WSH-01: a neutral healer heals the defender's side only");
+            expect(hull(served) == units(600).raw() + static_cast<std::int64_t>(pulses) * units(25).raw() && hull(other) == units(600).raw(),
+                "BHR-10: each pulse adds the authored amount to the defender's unit");
+        }
+        expect(hull(far_ship) == units(600).raw(), "BHR-10: a unit outside the range is never healed");
+        const auto encoded = tactical::write_replay(session.record());
+        expect(static_cast<bool>(encoded), "BHR-10: marker healing replay writes"); if (!encoded) continue;
+        const auto parsed = tactical::parse_replay(encoded.value());
+        expect(static_cast<bool>(parsed) && parsed.value().setup.campaign && parsed.value().setup.campaign->defender == defender,
+            "WSH-01: the replay keeps the recorded defender, and an absent one stays absent");
+        if (!parsed) continue;
+        const auto rewritten = tactical::write_replay(parsed.value());
+        expect(rewritten && rewritten.value() == encoded.value(), "WSH-01: a campaign setup round-trips to the same bytes");
+        auto replay = tactical::TacticalSession::from_replay(parsed.value(), {}, health, {}, std::nullopt, combat, {}, abilities, economy);
+        expect(static_cast<bool>(replay), "BHR-10: marker healing replay creates");
+        if (replay) for (const auto& hash : hashes) {
+            const auto step = replay.value().step(executor);
+            expect(step && step.value().state_sha256 == hash, "BHR-10: marker healing replays identically");
+        }
+        auto first = create();
+        auto second = create();
+        expect(static_cast<bool>(first) && static_cast<bool>(second), "BHR-10: the checkpoint sessions create");
+        if (!first || !second) continue;
+        auto original = std::move(first.value());
+        auto restored = std::move(second.value());
+        submit_all(original);
+        for (std::uint64_t tick = 0; tick < 75; ++tick) static_cast<void>(original.step(executor));
+        const auto saved = original.save_checkpoint_state();
+        expect(static_cast<bool>(saved), "BHR-10: the mid-run checkpoint saves");
+        if (!saved) continue;
+        submit_all(restored);
+        const auto loaded = restored.load_checkpoint_state(saved.value());
+        expect(static_cast<bool>(loaded), "BHR-10: the mid-run checkpoint loads");
+        if (!loaded) { std::cerr << loaded.error().message << '\n'; continue; }
+        for (std::uint64_t tick = 75; tick <= 150; ++tick) {
+            const auto stepped = restored.step(executor);
+            expect(stepped && stepped.value().state_sha256 == hashes[tick], "BHR-10: a restored marker-healing run matches the uninterrupted run");
+            if (!stepped) break;
+        }
+    }
+}
+
 // WSH-13: a squadron company (the team container) has no hull. Its Force_Healing_Ability serves while the company
 // exists: it heals, or passively damages, from the company's own position without durability, with the ordinary due,
 // range, filter, single-target (lowest percent) and ordering rules. The company is never a recipient and no other

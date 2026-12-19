@@ -1579,7 +1579,7 @@ struct MapMode::State::ReadyLoad final {
                     .selection = {0, state.live_session->local_player()}, .derive_legacy_stages = true});
                 if (!enabled) return state.fail_ready(core::format_diagnostic(enabled.error()));
             }
-            if (!state.ready_land_population(map, instances, next_asset, next_entity)) return false;
+            if (!state.ready_land_population(map, instances, next_asset, next_entity, context.land_fog_rgb)) return false;
             if (context.incremental && state.live_session && !state.options.attract && !state.menu_handler) {
                 state.menu_host = &host;
                 context.enqueue([&state, enqueue = context.enqueue] { return state.queue_game_menu_prewarm(enqueue); });

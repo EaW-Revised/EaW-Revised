@@ -983,14 +983,14 @@ std::optional<std::size_t> LiveSessionView::grow_land_transport(const units::Lan
     return ship;
 }
 
-// #10721: the breakoff props follow the unit into its slot; debris_ is null on land and before attach_debris.
+// The breakoff props follow the unit into its slot, including landed members.
 void LiveSessionView::bind_debris(const sim::EntityId entity, const std::size_t ship) {
-    if (!debris_ || !tables_ || !content_ || !arrival_slots_.population || !arrival_slots_.renderer
+    if (!debris_ || !tables_ || !effects_combat() || !arrival_slots_.population || !arrival_slots_.renderer
         || !arrival_slots_.filesystem) return;
     adopt_composed_slots(arrival_slots_.population->placed_units());
     const PlayUploads play_uploads(arrival_slots_.renderer, phase_ == Phase::running);
-    debris_->bind(entity, ship, *tables_, content_->combat, placed_ships_, *arrival_slots_.population,
-                  *arrival_slots_.renderer, *arrival_slots_.filesystem);
+    debris_->bind(entity, ship, *tables_, *effects_combat(), placed_ships_, *arrival_slots_.population,
+                  *arrival_slots_.renderer, *arrival_slots_.filesystem, battle_frame_.reached);
 }
 
 std::optional<std::size_t> LiveSessionView::grow_launch_slot(const sim::EntityId entity,
@@ -1105,7 +1105,8 @@ std::optional<std::size_t> LiveSessionView::grow_launch_slot(const sim::EntityId
             return std::any_of(model->abilities.begin(), model->abilities.end(),
                 [&](const auto& row) { return row.type == ability; });
         };
-        ship.land_motion = landed_member; // #7251: the clips a land member plays (move, turn, attack) are composed with its slot
+        // Only the living member plays move/turn/attack. A clone in the same append owns its death clip.
+        ship.land_motion = landed_member && !ship.death_clone;
         ship.defend_shell = has("DEFEND");
         ship.stealth_shell = has("STEALTH");
         if (!ship.clip.empty() || !has("SPOILER_LOCK")) continue;

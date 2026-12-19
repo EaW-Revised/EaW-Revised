@@ -158,6 +158,8 @@ struct ViewResult final {
 // Validates the snapshot's references and builds the view for `local_seat`,
 // which must be an active seat of the snapshot.
 [[nodiscard]] ViewResult build_view(const GalaxySnapshotStub& snapshot, SeatId local_seat);
+// The same view from a temporary snapshot, whose planet records move into it instead of being copied.
+[[nodiscard]] ViewResult build_view(GalaxySnapshotStub&& snapshot, SeatId local_seat);
 
 // A basic orbit camera over the galaxy plane, one per seat. Angles in degrees;
 // pitch is the downward angle from the plane. The full galactic camera (planet

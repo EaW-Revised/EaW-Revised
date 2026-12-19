@@ -145,6 +145,10 @@ struct CampaignBattleSetup {
     // whose adjustment is neutral, or that holds no AI player, has no row.
     std::vector<DifficultyScale> difficulty{};
     std::vector<CampaignNamedLock> ability_locks{};
+    std::vector<PlayerId> retreat_blocked{}; // WST-43: players the campaign's story keeps from retreating, ascending
+    // WSH-01: the conflict's defender, for whom a neutral-owned source heals. Recorded only when a neutral-owned initial unit
+    // serves automatic healing (BHR-10); absent, a neutral source heals no one.
+    std::optional<PlayerId> defender{};
     friend bool operator==(const CampaignBattleSetup&, const CampaignBattleSetup&) = default;
 };
 struct CinematicSeat {

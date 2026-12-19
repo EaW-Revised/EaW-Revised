@@ -1,13 +1,20 @@
 #pragma once
 
+#include "eawr/core/result.hpp"
+#include "eawr/sim/tactical/combat.hpp"
+#include "eawr/sim/tactical/economy.hpp"
 #include "eawr/sim/tactical/land_abilities.hpp"
+#include "eawr/sim/tactical/land_deployment.hpp"
 #include "eawr/sim/tactical/land_formation.hpp"
 #include "eawr/sim/tactical/land_movement.hpp"
+#include "eawr/sim/tactical/visibility.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 #include <utility>
 
@@ -22,6 +29,17 @@ struct LandMemberBinding {
     std::optional<math::Fixed> formation_spacing;
     math::Fixed hard_x{}, hard_y{};
 };
+// LC-51: immutable inputs for a protected flight. No target registration, sight, damage or ownership grant.
+// Keep armor names, since indices in a separate durability table are not session damage-rule indices.
+struct LandProtectedLandingTarget {
+    CombatProfile combat;
+    TargetFootprint footprint;
+    math::Fixed max_hull{}, max_shields{}, shield_refresh{};
+    std::string armor_type, shield_armor_type;
+    std::uint64_t property_bits{};
+    std::vector<std::optional<math::Fixed>> priorities; // shooter priority-set order, nullopt = excluded
+    SensorProfile fog;
+};
 struct LandCompanyBinding {
     TypeId type{};
     units::LandCompany company;
@@ -29,7 +47,17 @@ struct LandCompanyBinding {
     math::Fixed formation_spacing{};
     std::optional<math::Fixed> effective_team_max_speed;
     std::optional<math::Fixed> effective_team_type_max_speed;
+    std::shared_ptr<const LandProtectedLandingTarget> protected_landing_target{};
 };
+
+// LC-43/80: transient geometry in Company_Units order, before any world checks.
+// Ignore indices without a bound creation type. Local axes are forward and side.
+struct LandSpawnSlot {
+    math::Vec2 position, local;
+};
+[[nodiscard]] core::Result<std::vector<LandSpawnSlot>> land_company_placement_slots(
+    const LandCompanyBinding& binding, math::Vec2 origin, math::Fixed yaw_degrees);
+
 // LR5-09/18 (#6219), code constants of the retail landing handler (docs/research/land/R5-transport-dropin.md): the landing phase
 // ends once its animation progress is strictly above 0.98, the departing dust ends strictly above 0.5 and the proxy is removed
 // strictly above 0.98. The two-second unload base (LR5-10) is `unload_frames` below, a content value.
@@ -81,6 +109,49 @@ struct LandReinforcementRules {
 };
 
 struct LandSessionContent {
+    // WLAB-17. Playback thresholds are elapsed logical frames, bound once from the mounted clips.
+    struct Builder {
+        using Clip = LandDeploymentClip;
+        Clip deploy, undeploy;
+        math::Fixed rate{};
+        math::Vec3 attachment{};
+    };
+    std::map<TypeId, Builder> builders;
+    std::map<TypeId, LandFireDeployment> fire_deployments;
+
+    // An armed builder uses its construction clock and order lock even when
+    // its body or mounts also have fire permissions.
+    [[nodiscard]] bool combat_deployment(TypeId type) const {
+        return fire_deployments.contains(type) && !builders.contains(type);
+    }
+
+    [[nodiscard]] const LandDeploymentClip* deployment_clip(TypeId type, bool entering) const {
+        if (const auto site = builders.find(type); site != builders.end())
+            return entering ? &site->second.deploy : &site->second.undeploy;
+        const auto fire = fire_deployments.find(type);
+        if (fire == fire_deployments.end() || !fire->second.clocks) return nullptr;
+        return entering ? &fire->second.clocks->deploy : &fire->second.clocks->undeploy;
+    }
+
+    // WBP-06/10/19. Separate from station menus and fixed pad ownership.
+    // A caller must still check this particular live member and its held pose.
+    struct BuilderOffer {
+        FactionId faction{};
+        ConstructionProfile product;
+        BuildRequirements requirements;
+        std::optional<PadSaleProfile> sale;
+    };
+    struct BuilderSeller {
+        math::Fixed blocking_radius{};
+        std::optional<bool> child_persists, visible_when_empty;
+        std::vector<BuilderOffer> offers; // first occurrence in authored order
+        [[nodiscard]] const BuilderOffer* find(FactionId faction, TypeId unfinished) const noexcept {
+            for (const auto& offer : offers)
+                if (offer.faction == faction && offer.product.type == unfinished) return &offer;
+            return nullptr;
+        }
+    };
+    std::map<TypeId, BuilderSeller> builder_sellers; // actual independent member type
     struct GarrisonBinding { TypeId type{}; units::LandGarrisonData data; };
     // Initial parent/child links are derived from the land start and bound by its content identity.
     std::vector<std::pair<EntityId, EntityId>> initial_pad_children;
@@ -132,9 +203,13 @@ struct LandSessionContent {
     // WLEN-57: companies released by a scripted garrison's disabled-to-enabled transition.
     struct StartingGarrison { TypeId type{}, company{}; std::uint32_t count{}; };
     std::vector<StartingGarrison> starting_garrisons;
+    // LC-21: only non-neutral factors on bound physical recipients. Rebound on restore.
+    std::map<TypeId, math::Fixed> cover_damage_factors{};
     // WLAB-01..11 (#3238): the effects the land ability switch calls, by kind. Code, not data: it is not part of the content
     // identity and is not saved. Null (or a kind without a row) means that kind has no effect yet and fails closed.
     std::shared_ptr<const LandAbilityEffects> ability_effects;
+    // LC-71: an authored zero arms a hold. An unbound start cannot arm one.
+    std::optional<std::int64_t> domination_services{};
 };
 
 struct EconomyRules;

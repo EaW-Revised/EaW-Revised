@@ -73,6 +73,7 @@ public:
     [[nodiscard]] std::uint32_t width() const noexcept { return input_.width; }
     [[nodiscard]] std::uint32_t height() const noexcept { return input_.height; }
     [[nodiscard]] math::Fixed spacing() const noexcept { return input_.spacing; }
+    [[nodiscard]] std::optional<LandBounds> map_bounds() const noexcept { return input_.map_bounds; }
     [[nodiscard]] std::optional<LandBounds> playable_bounds() const noexcept { return bounds_; }
     [[nodiscard]] std::optional<bool> playable_centre(math::Fixed x, math::Fixed y) const noexcept;
     [[nodiscard]] std::span<const std::uint32_t> passability() const noexcept { return input_.passability; }
@@ -81,6 +82,10 @@ public:
     [[nodiscard]] std::optional<std::uint32_t> movement_mask(std::string_view name) const noexcept;
     [[nodiscard]] const std::optional<LandWaterPlane>& water() const noexcept { return input_.water; }
     [[nodiscard]] std::optional<math::Fixed> height_at(math::Fixed x, math::Fixed y) const;
+    // WLEN-32: closest vertex's material surface before any WLEN-33 plane override.
+    [[nodiscard]] std::optional<std::int32_t> vertex_surface_at(math::Fixed x, math::Fixed y) const;
+    // LC-21: nearest material, clamped to the edge even for an outlying recipient.
+    [[nodiscard]] bool provides_cover_at(math::Fixed x, math::Fixed y) const;
     [[nodiscard]] std::optional<std::int32_t> surface_at(math::Fixed x, math::Fixed y) const;
     [[nodiscard]] bool admits(std::uint32_t x, std::uint32_t y, std::uint32_t mask) const noexcept;
     // Inclusive cell rectangle, WLPA-06. Outside or inverted rectangles fail.
@@ -93,6 +98,7 @@ public:
     [[nodiscard]] LandSegmentResult segment_intersection(const math::Vec3& start, const math::Vec3& end,
         LandSegmentOptions options = {}, std::vector<math::Fixed>* crossings = nullptr) const;
 private:
+    [[nodiscard]] bool in_sample_grid(math::Fixed x, math::Fixed y) const noexcept;
     [[nodiscard]] std::int32_t nearest_vertex_surface(math::Fixed x, math::Fixed y) const;
     explicit LandTerrain(LandTerrainInput input, std::optional<LandBounds> bounds) : input_(std::move(input)), bounds_(bounds) {}
     LandTerrainInput input_;

@@ -2,6 +2,7 @@
 #include "eawr/sim/tactical/session.hpp"
 #include "eawr/sim/tactical/combat_modifiers.hpp"
 
+#include "eawr/sim/tactical/land_abilities.hpp"
 #include "eawr/sim/tactical/formation.hpp"
 #include "eawr/sim/math/trig.hpp"
 #include "eawr/sim/tactical/pathfind.hpp"
@@ -168,7 +169,8 @@ core::Result<void> TacticalSession::Impl::build_bonus_profiles(const std::vector
     }
 
 core::Result<TacticalSession::Impl::CommandLedger> TacticalSession::Impl::update_command_ledger(
-    const std::vector<LiveUnit>& live, const EntityId first_new, const PartitionExecutor& executor) const {
+    const std::vector<LiveUnit>& live, const EntityId first_new, const PartitionExecutor& executor,
+    const std::vector<PlayerEconomy>* staged_accounts) const {
     using Result = core::Result<CommandLedger>;
     using math::Fixed;
     CommandLedger result;
@@ -278,6 +280,25 @@ core::Result<TacticalSession::Impl::CommandLedger> TacticalSession::Impl::update
         for (const auto target : result.sources[index].targets) result.recipients[target].push_back(index);
     // Ordered sparse reduction of staged source/player entries, never a live-unit pass.
     std::vector<PlayerContribution> contributions;
+    // LC-52 / WBR-02..05: merge held entries before the signed category maximum.
+    // Restore uses committed accounts. A transfer changes the holder, not the buyer.
+    if (!setup.campaign && setup.domain == BattleDomain::land) {
+        const auto& accounts = staged_accounts ? *staged_accounts : ledgers;
+        for (const auto& account : accounts) for (const auto& held : account.completed) {
+            if (held.script_identity) continue;
+            const auto* row = economy.capture_upgrade(held.type);
+            if (!row) continue;
+            const auto* holder = find(held.station);
+            if (!holder || (holder->durability && holder->durability->hull.raw() <= 0)
+                || !allied(account.player, holder->state.owner)) continue;
+            const auto index = static_cast<std::size_t>(row - economy.command_bonuses.data());
+            for (const auto& player : setup.players) {
+                if (row->all_allies ? !allied(account.player, player.player_id) : account.player != player.player_id) continue;
+                contributions.emplace_back(held.object, index, player.player_id, row->bonus.stacking_category,
+                    Fixed{}, Fixed{}, Fixed{}, row->capture_delta, false);
+            }
+        }
+    }
     for (auto& part : player_parts) contributions.insert(contributions.end(),
         std::make_move_iterator(part.begin()), std::make_move_iterator(part.end()));
     // WBR-01: the total order starts with the source ID, so an equal-magnitude tie below is won by the lowest
@@ -309,7 +330,7 @@ core::Result<TacticalSession::Impl::CommandLedger> TacticalSession::Impl::update
         }
     }
     // WBR-02: the ledgers' common floor: a summed delta never goes below -0.99.
-    const auto delta_floor = Fixed::from_raw(-(Fixed::scale / 100) * 99);
+    const auto delta_floor = player_modifier_floor;
     std::map<PlayerId, Fixed> capture_sums;
     for (const auto& [key, values] : reduced) {
         if (values[0]) result.battlefield_defence[key.first].emplace_back(key.second, *values[0]);
@@ -441,6 +462,9 @@ bool TacticalSession::Impl::prune_upgrade_holders(std::vector<PlayerEconomy>& ac
                         const auto* menu = economy.menu(candidate.state.type_id, owner->faction_id);
                         const auto* option = menu && menu->station_producer ? menu->find(held.type) : nullptr;
                         if (!option || option->kind != BuildKind::upgrade) continue;
+                        if (economy.capture_upgrade(held.type) && (!option->available || !pad || !pad->captures)) continue;
+                        const auto* profile = economy.upgrade(held.type);
+                        if (profile && !profile->ability_enables.empty() && !option->available) continue;
                         held.station = candidate.state.entity_id;
                         changed = true;
                         return false;
@@ -947,9 +971,29 @@ const BuildOption* TacticalSession::Impl::build_option(const LiveUnit& station, 
         const auto* menu = economy.menu(station.state.type_id, owner->faction_id);
         const auto* option = menu != nullptr ? menu->find(type) : nullptr;
         const auto* upgrade = economy.upgrade(type);
+        // WPR-22. Once the higher block replaces the previous object, the
+        // current count alone would offer the retired tier again.
+        if (setup.domain == BattleDomain::land && !setup.campaign && upgrade && !upgrade->ability_enables.empty()
+            && redundant_land_research(economy, ledgers, type, buyer, station.state.owner,
+                [&](PlayerId left, PlayerId right) { return allied(left, right); })) return nullptr;
         if (upgrade != nullptr && upgrade->level_up && menu != nullptr
             && economy.disabled_types.contains(menu->next_level)) return nullptr;
         const auto* capture = economy.pads.point(station.state.type_id);
+        if (setup.domain == BattleDomain::land && !setup.campaign && option) {
+            // Held battlefield research is the only supported command profile on a land card.
+            const auto& rows = economy.command_bonuses;
+            const auto row = std::lower_bound(rows.begin(), rows.end(), type,
+                [](const auto& entry, TypeId id) { return entry.type < id; });
+            if (row != rows.end() && row->type == type && (upgrade || option->kind == BuildKind::upgrade)) {
+                if (!economy.capture_upgrade(type) || option->kind != BuildKind::upgrade
+                    || option->queue != BuildQueue::upgrades || option->requirements.current_allies != 1U
+                    || !capture || !capture->captures || buyer != station.state.owner || !owner->commandable()
+                    || capture->radius.raw() <= 0 || !std::binary_search(capture->affiliation.begin(),
+                        capture->affiliation.end(), owner->faction_id)) return nullptr;
+            } else if (capture && !capture->build_pad && option->kind == BuildKind::upgrade
+                && (!upgrade || (!upgrade->increments_tech && upgrade->bonuses.empty()
+                    && upgrade->income_modifiers.empty() && upgrade->ability_enables.empty()))) return nullptr;
+        }
         // WBP-33: capture ownership does not make an ordinary producer a construction pad.
         return menu != nullptr && menu->station_producer && (capture == nullptr || !capture->build_pad)
             && economy.pads.child(station.state.type_id) == nullptr && economy.pads.child(type) == nullptr
@@ -1308,6 +1352,195 @@ std::optional<core::Result<void>> execute_economy_transfers(auto& impl, const Pl
     return std::nullopt;
 }
 
+// Read only the requested hosts and points. The menu sees committed components,
+// while debit sees the staged units before this frame's capture service.
+enum class ResearchRole { host, seller, target };
+std::optional<Identity> research_identity(const auto& impl, const UnitStage* staged, EntityId id, ResearchRole role) {
+    const auto blocked = [role](const ScriptViewState& flags) {
+        return (role == ResearchRole::seller && (flags.hidden || flags.unselectable))
+            || (role == ResearchRole::target && flags.capture_disable_count);
+    };
+    if (staged) {
+        const auto found = staged->find(id);
+        if (found == staged->end()) return std::nullopt;
+        const auto& unit = found->second;
+        const Identity identity{unit.state.type_id, unit.state.owner};
+        if (unit.durability && unit.durability->hull.raw() <= 0) return std::nullopt;
+        if (unit.script_view && blocked(*unit.script_view)) return std::nullopt;
+        return identity;
+    }
+    const auto found = impl.handles.find(id);
+    if (found == impl.handles.end()) return std::nullopt;
+    const auto* health = impl.registry.template try_get<Health>(found->second);
+    if (health && health->value.hull.raw() <= 0) return std::nullopt;
+    const auto* view = impl.registry.template try_get<ScriptView>(found->second);
+    if (view && blocked(view->value)) return std::nullopt;
+    return impl.registry.template get<Identity>(found->second);
+}
+
+// The seller and a target may be two instances of the same type.
+bool usable_capture_research(const auto& impl, const UnitStage* staged, const auto& stage,
+    const CommandBonusProfile& capture, const EntityId station, const PlayerId buyer,
+    const std::span<const TypeId> pending_buys) {
+    constexpr auto queue = static_cast<std::size_t>(BuildQueue::upgrades);
+    const bool pending_capture = std::any_of(stage.ledgers.begin(), stage.ledgers.end(), [&](const auto& account) {
+        return std::any_of(account.queues[queue].begin(), account.queues[queue].end(),
+            [&](const auto& entry) { return impl.economy.capture_upgrade(entry.type) != nullptr; });
+    });
+    for (const auto& recipient : impl.setup.players) {
+        if (!recipient.commandable() || (capture.all_allies ? !impl.allied(buyer, recipient.player_id)
+                                                            : buyer != recipient.player_id)) continue;
+        // WBR-02 keeps the signed maximum of nonzero entries. In an
+        // occupied category a new negative delta can only tie or slow the
+        // claim. Check live contributors with the ledger's recipient rule
+        // before treating the candidate as an additional category.
+        const auto affects = [&](const CommandBonusProfile& row, PlayerId player) {
+            return row.all_allies ? impl.allied(player, recipient.player_id) : player == recipient.player_id;
+        };
+        const auto covered = [&](std::uint32_t category) {
+            for (const auto& source : impl.command_ledger.sources) {
+                const auto& row = impl.economy.command_bonuses[source.profile];
+                if (!row.battlefield || !row.capture_delta.raw() || row.bonus.stacking_category != category) continue;
+                const auto host = research_identity(impl, staged, source.host, ResearchRole::host);
+                if (host && affects(row, host->owner)) return true;
+            }
+            for (const auto& account : stage.ledgers) for (const auto& held : account.completed) {
+                if (held.script_identity) continue;
+                const auto* row = impl.economy.capture_upgrade(held.type);
+                if (row && row->bonus.stacking_category == category && affects(*row, account.player)) return true;
+            }
+            return false;
+        };
+        if (covered(capture.bonus.stacking_category)) continue;
+        const auto& totals = impl.command_ledger.capture_adjustments;
+        const auto prior = std::lower_bound(totals.begin(), totals.end(), recipient.player_id,
+            [](const auto& entry, PlayerId id) { return entry.first < id; });
+        const auto current = prior != totals.end() && prior->first == recipient.player_id ? prior->second : math::Fixed{};
+        // Reserve other cards before charging. A different category can
+        // already reduce every eligible point to one service.
+        auto reserved = current;
+        bool duplicate = false;
+        if (pending_capture || !pending_buys.empty()) for (const auto category : impl.bonus_categories) {
+            math::Fixed pending{};
+            const auto reserve = [&](TypeId type, PlayerId player) {
+                const auto* row = impl.economy.capture_upgrade(type);
+                if (!row || row->bonus.stacking_category != category || !affects(*row, player)) return;
+                if (!pending.raw() || pending < row->capture_delta) pending = row->capture_delta;
+            };
+            for (const auto& account : stage.ledgers)
+                for (const auto& entry : account.queues[queue]) reserve(entry.type, account.player);
+            // The local query also sees buys waiting for handoff. Debit only
+            // considers orders already accepted into the staged queues.
+            for (const auto type : pending_buys) reserve(type, buyer);
+            if (!pending.raw()) continue;
+            if (category == capture.bonus.stacking_category) { duplicate = true; break; }
+            if (covered(category)) continue;
+            const auto sum = math::add(reserved, pending);
+            if (!sum) return false;
+            reserved = std::max(sum.value(), player_modifier_floor);
+        }
+        if (duplicate) continue;
+        for (const auto& [id, pad] : stage.pads) {
+            if (id == station || pad.constructed || pad.under_construction) continue;
+            const auto unit = research_identity(impl, staged, id, ResearchRole::target);
+            if (!unit || impl.allied(recipient.player_id, unit->owner)) continue;
+            const auto* point = impl.economy.pads.point(unit->type_id);
+            if (point && capture_time_improves(*point, recipient.faction_id, capture.capture_delta, current)
+                && (reserved == current || capture_time_improves(*point, recipient.faction_id, capture.capture_delta, reserved)))
+                return true;
+        }
+    }
+    return false;
+}
+
+bool land_research_allowed(const auto& impl, const UnitStage* staged, const auto& stage,
+    const EntityId station, const PlayerId buyer, const BuildOption& option,
+    const std::span<const TypeId> pending_buys = {}) {
+    const auto seller = research_identity(impl, staged, station, ResearchRole::seller);
+    if (!seller || redundant_land_research(impl.economy, stage.ledgers, option.type, buyer, seller->owner,
+            [&](PlayerId left, PlayerId right) { return impl.allied(left, right); })) return false;
+    const auto* card = impl.economy.upgrade(option.type);
+    // WRB-05: product limits use object IDs, but enabling a handler twice
+    // on the same bodies still grants just one block. Compare the resolved
+    // switch at admission so either product can be the first purchase.
+    if (card && card->ability_enables.size() == 1 && card->ability_enables.front().all_allies) {
+        enum class Coverage { none, alias, blocked };
+        const auto coverage = [&](const UpgradeProfile& wanted) {
+            bool alias = false;
+            const auto reserved = [&](TypeId type) {
+                if (type == wanted.type) return true;
+                const auto* other = impl.economy.upgrade(type);
+                if (other && other->ability_enables == wanted.ability_enables) alias = true;
+                return false;
+            };
+            for (const auto type : pending_buys) if (reserved(type)) return Coverage::blocked;
+            for (const auto& account : stage.ledgers) {
+                if (!impl.allied(buyer, account.player)) continue;
+                for (const auto& entry : account.queues[static_cast<std::size_t>(BuildQueue::upgrades)])
+                    if (reserved(entry.type)) return Coverage::blocked;
+                for (const auto& held : account.completed) {
+                    if (held.type == wanted.type) return Coverage::blocked;
+                    const auto* active = impl.economy.upgrade(held.type);
+                    if (!active) continue;
+                    if (active->ability_enables == wanted.ability_enables) alias = true;
+                    if (!active->removes_previous) continue;
+                    const auto* retired = impl.economy.upgrade(active->removes_previous);
+                    if (retired && retired->ability_enables == wanted.ability_enables) return Coverage::blocked;
+                }
+            }
+            return alias ? Coverage::alias : Coverage::none;
+        };
+        const auto existing = coverage(*card);
+        if (existing == Coverage::blocked) return false;
+        if (existing == Coverage::alias) {
+            // WPR-22: only the named lower object can unlock a replacement.
+            // Binding already disables tiers that fail to improve the block.
+            const auto* owner = impl.player_of(seller->owner);
+            const auto* menu = owner ? impl.economy.menu(seller->type_id, owner->faction_id) : nullptr;
+            const auto successor = [&](const BuildOption& next) {
+                if (!next.available || next.kind != BuildKind::upgrade || next.queue != BuildQueue::upgrades
+                    || next.type == option.type || impl.economy.disabled_types.contains(next.type)) return false;
+                const auto& required = next.requirements.prerequisites;
+                if (std::find(required.begin(), required.end(), option.type) == required.end()) return false;
+                const auto* upper = impl.economy.upgrade(next.type);
+                return upper && upper->removes_previous == option.type && upper->ability_enables.size() == 1
+                    && upper->ability_enables.front().all_allies && upper->ability_enables != card->ability_enables
+                    && coverage(*upper) == Coverage::none;
+            };
+            if (!menu || std::none_of(menu->options.begin(), menu->options.end(), successor)) return false;
+        }
+    }
+    // LC-108. Only a complete, effective recharge card may reach the queue.
+    if (card && std::any_of(card->bonuses.begin(), card->bonuses.end(),
+            [](const auto& bonus) { return bonus.ability_recharge.raw() != 0; })) {
+        const auto& bonus = card->bonuses.front();
+        if (card->bonuses.size() != 1 || bonus.percentages != CombatBonuses{}
+            || bonus.ability_recharge.raw() >= 0 || bonus.ability_recharge.raw() <= -math::Fixed::scale
+            || card->increments_tech || card->level_up || !card->income_modifiers.empty() || !card->stealth_duration.empty()
+            || !card->ability_enables.empty() || !card->special_unlocks.empty() || card->consume_after_special_fire
+            || !card->bounties.empty() || impl.economy.earner_stream(option.type)
+            || !impl.land || !impl.land->content.ability_effects) return false;
+        const auto* previous = impl.economy.upgrade(card->removes_previous);
+        const auto benefits = [&](TypeId type) {
+            if (type == seller->type_id) return false;
+            if (previous && std::any_of(previous->bonuses.begin(), previous->bonuses.end(), [&](const auto& prior) {
+                    return prior.ability_recharge == bonus.ability_recharge
+                        && std::binary_search(prior.applicable.begin(), prior.applicable.end(), type);
+                })) return false;
+            const auto* target = impl.abilities.find(type);
+            return target && std::any_of(target->abilities.begin(), target->abilities.end(), [&](const auto& ability) {
+                return land_recharge_improves_timer(ability, *impl.land->content.ability_effects, bonus.ability_recharge);
+            });
+        };
+        if (std::none_of(bonus.applicable.begin(), bonus.applicable.end(), benefits)) return false;
+    }
+    const auto* capture = impl.economy.capture_upgrade(option.type);
+    if (!impl.economy.pads.point(seller->type_id)) return !capture;
+    const auto slot = stage.pads.find(station);
+    if (slot == stage.pads.end() || slot->second.constructed || slot->second.under_construction) return false;
+    return !capture || usable_capture_research(impl, staged, stage, *capture, station, buyer, pending_buys);
+}
+
 std::optional<core::Result<void>> execute_economy_production(auto& impl, const PlayerCommand& command, const std::uint64_t tick,
     auto& staged, auto& stage, std::vector<Event>& events, Event& event, PlayerEconomy* ledger, const std::optional<EconomyPlayer>& player, auto& finish,
     const bool executing_pad) {
@@ -1380,8 +1613,7 @@ std::optional<core::Result<void>> execute_economy_production(auto& impl, const P
             return finish(RejectReason::cannot_produce);
         }
         if (impl.setup.domain == BattleDomain::land && !impl.setup.campaign && option->kind == BuildKind::upgrade
-            && redundant_land_research(impl.economy, stage.ledgers, option->type, issuer, station->second.state.owner,
-                [&](const PlayerId left, const PlayerId right) { return impl.allied(left, right); }))
+            && !land_research_allowed(impl, &staged, stage, station->first, issuer, *option))
             return finish(RejectReason::cannot_produce);
         const auto entry_id = ledger->next_queue_entry_id;
         const auto preferred = command.origin == CommandOrigin::seat ? command.issuing_seat
@@ -1545,6 +1777,29 @@ core::Result<void> execute_economy_reinforcement(auto& impl, const PlayerCommand
 
 } // namespace
 
+bool TacticalSession::build_allowed(const PlayerId player, const EntityId producer, const TypeId type,
+    const std::span<const TypeId> pending_buys) const {
+    const auto* option = build_option(player, producer, type);
+    if (!option) return false;
+    const auto pad = impl_->pads.find(producer);
+    const bool research = impl_->setup.domain == BattleDomain::land && !impl_->setup.campaign
+        && option->kind == BuildKind::upgrade && !impl_->economy.pads.child(type);
+    if (pad != impl_->pads.end()) {
+        if (impl_->setup.domain != BattleDomain::land || impl_->setup.campaign || impl_->economy.pads.child(type)) {
+            return !pad->second.under_construction && !pad->second.constructed
+                && impl_->completed_tick >= pad->second.cooldown_until;
+        }
+        const auto policy = impl_->economy.player_at(player, impl_->completed_tick);
+        const auto* ledger = impl_->ledger_of(impl_->ledgers, player);
+        if (!policy || !ledger || ledger->credits < option->price
+            || (!policy->ai && ledger->queues[static_cast<std::size_t>(option->queue)].size() >= impl_->economy.max_queue))
+            return false;
+    }
+    if (!production_allowed(*option, true, [&](const TypeId counted) { return production_counts(player, counted); }))
+        return false;
+    return !research || land_research_allowed(*impl_, nullptr, *impl_, producer, player, *option, pending_buys);
+}
+
 // #9996: only make the paid queue fronts and existing pad sites due. The normal services still
 // check production rules, start the next timer, publish the finished child or add a unit to the pool.
 void TacticalSession::Impl::complete_builds(const PlayerId player, const std::uint64_t tick, UnitStage& staged,
@@ -1692,6 +1947,13 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
                     if (!facing) return Void::failure(facing.error());
                     request.prototype.rotation = facing.value();
                     request.yaw = degrees; // a squadron's craft launch on the same heading
+                    // TL-20: that space reinforcement brings the unit in through the hyperspace arrival of a reinforcement
+                    // (PU-35..39) with its elevated vulnerability (PU-38); its block finishes at the arrival's end.
+                    if (!command.debug) {
+                        request.arrival = true;
+                        request.vulnerable = true;
+                        request.scan_delay = arrival_frames;
+                    }
                 }
                 // #9969: a console creation in a controllers battle belongs to the typing seat (else to a seat of its owner's faction), so
                 // the player can select and order it.

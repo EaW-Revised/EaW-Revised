@@ -3,11 +3,13 @@
 
 #include "../../support/check.hpp"
 #include "eawr/presentation/audio/sfx.hpp"
+#include "eawr/presentation/audio/land_ambient.hpp"
 #include "eawr/presentation/audio/announcements.hpp"
 #include "eawr/presentation/audio/command_cues.hpp"
 #include "eawr/presentation/audio/hardpoint_loss.hpp"
 #include "eawr/presentation/audio/unit_loss.hpp"
 #include "eawr/presentation/audio/health_warning.hpp"
+#include "eawr/presentation/audio/land_response.hpp"
 #include "eawr/presentation/live/unit_fade.hpp"
 
 #include <array>
@@ -266,6 +268,87 @@ struct LifecycleRig final {
     void pump(const int count) { for (int i = 0; i < count; ++i) step(); }
     void finish() { playing.fill(false); }
 };
+
+void land_ambient() {
+    LifecycleRig markers;
+    auto marker = event("mod_marker", true, 2);
+    expect(!audio::land_ambient_loop(&marker), "BA-LA-01: no repeated one-shot");
+    marker.play_count = -1;
+    expect(audio::land_ambient_loop(&marker) && !audio::land_ambient_loop(&marker, &marker)
+        && !audio::land_ambient_loop(&marker, nullptr, &marker), "BA-LA-01: never double an engine loop");
+    const auto fixed = markers.queue.admit({{&marker, audio::Vec3{1, 2, 3}}}, markers.random).handle;
+    const auto body = markers.queue.admit({{&marker, audio::Vec3{4, 5, 6}}, 9}, markers.random).handle;
+    markers.assets_ready = false;
+    markers.pump(3);
+    if (body) markers.queue.stop(*body, markers.backend());
+    markers.assets_ready = true;
+    markers.pump(3);
+    expect(fixed && body && markers.queue.active(*fixed) && !markers.queue.active(*body)
+        && markers.starts.size() == 1 && markers.starts.front().request.attachment == 0,
+        "BA-LA-01: visibility loss before decode cancels the body and keeps the static marker");
+    using eawr::data::XmlNode;
+    XmlNode phase;
+    phase.name = "Phase";
+    phase.attributes.emplace_back().name = "name";
+    phase.attributes.back().value = "Rain";
+    auto& intensity = phase.children.emplace_back();
+    intensity.name = "Emitter_Intensity";
+    intensity.raw_text = " 0.5 ";
+    XmlNode scenarios;
+    auto& scenario = scenarios.children.emplace_back();
+    scenario.name = "Weather_Scenario";
+    scenario.attributes.emplace_back().name = "Name";
+    scenario.attributes.back().value = "Mod_Storm";
+    scenario.children.push_back(phase);
+    intensity.raw_text = "1";
+    scenario.children.push_back(phase);
+    const auto opening = audio::opening_weather(scenarios, "MOD_STORM");
+    expect(opening && opening->intensity == 0.5 && opening->type == "RAIN"
+        && !audio::opening_weather(scenarios, "Rain"), "BA-LA-02: exact named scenario and first phase only");
+    scenario.children.front().children.front().raw_text = "nan";
+    expect(!audio::opening_weather(scenarios, "Mod_Storm"), "invalid opening cannot promote a later storm");
+
+    LifecycleRig rig;
+    std::vector<std::string> problems;
+    rig.registry.add("bed", std::vector<Field>{{"Is_2D", "Yes"}, {"Samples", "bed.wav"},
+        {"Loop_Fade_Out_Seconds", "1"}}, problems);
+    rig.registry.add("burst", std::vector<Field>{{"Samples", "burst.wav"}}, problems);
+    const std::array rows{
+        Field{"Weather_SFXEvent_Loop", "Snow, 0, burst"},
+        Field{"Weather_SFXEvent_Loop", "Rain, 0.6, burst"},
+        Field{"Weather_SFXEvent_Loop", "Rain, 0.5, unresolved"},
+        Field{"Weather_SFXEvent_Loop", "Rain, 0.5, bed"},
+        Field{"Weather_SFXEvent_Loop", "Rain, 0.1, burst"},
+        Field{"Weather_SFXEvent_Intermittent", "Rain, 0, bed, 3, 2"},
+        Field{"Weather_SFXEvent_Intermittent", "Rain, 0.5, burst, 2, 2"},
+        Field{"Ambient_SFXEvent_Intermittent", "Forest, burst, 3, 3"}};
+    const auto bed = audio::land_bed(opening, "Forest", rows, rig.registry);
+    expect(bed.loop && bed.loop->name == "bed" && bed.loop->play_count == -1
+        && rig.registry.find("bed")->play_count == 1 && bed.intermittent == rig.registry.find("burst"),
+        "BA-LA-02: first eligible sampled row per channel, private loop ownership");
+    const auto clear = audio::land_bed(audio::LandWeather{"RAIN", 0}, "forest", rows, rig.registry);
+    expect(!clear.loop && clear.low == 3 && !audio::land_bed({}, "Other", rows, rig.registry).intermittent,
+           "zero intensity selects only an exact environment match");
+    audio::LandSurround timer;
+    const audio::Vec3 listener{80, 120, 25};
+    expect(!timer.advance(bed, {}, 1) && !timer.advance(bed, listener, 0), "intermittent holds during pause");
+    const auto point = timer.advance(bed, listener, 1);
+    expect(point && std::abs(std::hypot((*point)[0] - 80, (*point)[1] - 120) - 50) < 1e-8
+        && (*point)[2] == 25 && !timer.advance(bed, listener, 1), "burst follows current listener and resets");
+    if (!bed.loop) return;
+    const auto handle = rig.queue.admit({{&*bed.loop, listener}}, rig.random).handle;
+    rig.step(1000, true);
+    expect(handle && rig.starts.empty(), "paused 2D weather retains pending admission");
+    if (!handle) return;
+    rig.pump(4);
+    expect(rig.starts.size() == 1 && rig.starts.front().continuous, "weather reaches continuous voice once");
+    rig.queue.stop(*handle, rig.backend(), bed.loop->loop_fade_out_seconds);
+    rig.step(500);
+    rig.step(3000, true);
+    expect(rig.queue.fade(*handle) == 0.5, "weather fade holds during pause");
+    rig.step(500);
+    expect(!rig.queue.active(*handle) && rig.stops == 1, "weather retires one player after fade");
+}
 
 void gift_sample_variants() {
     // SND-05/08: the same event queue serves selection and gift advisor samples.
@@ -1175,6 +1258,63 @@ void attached_voice_positions() {
     voices.set_position(audio::Voices::voices_3d + audio::Voices::voices_2d, {});
 }
 
+void land_responses() {
+    using Id = sim::EntityId;
+    using Unit = sim::tactical::TacticalInstance;
+    const std::map<Id, Id> parents{{11, 10}, {12, 10}, {21, 20}, {31, 30}};
+    const std::map<Id, std::vector<Id>> members{{10, {11, 12}}, {20, {21}}, {30, {31}}, {50, {}}};
+    const std::vector<Id> visible{10, 11, 12, 20, 21, 30, 31, 40, 50};
+    const audio::LandResponseRoster roster{parents, members, visible, 7};
+    std::map<Id, Unit> instances;
+    for (const Id id : visible) {
+        instances[id].entity_id = id;
+        instances[id].owner = id == 30 || id == 31 ? 8U : 7U;
+    }
+    Id denied{}, muted{};
+    const auto lookup = [&](Id id) -> const Unit* {
+        const auto found = instances.find(id);
+        return found == instances.end() ? nullptr : &found->second;
+    };
+    const auto leader = [&](Id id) {
+        return roster.leader(id, lookup, [&](const Unit& unit) { return unit.entity_id != denied; },
+                             [&](Id source) { return source == muted; });
+    };
+    const std::array<Id, 8> selection{20, 10, 12, 11, 20, 30, 40, 50};
+    const auto resolve = [&] { return roster.speakers(selection, leader); };
+    expect(resolve() == std::vector<Id>{21, 11, 40},
+        "BA-L-02: preserve selection order, count each squad once, skip foreign and empty squads");
+    denied = 20;
+    instances[11].script_hidden = true;
+    expect(resolve() == std::vector<Id>{12, 40}, "assignment loss and hidden first member are filtered before ranking");
+    muted = 12;
+    expect(!leader(10), "a silenced survivor cannot authorize the wrapper's cue");
+    muted = 0;
+    instances.erase(11);
+    expect(leader(10) == 12, "a removed first member yields to the next live member");
+    instances[12].control = sim::tactical::UnitControl::mobile;
+    denied = 12;
+    expect(!leader(10), "a separately assigned body cannot answer for another controller");
+    denied = 0;
+    instances[12].owner = 8;
+    expect(!leader(10), "the local wrapper cannot speak with a transferred member");
+    instances[12].owner = 7;
+    instances[12].stealth_invisible = true;
+    expect(!leader(10), "a stealth-hidden member cannot speak");
+    instances[12].stealth_invisible = false;
+    instances[10].script_unselectable = true;
+    expect(!leader(10), "a script-unselectable wrapper cannot release a pending assist");
+    instances[10].script_unselectable = false;
+    instances[10].arrival = 0;
+    expect(!leader(10), "an arriving hidden team is silent");
+    instances[10].arrival.reset();
+    const std::array<Id, 1> only_root{10};
+    const audio::LandResponseRoster fog{parents, members, only_root, 7};
+    expect(!fog.seen(lookup(12)) && !fog.seen(lookup(30)) && !fog.seen(nullptr),
+        "a known or revealed pose grants no voice or attack target through fog");
+    instances.erase(10);
+    expect(!leader(10), "surviving stale roster entries do not replace a removed squad");
+}
+
 void speakers() {
     const std::vector<std::string> rankings{"Hero", "Super", "Capital", "Frigate", "Corvette", "Transport",
                                             "Bomber", "Fighter"};
@@ -1191,6 +1331,18 @@ void speakers() {
 }
 
 void music() {
+    const std::array lists{Field{"Music_Event_List_Ambient", "Space, Orbit"},
+        Field{"Music_Event_List_Battle", "Space, Fleet"}, Field{"Music_Event_List_Ambient", "Dunes, Wind"},
+        Field{"Music_Event_List_Ambient", "Tundra, Snow"}, Field{"Music_Event_List_Battle", "Tundra, March"},
+        Field{"Music_Event_List_Ambient", "Dunes, Sand"}, Field{"Music_Event_List_Battle", "Dunes, Storm"}};
+    const auto selected = audio::land_music_lists(lists, " dunes ");
+    expect(!selected.fallback && selected.ambient == std::vector<std::string>{"Wind", "Sand"}
+        && selected.battle == std::vector<std::string>{"Storm"}, "land music preserves repeated faction rows by environment");
+    const auto fallback = audio::land_music_lists(lists, "unknown lighting preset");
+    expect(fallback.fallback && fallback.environment == "Dunes" && fallback.battle == selected.battle,
+        "unmapped land selector keeps one authored pair and identifies the fallback");
+    expect(audio::land_music_lists(std::span(lists).first(2), "Space").ambient.empty(),
+        "a land battle cannot borrow the space music playlist");
     const audio::MusicEvent ambient = audio::parse_music_event(
         "Space_Ambient", std::vector<Field>{{"Files", " Imperial_Attack_1.MP3, Beginning_The_Approach.MP3 "},
                                             {"Volume_Percent", "55"}, {"Fade_In_Seconds", "2.0"},
@@ -1541,6 +1693,7 @@ void announcements() {
 } // namespace
 
 int main() {
+    land_ambient();
     {
         std::vector<std::string> problems;
         const std::array stock{Field{"Audio_Space_3D_Saturation_Distance_Mod", "1.5"},
@@ -1549,6 +1702,15 @@ int main() {
             Field{"Audio_Space_3D_Rolloff_Distance_Mod", "4"}, Field{"Audio_Space_3D_Listener_Z_Pullback_Dist", "120"}};
         const auto original = audio::space_3d(stock, problems), changed = audio::space_3d(mod, problems);
         expect(original && changed && problems.empty(), "BA-10: authored space values validate");
+        const std::array mixed{stock[0], stock[1], stock[2], Field{"Audio_Land_3D_Saturation_Distance_Mod", "2.5"},
+            Field{"Audio_Land_3D_Rolloff_Distance_Mod", "3"}, Field{"Audio_Land_3D_Listener_Z_Pullback_Dist", "48"}};
+        const auto ground = audio::land_3d(mixed, problems);
+        expect(ground && near(ground->saturation_factor, 2.5) && near(ground->rolloff_factor, 3)
+            && near(audio::listener_for_camera({0, 0, 500}, {0, 0, -1}, *ground).position[2], 48)
+            && problems.empty(), "land listener and falloff select their own XML fields");
+        std::vector<std::string> land_problems;
+        expect(!audio::land_3d(stock, land_problems) && land_problems.size() == 3,
+            "space factors cannot silently substitute for missing land data");
         if (original && changed) {
             expect(audio::falloff_gain(1000, 300, *original) != audio::falloff_gain(1000, 300, *changed),
                 "BA-11: perturbed XML factors change attenuation");
@@ -1643,6 +1805,7 @@ int main() {
     larger_three_d_pool();
     category_admission_and_gain();
     attached_voice_positions();
+    land_responses();
     speakers();
     music();
     script_music();

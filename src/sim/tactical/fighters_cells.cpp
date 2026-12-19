@@ -3,6 +3,7 @@
 #include "eawr/sim/math/math.hpp"
 #include "eawr/sim/tactical/combat.hpp"
 #include "eawr/sim/tactical/motion.hpp"
+#include "eawr/sim/tactical/space.hpp"
 #include "../math/wide.hpp"
 #include "fighters_internal.hpp"
 #include "motion_internal.hpp"
@@ -65,6 +66,14 @@ CombatCell idle_cell_of(const Vec3& point, const MapBox& box) noexcept {
 
 Vec3 idle_cell_point(const CombatCell cell, const Fixed z, const MapBox& box) noexcept {
     return grid_cell_point(cell, z, box, idle_raw);
+}
+
+bool escort_underway(const SquadronState& state, const Vec3* const leader) noexcept {
+    if (state.mode != SquadronMode::escort) return false;
+    if (!state.idle_cell) return true;
+    // The original's team stops moving when its leader passes the end of the squadron's path (debug build);
+    // inside this circle the remake's idle service circles the hold instead of flying to it.
+    return leader != nullptr && !strictly_within_range(*leader, state.anchor, Fixed::from_raw(90 * Fixed::scale), RangeMetric::planar);
 }
 
 std::optional<CombatCell> idle_cell_claim(

@@ -164,6 +164,89 @@ void test_ship_at_the_event_tick() {
            "without the tick's snapshot what the player saw is unknown and nothing is thrown");
 }
 
+void test_land_breakoff() {
+    namespace t = eawr::sim::tactical;
+    using eawr::sim::math::Fixed;
+    const auto fixed = [](std::int64_t n) { return Fixed::from_raw(n * Fixed::scale); };
+    const auto land = [](std::string_view name) -> std::string_view {
+        if (name == "LandBehavior") return "OTHER, deBrIs\tMORE";
+        if (name == "Land_Model_Name") return "piece.alo";
+        return {};
+    };
+    expect(!space::debris_prop_error(true, land) && space::debris_prop_error(false, land),
+           "a land-only prop is accepted only in the land battle");
+    const auto mixed = [](std::string_view name) -> std::string_view {
+        if (name == "SpaceBehavior") return "DEBRIS";
+        if (name == "LandBehavior") return "NO_DEBRIS";
+        if (name == "Space_Model_Name") return "other.alo";
+        return {};
+    };
+    expect(space::debris_prop_error(true, mixed) && !space::debris_prop_error(false, mixed),
+           "a space prop or a substring cannot authorize a land breakoff");
+    expect(space::debris_prop_error(true, [](std::string_view name) -> std::string_view {
+        return name == "LandBehavior" ? "DEBRIS" : "";
+    }) != nullptr, "a land prop requires a land model");
+
+    const eawr::sim::math::Vec3 bind{fixed(2), fixed(-5), fixed(3)};
+    const auto mount = space::land_debris_mount(true, "attachment.alo", bind, fixed(2));
+    expect(mount && *mount == std::array{10.0, 4.0, 6.0}, "scaled socket in the unit frame, independent of gun index");
+    expect(!space::land_debris_mount(false, "gun.alo", bind, fixed(1))
+        && !space::land_debris_mount(true, "", bind, fixed(1))
+        && !space::land_debris_mount(true, "lost.alo", {}, fixed(1)),
+        "ordinary guns, inline equipment and unresolved sockets do not invent a prop");
+    if (!mount) return;
+    const auto spawn = space::debris_spawn({100, 200, 30}, 45, -15, *mount, 10);
+    const auto drawn = space::live_model_point({2, -5, 3}, {100, 200, 30}, 45, -15, 2, 10);
+    for (std::size_t axis = 0; axis < 3; ++axis)
+        expect(near(spawn.position[axis], drawn[axis]), "a rotated host throws from the model socket");
+
+    t::InstanceDurability durability;
+    durability.hardpoints.resize(8);
+    durability.hardpoints[7].max_health = fixed(5);
+    durability.hardpoints[7].state = t::HardpointState::destroyed;
+    t::TacticalInstance body{6, 100, 2, 2, placed(10, 20, 90), 0b11, {}, durability};
+    const auto admits = [&](std::uint32_t slot, bool reveal = false) {
+        const t::TacticalSnapshot snapshot{20, {{1, 1}, {2, 2}}, {body}, {}};
+        return space::debris_ship_at(&snapshot, 6, 1, reveal, slot).has_value();
+    };
+    expect(admits(7) && !admits(1) && !admits(8), "loss keeps the authored slot even when health has reached zero");
+    body.script_hidden = true;
+    expect(!admits(7, true), "script-hidden bodies cannot shed visible parts");
+    body.script_hidden = false;
+    body.stealth_on = true;
+    expect(!admits(7), "a cloaked attachment cannot shed visible art");
+    body.stealth_on = false;
+    body.arrival = 0;
+    expect(!admits(7, true), "reveal does not turn a hidden arrival into a visible source");
+    body.arrival.reset();
+    body.visible_to = 0b10;
+    expect(!admits(7) && admits(7, true), "fog at the event wins unless the observer has reveal");
+
+    space::DebrisFlights flights;
+    std::vector<space::DebrisFlights::Ended> ended;
+    struct Record { std::vector<t::Event> events; };
+    std::vector<Record> reached(1);
+    auto& kill = reached.front().events.emplace_back();
+    kill.unit = 6;
+    kill.kind = t::EventKind::unit_destroyed;
+    const std::array<std::size_t, 1> props{0};
+    expect(!flights.reusable(6, props, reached) && flights.reusable(9, props, reached),
+        "only the dying occupant retains its prop set through the event");
+    kill.kind = t::EventKind::hardpoint_destroyed;
+    expect(!flights.reusable(6, props, reached), "a pending hit also keeps its original binding");
+    reached.clear();
+    const auto original = flights.launch({0, 20, spawn, 30U}, ended);
+    expect(!flights.reusable(6, props, reached), "the previous occupant's flight still owns that model");
+    const auto replacement = flights.launch({1, 21, spawn, 30U}, ended);
+    if (original) flights.discard(*original);
+    expect(flights.reusable(6, props, reached), "the replacement's separate flight does not reserve the first model");
+    flights.expire(49, ended);
+    expect(original && replacement && ended.empty() && flights.flights().contains(*replacement),
+        "fog drops only the first flight and does not manufacture its expiry effect");
+    expect(flights.launch({0, 51, spawn, 30U}, ended) && ended.size() == 1 && replacement && ended.front().serial == *replacement,
+        "the old slot can be reused and the replacement expires independently");
+}
+
 void test_self_destruct_at_the_kill() {
     // WCC-71 (BP-37): a ship with five hardpoints dies at tick 21. Hardpoint 1 is no destroyable
     // one (maximum health 0); hardpoint 2 was destroyed before; hardpoint 3 stood at tick 20 and
@@ -252,6 +335,7 @@ int main() {
     test_lifetime();
     test_motion();
     test_ship_at_the_event_tick();
+    test_land_breakoff();
     test_self_destruct_at_the_kill();
     test_effect_clock();
     test_flights_in_tick_order();

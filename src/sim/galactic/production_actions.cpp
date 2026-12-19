@@ -78,6 +78,13 @@ void GalacticSession::Impl::record_actor(CensusObject row, NativeActorChange::Ki
     update_victory_actor(row); // WGS-24: sparse qualified lifecycle/current-type write.
     published_actor_records.reset();
     invalidate_observer_projection();
+    if (income) {
+        const auto& types = income->inputs.types;
+        const auto type = std::lower_bound(types.begin(), types.end(), row.original_type,
+            [](const auto& value, auto id) { return value.type < id; });
+        if (type != types.end() && type->type == row.original_type && (type->mining || type->gambling))
+            reconcile_income_source_order();
+    }
     dirty[static_cast<std::size_t>(StateSection::census)] = true;
     if (native_actor_changes_handler) {
         pending_actor_changes.push_back({kind, row.id, kind == NativeActorChange::Kind::created ? row.generated_source : 0, {}, {}, {}, {}, {}});

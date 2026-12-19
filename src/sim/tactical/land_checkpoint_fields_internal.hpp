@@ -7,6 +7,10 @@
 
 namespace eawr::sim::tactical::checkpoint_detail {
 
+template <> struct Fields<session_detail::LandDominationHold> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.player, v.remaining); }
+};
+
 template <> struct Fields<session_detail::LandCombatState> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.targets); }
 };

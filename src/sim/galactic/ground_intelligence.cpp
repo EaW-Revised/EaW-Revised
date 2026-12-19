@@ -1,4 +1,5 @@
 #include "eawr/sim/galactic/ground_intelligence.hpp"
+#include "container_contents.hpp"
 #include <algorithm>
 #include <map>
 
@@ -21,23 +22,22 @@ std::vector<ObservedGroundDisplay> observed_ground_display(const GalacticSnapsho
         control.emplace(row.planet, &row);
         for (const auto& force : row.landed) forces.emplace(std::pair{row.planet, force.id}, &force);
     }
-    std::map<EntityId, const CensusObject*> actors;
-    std::map<EntityId, std::vector<FleetMember>> children;
-    for (const auto& row : snapshot.actor_records()) {
-        actors.emplace(row.id, &row);
-        if (row.container) children[row.container].push_back({row.id, row.current_type});
-    }
     // The movement owner retains membership order; actor order is a provider
     // fallback only when that owner has no contents row.
-    if (snapshot.movement()) for (const auto& row : snapshot.movement()->contents)
-        children[row.container] = row.children;
+    const detail::ContainerContents children(snapshot);
+    const auto records = snapshot.actor_records(); // ascending ID
+    const auto actor_of = [records](const EntityId id) -> const CensusObject* {
+        const auto at = std::lower_bound(records.begin(), records.end(), id,
+            [](const auto& row, const EntityId key) { return row.id < key; });
+        return at != records.end() && at->id == id ? &*at : nullptr;
+    };
     const auto live = [&](EntityId id) {
-        const auto at = actors.find(id);
-        return at != actors.end() && !at->second->dead && !at->second->delete_pending;
+        const auto* actor = actor_of(id);
+        return actor && !actor->dead && !actor->delete_pending;
     };
     const auto current = [&](const FleetMember& member) {
-        const auto at = actors.find(member.id);
-        return at == actors.end() ? TypeId{} : at->second->current_type;
+        const auto* actor = actor_of(member.id);
+        return actor ? actor->current_type : TypeId{};
     };
     std::map<TypeId, std::optional<GroundDisplayType>> type_cache;
     const auto look = [&](TypeId type) {
@@ -50,9 +50,12 @@ std::vector<ObservedGroundDisplay> observed_ground_display(const GalacticSnapsho
         if (depth > 32 || !live(member.id)) return {};
         const auto type = current(member);
         if (const auto art = look(type); art && art->named_hero) return type;
-        if (const auto at = children.find(member.id); at != children.end())
-            for (const auto& child : at->second) if (const auto found = self(self, child, depth + 1)) return found;
-        return {};
+        std::optional<TypeId> found;
+        children.visit(member.id, [&](const FleetMember& child) {
+            found = self(self, child, depth + 1);
+            return found.has_value();
+        });
+        return found;
     };
     for (const auto& knowledge : snapshot.observations()) {
         if (knowledge.player != local || !knowledge.discovered
@@ -79,16 +82,16 @@ std::vector<ObservedGroundDisplay> observed_ground_display(const GalacticSnapsho
             const auto owner = factions.find(transport.owner);
             if (!transport.id || transport.delete_pending
                 || owner == factions.end() || owner->second != faction->second) continue;
-            const auto root = actors.find(transport.id);
-            if (root != actors.end() && !live(transport.id)) continue;
+            const auto* root = actor_of(transport.id);
+            if (root && !live(transport.id)) continue;
             ++display.count;
             // GGS-09: the observer's size fact survives a missing actor row;
             // artwork does not. Membership alone never proves a live payload.
-            if (!live(transport.id) || !root->second->current_type) continue;
+            if (!live(transport.id) || !root->current_type) continue;
             const auto force = forces.find({knowledge.planet, transport.id});
             if (force == forces.end() || force->second->owner != transport.owner) continue;
             FleetMember member{force->second->id, force->second->type};
-            const auto& actor = *root->second;
+            const auto& actor = *root;
             if (actor.owner != transport.owner) continue;
             TypeId type = actor.original_type;
             if (const auto hero = named(named, member, 0)) {
@@ -104,8 +107,11 @@ std::vector<ObservedGroundDisplay> observed_ground_display(const GalacticSnapsho
                 rank_health(current(member), false);
             } else if (actor.combat_role == ActorCombatRole::fleet) {
                 rank_health(type, false);
-            } else if (const auto payload = children.find(member.id); payload != children.end()) {
-                for (const auto& child : payload->second) if (live(child.id)) rank_health(current(child), false);
+            } else {
+                children.visit(member.id, [&](const FleetMember& child) {
+                    if (live(child.id)) rank_health(current(child), false);
+                    return false;
+                });
             }
             // GGS-U02: no candidate without a qualified live representation.
             // In particular, never expand template members or guess company art.

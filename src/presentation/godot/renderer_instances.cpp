@@ -274,6 +274,7 @@ void GodotRenderer::Impl::forget_instance_pose(const sim::EntityId entity_id) {
         note_idle_unposed(pose->second, IdleDisturbance::removed);
     skin_poses_.erase(entity_id);
     light_scales_.erase(entity_id);
+    tread_offsets_.erase(entity_id);
     colorizations_.erase(entity_id);
     clear_occlusion_silhouette(entity_id);
     holograms_.erase(entity_id);
@@ -688,6 +689,18 @@ core::Result<void> GodotRenderer::Impl::bind_skin_pose_body(const sim::EntityId 
                 [](const std::uint8_t changed) { return changed != 0; })) batch_mark(entity_id);
     }
     return core::Result<void>::success();
+}
+
+void GodotRenderer::Impl::set_tread_offset(const sim::EntityId entity_id, const std::array<float, 2>& offset) {
+    const auto [entry, inserted] = tread_offsets_.try_emplace(entity_id, offset);
+    if (!inserted && entry->second == offset) return;
+    entry->second = offset;
+    if (inserted) batch_mark(entity_id);
+    if (const auto instance = instances_.find(entity_id); instance != instances_.end()) {
+        if (auto* rendering = RenderingServer::get_singleton())
+            rendering->instance_geometry_set_shader_parameter(instance->second.rid,
+                StringName("eawr_tread_offset"), Vector2(offset[0], offset[1]));
+    }
 }
 
 void GodotRenderer::Impl::set_light_scale(const sim::EntityId entity_id, const std::array<float, 3>& rgb) {
@@ -1641,6 +1654,9 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
             if (light_scales_.contains(source.entity_id)) {
                 apply_light_scale(*rendering, source.entity_id, instance->second);
             }
+            if (const auto track = tread_offsets_.find(source.entity_id); track != tread_offsets_.end())
+                rendering->instance_geometry_set_shader_parameter(instance->second.rid,
+                    StringName("eawr_tread_offset"), Vector2(track->second[0], track->second[1]));
             if (opacities_.contains(source.entity_id)) {
                 apply_unit_opacity(*rendering, source.entity_id, instance->second);
             }

@@ -1,8 +1,10 @@
 #include "battle_input.hpp"
+#include "land_hardpoint_ui.hpp"
 #include "interface_switch.hpp"
 #include "key_map_input.hpp"
 #include "settings_store.hpp"
 
+#include "eawr/presentation/live/land_minimap_input.hpp"
 #include "eawr/presentation/ui/command_sink.hpp"
 #include "eawr/presentation/ui/key_map.hpp"
 #include "eawr/scene/scene.hpp"
@@ -97,7 +99,7 @@ bool BattleInput::input(const Ref<InputEvent>& event, LiveSessionView& live, con
                                               static_cast<float>(button->get_position().y)};
                 const auto pick_ray = ray(at[0], at[1]);
                 auto picked = pick_ray ? ui::pick_unit(*pick_ray, units_) : std::nullopt;
-                if (const auto reticle = world_ui_->reticle_at(at)) picked = reticle->entity;
+                if (const auto reticle = world_ui_->reticle_at(at)) picked = reticle->selection;
                 else if (const auto icon = world_ui_->icon_at(at)) picked = *icon;
                 selection_.clear();
                 inspect_ = picked;
@@ -229,6 +231,7 @@ bool BattleInput::input(const Ref<InputEvent>& event, LiveSessionView& live, con
         const ui::Modifiers modifiers = modifiers_of(*button);
         if (index == MOUSE_BUTTON_LEFT) {
             if (button->is_pressed()) {
+                if (live.land_terrain()) ignore_left_release_ = false;
                 // WR-95: a left press on the battle gives a held unit back; the press then selects as usual.
                 if (placement_held_) cancel_placement(live);
                 // #9031: with Options > Game "both buttons rotate" on, left held with right turns the camera: the right order and
@@ -249,7 +252,15 @@ bool BattleInput::input(const Ref<InputEvent>& event, LiveSessionView& live, con
                     ignore_left_release_ = true;
                     return true; // O-2: both buttons cancel the compass.
                 }
-                if (button->is_double_click() && !beacon_gate_.armed
+                if (live.land_terrain()) {
+                    const auto [pan, rotate] = space.live_camera_pointer_mode(button->is_ctrl_pressed());
+                    if (pan || rotate || (right_start_ && saved_right_button_scroll())) {
+                        left_.reset();
+                        ignore_left_release_ = true;
+                        return true;
+                    }
+                }
+                if (button->is_double_click() && !beacon_gate_.armed && !land_targeting()
                     && (!live.order_input() || live.order_input()->mode() != ui::OrderMode::waypoint)) {
                     // FoC: the double click selects the type on screen and its release is spent.
                     // #550 (WU-23a, WSU-38): an own squadron's icon takes it before the world under
@@ -268,7 +279,7 @@ bool BattleInput::input(const Ref<InputEvent>& event, LiveSessionView& live, con
                         }
                     } else {
                         auto picked = ray(at[0], at[1]) ? ui::pick_unit(*ray(at[0], at[1]), units_) : std::nullopt;
-                        if (reticle) picked = reticle->entity;
+                        if (reticle) picked = reticle->selection;
                         if (const auto pick_ray = ray(at[0], at[1])) record_pick_candidates(*pick_ray);
                         if (selection_.double_click(picked, units_, viewport_rect())) {
                             note("double click: type on screen");
@@ -290,6 +301,7 @@ bool BattleInput::input(const Ref<InputEvent>& event, LiveSessionView& live, con
             right_start_.reset();
             hide_compass();
         } else if (button->is_pressed()) {
+            if (live.land_terrain()) left_.reset();
             right_start_ = at;
             right_held_seconds_ = 0.0;
             hide_compass();
@@ -301,7 +313,9 @@ bool BattleInput::input(const Ref<InputEvent>& event, LiveSessionView& live, con
             right_press_allows_compass_ = false;
             if (right_press_ray_ && !selection_.empty()) {
                 auto pressed = ui::pick_unit(*right_press_ray_, units_);
-                if (const auto icon = world_ui_->icon_at(at)) pressed = *icon;
+                if (const auto reticle = world_ui_->reticle_at(at); live.land_terrain() && reticle)
+                    pressed = reticle->selection;
+                else if (const auto icon = world_ui_->icon_at(at)) pressed = *icon;
                 right_press_on_selected_ = pressed && selection_.contains(*pressed);
                 const auto over = std::find_if(units_.begin(), units_.end(), [&](const auto& unit) {
                     return pressed && unit.entity == *pressed;
@@ -388,7 +402,8 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
             ++orders_;
             note("waypoint placement tick " + std::to_string(live.order_tick()));
             if (move_feedback_) move_feedback_(destination, ui::OrderMode::move, false, live.order_tick());
-            acknowledge(Acknowledgement::Kind::move, sim::invalid_entity_id, sim::tactical::attack_hull, destination);
+            if (!live.options().land || !(modifiers.ctrl && modifiers.alt))
+                acknowledge(Acknowledgement::Kind::move, sim::invalid_entity_id, sim::tactical::attack_hull, destination);
         } else if (!issued) {
             ++refused_;
             note("refused: " + issued.error().message);
@@ -407,9 +422,10 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
         return;
     }
     if (!left_) return;
+    const bool box = selection_drag(at) == ui::SelectionDrag::box;
     const Drag drag = *left_;
     left_.reset();
-    if (drag.moved && ui::drag_extent(drag.start, at) > *world_ui_settings_.drag_select_distance) {
+    if (box) {
         ++boxes_;
         if (!modifiers.shift) inspect_.reset(); // #4919: a box drag leaves the inspect card
         auto icons = world_ui_->box_icons();
@@ -427,8 +443,9 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
         : units_[*picked_index].entity) : std::nullopt;
     // WU-23: a squadron icon takes the click before the world under it; WU-41: a hardpoint reticle
     // replaces the picked object and is tested before the icon.
-    if (const auto reticle = world_ui_->reticle_at(at)) {
-        picked = reticle->entity;
+    const auto hit_reticle = world_ui_->reticle_at(at);
+    if (hit_reticle) {
+        picked = special_target_source_ ? hit_reticle->entity : hit_reticle->selection;
     } else if (const auto icon = world_ui_->icon_at(at)) {
         // MC-11: the icon is not a special-weapon target, even over a valid world pick.
         picked = special_target_source_
@@ -479,7 +496,10 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
         }
         // #561 (AB-11): the click aims the waiting targeted ability; the selection stays.
         const auto unit = std::find_if(units_.begin(), units_.end(),
-            [&](const ui::BattleUnit& candidate) { return picked && candidate.entity == *picked; });
+            [&](const ui::BattleUnit& candidate) {
+                return hit_reticle ? matches_reticle(candidate, hit_reticle->selection, hit_reticle->entity)
+                                   : picked && candidate.entity == *picked;
+            });
         if (unit == units_.end() || !unit->hostile) {
             // BA-28: invalid targeted ability actions request refusal feedback; cancellation keys do not.
             negative_feedback();
@@ -603,20 +623,37 @@ void BattleInput::right_release(const std::array<float, 2> at, const ui::Modifie
     if (input == nullptr || selection_.empty()) return;
     const auto pick_ray = ray(at[0], at[1]);
     if (!pick_ray) return;
-    auto picked = ui::pick_unit(*pick_ray, units_);
-    // WU-41 (OR-20): a hovered hardpoint reticle under the pointer replaces the picked object: the
-    // order's target is the reticle's unit and it names the hardpoint. #553 (WU-23b): otherwise a
-    // squadron icon takes the right click before the world under it, as it takes the left one; the
-    // order point stays the battle plane point under the cursor (P-3).
+    // WU-41, WU-23b: the reticle wins even outside its hull, then the icon, then the ray.
     const auto reticle = world_ui_->reticle_at(at);
-    if (reticle) {
-        picked = reticle->entity;
-    } else if (const auto icon = world_ui_->icon_at(at)) {
-        picked = *icon;
-    }
+    const auto icon = reticle ? std::nullopt : world_ui_->icon_at(at);
+    const auto hit = reticle || icon ? std::nullopt : ui::pick_index(*pick_ray, units_);
+    auto picked = icon;
+    if (hit) picked = units_[*hit].entity;
     const auto unit = std::find_if(units_.begin(), units_.end(),
-        [&](const ui::BattleUnit& candidate) { return picked && candidate.entity == *picked; });
+        [&](const ui::BattleUnit& candidate) {
+            return reticle ? matches_reticle(candidate, reticle->selection, reticle->entity)
+                           : picked && candidate.entity == *picked;
+        });
     const ui::BattleUnit* over = unit == units_.end() ? nullptr : &*unit;
+    // LC-97/98: a reticle and a hull both identify a physical host. An icon identifies
+    // only a root. Never substitute its first member or the object behind the marker.
+    const auto* body = reticle ? over : (hit ? &units_[*hit] : nullptr);
+    if (body && live.land_terrain()) {
+        if (const auto intent = live.land_garrison_click(*body, gesture, input->mode(), modifiers, selection_.units())) {
+            const bool unload = intent->verb == ui::TacticalVerb::land_unload;
+            const std::string action = unload ? "unload" : "garrison";
+            if (!intent->units.empty() && live.command_sink()->issue(*intent)) {
+                const auto host = unload ? intent->units.front() : intent->target;
+                ++orders_;
+                note(action + " " + std::to_string(host) + " tick " + std::to_string(live.order_tick()));
+            } else {
+                ++refused_;
+                negative_feedback();
+                note("refused: " + action);
+            }
+            return;
+        }
+    }
     // #7192: a neutral map object that is no enemy (a capture point the squad is sent onto) is no target: the click is
     // the ground order under it. Without this a pad with a model and a pick volume swallowed the order.
     over = ui::right_click_target(over, over != nullptr && live.economy().pads.point(over->type) != nullptr);
@@ -657,7 +694,7 @@ void BattleInput::right_release(const std::array<float, 2> at, const ui::Modifie
     if (!x || !y) return;
     ui::WorldPick pick{{x.value(), y.value(), sim::math::Fixed{}}, over ? over->entity : sim::invalid_entity_id,
                        over != nullptr && over->hostile, over != nullptr && over->own, over_selected};
-    if (reticle && over != nullptr && over->hostile) pick.hardpoint = reticle->hardpoint;
+    if (reticle && over != nullptr) aim_reticle(pick, *over, reticle->hardpoint);
     input->set_selection(controlled_selection(live));
     const std::uint64_t tick = live.order_tick();
     // O-2: a drag past MinimumDragDistance orders a move at the PRESS point (a drag of MinimumDragSelectDistance
@@ -744,8 +781,12 @@ void BattleInput::right_release(const std::array<float, 2> at, const ui::Modifie
         }
         // BA-25/26 (SND-20/23): retain the aimed hardpoint; guard has its own response.
         // O-4: a turn in place is not a move: no move response (retail response for it unverified).
+        // The land session has no guard or attack-move payload. Those modes
+        // can still send an ordinary attack when released on a hostile unit.
+        const bool waypoint_guard = live.options().land && mode == ui::OrderMode::waypoint && modifiers.ctrl && modifiers.alt;
+        if (live.options().land && (guarding || attack_moving || waypoint_guard) && !pick.hostile) return;
         if (!(dragged && turning)) {
-            acknowledge(attacked ? Acknowledgement::Kind::attack
+            acknowledge(attacked || waypoint_guard ? Acknowledgement::Kind::attack
                                  : guarding ? Acknowledgement::Kind::guard : Acknowledgement::Kind::move,
                         pick.entity, pick.hardpoint, destination);
         }
@@ -755,17 +796,59 @@ void BattleInput::right_release(const std::array<float, 2> at, const ui::Modifie
     }
 }
 
+namespace {
+std::optional<ui::WorldPick> land_minimap_pick(const sim::tactical::LandTerrain& terrain, double x, double y) {
+    // Reject padding before rounding to the same binary32 points as a world click.
+    const double spacing = static_cast<double>(terrain.spacing().raw()) / sim::math::Fixed::scale;
+    if (!std::isfinite(x) || !std::isfinite(y) || x < 0 || y < 0
+        || x > spacing * (terrain.width() - 1) || y > spacing * (terrain.height() - 1)) return std::nullopt;
+    const auto fixed_x = scene::fixed_from_binary32(static_cast<float>(x));
+    const auto fixed_y = scene::fixed_from_binary32(static_cast<float>(y));
+    if (!fixed_x || !fixed_y) return std::nullopt;
+    return live::land_minimap_ground(terrain, fixed_x.value(), fixed_y.value());
+}
+} // namespace
+
+void BattleInput::land_minimap_look(const double x, const double y, const bool double_click,
+                                    const LiveSessionView& live, BattleCamera& view) {
+    const auto terrain = live.land_terrain();
+    if (!terrain || !land_minimap_pick(*terrain, x, y)) return;
+    tether_minimap_click(double_click); // TT-10: a single press or drag leaves tracking on.
+    view.live_camera_focus(static_cast<float>(x), static_cast<float>(y));
+}
+
 bool BattleInput::minimap_move(const double x, const double y, const bool double_click, LiveSessionView& live) {
     if (live.view_only()) return false; // #8182: a watched battle orders nothing from the minimap
     ui::OrderInput* input = live.order_input();
     if (input == nullptr || selection_.empty()) return false;
-    auto fixed_x = scene::fixed_from_binary32(static_cast<float>(x));
-    auto fixed_y = scene::fixed_from_binary32(static_cast<float>(y));
-    if (!fixed_x || !fixed_y) return false;
-    const ui::WorldPick pick{{fixed_x.value(), fixed_y.value(), sim::math::Fixed{}}, sim::invalid_entity_id, false};
-    input->set_selection(controlled_selection(live));
-    const std::uint64_t tick = live.order_tick();
     const ui::OrderMode mode = input->mode();
+    ui::WorldPick pick;
+    const auto terrain = live.land_terrain();
+    if (live.options().land && !terrain) return false;
+    if (terrain) {
+        if (placing_ || beacon_gate_.armed || ability_target_ || special_target_source_
+            || !presentation::live::land_minimap_move_allowed(mode, right_modifiers_.ctrl, right_modifiers_.alt)) return false;
+        const auto ground = land_minimap_pick(*terrain, x, y);
+        if (!ground) return false;
+        pick = *ground;
+    } else {
+        const auto fixed_x = scene::fixed_from_binary32(static_cast<float>(x));
+        const auto fixed_y = scene::fixed_from_binary32(static_cast<float>(y));
+        if (!fixed_x || !fixed_y) return false;
+        pick.point = {fixed_x.value(), fixed_y.value(), {}};
+    }
+    auto selected = controlled_selection(live);
+    if (terrain) {
+        // Pads and structures can be selected, but land moves address owned
+        // squad roots only, including companies bound after the start.
+        std::erase_if(selected, [&](const auto id) {
+            const auto* instance = live.snapshot_index().instance(id);
+            return !instance || instance->owner != live.local_player() || !live.squadron_members().contains(id);
+        });
+        if (selected.empty()) return false;
+    }
+    input->set_selection(std::move(selected));
+    const std::uint64_t tick = live.order_tick();
     auto issued = input->world_command(pick, ui::CommandOrigin::minimap);
     if (!issued) {
         ++refused_;
@@ -775,9 +858,11 @@ bool BattleInput::minimap_move(const double x, const double y, const bool double
     if (!issued.value()) return false;
     ++orders_;
     char where[96];
-    std::snprintf(where, sizeof(where), "%.9g,%.9g,0", x, y);
+    std::snprintf(where, sizeof(where), "%.9g,%.9g,%.9g", x, y,
+        static_cast<double>(pick.point.z.raw()) / sim::math::Fixed::scale);
     note("minimap move @" + std::string(where) + " tick " + std::to_string(tick));
-    acknowledge(Acknowledgement::Kind::move, sim::invalid_entity_id, sim::tactical::attack_hull, pick.point);
+    if (!live.options().land || (mode != ui::OrderMode::attack_move && mode != ui::OrderMode::guard))
+        acknowledge(Acknowledgement::Kind::move, sim::invalid_entity_id, sim::tactical::attack_hull, pick.point);
     if (move_feedback_ && local_order_selection(live)) move_feedback_(pick.point, mode, double_click, tick);
     return true;
 }
@@ -817,6 +902,10 @@ bool BattleInput::key(const std::int64_t code, const ui::Modifiers modifiers, Li
         if (requested != step) static_cast<void>(live.request_speed(requested));
         return true;
     }
+    if (left_ && live.land_terrain() && code == static_cast<std::int64_t>(KEY_ESCAPE)) {
+        left_.reset();
+        if (!land_targeting()) return true;
+    }
     if (inspect_ && code == static_cast<std::int64_t>(KEY_ESCAPE)) { // #4919: Esc drops the inspect card
         inspect_.reset();
         return true;
@@ -846,8 +935,10 @@ bool BattleInput::key(const std::int64_t code, const ui::Modifiers modifiers, Li
     const ui::KeyMapCommand* ability_row = ui::ability_hotkey_row(settings, chord);
     if (ability_row != nullptr && (!command || ability_row->index < command->command->index)) {
         const auto ability = ui::ability_index(ability_row->ab10);
+        const bool hunt = live.options().land && ability == ui::ability_index("HUNT");
+        if (hunt) refresh_cards(live);
         const bool shown = std::any_of(ability_bar_.buttons.begin(), ability_bar_.buttons.end(),
-            [&](const ui::AbilityButton& button) { return button.ability == ability; });
+            [&](const ui::AbilityButton& button) { return button.ability == ability && (!hunt || !button.disabled); });
         if (shown) {
             ++ability_hotkeys_;
             note("ability key " + std::string(ui::ability_name(ability)));
@@ -968,6 +1059,19 @@ void BattleInput::acknowledge(const Acknowledgement::Kind kind, const sim::Entit
     Acknowledgement acknowledgement;
     acknowledgement.kind = kind;
     acknowledgement.units = selection_.units();
+    if (live_ && live_->options().land && (kind == Acknowledgement::Kind::move
+        || kind == Acknowledgement::Kind::attack || kind == Acknowledgement::Kind::stop)) {
+        // Preserve selection order for BA-20, but only let squads actually
+        // submitted by this seat answer. Stop on an empty input is a no-op.
+        const auto* input = live_->order_input();
+        if (!input) return;
+        const auto& submitted = input->selection();
+        std::erase_if(acknowledgement.units, [&](const auto id) {
+            return !live_->squadron_members().contains(id)
+                || !std::binary_search(submitted.begin(), submitted.end(), id);
+        });
+        if (acknowledgement.units.empty()) return;
+    }
     acknowledgement.target = target;
     acknowledgement.hardpoint = hardpoint;
     acknowledgement.destination = destination;

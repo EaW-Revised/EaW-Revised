@@ -609,6 +609,19 @@ core::Result<void> Engine::Impl::graph_reward(std::size_t s, std::size_t e, int 
         put_ability_lock(state.ability_locks, std::move(row));
         return ok();
     }
+    // WST-43: (1 faction, 2 on/off) from a galactic plot: the original keeps the faction on a list its retreat coordinators
+    // read in every battle until the reward runs again with 0. A battle's own plot changes its battle instead.
+    if (type == "DISABLE_RETREAT" && !config.tactical_plot) {
+        if (p[0].empty() || p[1].empty()) { diagnose(s, e, type, "needs a faction and a flag: nothing happens"); return ok(); }
+        const auto at = config.factions.find(upper(first(p[0])));
+        if (at == config.factions.end()) { diagnose(s, e, type, "no player of faction " + first(p[0])); return ok(); }
+        auto& blocked = state.retreat_blocked;
+        const auto row = std::lower_bound(blocked.begin(), blocked.end(), at->second);
+        const bool present = row != blocked.end() && *row == at->second;
+        if (leading_integer(p[1]) != 0) { if (!present) blocked.insert(row, at->second); }
+        else if (present) blocked.erase(row);
+        return ok();
+    }
     handled = false; // everything else belongs to the owning service (part 2)
     return ok();
 }
@@ -1316,6 +1329,9 @@ core::Result<void> Engine::restore(State saved) {
         if (!(std::tie(before.player, before.type, before.ability) < std::tie(row.player, row.type, row.ability)))
             return invalid("saved ability locks are not sorted and unique");
     }
+    if (!std::is_sorted(saved.retreat_blocked.begin(), saved.retreat_blocked.end())
+        || std::adjacent_find(saved.retreat_blocked.begin(), saved.retreat_blocked.end()) != saved.retreat_blocked.end())
+        return invalid("saved retreat blocks are not sorted and unique");
     for (std::size_t i = 0; i < saved.counters.size(); ++i) {
         const auto& row = saved.counters[i];
         // Sorted and unique on the key (sub-plot, event): a second row for one event would come back as stale state

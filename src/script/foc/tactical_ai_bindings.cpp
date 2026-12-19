@@ -1409,8 +1409,9 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         if (unit == nullptr) return none();
         const auto target = unit->formation_target != 0 ? unit->formation_target : unit->attack_target;
         if (target != 0 && host->view->find(target) != nullptr) return one(boolean(true));
+        // FH-23b: an escort or guard counts until it holds its station (the original's formation arrival).
         if (unit->container) {
-            return one(boolean(unit->formation_moving ||
+            return one(boolean(unit->formation_moving || unit->escort_underway ||
                 (unit->order == tactical::OrderKind::attack && host->view->find(unit->order_target) != nullptr)));
         }
         const AiType* type = host->type(unit->type);
@@ -1601,10 +1602,12 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
     object("Is_Ability_Ready", ability_query("Is_Ability_Ready", 1));
     object("Is_Ability_Active", ability_query("Is_Ability_Active", 2));
     object("Is_Ability_Autofire", ability_query("Is_Ability_Autofire", 3));
+    // FH-23a: the same target Get_Attack_Target answers, so a squadron reports its team's target.
     object("Has_Attack_Target", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
         const ViewUnit* unit = live_object(*host, arguments[0]);
         if (unit == nullptr) return none();
-        return one(boolean(unit->attack_target != 0 && host->view->find(unit->attack_target) != nullptr));
+        const auto target = unit->formation_target != 0 ? unit->formation_target : unit->attack_target;
+        return one(boolean(target != 0 && host->view->find(target) != nullptr));
     });
     object("Divert", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const ViewUnit* unit = live_object(*host, arguments[0]);

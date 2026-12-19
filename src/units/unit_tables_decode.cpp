@@ -270,8 +270,9 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
             && land_ground_object(*object)) {
             load_land_body(*object, unit);
             load_land_income_abilities(*object, unit); // LR4-15: authored land income streams.
+            if (!input_.campaign_scene && iequals(unit.xml_type, "GroundVehicle"))
+                load_land_reflectors(*object, unit);
             load_land_weapon_swap(*object, unit); // WLAB-71 (#3239): the nested permanent weapon swap
-            load_unit_abilities(*object, unit); // WLAB-01 (#3238): the Unit_Abilities_Data rows of the land object
             // LE-LOADER: a build pad or a construction child also decodes its pad and menu rows.
             if (land_pad_object(*object)) load_land_pad(*object, unit);
             // LR4-01/06 (#6993): a completed structure that authors a production menu (a factory, a barracks) reads its menu rows,

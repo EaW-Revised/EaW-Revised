@@ -447,27 +447,32 @@ void authored_load_guards() {
         && has("EAWR-LOAD-1205", eawr::core::LoadCategory::unknown_degrade, "Faction")
         && has("EAWR-LOAD-1221", eawr::core::LoadCategory::unknown_degrade, "Corruption_2_Tactical_Game_Mode"), "family contracts retain B/C classifications and tags");
     {
-        // WGEP-104: the original leaves an omitted tutorial value unset. A tutorial campaign still loads; the item without both
-        // tutorial values stays out of its market, and an ordinary campaign keeps it.
+        // WGEP-104 / DEV-51: the original leaves an omitted tutorial value unset. The item stays listed and takes its ordinary
+        // value for each omitted one.
         auto taught = xml("Item", ""); taught.children = {xml("Faction", "Side"), xml("Tutorial_Tech_Level", "0"), xml("Tutorial_Base_Cost_Credits", "1000")};
-        auto untaught = xml("Item", ""); untaught.children = {xml("Faction", "Side"), xml("Tutorial_Tech_Level", "2")};
-        eawr::data::XmlDocument lesson_market; lesson_market.root.children = {untaught, taught};
+        auto untaught = xml("Item", ""); untaught.children = {xml("Faction", "Side"), xml("Tech_Level", "3"), xml("Base_Cost_Credits", "700")};
+        auto half = xml("Item", ""); half.children = {xml("Faction", "Side"), xml("Tech_Level", "4"), xml("Base_Cost_Credits", "900"), xml("Tutorial_Tech_Level", "2")};
+        eawr::data::XmlDocument lesson_market; lesson_market.root.children = {untaught, taught, half};
         const auto lesson_plan = take(cp::plan_campaign_setup(data, {}, "Lesson", options));
         auto lesson_config = lesson_plan.galaxy();
         eawr::core::LoadNoteBuffer lesson_buffer;
         const auto lesson = cp::prepare_corruption_economy(constants, lesson_market, loaded.catalog, lesson_plan, lesson_config, &lesson_buffer);
-        expect(lesson.has_value(), "WGEP-104: a tutorial campaign loads although an item omits a tutorial value");
-        if (lesson) expect(lesson.value().tutorial && lesson.value().items.size() == 1 && lesson.value().items[0].id == 2
-            && lesson.value().items[0].tutorial_tech == 0 && lesson.value().items[0].tutorial_base_cost == f(1000),
-            "WGEP-104: the tutorial market keeps only the item with both tutorial values, under its own id");
+        expect(lesson.has_value(), "WGEP-104: a tutorial campaign loads although items omit tutorial values");
+        if (lesson && lesson.value().items.size() == 3) {
+            const auto& items = lesson.value().items;
+            expect(lesson.value().tutorial && items[0].tutorial_tech == 3 && items[0].tutorial_base_cost == f(700),
+                "DEV-51: omitted tutorial values are the item's ordinary values");
+            expect(items[1].tutorial_tech == 0 && items[1].tutorial_base_cost == f(1000), "WGEP-103: authored tutorial values stay");
+            expect(items[2].tutorial_tech == 2 && items[2].tutorial_base_cost == f(900), "DEV-51: each omitted value is filled on its own");
+        } else expect(false, "WGEP-104: the tutorial market lists every item");
         eawr::core::LoadNoteCollector lesson_notes; lesson_notes.merge(lesson_buffer); const auto lesson_snapshot = lesson_notes.snapshot();
-        expect(std::any_of(lesson_snapshot.begin(), lesson_snapshot.end(), [](const auto& note) {
-            return note.code == "EAWR-LOAD-1210" && note.action == eawr::core::LoadAction::skipped_object && note.object == "1"; }),
-            "WGEP-104: the left-out tutorial item is reported");
+        expect(std::count_if(lesson_snapshot.begin(), lesson_snapshot.end(), [](const auto& note) {
+            return note.code == "EAWR-LOAD-1210" && note.action == eawr::core::LoadAction::default_used; }) == 3,
+            "DEV-51: each filled tutorial value is reported");
         eawr::core::LoadNoteBuffer ordinary_buffer;
         const auto ordinary = cp::prepare_corruption_economy(constants, lesson_market, loaded.catalog, plan, config, &ordinary_buffer);
-        expect(ordinary.has_value() && !ordinary.value().tutorial && ordinary.value().items.size() == 2,
-            "WGEP-104: an ordinary campaign keeps an item whose tutorial values are incomplete");
+        expect(ordinary.has_value() && !ordinary.value().tutorial && ordinary.value().items.size() == 3,
+            "WGEP-104: an ordinary campaign lists every item");
     }
     const auto default_note = std::find_if(snapshot.begin(), snapshot.end(), [](const auto& note) { return note.tag == "Tech_Level"; });
     expect(default_note != snapshot.end() && default_note->file == "data/xml/blackmarketitems.xml" && default_note->line == 7
@@ -543,13 +548,13 @@ void installed() {
         && !game.economy_corruption()->players[consortium - 1].unlocks.empty()
         && game.economy_corruption()->buyers[0].despawn_requested, "installed stock black-market debit/unlock/absence handoff");
     {
-        // WGEP-104: the stock Underworld tutorial loads; its market keeps the Empire items, which author both tutorial values.
+        // WGEP-104 / DEV-51: the stock Underworld tutorial loads and lists all ten items, the five without tutorial values too.
         auto tutorial_plan = take(eawr::campaign::plan_live_campaign_setup(filesystem, data, types, "Tutorial_Underworld", options, "Normal_Default"));
         auto tutorial_setup = tutorial_plan.galaxy();
         const auto tutorial = eawr::campaign::prepare_corruption_economy(filesystem, loaded.catalog, tutorial_plan, tutorial_setup);
-        expect(tutorial.has_value() && tutorial.value().tutorial && tutorial.value().items.size() == 5
+        expect(tutorial.has_value() && tutorial.value().tutorial && tutorial.value().items.size() == 10
             && std::all_of(tutorial.value().items.begin(), tutorial.value().items.end(), [](const auto& item) { return item.tutorial_base_cost > Fixed{}; }),
-            "WGEP-104: the stock Underworld tutorial's market loads with its five tutorial-priced items");
+            "DEV-51: the stock Underworld tutorial's market lists ten priced items");
     }
     std::cout << "economy_corruption stock ran: Consortium collection and stock Tyber black-market purchase\n";
 }

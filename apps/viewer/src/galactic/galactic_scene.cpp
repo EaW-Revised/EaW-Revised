@@ -1081,6 +1081,7 @@ bool GalacticMode::State::refresh_model_instances() {
     });
     for (auto& scene : scenes)
         std::erase_if(scene.applied_visibility, [this](const auto& entry) { return !instance_planets.contains(entry.first); });
+    std::erase_if(hidden_pieces, [this](const auto entity) { return !instance_planets.contains(entity); });
     apply_distance_fade();
     return true;
 }

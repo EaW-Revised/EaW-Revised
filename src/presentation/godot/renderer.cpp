@@ -741,6 +741,10 @@ core::Result<void> GodotRenderer::set_material_scalar(const sim::AssetId asset_i
     return impl_->set_material_scalar(asset_id, binding, value);
 }
 
+void GodotRenderer::set_tread_offset(const sim::EntityId entity_id, const std::array<float, 2>& offset) {
+    impl_->set_tread_offset(entity_id, offset);
+}
+
 void GodotRenderer::set_light_scale(const sim::EntityId entity_id, const std::array<float, 3>& rgb) {
     impl_->set_light_scale(entity_id, rgb);
 }
@@ -909,8 +913,9 @@ void GodotRenderer::set_fog_team(const std::uint32_t team) { impl_->set_fog_team
 
 void GodotRenderer::reset_fog_stream(const std::uint64_t stream) { impl_->reset_fog_stream(stream); }
 
-core::Result<void> GodotRenderer::declare_fog_consumer(const sim::AssetId asset_id) {
-    return impl_->declare_fog_consumer(asset_id);
+core::Result<void> GodotRenderer::declare_fog_consumer(const sim::AssetId asset_id,
+    const std::optional<assets::Vec3f> land_prop_rgb) {
+    return impl_->declare_fog_consumer(asset_id, land_prop_rgb);
 }
 
 core::Result<GodotRenderer::ExternalFogHandle> GodotRenderer::register_external_fog_material(

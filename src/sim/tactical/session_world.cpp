@@ -232,6 +232,20 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
                 if (land && !fog) entry.visible_to = ~std::uint64_t{0};
                 const bool land_wrapper = land && land->requests.contains(state.entity_id);
                 entry.profile = land_wrapper ? nullptr : combat.find_target_type(state.type_id);
+                if (land && entry.profile && !land->content.fire_deployments.empty()) {
+                    const auto fire = land->content.fire_deployments.find(state.type_id);
+                    if (fire != land->content.fire_deployments.end()) {
+                        entry.deployment = &fire->second;
+                        const auto members = land->movement.members();
+                        const auto member = std::lower_bound(members.begin(), members.end(), state.entity_id,
+                            [](const auto& row, EntityId id) { return row.object < id; });
+                        if (member != members.end() && member->object == state.entity_id && member->state >= LandWalkState::deploying) {
+                            entry.fire_form = member->state == LandWalkState::deployed && member->gates.deployment_almost_finished
+                                && land->movement.builder_locked(member->squad)
+                                ? detail::CombatUnit::FireForm::deployed : detail::CombatUnit::FireForm::changing;
+                        }
+                    }
+                }
                 entry.footprint = land_wrapper ? nullptr : combat.footprint(state.type_id);
                 entry.durability_profile = land_wrapper ? nullptr : health_profile(unit);
                 entry.durability = unit.durability ? &*unit.durability : nullptr;

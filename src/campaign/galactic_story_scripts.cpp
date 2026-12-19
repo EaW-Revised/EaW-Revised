@@ -60,6 +60,8 @@ constexpr std::string_view verb_story_event = "galactic.story_event";           
 constexpr std::string_view verb_story_flag_clear = "galactic.story_flag_clear";  // player, planet, name (decimal text)
 
 constexpr std::string_view player_module = "EAWR/Story/Players.lua";
+// Marks an unusable filter: the original logs it and answers nil (RGC-112), unlike a failure while scanning the world.
+constexpr std::string_view object_filter_error = "galactic-object-filter";
 // WST-90: validate in Lua before crossing the host value boundary. Non-string graphs and functions never need conversion.
 constexpr std::string_view player_source = R"LUA(
 local lookup = EAWR_Story_Player.Lookup
@@ -574,10 +576,15 @@ core::Result<GalacticObjectFilter> parse_galactic_object_filter(
                 if (found != catalog.names.end()) { filter.type = found->second; continue; }
             }
         }
-        return Result::failure(problem("Find_All_Objects_Of_Type: invalid filter " + std::to_string(index + 1)));
+        auto error = problem("FindAllObjectsOfType -- unknown filter parameter " + std::to_string(index + 1) + ".");
+        error.code = object_filter_error;
+        return Result::failure(std::move(error));
     }
-    if (!filter.player && !filter.type && unrestricted(filter.categories) && unrestricted(filter.properties))
-        return Result::failure(problem("Find_All_Objects_Of_Type requires a filter"));
+    if (!filter.player && !filter.type && unrestricted(filter.categories) && unrestricted(filter.properties)) {
+        auto error = problem("FindAllObjectsOfType -- Expected a filter parameter.");
+        error.code = object_filter_error;
+        return Result::failure(std::move(error));
+    }
     return Result::success(std::move(filter));
 }
 
@@ -1831,7 +1838,12 @@ core::Result<void> register_galactic_object_bindings(auth::ScriptScheduler& sche
     }); !added) return added;
     if (auto added = scheduler.register_binding("Find_All_Objects_Of_Type", [](auth::BindingContext& context,
             const auth::ValueList& args) -> Values {
-        return context.query_immediate("galactic.object_find_all", args);
+        auto result = context.query_immediate("galactic.object_find_all", args);
+        if (!result && result.error().code == object_filter_error) {
+            context.report(auth::codes::script_warning, result.error().message);
+            return Values::success({}); // RS-01: log the filter and answer nil.
+        }
+        return result;
     }); !added) return added;
     // `TestValid` is the data's own Lua function (the stock base library defines it over the wrapper's `Is_Valid`
     // method), so it is no native binding: a protected native of that name would make every such library fail to load.
@@ -3008,7 +3020,10 @@ static core::Result<auth::ScriptScheduler> build_story_scheduler(const GalacticS
                 [catalog = players.object_query_catalog, reader](auth::BindingContext& context, const auth::ValueList& arguments) -> core::Result<auth::ValueList> {
             using Values = core::Result<auth::ValueList>;
             auto filter = parse_galactic_object_filter(arguments, *catalog);
-            if (!filter) return Values::failure(filter.error());
+            if (!filter) {
+                context.report(auth::codes::script_warning, filter.error().message);
+                return Values::success({}); // RS-01
+            }
             auto staged = context.query_immediate("galactic.object_find_all", arguments); // SSU-06: with this step's spawns
             if (staged || staged.error().code != auth::codes::missing_api) return staged;
             const auto snapshot = reader ? reader() : nullptr;

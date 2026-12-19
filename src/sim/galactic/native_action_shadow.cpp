@@ -244,6 +244,7 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::NativeActionShadow::Dat
     // Generations are derived invalidation keys, excluded from canonical bytes.
     const bool physical_changes = !actor_rows.empty() || !fleet_rows.empty() || !control_rows.empty() || !forces.empty()
         || !production_rows.empty() || production_projection || population_projection;
+    bool income_order_projected = false;
     if (inherited->economy_input_generation() && (physical_changes || !accounts.empty())) {
         auto generation = *inherited->economy_input_generation();
         if (last_generation) {
@@ -293,6 +294,17 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::NativeActionShadow::Dat
             const auto basis_state = make_state(fleets, detached, control, production, actors);
             const bool whole_state = full_income();
             const auto basis = session_detail::project_native_income_basis(basis_state, whole_state ? nullptr : previous, whole_state ? nullptr : &delta, executor);
+            if (income && income_schema && basis->sources) {
+                income_order_projected = true;
+                auto projected = *income;
+                if (income_order_seed) projected.modifier_order = *income_order_seed;
+                const session_detail::IncomeSourceTables tables{income_schema->types, income_schema->planets, *basis->sources,
+                    projected.withdrawn};
+                // This copy belongs only to the staged view; authoritative history changes on live commits.
+                const bool changed = session_detail::reconcile_income_order(projected, tables, inherited->planets());
+                if (changed || projected.modifier_order != income->modifier_order)
+                    changes.income = std::move(projected);
+            }
 #ifdef EAWR_GALACTIC_TEST_HOOKS
             { // the incremental projection must equal the legacy whole-state projection, sources and totals
                 std::vector<EconomicSource> full_sources;
@@ -306,6 +318,24 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::NativeActionShadow::Dat
         }
         last_generation = std::make_shared<const EconomyInputGeneration>(std::move(generation));
         changes.economy_generation = last_generation;
+    }
+    if (physical_changes && !income_order_projected && income_schema && inherited->income()) {
+        auto inputs = *income_schema;
+        std::vector<session_detail::NativeIncomeSourceCandidate> candidates;
+        const auto fleets = changes.fleets ? std::span<const Fleet>(*changes.fleets) : inherited->fleets();
+        const auto actors = changes.actors ? std::span<const CensusObject>(*changes.actors) : inherited->actor_records();
+        const auto* control = changes.control ? &*changes.control : inherited->control();
+        const auto* production = changes.production ? &*changes.production : (inherited->production() ? &*inherited->production() : nullptr);
+        const auto* fleet_control = changes.fleet_control ? &*changes.fleet_control : (inherited->fleet_control() ? &*inherited->fleet_control() : nullptr);
+        const auto detached = fleet_control ? std::span<const DetachedUnit>(fleet_control->detached_units) : std::span<const DetachedUnit>{};
+        session_detail::project_native_income(inputs, *income_schema, control, inherited->planets(), fleets, detached,
+            production, actors, candidates);
+        auto projected = *inherited->income();
+        if (income_order_seed) projected.modifier_order = *income_order_seed;
+        const session_detail::IncomeSourceTables tables{inputs.types, inputs.planets, inputs.sources, projected.withdrawn};
+        const bool changed = session_detail::reconcile_income_order(projected, tables, inherited->planets());
+        if (changed || projected.modifier_order != inherited->income()->modifier_order)
+            changes.income = std::move(projected);
     }
     const gc_profile::CopyScope assemble_scope(gc_profile::Copy::view_assemble, 1, 0); // the view's assembly from the changes
     publication = GalacticSnapshot::native_view(inherited, std::move(changes));
@@ -1193,11 +1223,13 @@ core::Result<GalacticSession::NativeProductionReceipt> GalacticSession::NativeAc
     return Result::success(receipt);
 }
 void GalacticSession::NativeActionShadow::detach() {
+    const auto previous = data_->income_schema ? data_->view() : nullptr;
     if (data_.use_count() != 1) {
         data_ = std::make_shared<Data>(*data_);
         data_->work.copied_fleet_rows += data_->fleet_rows.size();
         data_->work.copied_actor_rows += data_->actor_rows.size();
     }
+    if (previous && previous->income()) data_->income_order_seed = previous->income()->modifier_order;
     data_->publication.reset();
     data_->generation = Data::next_generation();
 }

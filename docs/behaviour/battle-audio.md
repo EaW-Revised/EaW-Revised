@@ -21,6 +21,51 @@ and does not double-play a projectile that authors both. Evidence: debug build
 (countdown service, death initialization and death-effect selection); effective
 projectile XML. Muted output retains the same request bookkeeping.
 
+## BA-L-01 Live land skirmish effects
+
+The viewer consumes published land events once per completed tick after Begin.
+Pause holds existing playback under BA-13 and discards new deliveries. The
+cursor, prepared cues and loop state live only in the viewer. This is a
+presentation policy for the owner-reported silence (legacy EAWR-10870). Exact land
+timing and mix relative to the original remain unverified.
+
+- Use the emitting body's effective definition. Preload the land combat
+  profiles even when the start roster names only their companies. A
+  `weapon_fired` receipt uses its own origin and weapon slot (LC-69,
+  WWP-47, BA-14). A mount uses `Fire_SFXEvent` with the body's
+  `SFXEvent_Fire` fallback. A positive `Projectile_Appearance_Delay_Frames`
+  suppresses its launch cue. The object weapon uses the body's cue directly.
+- A contact uses the shot slot's `Projectile_SFXEvent_Detonate` at the
+  contact point, preferring `Projectile_SFXEvent_Detonate_Reduced_By_Armor`
+  on an armor reduction (BA-15). A deflection substitutes the defender's
+  block cue if bound (WRB-12). Ground and lifetime expiry require an admitted,
+  created effect of the same projectile at the same particle pose (WPJ-31,
+  WPJ-35/37/40). Each receipt is consumed once.
+- A visible death uses `Death_SFXEvent_Start_Die` on the dying body.
+  Published hardpoint losses use BA-17. `SFXEvent_Unit_Lost` follows the
+  exact local owner's loss ledger (BA-65). Death copies, end-of-death
+  triggers and command responses are outside this event path.
+- Attached `SFXEvent_Engine_Idle_Loop` and `SFXEvent_Engine_Moving_Loop`
+  switch on horizontal displacement between consecutive body snapshots.
+  Disabled engines stop both. `SFXEvent_Turret_Rotating_Loop` follows
+  object-turret rotation (BA-89). The displacement test is a viewer rule.
+  Footstep animation markers and cinematic focus require separate triggers.
+- Gate a shot on its shooter and a hit on its recipient against the local
+  visibility mask at delivery, including script and stealth hiding. A ground or
+  lifetime impact needs its created effect. A fogged shooter, or one that died
+  while the shot was in flight, still names the gun for a hit on a visible
+  recipient or a created impact; a script-silenced shooter does not. Only an
+  explicit death permits the immediately preceding pose of a removed unit.
+  Missing history, or a shooter absent from both snapshots and from the shot's
+  launch record, suppresses the effect. Hidden loops detach before
+  voice service. Neither reveal overrides nor remembered positions grant
+  admission. Ordinary playback retains sample loading, filtering, instance
+  limits, fades and user mix controls. Missing assets stay silent.
+
+The report's bounded `battle_audio.land_sfx_starts` lists actual sample
+starts. `allocations` distinguishes requests, admission and audible samples.
+These counters can advance with Master muted.
+
 ## Applicability
 
 What FoC plays for a space battle: the sound events of shots, hits, deaths and hardpoint deaths,
@@ -117,6 +162,32 @@ unverified (SND-U05). It is not started in addition to the sourced engine loops.
 Effective `Ambient_Map_Sounds` has seven land environments and no Space mapping (SND-47),
 so stock space maps add no generic ambient bed. Custom space-bed execution remains unverified.
 
+**BA-LA-01** Live land ambience is a viewer policy. After Begin, each uniquely
+resolved TED Marker with a spatial, infinite `SFXEvent_Ambient_Loop` requests
+its loop at the authored point. Other objects require a current live body,
+a local visibility bit and a live pose. Stealth, script hiding, arrival hiding,
+silence or lost visibility stops the attachment immediately, including pending
+samples. A matching idle or moving engine event stays with the engine service.
+Space and the unresolved SND-U05 retail attachment question are unchanged.
+
+**BA-LA-02** For land only, read the selected TED record's scenario (R-WX-03).
+Resolve `Weather_Scenario` by name and take the first `Phase` name and
+`Emitter_Intensity` (WLEN-06 through WLEN-08). For active weather the first
+eligible sampled `Weather_SFXEvent_Loop` and `Weather_SFXEvent_Intermittent`
+in authored order win independently (WLEN-26/27). The loop follows the listener.
+At clear or zero intensity, only an exact record-name match on
+`Ambient_SFXEvent_Intermittent` supplies a burst. The viewer has no terrain
+selector for unmatched records, so a music fallback cannot pick ambience.
+A separate presentation draw places each burst 50 units around the current
+listener after its authored delay. Ordinary SFX admission, volume, pause and
+teardown apply. Results retire loops with their authored fade, while loss of
+visibility cuts them immediately. OPC-25 holds weather independently.
+
+No phase progression, easing, scripted weather changes or local affected-player
+state is published here. The opening selection persists. There are no inferred
+begin/end announcements (WLEN-28), fabricated storms or generic map sounds
+from the unverified SND-47 mapping.
+
 Stock X-wings and TIEs author flyby events rather than normal idle/moving engine loops.
 Their moving event uses `Preset_EGB`: priority 5, two instances, volume 70%, saturation
 distance 400, pitch 95..105% and one play. TIE events override pitch to 100..110%.
@@ -147,6 +218,49 @@ cancellation requirement, and `Reinforcements_Requesting_SFXEvent` runtime use r
 unverified.
 
 ### Unit responses
+
+#### BA-L-02 Land skirmish acknowledgements
+
+The local click, box, group and card selection paths feed the same response
+queue as space. Storing a control group is silent. The viewer acknowledges
+move, attack and stop on successful submission to the local input sink.
+Only selected squad IDs in the submitted list can answer. A later simulation
+refusal cannot retract a line. Debug orders and autonomous fire supply no
+gesture. Guard and attack-move payloads are unsupported on land. A hostile
+click that resolves to an ordinary attack still uses the attack line.
+
+The LC-01 command root has the authority and its first eligible physical
+member supplies the category, ranking, ability state and voice. Use the
+live roster, including reinforcements, and count a squad once. Standalone
+selectable objects can answer selection directly. Require local ownership,
+control of the root and raw sight of the root and speaker. Skip removed,
+hidden, script-silenced or unselectable speakers and require a visible
+attack target. Neither fog memory nor developer reveal grants sight.
+
+Apply BA-20 through BA-24, BA-26, BA-29 and SND-77 to those speakers.
+For a missing select, move or attack line, the selectable container fallback
+uses the authored team type, or the company when no team type is named.
+Group variants and the single optional assist use distinct squad speakers.
+The assist cancels if its original speaker loses eligibility. An accepted
+Spread Out button or key uses BA-52 once for the admitted roots. Missing
+events stay silent. Shared speech, script switches, instance limits and
+sample selection still apply. Space hazard and hardpoint responses have
+no corresponding land order here. This viewer policy uses the existing
+selection and sound contracts without a separate land timing claim.
+
+The focused case in `tests/presentation/renderer/test_land_voice.py` checks
+authored names against loaded 2D samples and voice bus levels. It uses
+stock Naboo for selection, assignment, a hidden pick, repeated moves, stop and Spread Out,
+then brings the two start markers together for a visible attack click.
+
+The same module's land mixer case isolates a placed Corellia marker type and
+a positive authored opening weather phase in a test mod. Both loops start in
+both runs. Only the marker carries signal in the first run and only weather
+carries signal in the second. The short generated samples must sustain SFX
+and Mix output upstream of muted Master, with higher RMS for the louder input.
+This checks routing and repetition. Stock sample levels remain unverified.
+
+#### Shared rules
 
 | ID | Rule | Evidence |
 |---|---|---|

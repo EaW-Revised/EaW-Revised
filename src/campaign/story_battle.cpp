@@ -218,7 +218,7 @@ public:
             Writer out;
             const auto& story = state_->engine->state();
             out(std::string(save_tag), inner.value(), story, story.edits, story.ai_flags, story.counters, story.speech,
-                story.ability_locks, state_->victory_noticed);
+                story.ability_locks, story.retreat_blocked, state_->victory_noticed);
             return Result::success(std::move(out.bytes));
         } catch (const std::exception& error) { return Result::failure(problem(error.what())); }
     }
@@ -233,7 +233,7 @@ public:
             std::string tag;
             in(tag);
             if (tag != save_tag) return core::Result<void>::failure(problem("the saved battle is not a story battle of this build"));
-            in(inner, story, story.edits, story.ai_flags, story.counters, story.speech, story.ability_locks, noticed);
+            in(inner, story, story.edits, story.ai_flags, story.counters, story.speech, story.ability_locks, story.retreat_blocked, noticed);
             if (in.remaining()) return core::Result<void>::failure(problem("trailing bytes in the saved story battle"));
         } catch (const std::exception& error) { return core::Result<void>::failure(problem(error.what())); }
         if (inner) if (auto restored = inner_->restore_native(*inner, world, scripts); !restored) return restored;

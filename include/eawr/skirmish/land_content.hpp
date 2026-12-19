@@ -2,6 +2,7 @@
 
 #include "eawr/skirmish/land_start.hpp"
 #include "eawr/sim/tactical/land_abilities.hpp"
+#include "eawr/units/content_selection.hpp"
 #include "eawr/units/domain_tags.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/text.hpp"
@@ -15,6 +16,9 @@
 #include <vector>
 
 namespace eawr::skirmish {
+
+// LC-51: bind only the admitted companies' transports, outside ordinary combat and sensor tables.
+void bind_protected_landing_targets(const units::UnitTables& tables, sim::tactical::LandSessionContent& land);
 
 struct LandCollisionRank {
     std::string name;
@@ -38,9 +42,11 @@ struct LandStaticGate {
         "CategoryMask", "Property_Flags", "Attack_Category_Restrictions", "Special_Weapon_Valid_Targets",
         "Ranged_Target_Z_Adjust", "Projectile_Types", "Projectile_Damage", "Projectile_Fire_Recharge_Seconds",
         "Projectile_Fire_Pulse_Count", "Projectile_Fire_Pulse_Delay_Seconds", "Targeting_Fire_Inaccuracy", "Fires_Forward",
-        "Turret_Rotate_Extent_Degrees", "Turret_Elevate_Extent_Degrees", "Death_Clone", "Death_Fade_Time",
+        "Turret_Rotate_Extent_Degrees", "Turret_Elevate_Extent_Degrees", "Turret_Bone_Name", "Barrel_Bone_Name",
+        "Turret_Rotate_Speed", "Turret_Rotate_To_Rest_Delay_Sec", "Turret_XY_Only", "Turret_Rest_Angle",
+        "Death_Clone", "Death_Fade_Time",
         "Death_Persistence_Duration", "Collidable_By_Projectile_Living", "Collidable_By_Projectile_Dead", "Is_Valid_Target",
-        "Is_Named_Hero", "Is_Generic_Hero"})
+        "Is_Named_Hero", "Is_Generic_Hero", "HardPoints", "hardpoint", "Should_Be_Destroyed_When_All_Hardpoints_Destroyed"})
         if (core::iequals(field, tag)) return true;
     return false;
 }
@@ -277,7 +283,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
                 add_garrison(root, company.member_garrisons.front());
         }
         for (std::size_t i = 0; i < company.members.size() && i < company.member_garrisons.size(); ++i)
-            add_garrison(type_id(company.members[i].type), company.member_garrisons[i]);
+            add_garrison(type_id(company.members[i].body_type()), company.member_garrisons[i]);
     }
     std::sort(result.land.garrisons.begin(), result.land.garrisons.end(),
         [](const auto& a, const auto& b) { return a.type < b.type; });
@@ -287,6 +293,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
         || result.land.contacts.stopped_overlap < Fixed{} || result.land.contacts.stopped_overlap > Fixed::from_raw(Fixed::scale))
         return fail("land content", "contacts", "negative prediction settings or a stopped-pair overlap outside 0..1");
     std::uint32_t assigned_bits{};
+    std::uint32_t water_bit{};
     std::vector<std::string> bit_names;
     for (const auto& bit : inputs.unverified_passability_bits) {
         if (bit.name.empty() || !bit.bits || (bit.bits & (bit.bits - 1)) || (assigned_bits & bit.bits)
@@ -295,6 +302,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
         assigned_bits |= bit.bits;
         bit_names.push_back(bit.name);
         if (equal(bit.name, "Clear")) result.land.clear_bit = bit.bits;
+        if (equal(bit.name, "Water")) water_bit = bit.bits;
     }
     if (!result.land.clear_bit) return fail("land content", "unverified-passability-bits", "Clear bit must be supplied explicitly (R2/R3)");
     for (const auto& unresolved : tables.unresolved) {
@@ -367,6 +375,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
         result.movement_masks.push_back({authored.name, mask});
     }
     std::set<TypeId> company_ids;
+    std::optional<units::ContentTypeSelection> member_types;
     std::vector<std::string> bound_types(company_types.begin(), company_types.end());
     const auto bind_company = [&](const std::string& name) -> std::optional<Result> {
         const auto company = std::find_if(tables.land_companies.begin(), tables.land_companies.end(),
@@ -413,18 +422,36 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
             if (member.type.empty() || !type_id(member.type)) return fail(name, "Company_Units", "empty or zero member identity");
             // Invalid authored optional values must not fall through to an absence default.
             for (const auto& row : tables.unresolved) {
-                if (!equal(row.owner, member.type) && !equal(row.owner, company->team_type) && !equal(row.owner, name)) continue;
+                if (!equal(row.owner, member.type) && !equal(row.owner, member.body_type())
+                    && !equal(row.owner, company->team_type) && !equal(row.owner, name)) continue;
+                if (!member.unique_ground_unit.empty() && equal(row.field, "Stay_In_Transport_During_Ground_Battle"))
+                    return fail(row.owner, row.field, row.reason);
                 for (const auto tag : {"Max_Speed", "Max_Rate_Of_Turn", "OverrideAcceleration", "OverrideDeceleration",
                     "Scale_Factor", "Custom_Soft_Footprint_Radius", "Custom_Hard_XExtent", "Custom_Hard_YExtent",
-                    "FormationSpacing", "Walk_Transition", "Has_Pre_Turn_Anim", "Stopped_Rate_Of_Turn", "UnitCollisionClass"})
+                    "FormationSpacing", "Walk_Transition", "Has_Pre_Turn_Anim", "Stopped_Rate_Of_Turn", "UnitCollisionClass",
+                    "Hover_Height", "Hover_Offset"})
                     if (equal(row.field, tag)) return fail(row.owner, row.field, row.reason);
             }
             if (member.stay_in_transport) return fail(member.type, "Stay_In_Transport_During_Ground_Battle", "transport-only member needs transport creation/unload");
-            if (!member.unique_ground_unit.empty()) return fail(member.type, "Unique_Ground_Unit", "unique-ground creation path is not bound");
+            if (!member.unique_ground_unit.empty()) {
+                if (!member_types) member_types.emplace(tables);
+                const auto* body = member_types->find(member.body_type());
+                const auto* hero = member_types->find(member.type);
+                if (company->direct_object || member.kind != units::LandObjectKind::hero
+                    || !hero || !equal(hero->id, member.type) || !hero->model.empty()
+                    || !body || !equal(body->id, member.body_type()) || !body->locomotion || body->model_path.empty()
+                    || !type_id(member.body_type()) || type_id(member.body_type()) == root || type_id(member.type) == root)
+                    return fail(member.type, "Unique_Ground_Unit", "requires distinct resolved hero and mobile land model");
+            }
             if (member.locomotor.empty()) return fail(member.type, "LandBehavior", "no authored locomotor");
             const auto movement = std::find_if(result.movement_masks.begin(), result.movement_masks.end(),
                 [&](const auto& row) { return equal(row.name, member.movement_class); });
             if (movement == result.movement_masks.end()) return fail(member.type, "MovementClass", "class has no authored mask");
+            if (authored.clearance) {
+                auto& pose = binding.company.locomotion[i];
+                pose.clearance = std::clamp(*authored.clearance, Fixed{}, land_physical_limit);
+                pose.clearance_from_water = equal(member.locomotor, "WALK_LOCOMOTOR") && (movement->bits & water_bit) != 0;
+            }
             const auto collision = std::find_if(inputs.collision_class_order.begin(), inputs.collision_class_order.end(),
                 [&](const auto& row) { return equal(row.name, units::to_string(authored.collision_class)); });
             if (collision == inputs.collision_class_order.end()) return fail(member.type, "UnitCollisionClass", "class has no explicit ordering binding");
@@ -444,7 +471,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
                 radius = std::max(*authored.collision_x, *authored.collision_y);
             }
             LandMemberBinding output;
-            output.type = type_id(member.type); output.collision_class = collision->order;
+            output.type = type_id(member.body_type()); output.collision_class = collision->order;
             auto& p = output.locomotion;
             Fixed acceleration_factor, degrees_per_second;
             // LSL-09: a negative override rate takes the absent-override rule (maximum speed; unverified).
@@ -524,6 +551,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
         }
         bound_types.push_back(name);
     }
+    if (!tables.land_landing_targets.empty()) bind_protected_landing_targets(tables, result.land);
     // LS shoot PR 1: the combat and durability rows of the loaded land bodies. A table without a damageable or armed
     // body binds none, so the movement-only content keeps empty tables. The rows cover the selected companies' members
     // and every loaded type that no company lists (statics); another company's members stay out.
@@ -533,7 +561,8 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
             [&](const auto& name) { return equal(company.id, name); });
         for (const auto& member : company.members) {
             listed.insert(core::to_lower(member.type));
-            if (selected) chosen.insert(core::to_lower(member.type));
+            if (!member.unique_ground_unit.empty()) listed.insert(core::to_lower(member.unique_ground_unit));
+            if (selected) chosen.insert(core::to_lower(member.body_type()));
         }
     }
     // WLAB-01 (#3238): the ability rows of the same selection: the chosen companies (their own and their container's rows) and
@@ -624,7 +653,10 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
             result.land.force_disable_frames = static_cast<std::uint32_t>(3 + whole);
         }
     }
-    if (std::any_of(tables.units.begin(), tables.units.end(), [](const auto& unit) { return unit.hull || unit.weapon; })) {
+    if (std::any_of(tables.units.begin(), tables.units.end(), [](const auto& unit) {
+            return unit.hull || unit.weapon || std::any_of(unit.hardpoints.begin(), unit.hardpoints.end(),
+                [](const auto& mount) { return mount.weapon.has_value(); });
+        })) {
         auto narrowed = tables;
         std::erase_if(narrowed.units, [&](const auto& unit) {
             const auto key = core::to_lower(unit.id);
@@ -637,6 +669,14 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
         if (!combat) return Result::failure(combat.error());
         result.durability = std::move(durability).value();
         result.combat = std::move(combat).value();
+        // LC-21: follow the durability selection, including its first positive hull on an ID collision.
+        // A neutral binding contributes neither a lookup row nor any identity bytes.
+        for (const auto& unit : narrowed.units) {
+            if (!unit.hull || *unit.hull <= Fixed{}) continue;
+            const auto type = type_id(unit.id);
+            if (result.durability.find(type)) result.land.cover_damage_factors.emplace(type, unit.land_cover_damage_factor);
+        }
+        std::erase_if(result.land.cover_damage_factors, [](const auto& row) { return row.second.raw() == Fixed::scale; });
         for (const auto& row : skipped) result.static_notes.push_back(row.code + ": " + row.message);
     }
     // WLEN-57: an object script enables the authored starting list for its current owner.
@@ -715,6 +755,11 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
     }
     number(inputs.bounds.has_value());
     if (inputs.bounds) { fixed(inputs.bounds->min_x); fixed(inputs.bounds->min_y); fixed(inputs.bounds->max_x); fixed(inputs.bounds->max_y); }
+    if (!result.land.cover_damage_factors.empty()) {
+        text("land-material-cover-v1");
+        number(result.land.cover_damage_factors.size());
+        for (const auto& [type, factor] : result.land.cover_damage_factors) { number(type); fixed(factor); }
+    }
     result.identity = core::sha256(bytes);
     return Result::success(std::move(result));
 }

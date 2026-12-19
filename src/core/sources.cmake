@@ -17,6 +17,7 @@ set(EAWR_CORE_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/perf_diag_thread_cpu.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/perf_diag_threads.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/json_text.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/script_profile.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/sha256.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/text.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/text_bounds.cpp"

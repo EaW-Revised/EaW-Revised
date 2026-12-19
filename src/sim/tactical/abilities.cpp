@@ -862,7 +862,8 @@ AbilitySwitch activate_ability(const AbilityProfile& profile, AbilitySlot& slot,
     return {true, speed_switches(profile)};
 }
 
-AbilitySwitch deactivate_ability(const AbilityProfile& profile, AbilitySlot& slot, const std::uint64_t tick) noexcept {
+AbilitySwitch deactivate_ability(const AbilityProfile& profile, AbilitySlot& slot, const std::uint64_t tick,
+    const std::optional<std::uint32_t> recharge_frames) noexcept {
     if (!slot.active) return {};
     slot.active = false;
     if (profile.recharge_at_activation) { // WLD-06: switching off early changes nothing about the countdown
@@ -873,7 +874,7 @@ AbilitySwitch deactivate_ability(const AbilityProfile& profile, AbilitySlot& slo
     // recharges for the share of its duration that ran, rounded half up (none in its first tick).
     if (slot.expires_tick != 0 && profile.expiration_frames != 0) {
         const auto elapsed = std::min<std::uint64_t>(tick - slot.started_tick, profile.expiration_frames);
-        const auto frames = (2 * elapsed * profile.recharge_frames + profile.expiration_frames)
+        const auto frames = (2 * elapsed * recharge_frames.value_or(profile.recharge_frames) + profile.expiration_frames)
             / (2 * static_cast<std::uint64_t>(profile.expiration_frames));
         slot.ready_tick = tick + frames;
     }

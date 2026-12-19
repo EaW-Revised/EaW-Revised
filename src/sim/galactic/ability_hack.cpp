@@ -105,6 +105,7 @@ core::Result<void> GalacticSession::Impl::force_planet_owner(const PlanetId plan
         rebind_income_sources(planet_id, planet.owner, new_owner);
         planet.owner = new_owner; dirty[static_cast<std::size_t>(StateSection::planets)] = true;
         invalidate_income_inputs();
+        reconcile_income_source_order();
         relocate_actor(planet_id, new_owner, planet_id, 0);
         InlineExecutor inline_executor;
         const std::array kinds{VictoryKind::all_planets, VictoryKind::no_enemy_planets,

@@ -344,6 +344,7 @@ private:
     const std::uint64_t tick;
     // Transactional victory state, updated by sparse ordered lifecycle hooks (VT-02).
     std::vector<StarbaseEntry> pending_starbases_;
+    std::optional<LandDominationHold> pending_domination_;
     std::optional<BattleOutcome> pending_outcome_;
     bool objects_off_{}; // console ObjectsDamaged off (read off the executed debug commands at the tick's start)
     bool cease_fire_{};  // console CeaseFire on

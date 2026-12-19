@@ -471,8 +471,11 @@ enum class SpaceFogContext { skirmish, campaign };
 // Space_Elevated_Vulnerability_Duration by Space_Elevated_Vulnerability_Factor (PU-38). Fails when
 // normalized content violates an internal ordering, owner or binding invariant.
 // Missing constants use stock defaults; unsupported values produce diagnostic sidecar notes.
+// A land recharge purchase needs the effective ability and company bindings.
+struct LandStartBindings;
 [[nodiscard]] core::Result<sim::tactical::EconomyRules> economy_rules(
-    const SkirmishStart& start, const StartInputs& inputs, const units::UnitTables& tables, bool campaign = false);
+    const SkirmishStart& start, const StartInputs& inputs, const units::UnitTables& tables, bool campaign = false,
+    const LandStartBindings* land_bindings = nullptr, std::span<const units::UnitType> placed_menus = {});
 // WBP-01..05/50, WGT-03: capture services are shared by skirmish and campaign battles.
 // Campaign purchasing/construction remains WGT-26's separate economy adapter.
 [[nodiscard]] core::Result<sim::tactical::PadRules> capture_rules(

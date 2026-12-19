@@ -694,8 +694,12 @@ bool BattleEffects::present_combat_effects(const platform::LiveTickEvents& recor
             if (!process_spawn(terminal_name, {position.x, position.y, position.z}, {},
                 ground ? "ground_detonation" : "lifetime_detonation", record.tick, sim::invalid_entity_id, 0, &created)) return false;
             // WPJ-35/37: successful service is not proof that a particle was created.
-            if (created) terminal_sounds_.push_back({look->projectile, {position.x, position.y, position.z},
-                (event.weapon & 0xc0000000U) == tactical::death_projectile_slot_flag});
+            // BA-L-01: even a non-decoration can only sound on land when the
+            // projectile observer admitted the terminal through local fog.
+            if (!land_muzzle_lookup_ || projectile_terminal_admitted(event)) {
+                if (created) terminal_sounds_.push_back({look->projectile, {position.x, position.y, position.z},
+                    (event.weapon & 0xc0000000U) == tactical::death_projectile_slot_flag});
+            }
             continue;
         }
         if (event.kind != tactical::CombatEventKind::projectile_hit) continue;

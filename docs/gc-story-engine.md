@@ -75,6 +75,14 @@ records what the engine runs today and the decisions it makes while rules are op
   protection lifecycle (legacy EAWR-2359) is not implemented, so the ability does not act yet; a type a campaign *starts with* keeps the
   setup refusal. Binding a unit with the slicer ability (the Rebel droids) turns the theft list on: a slicer-unlockable type
   without an authored `Slice_Cost_Credits` (some Underworld star bases) has no theft price and stays out of the list (unverified).
+- **`DESTROY_OBJECT` (WST-40).** (type) kills the first live object of the type (lowest identity) with what it carries, as the
+  original's damage kill does: it counts as a loss with no attacker, a named hero is scheduled to respawn (WGM-78..80) and a
+  leader's death is checked for victory, and the plots get `STORY_DEFEAT_HERO` and `STORY_TACTICAL_DESTROY` but no
+  `STORY_DESTROY`, which only battle losses send (WST-34). A transport left empty is removed without a death.
+- **`SABOTAGE_STRUCTURE` (WST-42, WGCH-30).** (planet, structure) sabotages the first such ground special structure on the
+  planet (debug build: only that list is searched): it is removed, `STORY_GALACTIC_SABOTAGE` is sent and the planet's
+  sabotage history counts it, which raises the next player's price. Nobody pays. The sabotage voice line, which the live
+  ability plays for the acting player, is not played here. Both rewards are journaled (story journal op 18).
 - **`REMOVE_UNIT`.** The first live object of the type (lowest identity; every one with parameter 2) is despawned with what it
   carries, and a transport or team left empty goes with it (WST-40, WST-119). Cancelling a scheduled respawn of the type is not
   wired: with no live object the reward is declined by name.
@@ -88,11 +96,15 @@ records what the engine runs today and the decisions it makes while rules are op
   Seams: galaxy-map abilities (income bonus, stealth, slicer) and a type's command-bonus and retreat-prevention abilities are
   not affected yet. A battle plot's locks return to the campaign's list with its flags when the battle ends (the original keeps
   the list on the player; no reset between modes was found in the debug build, inferred).
+- **Retreat (WST-43).** `DISABLE_RETREAT` (faction, flag) from a galactic plot keeps that faction's player on a saved list;
+  every battle created while it is listed refuses its retreat (the in-battle countdown; the pending-battle prompt is not
+  asked, as in the original's retreat coordinators). A battle's own plot changes only that battle; in the original its change
+  stays after the battle.
 - **Story pause (WST-49).** `PAUSE_GALACTIC` adds one level to the galaxy's pause counter and `UNPAUSE_GALACTIC` removes one, as
   the original counts them; an unpause never takes a pending battle's or an open battle summary's level. The player's play
   button ends a story pause too. In multiplayer no movie end is sent, so a chain that pauses and waits for a movie stays
   paused until a player resumes.
-- **Not applied, declined by name.** `DESTROY_OBJECT`, `SET_HEALTH`,
+- **Not applied, declined by name.** `SET_HEALTH`,
   `CHANGE_OWNER`, `FORCE_RESPAWN`, `STATISTIC_CHANGE`, the
   victory movie, camera, dialog and sound rewards, `ENABLE_GALACTIC_REVEAL`, `SET_PLANET_VISIBILITY_LEVEL` and every other type outside the list above: the record is published
   with `refused: this reward type has no live owner yet`. A save taken while a tactical child is active keeps rewards queued

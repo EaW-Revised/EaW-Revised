@@ -91,6 +91,7 @@ struct DeathClone final {
     bool remove_upon_death{};
     animation::DeathPlayback playback{};
     bool own_type{}; // UA-13: no Death_Clone entry, a copy of the unit itself
+    bool infantry_copy{};
 };
 
 struct ActiveClone final {
@@ -99,6 +100,8 @@ struct ActiveClone final {
     BattleScene::LivePose pose;
     // Elapsed clone tick after emitter catch-up approved terminal retirement.
     std::optional<std::uint64_t> hidden_since;
+    // Frozen once before the live slot can be rebound. Released when the blend ends.
+    std::vector<animation::BonePose> last_stance{};
 };
 
 struct SFoil final {

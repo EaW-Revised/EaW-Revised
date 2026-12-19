@@ -2,21 +2,26 @@
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/skirmish/land_content.hpp"
 #include "eawr/skirmish/land_fog.hpp"
+#include "eawr/skirmish/roster_gate.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/data/retail_values.hpp"
 #include "eawr/data/tag_trace.hpp"
 #include "eawr/data/ui/text_database.hpp"
+#include "eawr/sim/tactical/motion.hpp"
 #include "eawr/sim/tactical/session.hpp"
 #include "eawr/sim/math/trig.hpp"
 #include "eawr/units/content_selection.hpp"
 #include "eawr/core/load_note.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "skirmish_internal.hpp"
+#include "land_recharge_research.hpp"
+#include "land_reflect_research.hpp"
 #include "setup_workers.hpp"
 #include "eawr/skirmish/setup_facts.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <iterator>
 #include <limits>
@@ -29,6 +34,31 @@
 namespace eawr::skirmish {
 namespace {
 core::Diagnostic invalid(std::string text) { return detail::error(diagnostic_codes::fixture, std::move(text)); }
+
+// LC-71: retain the 24 significant bits of the seconds and again of the product, using only
+// integer reductions (ADR-010). A separate binary exponent keeps large finite durations in range.
+std::int64_t domination_services(const sim::math::Fixed seconds) {
+    int exponent = -sim::math::Fixed::fractional_bits;
+    const auto rounded = [&](const std::uint64_t value) {
+        const int shift = static_cast<int>(std::bit_width(value)) - 24;
+        if (shift <= 0) return value;
+        exponent += shift;
+        const auto high = value >> shift;
+        const auto low = value - (high << shift);
+        const auto half = std::uint64_t{1} << (shift - 1);
+        return high + static_cast<std::uint64_t>(low > half || (low == half && (high & 1U) != 0));
+    };
+    const auto magnitude = sim::math::detail::magnitude(seconds.raw());
+    const auto significand = rounded(magnitude);
+    const auto frames = rounded(significand * sim::tactical::logical_frames_per_second);
+    // The Q24 input and logical FPS bound the result well inside i64. Exact half services use nearest-even.
+    const auto count = exponent < 0
+        ? sim::math::Fixed::from_raw(static_cast<std::int64_t>(
+            frames << (exponent + sim::math::Fixed::fractional_bits))).nearest_even_to_integer()
+        : static_cast<std::int64_t>(frames << exponent);
+    return seconds.raw() < 0 ? -count : count;
+}
+
 // LC-70: both behaviors and relevance come from the effective authored type.
 bool land_base_component_relevant(const units::LandStaticObject& row) {
     return (row.victory_relevant || row.land_victory_relevant)
@@ -287,6 +317,69 @@ std::vector<sim::tactical::SensorProfile> land_static_sensor_table(const std::ve
     return sensors;
 }
 
+void bind_protected_landing_targets(const units::UnitTables& tables, sim::tactical::LandSessionContent& land) {
+    using sim::math::Fixed;
+    if (tables.domain != sim::tactical::BattleDomain::land) return;
+    for (const auto& source : tables.land_landing_targets) {
+        const auto uses = [&](const sim::tactical::LandCompanyBinding& binding) {
+            const auto& landing = binding.company.landing;
+            return landing.present && landing.valid_target && landing.landing_clip_frames && landing.landing_clip_fps > Fixed{}
+                && landing.contact.living_projectile_collision && landing.contact.hide_when_fogged
+                && core::iequals(landing.type, source.id) && landing.model == source.model_path;
+        };
+        const auto first = std::find_if(land.companies.begin(), land.companies.end(), uses);
+        if (first == land.companies.end()) continue;
+
+        // The sensor adapter expects representable scaled extents. Check authored overrides here too,
+        // since a valid projectile box alone cannot guarantee a valid multisample box.
+        const auto scale = source.scale_factor.value_or(type_default_scale_factor);
+        const auto fits = [&](const std::optional<Fixed> extent) {
+            return !extent || *extent <= Fixed{} || sim::math::multiply(*extent, scale).has_value();
+        };
+        if (scale <= Fixed{} || !fits(source.footprint.custom_hard_x) || !fits(source.footprint.custom_hard_y)
+            || !fits(source.footprint.collision_x) || !fits(source.footprint.collision_y)) continue;
+
+        // Build in isolation: the normal tables must not gain a target, a priority row or a new armor index.
+        // A bad optional profile leaves the company's ordinary landing intact even under strict content policy.
+        units::UnitTables isolated;
+        isolated.domain = sim::tactical::BattleDomain::land;
+        isolated.constants = tables.constants;
+        isolated.categories = tables.categories;
+        isolated.units.push_back(source);
+        auto combat = units::combat_table(isolated);
+        if (!combat || combat.value().profiles.size() != 1 || combat.value().footprints.size() != 1) continue;
+        auto& profile = combat.value().profiles.front();
+        if (!profile.type_id || !profile.valid_target || !profile.living_projectile_collision || !profile.category_bits
+            || !profile.collision || profile.collision->min.x >= profile.collision->max.x
+            || profile.collision->min.y >= profile.collision->max.y || profile.collision->min.z >= profile.collision->max.z) continue;
+        const auto durability = units::durability_table(isolated);
+        if (!durability) continue;
+        const auto* health = durability.value().find(profile.type_id);
+        if (!health || health->max_hull <= Fixed{}) continue;
+
+        auto target = std::make_shared<sim::tactical::LandProtectedLandingTarget>();
+        target->combat = std::move(profile);
+        target->footprint = combat.value().footprints.front();
+        target->max_hull = health->max_hull;
+        target->max_shields = health->max_shields;
+        target->shield_refresh = health->shield_refresh;
+        target->armor_type = source.armor_type;
+        target->shield_armor_type = source.shield_armor_type;
+        target->property_bits = source.property_bits;
+        for (const auto& set : tables.priority_sets) target->priorities.push_back(units::attack_priority(set, source));
+        // LC-89: a single position sample needs no revealer. Keep the existing box conversion for multisampling.
+        const auto sensors = sensor_table(isolated);
+        if (!sim::tactical::validate_sensors(sensors)) continue;
+        if (!sensors.empty()) target->fog = sensors.front();
+        else {
+            target->fog.type_id = target->combat.type_id;
+            target->fog.reveals = false;
+        }
+        target->fog.hide_when_fogged = first->company.landing.contact.hide_when_fogged;
+        for (auto& company : land.companies) if (uses(company)) company.protected_landing_target = target;
+    }
+}
+
 void merge_land_pad_types(units::UnitTables& tables, const units::UnitTables& pads) {
     // A type row indexes the projectile and targeting-priority tables of the load that produced it, so a row copied into other
     // tables must be re-indexed: a projectile or set the target tables already hold (by id) is reused, any other is appended.
@@ -347,6 +440,11 @@ void merge_land_pad_types(units::UnitTables& tables, const units::UnitTables& pa
             for (auto* entries : {&spawner.campaign_starting[tier], &spawner.campaign_reserves[tier]})
                 for (auto& entry : *entries) translate(entry.squadron_index, unit_remap);
     }
+    // LC-51: target-only inputs have no projectile or priority-set references to translate.
+    for (const auto& target : pads.land_landing_targets)
+        if (std::none_of(tables.land_landing_targets.begin(), tables.land_landing_targets.end(),
+                [&](const auto& row) { return core::iequals(row.id, target.id); }))
+            tables.land_landing_targets.push_back(target);
     // #6993: the companies a structure's menu offers are decoded with the pad types. A company the tables already hold stays as it is;
     // the others follow in the pads' order, with the unresolved rows that name them or their members and team type (a refused
     // authored value must refuse the company here as it does for a selected one).
@@ -357,7 +455,9 @@ void merge_land_pad_types(units::UnitTables& tables, const units::UnitTables& pa
         const auto owned = [&](const std::string& owner) {
             return core::iequals(owner, company.id) || (!company.team_type.empty() && core::iequals(owner, company.team_type))
                 || std::any_of(company.members.begin(), company.members.end(),
-                    [&](const units::LandCompanyMember& member) { return core::iequals(owner, member.type); });
+                    [&](const units::LandCompanyMember& member) {
+                        return core::iequals(owner, member.type) || core::iequals(owner, member.body_type());
+                    });
         };
         for (const auto& row : pads.unresolved)
             if (owned(row.owner) && std::find(tables.unresolved.begin(), tables.unresolved.end(), row) == tables.unresolved.end())
@@ -375,6 +475,13 @@ void merge_land_pad_rules(sim::tactical::EconomyRules& land, sim::tactical::Econ
     land.upgrades = std::move(builder.upgrades);
     // Keep normalization's disabled offers out of the land profile index too.
     std::erase_if(land.upgrades, [&](const auto& row) { return builder.disabled_types.contains(row.type); });
+    // Keep only held capture profiles. Live command sources have a separate lifecycle.
+    for (auto& row : builder.command_bonuses)
+        if (row.battlefield && row.capture_delta.raw() && row.enabled_players.empty() && land.upgrade(row.type))
+            land.command_bonuses.push_back(std::move(row));
+    std::sort(land.command_bonuses.begin(), land.command_bonuses.end(), [](const auto& a, const auto& b) {
+        return std::pair{a.type, a.slot} < std::pair{b.type, b.slot};
+    });
 }
 
 namespace {
@@ -407,6 +514,7 @@ void bind_land_research(LandStart& result) {
     }
     for (const auto& child : rules.pads.construction) bodies.insert(child.constructed);
     for (auto& profile : rules.upgrades) for (auto& bonus : profile.bonuses) {
+        if (bonus.ability_recharge.raw()) continue; // WLAB-03: a team timer has no hull
         const bool speed = bonus.percentages[5].raw() != 0;
         auto other = bonus.percentages;
         other[5] = {};
@@ -427,9 +535,40 @@ void bind_land_research(LandStart& result) {
             return false;
         });
     }
+    detail::bind_land_reflectors(result);
     for (auto& menu : rules.menus) for (auto& option : menu.options) {
         if (option.kind != BuildKind::upgrade || !option.available) continue;
         const auto* profile = rules.upgrade(option.type);
+        if (const auto* capture = rules.capture_upgrade(option.type)) {
+            // Only admitted roots count. A lone neutral seller must be owned
+            // before it can sell, so it cannot justify its own research.
+            const auto& setup = result.start.setup;
+            const auto& children = result.content.land.initial_pad_children;
+            const auto* seller = rules.pads.point(menu.station);
+            const auto sellers = std::count_if(setup.units.begin(), setup.units.end(),
+                [&](const auto& unit) { return unit.type_id == menu.station; });
+            const auto target = [&](const UnitState& unit) {
+                if (unit.type_id == menu.station && sellers < 2) return false;
+                const auto* point = rules.pads.point(unit.type_id);
+                if (!point || !capture_time_improves(*point, menu.faction, capture->capture_delta)
+                    || std::any_of(children.begin(), children.end(), [&](const auto& pair) {
+                        return pair.first == unit.entity_id;
+                    })) return false;
+                return std::any_of(setup.players.begin(), setup.players.end(), [&](const Player& buyer) {
+                    return buyer.commandable() && buyer.faction_id == menu.faction
+                        && std::none_of(setup.players.begin(), setup.players.end(), [&](const Player& owner) {
+                            return owner.player_id == unit.owner && owner.team_id == buyer.team_id;
+                        });
+                });
+            };
+            if (!seller || !seller->captures || seller->build_pad || seller->radius.raw() <= 0 || !sellers
+                || !std::binary_search(seller->affiliation.begin(), seller->affiliation.end(), menu.faction)
+                || std::none_of(setup.units.begin(), setup.units.end(), target)) {
+                option.available = false;
+                option.disabled_reason = "This battle has no matching timed capture point.";
+            }
+            continue;
+        }
         if (!profile || std::any_of(profile->bonuses.begin(), profile->bonuses.end(), [&](const auto& bonus) {
                 // The holder's own type is excluded by the shared bonus service.
                 return std::none_of(bonus.applicable.begin(), bonus.applicable.end(),
@@ -437,7 +576,13 @@ void bind_land_research(LandStart& result) {
             })) {
             option.available = false;
             option.disabled_reason = "This battle has no eligible target for this research.";
-        } else if (profile->removes_previous && !profile->increments_tech && profile->income_modifiers.empty()) {
+        } else if (!profile->bonuses.empty() && profile->bonuses.front().ability_recharge.raw()) {
+            if (!detail::land_recharge_improves(result, menu, option, *profile)) {
+                option.available = false;
+                option.disabled_reason = "This level shortens no additional allied ability recharge.";
+            }
+        } else if (profile->removes_previous && !profile->increments_tech && profile->income_modifiers.empty()
+            && profile->ability_enables.empty()) {
             const auto* previous = rules.upgrade(profile->removes_previous);
             if (previous && previous->bonuses == profile->bonuses
                 && std::find(option.requirements.prerequisites.begin(), option.requirements.prerequisites.end(),
@@ -518,6 +663,11 @@ core::Result<LandStartInputs> read_land_start_inputs_impl(const Fixture& fixture
         auto constants = data::load_document(filesystem, "data/xml/gameconstants.xml");
         if (!constants) return Result::failure(constants.error());
         data::tag_trace::document(constants.value().root);
+        for (const auto& child : constants.value().root.children) {
+            if (!detail::iequals(child.name, "Control_Point_Domination_Victory_Time_In_Secs")) continue;
+            data::tag_trace::used(child);
+            if (const auto value = data::retail::float_value(child.raw_text)) result.domination_seconds = value->value;
+        }
         std::vector<std::string> ignored;
         if (auto read = read_reinforcement_constants(constants.value().root, result.reinforcement_constants, ignored); !read)
             return Result::failure(read.error());
@@ -530,6 +680,18 @@ core::Result<LandStartInputs> read_land_start_inputs_impl(const Fixture& fixture
     for (const auto& placement : result.common.placements) {
         if (!placement.marker || placement.reinforcement_point) add(placement.type);
         for (const auto& candidate : placement.marker_for) add(candidate.type);
+    }
+    // LC-71: a control point may itself be a Marker without REINFORCEMENT_POINT.
+    // Resolve each skipped marker type once without loading models. Only objectives
+    // enter the normal static load, so unrelated markers cannot add pads or scripts.
+    if (fixture.victory_condition.value_or(result.common.land_victory_condition)
+        == sim::tactical::VictoryCondition::control_point_domination) {
+        std::set<std::string> markers;
+        for (const auto& placement : result.common.placements)
+            if (placement.marker && !seen.contains(core::to_lower(placement.type))) markers.insert(placement.type);
+        const std::vector<std::string> names(markers.begin(), markers.end());
+        const auto candidates = units::load_land_static_tables(catalog, names);
+        for (const auto& row : candidates.land_static_objects) if (row.domination_relevant) add(row.id);
     }
     // Reuse the ALO decoder; the sidecar owns fixed geometry after this cache is released.
     std::map<std::string, assets::Model> models;
@@ -546,11 +708,25 @@ core::Result<LandStartInputs> read_land_start_inputs_impl(const Fixture& fixture
     {
         units::LoadInput pads;
         pads.domain = sim::tactical::BattleDomain::land; pads.catalog = &catalog; pads.filesystem = &filesystem; pads.model = model;
+        // A placed obstacle can carry damageable equipment without a script or a build pad.
+        // Read the host's own links here, never those of the obstacle geometry proxy.
+        const auto has_parts = [&](const units::LandStaticObject& row) {
+            if (!row.land_obstacle || !row.living_projectile_collision || row.immune_to_damage) return false;
+            const auto host = catalog.resolve(row.id, data::Category::game_object);
+            if (!host) return false;
+            for (const auto& id : detail::tokens(host.value().single_text("HardPoints"))) {
+                const auto part = catalog.resolve(id, data::Category::hardpoint);
+                if (part && data::retail::boolean(part.value().single_text("Is_Destroyable")).value_or(false))
+                    return true;
+            }
+            return false;
+        };
         // SOS-01: scripted map objects also need the land body's health and behaviour rows.
         for (const auto& row : result.static_tables.land_static_objects) {
             if (!row.lua_script.empty()) pads.obstacles.push_back(row.id);
             if (!row.lua_script.empty() || std::any_of(row.behaviors.begin(), row.behaviors.end(),
-                    [](const std::string& behavior) { return detail::iequals(behavior, "TACTICAL_BUILD_OBJECTS"); }))
+                    [](const std::string& behavior) { return detail::iequals(behavior, "TACTICAL_BUILD_OBJECTS"); })
+                || has_parts(row))
                 pads.types.push_back(row.id);
         }
         if (!pads.types.empty()) {
@@ -571,6 +747,8 @@ core::Result<LandStartInputs> read_land_start_inputs_impl(const Fixture& fixture
                 }
             result.static_tables = units::load_land_static_tables(catalog, static_types, model);
         }
+        pads.campaign_scene = tables.campaign_scene;
+        if (auto added = load_land_capture_menus(result, std::move(pads)); !added) return Result::failure(added.error());
     }
     for (const auto& slot : fixture.slots) {
         if (std::any_of(result.factions.begin(), result.factions.end(), [&](const auto& f) {
@@ -923,8 +1101,83 @@ core::Result<std::vector<SetupMap>> setup_domain_maps(const vfs::Vfs& filesystem
     return core::Result<std::vector<SetupMap>>::success(std::move(result));
 }
 
-core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStartInputs& inputs,
-    const LandStartBindings& bindings) {
+namespace {
+// WBP-06/11/15. The pad load can already own this product (including a
+// mod's shared menu). A selected company can also bring it on a padless map.
+void bind_land_builders(LandStart& result, const LandStartInputs& inputs, const LandDeployedSellers& sellers) {
+    using namespace sim::tactical;
+    auto& land = result.content.land;
+    const auto& economy = result.content.economy;
+    const auto body = [&](TypeId type) {
+        const auto* row = result.content.durability.find(type);
+        return row && row->max_hull > Fixed{};
+    };
+    const auto permitted = [&](TypeId type) {
+        const auto& common = inputs.common;
+        return type && !roster_disabled_types().contains(type)
+            && (result.start.match.allow_heroes || !std::binary_search(common.named_heroes.begin(), common.named_heroes.end(), type))
+            && (result.start.match.allow_superweapons || !std::binary_search(common.superweapons.begin(), common.superweapons.end(), type));
+    };
+    using Builder = LandSessionContent::Builder;
+    for (const auto& [member, source] : sellers) {
+        const auto* profile = result.content.abilities.find(member);
+        const auto slot = profile ? ability_slot(*profile, AbilityKind::deploy) : std::nullopt;
+        // A timed switch must keep its ordinary modal path. It cannot enter
+        // the stationary builder service (session_land_abilities, WLAB-17).
+        if (member != source.type || !slot || profile->abilities[*slot].expiration_frames
+            || !Fixed::from_integer(static_cast<std::int64_t>(source.deploy.held_ticks))
+            || !Fixed::from_integer(static_cast<std::int64_t>(source.undeploy.held_ticks))) continue;
+        land.builders.emplace(member, Builder{
+            source.deploy, source.undeploy, source.rate, source.attachment});
+        if (economy.pads.point(member) || !source.blocking_radius || *source.blocking_radius < Fixed{}
+            || source.blocking_radius->raw() > max_motion_coordinate * Fixed::scale) continue;
+        LandSessionContent::BuilderSeller seller;
+        seller.blocking_radius = *source.blocking_radius;
+        seller.child_persists = source.child_persists;
+        seller.visible_when_empty = source.visible_when_empty;
+        for (const auto& row : source.offers) {
+            if (!row.valid_terms || !row.faction || !row.credits || *row.credits < Fixed{} || !row.seconds
+                || !permitted(row.unfinished) || !permitted(row.replacement) || row.unfinished == row.replacement
+                || !body(row.unfinished) || !body(row.replacement) || seller.find(row.faction, row.unfinished)) continue;
+            const auto seconds = row.seconds->trunc_to_integer();
+            if (seconds <= 0 || seconds > std::numeric_limits<std::uint32_t>::max()) continue;
+            ConstructionProfile product;
+            if (const auto* shared = economy.pads.child(row.unfinished)) {
+                if (shared->constructed != row.replacement || shared->price != *row.credits
+                    || shared->seconds != seconds) continue;
+                product = *shared;
+            } else {
+                product.type = row.unfinished;
+                product.constructed = row.replacement;
+                product.price = *row.credits;
+                product.seconds = static_cast<std::uint32_t>(seconds);
+                product.ai_seconds = scaled_ai_seconds(product.seconds,
+                    inputs.common.tables->pad_ai_build_multiplier.value_or(Fixed::from_raw(Fixed::scale)));
+                // Apply the shared price and duration bounds even when this load
+                // has no pad menu, or normalization already removed a bad child.
+                EconomyRules check;
+                check.pads.construction.push_back(product);
+                if (!validate_economy(check, {})) continue;
+            }
+            // WBP-19 reads the producer. Never modify a shared child's profile.
+            product.child_persists = source.child_persists.value_or(product.child_persists);
+            auto sale = row.sale;
+            if (sale) {
+                if (sale->type != product.constructed || sale->percentage < Fixed{}
+                    || !sim::math::multiply(product.price, sale->percentage)) continue;
+                if (const auto* shared = economy.pad_sale(product.constructed)) {
+                    if (*shared != *sale) continue;
+                    sale = *shared;
+                }
+            }
+            seller.offers.push_back({row.faction, product, row.requirements, sale});
+        }
+        if (!seller.offers.empty()) land.builder_sellers.emplace(member, std::move(seller));
+    }
+}
+
+core::Result<LandStart> build_bound_land_start(const Fixture& fixture, const LandStartInputs& inputs,
+    const LandStartBindings& bindings, bool mounted) {
     using Result = core::Result<LandStart>;
     using namespace sim::tactical;
     if (inputs.map.kind != assets::MapKind::land || !inputs.common.tables
@@ -947,16 +1200,40 @@ core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStart
     land_fixture.match = fixture.match.value_or(inputs.common.match_defaults);
     if (land_fixture.match->max_tech < 1)
         return Result::failure(detail::error(diagnostic_codes::input, "land maximum tech must be at least one"));
-    auto remapped = build_selected_start(land_fixture, inputs.common, {});
+    // LC-44..53, LC-71: use the same effective row for capture and victory.
+    std::vector<const units::LandStaticObject*> rows;
+    for (const auto* table : {&inputs.static_tables, inputs.common.tables}) {
+        for (const auto& row : table->land_static_objects)
+            if (std::none_of(rows.begin(), rows.end(), [&](const auto* seen) { return detail::iequals(seen->id, row.id); })) rows.push_back(&row);
+    }
+    const auto condition = fixture.victory_condition.value_or(inputs.common.land_victory_condition);
+    std::set<TypeId> domination;
+    if (condition == VictoryCondition::control_point_domination)
+        for (const auto* row : rows)
+            if (row->capture_point && row->domination_relevant) domination.insert(type_id(row->id));
+    // Apply WLEN-53 to control markers just like other placed objects. Preserve
+    // the original marker facts for spawn and prebuilt selection below.
+    auto remapped = [&] {
+        if (domination.empty()) return build_selected_start(land_fixture, inputs.common, {});
+        auto with_points = inputs.common;
+        for (auto& placement : with_points.placements)
+            if (placement.marker && domination.contains(type_id(placement.type))) placement.marker = false;
+        return build_selected_start(land_fixture, with_points, {});
+    }();
     if (!remapped) return Result::failure(remapped.error());
     LandStart result;
     result.start = std::move(remapped).value();
     auto& start = result.start;
     start.setup.domain = BattleDomain::land;
     start.setup.units.clear();
-    start.victory_condition = fixture.victory_condition.value_or(inputs.common.land_victory_condition);
+    start.victory_condition = condition;
     result.content.domain = BattleDomain::land;
     result.content.land = bindings.land;
+    if (condition == VictoryCondition::control_point_domination) {
+        if (!inputs.domination_seconds)
+            return Result::failure(invalid("land Domination requires Control_Point_Domination_Victory_Time_In_Secs"));
+        result.content.land.domination_services = domination_services(*inputs.domination_seconds);
+    }
     result.content.land.reinforcement = inputs.reinforcement_constants; // LC-44..52; the per-type rows are bound below
     result.content.durability = bindings.durability;
     result.content.combat = bindings.combat;
@@ -976,7 +1253,7 @@ core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStart
         // rows come from the pad load that decoded them, or they would never reveal.
         units::UnitTables offered;
         for (const auto& binding : bindings.land.companies) for (const auto& member : binding.company.members) {
-            const auto named = [&](const units::UnitType& row) { return detail::iequals(row.id, member.type); };
+            const auto named = [&](const units::UnitType& row) { return detail::iequals(row.id, member.body_type()); };
             if (std::any_of(inputs.common.tables->units.begin(), inputs.common.tables->units.end(), named)
                 || std::any_of(offered.units.begin(), offered.units.end(), named)) continue;
             const auto found = std::find_if(inputs.pad_tables.units.begin(), inputs.pad_tables.units.end(), named);
@@ -1113,7 +1390,16 @@ core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStart
                 return Result::failure(invalid("missing land company binding for " + name));
             const auto profile = std::find_if(inputs.common.tables->land_companies.begin(), inputs.common.tables->land_companies.end(),
                 [&](const auto& company) { return detail::iequals(company.id, name); });
-            if (profile == inputs.common.tables->land_companies.end() || *profile != binding->company)
+            // The binding derives each member's clearance from the loaded value (LR6-15, LR13-12), so compare without it.
+            const auto agrees = [&] {
+                auto bound = binding->company;
+                for (std::size_t i = 0; i < bound.locomotion.size() && i < profile->locomotion.size(); ++i) {
+                    bound.locomotion[i].clearance = profile->locomotion[i].clearance;
+                    bound.locomotion[i].clearance_from_water = profile->locomotion[i].clearance_from_water;
+                }
+                return bound == *profile;
+            };
+            if (profile == inputs.common.tables->land_companies.end() || !agrees())
                 return Result::failure(invalid("land company binding disagrees with loaded company " + name));
             StartUnit unit;
             unit.state.entity_id = static_cast<sim::EntityId>(start.units.size() + 1);
@@ -1130,7 +1416,7 @@ core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStart
     // cap and the match credits, and land keeps its LC-46 cap, start tech and difficulty multipliers (LC-46 in land-combat.md).
     // Pad rules, menus, sales, income, queue capacity and research come from the builder (LC-93).
     if (!inputs.pad_tables.units.empty()) {
-        auto built = economy_rules(start, inputs.common, inputs.pad_tables, false);
+        auto built = detail::land_pad_economy(start, inputs.common, inputs.pad_tables, bindings, inputs.static_tables.units);
         if (!built) return Result::failure(built.error());
         merge_land_pad_rules(result.content.economy, std::move(built).value());
         // #6993: a menu sells a company only when the content binds it (a company the land content refused cannot land, so its
@@ -1149,6 +1435,22 @@ core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStart
             if (option.disabled_reason.empty())
                 option.disabled_reason = "Not available yet: this company cannot be placed in a land battle in this version.";
         }
+    }
+    bind_land_builders(result, inputs, bindings.deployed_sellers);
+    // LC-31. Only asset-free starts lack evidence for every armed DEPLOY
+    // holder. A mounted type with no deployment rules keeps ordinary fire.
+    if (!mounted) for (const auto& profile : result.content.abilities.profiles) {
+        if (!ability_slot(profile, AbilityKind::deploy)) continue;
+        const auto* combat = result.content.combat.find(profile.type_id);
+        if (combat && !combat->weapons.empty())
+            result.content.land.fire_deployments.try_emplace(profile.type_id);
+    }
+    // Normalize explicit bindings before hashing, just as direct session setup
+    // does. The mobile permissions still apply without a phase clock.
+    for (auto& [type, fire] : result.content.land.fire_deployments) {
+        const auto* profile = result.content.abilities.find(type);
+        const auto slot = profile ? ability_slot(*profile, AbilityKind::deploy) : std::nullopt;
+        if (slot) fire.discard_unsupported_clocks(profile->abilities[*slot].expiration_frames != 0);
     }
     // LR4-25: the selection producer is unresolved. For a single matching menu entry only,
     // use that entry as a provisional starting selection; multi-entry pads remain empty.
@@ -1193,13 +1495,6 @@ core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStart
         [](const auto& left, const auto& right) { return left.player < right.player; });
     result.content.durability.difficulty = std::move(difficulty_scales);
     std::sort(start.markers.begin(), start.markers.end(), [](const auto& a, const auto& b) { return a.record < b.record; });
-    // LC-44..53: every placed type's reinforcement, capacity, prevention and capture rows, from the loaded tables.
-    std::vector<const units::LandStaticObject*> rows;
-    for (const auto* table : {&inputs.static_tables, inputs.common.tables}) {
-        if (table == nullptr) continue;
-        for (const auto& row : table->land_static_objects)
-            if (std::none_of(rows.begin(), rows.end(), [&](const auto* seen) { return detail::iequals(seen->id, row.id); })) rows.push_back(&row);
-    }
     for (auto& unit : start.units) {
         // FL-13, WLEN-57: the shared start only saw the faction tables. A spawner
         // decoded with the pads must also start with its own placement's flag.
@@ -1247,8 +1542,9 @@ core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStart
         }
         if (binding == bindings.static_objects.end()) {
             // A point or scripted placement without obstacle geometry joins the roster as a static root.
+            const bool objective = domination.contains(unit.state.type_id);
             const auto point = std::find_if(rows.begin(), rows.end(), [&](const auto* row) {
-                return (row->reinforcement_point || !row->lua_script.empty()) && !row->land_obstacle
+                return (row->reinforcement_point || !row->lua_script.empty() || objective) && !row->land_obstacle
                     && type_id(row->id) == unit.state.type_id; });
             if (point != rows.end()) {
                 result.content.land.point_objects.push_back(unit.state.type_id);
@@ -1403,6 +1699,68 @@ core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStart
         word(result.content.land.initial_pad_children.size());
         for (const auto& [parent, child] : result.content.land.initial_pad_children) { word(parent); word(child); }
     }
+    // WLAB-17: extend only the land start digest, including its checkpoint identity.
+    // Keep the shared unit encoding and starts without bound builders unchanged.
+    if (!result.content.land.builders.empty()) {
+        word(result.content.land.builders.size());
+        for (const auto& [type, builder] : result.content.land.builders) {
+            word(type); word(static_cast<std::uint64_t>(builder.rate.raw()));
+            for (const auto& clip : {builder.deploy, builder.undeploy}) {
+                word(clip.stored_frames); word(static_cast<std::uint64_t>(clip.fps.raw()));
+                word(clip.almost_finished_ticks); word(clip.held_ticks);
+            }
+            word(static_cast<std::uint64_t>(builder.attachment.x.raw()));
+            word(static_cast<std::uint64_t>(builder.attachment.y.raw()));
+            word(static_cast<std::uint64_t>(builder.attachment.z.raw()));
+        }
+    }
+    if (!result.content.land.fire_deployments.empty()) {
+        constexpr std::string_view domain = "land-fire-deployment";
+        static_identity.insert(static_identity.end(), domain.begin(), domain.end());
+        word(result.content.land.fire_deployments.size());
+        for (const auto& [type, fire] : result.content.land.fire_deployments) {
+            word(type); word(fire.body.mobile); word(fire.body.deployed);
+            word(fire.mounts.size());
+            for (const auto& gate : fire.mounts) { word(gate.mobile); word(gate.deployed); }
+            word(fire.clocks.has_value());
+            if (!fire.clocks) continue;
+            word(static_cast<std::uint64_t>(fire.clocks->rate.raw()));
+            for (const auto& clip : {fire.clocks->deploy, fire.clocks->undeploy}) {
+                word(clip.stored_frames); word(static_cast<std::uint64_t>(clip.fps.raw()));
+                word(clip.almost_finished_ticks); word(clip.held_ticks);
+            }
+        }
+    }
+    if (!result.content.land.builder_sellers.empty()) {
+        const auto optional = [&](const auto& value) {
+            word(value.has_value());
+            if (value) word(*value);
+        };
+        constexpr std::string_view domain = "land-builder-sellers";
+        static_identity.insert(static_identity.end(), domain.begin(), domain.end());
+        word(result.content.land.builder_sellers.size());
+        for (const auto& [type, seller] : result.content.land.builder_sellers) {
+            word(type); word(static_cast<std::uint64_t>(seller.blocking_radius.raw()));
+            optional(seller.child_persists); optional(seller.visible_when_empty);
+            word(seller.offers.size());
+            for (const auto& offer : seller.offers) {
+                const auto& product = offer.product;
+                word(offer.faction); word(product.type); word(product.constructed);
+                word(static_cast<std::uint64_t>(product.price.raw()));
+                word(product.seconds); word(product.ai_seconds); word(product.child_persists);
+                const auto& limits = offer.requirements;
+                optional(limits.lifetime_player); optional(limits.current_player);
+                optional(limits.lifetime_allies); optional(limits.current_allies);
+                word(limits.prerequisites.size());
+                for (const auto id : limits.prerequisites) word(id);
+                word(offer.sale.has_value());
+                if (offer.sale) {
+                    word(offer.sale->type);
+                    word(static_cast<std::uint64_t>(offer.sale->percentage.raw()));
+                }
+            }
+        }
+    }
     // The merged unit identity covers authored prices, limits, prerequisites and effects.
     // Also bind effective research admission and targets after optional bodies were culled.
     if (!result.content.economy.upgrades.empty()) {
@@ -1410,6 +1768,10 @@ core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStart
         word(result.content.economy.upgrades.size());
         for (const auto& profile : result.content.economy.upgrades) {
             word(profile.type); word(profile.bonuses.size());
+            if (const auto* capture = result.content.economy.capture_upgrade(profile.type)) {
+                word(capture->bonus.stacking_category); word(capture->all_allies);
+                word(static_cast<std::uint64_t>(capture->capture_delta.raw()));
+            }
             for (const auto& bonus : profile.bonuses) {
                 word(bonus.applicable.size());
                 for (const auto type : bonus.applicable) word(type);
@@ -1417,6 +1779,10 @@ core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStart
         }
         for (const auto& menu : result.content.economy.menus) for (const auto& option : menu.options)
             if (option.kind == BuildKind::upgrade) { word(menu.station); word(menu.faction); word(option.type); word(option.available); }
+        for (const auto& profile : result.content.economy.upgrades) for (const auto& rule : profile.ability_enables) {
+            word(profile.type); word(rule.applicable.size());
+            for (const auto type : rule.applicable) word(type);
+        }
         // Keep the existing identity for starts without mine research. Each
         // nonempty entry names its card in the sorted upgrade index.
         for (const auto& profile : result.content.economy.upgrades) {
@@ -1427,6 +1793,15 @@ core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStart
                 word(static_cast<std::uint64_t>(modifier.percentage.raw())); word(modifier.all_allies);
             }
         }
+    }
+    // Explicit bindings may have been built independently of the placement tables.
+    // Checkpoint content agreement must also cover the selected objective set.
+    if (condition == VictoryCondition::control_point_domination) {
+        word(static_cast<std::uint64_t>(condition));
+        word(static_cast<std::uint64_t>(inputs.domination_seconds->raw()));
+        word(static_cast<std::uint64_t>(*result.content.land.domination_services));
+        word(domination.size());
+        for (const auto type : domination) word(type);
     }
     start.setup.content_identity = core::sha256(static_identity);
     for (auto& domain : start.identity.domains)
@@ -1478,7 +1853,9 @@ core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStart
     start.identity.domains.push_back(sim::identity_domain("land-start-rules", rules_identity));
     start.match.start_tech = 1; // WLEN-54; the maximum stays authored.
     result.content.victory = victory_rules(start, *inputs.common.tables);
-    if (start.victory_condition == VictoryCondition::enemy_hq_destroyed
+    if (condition == VictoryCondition::control_point_domination) {
+        result.content.victory.starbase_types.assign(domination.begin(), domination.end());
+    } else if (start.victory_condition == VictoryCondition::enemy_hq_destroyed
         || start.victory_condition == VictoryCondition::enemy_base_components_destroyed) {
         auto& types = result.content.victory.starbase_types;
         types.clear();
@@ -1499,6 +1876,13 @@ core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStart
     if (!session) return Result::failure(session.error());
     return Result::success(std::move(result));
 }
+} // namespace
+
+core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStartInputs& inputs,
+    const LandStartBindings& bindings) {
+    return build_bound_land_start(fixture, inputs, bindings, false);
+}
+
 std::vector<std::string> land_offered_companies(const LandStartInputs& inputs, const std::span<const std::string> selected) {
     std::vector<std::string> offered;
     for (const auto& company : inputs.pad_tables.land_companies)
@@ -1520,8 +1904,74 @@ void add_offered_collision_classes(LandContentInputs& gates, const LandStartInpu
     for (const auto& name : missing) gates.collision_class_order.push_back({name, next++});
 }
 
-core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStartInputs& inputs,
-    const LandContentInputs& content) {
+std::optional<sim::math::Vec3> LandDeployedSeller::attachment_at(const sim::tactical::UnitState& member) const {
+    if (!type || member.type_id != type) return std::nullopt;
+    const auto transform = sim::math::to_matrix(member.rotation, member.position);
+    if (!transform) return std::nullopt;
+    const auto point = sim::math::transform_point(transform.value(), attachment);
+    if (!point) return std::nullopt;
+    return point.value();
+}
+
+LandDeployedSellers bind_land_deployed_sellers(const units::UnitTables& tables, const units::LoadInput& input) {
+    LandDeployedSellers result;
+    const units::ContentTypeSelection selection(tables);
+    std::set<sim::tactical::TypeId> seen;
+    for (const auto& company : tables.land_companies) {
+        const auto plan = units::plan_land_company(company);
+        if (!plan || plan->forms_squads) continue;
+        for (const auto& member : plan->members) {
+            const auto* mover = selection.find(member.type);
+            const auto id = type_id(member.type);
+            if (!id || !mover || !core::iequals(mover->id, member.type) || !seen.insert(id).second) continue;
+            const auto deployment = units::load_land_deployment(input, tables, mover->id);
+            if (!deployment) continue;
+            const auto& site = deployment->construction;
+            LandDeployedSeller seller;
+            seller.type = id;
+            seller.deploy = deployment->deploy;
+            seller.undeploy = deployment->undeploy;
+            seller.rate = *site.deployment_anim_rate;
+            seller.blocking_radius = site.capture_radius;
+            seller.child_persists = site.child_persists;
+            seller.visible_when_empty = site.visible_to_enemies_when_empty;
+            // LSL-02, WBP-13, R-ROT-01. Apply the actor scale and model quarter turn once.
+            const auto scale = mover->scale_factor.value_or(type_default_scale_factor);
+            const auto& p = deployment->held_attachment;
+            sim::math::Fixed y;
+            if (!sim::math::try_multiply(p.y, scale, y) || y.raw() == std::numeric_limits<std::int64_t>::min()
+                || !sim::math::try_multiply(p.x, scale, seller.attachment.y)
+                || !sim::math::try_multiply(p.z, scale, seller.attachment.z)) continue;
+            seller.attachment.x = sim::math::Fixed::from_raw(-y.raw());
+            for (const auto& offer : site.offers) {
+                const auto* child = selection.find(offer.unfinished_type);
+                const auto* target = selection.find(offer.constructed_type);
+                if (!child || !target || child->id != offer.unfinished_type || target->id != offer.constructed_type) continue;
+                const auto& costs = child->production;
+                LandDeployedSeller::Offer row;
+                row.faction = faction_id(offer.faction);
+                row.unfinished = type_id(child->id);
+                row.replacement = type_id(target->id);
+                row.credits = costs.build_cost_multiplayer;
+                row.seconds = costs.build_time_seconds;
+                row.requirements = {costs.lifetime_player, costs.current_player, costs.lifetime_allies, costs.current_allies, {}};
+                for (const auto& name : costs.prerequisites) row.requirements.prerequisites.push_back(type_id(name));
+                if (offer.tactical_sale) {
+                    row.sale = sim::tactical::PadSaleProfile{row.replacement};
+                    if (offer.sell_percentage) row.sale->percentage = *offer.sell_percentage;
+                }
+                row.valid_terms = offer.valid_terms && !offer.faction.empty();
+                seller.offers.push_back(std::move(row));
+            }
+            if (!seller.offers.empty()) result.emplace(id, std::move(seller));
+        }
+    }
+    return result;
+}
+
+namespace {
+core::Result<LandStart> build_authored_land_start(const Fixture& fixture, const LandStartInputs& inputs,
+    const LandContentInputs& content, const units::LoadInput* assets, LandDeployedSellers* sellers) {
     if (!inputs.common.tables)
         return core::Result<LandStart>::failure(invalid("authored land start requires loaded unit tables"));
     std::vector<std::string> companies;
@@ -1532,12 +1982,51 @@ core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStart
             [&](const auto& row) { return core::iequals(row.id, object.id); })) tables.land_static_objects.push_back(object);
     tables.unresolved.insert(tables.unresolved.end(), inputs.static_tables.unresolved.begin(), inputs.static_tables.unresolved.end());
     merge_land_pad_types(tables, inputs.pad_tables); // LE-LOADER: durability, combat and sensor rows of pads and their children
+    // LC-16: all three loads share one catalog. The mounted profiles already belong to the faction load.
+    for (const auto* extra : {&inputs.static_tables, &inputs.pad_tables})
+        tables.land_surface_selectors.insert(extra->land_surface_selectors.begin(), extra->land_surface_selectors.end());
     // #6993, WLEN-57: menu companies and scripted releases bind after the selected ones.
     const auto offered = land_offered_companies(inputs, companies);
     auto gates = content;
     add_offered_collision_classes(gates, inputs, offered);
     auto bindings = build_land_bindings(tables, companies, gates, offered);
     if (!bindings) return core::Result<LandStart>::failure(bindings.error());
-    return build_land_start(fixture, inputs, bindings.value());
+    const bool mounted = assets && sellers && assets->catalog && assets->domain == sim::tactical::BattleDomain::land;
+    if (mounted) {
+        auto& bound = bindings.value();
+        bound.deployed_sellers = bind_land_deployed_sellers(tables, *assets);
+        const units::ContentTypeSelection selection(tables);
+        // Follow the same physical types as combat, including formation
+        // members and standalone guns. Only independent members can enter
+        // the stationary service. Others still need their mobile gates.
+        for (const auto& mover : tables.units) {
+            if (mover.abilities.empty() || !selection.keeps(mover)) continue;
+            const auto type = type_id(mover.id);
+            const auto* profile = bound.abilities.find(type);
+            const auto slot = profile ? ability_slot(*profile, sim::tactical::AbilityKind::deploy) : std::nullopt;
+            const auto* combat = bound.combat.find(type);
+            const bool armed = combat && !combat->weapons.empty();
+            if (!armed && (!slot || !mover.locomotion || bound.deployed_sellers.contains(type))) continue;
+            auto deployment = units::load_land_fire_deployment(*assets, mover);
+            if (!deployment) continue;
+            if (!slot) deployment->clocks.reset();
+            bound.land.fire_deployments.emplace(type, std::move(*deployment));
+        }
+    }
+    auto start = build_bound_land_start(fixture, inputs, bindings.value(), mounted);
+    if (start && sellers) *sellers = std::move(bindings.value().deployed_sellers);
+    return start;
+}
+} // namespace
+
+core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStartInputs& inputs,
+    const LandContentInputs& content) {
+    return build_authored_land_start(fixture, inputs, content, nullptr, nullptr);
+}
+
+core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStartInputs& inputs,
+    const LandContentInputs& content, const units::LoadInput& assets, LandDeployedSellers& sellers) {
+    sellers.clear();
+    return build_authored_land_start(fixture, inputs, content, &assets, &sellers);
 }
 } // namespace eawr::skirmish

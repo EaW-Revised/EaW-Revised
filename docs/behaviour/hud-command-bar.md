@@ -707,6 +707,10 @@ these code gates.
   Campaign displayed levels include the faction's
   `Displayed_Tech_Level_Adjustment`; multiplayer displayed levels are raw tech.
   The shared presenter accepts the caller's prepared displayed level and mode.
+  A playable land skirmish refreshes the label from the published local and
+  same-faction allied ledgers. A queued upgrade counts only on completion.
+  The label keeps its authored anchor above the radar and its text box ends
+  before the adjacent credits. Spectator and replay views stay hidden.
   The space-skirmish caller supplies its published economy level and remains
   hidden. The campaign space-battle caller (the galactic host, at the hand-off)
   supplies the highest displayed technology among the local player and its allies,

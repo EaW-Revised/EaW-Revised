@@ -521,7 +521,7 @@ template <typename HudState>
 void build_minimap(HudState& state, const vfs::Vfs& filesystem, const data::ui::CommandBarCatalog& catalog, EawrTacticalHud* hud) {
     // #455: the minimap inside the radar mesh; its icons are command bar textures (MM-06).
     if (state.shell.minimap) {
-        state.minimap_settings = model::minimap_settings(filesystem);
+        state.minimap_settings = model::minimap_settings(filesystem, state.options.land_radar);
         for (const auto& diagnostic : state.minimap_settings.diagnostics) state.diagnostics.push_back(diagnostic);
         EawrMinimap::Setup minimap;
         minimap.rect = *state.shell.minimap;

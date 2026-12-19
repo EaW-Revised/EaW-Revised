@@ -16,6 +16,38 @@ Godot `EawrMinimap` control (drawing, pointer) and the viewer's live battle glue
 only: it reads the newest snapshot, the selection and the camera; a left press or drag moves the
 camera, a right click becomes the same move order as a right click on empty space.
 
+## Live land radar (project presentation policy)
+
+Land uses the same shell radar rectangle, world-to-radar transform, owner and
+capture colours, and clipped white guide as space. The square encloses the
+camera's sample rectangle, from zero to (sample count minus one) times spacing
+on each axis. Source +Y points up. The static relief uses the map's heights and
+water plane with a project palette. It is rebuilt at the new radar pixel size
+on resize. The guide follows the current viewport rays against the same terrain
+as picking, with the pivot-height plane for corners beyond the map.
+
+The land backdrop, fog colour and guide shape read `Land_Backdrop_Texture_Name`,
+`Land_FOW_Color` and `Land_Is_Guide_Rectangle`. Missing settings leave the relief
+without a grid, with half-dark shading and a four-corner guide. Scaled icons
+use `Radar_Icon_Scale_Land` when available, retaining the authored fixed size
+when land dimensions or scale are unavailable.
+
+The [land visibility grid](walks/land-combat.md) (LC-85/87) has its own origin
+and cell spacing. Its extent includes one more spacing than the camera.
+Each changed local grid is shown together, with the published visibility bytes
+modulating the fog colour. The reveal bypass clears this layer. Ordinary contacts
+still read the snapshot's visibility and the observer's radar permission.
+A missing or mismatched normal grid clears the contacts.
+
+Each unteamed vehicle keeps its physical ID and type. Formed teams use one
+command root, the resolved team type, the first surviving member's facing and
+sight, and the mean of visible members only. This conservative land policy
+keeps hidden motion out of the marker. Live structures, capture points and
+retained models use [WNO-41/43/44](walks/neutral-objects.md). A retained
+marker reads the stored identity, position and owner until its model retires.
+The palette, team policy and terrain guide are project choices. The space
+evidence below does not establish exact land behaviour.
+
 ## Interface
 
 Input: copied live radar candidates (type, owner, position, facing and admission state), separate
@@ -72,6 +104,12 @@ Output: the minimap image inside the radar mesh; camera moves and move orders fr
   pixels from the press starts a drag, and from then every move re-points the camera. A right release
   on the minimap orders the selection to move there (with the attack-move and guard modifiers of a
   right click). A left double click also points the camera and ends a tethered camera.
+  In a local land skirmish the viewer uses the same source point for camera focus and movement.
+  It rejects padding and points outside the sampled ground or a supplied playable rectangle.
+  Only a valid double press ends tracking (TT-10). A right release sends a plain move at the
+  terrain height to controlled, owned squads, even under fog. No blip supplies a target.
+  Placement and pending targeting take precedence. Land currently holds attack-move, guard,
+  waypoint and modifier requests without sending a command.
 - MM-12 (MME-2, supplemented by WNO-41/44). A live unit requires radar type permission and
   local visibility or active interdiction; enemy radar permission, jamming, stealth and nebula
   exclusions still apply. The radar permission requirement applies to a player that has a radar permission list or, in a skirmish, is taken to have an empty one (WRAD-06); a campaign battle, single-player or multiplayer, has no such list (owner ruling: the radar-source rule exists only in skirmish) (legacy EAWR-7856), so enemies stay on the minimap under the ordinary gates with no station needed. `Visible_On_Radar_When_Fogged` also needs no local sight, so such a type

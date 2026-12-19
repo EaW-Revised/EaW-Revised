@@ -5,6 +5,7 @@
 #include "eawr/assets/map.hpp"
 #include "eawr/data/tag_trace.hpp"
 
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <set>
@@ -58,6 +59,7 @@ struct Frames final {
 struct AbilityFields final {
     const data::XmlNode& node;
     std::string operator()(std::string_view tag) const;
+    [[nodiscard]] bool only_unique_fields(std::initializer_list<std::string_view> names) const;
 };
 
 // Names the loaded unit rows point at, case-folded, for the per-projectile "who uses this" question (death payload,
@@ -110,7 +112,8 @@ private:
 
     std::optional<bool> flag(Object& object, const std::string_view tag, const bool required);
 
-    void load_hardpoint(const std::string& id, UnitType& unit, const Frames* owner);
+    void load_hardpoint(const std::string& id, UnitType& unit, const Frames* owner, Object* land_host = nullptr);
+    bool land_mount_ready(const Hardpoint& mount, const Weapon& weapon);
 
     std::vector<SpawnEntry> spawn_list(Object& object, const std::string_view tag, const bool enqueue_squadrons);
 
@@ -136,6 +139,7 @@ private:
     void load_bonus_abilities(Object& object, UnitType& unit, const std::string& name, const AbilityFields& child_text);
     void load_nested_abilities(Object& object, UnitType& unit);
     void load_land_income_abilities(Object& object, UnitType& unit);
+    void load_land_reflectors(Object& object, UnitType& unit);
     void load_land_weapon_swap(Object& object, UnitType& unit); // WLAB-71 (#3239)
 
     // #530 (docs/behaviour/space-purchasing.md PU-10 to PU-21, PU-31): what a station builds for
@@ -143,13 +147,14 @@ private:
     void load_production(Object& object, UnitType& unit);
 
     void load_body(Object& object, UnitType& unit);
+    void read_object_turret(Object& object, UnitType& unit, const Frames* model);
     // The object weapon of a body (Projectile_Types and its recharge, pulse, scatter, cone and muzzle rows).
     // `object_damage` also reads the object's own Projectile_Damage (land objects).
     void read_object_weapon(Object& object, UnitType& unit, const Frames* model, bool object_damage);
     // WDP-01: the weapon bones' places at each frame of a SPOILER_LOCK type's DEPLOY and UNDEPLOY clips.
     void load_deploy_poses(Object& object, UnitType& unit);
     // LS shoot PR 1: a ground object's body in a land table (Land_Model_Name, health, armor, weapon, targeting,
-    // collision and death rows). No hardpoints, turrets, abilities or production: those stay with their later PRs.
+    // collision and death rows) and its ordinary weapon mounts.
     void load_land_body(Object& object, UnitType& unit);
     void load_planetary_weapon(Object& object, UnitType& unit);
 
@@ -159,6 +164,8 @@ private:
     void load_land_company(Object& object, bool starting_unit = false);
     void name_land_release_roots();
     LandLandingData land_landing(Object& company_object, const std::string& company_id);
+    void load_landing_target(Object& lander, LandLandingData& landing);
+    void load_land_body(Object& object, UnitType& unit, bool landing_target);
     void load_land_company_production(Object& object, Production& production);
     LandCompanyMember land_member(Object& object);
     LandGarrisonData land_garrison(Object& object);
@@ -215,6 +222,7 @@ private:
     std::vector<std::string> production_ids_;
     std::vector<std::string> obstacle_ids_;
     std::map<std::string, std::size_t> land_release_roots_; // folded physical name -> company index
+    std::map<std::string, LandLandingContact> landing_contacts_; // once per effective transport, including invalid targets
     std::set<std::string> wanted_projectiles_;
     std::vector<std::string> priority_ids_;
     std::optional<ProjectileUse> projectile_use_;

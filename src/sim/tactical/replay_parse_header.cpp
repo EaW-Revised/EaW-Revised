@@ -245,13 +245,15 @@ core::Result<void> parse_extension_campaign(
     // pre-1.0 save compatibility); its own code lets a loader say exactly this and nothing else.
     if (version == 5 || version == 6)
         return fail<Parsed>(diagnostic_codes::older_campaign_setup,
-            "campaign setup version " + std::to_string(version) + " was written by an older build (this build reads 7 to 22)",
+            "campaign setup version " + std::to_string(version) + " was written by an older build (this build reads 7 to 70)",
             logical_path);
-    if (version < 7 || version > 22)
+    if (version < 7 || version > 70)
         return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign setup header", logical_path);
     const bool has_reserve_order = ((version - 7U) & 1U) != 0U, has_heading = ((version - 7U) & 2U) != 0U,
         has_difficulty = ((version - 7U) & 4U) != 0U,
-        has_ability_locks = ((version - 7U) & 8U) != 0U;
+        has_ability_locks = ((version - 7U) & 8U) != 0U,
+        has_retreat_blocks = ((version - 7U) & 16U) != 0U,
+        has_defender = ((version - 7U) & 32U) != 0U;
     if (!body.read_u32(corrupted) || corrupted > 3
         || !body.read_i64(price_multiplier) || !body.read_u32(count_players)
         || count_players == 0 || count_players > max_players)
@@ -360,6 +362,22 @@ core::Result<void> parse_extension_campaign(
             lock.ability.assign(name.begin(), name.end());
             lock.locked = locked != 0;
         }
+    }
+    if (has_retreat_blocks) {
+        std::uint32_t count_blocked{};
+        if (!body.read_u32(count_blocked) || count_blocked == 0 || count_blocked > max_players || count_blocked > body.remaining() / 4U)
+            return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign retreat block count", logical_path);
+        binding.retreat_blocked.resize(count_blocked);
+        for (std::size_t index = 0; index < binding.retreat_blocked.size(); ++index)
+            if (!body.read_u32(binding.retreat_blocked[index])
+                || (index != 0 && binding.retreat_blocked[index] <= binding.retreat_blocked[index - 1]))
+                return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign retreat block", logical_path);
+    }
+    if (has_defender) {
+        PlayerId defender{};
+        if (!body.read_u32(defender) || defender == 0 || defender > max_players)
+            return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign defender", logical_path);
+        binding.defender = defender;
     }
     if (body.remaining() != 0)
         return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign setup length", logical_path);

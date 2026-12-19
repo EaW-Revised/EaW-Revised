@@ -26,6 +26,25 @@ struct EconomicTypeBinding { std::string name; sim::galactic::TypeId type{}; };
     const units::GalacticEconomicType&, sim::galactic::TypeId, std::string_view source_faction,
     const units::GalacticTypeTable&, std::span<const EconomicTypeBinding>,
     std::optional<sim::galactic::PlayerId> source_owner = {});
+// The lookups prepare_economic_type repeats for every player of one income type: the binding of a target type by
+// name, and the faction-independent part of each reduction ability's target selection. Built once per setup service and
+// shared by all the calls; the economic type passed to those calls must not change while the context lives (the
+// per-ability lists are kept for the last type seen). Results are exactly those of the plain overload.
+class EconomicTargetContext {
+public:
+    EconomicTargetContext(const units::GalacticTypeTable&, std::span<const EconomicTypeBinding>);
+    ~EconomicTargetContext();
+    EconomicTargetContext(const EconomicTargetContext&) = delete;
+    EconomicTargetContext& operator=(const EconomicTargetContext&) = delete;
+private:
+    friend core::Result<sim::galactic::EconomicType> prepare_economic_type(const units::GalacticEconomicType&,
+        sim::galactic::TypeId, std::string_view, EconomicTargetContext&, std::optional<sim::galactic::PlayerId>);
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+[[nodiscard]] core::Result<sim::galactic::EconomicType> prepare_economic_type(
+    const units::GalacticEconomicType&, sim::galactic::TypeId, std::string_view source_faction,
+    EconomicTargetContext&, std::optional<sim::galactic::PlayerId> source_owner = {});
 [[nodiscard]] core::Result<sim::galactic::EconomicPlanet> prepare_economic_planet(
     const units::GalacticEconomicType&, sim::galactic::PlanetId, bool destroyed, bool intimidation);
 

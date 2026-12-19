@@ -11,6 +11,7 @@
 #include "shader_activation_owner.hpp"
 
 #include <algorithm>
+#include <map>
 #include <set>
 
 namespace eawr::presentation::godot_backend {
@@ -170,6 +171,16 @@ bool MapMode::State::write_report() const {
                 output << (first ? "" : ",") << ships[ship].live_entity;
                 first = false;
             }
+            output << "],\"submitted_breakoffs\":[";
+            first = true;
+            const auto placed = land_population->placed_units();
+            for (std::size_t ship = 0; ship < placed.size(); ++ship) {
+                if (!placed[ship].breakoff) continue;
+                const auto pieces = land_population->live_hull_entities(ship);
+                if (std::none_of(pieces.begin(), pieces.end(), [&](auto id) { return submitted.contains(id); })) continue;
+                output << (first ? "" : ",") << json(placed[ship].object_id);
+                first = false;
+            }
             output << "]";
         }
         if (land_fog && land_fog->source && renderer) {
@@ -178,11 +189,34 @@ bool MapMode::State::write_report() const {
                    << ",\"fog_tick\":" << land_fog->source->tick
                    << ",\"fog_bound\":" << (bound.ready() ? "true" : "false")
                    << ",\"fog_consumers\":" << bound.attached_consumers;
+            // Report only. Join the last submitted assets with the materials
+            // actually on their mesh surfaces. Terrain and water have no
+            // legacy variant. Publish aggregate tints only, never contacts.
+            std::set<sim::AssetId> opaque;
+            for (const auto& piece : renderer->submission_evidence())
+                if (piece.pass == RenderPass::opaque) opaque.insert(piece.asset_id);
+            std::map<std::string, std::size_t> prop_tints;
+            for (const auto& consumer : renderer->fog_consumers()) {
+                if (!opaque.contains(consumer.asset_id) || !consumer.attached || !consumer.surfaces
+                    || consumer.surfaces_with_fog_material != consumer.surfaces
+                    || consumer.fog_shader_code.find("eawr_land_fog_rgb") == std::string::npos) continue;
+                for (const auto& [key, value] : consumer.fog_parameters)
+                    if (key == "eawr_land_fog_rgb") ++prop_tints[value];
+            }
+            output << ",\"opaque_prop_fog_tints\":{";
+            bool first = true;
+            for (const auto& [tint, count] : prop_tints) {
+                output << (first ? "" : ",") << json(tint) << ":" << count;
+                first = false;
+            }
+            output << "}";
         }
         output << ",\"attack_clip_samples\":" << land_attack_samples
                << ",\"attack_idle_clip_samples\":" << land_attack_idle_samples << "},\n";
         live_session->write_report(output);
         land_population->write_report(output, "land_population");
+        if (debris_props) debris_props->write_report(output);
+        if (battle_audio) battle_audio->write_report(output);
         if (battle_effects) battle_effects->write_report(output);
         if (unit_emitters) unit_emitters->write_report(output);
         if (battle) { LandBattleCamera view(camera, map_camera.get()); battle->write_report(output, view); }

@@ -5,6 +5,7 @@
 // Lua raises errors with longjmp. Each lua_CFunction here does its C++ work in
 // a body function whose objects are destroyed before the wrapper raises.
 
+#include "eawr/core/script_profile.hpp"
 #include "scheduler_internal.hpp"
 
 #include "eawr/script/authoritative/tray_api.hpp"
@@ -501,6 +502,29 @@ int generic_body(lua_State* state, bool drop_self, bool bound = false) {
         lua_insert(state, 1);
     }
     const BindingEntry& entry = instance.shared->bindings[index];
+    // #10939 script profile (off unless EAWR_SCRIPT_PROFILE is set): argument conversion, the binding and result conversion of this call.
+    struct ApiProfile final {
+        const bool on;
+        const Instance& instance;
+        const BindingEntry& entry;
+        ::std::uint64_t start{}, call_begin{}, call_end{}, arg_units{}, result_units{};
+        ApiProfile(const Instance& owner, const BindingEntry& binding) noexcept
+            : on(::eawr::core::script_profile::enabled()), instance(owner), entry(binding) {
+            if (on) start = ::eawr::core::script_profile::now_ns();
+        }
+        ~ApiProfile() {
+            if (!on) return;
+            namespace sp = ::eawr::core::script_profile;
+            const auto end = sp::now_ns();
+            if (entry.profile_name == nullptr) entry.profile_name = sp::intern(entry.name);
+            const auto script = instance.profile_script ? instance.profile_script : sp::current();
+            const auto args_end = call_begin ? call_begin : end;
+            sp::record_api(script, entry.profile_name, args_end - start, call_begin ? call_end - call_begin : 0,
+                call_end ? end - call_end : 0, arg_units, result_units);
+        }
+        ApiProfile(const ApiProfile&) = delete;
+        ApiProfile& operator=(const ApiProfile&) = delete;
+    } api_profile(instance, entry);
     const bool local_handler = bound && (entry.name.ends_with(".Event_Object_In_Range") ||
         entry.name.ends_with(".Cancel_Event_Object_In_Range"));
     ValueList arguments(static_cast<::std::size_t>(lua_gettop(state)));
@@ -542,7 +566,9 @@ int generic_body(lua_State* state, bool drop_self, bool bound = false) {
     if (eligible) work_after_arguments = instance.sandbox->work_mark();
     InstanceContext context(instance, state, local_handler, eligible);
     const Mark mark = instance.mark();
+    if (api_profile.on) { api_profile.arg_units = list_units(arguments); api_profile.call_begin = ::eawr::core::script_profile::now_ns(); }
     auto results = entry.binding(context, arguments);
+    if (api_profile.on) { api_profile.call_end = ::eawr::core::script_profile::now_ns(); if (results) api_profile.result_units = list_units(results.value()); }
     if (context.serial_requested && instance.sandbox->fault() == sf::SandboxFault::none) {
         // A fault the attempt or the argument charge recorded wins over the request (the ordinary run would have faulted too):
         // the call raises as today. Otherwise the attempt must have staged and drawn nothing: it is aborted and run again in the

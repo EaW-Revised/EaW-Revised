@@ -1220,7 +1220,8 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
         return fail<std::shared_ptr<const StockSpaceEntry>>("campaign content preparation limit exceeded");
     std::set<std::string> obstacles;
     const auto object_types = assets::object_type_catalog(catalog);
-    // The placed non-marker objects of one space map, which the unit tables load as obstacles.
+    // The placed objects of one space map the unit tables load as obstacles: no marker, unless it serves an automatic
+    // ability (BHR-10).
     const auto placed_objects = [&](const std::string& path) -> core::Result<std::set<std::string>> {
         using Placed = core::Result<std::set<std::string>>;
         std::optional<core::gc_load::Scope> map_decode(std::in_place, "prep.space_entry.map_decode");
@@ -1238,8 +1239,9 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
                 const auto& object = *placed.value();
                 const auto is_marker = data::retail::boolean(text(object, "Is_Marker")).value_or(false);
                 const auto behavior_names = tokens(text(object, "Behavior"));
-                if (key(object.type_name) == "MARKER" || is_marker
-                    || std::any_of(behavior_names.begin(), behavior_names.end(), [](const auto& name) { return key(name) == "MARKER"; })) continue;
+                if ((key(object.type_name) == "MARKER" || is_marker
+                    || std::any_of(behavior_names.begin(), behavior_names.end(), [](const auto& name) { return key(name) == "MARKER"; }))
+                    && !units::authors_automatic_ability(object, sim::tactical::BattleDomain::space)) continue;
                 names.insert(name);
             }
         return Placed::success(std::move(names));

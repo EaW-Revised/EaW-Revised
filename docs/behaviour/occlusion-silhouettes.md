@@ -23,9 +23,9 @@ query and saved under the worktree's ignored `out/research/`; the retail effect 
 
 | Row | Behaviour |
 |---|---|
-| OS-R1 | `GodotRenderer::set_occlusion_silhouette(entity, rgb, alpha)` and `clear_occlusion_silhouette(entity)`. The viewer sets it for the pieces of a live ship whose type is enabled (OS-01, OS-02), recomputed each frame from the owner and the mode (OS-05, owner changes included) and sent to the renderer only when the colour changes. |
+| OS-R1 | `GodotRenderer::set_occlusion_silhouette(entity, rgb, alpha)` and `clear_occlusion_silhouette(entity)`. The viewer sets it for the pieces of a live ship whose type is enabled (OS-01, OS-02), recomputed each frame from the owner and the mode (OS-05, owner changes included) and sent when the style changes or a land slot binds a different entity. In a played land skirmish, fog ghosts lose the overlay while the ordinary model fades. |
 | OS-R2 | Two chained transparent passes through the engine's material overlay, one shared pair per distinct colour: a mark pass (depth tested, invisible, marks the stencil where the unit's own fragment is the nearest surface) and a draw pass (no depth test, where the stencil is not marked, blended at the colour's alpha, marking what it draws so the unit's own overlapping surfaces blend once). Pieces of enabled types never join a batched multimesh. No per-frame allocation: materials exist per colour, created at first use and freed with the last user. |
-| OS-R3 | The colour is the existing resolver output: `owner_ui_colour`-style lobby colour in a LAN or online match, else the faction colour through the tactical colour resolver the unit icon tint also uses. No new colour logic. |
+| OS-R3 | A player in a standalone land skirmish sees each visible, occluded unit silhouetted in its current owner's chosen lobby colour. Owners without a lobby colour retain the tactical faction resolver. This overrides the OS-05 solo rule for this view only. Observers and space retain OS-05. The land override awaits pixel verification (legacy EAWR-10876). |
 
 ## Tags
 

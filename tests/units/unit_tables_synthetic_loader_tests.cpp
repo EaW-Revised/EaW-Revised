@@ -1263,6 +1263,32 @@ void synthetic_tables() {
                 "FD-10: explicit model boxes participate in content identity");
         }
     }
+    for (const bool collides : {true, false}) {
+        // #10434: a hardpoint's attached model is part of the owner's model box, all its meshes, whether or not any of
+        // them collides, and of the footprint's hard half extents.
+        TempTree tree;
+        write_fixture(tree.root, units_xml("3600", "Unit_Select_Test"));
+        auto assets = models(-40.0F);
+        eawr::assets::Mesh hull;
+        hull.name = "hull"; hull.bone = 0; hull.collidable = true;
+        hull.bounds_min = {-10, -10, -10}; hull.bounds_max = {10, 10, 10};
+        assets.at("data/art/models/test_frigate.alo").meshes.push_back(hull);
+        auto& turret = assets.at("data/art/models/test_turret.alo");
+        auto coll = hull; coll.name = "Coll"; coll.collidable = collides;
+        coll.bounds_min = {-1, -1, 0}; coll.bounds_max = {1, 1, 0}; turret.meshes.push_back(coll);
+        auto plume = coll; plume.name = "plume"; plume.collidable = false;
+        plume.bounds_min = {-30, -1, 0}; plume.bounds_max = {1, 1, 0}; turret.meshes.push_back(plume);
+        const auto loaded = load(tree.root, assets);
+        const auto* unit = loaded.tables ? loaded.tables->find("Test_Frigate") : nullptr;
+        // The attachment bone stands at (10, 20, 30), turned a quarter about +Z.
+        expect(unit && unit->collision
+                && unit->collision->min == point(raw(-10), raw(-10), raw(-10))
+                && unit->collision->max == point(raw(11), raw(21), raw(30)),
+            "#10434: an attached model joins the owner's box with all its meshes, collidable or not");
+        expect(unit && unit->footprint.collision_x == Fixed::from_raw(raw(21) / 2)
+                && unit->footprint.collision_y == Fixed::from_raw(raw(31) / 2),
+            "AV-05: the hard half extents take the attached model in");
+    }
     {
         // #10068 (DG-41): a skeleton-only owner (a mod's satellite grid: bones, no mesh) whose
         // hardpoints hang collidable meshes still collides. Its box comes from those attached meshes,

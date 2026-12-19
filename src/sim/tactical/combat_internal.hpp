@@ -4,6 +4,7 @@
 #include "eawr/sim/tactical/abilities.hpp"
 #include "eawr/sim/tactical/combat.hpp"
 #include "eawr/sim/tactical/durability.hpp"
+#include "eawr/sim/tactical/land_deployment.hpp"
 #include "eawr/sim/tactical/motion.hpp"
 #include "eawr/sim/tactical/space.hpp"
 #include "eawr/sim/tactical/snapshot.hpp"
@@ -146,6 +147,18 @@ struct CombatUnit {
     // WWP-21: only a specialized formation-team locomotor supplies ideal
     // geometry. Ordinary space team movement leaves this absent (A-07).
     std::optional<TargetFootprint> formation_footprint{};
+
+    // LC-31. Snapshot the physical form, never the requested modal slot.
+    enum class FireForm { mobile, changing, deployed };
+    const LandFireDeployment* deployment{};
+    FireForm fire_form{FireForm::mobile};
+    [[nodiscard]] bool deployment_allows(const WeaponProfile& weapon) const noexcept {
+        if (!deployment) return true;
+        if (fire_form == FireForm::changing) return false;
+        if (weapon.hardpoint != object_weapon && weapon.hardpoint >= deployment->mounts.size()) return false;
+        const auto gate = weapon.hardpoint == object_weapon ? deployment->body : deployment->mounts[weapon.hardpoint];
+        return fire_form == FireForm::deployed ? gate.deployed : gate.mobile;
+    }
 };
 
 // The immutable inputs of one tick's targeting phase.
@@ -227,7 +240,8 @@ struct CombatStep {
 
 // One unit's ship-level target choice and weapon service at world.frame (docs/behaviour/
 // space-weapon-fire.md). Reads only `world`; the result goes to the unit's own slot.
-[[nodiscard]] core::Result<CombatStep> step_combat(const CombatWorld& world, const CombatUnit& unit);
+[[nodiscard]] core::Result<CombatStep> step_combat(const CombatWorld& world, const CombatUnit& unit,
+    BattleDomain domain = BattleDomain::space);
 // WSW-22: one dedicated pulse reuses shared aim and construction, without ordinary gun service.
 [[nodiscard]] core::Result<CombatStep> step_planetary_fire(const CombatWorld& world,
     const CombatUnit& unit, const CombatUnit& target);

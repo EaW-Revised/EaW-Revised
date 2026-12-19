@@ -149,6 +149,9 @@ public:
         ++count_;
     }
     [[nodiscard]] std::size_t count() const noexcept { return count_; }
+    [[nodiscard]] bool shown(const std::size_t decision, const std::size_t hardpoint) const noexcept {
+        return decision < marks_.size() && hardpoint < marks_[decision].size() && marks_[decision][hardpoint] != 0;
+    }
 private:
     std::vector<std::vector<std::uint8_t>> marks_;
     std::size_t count_{};

@@ -149,7 +149,8 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
     const auto squadrons = world.squadrons();
     using Member = std::pair<sim::EntityId, std::size_t>;
     std::array<std::vector<Member>, sim::tick_partition_count> member_rows;
-    std::vector<std::optional<std::pair<sim::EntityId, bool>>> formations(squadrons.size());
+    struct FormationView { sim::EntityId target{}; bool moving{}; bool escort_underway{}; };
+    std::vector<std::optional<FormationView>> formations(squadrons.size());
     // The current publication supplies identities even if the requested snapshot
     // omits an instance. Read each exact live state in its own worker output row.
     const auto completed = world.snapshot();
@@ -166,8 +167,12 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
             const auto range = sim::partition_range(partition, squadrons.size());
             for (auto index = range.begin; index < range.end; ++index) {
                 const auto& squadron = squadrons[index];
-                if (const auto state = world.squadron_state(squadron.container))
-                    formations[index] = std::pair{state->target, state->mode == tactical::SquadronMode::move};
+                if (const auto state = world.squadron_state(squadron.container)) {
+                    std::optional<tactical::UnitState> leader;
+                    for (const auto member : squadron.members) if ((leader = world.unit_state(member))) break;
+                    formations[index] = FormationView{state->target, state->mode == tactical::SquadronMode::move,
+                        tactical::escort_underway(*state, leader ? &leader->position : nullptr)};
+                }
                 for (const auto member : squadron.members) members.emplace_back(member, index);
             }
             // The original emplace retained the first container for a repeated member.
@@ -258,8 +263,9 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
         if (formation_owner != squadrons.end() && formation_owner->container == (entry.craft ? entry.squadron : entry.id)) {
             const auto& formation = formations[static_cast<std::size_t>(formation_owner - squadrons.begin())];
             if (formation) {
-                entry.formation_target = formation->first;
-                entry.formation_moving = formation->second;
+                entry.formation_target = formation->target;
+                entry.formation_moving = formation->moving;
+                entry.escort_underway = formation->escort_underway;
             }
         }
         if (!unit.contained.empty()) carried[index] = unit.contained;
@@ -333,6 +339,7 @@ inline std::shared_ptr<const WorldView> build_turn_view(const sim::PartitionExec
                 entry.moving = row.moving;
                 entry.formation_target = row.formation_target;
                 entry.formation_moving = row.formation_moving;
+                entry.escort_underway = row.escort_underway;
                 entry.container = row.container;
                 entry.members = row.members;
                 entry.craft = row.squadron_parent != 0 && row.squadron_parent != row.state.entity_id; // WHE-SQ-02

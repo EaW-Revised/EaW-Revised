@@ -45,6 +45,9 @@ MapMode::State::~State() {
         shutdown_trace::mark("map mode teardown begins");
         land_overlay.reset();
         land_deploy_zones.reset();
+        // Join any unfinished land cue scan while the catalog and session still exist.
+        if (live_options.land && battle_audio) battle_audio->release();
+        if (live_options.land && debris_props) debris_props->release();
         if (land_population && renderer) {
             if (live_session) live_session->finish();
             if (battle_effects) battle_effects->release();

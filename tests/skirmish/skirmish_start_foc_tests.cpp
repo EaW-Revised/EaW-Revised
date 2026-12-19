@@ -226,11 +226,12 @@ void foc_player_peacebringer_blast(const eawr::units::LoadInput& input) {
 // hyper1..4 hints while Tyber's fleet, whose hyperspace arrival the same script step started, still blocks them there. The
 // search tests the frigate's box before Scale_Factor against the fleet's scaled boxes.
 // Retail bench capture 12-11 (mission-m09 mod, stock forces): the fleet as it stands six frames before (Vengeance,
-// Crusader and Interceptor IV frigates heading 133.41 degrees, the Peacebringer and the earlier target Interceptor facing
-// the origin from where Spawn_Unit made them) and the four rest points the created frigates fly in to. Our hint points are
-// the map's, rounded to whole units; the capture rounds positions to whole units too. Our Interceptor IV box is 658.7 long
-// where retail's ring step (803) gives 669, so each ring point lies about 13 nearer its hint, and at hyper2 the bearing that
-// is open in ours (k = 4) is still taken in retail (k = 5): that frigate is checked for its ring only.
+// Crusader and Interceptor IV frigates heading 133.41 degrees; the Peacebringer and the earlier target Interceptor,
+// teleported onto their map markers, face as those markers do, 135 and 142) and the four rest points the created
+// frigates fly in to. Our hint points are the map's, rounded to whole units; the capture rounds positions to whole units
+// too. Our Interceptor IV box is 658.7 long where retail's ring step (803) gives 669, so each ring point lies about 13
+// nearer its hint. All four bearings need the blockers' quarter turn (PL-05): turned by the facing alone, hyper2 takes
+// k = 4 where retail has k = 5.
 void foc_spawn_search(const eawr::units::LoadInput& input) {
     auto extended = input;
     extended.types = {"Interceptor4_Frigate", "Vengeance_Frigate", "Crusader_Gunship", "The_Peacebringer"};
@@ -252,8 +253,8 @@ void foc_spawn_search(const eawr::units::LoadInput& input) {
         {"Vengeance_Frigate", 2548, -2599, 133.41}, {"Crusader_Gunship", 2074, -2432, 133.41},
         {"Crusader_Gunship", 2394, -2437, 133.41}, {"Crusader_Gunship", 2561, -2279, 133.41},
         {"Crusader_Gunship", 2215, -2915, 133.41}, {"Interceptor4_Frigate", 2240, -2275, 133.41},
-        {"Interceptor4_Frigate", 2381, -2757, 133.41}, {"Interceptor4_Frigate", 1434, -2734, origin_heading(1434, -2734)},
-        {"The_Peacebringer", 2400, -3166, origin_heading(2400, -3166)}}};
+        {"Interceptor4_Frigate", 2381, -2757, 133.41}, {"Interceptor4_Frigate", 1434, -2734, 142.0},
+        {"The_Peacebringer", 2400, -3166, 135.0}}};
     std::vector<skirmish::PlacementBox> blockers;
     for (const auto& unit : fleet) {
         const auto box = box_of(unit.type);
@@ -287,8 +288,7 @@ void foc_spawn_search(const eawr::units::LoadInput& input) {
                   << ", " << retail[index][1] << ")\n";
         const double ring = std::hypot(real(spot.x) - hint[0], real(spot.y) - hint[1]);
         expect(std::abs(ring - step) < 1.0, "SSU-13: the scripted Interceptor rests on the first ring: hyper" + std::to_string(index + 1));
-        if (index != 1)
-            expect(std::hypot(dx, dy) < 20.0, "SSU-13: the scripted Interceptor rests on retail's bearing: hyper" + std::to_string(index + 1));
+        expect(std::hypot(dx, dy) < 20.0, "SSU-13: the scripted Interceptor rests on retail's bearing: hyper" + std::to_string(index + 1));
         const auto bounds = skirmish::blocker_bounds(*interceptor, spot, fixed(yaw));
         if (!bounds) return;
         blockers.push_back(bounds.value());

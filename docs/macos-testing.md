@@ -61,7 +61,6 @@ The hosted job has no installed game data. It excludes the following CTest names
 - `galactic_ai_plan_loading_stock`
 - `galactic_ai_prepared_stealth_stock`
 - `galactic_ai_production_lane_stock`
-- `galactic_ai_profile_retail600`
 - `galactic_ai_runtime_start_stock`
 - `galactic_ai_s9_retail600_stock`
 - `galactic_ai_save_cycles_w4`
@@ -148,6 +147,7 @@ The hosted job has no installed game data. It excludes the following CTest names
 - `galactic_space_entry_stand_ins_remake`
 - `galactic_steal_drop_stock`
 - `galactic_steal_offers_stock`
+- `galactic_story_battle_change_owner_stock`
 - `galactic_story_battle_stock`
 - `galactic_story_battle_stock_kessel`
 - `galactic_story_bespin_piracy_stock`

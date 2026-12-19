@@ -862,7 +862,7 @@ void GalacticMode::State::raise_story_click(const std::string& component) {
     command_presses.raise_from_action(authored_controls, component, effects);
 }
 
-bool GalacticMode::State::refresh_game() {
+bool GalacticMode::State::refresh_game(const bool hud_follows) {
     const auto measured = measure_frame(FramePhase::snapshot);
     if (!game) return true;
     if (const auto error = game->failure()) { failure = core::format_diagnostic(*error); return false; }
@@ -1006,7 +1006,9 @@ bool GalacticMode::State::refresh_game() {
         }
         if (renderer) submit();
     }
-    update_hud();
+    // #10790: an interactive frame ends in apply_camera(), which updates the HUD from this publication with this frame's
+    // camera. Updating it here as well did the whole HUD twice (every planet label twice while the camera moved).
+    if (!hud_follows) update_hud();
     return true;
 }
 
@@ -1268,7 +1270,7 @@ void GalacticMode::State::apply_camera() {
     applied_light = light;
 }
 
-std::optional<std::array<float, 12>> GalacticMode::State::zoom_pose(const bool authored) const {
+std::optional<std::array<float, 12>> GalacticMode::State::zoom_pose(const bool authored) {
     const auto model = planet_models.find(options.zoom_probe_planet);
     if (model == planet_models.end() || !model->second) return std::nullopt;
     const bool has_planet_surface = std::any_of(models[*model->second].surfaces.begin(),
@@ -1293,6 +1295,9 @@ std::optional<std::array<float, 12>> GalacticMode::State::zoom_pose(const bool a
         }
         for (const auto& instance : scenes[0].instances) {
             if (instance.asset_id != surface.asset || instance_planets.at(instance.entity_id) != options.zoom_probe_planet) continue;
+            // #10790: the probed surface may be hidden; give it this frame's sample before reading it.
+            if (hidden_pieces.contains(instance.entity_id)
+                && !pose_from_sample(options.zoom_probe_planet, instance.entity_id, instance.asset_id)) return std::nullopt;
             const auto evidence = renderer->bone_evidence(instance.entity_id, surface.bone);
             if (!evidence) return std::nullopt;
             // Compare actual rendered spin relative to each authored first
@@ -1352,6 +1357,9 @@ void GalacticMode::State::submit() {
                 entry->second = visible;
             }
             target.set_instance_visible(instance.entity_id, visible);
+            if (!visible) hidden_pieces.insert(instance.entity_id);
+            else if (hidden_pieces.erase(instance.entity_id) != 0
+                && !pose_from_sample(object, instance.entity_id, instance.asset_id)) return;
             if (visible) ++scenes[index].submitted_instances;
         }
         for (const auto asset : visible_timed_assets) {
@@ -1396,6 +1404,7 @@ GalacticMode::Options GalacticMode::from_command_line() {
         else if (argument == "--eawr-report") options.report_path = ViewerPath{value}.native();
         else if (argument == "--eawr-capture") options.capture_path = ViewerPath{value}.native();
         else if (argument == "--eawr-galactic-zoom-timing") options.zoom_timing = value == "yes";
+        else if (argument == "--eawr-galactic-layer-bypass") options.layer_bypass = value != "no";
         else if (argument == "--eawr-galactic-advanced-map") options.advanced_map = value == "yes";
         else if (argument == "--eawr-galactic-dismiss-story") options.dismiss_story = value == "yes";
         else if (argument == "--eawr-galactic-focus" || argument == "--eawr-galactic-center" || argument == "--eawr-galactic-flight-ms"
@@ -2317,7 +2326,9 @@ std::optional<int> GalacticMode::process(const double delta) {
     if (state.game && !state.options.synthetic_battle && state.process_battle_transition(delta)) return std::nullopt;
     // The diagnostic clock traverses long stock idle clips deterministically.
     // Live and paused presentation keep their ordinary clock semantics.
-    const bool refreshed = state.failure.empty() && state.refresh_game();
+    // Only the ordinary interactive frame reaches apply_camera(); a proof or a zoom probe returns or places the camera itself.
+    const bool hud_follows = state.interactive && state.options.space_cycle_proof.empty() && state.options.zoom_probe_planet == 0;
+    const bool refreshed = state.failure.empty() && state.refresh_game(hud_follows);
     const bool station_changed = refreshed && state.service_station_rotation(delta);
     if (!refreshed || !state.failure.empty()
         || !state.advance_animation(state.options.zoom_probe_planet ? 0.5 : delta)) {

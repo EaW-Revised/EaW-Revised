@@ -39,6 +39,7 @@ constexpr std::uint8_t op_invade_fleet = 8; // uint32 player, uint64 planet, uin
 constexpr std::uint8_t op_planet_site = 9;       // uint32 new owner player, uint64 planet: site and owner only (GA-25)
 constexpr std::uint8_t op_planet_departure = 10; // uint32 old owner player, uint64 planet: that owner's forces leave
 constexpr std::uint8_t op_change_owner = 17;     // uint32 new owner player, uint64 object (WST-40 CHANGE_OWNER)
+constexpr std::uint8_t op_story_removal = 18; // uint32 player, uint64 planet (0: DESTROY_OBJECT, else SABOTAGE_STRUCTURE), uint64 object
 // Every number is a case label of Rewards::replay's one switch, so using a number twice does not compile.
 constexpr std::uint8_t op_buildable_switch = 11; // uint32 player, uint64 type, uint8 disabled (WST-40)
 
@@ -105,6 +106,16 @@ std::string_view token(const st::Triggered& record, std::size_t slot) {
     return record.reward_params[slot].empty() ? std::string_view{} : trimmed(record.reward_params[slot].front());
 }
 
+// Journaled before it runs, so rewards the notices set off are recorded after it.
+core::Result<void> story_removal(gc::GalacticSession& world, const gc::PlayerId player, const gc::PlanetId planet,
+    const sim::EntityId object, const sim::PartitionExecutor& executor) {
+    std::vector<std::uint8_t> bytes{op_story_removal};
+    put(bytes, player, 4); put(bytes, planet, 8); put(bytes, object, 8);
+    if (auto recorded = world.append_native_effect(gc::NativeEffectKind::story_reward, std::move(bytes)); !recorded)
+        return recorded;
+    return planet ? world.sabotage_script_structure(planet, object) : world.destroy_script_object(object, executor);
+}
+
 struct Rewards {
     CampaignSetupPlan plan;
     std::map<std::string, gc::TypeId> types;    // upper-case original name -> runtime type (every registered original)
@@ -158,7 +169,8 @@ private:
     core::Result<Outcome> planet_access(gc::GalacticSession&, const st::Triggered&);
     core::Result<Outcome> reveal_all(gc::GalacticSession&, const st::Triggered&);
     core::Result<Outcome> enable_invasion(gc::GalacticSession&, const st::Triggered&);
-    core::Result<Outcome> remove_unit(gc::GalacticSession&, const st::Triggered&);
+    core::Result<Outcome> remove_unit(gc::GalacticSession&, const st::Triggered&, const sim::PartitionExecutor&);
+    core::Result<Outcome> sabotage_structure(gc::GalacticSession&, const st::Triggered&, const sim::PartitionExecutor&);
     core::Result<Outcome> change_owner(gc::GalacticSession&, const st::Triggered&);
     core::Result<bool> take_planet(gc::GalacticSession&, gc::PlanetId, gc::PlayerId);
     core::Result<Outcome> invade(gc::GalacticSession&, const st::Triggered&);
@@ -187,7 +199,8 @@ core::Result<Outcome> Rewards::apply(gc::GalacticSession& world, const st::Trigg
     if (kind == "REVEAL_ALL_PLANETS") return reveal_all(world, record);
     if (kind == "ENABLE_INVASION") return enable_invasion(world, record);
     if (kind == "GIVE_BLACK_MARKET") return black_market(world, record);
-    if (kind == "REMOVE_UNIT") return remove_unit(world, record);
+    if (kind == "REMOVE_UNIT" || kind == "DESTROY_OBJECT") return remove_unit(world, record, executor);
+    if (kind == "SABOTAGE_STRUCTURE") return sabotage_structure(world, record, executor);
     if (kind == "CHANGE_OWNER") return change_owner(world, record);
     if (kind == "INVADE_PLANET") return invade(world, record);
     if (kind == "MOVE_FLEET") return move_fleets(world, record);
@@ -299,17 +312,22 @@ core::Result<Outcome> Rewards::spawn(gc::GalacticSession& world, const st::Trigg
 // WST-40: REMOVE_UNIT (1 type, 2 any text: every one) removes the first live object whose original type matches (lowest
 // identity first), or every one with parameter 2 set, with everything it carries; a carrier left holding nothing goes too
 // (WST-119). The removals are scripted despawns (journaled, no battle death). Cancelling a scheduled respawn of the type is
-// not wired yet: with no live object the reward is declined by name.
-core::Result<Outcome> Rewards::remove_unit(gc::GalacticSession& world, const st::Triggered& record) {
+// not wired yet: with no live object the reward is declined by name. DESTROY_OBJECT (1 type) takes the first one only and
+// kills it (destroy_script_object): losses, hero respawn and the death notices run.
+core::Result<Outcome> Rewards::remove_unit(gc::GalacticSession& world, const st::Triggered& record,
+    const sim::PartitionExecutor& executor) {
     const auto removed = token(record, 0).empty() ? std::nullopt : type(token(record, 0));
     if (!removed) return declined("names no registered original type (WST-40)");
-    const bool every = !token(record, 1).empty();
+    const bool every = record.reward_type == "REMOVE_UNIT" && !token(record, 1).empty();
     std::vector<sim::EntityId> matches;
     for (const auto& actor : world.snapshot()->actor_records())
         if (!actor.dead && !actor.delete_pending && actor.original_type == *removed) matches.push_back(actor.id);
     std::sort(matches.begin(), matches.end());
-    if (matches.empty()) return declined("no live object of that type; cancelling its scheduled respawn is not wired yet (WST-40)");
-    if (!every) matches.resize(1);
+    if (matches.empty())
+        return declined(record.reward_type == "REMOVE_UNIT"
+            ? "no live object of that type; cancelling its scheduled respawn is not wired yet (WST-40)"
+            : "no live object of that type (WST-40)");
+    if (!every) matches.erase(matches.begin() + 1, matches.end()); // not resize: gcc 14 reports a false array-bounds on it
     const auto live = [&](const gc::GalacticSnapshot& snapshot, sim::EntityId id) -> const gc::CensusObject* {
         for (const auto& actor : snapshot.actor_records()) if (actor.id == id && !actor.dead && !actor.delete_pending) return &actor;
         return nullptr;
@@ -319,7 +337,10 @@ core::Result<Outcome> Rewards::remove_unit(gc::GalacticSession& world, const st:
         const auto* object = live(*snapshot, id);
         if (!object) continue; // already gone with an earlier match's carrier
         auto container = object->container;
-        if (auto gone = world.despawn_script_object(id); !gone) return core::Result<Outcome>::failure(gone.error());
+        if (record.reward_type == "DESTROY_OBJECT") {
+            if (auto killed = story_removal(world, record.owner, {}, id, executor); !killed)
+                return core::Result<Outcome>::failure(killed.error());
+        } else if (auto gone = world.despawn_script_object(id); !gone) return core::Result<Outcome>::failure(gone.error());
         while (container) { // WST-119: a transport or team left empty goes too; fleets and planets keep their own rules
             snapshot = world.snapshot();
             const auto fleets = snapshot->fleets();
@@ -336,6 +357,29 @@ core::Result<Outcome> Rewards::remove_unit(gc::GalacticSession& world, const st:
             container = next;
         }
     }
+    return applied();
+}
+
+// WST-42: SABOTAGE_STRUCTURE (1 planet, 2 structure type; both required) sabotages the first such ground special
+// structure on the planet, as the original searches only that list.
+core::Result<Outcome> Rewards::sabotage_structure(gc::GalacticSession& world, const st::Triggered& record,
+    const sim::PartitionExecutor& executor) {
+    const auto planet = planets.find(upper(token(record, 0)));
+    if (planet == planets.end()) return declined("names no planet in the galaxy (WST-42)");
+    const auto structure = token(record, 1).empty() ? std::nullopt : type(token(record, 1));
+    if (!structure) return declined("names no registered structure type (WST-42)");
+    sim::EntityId match{};
+    const auto snapshot = world.snapshot();
+    if (const auto& production = snapshot->production())
+        for (const auto& row : production->planets) {
+            if (row.planet != planet->second) continue;
+            for (const auto& object : row.objects)
+                if (!match && object.kind == gc::ProductionKind::structure && object.domain == gc::ProductionDomain::ground
+                    && object.type == *structure) match = object.id;
+        }
+    if (!match) return declined("the planet holds no such structure (WST-42)");
+    if (auto done = story_removal(world, record.owner, planet->second, match, executor); !done)
+        return core::Result<Outcome>::failure(done.error());
     return applied();
 }
 
@@ -798,6 +842,10 @@ core::Result<void> Rewards::replay(gc::GalacticSession& world, const gc::NativeE
         if (!in.read(a, 8) || !in.done()) return failure<void>("invalid story object owner journal");
         auto changed = world.set_script_object_owner(a, static_cast<gc::PlayerId>(player));
         return changed ? core::Result<void>::success() : core::Result<void>::failure(changed.error());
+    }
+    case op_story_removal: {
+        if (!in.read(a, 8) || !in.read(b, 8) || !b || !in.done()) return failure<void>("invalid story removal journal");
+        return a ? world.sabotage_script_structure(a, b) : world.destroy_script_object(b, executor);
     }
     case op_planet_access: {
         std::uint64_t operation{}, flag{};

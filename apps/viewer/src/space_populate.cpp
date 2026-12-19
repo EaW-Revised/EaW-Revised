@@ -109,6 +109,46 @@ bool SpacePopulation::attached_art_shown(const GatedInstance& piece) const {
     return animation::clone_attached_art_shown(live_death_clone_[ship], piece.gate->bone, contact_bones_[ship]);
 }
 
+// Admission at loss uses the composed socket, independent of the last camera
+// sample. The current frame is about to hide the original attachment.
+bool SpacePopulation::live_attachment_bound(const std::size_t ship, const std::size_t slot) const {
+    if (!live_ship_drawn(ship) || live_retired_[ship] || live_death_clone_[ship]
+        || options_.placed_ships[ship].placement_preview) return false;
+    for (const auto index : piece_index_.pieces(ship)) {
+        const auto& piece = pieces_[index];
+        if (piece.gate && piece.gate->art == HardpointGate::Art::attached_model && piece.gate->hardpoint == slot
+            && (!piece.model_mesh || !live_script_hidden_meshes_[ship].contains(*piece.model_mesh))) return true;
+    }
+    return false;
+}
+
+std::optional<sim::math::Vec3> SpacePopulation::live_hardpoint_anchor(
+    const sim::EntityId entity, const std::size_t slot, const std::uint32_t bone, const sim::math::Vec3& bind) const {
+    // Use the occupying model's submitted attachment and posed socket. A retired slot,
+    // a hidden attachment or a death clone must never stand in for the live body.
+    const auto found = contact_live_ships_.find(entity);
+    if (found == contact_live_ships_.end()) return std::nullopt;
+    const auto ship = found->second;
+    if (!live_ship_drawn(ship) || !live_shown_[ship] || live_death_clone_[ship] || live_stealth_[ship]
+        || options_.placed_ships[ship].placement_preview) return std::nullopt;
+    const auto decision = *live_decisions_[ship];
+    if (slot >= decisions_[decision].hardpoints.size()) return std::nullopt;
+    const auto& attachment = decisions_[decision].hardpoints[slot];
+    if (!attachment.resolved || (!attachment.model.empty() && !attachment_marks_.shown(decision, slot)))
+        return std::nullopt;
+    const auto frame = live_bone_frame(entity, bone);
+    if (!frame || !frame->visible) return std::nullopt;
+    // Model_To_Attach is composed at its owner's bind socket, even during
+    // animation. Inline equipment instead follows the posed owner bone.
+    if (!attachment.model.empty()) {
+        const auto world = sim::math::transform_point(*live_transforms_[ship], bind);
+        if (!world) return std::nullopt;
+        return world.value();
+    }
+    const auto& rows = frame->transform.rows;
+    return sim::math::Vec3{rows[0][3], rows[1][3], rows[2][3]};
+}
+
 bool SpacePopulation::hide_sub_object(const sim::EntityId entity, const std::string_view name, const bool hidden) {
     const auto found = contact_live_ships_.find(entity);
     if (found == contact_live_ships_.end()) return false;

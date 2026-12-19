@@ -267,6 +267,11 @@ public:
     [[nodiscard]] bool restore_squad(DetachedSquad detached, math::Vec2 position);
     [[nodiscard]] bool set_gates(EntityId member, LandMotionGates gates);
     [[nodiscard]] bool set_walk_state(EntityId member, LandWalkState state);
+    // WLAB-17: only the independent member's command wrapper is held. Publication
+    // services disjoint member indices after the ordered movement commit.
+    [[nodiscard]] bool builder_locked(std::size_t squad) const noexcept;
+    void begin_builder_transition(std::size_t squad, bool deploying);
+    void advance_builder(std::size_t member, bool first_visit, std::uint64_t almost, std::uint64_t held);
     [[nodiscard]] bool set_animation_progress(EntityId member, math::Fixed transition_frame, math::Fixed deployment_frame);
     [[nodiscard]] bool configure_contacts(LandContactSettings settings);
     // LR1-09: invoke once in the late service, after ordinary motion. Does not move objects.

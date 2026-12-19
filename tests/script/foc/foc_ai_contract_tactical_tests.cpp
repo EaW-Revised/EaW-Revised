@@ -5,6 +5,7 @@
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/tactical/combat.hpp"
 #include "eawr/sim/tactical/abilities.hpp"
+#include "eawr/sim/tactical/space.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2261,6 +2262,7 @@ void squadron_ability_context() {
         expect(modules.add("CONTEXT.LUA",
             "function Check(unit)\n"
             " target = unit.Get_Attack_Target()\n"
+            " has = unit.Has_Attack_Target()\n"
             " busy = unit.Has_Active_Orders()\n"
             " if target then unit.Activate_Ability('SPOILER_LOCK', false)\n"
             " elseif not busy then unit.Activate_Ability('SPOILER_LOCK', true) end\n"
@@ -2291,8 +2293,14 @@ void squadron_ability_context() {
             expect(result.has_value(), "FH-23: world steps");
             if (result) hashes.push_back(result.value().state_sha256);
         };
+        const auto has_target = [&]() {
+            const auto value = scripts.value().read_global(1, "has");
+            const auto* found = value && value.value() ? std::get_if<bool>(&value.value()->data) : nullptr;
+            return found != nullptr && *found;
+        };
         const auto idle = query();
         expect(idle && idle.value().commands.size() == 1, "FH-23: idle freestore requests travel lock");
+        expect(!has_target(), "FH-23a: a squadron without a target answers Has_Attack_Target false");
         step(tactical::AbilityPayload{tactical::AbilityKind::spoiler_lock, tactical::AbilityAction::activate}, 0);
         step(tactical::MovePayload{at(3000)}, 1);
         const auto travel = query();
@@ -2309,6 +2317,8 @@ void squadron_ability_context() {
         const auto target = scripts.value().read_global(1, "target");
         expect(target && target.value() && std::get<auth::Handle>(target.value()->data).id == 20,
             "FH-23: Lua queries still return the commanded formation target");
+        expect(has_target(),
+            "FH-23a: a squadron holding a team target answers Has_Attack_Target true (the escort loop keeps its guard)");
         ai::Engine selection(host, {}, {});
         ai::PlayerAi player;
         player.player = 1;
@@ -2414,6 +2424,90 @@ void squadron_lost_order_context() {
     expect(ordered() && busy() == std::optional<bool>{true}, "FO-03: the squadron is busy on its way to the last seen place");
     for (int tick = 0; tick < 1500 && ordered(); ++tick) expect(world.step(executor).has_value(), "FO-03: the world steps on");
     expect(!ordered() && busy() == std::optional<bool>{false}, "FO-03: the squadron is free once its order has ended");
+}
+
+// FH-23b: a squadron escorting or guarding a unit has active orders until it holds its idle cell at the unit and its
+// leader is inside FM-20's 90-unit circle of the cell's point; on station with no target it is free for the free store.
+void squadron_escort_underway_context() {
+    namespace tactical = eawr::sim::tactical;
+    namespace math = eawr::sim::math;
+    const auto fixed = [](std::int64_t value) { return math::Fixed::from_integer(value).value(); };
+    const auto at = [&](std::int64_t x) { return math::Vec3{fixed(x), {}, {}}; };
+    tactical::TacticalSetup setup;
+    setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+    setup.units = {{10, 100, 1, at(0), math::identity_quat(), {}},
+        {11, 101, 1, at(0), math::identity_quat(), {}}, {30, 103, 1, at(2000), math::identity_quat(), {}}};
+    setup.squadrons = {{10, {11}}};
+    tactical::MotionTable motion;
+    tactical::CraftProfile craft;
+    craft.type_id = 101;
+    craft.max_speed = fixed(5); craft.min_speed = fixed(1); craft.rate_of_turn = fixed(6);
+    craft.lift = fixed(6); craft.thrust = fixed(1); craft.roll_rate = fixed(6);
+    craft.bank_angle = fixed(70); craft.strafe_distance = fixed(200);
+    motion.squadrons.craft = {craft};
+    motion.squadrons.squadrons = {{100, {101}, {at(0)}, fixed(1000), fixed(200), fixed(300), fixed(20)}};
+    tactical::CombatTable combat;
+    tactical::CombatProfile fighter;
+    fighter.type_id = 101; fighter.max_attack_distance = fixed(450);
+    combat.profiles = {fighter};
+    const std::vector<tactical::SensorProfile> eyes{{101, fixed(1)}};
+    auto created = tactical::TacticalSession::create(setup, eyes, {}, motion, std::nullopt, combat);
+    expect(created.has_value(), "FH-23b: escort world starts");
+    if (!created) return;
+    auto world = std::move(created).value();
+    auto host = ai::make_tactical_host();
+    foc::AiType type;
+    type.type_id = 100; type.locomotor = true; type.category_bits = 1;
+    host->setup.content.types = {type};
+    host->setup.content.categories.emplace("FIGHTER", 1);
+    host->types.emplace(100, &host->setup.content.types[0]);
+    auth::ModuleManifest modules;
+    expect(modules.add("CONTEXT.LUA", "function Check(unit)\n busy = unit.Has_Active_Orders()\nend\n").has_value(),
+        "FH-23b: query fixture loads");
+    auth::SessionConfig config;
+    config.tick_duration = {1, 30};
+    auto scripts = auth::ScriptScheduler::create(config, std::move(modules));
+    if (!scripts) { expect(false, "FH-23b: query scheduler starts"); return; }
+    std::vector<eawr::core::Diagnostic> errors;
+    foc::tactical_ai_detail::register_methods(scripts.value(), host, errors);
+    expect(errors.empty() && scripts.value().create_instance(1, "CONTEXT.LUA").has_value(), "FH-23b: object bindings register");
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    const auto busy = [&]() -> std::optional<bool> {
+        host->view = foc::detail::build_view(world, *world.snapshot());
+        auth::ScriptEvent event;
+        event.key = {scripts.value().completed_tick() + 1, auth::first_simulation_producer, 1, 0};
+        event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Check";
+        event.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 10}}};
+        if (!scripts.value().submit_event(std::move(event)) || !scripts.value().service(executor)) return std::nullopt;
+        const auto answer = scripts.value().read_global(1, "busy");
+        if (!answer || !answer.value() || !std::holds_alternative<bool>(answer.value()->data)) return std::nullopt;
+        return std::get<bool>(answer.value()->data);
+    };
+    expect(world.submit({{0, 1, 0}, {10}, tactical::GuardPayload{{}, 30}}).has_value(), "FH-23b: the guard order queues");
+    const auto underway = [&] {
+        const auto state = world.squadron_state(10);
+        return state && state->mode == tactical::SquadronMode::escort && !state->idle_cell;
+    };
+    const auto circling = [&] {
+        const auto state = world.squadron_state(10);
+        const auto leader = world.unit_state(11);
+        return state && leader && state->idle_cell
+            && tactical::strictly_within_range(leader->position, state->anchor, fixed(90), tactical::RangeMetric::planar);
+    };
+    const auto on_station = [&] {
+        const auto state = world.squadron_state(10);
+        return state && state->mode == tactical::SquadronMode::escort && state->target == 0 && circling();
+    };
+    for (int tick = 0; tick < 5; ++tick) expect(world.step(executor).has_value(), "FH-23b: the world steps");
+    expect(underway(), "FH-23b: the squadron is on its way to the guarded ship");
+    expect(busy() == std::optional<bool>{true}, "FH-23b: an escort on its way has active orders");
+    const auto has_cell = [&] { const auto state = world.squadron_state(10); return state && state->idle_cell.has_value(); };
+    for (int tick = 0; tick < 3000 && !has_cell(); ++tick) expect(world.step(executor).has_value(), "FH-23b: the world steps on");
+    expect(has_cell() && !circling(), "FH-23b: the squadron claims its idle cell before its leader reaches the cell's point");
+    expect(busy() == std::optional<bool>{true}, "FH-23b: an escort that holds its cell is busy until its leader reaches the point");
+    for (int tick = 0; tick < 3000 && !on_station(); ++tick) expect(world.step(executor).has_value(), "FH-23b: the world steps on");
+    expect(on_station(), "FH-23b: the squadron's leader circles its idle cell's point at the ship");
+    expect(busy() == std::optional<bool>{false}, "FH-23b: an escort on station without a target is free for the free store");
 }
 
 // WAB-70/76: the stock AI's Activate_Ability("BUZZ_DROIDS", object) reads the container's own team

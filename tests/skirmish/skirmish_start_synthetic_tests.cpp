@@ -1,5 +1,6 @@
 #include "skirmish_start_support.hpp"
 #include "../../apps/viewer/src/space_removed_records.hpp"
+#include "../../apps/viewer/src/land_point_models.hpp"
 #include "eawr/core/build_identity.hpp"
 #include "eawr/core/result.hpp"
 #include "eawr/core/diagnostic.hpp"
@@ -575,6 +576,64 @@ void synthetic_start() {
         expect(view::strip_session_owned_placements(owned_scene, {50U, 50U, 99U}) == 1, "only the drawn structure's record is stripped");
         for (const auto& placement : owned_scene.placements)
             expect(placement.drawable() == (placement.record_ordinal != 50U), "a drawn structure's marker is not composed; others are");
+    }
+
+    // A faction replacement can supply a crest without a capture profile. Retire only the
+    // marker whose live replacement can actually draw, leaving unsupported mod art alone.
+    {
+        namespace view = eawr::presentation::godot_backend;
+        eawr::units::LandStaticObject point;
+        point.id = "Custom_Faction_Landing";
+        expect(view::land_point_model(point) == view::LandPointModel::none, "unrelated static stays on the map");
+        point.reinforcement_point = true;
+        expect(view::land_point_model(point) == view::LandPointModel::reinforcement,
+            "a non-capturable reinforcement station uses its resolved type");
+        std::array<eawr::battle::StartUnit, 4> roots{};
+        for (std::size_t i = 0; i < roots.size(); ++i) {
+            roots[i].state.entity_id = static_cast<eawr::sim::EntityId>(i + 1);
+            roots[i].state.type_id = skirmish::type_id(point.id);
+            roots[i].role = eawr::battle::UnitRole::station;
+        }
+        roots[1].role = eawr::battle::UnitRole::map_object;
+        roots[2].map_record = false;
+        roots[3].state.type_id = skirmish::type_id("Other_Station");
+        const auto stations = view::land_reinforcement_stations(roots, {skirmish::type_id(point.id)});
+        expect(stations.size() == 1 && stations.contains(roots.front().state.entity_id)
+            && stations.at(roots.front().state.entity_id) == skirmish::type_id(point.id),
+            "only a reinforcement replacement with a map record can claim a marker");
+        auto control = point;
+        control.capture_point = true;
+        expect(view::land_point_model(control) == view::LandPointModel::capture,
+            "a capturable reinforcement point keeps capture presentation");
+        control.reinforcement_point = false;
+        expect(view::land_point_model(control) == view::LandPointModel::capture,
+            "ordinary capture points still bind");
+
+        eawr::scene::Placement model;
+        model.object_id = point.id;
+        model.asset_id = 1;
+        model.model_path = "custom.alo";
+        model.transform.emplace();
+        auto& surface = model.surfaces.emplace_back();
+        surface.shader = "MeshGloss.fx";
+        surface.supported = true;
+        eawr::scene::LiveUnitTags tags;
+        eawr::scene::Scene markers;
+        for (const auto record : {60U, 61U, 62U}) {
+            auto& marker = markers.placements.emplace_back(model);
+            marker.record_ordinal = record;
+            marker.object_id = "Custom_Marker";
+        }
+        std::vector<std::uint32_t> bound;
+        if (view::drawable_land_point(model, tags, 1.0F)) bound.push_back(60U);
+        tags.marker = true;
+        if (view::drawable_land_point(model, tags, 1.0F)) bound.push_back(61U);
+        tags.marker = false;
+        model.surfaces.clear();
+        if (view::drawable_land_point(model, tags, 1.0F)) bound.push_back(62U);
+        expect(view::strip_session_owned_placements(markers, bound) == 1
+            && !markers.placements[0].drawable() && markers.placements[1].drawable() && markers.placements[2].drawable(),
+            "only a drawable live crest replaces its marker, once");
     }
 
     // MPS-6: domains can be extended by GC; order and worker scheduling are irrelevant.

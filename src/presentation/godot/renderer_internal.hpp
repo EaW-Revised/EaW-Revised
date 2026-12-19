@@ -201,6 +201,7 @@ public:
         RID shader{};         // the fog variant while attached; owned unless `shared_shader` is set
         std::shared_ptr<const CachedShader> shared_shader{}; // set when the variant lives in the shader cache
         RID material{};       // the material registered with the fog backend
+        std::optional<assets::Vec3f> land_prop_rgb{}; // retained across detach and residency changes
     };
     struct ExternalFogConsumer final {
         RID material;
@@ -448,7 +449,8 @@ public:
 
     void reset_fog_stream(const std::uint64_t stream);
 
-    [[nodiscard]] core::Result<void> declare_fog_consumer(const sim::AssetId asset_id);
+    [[nodiscard]] core::Result<void> declare_fog_consumer(sim::AssetId asset_id,
+        std::optional<assets::Vec3f> land_prop_rgb);
 
     [[nodiscard]] core::Result<GodotRenderer::ExternalFogHandle> register_external_fog_material(
         const RID& material, const RID& shader);
@@ -532,6 +534,7 @@ public:
                                                          const std::array<float, 3>& value);
     [[nodiscard]] core::Result<void> set_material_priority(sim::AssetId asset_id, std::int32_t priority);
     void set_light_scale(sim::EntityId entity_id, const std::array<float, 3>& rgb);
+    void set_tread_offset(sim::EntityId entity_id, const std::array<float, 2>& offset);
     void apply_light_scale(RenderingServer& rendering, sim::EntityId entity_id, const Instance& instance) const;
     void set_unit_colorization(sim::EntityId entity_id, const std::array<float, 3>& rgb);
     void clear_unit_colorization(sim::EntityId entity_id);
@@ -634,7 +637,7 @@ private:
     [[nodiscard]] static std::optional<std::string> fog_uniform_problem(
         RenderingServer& rendering, const RID& shader);
 
-    [[nodiscard]] static std::optional<std::string> derived_fog_source(const Resource& resource);
+    [[nodiscard]] static std::optional<std::string> derived_fog_source(const Resource& resource, bool land_prop = false);
 
     [[nodiscard]] static std::optional<GodotRenderer::FogConsumerKind> fog_consumer_kind(
         RenderingServer& rendering, const Resource& resource, const bool derive_legacy,
@@ -890,6 +893,7 @@ private:
     BillboardPoseScratch<Transform3D> billboard_pose_;
     // Per-entity light scale RGB (set_light_scale); absent means (1, 1, 1).
     std::unordered_map<sim::EntityId, std::array<float, 3>> light_scales_;
+    std::unordered_map<sim::EntityId, std::array<float, 2>> tread_offsets_;
     // Allocated once per coloured piece, retained while capture progress changes.
     std::unordered_map<sim::EntityId, std::array<float, 3>> colorizations_;
     // #9390: capture hologram colour and fill (set_unit_hologram); absent means the authored values.

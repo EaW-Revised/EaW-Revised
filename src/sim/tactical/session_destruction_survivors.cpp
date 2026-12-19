@@ -26,14 +26,22 @@ Point displaced(const math::Vec3& point, const math::Vec3& direction, const math
         calc.add(point.y, calc.mul(direction.y, distance)), calc.add(point.z, calc.mul(direction.z, distance))};
     return calc.ok() ? Point::success(result) : Point::failure(calc.error("survivor destination"));
 }
+}
 
-
-core::Result<PlacementBox> placement_bounds(const PlacementBox& box, const math::Mat3x4& transform) {
+namespace detail {
+core::Result<PlacementBox> survivor_blocker_bounds(const PlacementBox& box, const math::Mat3x4& transform) {
+    using BoxResult = core::Result<PlacementBox>;
+    // The model's quarter turn about +Z (R-ROT-04) first: (x, y) becomes (-y, x), so the box's X range is the
+    // negated Y range and its Y range is the old X range. Then the body's own transform, as in blocker_bounds.
+    math::Fixed low_x, high_x;
+    if (!math::try_subtract(math::Fixed{}, box.max_y, low_x) || !math::try_subtract(math::Fixed{}, box.min_y, high_x))
+        return BoxResult::failure(detail::diagnostic(diagnostic_codes::worker_failure, "survivor blocker box overflows"));
+    const PlacementBox turned{low_x, box.min_x, high_x, box.max_x};
     PlacementBox result;
     bool first = true;
-    for (const auto x : {box.min_x, box.max_x}) for (const auto y : {box.min_y, box.max_y}) {
+    for (const auto x : {turned.min_x, turned.max_x}) for (const auto y : {turned.min_y, turned.max_y}) {
         auto corner = math::transform_point(transform, {x, y, {}});
-        if (!corner) return core::Result<PlacementBox>::failure(corner.error());
+        if (!corner) return BoxResult::failure(corner.error());
         if (first) {
             result = {corner.value().x, corner.value().y, corner.value().x, corner.value().y};
             first = false;
@@ -42,9 +50,9 @@ core::Result<PlacementBox> placement_bounds(const PlacementBox& box, const math:
             result.min_y = std::min(result.min_y, corner.value().y); result.max_y = std::max(result.max_y, corner.value().y);
         }
     }
-    return core::Result<PlacementBox>::success(result);
+    return BoxResult::success(result);
 }
-}
+} // namespace detail
 
 core::Result<math::Vec3> session_detail::Tick::survivor_flyout(const UnitState& source,
     const DestructionSurvivorProfile& profile, const LiveUnit& first) {
@@ -71,7 +79,7 @@ core::Result<math::Vec3> session_detail::Tick::survivor_flyout(const UnitState& 
             if (!body) continue;
             const auto* shape = impl_->economy.footprint_of(body->type_id);
             if (!shape || !shape->box) continue;
-            auto box = placement_bounds(*shape->box, body->transform);
+            auto box = detail::survivor_blocker_bounds(*shape->box, body->transform);
             if (!box) return Point::failure(box.error());
             blockers.push_back(box.value());
         }

@@ -750,6 +750,20 @@ std::vector<EntityId> session_detail::Tick::redirect_recipients(const EntityId t
 }
 
 
+namespace {
+// LC-21: sample only at delivery, after routing has selected a live body. A delayed
+// share uses the same lookup even when its projectile and shooter are gone.
+[[nodiscard]] math::Fixed impact_cover(const session_detail::LandSession* land, const UnitState& recipient) {
+    constexpr auto neutral = math::Fixed::from_raw(math::Fixed::scale);
+    if (!land) return neutral;
+    const auto& factors = land->content.cover_damage_factors;
+    const auto row = factors.find(recipient.type_id);
+    if (row == factors.end()) return neutral;
+    const auto& position = recipient.position;
+    return land->occupancy.terrain().provides_cover_at(position.x, position.y) ? row->second : neutral;
+}
+} // namespace
+
 core::Result<void> session_detail::Tick::deliver_redirected_impact(const EntityId& id, Hit& hit,
         const PlayerId& killer, const EntityId& attacker, UnitStage& staged,
         const std::map<EntityId, ArrivalState>& arrivals, const std::map<EntityId, math::Fixed>& craft_defense,
@@ -769,7 +783,8 @@ core::Result<void> session_detail::Tick::deliver_redirected_impact(const EntityI
     hit.target_script_invulnerable = unit.script_invulnerable;
     hit.target_cannot_be_killed = unit.script_view && unit.script_view->cannot_be_killed;
     const auto hull = unit.durability->hull, shields = unit.durability->shields;
-    auto taken = apply_hit(*impl_->health_profile(unit), *damage_rules, *unit.durability, hit, tick);
+    auto taken = apply_hit(*impl_->health_profile(unit), *damage_rules, *unit.durability, hit, tick,
+        impact_cover(impl_->land.get(), unit.state));
     if (!taken) return core::Result<void>::failure(taken.error());
     impl_->track_damage(unit, hull, shields);
     record_damage_change(unit, hull, attacker, &staged);
@@ -824,7 +839,8 @@ core::Result<void> session_detail::Tick::deliver_area_impact(const Projectile& p
     if (redirected.value()) return core::Result<void>::success();
     const auto hull = target->second.durability->hull;
     const auto shields = target->second.durability->shields;
-    auto taken = apply_hit(*profile, *damage_rules, *target->second.durability, hit.value(), tick);
+    auto taken = apply_hit(*profile, *damage_rules, *target->second.durability, hit.value(), tick,
+        impact_cover(impl_->land.get(), target->second.state));
     if (!taken) return core::Result<void>::failure(taken.error());
     impl_->track_damage(target->second, hull, shields);
     record_damage_change(target->second, hull, projectile.shooter, &staged);
@@ -923,7 +939,8 @@ core::Result<void> session_detail::CombatPhases::apply_direct_impact(const UnitS
         UnitStage& staged, auto& deliver_blast, std::size_t& flight_index) {
     const auto hull_before = target->second.durability->hull;
     const auto shields_before = target->second.durability->shields;
-    auto outcome = apply_hit(profile, *damage_rules, *target->second.durability, hit, context_.tick);
+    auto outcome = apply_hit(profile, *damage_rules, *target->second.durability, hit, context_.tick,
+        impact_cover(context_.impl_->land.get(), target->second.state));
     if (!outcome) {
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::worker_failure,
             "tick " + std::to_string(context_.tick) + " projectile " + std::to_string(projectile.id) + ": "
@@ -1075,7 +1092,14 @@ core::Result<bool> session_detail::Tick::redirect_projectile_impact(const UnitSt
             attacker.profile = shooter_profile;
             auto at_contact = projectile;
             at_contact.position = flight->contact;
-            const bool defender_moving = target->second.motion && target->second.motion->kind == MotionKind::path;
+            bool defender_moving = target->second.motion && target->second.motion->kind == MotionKind::path;
+            if (impl_->land) {
+                // WRB-03/08: land publishes a walk state on the physical member.
+                const auto members = impl_->land->movement.members();
+                const auto it = std::lower_bound(members.begin(), members.end(), defender.id,
+                    [](const auto& row, EntityId id) { return row.object < id; });
+                defender_moving = it != members.end() && it->object == defender.id && it->state == LandWalkState::moving;
+            }
             auto reaction = detail::redirect_blaster_reaction(at_contact, *shot, *handler, defender, attacker,
                 flights_.value().next_projectile.value(), random, direction_random, defender_moving);
             if (!reaction) return core::Result<bool>::failure(reaction.error());

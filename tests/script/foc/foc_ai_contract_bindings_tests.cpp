@@ -3416,6 +3416,18 @@ function Poll_Failing() c.IsFinished() b.IsFinished() error('a failed poll') end
         const bool* read = value && value.value() ? std::get_if<bool>(&value.value()->data) : nullptr;
         return read != nullptr && *read;
     };
+    // The created ship comes in through a reinforcement's hyperspace arrival (TL-20, PU-35), so its block finishes only when
+    // that arrival is over.
+    const auto* flying = host->view->find(made[0]);
+    expect(flying != nullptr && flying->arrival_exit && service({"Read_Block"}).empty() && !flag("finished") && flag("result"),
+        "TL-20: a polled Reinforce_Unit flies its hyperspace arrival and its block is not finished yet");
+    for (int frame = 0; frame < 200; ++frame) {
+        const auto* ship = host->view->find(made[0]);
+        if (ship == nullptr || !ship->arrival_exit) break;
+        expect(world.step(executor).has_value(), "TL-20 flight: the battle steps");
+        host->snapshot = world.snapshot();
+        host->view = foc::detail::build_view(world, *host->snapshot);
+    }
     const auto landed = host->view;
     const auto with_ship = [&](const bool present) {
         auto view = std::make_shared<foc::detail::WorldView>(*landed);

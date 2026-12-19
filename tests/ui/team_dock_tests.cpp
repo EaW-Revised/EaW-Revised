@@ -75,6 +75,18 @@ int main() {
     queue.entry_id = 34;
     ledgers[1].queues[units_queue].push_back(queue);
     ui::TeamResearchView view{ledgers, players, 1, 600};
+    // HCB-61: the queued upgrade above is not a displayed level. Enemy and
+    // neutral ledgers remain private even when the faction matches.
+    ledgers[0].tech_level = ledgers[1].tech_level = 1;
+    ledgers[2].tech_level = ledgers[4].tech_level = 9;
+    const auto displayed = [&](bool matching_ally) {
+        return view.land_displayed_tech(ledgers[0].tech_level, [=](auto id) { return id != 2 || matching_ally; });
+    };
+    expect(displayed(true) == 1, "land tech ignores queues, enemies and neutrals");
+    ledgers[0].tech_level = 2;
+    expect(displayed(true) == 2, "completed local research updates the land label");
+    ledgers[1].tech_level = 4;
+    expect(displayed(false) == 2 && displayed(true) == 4, "only a same-faction ally can raise displayed land tech");
     ui::TeamDockModel model;
     expect(model.refresh(view, upgrades), "initial team view refreshes");
     expect(model.team_game() && model.rows().size() == 5, "only team research and completed upgrades appear");

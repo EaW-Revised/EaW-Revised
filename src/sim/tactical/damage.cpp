@@ -458,7 +458,7 @@ bool in_ion_storm(const DamageRules& rules, const DurabilityState& state, const 
 }
 
 core::Result<HitOutcome> apply_hit(const DurabilityProfile& profile, const DamageRules& rules, DurabilityState& state,
-    const Hit& hit, const std::uint64_t frame) {
+    const Hit& hit, const std::uint64_t frame, const Fixed land_cover) {
     if (state.hardpoints.size() != profile.hardpoints.size()
         || (hit.hardpoint != hull_target && hit.hardpoint >= state.hardpoints.size()))
         return core::Result<HitOutcome>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,
@@ -503,6 +503,14 @@ core::Result<HitOutcome> apply_hit(const DurabilityProfile& profile, const Damag
             const auto defense = std::clamp(hit.defense, whole(-4), whole(1));
             amount = std::min(q.mul(amount, q.sub(whole(1), defense)),
                 Fixed::from_raw(max_hit_damage * max_damage_multiplier * Fixed::scale));
+        }
+        // LC-21/22: each land impact share takes its own material factor after defense.
+        // Preserve the post-curve Q24 budget for armor even for very large mod factors.
+        if (land_cover.raw() != one_raw && amount > Fixed{}) {
+            constexpr auto limit = Fixed::from_raw(max_hit_amount_whole * max_damage_multiplier * Fixed::scale);
+            Fixed covered;
+            if (!math::try_multiply(amount, land_cover, covered)) covered = land_cover > Fixed{} ? limit : Fixed{};
+            amount = std::clamp(covered, Fixed{}, limit);
         }
     }
     // DG-06, DG-07: the shield takes the damage first, scaled by the shield armor; what it does

@@ -4,6 +4,12 @@ target_compile_features(audio_sfx_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(audio_sfx_tests)
 add_test(NAME audio_sfx_contracts COMMAND audio_sfx_tests)
 
+add_executable(audio_land_sfx_tests land_sfx_tests.cpp)
+target_link_libraries(audio_land_sfx_tests PRIVATE eawr::presentation eawr::sim)
+target_compile_features(audio_land_sfx_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(audio_land_sfx_tests)
+add_test(NAME audio_land_sfx_contracts COMMAND audio_land_sfx_tests)
+
 add_executable(audio_ability_history_tests ability_history_tests.cpp)
 target_link_libraries(audio_ability_history_tests PRIVATE eawr::presentation)
 target_compile_features(audio_ability_history_tests PRIVATE cxx_std_20)

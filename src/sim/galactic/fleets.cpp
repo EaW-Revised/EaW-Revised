@@ -105,6 +105,7 @@ FleetControlSetup GalacticSession::Impl::fleet_control_state() const {
 void GalacticSession::Impl::execute_fleet(const GameCommand& command, std::uint64_t tick,
     std::vector<GalacticEvent>& events, bool pending_local_conflict, bool production_placement, session_detail::PausedKind kind) {
     session_detail::execute_native_fleet(*this, command, tick, events, pending_local_conflict, production_placement, kind);
+    reconcile_income_source_order();
 }
 
 } // namespace eawr::sim::galactic

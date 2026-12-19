@@ -19,9 +19,11 @@
 #include "bink_load_notes.hpp"
 #include "bink_child.hpp"
 #include "movie_library.hpp"
+#include "land_battle_camera.hpp"
 #include "map_mode_internal.hpp"
 #include "match_chat_overlay.hpp"
 #include "minimap_frame.hpp"
+#include "land_minimap.hpp"
 #include "memory_attribution.hpp"
 #include "texture_census_journal.hpp"
 #include "menu_timeline.hpp"
@@ -487,6 +489,7 @@ bool MapMode::State::build_hud(Node3D& host, const std::optional<std::string>& c
             hud_options->faction = *faction;
         }
     }
+    hud_options->land_radar = live_options.land;
     hud = std::make_unique<TacticalHud>(*hud_options);
     hud_shortcut_keys.reset();
     // Over the 3D view on its own canvas layer. The host routes world input after
@@ -711,6 +714,25 @@ bool MapMode::State::finish_build_hud(Node3D& host) {
                 static_cast<void>(input->minimap_move(x, y, double_click, *live));
             });
         battle->set_minimap_point([minimap_hud](const double x, const double y) { return minimap_hud->minimap_point(x, y); });
+    } else if (battle && live_session && land_population && live_session->land_terrain() && hud->minimap()
+               && !options.attract && !live_session->multiplayer() && !options.borrowed_battle) {
+        // The HUD converts to source coordinates using the last published radar
+        // extents. Never use its initial placeholder square for a land gesture.
+        const auto enabled = [this] {
+            return minimap_syncs != 0 && !completed && !story_controls_locked && !menu_open
+                && live_session->phase() == LiveSessionView::Phase::running && !battle->placing();
+        };
+        hud->set_minimap_handlers(
+            [this, enabled](const double x, const double y, const bool double_click) {
+                if (!enabled() || !map_camera || !map_camera->active() || map_camera->free_active()
+                    || map_camera->controller().capture_locked()) return;
+                LandBattleCamera view(camera, map_camera.get());
+                battle->land_minimap_look(x, y, double_click, *live_session, view);
+            },
+            [this, enabled](const double x, const double y, const bool double_click) {
+                if (enabled()) static_cast<void>(battle->minimap_move(x, y, double_click, *live_session));
+            });
+        battle->set_minimap_point([this](const double x, const double y) { return hud->minimap_point(x, y); });
     }
     return true;
 }
@@ -719,6 +741,11 @@ void MapMode::State::fill_type_names() {
     if (!minimap_type_names.empty() || !live_session || live_session->tables() == nullptr) return;
     for (const units::UnitType& type : live_session->tables()->units) minimap_type_names.emplace(battle::type_id(type.id), type.id);
     for (const auto& type : live_session->tables()->obstacles) minimap_type_names.emplace(battle::type_id(type.id), type.id);
+    if (live_options.land) {
+        const auto& companies = live_session->tables()->land_companies;
+        for (std::size_t index = 0; index < companies.size(); ++index)
+            minimap_land_companies.emplace(battle::type_id(companies[index].id), index);
+    }
     // #530: the station build lists also name objects outside the unit tables (the upgrades, PU-20),
     // so their build buttons find their Icon_Name.
     for (const units::UnitType& type : live_session->tables()->units) {
@@ -882,6 +909,7 @@ void MapMode::State::sync_production() {
         return name != minimap_type_names.end() ? name->second : std::to_string(type);
     };
     auto& view = production_view;
+    if (live_options.land) view.tactical_tech.reset();
     view.garrison_progress.reset();
     if (const auto* timer = live.local_garrison_timer()) {
         view.garrison_progress = presentation::ui::hud_timer_progress(
@@ -902,9 +930,6 @@ void MapMode::State::sync_production() {
     }
     if ((!view.reinforcement_allowed || movie) && battle->placing()) battle->cancel();
     if (const sim::tactical::EconomyView* economy = live.local_economy()) {
-        // WPR-04/41: only registered arrivals count; station capacity and queued
-        // purchases do not change the tactical ledger readout.
-        view.tactical_population = presentation::ui::population_text(economy->population, economy->population_cap);
         // Queue identities change only on purchase, cancellation or completion. Keep the
         // owned names and vectors between frames; progress and its short label update in place.
         if (production_queues != economy->queues) {
@@ -934,14 +959,25 @@ void MapMode::State::sync_production() {
         // #9403: shown like the galaxy reserve readout (digit-grouped with the engine's localized separator, GHUD-S63).
         // The credit glyph is "$" in the authored face (CARD-14; FoC has no i_icon_money_big.tga archive entry), as on the galaxy reserve.
         view.credits_shown = "$ " + eawr::viewer::galactic::grouped_number(*view.credits, hud_options ? hud_options->language : std::string("english"));
-        // HCB-61: a campaign battle shows the host's displayed level (adjustment included, label hidden for the Consortium
-        // faction); the multiplayer-style space skirmishes this viewer also hosts keep the hidden label.
-        const bool campaign_label = options.campaign_displayed_tech.has_value() && space;
-        view.tactical_tech = presentation::ui::TacticalTechView{
-            campaign_label ? static_cast<std::int32_t>(*options.campaign_displayed_tech)
-                           : static_cast<std::int32_t>(economy->tech_level),
-            presentation::ui::hud_faction_from(live.local_faction()).value_or(presentation::ui::HudFaction::rebel),
-            !campaign_label, true};
+        // HCB-61: use lobby faction identity for allies, independently of the shell art fallback.
+        const auto faction = live.local_faction();
+        const auto shell_faction = presentation::ui::hud_faction_from(faction).value_or(presentation::ui::HudFaction::rebel);
+        if (live_options.land) {
+            if (live_options.fixture == "skirmish" && !live.view_only()) {
+                const auto level = live.team_research_view().land_displayed_tech(economy->tech_level, [&](const auto player) {
+                    return !faction.empty() && core::iequals(faction, live.player_faction(player));
+                });
+                view.tactical_tech = presentation::ui::TacticalTechView{
+                    static_cast<std::int32_t>(level), shell_faction, true, false};
+            }
+        } else {
+            // Campaign space uses the host's adjusted level. Space skirmishes keep the hidden label.
+            const bool campaign_label = options.campaign_displayed_tech.has_value() && space;
+            view.tactical_tech = presentation::ui::TacticalTechView{
+                campaign_label ? static_cast<std::int32_t>(*options.campaign_displayed_tech)
+                               : static_cast<std::int32_t>(economy->tech_level),
+                shell_faction, !campaign_label, true};
+        }
         // PU-21: a type's population value from the station menus.
         const auto population_of = [&live](const sim::tactical::TypeId type) {
             if (live.economy().campaign) for (const auto& [id, population] : live.economy().campaign_population)
@@ -951,11 +987,17 @@ void MapMode::State::sync_production() {
             }
             return 0U;
         };
-        // A drop made while paused leaves the pane before its command runs (TM-10).
+        // TM-10: pending drops leave the pane before execution. A refused land drop can
+        // return as another type with the same population becomes pending between draws.
         const std::size_t pending = live.pending_reinforcements();
-        if (production_pool_cache.refresh(*economy) || pending != production_pool_pending) {
-            production_pool_pending = pending;
-            const auto used = economy->population;
+        const auto pending_key = live_options.land && pending != 0 ? live.pending_revision() : pending;
+        // LC-48: acceptance retires a pending click before passenger shares exist.
+        // Keep the displayed ceiling and the simulation's live capacity check separate.
+        const auto population = live.pool_population(*economy);
+        view.population = presentation::ui::population_text(population.displayed, economy->population_cap);
+        view.tactical_population = view.population;
+        if (production_pool_cache.refresh(*economy, pending_key, population.for_slots)) {
+            const auto used = population.for_slots;
             const auto pool = live.economy().campaign
                 ? presentation::ui::layout_campaign_pool(live.campaign_reinforcement_pool(), used, economy->population_cap)
                 : presentation::ui::layout_pool(live.reinforcement_pool(), used, economy->population_cap, population_of);
@@ -967,8 +1009,6 @@ void MapMode::State::sync_production() {
                 pool_types.push_back(slot.type);
                 pool_tokens.push_back(slot.token);
             }
-            view.population = presentation::ui::population_text(economy->population,
-                                                                economy->population_cap);
             view.rows = presentation::ui::pool_rows(pool.size());
         }
     }
@@ -1657,19 +1697,41 @@ void MapMode::State::prepare_minimap_squadrons() {
 
 void MapMode::State::sync_minimap() {
     FrameTimer timer(perf_trace ? &minimap_sync_ms : nullptr);
-    if (!hud || !live_session || !battle || !space || hud->minimap() == nullptr) return;
-    // V-5c: the radar's contents stop updating while either overview level is on.
-    if (!overview_ui.radar_contents) return;
-    ++minimap_syncs;
-    const auto bounds = space->live_camera_bounds();
-    const auto& latest = live_session->battle_frame().latest;
-    if (!bounds || !latest) return;
+    if (!hud || !live_session || !battle || hud->minimap() == nullptr) return;
     const LiveSessionView& live = *live_session;
+    const auto& latest = live.battle_frame().latest;
+    const auto terrain = live.land_terrain();
+    TacticalHud::MinimapView view;
+    if (terrain) {
+        view.extents = land_minimap_extents(*terrain);
+        auto* radar = hud->minimap();
+        const auto size = radar->pixel_size();
+        if (size != radar->terrain_size()) radar->set_terrain(land_minimap_relief(*terrain, view.extents, size), size);
+        const auto& cells = live.battle_frame().fog;
+        // LC-85: never substitute sensor circles or keep the previous observer's
+        // blips when the matching local grid is unavailable.
+        if (!latest || (!live_options.reveal && (!cells || cells->player != live.local_player()
+            || cells->tick != latest->completed_tick()))) {
+            radar->retain_beacons({});
+            hud->set_minimap(view);
+            return;
+        }
+        ++minimap_syncs;
+        radar->order_frame(live.presented_tick() / sim::tactical::logical_frames_per_second);
+        view.ground = land_minimap_ground(camera, *terrain);
+    } else {
+        // V-5c: the radar's contents stop updating while either overview level is on.
+        if (!space || !overview_ui.radar_contents) return;
+        ++minimap_syncs;
+        const auto bounds = space->live_camera_bounds();
+        if (!bounds || !latest) return;
+        view.extents = presentation::ui::minimap_extents(bounds->min_x, bounds->max_x, bounds->min_y, bounds->max_y);
+    }
     const auto local_radar = std::find_if(latest->players().begin(), latest->players().end(),
         [&](const auto& player) { return player.player_id == live.local_player(); });
     const bool display_enemies = local_radar != latest->players().end() && local_radar->radar_enabled;
     fill_type_names();
-    if (!minimap_height) {
+    if (!terrain && !minimap_height) {
         // MM-09: the mean height of the lobby players' radar-visible units, taken once there are any
         // (until then the outline uses the plane z = 0).
         double sum = 0.0;
@@ -1691,15 +1753,14 @@ void MapMode::State::sync_minimap() {
         if (count > 0) minimap_height = sum / static_cast<double>(count);
         else minimap_height_units.clear();
     }
-    TacticalHud::MinimapView view;
-    if (battle_audio) {
+    if (!terrain && battle_audio) {
         for (const auto& warning : battle_audio->radar_warnings()) {
             view.warnings.push_back({warning.position[0], warning.position[1], warning.age});
         }
     }
     // BHR-06: a script's radar blip is the same pulsing marker, kept until the script removes it; one placed on an object
     // follows the object while it lives.
-    for (const auto& [name, blip] : script_blips) {
+    if (!terrain) for (const auto& [name, blip] : script_blips) {
         double x = blip.x, y = blip.y;
         if (blip.object != 0) {
             const auto instances = latest->instances();
@@ -1712,8 +1773,7 @@ void MapMode::State::sync_minimap() {
         }
         view.warnings.push_back({x, y, script_blip_clock - blip.added});
     }
-    view.extents = presentation::ui::minimap_extents(bounds->min_x, bounds->max_x, bounds->min_y, bounds->max_y);
-    if (minimap_background_camera) for (const auto& background : minimap_backgrounds) {
+    if (!terrain && minimap_background_camera) for (const auto& background : minimap_backgrounds) {
         if (auto blip = presentation::ui::minimap_background(background, minimap_background_reference,
                                                               *minimap_background_camera, view.extents))
             view.backgrounds.push_back(std::move(*blip));
@@ -1727,7 +1787,7 @@ void MapMode::State::sync_minimap() {
     // DEFAULT_UNIT_DIE: the dying object's last live position, if its death was not
     // fogged to the local player. The event journal is presentation-only and each
     // reached tick is consumed once, including multiple deaths in the same frame.
-    if (filesystem) for (const auto& record : live.battle_frame().reached) {
+    if (!terrain && filesystem) for (const auto& record : live.battle_frame().reached) {
         const auto before = record.tick > 0 ? live.snapshot_at(record.tick - 1) : nullptr;
         if (!before) continue;
         // The death check precedes removal of the unit and its own vision.
@@ -1771,7 +1831,7 @@ void MapMode::State::sync_minimap() {
     }
     MinimapFrameTypes frame_types(minimap_type_names, *hud, live.tables());
     // WHZ-70/72: all hazard flags share the static mask, regardless of radar visibility or fog.
-    for (const auto& instance : latest->instances()) {
+    if (!terrain) for (const auto& instance : latest->instances()) {
         const auto* name = frame_types.name(instance.type_id);
         if (!name || !frame_types.looks(instance.type_id).hazard) continue;
         auto size = minimap_hazard_sizes.find(instance.type_id);
@@ -1829,6 +1889,7 @@ void MapMode::State::sync_minimap() {
         presentation::ui::MinimapUnit blip;
         blip.id = entity;
         if (const auto* name = frame_types.name(type)) blip.type = *name;
+        else if (terrain) blip.type = live.unit_type_name(type); // static capture and structure rows
         // MM-07: the owner's lobby colour; a player without one (a map's Neutral or Pirates owner)
         // takes its faction's Factions.xml colour, else Neutral's grey.
         blip.owner_colour = owner_colour(owner);
@@ -1836,7 +1897,35 @@ void MapMode::State::sync_minimap() {
         blip.selected = battle->selected(entity);
         return blip;
     };
-    minimap_squadrons.consume(live, to_double);
+    const auto physical_blip = [&](const sim::tactical::TacticalInstance& instance) {
+        const auto entity = instance.entity_id;
+        auto blip = make_blip(entity, instance.type_id, instance.owner,
+            sim::tactical::players_hostile(latest->players(), instance.owner, live.local_player()));
+        blip.radar = live.radar_state(entity);
+        blip.radar.display_enemies = display_enemies;
+        blip.in_nebula = instance.in_nebula;
+        const auto pose = live.unit_frame(entity);
+        blip.x = pose ? pose->position[0] : to_double(instance.fixed_transform.rows[0][3]);
+        blip.y = pose ? pose->position[1] : to_double(instance.fixed_transform.rows[1][3]);
+        blip.yaw_degrees = pose ? pose->yaw_degrees : 0.0;
+        if (terrain) {
+            if (instance.script_hidden) blip.radar.limbo = true;
+            // Static map objects may have no live slot. An actual slot with no
+            // model differs from a missing pick box, just as in MM-17.
+            if (const auto ship = live.composed_ship(entity)) {
+                blip.radar.model_present = land_population->live_ship_model_present(*ship);
+                if (blip.radar.locally_visible && hud->minimap_looks(blip.type).draw_to_scale) {
+                    if (const auto box = land_population->live_ship_box(*ship))
+                        blip.world_half_size = ui::minimap_world_half_size(box->model_to_world, box->low, box->high);
+                }
+            }
+        } else {
+            const auto* type = frame_types.unit(instance.type_id);
+            blip.radar.capital_layer = type && type->movement.space_layer == "Capital";
+        }
+        return blip;
+    };
+    if (!terrain) minimap_squadrons.consume(live, to_double);
     const auto& visible = live.visible_units();
     MinimapOrderedKeys member_ids(live.squadron_of());
     MinimapOrderedKeys team_ids(live.squadron_members());
@@ -1845,18 +1934,8 @@ void MapMode::State::sync_minimap() {
         const auto entity = instance.entity_id;
         // MM-15: members contribute to their team's identity instead of submitting another blip.
         if (member_ids.contains(entity) || team_ids.contains(entity)) continue;
-        auto blip = make_blip(entity, instance.type_id, instance.owner,
-            sim::tactical::players_hostile(latest->players(), instance.owner, live.local_player()));
+        auto blip = physical_blip(instance);
         participant_blip_colour(instance, blip.type, blip);
-        blip.radar = live.radar_state(entity);
-        blip.radar.display_enemies = display_enemies;
-        blip.in_nebula = instance.in_nebula;
-        const auto pose = live.unit_frame(entity);
-        blip.x = pose ? pose->position[0] : to_double(instance.fixed_transform.rows[0][3]);
-        blip.y = pose ? pose->position[1] : to_double(instance.fixed_transform.rows[1][3]);
-        blip.yaw_degrees = pose ? pose->yaw_degrees : 0.0;
-        const auto* type = frame_types.unit(instance.type_id);
-        blip.radar.capital_layer = type && type->movement.space_layer == "Capital";
         if (const auto* pad_profile = live.economy().pads.point(instance.type_id)) {
             const auto capture_colour = [&](const sim::tactical::PlayerId owner) {
                 auto fallback = owner_colour(owner);
@@ -1881,6 +1960,10 @@ void MapMode::State::sync_minimap() {
             blip.capture = presentation::ui::MinimapCaptureColour{raw_fog, capture_colour(instance.owner),
                 capture_colour(target), pad ? to_double(pad->state.progress) : 0.0};
         }
+        if (terrain) {
+            view.units.push_back(std::move(blip));
+            continue;
+        }
         const auto* shown = minimap_squadrons.shown(visible, entity);
         const auto box = space_population && shown
             ? space_population->live_ship_box(shown->ship) : std::nullopt;
@@ -1893,7 +1976,30 @@ void MapMode::State::sync_minimap() {
         }
         view.units.push_back(std::move(blip));
     }
-    for (const auto& team : minimap_squadrons.rows) {
+    if (terrain && live.tables()) {
+        // LC-01/02: the command wrapper holds the purchased company type.
+        // Its physical roster includes reinforcements bound after tick zero.
+        for (const auto& [root, members] : live.squadron_members()) {
+            const auto* wrapper = live.snapshot_index().instance(root);
+            if (!wrapper || wrapper->arrival_hidden() || wrapper->script_hidden) continue;
+            const auto company = minimap_land_companies.find(wrapper->type_id);
+            const auto* definition = company == minimap_land_companies.end()
+                ? nullptr : &live.tables()->land_companies[company->second];
+            auto contact = land_minimap_contact(root, definition, members,
+                [&](const sim::EntityId id) -> std::optional<ui::MinimapUnit> {
+                    const auto* member = live.snapshot_index().instance(id);
+                    if (!member) return std::nullopt;
+                    auto blip = physical_blip(*member);
+                    const auto& looks = hud->minimap_looks(blip.type);
+                    blip.team_radar_visible = looks.visible;
+                    blip.radar.display_enemies = display_enemies && looks.visible_to_enemy;
+                    return blip;
+                });
+            if (!contact) continue;
+            contact->selected = contact->selected || battle->selected(root);
+            view.units.push_back(std::move(*contact));
+        }
+    } else for (const auto& team : minimap_squadrons.rows) {
         const auto* container = live.snapshot_index().instance(team.entity);
         if (container == nullptr) continue;
         bool member_radar_visible = false;
@@ -1957,10 +2063,11 @@ void MapMode::State::sync_minimap() {
     for (const auto& [entity, stored] : live.radar_memories()) {
         if (!stored.retained_model) continue;
         const auto name = minimap_type_names.find(stored.type);
-        if (name == minimap_type_names.end()) continue;
         presentation::ui::MinimapMemory memory;
         memory.id = entity;
-        memory.type = name->second;
+        if (name != minimap_type_names.end()) memory.type = name->second;
+        else if (terrain) memory.type = live.unit_type_name(stored.type);
+        if (memory.type.empty()) continue;
         memory.owner_colour = owner_colour(stored.owner);
         memory.hostile = sim::tactical::players_hostile(latest->players(), stored.owner, live.local_player());
         memory.capture_point = stored.capture_point;
@@ -1975,10 +2082,10 @@ void MapMode::State::sync_minimap() {
     }
     // MM-10: the local player's fog cells where the battle has them (#494: the cells the fog in
     // the world draws), else the local team's units with a sensor range reveal.
-    for (const auto& revealer : live.snapshot_index().revealers()) {
+    if (!terrain) for (const auto& revealer : live.snapshot_index().revealers()) {
         view.revealers.push_back({revealer.x, revealer.y, revealer.range});
     }
-    view.ground = battle->ground_corners(minimap_height.value_or(0.0));
+    if (!terrain) view.ground = battle->ground_corners(minimap_height.value_or(0.0));
     // FW-14: `--eawr-live-reveal on` draws no fog plane in the world, so the minimap's fog layer
     // stays consistent with it (MM-10) and draws nothing either, without touching the fog cells
     // or revealers the session actually published (the sim stays presentation-untouched).

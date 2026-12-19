@@ -50,6 +50,7 @@ struct ViewUnit {
     sim::EntityId formation_target{};    // commanded formation target: Lua object queries
     bool moving{};                       // a planned path or turn
     bool formation_moving{};             // formation point travel for Lua order queries
+    bool escort_underway{};              // FH-23b: an escort or guard not yet on station (no idle cell held)
     tactical::OrderKind order{tactical::OrderKind::none};
     sim::EntityId order_target{};
     std::uint64_t order_issued{};        // the tick the current order was issued: names the order a lock holds (WTA-24)

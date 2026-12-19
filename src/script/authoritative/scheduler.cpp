@@ -1,4 +1,5 @@
 #include "scheduler_internal.hpp"
+#include "eawr/core/script_profile.hpp"
 
 #include "eawr/script/program_identity.hpp"
 #include "eawr/core/gc_ai_stats.hpp"
@@ -302,7 +303,31 @@ bool run_service(Instance& instance, const bool host_paced, const ServicePositio
     return false;
 }
 
+// #10939: the wall time of one service turn of an instance, split by what the host API and the sandbox built-ins took inside.
+struct ProfileTurn {
+    bool on;
+    const ::std::string* script;
+    ::std::uint64_t start{};
+    explicit ProfileTurn(Instance& instance) noexcept : on(::eawr::core::script_profile::enabled()), script(instance.profile_script) {
+        if (!on) return;
+        if (script == nullptr) script = instance.profile_script = ::eawr::core::script_profile::intern("(restored instance)");
+        ::eawr::core::script_profile::set_current(script);
+        ::eawr::core::script_profile::begin_service();
+        start = ::eawr::core::script_profile::now_ns();
+    }
+    ~ProfileTurn() {
+        if (!on) return;
+        const auto total = ::eawr::core::script_profile::now_ns() - start;
+        const auto parts = ::eawr::core::script_profile::end_service();
+        ::eawr::core::script_profile::record_service(script, total, parts.api_ns, parts.builtin_ns);
+        ::eawr::core::script_profile::set_current(nullptr);
+    }
+    ProfileTurn(const ProfileTurn&) = delete;
+    ProfileTurn& operator=(const ProfileTurn&) = delete;
+};
+
 void service_instance(Instance& instance, ::std::uint64_t tick, bool host_paced, ::std::uint64_t time_tick) {
+    const ProfileTurn profile_turn(instance);
     const ::eawr::gc_profile::LuaScope lua_scope; // diagnostics only (async AI T1): script-engine time per faction service
     if (!instance.inbox.empty() || !host_paced) instance.sync_graph_dirty = true;
     instance.rolled_back = false;
@@ -325,6 +350,7 @@ void service_instance(Instance& instance, ::std::uint64_t tick, bool host_paced,
 void continue_service(Instance& instance, const bool host_paced) {
     SerialContinuation call = ::std::move(*instance.serial);
     instance.serial.reset();
+    const ProfileTurn profile_turn(instance);
     InstanceScope scope(instance);
     instance.in_serial_round = true;
     instance.current_thread = static_cast<::std::int64_t>(call.slot);
@@ -865,6 +891,17 @@ core::Result<void> ScriptScheduler::create_instance(const ::std::uint64_t id, ::
     auto instance = ::std::make_unique<detail::Instance>();
     instance->id = id;
     instance->shared = impl_->shared.get();
+    const bool profile_load = ::eawr::core::script_profile::enabled();
+    const ::std::uint64_t profile_start = profile_load ? ::eawr::core::script_profile::now_ns() : 0;
+    if (profile_load) {
+        instance->profile_script = ::eawr::core::script_profile::intern(*ModuleManifest::normalise(root_module));
+        ::eawr::core::script_profile::set_current(instance->profile_script);
+        ::eawr::core::script_profile::begin_service();
+    }
+    struct ProfileLoad {
+        bool on; const ::std::string* script; ::std::uint64_t start;
+        ~ProfileLoad() { if (!on) return; ::eawr::core::script_profile::record_load(script, ::eawr::core::script_profile::now_ns() - start); ::eawr::core::script_profile::set_current(nullptr); }
+    } profile_load_scope{profile_load, instance->profile_script, profile_start};
     detail::sf::SandboxLimits limits;
     limits.identities = impl_->shared->config.quotas.identities;
     limits.memory_bytes = impl_->shared->config.quotas.memory_bytes;

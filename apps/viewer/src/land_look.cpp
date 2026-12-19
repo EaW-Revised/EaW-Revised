@@ -3,6 +3,7 @@
 #include "eawr/core/text.hpp"
 #include "eawr/data/tag_trace.hpp"
 #include "eawr/data/xml.hpp"
+#include "land_fog_shader.hpp"
 #include "land_look_shaders.hpp"
 #include "sky_additive.hpp"
 
@@ -154,13 +155,9 @@ std::optional<assets::Vec3f> land_fog_colour(const vfs::Vfs& filesystem) {
 
 std::string with_map_fog(std::string shader, const bool live) {
     const bool has_vertex = shader.find("void vertex() {") != std::string::npos;
-    std::string declarations = live ? R"GODOT(
-uniform sampler2D eawr_fog_texture : filter_linear, repeat_disable;
-uniform vec3 eawr_land_fog_rgb;
-)GODOT" : R"GODOT(
+    constexpr std::string_view diagnostic = R"GODOT(
 uniform sampler2D eawr_fog_texture : filter_nearest, repeat_disable;
-)GODOT";
-    declarations += R"GODOT(
+
 uniform vec2 eawr_fog_origin = vec2(0.0);
 uniform vec2 eawr_fog_extent = vec2(1.0);
 uniform vec2 eawr_fog_size = vec2(1.0);
@@ -170,25 +167,13 @@ vec3 eawr_fog_attenuation() {
     vec2 source = vec2(eawr_fog_world_position.x, -eawr_fog_world_position.z);
     vec2 uv = (source - eawr_fog_origin) / eawr_fog_extent;
     if (!eawr_fog_bound || uv.x < 0.0 || uv.y < 0.0 || uv.x >= 1.0 || uv.y >= 1.0) return vec3(0.0);
-)GODOT";
-    // At cell centres the four bilinear taps give FW-12's [1 2 1] weights
-    // on each axis. Between centres they follow the fragment continuously.
-    // Only the surface reads this result. The uploaded observer bytes stay raw.
-    declarations += live ? R"GODOT(
-    vec2 d = vec2(0.5) / eawr_fog_size;
-    float sight = 0.25 * (texture(eawr_fog_texture, uv - d).r
-                        + texture(eawr_fog_texture, uv + d).r
-                        + texture(eawr_fog_texture, uv + vec2(d.x, -d.y)).r
-                        + texture(eawr_fog_texture, uv + vec2(-d.x, d.y)).r);
-    return mix(eawr_land_fog_rgb, vec3(1.0), sight);
-}
-)GODOT" : R"GODOT(
+
     vec2 texel = min(floor(uv * eawr_fog_size), eawr_fog_size - vec2(1.0));
     return vec3(texture(eawr_fog_texture, (texel + vec2(0.5)) / eawr_fog_size).r);
 }
 )GODOT";
     const std::size_t declaration_point = shader.find(has_vertex ? "void vertex() {" : "void fragment() {");
-    shader.insert(declaration_point, declarations);
+    shader.insert(declaration_point, live ? land_fog_declarations : diagnostic);
     if (has_vertex) {
         const std::size_t vertex = shader.find("void vertex() {") + std::string_view("void vertex() {\n").size();
         shader.insert(vertex, "    eawr_fog_world_position = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;\n");

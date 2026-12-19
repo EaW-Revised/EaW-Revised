@@ -601,6 +601,30 @@ void retained_layer_refresh_work() {
     refresh.observe_dynamic_owners(none);
     assert(refresh.begin_frame(true) == all);
     assert(refresh.begin_frame(true) == world);
+
+    // #10790: two empty middle layers are left out. A live background idle then redraws only the background; the
+    // empty layers are never drawn, count no request and read as current.
+    const std::array<bool, 4> hollow{false, false, true, true};
+    const std::array<bool, 4> background_only{true, true, false, false};
+    const auto held_two = refresh.requests(2);
+    const auto held_three = refresh.requests(3);
+    for (int frame = 0; frame < 120; ++frame) {
+        refresh.invalidate(1);
+        assert(refresh.begin_frame(true, hollow) == background_only);
+    }
+    assert(refresh.requests(2) == held_two && refresh.requests(3) == held_three);
+    assert(refresh.valid(2) && refresh.valid(3));
+    // Content entering the second layer ends its bypass: it is drawn in that very frame, the third stays out.
+    assert((refresh.begin_frame(true, {false, false, false, true}) == std::array<bool, 4>{true, false, true, false}));
+    assert(refresh.requests(2) == held_two + 1 && refresh.requests(3) == held_three);
+    // Content entering the third layer: drawn at once, and the second is not touched.
+    refresh.invalidate(1);
+    assert((refresh.begin_frame(true, {false, false, true, false}) == std::array<bool, 4>{true, true, false, true}));
+    assert(refresh.requests(3) == held_three + 1);
+    // A hidden galaxy keeps its pending work under a bypass as well.
+    refresh.invalidate(1);
+    assert(refresh.begin_frame(false, hollow) == none);
+    assert(refresh.begin_frame(true, hollow) == (std::array<bool, 4>{true, true, false, false}));
 }
 
 // WGP-02b: the object distance fade. Half-extent length E, distance d from the eye to the object origin minus the camera's near depth:

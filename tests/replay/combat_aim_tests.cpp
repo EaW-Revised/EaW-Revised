@@ -603,6 +603,36 @@ void test_hardpoint_turret() {
     expect(fired, "weapon with inert authored turret fires as an ordinary weapon");
     auto mechanical = table();
     mechanical.profiles.front().weapons = {gun};
+    {
+        tactical::DurabilityTable hull;
+        auto& host = hull.profiles.emplace_back();
+        host.type_id = shooter_type;
+        host.max_hull = units(1000);
+        expect(!tactical::TacticalSession::create(fixture, sensors(), hull, {}, std::nullopt, mechanical),
+            "HPT-C06: a durable space turret cannot bypass a missing hardpoint");
+        auto& part = host.hardpoints.emplace_back();
+        part.role = tactical::HardpointRole::weapon;
+        part.destroyable = true;
+        part.max_health = units(100);
+        auto wrong_slot = mechanical;
+        wrong_slot.profiles.front().weapons.front().hardpoint = 1;
+        expect(!tactical::TacticalSession::create(fixture, sensors(), hull, {}, std::nullopt, wrong_slot),
+            "HPT-C06: an out-of-range space turret slot is refused even with another live part");
+        auto bound = tactical::TacticalSession::create(fixture, sensors(), hull, {}, std::nullopt, mechanical);
+        expect(static_cast<bool>(bound), "HPT-C06: space turret binds to its weapon part");
+        if (bound) {
+            const auto published = [&](const bool available) {
+                const auto& views = bound.value().snapshot()->instances().front().hardpoint_turrets;
+                return views.size() == 1 && views.front().available == available;
+            };
+            expect(published(true) && bound.value().submit({{0, 1, 0}, {1}, tactical::DamagePayload{units(100), 0}})
+                && bound.value().step(executor) && published(false),
+                "HPT-C06: destroying the weapon part disables the published space turret");
+            const auto unbound = session(fixture, mechanical).save_checkpoint_state();
+            expect(unbound && !bound.value().load_checkpoint_state(unbound.value()),
+                "HPT-C06: a restore cannot drop the turret's bound durability state");
+        }
+    }
     auto sheared = mechanical;
     auto& frame = *sheared.profiles.front().weapons.front().manual_turret;
     for (auto* axes : {&frame.coordinate_axes, &frame.axes}) {
@@ -619,6 +649,12 @@ void test_hardpoint_turret() {
         "HPT-09: invented sheared frame recovers the same axes and authored angles");
     auto corrected_session = session(fixture, sheared);
     auto mechanical_session = session(fixture, mechanical);
+    {
+        const auto saved = mechanical_session.save_checkpoint_state();
+        auto fixed = session(fixture, ordinary);
+        expect(saved && !fixed.load_checkpoint_state(saved.value()),
+            "HPT-C07: a fixed gun refuses turret state even when the weapon count matches");
+    }
     // Give both side-facing turrets the same directed target so they turn and fire.
     for (auto* live : {&corrected_session, &mechanical_session})
         expect(static_cast<bool>(live->submit({{0, 1, 0}, {1}, tactical::AttackPayload{2}})),

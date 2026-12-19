@@ -16,7 +16,8 @@ tables and is not stored. A new table reader of another model field must extend 
 
 FD-10 also reads the first case-insensitive named `COLLISIONBOX` mesh's bounds and bone placement, even when it is
 noncollidable. Format 2 keeps that metadata without its render geometry, plus bone visibility and each retained mesh's
-collision eligibility. Format-1 caches are refused and rebuilt from source on the first load; this causes a one-time cold
+collision eligibility. Format 4 keeps the bounds and bone of every other mesh as well (a hardpoint's attached model adds the box of
+all its meshes to its owner's model box, DG-41), still without render geometry. Format-1 caches are refused and rebuilt from source on the first load; this causes a one-time cold
 rebuild on first start. No old-format record reader is retained. Cold, warm and damaged-cache loads must produce identical
 tables, including the authored box and reference-pose collision visibility.
 

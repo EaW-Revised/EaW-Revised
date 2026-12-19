@@ -141,7 +141,8 @@ struct AsteroidImpact {
 // Applies one hit at `frame` (DG-01 to DG-11, DG-20). Needs the table's damage rules; a
 // projectile hit's amount is in [0, max_hit_damage] like a validated projectile's damage.
 [[nodiscard]] core::Result<HitOutcome> apply_hit(const DurabilityProfile& profile, const DamageRules& rules,
-    DurabilityState& state, const Hit& hit, std::uint64_t frame);
+    DurabilityState& state, const Hit& hit, std::uint64_t frame,
+    math::Fixed land_cover = math::Fixed::from_raw(math::Fixed::scale));
 class CombatRandom;
 // WHZ-14: ordinary random-start circular selection over the complete hardpoint list.
 [[nodiscard]] std::uint32_t random_destroyable_hardpoint(

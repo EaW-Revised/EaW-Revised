@@ -190,6 +190,8 @@ struct State {
     SpeechQueue speech;
     // Ability locks the plots set, sorted by (player, type, ability), saved with the state.
     std::vector<AbilityTypeLock> ability_locks;
+    // DISABLE_RETREAT from a galactic plot (WST-43): players whose tactical retreat is off, ascending; saved with the state.
+    std::vector<Player> retreat_blocked;
 };
 
 // One Lua request on a plot, as plain ordered data (ids are names, never pointers). `subplot` is the file name as

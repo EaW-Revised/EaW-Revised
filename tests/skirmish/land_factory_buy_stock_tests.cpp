@@ -170,9 +170,10 @@ States ai_purchase(const skirmish::LandStart& land, const sim::EntityId factory,
 
 // LR4-02..06: stock research reaches the same command, queue, checkpoint and
 // prerequisite consumers as a company, but completes as a held object.
-void stock_research(const Prepared& prepared) {
+void stock_research(const Prepared& prepared, const auto& drop_points) {
     auto fixture = prepared.fixture;
-    fixture.match->credits = whole(10000);
+    fixture.match->credits = whole(15000); // Fund the extra tier-three hero purchase after research.
+    fixture.match->allow_heroes = true;
     fixture.match->free_starting_units = true;
     fixture.match->start_tech = 1;
     fixture.match->max_tech = 3;
@@ -195,6 +196,7 @@ void stock_research(const Prepared& prepared) {
     const auto three = skirmish::type_id("EC_Level_Three_Tech_Upgrade");
     const auto armor = skirmish::type_id("RL_Combat_Armor_L1_Upgrade");
     const auto redirect = skirmish::type_id("EL_Light_Reflective_Armor_L1_Upgrade");
+    const auto redirect_two = skirmish::type_id("EL_Light_Reflective_Armor_L2_Upgrade");
     const auto reactors = skirmish::type_id("EL_Enhanced_Reactors_L1_Upgrade");
     const auto reactors_two = skirmish::type_id("EL_Enhanced_Reactors_L2_Upgrade");
     const auto mobility = skirmish::type_id("EL_Increased_Mobility_Upgrade");
@@ -210,6 +212,50 @@ void stock_research(const Prepared& prepared) {
     };
     const auto walker = skirmish::type_id("AT_ST_Walker");
     const auto tank = skirmish::type_id("T2B_Tank");
+    std::uint64_t categories = 0;
+    for (const auto* name : {"Infantry", "LandHero", "Vehicle", "Air", "Structure"}) {
+        const auto& values = prepared.inputs.pad_tables.categories;
+        const auto row = std::find_if(values.begin(), values.end(), [&](const auto& value) {
+            return core::iequals(value.name, name);
+        });
+        expect(row != values.end() && row->value, std::string("loaded attacker category ") + name);
+        if (row != values.end()) categories |= row->value;
+    }
+    const auto member_of = [&](const char* company, TypeId type) {
+        return std::any_of(land.content.land.companies.begin(), land.content.land.companies.end(), [&](const auto& binding) {
+            return binding.type == skirmish::type_id(company) && std::any_of(binding.members.begin(), binding.members.end(),
+                [&](const auto& member) { return member.type == type; });
+        });
+    };
+    const auto heavy_body = skirmish::type_id("M1_Repulsor_Tank");
+    expect(member_of("Imperial_Heavy_Scout_Squad", walker) && member_of("Imperial_Armor_Group", heavy_body)
+        && member_of("Rebel_Light_Tank_Brigade", tank), "both vehicle classes and the attacker have actual company bindings");
+    const auto heavy_one = skirmish::type_id("EL_Heavy_Reflective_Armor_L1_Upgrade");
+    const auto heavy_two = skirmish::type_id("EL_Heavy_Reflective_Armor_L2_Upgrade");
+    const auto block = [&](TypeId card, TypeId body, TypeId previous, std::set<TypeId> requirements, int price, unsigned seconds) {
+        const auto* station = rules.menu(skirmish::type_id(body == walker
+            ? "E_Ground_Light_Vehicle_Factory" : "E_Ground_Heavy_Vehicle_Factory"), skirmish::faction_id("Empire"));
+        const auto* item = station ? station->find(card) : nullptr;
+        const auto* upgrade = rules.upgrade(card);
+        const auto* handlers = land.content.abilities.find(body);
+        if (!item || !item->available || !item->disabled_reason.empty() || item->queue != BuildQueue::upgrades
+            || item->price != whole(price) || item->build_frames != seconds * 30 || item->requirements.current_allies != 1U
+            || std::set<TypeId>(item->requirements.prerequisites.begin(), item->requirements.prerequisites.end()) != requirements
+            || !upgrade || upgrade->removes_previous != previous || upgrade->ability_enables.size() != 1
+            || !handlers || handlers->special.size() != 2) return false;
+        const auto& rule = upgrade->ability_enables.front();
+        const auto& handler = handlers->special[previous ? 1 : 0];
+        return rule.all_allies && std::binary_search(rule.applicable.begin(), rule.applicable.end(), body)
+            && core::iequals(rule.ability_name, handler.name) && handler.filter.applicable_categories == categories
+            && handler.initially_enabled == false && handler.kind == SpecialAbilityKind::redirect_blaster;
+    };
+    expect(block(redirect, walker, 0, {}, 575, 14) && block(redirect_two, walker, redirect, {two, redirect}, 850, 22)
+        && block(heavy_one, heavy_body, 0, {two}, 550, 20)
+        && block(heavy_two, heavy_body, heavy_one, {three, heavy_one}, 825, 28),
+        "stock vehicle blocks retain exact member, handler, queue, price, tech, tier and replacement bindings");
+    expect(std::count_if(rules.upgrades.begin(), rules.upgrades.end(), [](const auto& row) {
+        return !row.ability_enables.empty();
+    }) == 4, "no structure or other named switch is admitted as a vehicle block");
     expect(targets(reactors, walker, 5, 15) && targets(reactors_two, walker, 5, 30)
         && rules.upgrade(reactors_two)->removes_previous == reactors,
         "both reactor tiers bind the deployable walker and the second replaces the first");
@@ -245,6 +291,27 @@ void stock_research(const Prepared& prepared) {
         && offer->price == whole(550) && offer->build_frames == 15 * 30 && offer->requirements.current_allies == 1U
         && offer->requirements.prerequisites.empty(), "Light Armor L1 is a 550-credit Tech 1 purchase");
     const auto* tech = rules.menu(skirmish::type_id("Imperial_Command_Center"), skirmish::faction_id("Empire"));
+    const auto veers = skirmish::type_id("General_Veers_Team");
+    const auto body = skirmish::type_id("Veers_AT_AT_Walker");
+    const auto* hero = tech ? tech->find(veers) : nullptr;
+    expect(hero && hero->available && hero->kind == BuildKind::unit && hero->queue == BuildQueue::units
+        && hero->price == whole(4000) && hero->build_frames == 900 && hero->requirements.current_player == 1U
+        && hero->requirements.prerequisites == std::vector<TypeId>{three},
+        "LC-43: Imperial_Command_Center offers General_Veers_Team on its own tier-three terms");
+    const auto* weapon = land.content.combat.find(body);
+    const auto* abilities = land.content.abilities.find(body);
+    const auto* vehicle = prepared.inputs.pad_tables.find("Veers_AT_AT_Walker");
+    expect(vehicle && !vehicle->model_path.empty() && vehicle->hull == whole(2000)
+        && vehicle->weapon && vehicle->weapon->projectile == "Proj_Ground_Laser_Cannon_Red"
+        && std::any_of(vehicle->abilities.begin(), vehicle->abilities.end(), [](const auto& ability) {
+            return ability.type == "MAXIMUM_FIREPOWER" && ability.expiration_seconds == whole(1)
+                && ability.recharge_seconds == whole(70);
+        }), "the loader reads the walker's own model, weapon and firepower timings");
+    expect(land.content.durability.find(body) && weapon && !weapon->weapons.empty()
+        && abilities && ability_slot(*abilities, AbilityKind::deploy_troopers)
+        && std::any_of(land.content.sensors.begin(), land.content.sensors.end(),
+            [&](const auto& sensor) { return sensor.type_id == body && sensor.reveals && sensor.reveal_range == whole(500); }),
+        "the offered Veers walker brings its own hull, weapon, ability row and reveal sensor");
     const auto* first = tech ? tech->find(two) : nullptr;
     const auto* next = tech ? tech->find(three) : nullptr;
     expect(first && first->kind == BuildKind::upgrade && first->queue == BuildQueue::units && first->available
@@ -265,6 +332,7 @@ void stock_research(const Prepared& prepared) {
     const sim::InlineExecutor serial;
     auto world = take(TacticalSession::create(setup, land.content));
     auto idle = take(TacticalSession::create(setup, land.content));
+    expect(!world.build_allowed(1, center, veers), "Veers cannot be bought before research");
     const auto ledger = [&](PlayerId player) -> const PlayerEconomy& {
         const auto* row = ledger_of(world, player);
         if (!row) throw std::runtime_error("missing research ledger");
@@ -275,7 +343,7 @@ void stock_research(const Prepared& prepared) {
         for (const auto& entry : entries) if (entry.type == type && entry.station == station) return entry.object;
         return 0;
     };
-    const auto restore = [&] {
+    const auto restored = [&] {
         const auto ids = checkpoint::tactical_identities(setup.content_identity);
         const auto saved = take(checkpoint::save_tactical_checkpoint(world, world.pending_commands(),
             checkpoint::default_seats(setup), ids));
@@ -283,13 +351,15 @@ void stock_research(const Prepared& prepared) {
             [&](const TacticalReplay& replay) { return TacticalSession::from_replay(replay, land.content); }, serial));
         expect(loaded.work.resimulated_ticks == 0 && loaded.session.canonical_state_bytes() == world.canonical_state_bytes(),
             "research restores at the save marker without resimulation");
-        world = std::move(loaded.session);
+        return std::move(loaded.session);
     };
+    const auto restore = [&] { world = restored(); };
     expect(world.build_allowed(1, center, two) && !world.build_allowed(1, center, three)
         && !world.build_allowed(2, center, two) && !world.build_allowed(1, factory, two)
-        && !world.build_allowed(1, factory, redirect) && world.build_allowed(2, barracks, armor),
+        && world.build_allowed(1, factory, redirect) && !world.build_allowed(1, factory, redirect_two)
+        && !world.build_allowed(2, factory, redirect) && world.build_allowed(2, barracks, armor),
         "the owner's actual producer, prerequisites and effect support govern admission");
-    must(world.submit({{0, 1, 1}, {factory}, BuyPayload{redirect}}));
+    must(world.submit({{0, 1, 1}, {factory}, BuyPayload{redirect_two}}));
     must(world.submit({{0, 1, 2}, {center}, BuyPayload{three}}));
     must(world.submit({{0, 1, 3}, {center}, BuyPayload{two}}));
     must(world.submit({{0, 2, 1}, {barracks}, BuyPayload{armor}}));
@@ -391,11 +461,86 @@ void stock_research(const Prepared& prepared) {
     expect(held(1, factory, reactors_two) && !held(1, factory, reactors) && held(1, imperial_barracks, mobility)
         && ledger(1).completed.size() == 3, "the restored L2 reactor replaces L1 and keeps unrelated research");
     advance(buy_frame + next->build_frames + 1);
+    // Exercise both armour purchases on a separate timeline. Keep the
+    // restored tech-three queue, credits and order IDs for further purchases.
+    auto tech_three = restored();
+    const auto plate_frame = world.completed_tick();
+    expect(!world.build_allowed(1, factory, redirect_two), "tech alone does not grant the earlier vehicle block");
+    must(world.submit({{plate_frame, 1, 10}, {factory}, BuyPayload{redirect}}));
+    take(world.step(serial));
+    expect(ledger(1).queues[1].size() == 1 && ledger(1).queues[1].front().paid == whole(575)
+        && !world.build_allowed(1, factory, redirect) && !world.build_allowed(1, factory, redirect_two),
+        "the first vehicle block debits once and a queued level is no prerequisite");
+    advance(plate_frame + 14 * 30 + 1);
     restore();
+    expect(held(1, factory, redirect) && world.build_allowed(1, factory, redirect_two),
+        "restored L1 at the factory and held tech permit L2");
+    const auto second_frame = world.completed_tick();
+    must(world.submit({{second_frame, 1, 11}, {factory}, BuyPayload{redirect_two}}));
+    advance(second_frame + 22 * 30 + 1);
+    restore();
+    expect(!held(1, factory, redirect) && held(1, factory, redirect_two) && held(1, factory, reactors_two)
+        && !world.build_allowed(1, factory, redirect),
+        "WPR-22 replaces the earlier block without disturbing the reactor");
+    const auto rebuy = world.completed_tick();
+    must(world.submit({{rebuy, 1, 12}, {factory}, BuyPayload{redirect}}));
+    const auto refused = take(world.step(serial));
+    expect(ledger(1).queues[1].empty() && held(1, factory, redirect_two) && !held(1, factory, redirect)
+        && std::any_of(refused.snapshot->events().begin(), refused.snapshot->events().end(),
+            [](const auto& event) { return event.kind == EventKind::order_rejected; }),
+        "a direct rebuy cannot stack the retired L1 under L2");
+
+    world = std::move(tech_three);
     expect(ledger(1).tech_level == 3 && ledger(2).tech_level == 1 && ledger(1).pool.empty()
         && ledger(1).completed.size() == 4 && held(1, center, two) && held(1, center, three)
         && held(1, center, two) != held(1, center, three) && !world.build_allowed(1, center, three),
         "tech three retains the two separately identified objects without affecting the opponent");
+
+    expect(world.build_allowed(1, center, veers) && !world.build_allowed(1, factory, veers),
+        "the held third tier opens Veers at the command center");
+    const auto ordered = world.completed_tick();
+    must(world.submit({{ordered, 1, 10}, {center}, BuyPayload{veers}}));
+    advance(ordered + 900);
+    const auto& queue = ledger(1).queues[0];
+    expect(queue.size() == 1 && queue.front().station == center && queue.front().type == veers
+        && queue.front().paid == whole(4000) && ledger(1).pool.empty() && !world.build_allowed(1, center, veers),
+        "the hero occupies its limit on the last unfinished frame");
+    take(world.step(serial));
+    restore();
+    expect(ledger(1).pool == std::vector<TypeId>{veers} && !world.build_allowed(1, center, veers),
+        "the restored pool holds the purchased hero company exactly once");
+    const auto good = drop_points([&](const sim::math::Vec3& candidate) {
+        return take(world.reinforcement_point(1, veers, candidate));
+    }).first;
+    expect(good.has_value(), "the walker has an admitted landing footprint");
+    if (!good) return;
+    must(world.submit({{world.completed_tick(), 1, 11}, {}, ReinforcePayload{veers, *good}}));
+    take(world.step(serial));
+    expect(world.land_landings().size() == 1 && world.land_landings().front().company == veers
+        && ledger(1).pool.empty() && !world.build_allowed(1, center, veers), "Veers is in flight as a limited company");
+    for (int tick = 0; tick < 900 && !world.land_landings().empty(); ++tick) take(world.step(serial));
+    restore();
+    std::size_t walkers = 0;
+    for (const auto& member : world.land_movement()->members()) {
+        const auto unit = world.unit_state(member.object);
+        if (!unit || unit->type_id != body) continue;
+        const auto root = world.unit_state(world.land_movement()->squads()[member.squad].object);
+        expect(unit->owner == 1 && root && root->type_id == veers && member.source.type == "General_Veers"
+            && member.source.named_hero && member.source.unique_ground_unit == "Veers_AT_AT_Walker"
+            && unit->contained.size() == 1 && unit->contained.front().type_id == skirmish::type_id("General_Veers")
+            && unit->contained.front().parent == member.object && unit->contained.front().named_hero
+            && !unit->contained.front().combat_preserved && unit->contained.front().limbo
+            && member.source.movement_class == "LargeWalker" && member.source.locomotor == "WALK_LOCOMOTOR"
+            && member.profile.collision_class == units::LandCollisionGroup::giant_vehicle,
+            "General Veers retains his identity on the deployed walker under his purchased command root");
+        ++walkers;
+    }
+    expect(walkers == 1 && world.land_landings().empty() && ledger(1).pool.empty()
+        && !world.build_allowed(1, center, veers), "one deployed walker retains the company's hero limit");
+    fixture.match->allow_heroes = false;
+    const auto disabled = take(skirmish::build_land_start(fixture, prepared.inputs, gates));
+    const auto* menu = disabled.content.economy.menu(skirmish::type_id("Imperial_Command_Center"), skirmish::faction_id("Empire"));
+    expect(menu && !menu->find(veers), "heroes-off still removes the command center's Veers option");
 }
 
 int installed() {
@@ -496,16 +641,17 @@ int installed() {
                     && option.price == whole(first ? 400 : 825) && option.build_frames == (first ? 15U : 20U) * 30,
                     "both reactor tiers are supported with their authored price and duration");
             } else {
-                expect((option.type == skirmish::type_id("EL_Light_Reflective_Armor_L1_Upgrade")
-                        || option.type == skirmish::type_id("EL_Light_Reflective_Armor_L2_Upgrade"))
-                    && !option.available && !option.disabled_reason.empty(), "both redirect upgrades stay unavailable with reasons");
+                const bool lower = option.type == skirmish::type_id("EL_Light_Reflective_Armor_L1_Upgrade");
+                expect((lower || option.type == skirmish::type_id("EL_Light_Reflective_Armor_L2_Upgrade"))
+                    && option.available && option.disabled_reason.empty() && option.queue == BuildQueue::upgrades
+                    && option.price == whole(lower ? 575 : 850) && option.build_frames == (lower ? 14U : 22U) * 30,
+                    "both light vehicle blocks bind to the scout company with their authored costs");
             }
         }
     }
     std::cout << "factory menu: " << menu->options.size() << " entries, " << sold << " companies on sale, " << upgrades << " upgrades listed\n";
     expect(sold >= 1, "the factory sells at least one company");
     expect(upgrades == 4, "both levels each of redirect and speed are listed at the light factory");
-    stock_research(*prepared);
 
     const auto* option = menu->find(at_st);
     expect(option != nullptr && option->kind == BuildKind::unit && option->available && option->queue == BuildQueue::units
@@ -579,6 +725,7 @@ int installed() {
         }
         return found;
     };
+    stock_research(*prepared, drop_points);
 
     // #7118: the bought company is called down (Reinforce from the pool) and then counts against the population. LC-107 ASSUMPTION,
     // unobserved in retail (#7048): the factory-bought company counts like any called-down company once it lands; the free start

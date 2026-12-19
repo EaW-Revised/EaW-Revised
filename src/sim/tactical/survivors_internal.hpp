@@ -1,11 +1,18 @@
 #pragma once
 
+#include "eawr/core/result.hpp"
+#include "eawr/sim/math/geometry.hpp"
 #include "eawr/sim/tactical/combat.hpp"
+#include "eawr/sim/tactical/free_space.hpp"
 
 #include <algorithm>
 #include <cstdint>
 
 namespace eawr::sim::tactical::detail {
+
+// PL-05, SSU-13: the world box a live body blocks in a survivor flyout search: its placement box turned by the
+// model's quarter turn (model_turn_degrees) and then by the body's transform, as blocker_bounds does for a newborn.
+[[nodiscard]] core::Result<PlacementBox> survivor_blocker_bounds(const PlacementBox& box, const math::Mat3x4& transform);
 
 // The existing world's transactional stream, consumed only by ordered death hooks.
 inline std::uint64_t survivor_word(std::uint64_t& state) noexcept {

@@ -2,9 +2,11 @@
 #include "render_profile_viewport.hpp"
 #include "shader_activation_owner.hpp"
 #include "space_removed_records.hpp"
+#include "land_point_models.hpp"
 
 #include "compose_texture_cache.hpp"
 #include "eawr/core/load_profile.hpp"
+#include "eawr/presentation/live/live_units.hpp"
 #include "family_textures.hpp"
 #include "galactic/galactic_texture_chain.hpp"
 #include "legacy/registry.hpp"
@@ -12,6 +14,39 @@
 namespace eawr::presentation::godot_backend {
 
 namespace {
+
+// Static placements are composed before the land population. Resolve only the new point slots here
+// with the same live placement, shader admission and mesh detail as SpacePopulation::classify_arrival.
+// A missing, marker-only or unsupported replacement must leave its map record intact.
+bool drawable_point_slot(scene::BuildInput input, const BattleScene::PlacedUnit& ship,
+                         std::size_t slot, float mesh_detail) {
+    const auto* definition = input.catalog->find(ship.object_id, data::Category::game_object);
+    const auto effective = input.catalog->resolve(ship.object_id, data::Category::game_object);
+    if (!definition || !effective) return false;
+    assets::Map map;
+    map.source = input.map->source;
+    map.kind = assets::MapKind::land;
+    auto& source = map.placements.emplace_back();
+    source.key = {map.source, static_cast<std::uint32_t>(slot)};
+    source.type_crc = 0U;
+    source.type_resolution = assets::TypeResolution::unique;
+    source.type_candidates.push_back({.logical_name = definition->id, .source = definition->root.source,
+        .model_name = {}, .land_model_name = {}, .space_model_name = {}});
+    source.position = ship.position;
+    source.orientation_degrees = assets::SourceVec3{0.0F, 0.0F, ship.yaw_degrees};
+    source.orientation_status = assets::OrientationStatus::yaw_only;
+    input.map = &map;
+    input.live_objects = true;
+    const auto placements = scene::build_placements(input);
+    const scene::ObjectResolver resolve = [&](std::string_view id, data::Category category)
+        -> std::optional<data::EffectiveObject> {
+        auto object = input.catalog->resolve(id, category);
+        if (!object) return std::nullopt;
+        return std::move(object).value();
+    };
+    return placements.size() == 1
+        && drawable_land_point(placements.front(), scene::live_unit_tags(effective.value(), resolve), mesh_detail);
+}
 
 // The scene builder emits transforms in the TED source basis. The renderer
 // consumes snapshot matrices in its render basis, where the documented
@@ -150,6 +185,7 @@ void bind_team_colour(MaterialDescription& material, const std::array<std::uint8
 
 struct MapMode::State::PlacementComposition final {
     using Colour = std::optional<std::array<std::uint8_t, 3>>;
+    std::map<sim::AssetId, assets::Vec3f> scenery_tints;
     std::map<sim::AssetId, std::vector<std::uint8_t>>* capture_variants{};
     std::set<sim::AssetId>* capture_checked{};
     std::map<sim::AssetId, const scene::Placement*>* first_use{};
@@ -337,7 +373,9 @@ void MapMode::State::upload_placement_surfaces(scene::VfsAssetCache& cache, Plac
                 SurfaceUpload upload;
                 upload.renderer_asset = next_asset++;
                 if ((fog || land_fog) && !surface.effect_missing) {
-                    const auto declared = renderer->declare_fog_consumer(upload.renderer_asset);
+                    const auto tint = work.scenery_tints.find(asset.asset_id);
+                    const auto declared = renderer->declare_fog_consumer(upload.renderer_asset,
+                        tint == work.scenery_tints.end() ? std::nullopt : std::optional{tint->second});
                     if (!declared) fog_unsupported.push_back(asset.logical_path + " surface "
                         + std::to_string(index) + " asset " + std::to_string(upload.renderer_asset)
                         + ": " + core::format_diagnostic(declared.error()));
@@ -536,7 +574,7 @@ void MapMode::State::compose_placement_instances(scene::VfsAssetCache& cache, Pl
 
 bool MapMode::State::compose_placements(const assets::Map& map,
     std::vector<sim::RenderInstance>& instances, sim::AssetId& next_asset,
-    sim::EntityId& next_entity) {
+    sim::EntityId& next_entity, const std::optional<assets::Vec3f> land_fog_rgb) {
     if (!catalog) {
         failure = "populate requires the XML catalog, which did not load";
         return false;
@@ -552,11 +590,48 @@ bool MapMode::State::compose_placements(const assets::Map& map,
     // #6144: the live land start (prepared before this composition) names the records it removed; they are not composed.
     removed_land_placements = strip_removed_placements(*scene, live_session ? live_session->start_data() : nullptr);
     // #6992: the markers the land start replaced with owned pads and pre-built structures are drawn by the session.
-    if (live_options.land) session_owned_land_placements = live_session ? strip_session_owned_placements(*scene, live_session->land_session_records()) : 0;
+    if (live_options.land && live_session) {
+        auto records = live_session->land_session_records();
+        for (const auto& [slot, record] : live_session->land_point_records())
+            if (drawable_point_slot(input, live_session->placed_ships().at(slot), slot, mesh_detail))
+                records.push_back(record);
+        session_owned_land_placements = strip_session_owned_placements(*scene, records);
+    }
     build_attached_plan(cache);
     std::map<sim::AssetId, std::vector<std::uint8_t>> capture_variants;
     std::set<sim::AssetId> capture_checked;
     PlacementComposition work;
+    if (land_fog_rgb && live_session && live_session->start_data() && live_session->tables()) {
+        // WLEN-40/41, LC-89. Classify the surviving map art by effective
+        // behaviour once per type. Neither a model name nor an XML element
+        // identifies scenery, and a rock can also be a movement obstacle.
+        std::set<std::uint32_t> scenery;
+        std::map<std::string, bool> eligible;
+        for (const auto& unit : live_session->start_data()->units) {
+            if (!unit.map_record || unit.role != eawr::battle::UnitRole::map_object || unit.victory_relevant
+                || (unit.hull && unit.hull->raw() > 0)) continue;
+            const auto [it, inserted] = eligible.try_emplace(unit.type, false);
+            // A pad or scripted unit can still own map art. Leave every
+            // session unit type on its existing path, even without health.
+            if (inserted && !live_session->tables()->find(unit.type)) {
+                if (auto object = catalog->resolve(unit.type, data::Category::game_object)) {
+                    it->second = !live::map_prop_fog_bound(object.value().single_text("Behavior"),
+                                                           object.value().single_text("LandBehavior"));
+                }
+            }
+            if (it->second) scenery.insert(unit.record);
+        }
+        // One mesh material can serve several placements. A single strict
+        // user keeps the exact mask for every use, in either record order.
+        std::set<sim::AssetId> strict;
+        for (const auto& placement : scene->placements) {
+            if (!placement.drawable()) continue;
+            if (placement.capture_point || !scenery.contains(placement.record_ordinal))
+                strict.insert(placement.asset_id);
+            else work.scenery_tints.emplace(placement.asset_id, *land_fog_rgb);
+        }
+        for (const auto asset : strict) work.scenery_tints.erase(asset);
+    }
     work.capture_variants = &capture_variants;
     work.capture_checked = &capture_checked;
     collect_capture_variants(cache, work);

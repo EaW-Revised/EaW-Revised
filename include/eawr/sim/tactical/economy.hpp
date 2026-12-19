@@ -55,6 +55,7 @@ struct UpgradeBonus {
     std::uint32_t stacking_category{};
     std::vector<TypeId> applicable;
     CombatBonuses percentages{};
+    math::Fixed ability_recharge{}; // WAB-11, sampled only at land recharge starts
     friend bool operator==(const UpgradeBonus&, const UpgradeBonus&) = default;
 };
 // WHE-13..19/53: immutable, prequalified type lists; the source owns its recipient ledger.
@@ -349,6 +350,7 @@ struct EconomyRules {
         return found != heroes.end() && found->purchase == purchase ? &*found : nullptr;
     }
     [[nodiscard]] const UpgradeProfile* upgrade(TypeId type) const noexcept;
+    [[nodiscard]] const CommandBonusProfile* capture_upgrade(TypeId type) const noexcept;
     friend bool operator==(const EconomyRules&, const EconomyRules&) = default;
 };
 

@@ -48,7 +48,7 @@ struct HudIconTextRenderer final {
     void update(godot::Control& parent, const presentation::ui::HudIconText& look,
                 const godot::String& value, const presentation::ui::ShellPlacement& placement,
                 const presentation::ui::ReferenceSpace& space, const float alpha = 1.0F,
-                const bool centred = false) {
+                const bool centred = false, const godot::Rect2* right_neighbour = nullptr) {
         namespace model = presentation::ui;
         const auto screen = [&](const data::ui::ReferenceRect& rect) {
             const auto p = model::shell_to_screen(rect, placement);
@@ -68,6 +68,10 @@ struct HudIconTextRenderer final {
             : right - text_budget_width * (centred && !look.right_justified ? 0.5F : 1.0F);
         text_rect = screen({left, y - text_budget_height / 2.0F,
                             text_budget_width, text_budget_height});
+        if (right_neighbour && right_neighbour->position.x > text_rect.position.x
+            && text_rect.intersects(*right_neighbour)) {
+            text_rect.size.x = right_neighbour->position.x - text_rect.position.x;
+        }
         draw_cell(parent, look, value, text_rect, pixels,
             look.right_justified ? godot::HORIZONTAL_ALIGNMENT_RIGHT : godot::HORIZONTAL_ALIGNMENT_LEFT,
             static_cast<float>(placement.scale), 2.0F, alpha);

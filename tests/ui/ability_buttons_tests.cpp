@@ -279,6 +279,163 @@ void test_hotkeys() {
     expect(hotkey(damaged, "Shift+O") == defend, "a damaged override keeps the default");
 }
 
+void test_land_hunt() {
+    namespace tactical = sim::tactical;
+    using Kind = tactical::AbilityKind;
+    using Status = ui::AbilityStatus;
+    expect(hotkey({}, "Shift+H") == hunt && !ui::ability_targeted(hunt), "AB-10: Hunt is an untargeted button");
+    ui::PlayerSettings rebound;
+    rebound.keys["HUNT_ENEMIES"] = "F7";
+    expect(hotkey(rebound, "F7") == hunt && !hotkey(rebound, "Shift+H"), "Hunt uses the rebound chord");
+    expect(ui::land_toggle_kind(hunt) == Kind::hunt && ui::land_toggle_kind(turbo) == Kind::none,
+        "the live whitelist admits Hunt only with its own reader");
+
+    std::map<sim::EntityId, sim::EntityId> roots{{11, 10}, {12, 10}, {13, 10}, {21, 20}};
+    const std::map<sim::EntityId, std::vector<sim::EntityId>> members{{10, {12, 13, 11}}, {20, {21}}};
+    const ui::LandAbilityCards cards{roots, members};
+    std::map<sim::EntityId, tactical::TacticalInstance> live;
+    tactical::AbilityTable abilities;
+    tactical::AbilityStatus ready;
+    ready.kind = Kind::hunt;
+    ready.ready = true;
+    auto active = ready;
+    active.active = true;
+    active.ready = false;
+    auto other = ready;
+    other.kind = Kind::spread_out;
+    for (const sim::EntityId id : {10U, 11U, 12U, 20U, 21U}) {
+        auto& body = live[id];
+        body.entity_id = id;
+        body.type_id = id;
+        body.owner = 1;
+        auto& profile = abilities.profiles.emplace_back();
+        profile.type_id = body.type_id;
+        profile.abilities.emplace_back().kind = other.kind;
+        profile.abilities.emplace_back().kind = Kind::hunt;
+        body.abilities = {other, id == 10 || id == 21 ? active : ready};
+    }
+    const auto lookup = [&](sim::EntityId id) {
+        const auto row = live.find(id);
+        return row == live.end() ? nullptr : &row->second;
+    };
+    ui::CommandScheduler scheduler(1);
+    scheduler.present_snapshot(0);
+    sim::EntityId denied{};
+    const auto controlled = [&](const auto& body) {
+        ui::TacticalIntent pending;
+        pending.verb = ui::TacticalVerb::ability;
+        pending.unit_ability = Kind::hunt;
+        pending.units = {body.entity_id};
+        return body.owner == 1 && body.entity_id != denied && !scheduler.consumed(pending);
+    };
+    bool locked = false;
+    std::vector<sim::EntityId> physical{11, 12};
+    const auto allowed = [&](sim::EntityId id, const auto& holders, bool cancelling) {
+        return (cancelling || !locked) && (id == 10 ? holders == physical : holders == std::vector<sim::EntityId>{21});
+    };
+    const auto read = [&](sim::EntityId id) { return cards.hunt_state(id, lookup, controlled, allowed, abilities); };
+    expect(read(10).status == Status::ready && read(12).status == Status::ready && read(13).status == Status::disabled,
+        "grouped holders ignore wrapper mirror and casualties, a dead member card cannot command");
+    expect(read(20).status == Status::active && read(21).status == Status::active,
+        "an independent holder can cancel through either card despite activation readiness");
+    denied = 20;
+    expect(read(21).status == Status::disabled, "an independent member cannot bypass a denied root");
+    denied = 12;
+    expect(read(11).status == Status::disabled, "one denied holder blocks the group");
+    denied = 0;
+    live[12].owner = 2;
+    expect(read(10).status == Status::disabled, "a captured member invalidates the old group");
+    live[12].owner = 1;
+    live[11].script_hidden = true;
+    live[20].script_unselectable = true;
+    expect(read(10).status == Status::disabled && read(21).status == Status::disabled, "hidden member and unselectable root");
+    live[11].script_hidden = live[20].script_unselectable = false;
+    roots[12] = 20;
+    expect(read(10).status == Status::disabled, "reject a stale reverse mapping");
+    roots[12] = 10;
+    physical = {12};
+    expect(read(10).status == Status::disabled, "the admitted roster must match every live Hunt holder");
+    abilities.profiles[1].abilities.pop_back();
+    live[11].abilities.pop_back();
+    expect(read(10).status == Status::disabled, "a follower alone cannot start the leader service");
+    auto casualty = live.extract(11);
+    expect(read(10).status == Status::ready, "the first surviving holder can now lead");
+    live.insert(std::move(casualty));
+    abilities.profiles[1].abilities.emplace_back().kind = Kind::hunt;
+    live[11].abilities.push_back(ready);
+    physical = {11, 12};
+    auto& second = live[12].abilities[1];
+    second = active;
+    expect(read(10).status == Status::disabled, "a partial activation cannot issue a second group order");
+    second = ready;
+    second.ready = false;
+    second.remaining_frames = 1;
+    second.total_frames = 4;
+    expect(read(10) == ui::UnitAbilityState{Status::recharging, 0.75}, "a cooling group member delays Hunt");
+    second = other;
+    expect(read(10).status == Status::disabled, "published and bound kinds must agree");
+    second = ready;
+    abilities.profiles[2].abilities[1].expiration_frames = 10;
+    expect(read(10).status == Status::disabled, "one timed slot must not strand an untimed group member");
+    abilities.profiles[2].abilities[1].expiration_frames = 0;
+    abilities.profiles.back().abilities.pop_back();
+    expect(read(20).status == Status::disabled, "wrapper declaration alone cannot enable Hunt");
+    abilities.profiles.back().abilities.emplace_back().kind = Kind::hunt;
+
+    ui::ReadyAbilities states;
+    const auto refresh = [&] {
+        states.stage({{10, hunt, read(10)}, {12, hunt, read(12)}, {20, hunt, read(20)}});
+    };
+    ui::AbilityButton button;
+    button.ability = hunt;
+    button.units = {20, 12, 10};
+    locked = true;
+    refresh();
+    expect(!ui::ability_click(button, false, states) && read(20).status == Status::active,
+        "an active and a movement-locked group neither activate nor cancel together");
+    locked = false;
+    refresh();
+    const auto click = ui::ability_click(button, false, states);
+    const auto on = click ? cards.intent(*click, states) : std::nullopt;
+    expect(on && on->units == std::vector<sim::EntityId>{10} && scheduler.issue(*on),
+        "mixed group submits only ready roots, once");
+    refresh();
+    expect(click && !cards.intent(*click, states) && !ui::ability_click(button, false, states),
+        "the pending root suppresses another request from either card");
+    const auto submitted = scheduler.take(0);
+    const auto* payload = submitted.size() == 1 ? std::get_if<tactical::AbilityPayload>(&submitted[0].payload) : nullptr;
+    expect(payload && *payload == tactical::AbilityPayload{Kind::hunt, tactical::AbilityAction::activate},
+        "the scheduler sends Hunt without an object or position");
+    scheduler.present_snapshot(1);
+    live[11].abilities[1] = second = active;
+    locked = true;
+    refresh();
+    const std::vector<ui::CardUnit> selection{unit(10, "Hunters", defend, hunt)};
+    const auto bar = ui::ability_bar(ui::layout_unit_cards(selection, 24), selection, states, nullptr);
+    expect(bar.marks.size() == 1 && bar.marks.front().second && !bar.marks.front().dial,
+        "physical activation marks the secondary button");
+    const auto off = ui::ability_click(button, false, states);
+    const auto cancel = off ? cards.intent(*off, states) : std::nullopt;
+    expect(cancel && cancel->units == std::vector<sim::EntityId>{10, 20}
+        && cancel->ability_action == tactical::AbilityAction::deactivate && scheduler.issue(*cancel),
+        "cancel all active roots even while locked");
+    if (!off) return;
+    auto invalid = *off;
+    invalid.target = 9;
+    expect(!cards.intent(invalid, states), "Hunt rejects a target");
+    invalid = *off;
+    invalid.kind = ui::AbilityRequest::Kind::autofire_on;
+    expect(!cards.intent(invalid, states), "manual Hunt refuses autofire");
+    const auto cancelled = scheduler.take(1);
+    const auto* stop = cancelled.size() == 1 ? std::get_if<tactical::AbilityPayload>(&cancelled[0].payload) : nullptr;
+    expect(stop && *stop == tactical::AbilityPayload{Kind::hunt, tactical::AbilityAction::deactivate},
+        "the scheduler sends an untargeted cancellation");
+    scheduler.present_snapshot(2);
+    live.erase(20);
+    refresh();
+    expect(!cards.intent(*off, states), "a lost root cannot partially cancel the group");
+}
+
 void test_land_spread() {
     namespace tactical = sim::tactical;
     using Status = ui::AbilityStatus;
@@ -286,7 +443,7 @@ void test_land_spread() {
     expect(hotkey({}, "Ctrl+Z") == spread && !ui::ability_targeted(spread), "spread hotkey uses the untargeted button");
     const std::map<sim::EntityId, sim::EntityId> roots{{11, 10}, {12, 10}, {13, 10}, {21, 20}};
     const std::map<sim::EntityId, std::vector<sim::EntityId>> members{{10, {11, 12, 13}}, {20, {21}}};
-    const ui::LandSpreadCards cards{roots, members};
+    const ui::LandAbilityCards cards{roots, members};
     std::map<sim::EntityId, tactical::TacticalInstance> live;
     for (const auto& [member, company] : roots) {
         live[company].entity_id = company;
@@ -419,12 +576,137 @@ void test_land_spread() {
     invalid.kind = ui::AbilityRequest::Kind::autofire_on;
     expect(!cards.intent(invalid, states), "no autofire");
     invalid = *off;
-    invalid.ability = hunt;
+    invalid.ability = turbo;
     expect(!cards.intent(invalid, states), "other abilities stay outside the land toggle");
     live.erase(10);
     refresh();
     expect(read(11).status == Status::disabled && !cards.intent(*off, states),
         "a lost root invalidates a stale group deactivation");
+}
+
+void test_land_deploy() {
+    namespace tactical = sim::tactical;
+    using Kind = tactical::AbilityKind;
+    using Status = ui::AbilityStatus;
+    const auto deploy = ui::ability_index("DEPLOY");
+    expect(hotkey({}, "Ctrl+D") == deploy && !ui::ability_targeted(deploy), "DEPLOY is an untargeted button");
+    const std::map<sim::EntityId, sim::EntityId> roots{{11, 10}, {21, 20}, {31, 30}};
+    std::map<sim::EntityId, std::vector<sim::EntityId>> members{{10, {11}}, {20, {21}}, {30, {31}}};
+    const ui::LandAbilityCards cards{roots, members};
+    tactical::LandSessionContent land;
+    tactical::AbilityTable abilities;
+    std::map<sim::EntityId, tactical::TacticalInstance> live;
+    for (const auto& [member, root] : roots) {
+        live[root].entity_id = root;
+        live[member].entity_id = member;
+        live[root].owner = live[member].owner = 1;
+        live[root].type_id = 100;
+        live[member].type_id = member;
+        // Even the spotter has a wrapper with a contradictory active mirror.
+        auto& mirror = live[root].abilities.emplace_back();
+        mirror.kind = Kind::deploy;
+        mirror.active = true;
+        if (member == 21) continue;
+        auto& profile = abilities.profiles.emplace_back();
+        profile.type_id = member;
+        for (const auto kind : {Kind::jet_pack, Kind::deploy}) {
+            profile.abilities.emplace_back().kind = kind;
+            auto& slot = live[member].abilities.emplace_back();
+            slot.kind = kind;
+            slot.ready = true;
+        }
+    }
+    const auto lookup = [&](sim::EntityId id) {
+        const auto row = live.find(id);
+        return row == live.end() ? nullptr : &row->second;
+    };
+    sim::EntityId denied{};
+    const auto controlled = [&](const auto& unit) { return unit.entity_id != denied && unit.owner == 1; };
+    bool physical = true;
+    const auto allowed = [&](sim::EntityId root, sim::EntityId member) {
+        return physical && roots.at(member) == root;
+    };
+    const auto read = [&](sim::EntityId id) { return cards.deploy_state(id, lookup, controlled, allowed, land, abilities); };
+    land.fire_deployments[11].body = {false, true};
+    expect(read(10).status == Status::disabled, "an unclocked fire policy cannot deploy");
+    land.fire_deployments[11].clocks.emplace();
+    land.builders.try_emplace(31);
+    expect(read(10).status == Status::ready && read(11).status == Status::ready && read(30).status == Status::ready,
+        "physical second slot on both card shapes and the independent builder");
+    expect(read(20).status == Status::disabled && read(21).status == Status::disabled, "spotter ignores the company mirror");
+    denied = 10;
+    expect(read(11).status == Status::disabled, "member cannot bypass root visibility or control");
+    denied = 11;
+    expect(read(10).status == Status::disabled, "root cannot bypass member visibility or control");
+    denied = 0;
+    live[11].script_hidden = true;
+    expect(read(10).status == Status::disabled, "hidden body");
+    live[11].script_hidden = false;
+    live[10].script_unselectable = true;
+    expect(read(11).status == Status::disabled, "unselectable wrapper");
+    live[10].script_unselectable = false;
+    auto passenger = live.extract(11);
+    expect(read(10).status == Status::disabled, "detached passenger with a stale roster");
+    live.insert(std::move(passenger));
+    members[10].push_back(31);
+    expect(read(10).status == Status::disabled, "mixed roster cannot switch a sibling");
+    members[10].pop_back();
+    abilities.profiles.front().abilities.back().expiration_frames = 1;
+    expect(read(10).status == Status::disabled, "timed deployment cannot enter");
+    abilities.profiles.front().abilities.back().expiration_frames = 0;
+    auto& slot = live[11].abilities.back();
+    slot.ready = false;
+    expect(read(10).status == Status::disabled, "inactive slot must pass readiness");
+    slot.ready = true;
+    live[31].abilities.back().active = true;
+    ui::ReadyAbilities states;
+    const auto refresh = [&] {
+        states.stage({{10, deploy, read(10)}, {11, deploy, read(11)}, {20, deploy, read(20)}, {30, deploy, read(30)}});
+    };
+    refresh();
+    const std::vector<ui::CardUnit> selection{unit(10, "Battery", ui::ability_index("JET_PACK"), deploy)};
+    const auto layout = ui::layout_unit_cards(selection, 24);
+    const auto bar = ui::ability_bar(layout, selection, states, nullptr);
+    const auto* button = find(bar, deploy);
+    expect(button && button->second && !button->disabled && !button->icon.empty(), "usable second-slot deploy button");
+    if (!button) return;
+    auto group = *button;
+    group.units = {30, 11, 20, 10};
+    const auto click = ui::ability_click(group, false, states);
+    const auto intent = click ? cards.intent(*click, states) : std::nullopt;
+    ui::CommandScheduler scheduler(1);
+    scheduler.present_snapshot(0);
+    expect(intent && intent->units == std::vector<sim::EntityId>{10} && scheduler.issue(*intent) && scheduler.consumed(*intent),
+        "one ready root, excluding the spotter and the active builder");
+    const auto commands = scheduler.take(0);
+    const auto* payload = commands.size() == 1 ? std::get_if<tactical::AbilityPayload>(&commands.front().payload) : nullptr;
+    expect(payload && *payload == tactical::AbilityPayload{Kind::deploy, tactical::AbilityAction::activate},
+        "ordinary untargeted deployment payload");
+    slot.active = true;
+    slot.ready = false;
+    refresh();
+    const auto marked = ui::ability_bar(layout, selection, states, nullptr);
+    expect(marked.marks.size() == 1 && marked.marks.front().second && !marked.marks.front().dial,
+        "active untimed member marks the second slot");
+    expect(!ui::ability_click(group, false, states) && click && !cards.intent(*click, states),
+        "blocked plus active cannot be mistaken for an all-active group or repeat activation");
+    group.units = {30, 11, 10};
+    const auto off = ui::ability_click(group, false, states);
+    const auto pack = off ? cards.intent(*off, states) : std::nullopt;
+    expect(pack && pack->unit_ability == Kind::deploy && pack->ability_action == tactical::AbilityAction::deactivate
+        && pack->units == std::vector<sim::EntityId>{10, 30}, "switch-off bypasses ready and deduplicates roots");
+    if (!off) return;
+    auto invalid = *off;
+    invalid.kind = ui::AbilityRequest::Kind::autofire_on;
+    expect(!cards.intent(invalid, states), "manual deployment only");
+    invalid = *off;
+    invalid.position.emplace();
+    expect(!cards.intent(invalid, states), "no ground target");
+    physical = false;
+    refresh();
+    expect(read(30).status == Status::disabled && !cards.intent(*off, states), "a new physical veto invalidates pack-up");
+    expect(ui::land_toggle_kind(turbo) == Kind::none && ui::land_toggle_kind(ui::ability_index("SPRINT")) == Kind::none,
+        "other land switches require their own admission");
 }
 
 // #7186, CU-09, WHE-14: the pointer asks the aimed ability's authored filter, per ability family.
@@ -505,7 +787,9 @@ int main() {
     test_shared_icon_order();
     test_clicks();
     test_hotkeys();
+    test_land_hunt();
     test_land_spread();
+    test_land_deploy();
     if (test::ui::failures() != 0) {
         std::cerr << test::ui::failures() << " ability button check(s) failed\n";
         return 1;

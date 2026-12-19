@@ -63,6 +63,7 @@ bool GalacticMode::State::build_scenes() {
     // to RGBA and then alpha-compositing makes their quads occlude the backdrop.
     constexpr std::array<std::size_t, 4> composition{1, 2, 3, 0};
     Layer* previous = nullptr;
+    std::vector<std::size_t> drawn_before; // the layers of the chain so far, in drawing order
     for (std::size_t index : composition) {
         Layer& layer = scenes[index];
         layer.viewport = memnew(SubViewport);
@@ -116,6 +117,7 @@ bool GalacticMode::State::build_scenes() {
             // Forward+ linearizes the canvas background before copying it
             // into the 3D buffer. That buffer's renderer compositor expects
             // stored RGB, so encode once to cancel the canvas conversion.
+            Ref<ShaderMaterial> material;
             if (RenderingServer::get_singleton()->get_rendering_device()) {
                 Ref<Shader> shader(memnew(Shader));
                 name_canvas_shader(*shader.ptr(), "EAWR/UI/GalacticLayerCanvasEncode");
@@ -127,9 +129,24 @@ void fragment() {
     COLOR = colour;
 }
 )GODOT");
-                Ref<ShaderMaterial> material(memnew(ShaderMaterial));
+                material.instantiate();
                 material->set_shader(shader);
                 previous->image->set_material(material);
+            }
+            // #10790: the same underlay can show an earlier layer's picture instead of `previous`'s, so a layer with
+            // nothing in it can be left out. Hidden until refresh_scenes() finds a layer empty.
+            for (std::size_t source : drawn_before) {
+                if (&scenes[source] == previous) continue;
+                auto* bypass = memnew(TextureRect);
+                bypass->set_texture(scenes[source].viewport->get_texture());
+                bypass->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+                bypass->set_position(Vector2());
+                bypass->set_size(Vector2(static_cast<float>(camera.width), static_cast<float>(camera.height)));
+                bypass->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
+                if (material.is_valid()) bypass->set_material(material);
+                bypass->set_visible(false);
+                underlay->add_child(bypass);
+                layer.bypass_images[source] = bypass;
             }
             Ref<Environment> environment(memnew(Environment));
             environment->set_background(Environment::BG_CANVAS);
@@ -137,6 +154,7 @@ void fragment() {
             layer.host->get_world_3d()->set_environment(environment);
         }
         previous = &layer;
+        drawn_before.push_back(index);
         GodotRenderer& target = index == 0 ? *renderer : *layer.renderer;
         if (filesystem) {
             // Let the renderer retire verified file-backed uploads before the
@@ -212,14 +230,58 @@ void GalacticMode::State::refresh_scenes() {
     scene_refresh.observe_dynamic_owners(dynamic_owners);
     const bool visible = !tactical && !loading && galaxy_container && galaxy_container->is_visible_in_tree()
         && galaxy_viewport && galaxy_viewport->get_update_mode() != SubViewport::UPDATE_DISABLED;
-    const auto refresh = scene_refresh.begin_frame(visible);
+    // #10790: a middle layer with nothing in it only passes its predecessor's picture on, so the layer after it reads
+    // that picture directly and the empty one is not drawn. Anything entering the layer (an instance shown, a particle
+    // owner) ends the bypass in the same frame, before the draw. Only while every layer has the window's size: during a
+    // staggered resize the pictures are scaled layer by layer and the chain stays whole.
+    std::array<bool, 4> bypassed{};
+    if (visible && options.layer_bypass) {
+        const auto size = scenes[0].viewport->get_size();
+        const bool aligned = std::all_of(scenes.begin(), scenes.end(), [&](const Layer& layer) { return layer.viewport->get_size() == size; });
+        for (std::size_t index = 2; aligned && index < scenes.size(); ++index)
+            bypassed[index] = scenes[index].submitted_instances == 0 && !dynamic_owners[index];
+    }
+    apply_layer_bypass(bypassed);
+    const auto refresh = scene_refresh.begin_frame(visible, bypassed);
     if (!visible) return; // Loading, tactical and advanced-map owners control their disabled viewports.
     for (std::size_t index = 1; index < scenes.size(); ++index) {
         auto* viewport = scenes[index].viewport;
+        viewport->set_meta("eawr_gc_bypassed", bypassed[index]);
         viewport->set_update_mode(refresh[index] ? SubViewport::UPDATE_ONCE : SubViewport::UPDATE_DISABLED);
         // These are requested refreshes, not GPU-completion counters. Retained
         // viewport timestamp queries otherwise look like fresh work every frame.
-        if (refresh[index]) viewport->set_meta("eawr_gc_refresh_requests", scene_refresh.requests(index));
+        if (refresh[index] || !viewport->has_meta("eawr_gc_refresh_requests"))
+            viewport->set_meta("eawr_gc_refresh_requests", scene_refresh.requests(index));
+    }
+}
+
+void GalacticMode::State::apply_layer_bypass(const std::array<bool, 4>& bypassed) {
+    // The chain is 1 -> 2 -> 3 -> 0. Each layer after the first shows the picture of the nearest earlier layer that
+    // is drawn: its predecessor's own image, or that layer's image kept beside it.
+    constexpr std::array<std::size_t, 4> composition{1, 2, 3, 0};
+    for (std::size_t position = 1; position < composition.size(); ++position) {
+        const std::size_t target = composition[position];
+        std::size_t source = composition[position - 1];
+        for (std::size_t back = position - 1; back > 0 && bypassed[composition[back]]; --back) source = composition[back - 1];
+        const auto size = Vector2(scenes[target].viewport->get_size());
+        for (std::size_t candidate = 0; candidate < position; ++candidate) {
+            const std::size_t from = composition[candidate];
+            auto* picture = candidate + 1 == position ? scenes[from].image : scenes[target].bypass_images[from];
+            if (!picture) continue;
+            const bool shown = from == source;
+            if (candidate + 1 != position) {
+                if (shown && (picture->get_size() != size || picture->get_position() != Vector2())) {
+                    picture->set_size(size);
+                    picture->set_position(Vector2());
+                }
+                if (picture->is_visible() != shown) picture->set_visible(shown);
+            } else if (picture->is_visible() != shown) picture->set_visible(shown);
+        }
+    }
+    for (std::size_t index = 1; index < scenes.size(); ++index) {
+        if (scenes[index].bypassed == bypassed[index]) continue;
+        scenes[index].bypassed = bypassed[index];
+        scene_refresh.invalidate(index); // Entering or leaving the bypass changes what the layers after it show.
     }
 }
 
@@ -323,7 +385,7 @@ bool GalacticMode::State::advance_animation(const double elapsed) {
             // object's pieces to find this object's surface.
             const auto bind_timer = measure_frame(FramePhase::bind);
             const auto piece = piece_entities.find({planet.id, surface.asset});
-            if (piece == piece_entities.end()) continue;
+            if (piece == piece_entities.end() || hidden_pieces.contains(piece->second)) continue;
             auto applied = planet_renderer(planet.id).set_skin_pose(piece->second, surface.asset, poses[index]->bones);
             if (!applied) {
                 failure = core::format_diagnostic(applied.error());
@@ -332,7 +394,30 @@ bool GalacticMode::State::advance_animation(const double elapsed) {
             scene_refresh.invalidate(planet_layer(planet.id));
         }
     }
+    for (std::size_t index = 0; index < objects.size(); ++index) {
+        if (!poses[index]) continue;
+        idle_poses.insert_or_assign(objects[index].id,
+            IdlePose{*planet_models.at(objects[index].id), std::move(poses[index]->bones)});
+    }
     ++animation_updates;
+    return true;
+}
+
+bool GalacticMode::State::pose_from_sample(const galactic_view::ObjectId object, const sim::EntityId entity,
+    const sim::AssetId asset) {
+    const auto pose = idle_poses.find(object);
+    const auto chosen = planet_models.find(object);
+    // No sample yet, or one of the model the object wore before: the next advance_animation() poses it.
+    if (pose == idle_poses.end() || chosen == planet_models.end() || chosen->second != pose->second.model) return true;
+    for (const auto& surface : models[pose->second.model].surfaces) {
+        if (surface.asset != asset || !surface.idle) continue;
+        auto applied = planet_renderer(object).set_skin_pose(entity, surface.asset, pose->second.bones);
+        if (!applied) {
+            failure = core::format_diagnostic(applied.error());
+            return false;
+        }
+        break;
+    }
     return true;
 }
 

@@ -519,7 +519,8 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
         const auto& pushed = bodies_[pushed_index]; const auto& other = bodies_[other_index];
         auto& squad = state_.squads[pushed.squad];
         c.search_succeeded = false; c.installed = false;
-        if (!pushed.container || squad.generic_team || order_active(squad.order) || squad.order == LandMoveOrder::yielded
+        if (!pushed.container || squad.generic_team || builder_locked(pushed.squad)
+            || order_active(squad.order) || squad.order == LandMoveOrder::yielded
             || squad.temporary_first != 0 || pushed.maximum_speed <= zero) { c.search = LandContactSearch::no_route; return false; }
         Arithmetic a;
         auto direction = a.sub(pushed.position, other.position);

@@ -57,6 +57,24 @@ with member/squad IDs, ownership, positions, yaw, drawn-model status and the L1
 ground height. Trace rows are bounded and recorded only when a report is
 requested. The usual live capture ticks and headless hash comparison also work.
 
+### Boarding and unloading a carrier
+
+In standalone land skirmish, select an eligible squad and right-click an
+owned carrier. Select the carrier alone and right-click the specific vehicle
+carrying the squad to unload everyone aboard. A moving carrier brakes first.
+The squad waits inside until the exit is open, then its members can be picked
+and moved again. An empty repeat issues no order. These are the project's
+[LC-97 to LC-99 controls](behaviour/walks/land-combat.md). Paid reinforcements
+use a separate landing sequence.
+
+`LandLiveGpu.test_naboo_juggernaut_board_unload_and_move` uses a temporary
+Empire starting roster with one stock infantry team and one Juggernaut. It
+compares an uninterrupted drive with an unload click during the same drive.
+The recording identifies the squad roots and the physical host. Member poses
+and submitted models show which troops disappear and return. At step one,
+the case requests the picture for presented tick T at T + 1 to account for
+viewport readback.
+
 ## Starting a land battle from the menus
 
 Build option `EAWR_ENABLE_LAND_SKIRMISH` (default OFF in every preset, including `base`, the Windows MSVC/clang presets that CI and the pool use, and
@@ -74,6 +92,30 @@ both screens list exactly what they listed before.
 - **LAN lobby:** the Land host game type is selectable and lists land maps; the setup carries the land domain. A
   land LAN start stops with "Land battles over the network are not supported yet."
   (the typed `land_unsupported` refusal of the setup codec covers a land offer that reaches a peer).
+
+## Land battle audio
+
+Interactive land skirmishes use the shared [battle audio](behaviour/battle-audio.md)
+players, saved mix levels and voice pool. Captures default to muted output.
+`--eawr-audio off` and the rig mute keep Master silent while the upstream buses
+continue mixing. The land report's `battle_audio` object records the listener,
+land spatial settings, music streams and bus levels. A cue request alone does
+not establish that the mixer produced sound.
+
+The Begin screen holds battle playback. The loading hint can play while waiting.
+Once play starts, the camera drives the listener using `Audio_Land_3D_*` from
+`audio.xml`. Pause holds speech and pausable effects while music keeps playing.
+The local faction supplies the ambient and battle lists. A shot involving the
+local player or allied community property starts battle music and resets the
+quiet interval. The interval uses `Music_Land_Battle_To_Ambient_Peace_Seconds`
+and advances with the presented logical ticks ([LC-69](behaviour/walks/land-combat.md)).
+
+The current selector policy tries the selected map environment record name,
+then an explicit `Land` list. The separate terrain selector is unresolved.
+When neither matches, the viewer reports the fallback and uses the faction's
+first paired land lists in source order, or the first available land list if
+none are paired. It excludes `Space` and `Galactic` rows. The chosen selector
+appears in `music_environment`. No music state enters the simulation or replay.
 
 ## Land movement debug overlay (F4)
 

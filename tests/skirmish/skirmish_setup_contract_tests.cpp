@@ -450,6 +450,12 @@ void setup_contract(const std::filesystem::path& fixtures) {
                     }
                     prop.element = "SpacePropeller";
                     expect(skirmish::is_map_object_placement(prop), "only the SpaceProp family is view-only");
+                    // BHR-10: a marker stays a script view row unless its type authors an automatic ability.
+                    prop.element = "Marker";
+                    prop.marker = true;
+                    expect(!skirmish::is_map_object_placement(prop), "a plain marker remains view-only");
+                    prop.ability_source = true;
+                    expect(skirmish::is_map_object_placement(prop), "BHR-10: a marker serving an automatic ability is a map object");
                 }
                 eawr::units::ObstacleType obstacle;
                 obstacle.id = unit.id;

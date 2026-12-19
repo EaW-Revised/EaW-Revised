@@ -169,6 +169,16 @@ void admission_contracts(const std::string& script) {
         const auto kept = must(g::load_plan_catalog({}, two));
         expect(kept.plans.size() == 1 && kept.skipped_plans.size() == 1, "a plan with no goal type is refused alone");
     }
+    // Owner rule 12-08: one plan whose DifficultyBasedMinPause answers a non-number (or nothing) is skipped with a note alone; the
+    // other plans load and the catalog is not refused.
+    for (const auto* bad : {"function DifficultyBasedMinPause(difficulty) return 'soon' end", "function DifficultyBasedMinPause(difficulty) end"}) {
+        std::map<std::string, std::string> two{{path, script}, {"data/scripts/ai/badpause.lua", script + "\n" + bad}};
+        const auto kept = g::load_plan_catalog({}, two);
+        expect(kept && kept.value().plans.size() == 1 && kept.value().plans.front().name == "EXAMPLE"
+            && kept.value().skipped_plans.size() == 1 && kept.value().skipped_plans.front().find("badpause.lua") != std::string::npos,
+            "a plan with a non-numeric or absent difficulty pause is skipped alone, never a refused catalog");
+        expect(kept && kept.value().minimum_pause_seconds.at("Easy") == ai::real(11), "the pause table still comes from the plans that loaded");
+    }
     // RGC-164: an empty catalog starts the AI with no plans and says so; no catalog entry exists to divide by or index.
     for (const auto& empty : {std::map<std::string, std::string>{{path, "require('MissingLibrary')"}}, std::map<std::string, std::string>{},
              std::map<std::string, std::string>{{"data/scripts/ai/helper/nested.lua", script}}}) {

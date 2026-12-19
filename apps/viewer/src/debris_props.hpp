@@ -36,7 +36,7 @@ namespace eawr::presentation::godot_backend {
 
 // Breakoff props of the live battle (#391, docs/behaviour/battle-presentation.md BP-30 to
 // BP-36): when the session destroys a hardpoint whose XML names a Death_Breakoff_Prop, FoC
-// spawns that SpaceProp (SpaceBehavior DEBRIS) at the hardpoint's attachment point with the
+// spawns that prop at the hardpoint's attachment point with the
 // ship's facing. The prop drifts and tumbles by its Debris_* vectors every logical frame,
 // carries its Debris_Attached_Particle (a fire) and, after a lifetime of whole seconds, dies
 // with its Death_Explosions and is removed. Ours draws each prop as a placed ship set up at
@@ -60,6 +60,7 @@ public:
                  const sim::tactical::TswSetup* tsw = nullptr);
 
     using SnapshotAt = std::function<std::shared_ptr<const sim::tactical::TacticalSnapshot>(std::uint64_t)>;
+    using Visible = std::function<bool(sim::EntityId, sim::tactical::PlayerId, const sim::math::Vec3&)>;
     // One frame, from LiveSessionView::frame before it poses the population: the hardpoint
     // deaths of the ticks newly reached spawn their props, oldest tick first (a prop spawns
     // where the local player saw its ship at the event's tick, from that tick's snapshot; a
@@ -73,7 +74,7 @@ public:
     // hardpoint deaths too.
     void pose(std::span<const platform::LiveTickEvents> reached, const SnapshotAt& snapshot_at,
               sim::tactical::PlayerId viewer, double presented_tick, std::vector<SpacePopulation::LivePose>& live,
-              bool reveal = false);
+              bool reveal, const BattleScene& population, const Visible& visible);
     // The props' fires and explosions, after pose(), with the view this frame renders. False
     // (failure() set) when the particle backend failed.
     [[nodiscard]] bool effects(const FixedCamera& camera, double presented_tick);
@@ -94,7 +95,7 @@ public:
     // here, once (copied from a standing prop of the type where there is one); `placed_ships` matches the population's.
     void bind(sim::EntityId unit, std::size_t ship, const units::UnitTables& tables, const sim::tactical::CombatTable& combat,
               std::vector<SpacePopulation::Options::PlacedShip>& placed_ships, BattleScene& population,
-              GodotRenderer& renderer, const vfs::Vfs& filesystem);
+              GodotRenderer& renderer, const vfs::Vfs& filesystem, std::span<const platform::LiveTickEvents> reached);
     // TSW-15: the map records of the target props the super weapon has destroyed so far (the environment view stops
     // drawing them); in the order the destructions were seen. Main thread, like pose().
     [[nodiscard]] const std::vector<std::uint32_t>& hidden_environment_records() const noexcept { return tsw_hidden_; }
@@ -112,6 +113,8 @@ private:
         sim::EntityId unit{};
         std::uint32_t hardpoint{};
         std::size_t ship{};
+        std::size_t host_ship{};
+        sim::tactical::PlayerId owner{};
         std::string type;
         space::DebrisMotion motion{};
         std::array<double, 3> attachment{};  // unit frame
@@ -160,7 +163,8 @@ private:
     [[nodiscard]] static particles::EmitterFrame frame_of(const space::DebrisPose& pose);
     [[nodiscard]] space::DebrisPose pose_at(const space::DebrisFlight& flight, double presented_tick) const;
     // A flight whose lifetime ran out: its fire goes and its explosion is queued.
-    void retire(const space::DebrisFlights::Ended& ended);
+    void retire(const space::DebrisFlights::Ended& ended, const Visible& visible);
+    void stop_fire(std::uint64_t serial);
     // False when the particle backend failed (failure() set). An effect that has already
     // ended by sample `due` is not started.
     [[nodiscard]] bool start(const std::string& particle, const space::DebrisPose& pose, std::uint64_t born,
@@ -185,7 +189,9 @@ private:
     std::map<std::string, ParticleType> particle_types_;
     std::vector<Prop> props_;
     std::map<std::pair<sim::EntityId, std::uint32_t>, std::size_t> prop_of_;
-    std::map<std::size_t, Slot> slots_;              // by the owning ship's placed index
+    // A replacement may need a second set until the previous occupant's last flight ends.
+    std::map<std::size_t, std::vector<Slot>> slots_;
+    bool land_{};
     std::map<std::string, std::size_t> prop_ships_;  // prop type -> a composed prop ship to copy
     // TSW-15: one destroyable target prop (the setup's target list, in order) with what its destruction shows.
     struct TswTarget final {

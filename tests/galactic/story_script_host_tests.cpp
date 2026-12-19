@@ -1629,12 +1629,15 @@ end
     expect(owners(run, "Both") == "C" && owners(run, "NoMatch").empty(),
         "player and type combine; a property nothing carries answers an empty table");
 
-    // A name that is no type, category or property is a fault of the asking thread, named; it is never an empty answer.
-    auto bad = run_scripted(root, "find_all_bad", "function main() Find_All_Objects_Of_Type(\"No_Such_Name\") end\n", false, 4242, executor, players,
+    // RS-01: an unrecognized filter warns and answers nil, so the calling thread continues.
+    auto bad = run_scripted(root, "find_all_bad", "function main() if Find_All_Objects_Of_Type(\"No_Such_Name\") ~= nil or Find_All_Objects_Of_Type() ~= nil then error('expected nil') end Continued = true end\n", false, 4242, executor, players,
         [&] { return published; });
-    bool refused = false;
-    for (const auto& diagnostic : bad.first.diagnostics) refused = refused || diagnostic.message.find("Find_All_Objects_Of_Type: invalid filter 1") != std::string::npos;
-    expect(refused, "an unknown filter name is a named script fault");
+    bool refused = false, missing = false;
+    for (const auto& diagnostic : bad.first.diagnostics) {
+        refused = refused || diagnostic.message.find("FindAllObjectsOfType -- unknown filter parameter 1.") != std::string::npos;
+        missing = missing || diagnostic.message.find("FindAllObjectsOfType -- Expected a filter parameter.") != std::string::npos;
+    }
+    expect(refused && missing && flag_global(bad, "Continued"), "invalid filters warn, answer nil, and the script continues");
 
     // No vocabulary: the call keeps its named unbound fault, as before.
     cpn::GalacticStoryPlayers bare = players; bare.object_query_catalog.reset();

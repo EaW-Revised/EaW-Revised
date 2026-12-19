@@ -6,6 +6,7 @@
 #include "audio_output.hpp"
 #include "diagnostic_switch_hooks.hpp"
 #include "font_provision.hpp"
+#include "frame_diag.hpp"
 #include "gpu_memory_trace.hpp"
 #include "menu_timeline.hpp"
 #include "perf_context.hpp"
@@ -494,6 +495,11 @@ void ViewerHost::_ready() try {
             else UtilityFunctions::print(String("EAWR telemetry feed off: ") + String::utf8(error.c_str()));
         }
     }
+
+    // The frame side of the diagnostics (--eawr-frame-diag, --eawr-frame-diag-csv) is read once at the host start. Before
+    // this it was read when a map mode became ready, so a front-end run that never reached a map (or ended through the
+    // window) had no csv path and wrote nothing; the file is written when the host leaves the tree (NOTIFICATION_EXIT_TREE).
+    FrameDiag::instance().parse(OS::get_singleton()->get_cmdline_user_args());
 
     if (!configure_preview_render_overrides(arguments)) {
         status_message_ = "diagnostic overrides expect --eawr-diagnostic-vsync 0|1 and "
