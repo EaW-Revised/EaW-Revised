@@ -805,7 +805,9 @@ bool session_detail::reconcile_income_order(IncomeState& state, const IncomeSour
 }
 
 void GalacticSession::Impl::reconcile_income_source_order() {
-    if (!income || income_order_generation == income_input_generation) return;
+    // A story spawn batch commits hundreds of objects; re-gathering the whole galaxy after each one took minutes (#11054).
+    // The batch's end reconciles once.
+    if (snapshot_batch_depth || !income || income_order_generation == income_input_generation) return;
     const auto& live = live_income_inputs();
     const auto owners = sorted_planets();
     const session_detail::IncomeSourceTables tables{live.types, live.planets, live.sources, income->withdrawn};

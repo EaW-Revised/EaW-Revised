@@ -146,7 +146,7 @@ void fragment() {
 
 // Clean-room Godot adapter for the accepted opaque RSKIN descriptor family.
 // Godot's mesh BONE/WEIGHT streams and RenderingServer skeleton palette perform
-// vertex deformation; this shader preserves the common colorization contract.
+// vertex deformation. Plain gloss uses base alpha only for specular lighting.
 inline constexpr std::string_view rskin_shader_opaque = R"GODOT(
 shader_type spatial;
 render_mode unshaded, fog_disabled, depth_draw_opaque, depth_test_default, cull_back;
@@ -157,6 +157,7 @@ uniform vec4 Diffuse = vec4(1.0);
 uniform vec4 Specular = vec4(1.0);
 uniform float Shininess = 32.0;
 uniform vec4 Colorization = vec4(0.0, 1.0, 0.0, 1.0);
+uniform bool eawr_plain_gloss = false;
 instance uniform vec4 eawr_unit_colorization = vec4(0.0, 0.0, 0.0, -1.0);
 uniform mat4 eawr_sph_r;
 uniform mat4 eawr_sph_g;
@@ -205,7 +206,7 @@ void fragment() {
     vec3 base_linear_rgb = eawr_srgb_to_linear(base_sample.rgb);
     vec3 colorization = eawr_unit_colorization.a < 0.0 ? Colorization.rgb
         : eawr_srgb_to_linear(eawr_unit_colorization.rgb);
-    vec3 colorized = mix(base_linear_rgb, colorization, base_sample.a);
+    vec3 colorized = eawr_plain_gloss ? base_linear_rgb : mix(base_linear_rgb, colorization, base_sample.a);
     vec3 eawr_linear_rgb = 2.0 * eawr_vertex_diffuse * colorized
         + eawr_vertex_specular * base_sample.a;
     ALBEDO = eawr_linear_to_srgb(eawr_linear_rgb);

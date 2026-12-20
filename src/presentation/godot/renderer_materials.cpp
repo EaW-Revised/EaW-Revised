@@ -416,6 +416,8 @@ void GodotRenderer::Impl::configure_material(
     }
     if (source.route == MaterialRoute::legacy_effect) {
         rendering.material_set_param(material, StringName("BaseTexture"), texture);
+        if (source.program == "RSkinGloss.fx")
+            rendering.material_set_param(material, StringName("eawr_plain_gloss"), true);
         const Vector3 light_direction = Vector3(0.35F, 0.75F, 0.56F).normalized();
         const std::array<float, 3> light{
             static_cast<float>(light_direction.x), static_cast<float>(light_direction.y),

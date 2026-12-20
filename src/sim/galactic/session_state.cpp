@@ -851,6 +851,7 @@ void GalacticSession::Impl::end_tick_scope(const PartitionExecutor* executor) {
 }
 void GalacticSession::Impl::end_snapshot_batch() {
     if (snapshot_batch_depth == 0 || --snapshot_batch_depth != 0) return;
+    reconcile_income_source_order(); // deferred by the batch; before the stale slot is built
     (void)snapshot.current(); // settles a stale slot: the batch's last write is published before the batch is over
 }
 

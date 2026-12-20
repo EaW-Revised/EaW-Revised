@@ -1223,7 +1223,9 @@ core::Result<GalacticSession::NativeProductionReceipt> GalacticSession::NativeAc
     return Result::success(receipt);
 }
 void GalacticSession::NativeActionShadow::detach() {
-    const auto previous = data_->income_schema ? data_->view() : nullptr;
+    // Only a view some reader already built seeds the order: building one per detach made each spawn probe re-gather
+    // the whole galaxy (#11054).
+    const auto previous = data_->income_schema ? data_->publication : nullptr;
     if (data_.use_count() != 1) {
         data_ = std::make_shared<Data>(*data_);
         data_->work.copied_fleet_rows += data_->fleet_rows.size();

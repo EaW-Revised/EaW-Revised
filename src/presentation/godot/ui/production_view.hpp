@@ -63,6 +63,7 @@ public:
         std::optional<presentation::ui::HudTimerStyle> garrison_respawn_counter;
         std::optional<presentation::ui::HudShellButton> reinforce;
         std::optional<presentation::ui::HudReinforcePane> pane;
+        bool land_population_header{};
         std::optional<data::ui::Rgba8> queue_tint; // GameConstants Right_Queue_Tint
         std::function<godot::Ref<godot::Texture2D>(const std::string& texture)> texture;
         // The same lookup without a warning when the texture is missing: FoC names the credits
@@ -234,6 +235,7 @@ private:
     std::vector<std::unique_ptr<KitText>> queue_texts_;
     std::vector<std::unique_ptr<KitText>> pool_texts_;
     KitText population_text_;
+    godot::Rect2 pane_population_rect_;
     KitText refusal_text_;
     HudIconTextRenderer tactical_credits_;
     HudIconTextRenderer tactical_population_;

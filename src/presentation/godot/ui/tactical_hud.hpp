@@ -394,7 +394,7 @@ public:
     // the script asks for itself (Letter_Box_In).
     void set_story_cinematic(bool on);
     void advance_script_fade(double delta);
-    void set_order_mode(std::string_view active);
+    void set_order_mode(std::string_view active, bool enabled);
     void set_order_shortcut(std::string_view order, std::string_view caption);
     void set_special_weapon_handler(std::function<void()> handler);
     void set_special_weapon(const presentation::ui::SpecialWeaponButton& view);

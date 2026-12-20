@@ -407,11 +407,14 @@ int main(int argc, char** argv) {
     }
     if (arguments.size() != 2 || (arguments[0] != "--package" && arguments[0] != "--game-data")) return EXIT_FAILURE;
     const auto root = environment("EAWR_EAW_GAME_ROOT");
-    if (arguments[0] == "--game-data" && root.empty()) return 77;
+    if (arguments[0] == "--game-data" && root.empty()) {
+        std::cout << "SKIPPED: set EAWR_EAW_GAME_ROOT to a FoC installation\n";
+        return 77;
+    }
     const auto library = package(arguments[1]);
     if (!library) {
         if (failures != 0) return EXIT_FAILURE;
-        std::cout << "no movie decoder package: skipped\n";
+        std::cout << "SKIPPED: no movie decoder package\n";
         return 77;
     }
     if (arguments[0] == "--game-data") return game_movies(*library, root);

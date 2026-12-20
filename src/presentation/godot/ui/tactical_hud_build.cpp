@@ -418,6 +418,7 @@ void build_production_panel(HudState& state, const vfs::Vfs& filesystem, const d
         || state.shell.population || state.shell.tactical_tech || state.shell.garrison_respawn_counter
         || state.shell.reinforcement_counter) {
         EawrProductionPanel::Setup production;
+        production.land_population_header = state.options.land_radar;
         production.queue_tint = model::production_queue_tint(filesystem);
         if (!production.queue_tint) state.warn("EAWR-UI-0322", "Right_Queue_Tint is missing/invalid; queue icons are untinted");
         production.queue = state.shell.queue_slots;

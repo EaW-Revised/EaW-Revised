@@ -277,6 +277,14 @@ std::string TacticalHud::report_json() const {
         << ", \"target_action\": " << special.target_action << ", \"icon\": " << json(state.special_icon)
         << ", \"enabled\": " << (special.enabled() ? "true" : "false")
         << ", \"targeting\": " << (special.targeting ? "true" : "false") << '}';
+    output << ", \"order_buttons\": {";
+    bool first_order = true;
+    for (const auto& [name, button] : state.order_buttons) {
+        if (!first_order) output << ", ";
+        first_order = false;
+        output << json(name) << ": " << json(button->visual_state());
+    }
+    output << '}';
     if (state.cards != nullptr) output << ", \"unit_cards\": " << state.cards->report_json();
     if (state.heroes != nullptr) output << ", \"hero_tray\": " << state.heroes->report_json();
     if (state.production != nullptr) output << ", \"production\": " << state.production->report_json();

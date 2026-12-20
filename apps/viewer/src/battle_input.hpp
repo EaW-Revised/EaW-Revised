@@ -233,6 +233,7 @@ public:
     [[nodiscard]] bool selected(sim::EntityId entity) const { return selection_.contains(entity); }
     // The player's current selection, however it was made (click, box, group, Select All, card).
     [[nodiscard]] const std::vector<sim::EntityId>& selection() const noexcept { return selection_.units(); }
+    [[nodiscard]] bool local_order_selection(const LiveSessionView& live) const;
     // #10014: the pointer the pick used this frame, in viewport pixels (a scripted hover included).
     [[nodiscard]] std::optional<std::array<float, 2>> pointer() const noexcept { return pointer_; }
     [[nodiscard]] std::optional<sim::EntityId> hovered_subject() const {
@@ -335,7 +336,6 @@ private:
                      std::uint32_t hardpoint = sim::tactical::attack_hull,
                      std::optional<sim::math::Vec3> destination = std::nullopt);
     [[nodiscard]] std::vector<sim::EntityId> controlled_selection(const LiveSessionView& live) const;
-    [[nodiscard]] bool local_order_selection(const LiveSessionView& live) const;
     void refresh_cards(const LiveSessionView& live);
     void refresh_hero_types(const units::UnitTables* tables);
     void follow(const LiveSessionView& live, BattleCamera& space);

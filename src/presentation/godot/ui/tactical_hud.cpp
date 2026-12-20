@@ -439,9 +439,10 @@ bool TacticalHud::view_only() const noexcept { return state_->view_only; }
 void TacticalHud::set_order_handler(std::function<void(std::string_view)> handler) {
     state_->order_handler = std::move(handler);
 }
-void TacticalHud::set_order_mode(const std::string_view active) {
+void TacticalHud::set_order_mode(const std::string_view active, const bool enabled) {
     for (const auto& [name, button] : state_->order_buttons) {
-        button->set_order_selected(name == active);
+        if (button->is_disabled() == enabled) button->set_special_disabled(!enabled);
+        button->set_order_selected(enabled && name == active);
     }
 }
 

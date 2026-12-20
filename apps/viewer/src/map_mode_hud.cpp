@@ -834,8 +834,11 @@ void MapMode::State::sync_cards() {
     }
     if (live_session && live_session->order_input()) {
         const auto mode = live_session->order_input()->mode();
+        const bool orders_enabled = !live_options.land
+            || (!live_session->view_only() && battle->local_order_selection(*live_session));
         hud->set_order_mode(mode == ui::OrderMode::attack ? "attack" : mode == ui::OrderMode::attack_move ? "attack_move"
-            : mode == ui::OrderMode::waypoint ? "waypoint" : mode == ui::OrderMode::guard ? "guard" : mode == ui::OrderMode::move ? "move" : "");
+            : mode == ui::OrderMode::waypoint ? "waypoint" : mode == ui::OrderMode::guard ? "guard" : mode == ui::OrderMode::move ? "move" : "",
+            orders_enabled);
     }
     if (battle->production_station()) {
         if (EawrUnitCards* cards = hud->unit_cards(); cards && production_menu_cache.refresh(battle->build_buttons())) {

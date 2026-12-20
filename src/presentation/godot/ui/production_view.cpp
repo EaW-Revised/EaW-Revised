@@ -259,6 +259,8 @@ bool EawrProductionPanel::_has_point(const Vector2& point) const { return target
 
 bool EawrProductionPanel::on_pane_art(const Vector2& point) const {
     if (!pane_open_ || !setup_.pane || !setup_.placement) return false;
+    // The rectangle is pane art only when we draw the land fallback strip.
+    if (!setup_.pane->population && pane_population_rect_.has_point(point)) return true;
     const model::ShellPlacement placement = pane_placement();
     const auto screen_point = [&placement](const data::ui::ShellVertex& vertex) {
         const model::ReferencePoint at = model::shell_point_to_screen(vertex.position.x, vertex.position.y, placement);
@@ -452,6 +454,7 @@ void EawrProductionPanel::update_text() {
         String::utf8(tech_text_.c_str()), setup_.placement(), setup_.space(), 1.0F, false,
         land_credits ? &tactical_credits_.text_rect : nullptr);
     // PU-66: the pool slots' "x<n>" and the population, on the open pane only.
+    pane_population_rect_ = {};
     if (setup_.pane) {
         const model::HudReinforcePane& pane = *setup_.pane;
         if (pane.close && pane.close_text) {
@@ -479,12 +482,22 @@ void EawrProductionPanel::update_text() {
             const String value = pane_open_ ? String(view_.population.c_str()) : String();
             const float x = look.text.rect.x + look.text.rect.width + look.text_offset.x;
             const float y = look.text.rect.y + look.text.rect.height / 2.0F + look.text_offset.y;
-            draw_text(population_text_, value, rect2(model::shell_to_screen({x, y - 6.0F, 60.0F, 12.0F}, pane_placement())),
+            if (!value.is_empty()) pane_population_rect_ = pane_screen({x, y - 6.0F, 60.0F, 12.0F});
+            draw_text(population_text_, value, pane_population_rect_,
                       HORIZONTAL_ALIGNMENT_LEFT, look.text.colour, look.text.point_size, look.text.outline);
             // #7190: a refused drop names its reason under the population, while the pane is open.
             const String refusal = pane_open_ ? String::utf8(view_.refusal.c_str()) : String();
             draw_text(refusal_text_, refusal, rect2(model::shell_to_screen({x - 40.0F, y + 8.0F, 220.0F, 12.0F}, pane_placement())),
                       HORIZONTAL_ALIGNMENT_LEFT, look.text.colour, look.text.point_size, look.text.outline);
+        } else if (setup_.land_population_header && pane.slots.size() >= model::pool_columns) {
+            const auto& first = pane.slots.front().rect;
+            const auto& last = pane.slots[model::pool_columns - 1].rect;
+            const float top = first.y + first.height;
+            const String value = pane_open_ ? String(view_.population.c_str()) : String();
+            if (!value.is_empty())
+                pane_population_rect_ = pane_screen({first.x, top, last.x + last.width - first.x, 14.0F});
+            draw_text(population_text_, value, pane_population_rect_, HORIZONTAL_ALIGNMENT_CENTER,
+                      pane.slot_colour, pane.slot_point_size, true);
         }
     }
 }
@@ -725,6 +738,8 @@ void EawrProductionPanel::_draw() {
             draw_texture_rect(icon, rect2(model::shell_to_screen({x, y, size.x, size.y}, placement)), false);
         }
     }
+    if (!pane.population && pane_population_rect_.has_area())
+        draw_rect(pane_population_rect_, Color(0.08F, 0.10F, 0.12F, 0.92F));
 }
 
 std::optional<Rect2> EawrProductionPanel::control_rect(const std::string& name) const {
@@ -764,6 +779,7 @@ std::string EawrProductionPanel::report_json() const {
            << ", \"art_buffer_work\": " << art_buffer_work_
            << ", \"credits\": " << (view_.credits ? json(*view_.credits) : std::string("null"))
            << ", \"population\": " << json(view_.population)
+           << ", \"pane_population_rect\": " << rect_json(pane_population_rect_)
            << ", \"tactical_population\": " << json(view_.tactical_population)
            << ", \"tactical_credits_rect\": " << rect_json(tactical_credits_.text_rect)
            << ", \"credits_shown\": " << json(view_.credits_shown)
