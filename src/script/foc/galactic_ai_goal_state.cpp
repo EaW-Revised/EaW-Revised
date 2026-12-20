@@ -1052,9 +1052,11 @@ core::Result<void> GoalStateContributor::validate(const Engine& e, const detail:
             + std::to_string(location.line()) + ")");
     };
     try {
-        const auto running = e.ordered_runtime(&PlayerAi::running);
-        const auto taskforces = e.ordered_runtime(&PlayerAi::taskforces);
-        const auto blocks = e.ordered_runtime(&PlayerAi::blocks);
+        // This check looks rows up by id: keyed copies of the id-ordered rows.
+        const auto keyed = [](const auto& rows) { return std::map(rows.begin(), rows.end()); };
+        const auto running = keyed(e.ordered_runtime(&PlayerAi::running));
+        const auto taskforces = keyed(e.ordered_runtime(&PlayerAi::taskforces));
+        const auto blocks = keyed(e.ordered_runtime(&PlayerAi::blocks));
         std::map<std::uint64_t, std::uint64_t> instances;
         for (const auto& owner : e.players_) for (const auto& [id, row] : owner.plan_of_instance)
             check(instances.emplace(id, row).second);

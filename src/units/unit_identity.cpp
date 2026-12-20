@@ -1352,6 +1352,18 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
     }
     // #10877: keep the old bytes for tables without ordinary land clearance, including jump-only offsets.
     if (tables.domain == sim::tactical::BattleDomain::land) {
+        const auto has_spans = [](const LandCompany& company) {
+            return std::any_of(company.locomotion.begin(), company.locomotion.end(),
+                [](const LandLocomotionData& row) { return row.overall_length || row.overall_width; });
+        };
+        if (std::any_of(tables.land_companies.begin(), tables.land_companies.end(), has_spans)) {
+            out.text("land-ground-pose-v1");
+            out.each(tables.land_companies, [&](const LandCompany& company) {
+                out.each(company.locomotion, [&](const LandLocomotionData& row) {
+                    out.fixed(row.overall_length); out.fixed(row.overall_width);
+                });
+            });
+        }
         const auto has_clearance = [](const LandCompany& company) {
             return std::any_of(company.locomotion.begin(), company.locomotion.end(),
                 [](const LandLocomotionData& row) { return row.clearance.has_value(); });

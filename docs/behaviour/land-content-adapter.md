@@ -48,7 +48,12 @@ identity. Absent and nonpositive values leave the member on the terrain.
 - LR13-13. A raised `WALK_LOCOMOTOR` member uses positive `Hover_Height`.
   [LR13-12/13](../research/land/R13-land-locomotion-animation.md) put the water
   floor **before** the addition, only when the movement class admits Water.
-  The current approximation uses the centre sample and omits the body tilt correction.
+- LR13-12. Positive scaled `Overall_Length` and `Overall_Width` independently enable pitch and roll.
+  Opposite samples follow the heading and lateral axes. The physical root gains one fifth
+  of the absolute longitudinal rise before hover clearance. No temporal filter or angle
+  cap was observed in the ground query. Blocked arms use the project segment test
+  and a fixed-point search for the last admitted reach, an approximation at cell edges.
+  The viewer consumes the resulting physical transform. No per-foot solver is implied.
 - LR8-08. [Transport preparation](../research/land/R8-garrison-edge-cases.md)
   requests downward hover for loading and unloading. The project keeps a
   `GARRISON_HOVER` host and boarding members grounded from admission through

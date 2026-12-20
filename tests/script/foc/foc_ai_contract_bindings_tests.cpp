@@ -786,6 +786,32 @@ void time_till_dead_bindings() {
 }
 
 
+// Take_Damage(amount, hardpoint) resolves the mesh from the type with the LOWEST TypeId that names the hardpoint
+// (the order an ordered type table gave); Host::types is a hash table, so the choice must not follow its iteration.
+void hardpoint_mesh_lowest_type() {
+    World world;
+    auto base = world.host->setup.content.types.front();
+    std::vector<foc::AiType> types;
+    for (const std::uint64_t id : {41u, 7u, 93u, 18u, 3u, 77u, 56u, 12u, 64u, 29u, 88u, 35u, 5u, 70u, 21u, 99u, 46u, 14u, 60u, 9u}) {
+        auto type = base;
+        type.type_id = id;
+        type.name = "T" + std::to_string(id);
+        type.hardpoint_ids = {"HP_OTHER", "HP_SHARED"};
+        type.hardpoint_meshes = {"OTHER_" + std::to_string(id), "MESH_" + std::to_string(id)};
+        types.push_back(type);
+    }
+    types.back().hardpoint_ids = {"HP_ONLY_NINE"};
+    types.back().hardpoint_meshes = {"MESH_NINE"};
+    world.host->setup.content.types = types;
+    world.host->types.clear();
+    for (const auto& entry : world.host->setup.content.types) world.host->types.emplace(entry.type_id, &entry);
+    expect(world.host->hardpoint_mesh("HP_SHARED") == std::optional<std::string>("MESH_3"),
+        "Take_Damage: a hardpoint several types name resolves from the lowest TypeId (3)");
+    expect(world.host->hardpoint_mesh("HP_ONLY_NINE") == std::optional<std::string>("MESH_NINE"),
+        "Take_Damage: a hardpoint one type names resolves from that type");
+    expect(!world.host->hardpoint_mesh("HP_NONE").has_value(), "Take_Damage: an unknown hardpoint has no mesh");
+}
+
 // FH-23: Get_Hull answers the lower of the health share and the destroyable hardpoints' share for a type that dies with its
 // hardpoints, the health share for any other. TL-09: the calling script reads its own Take_Damage at once, and each read is
 // what the session leaves once it applies the queued commands.

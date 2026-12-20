@@ -87,6 +87,26 @@ session's hashes are the same with or without it (UI-07).
 | BP-08 | Beams draw as additive triangles with no culling; the depth test is skipped only by a debug switch with a steep camera, so the remake always tests depth. PB-09. |
 | BP-09 | Projectiles are `HIDE_WHEN_FOGGED`. The remake shows a projectile while the local player sees its shooter or its target (U-02). |
 
+**BP-06 sampling evidence (legacy EAWR-11056).** The red cell of the effective
+`W_Laser_Pill.dds` has a peak red value of 239 at mip 4. At mip 5 all four
+texels are (82, 16, 41). Blending the two concentrates the light in a brighter
+centre. The beam batch uses bilinear filtering within the nearest mip as an
+approximation to the measured profile. The precise retail sampler state is
+unverified. The additive pass and [scene bloom](../rendering.md#bloom) already
+apply to these triangles. There is no separate glow geometry in this model.
+
+Lossless RGB captures of the original on Naboo at 1280 × 720, Highest, initial
+land zoom, show the following medians for horizontal outgoing fire. Count the
+connected pixels whose red channel rises by more than 15 of 255 above the
+same terrain without the shot. This is a measurement threshold, not a shader
+cutoff. Samples count frames of travel, including multiple views of a shot.
+
+| Weapon | Samples | Visible length × width (px) | Area (px) | Peak red gain |
+|---|---:|---:|---:|---:|
+| Rebel trooper | 29 | 8 × 3 | 20 | 86 |
+| T2-B | 61 | 8 × 3 | 20 | 92 |
+| Rebel anti-vehicle turret | 25 | 28 × 7 | 146 | 187 |
+
 ### Hits
 
 | ID | Rule |

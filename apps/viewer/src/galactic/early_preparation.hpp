@@ -3,7 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
-#include <future> // also std::function
+#include <future>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -18,7 +18,30 @@ template<class Request, class Result>
 class EarlyPreparation {
 public:
     // Any thread; returns nothing when it cannot prepare the request or sees `cancelled` set.
-    using Prepare = std::function<std::optional<Result>(const Request&, const std::atomic<bool>& cancelled)>;
+    // Any callable of that shape. Not std::function: <functional> is not allowed in a project header, and Apple's libc++
+    // does not bring it in with <future>. Copies share the callable; one job runs at a time.
+    class Prepare final {
+    public:
+        template<class Function>
+        Prepare(Function function) : held_(std::make_shared<Held<Function>>(std::move(function))) {}
+        std::optional<Result> operator()(const Request& request, const std::atomic<bool>& cancelled) const {
+            return held_->run(request, cancelled);
+        }
+
+    private:
+        struct Callable {
+            virtual ~Callable() = default;
+            virtual std::optional<Result> run(const Request&, const std::atomic<bool>&) const = 0;
+        };
+        template<class Function> struct Held final : Callable {
+            explicit Held(Function value) : function(std::move(value)) {}
+            std::optional<Result> run(const Request& request, const std::atomic<bool>& cancelled) const override {
+                return function(request, cancelled);
+            }
+            Function function;
+        };
+        std::shared_ptr<const Callable> held_;
+    };
     static constexpr std::chrono::milliseconds default_settle{300};
 
     explicit EarlyPreparation(Prepare prepare, const std::chrono::milliseconds settle = default_settle)

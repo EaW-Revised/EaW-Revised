@@ -708,12 +708,9 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
                 || (member.state == LandWalkState::deployed) != complete
                 || member.deployment_frame.raw() != static_cast<std::int64_t>(ticks) * Fixed::scale)
                 throw Invalid("land deployment progress disagrees with clip");
-            Fixed degrees;
-            if (!math::try_multiply(member.facing, Fixed::from_raw(360 * Fixed::scale), degrees))
-                throw Invalid("invalid land deployment facing");
-            const auto rotation = yaw_rotation(degrees);
-            const auto height = restored->occupancy.terrain().height_at(member.position.x, member.position.y);
-            if (!rotation || rotation.value() != body->state.rotation || height.value_or(Fixed{}) != body->state.position.z)
+            auto expected = body->state;
+            if (!restored->pose_deployment(expected, member)
+                || expected.rotation != body->state.rotation || expected.position.z != body->state.position.z)
                 throw Invalid("land deployment pose disagrees with movement");
         };
         for (const auto& member : restored->movement.members()) {

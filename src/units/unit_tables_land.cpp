@@ -512,7 +512,11 @@ LandLocomotionData Loader::land_locomotion(Object& object) {
     const auto ordinary = locomotor_behavior(object);
     if (!multiple || iequals(ordinary, trim(object.text("Primary_Locomotor_Name")))) {
         if (iequals(ordinary, "FLYING_LOCOMOTOR")) member.clearance = object.retail_float("Hover_Offset", report_);
-        else if (iequals(ordinary, "WALK_LOCOMOTOR")) member.clearance = object.retail_float("Hover_Height", report_);
+        else if (iequals(ordinary, "WALK_LOCOMOTOR")) {
+            member.clearance = object.retail_float("Hover_Height", report_);
+            member.overall_length = object.retail_float("Overall_Length", report_);
+            member.overall_width = object.retail_float("Overall_Width", report_);
+        }
     }
     // LSL-P1: the retail float parse; the authored value is kept as parsed, its meaning applies in the adapter.
     member.acceleration = object.retail_float("OverrideAcceleration", report_);

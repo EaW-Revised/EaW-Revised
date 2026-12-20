@@ -169,6 +169,8 @@ struct LandLocomotionData final {
     Fixed start_clip_fps{};
     // Ordinary land member clearance in world units. Secondary jump and landing transport heights are separate.
     std::optional<Fixed> clearance;
+    // LR13-12: authored sampling spans, converted to world units by the land binding.
+    std::optional<Fixed> overall_length, overall_width;
     bool clearance_from_water{}; // LR13-12/13: bound walk class admits Water
     bool operator==(const LandLocomotionData&) const = default;
 };

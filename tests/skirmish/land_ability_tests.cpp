@@ -1599,6 +1599,71 @@ void deployment_fire(const std::shared_ptr<const LandTerrain>& terrain) {
         live->stop();
         expect(!live->failure() && live->rejected_orders().empty(), "WLAB-17: local deployment and cancellation admitted");
     }
+    // LC-31: an enemy structure clips the launcher's front sample until the lethal shot.
+    // Save on that very tick, before another movement publication can hide a stale transform.
+    {
+        auto manual = scene(false, false);
+        auto& chassis = manual.content.land.companies.front().company;
+        chassis.members.front().locomotor = "WALK_LOCOMOTOR";
+        chassis.locomotion.resize(chassis.members.size());
+        chassis.locomotion.front().overall_length = whole(160);
+        LandTerrainInput ramp;
+        ramp.width = 48; ramp.height = 40; ramp.spacing = whole(20);
+        ramp.movement_masks = {{"walker", walker}};
+        ramp.surfaces.resize(48 * 40); ramp.passability.assign(48 * 40, clear);
+        for (int j = 0; j < 48 * 40; ++j) ramp.heights.push_back(whole(j % 48));
+        manual.content.land_terrain = std::make_shared<const LandTerrain>(take(LandTerrain::build(std::move(ramp))));
+        auto& target = manual.setup.units[1];
+        target.type_id = enemy_member;
+        target.position = {whole(210), whole(150), whole(18)};
+        manual.content.land.static_objects = {enemy_member};
+        LandOccupation blocker;
+        blocker.object = target.entity_id;
+        blocker.primary_passability = wall;
+        for (std::uint32_t y = 5; y <= 9; ++y) blocker.primary_cells.push_back(y * 48 + 10);
+        manual.content.land.occupations.push_back(blocker);
+        for (auto& health : manual.content.durability.profiles)
+            if (health.type_id == enemy_member) health.max_hull = whole(1);
+        // Aim above the ramp at the centre of a tall structure. Only the launcher can fire.
+        for (auto& gun : manual.content.combat.profiles) {
+            if (gun.type_id == member_a) {
+                gun.weapons.front().shot->damage_type = 0;
+                gun.weapons.front().cone_width = whole(360);
+                gun.weapons.front().cone_height = whole(180);
+            } else {
+                gun.weapons.clear();
+                if (gun.type_id == member_b) gun.living_projectile_collision = false;
+                else gun.collision = CollisionBox{{whole(-10), whole(-10), whole(-10)}, {whole(10), whole(10), whole(10)}};
+            }
+        }
+        Driver driver(std::move(manual));
+        auto& session = driver.session;
+        driver.step(serial);
+        const auto id = find_ids(session).a;
+        const auto members = session.land_movement()->members();
+        const auto launcher = std::ranges::find(members, id, &LandMovingMember::object);
+        if (launcher == members.end()) throw std::runtime_error("missing slope launcher");
+        const auto root = session.land_movement()->squads()[launcher->squad].object;
+        driver.order({root}, deploy);
+        driver.step(serial);
+        const auto clipped = session.unit_state(id)->position.z;
+        must(session.submit({{session.completed_tick(), 1, driver.sequence++}, {root}, AttackPayload{blocker.object}}));
+        bool fired = false;
+        for (int i = 0; i < 90 && session.unit_state(blocker.object); ++i) {
+            const auto tick = take(session.step(serial));
+            for (const auto& event : tick.snapshot->combat_events())
+                if (event.kind == CombatEventKind::weapon_fired && event.shooter == id) fired = true;
+        }
+        expect(fired, "LC-31: deployed launcher fires at the slope blocker");
+        expect(!session.unit_state(blocker.object), "LC-31: the lethal shot removes the static blocker");
+        expect(session.unit_state(id)->position.z > clipped,
+            "LC-31: destruction opens the sample arm and lifts the deployed body on the same tick");
+        const auto saved = checkpoint_bytes(session);
+        const auto identities = checkpoint::tactical_identities(driver.scene.setup.content_identity);
+        auto peer = take(checkpoint::load_tactical_checkpoint(saved, identities, factory(driver.scene.content), serial));
+        expect(peer.work.resimulated_ticks == 0 && checkpoint_bytes(peer.session) == saved,
+            "LC-31: destruction-tick deployment restores against the final occupancy");
+    }
     for (const auto& [mount, mobile_body] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
         auto manual = scene(mount, mobile_body);
         // The old packed attack expectation was contradicted for the single launcher.

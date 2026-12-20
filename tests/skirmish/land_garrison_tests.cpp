@@ -479,6 +479,44 @@ void resident_host_contracts() {
     }
 }
 
+void member_slope_contracts() {
+    const sim::InlineExecutor serial;
+    auto fx = transport_fixture();
+    auto& company = fx.tables.land.companies.back().company;
+    company.members.front().locomotor = "WALK_LOCOMOTOR";
+    company.locomotion.resize(1);
+    auto& pose = company.locomotion.front();
+    LandTerrainInput ramp;
+    ramp.width = fx.field.columns; ramp.height = fx.field.rows; ramp.spacing = whole(20);
+    ramp.movement_masks = {{"walker", walker}, {"hover", hover}};
+    for (std::uint32_t y = 0; y < ramp.height; ++y) {
+        for (std::uint32_t x = 0; x < ramp.width; ++x) {
+            ramp.heights.push_back(whole(5 * x + y)); ramp.surfaces.push_back(0); ramp.passability.push_back(clear);
+        }
+    }
+    fx.tables.land_terrain = std::make_shared<const LandTerrain>(take(LandTerrain::build(std::move(ramp))));
+    const auto check = [&](int length, int width, int raised, int lift, const char* message) {
+        pose.overall_length = whole(length); pose.overall_width = whole(width); pose.clearance = whole(raised);
+        auto session = take(TacticalSession::create(fx.initial, fx.tables));
+        const auto host = transport_host(session).object;
+        const auto initial = session.unit_state(host).value();
+        const auto ground = fx.tables.land_terrain->height_at(initial.position.x, initial.position.y).value();
+        expect((length ? initial.rotation.y < Fixed{} : initial.rotation.y == Fixed{})
+            && (width ? initial.rotation.x > Fixed{} : initial.rotation.x == Fixed{})
+            && initial.position.z.raw() == ground.raw() + whole(raised + lift).raw(), message);
+        static_cast<void>(take(session.step(serial)));
+        expect(session.unit_state(host)->rotation == initial.rotation && session.unit_state(host)->position == initial.position,
+            "slope does not accumulate at rest");
+        roundtrip(session, fx, serial, "the tilted physical pose survives restore");
+    };
+    check(40, 20, 0, 2, "tracked tank pitches and rolls");
+    check(80, 40, 0, 4, "long wheeled chassis uses its own longitudinal span");
+    check(40, 40, 7, 2, "hover clearance stacks with terrain lift");
+    check(40, 0, 0, 2, "zero-width walker pitches without rolling");
+    check(0, 0, 0, 0, "infantry without sampling spans stays upright");
+    check(0, 40, 0, 0, "modded width-only body rolls without lift");
+}
+
 void member_clearance_contracts() {
     const sim::InlineExecutor serial;
     auto fx = transport_fixture();
@@ -1738,6 +1776,7 @@ int main() {
         exit_contracts();
         fade_contracts();
         resident_host_contracts();
+        member_slope_contracts();
         member_clearance_contracts();
         transport_contracts();
         player_garrison_contracts();

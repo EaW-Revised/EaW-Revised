@@ -16,6 +16,7 @@
 #include "galactic_ai_selector_runtime.hpp"
 #include "eawr/script/foc/galactic_ai.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <array>
 #include <functional>
@@ -1574,27 +1575,35 @@ private:
     [[nodiscard]] Plan* mutable_plan_of_instance(std::uint64_t);
     [[nodiscard]] AttackPositioning* positioning(sim::EntityId);
     template<class T> auto ordered_runtime(std::map<std::uint64_t, T> PlayerAi::* member) {
-        std::map<std::uint64_t, T*> result;
+        // Every player's rows in id order. A sorted vector, not a map: this runs several times per tick over every block.
+        std::vector<std::pair<std::uint64_t, T*>> result;
         auto* turn = staged();
         for (const auto& selected : players_) {
             auto* owner = player_ai(selected.player); if (!owner) continue;
             for (auto& [id, row] : owner->*member) {
                 if (turn && selected.player != turn->owner) ++turn->reads.row_scans;
-                if (!result.emplace(id, &row).second) throw std::logic_error("duplicate AI runtime identity");
+                result.emplace_back(id, &row);
             }
         }
+        std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        if (std::adjacent_find(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.first == b.first; }) != result.end())
+            throw std::logic_error("duplicate AI runtime identity");
         return result;
     }
     template<class T> auto ordered_runtime(std::map<std::uint64_t, T> PlayerAi::* member) const {
-        std::map<std::uint64_t, const T*> result;
+        // Every player's rows in id order. A sorted vector, not a map: this runs several times per tick over every block.
+        std::vector<std::pair<std::uint64_t, const T*>> result;
         auto* turn = staged();
         for (const auto& selected : players_) {
             const auto* owner = player_ai(selected.player); if (!owner) continue;
             for (const auto& [id, row] : owner->*member) {
                 if (turn && selected.player != turn->owner) ++turn->reads.row_scans;
-                if (!result.emplace(id, &row).second) throw std::logic_error("duplicate AI runtime identity");
+                result.emplace_back(id, &row);
             }
         }
+        std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        if (std::adjacent_find(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.first == b.first; }) != result.end())
+            throw std::logic_error("duplicate AI runtime identity");
         return result;
     }
 

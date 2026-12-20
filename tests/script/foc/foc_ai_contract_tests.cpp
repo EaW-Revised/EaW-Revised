@@ -2561,6 +2561,7 @@ int main(int argc, char** argv) {
     freestore_unit_service();
     time_till_dead_bindings();
     hull_read_bindings();
+    hardpoint_mesh_lowest_type();
     type_range_and_hero_bindings();
     battle_object_bindings();
     layering_object_bindings();

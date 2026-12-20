@@ -352,6 +352,7 @@ void forced_object_fog();
 void freestore_unit_service();
 void time_till_dead_bindings();
 void hull_read_bindings();
+void hardpoint_mesh_lowest_type();
 void type_range_and_hero_bindings();
 void battle_object_bindings();
 void layering_object_bindings();

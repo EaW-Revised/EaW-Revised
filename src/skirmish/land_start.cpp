@@ -1433,6 +1433,8 @@ core::Result<LandStart> build_bound_land_start(const Fixture& fixture, const Lan
             const auto agrees = [&] {
                 auto bound = binding->company;
                 for (std::size_t i = 0; i < bound.locomotion.size() && i < profile->locomotion.size(); ++i) {
+                    bound.locomotion[i].overall_length = profile->locomotion[i].overall_length;
+                    bound.locomotion[i].overall_width = profile->locomotion[i].overall_width;
                     bound.locomotion[i].clearance = profile->locomotion[i].clearance;
                     bound.locomotion[i].clearance_from_water = profile->locomotion[i].clearance_from_water;
                 }

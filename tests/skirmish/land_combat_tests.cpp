@@ -1155,6 +1155,46 @@ void turret_contact(Scenario input, bool building, bool moving) {
     expect(resumed && fired, "a land turret acquires, turns, restores and fires from its rotated muzzle");
 }
 
+void turret_move_stop(Scenario input) {
+    input.content.combat.profiles.front().weapons.clear();
+    input.setup.units[1].position = {whole(190), whole(190), {}};
+    auto session = take(TacticalSession::create(input.setup, input.content));
+    const auto members = session.land_movement()->members();
+    const auto shooter = members.front().object, victim = members.back().object;
+    sim::InlineExecutor executor;
+    take(session.step(executor));
+    const auto due = session.combat_state(shooter)->next_scan_frame;
+    testing::require(due >= logical_frames_per_second && session.combat_state(shooter)->attack_target == victim,
+        "the first opportunity scan acquires the enemy and sets a deadline");
+    const MovePayload move{{whole(260), whole(100), {}}};
+    must(session.submit({{3, 1, 1}, {1}, move}));
+    must(session.submit({{due - 1, 1, 2}, {1}, move}));
+    must(session.submit({{due + 3, 1, 3}, {1}, StopPayload{}}));
+    Fixed previous{};
+    for (std::uint64_t tick = 1; tick < due + logical_frames_per_second; ++tick) {
+        const auto frame = take(session.step(executor));
+        testing::require(frame.diagnostics.empty(), "turret Move and Stop orders are accepted");
+        for (const auto& unit : frame.snapshot->instances()) {
+            if (unit.entity_id != shooter) continue;
+            const auto& turret = unit.object_turret;
+            const bool waiting = tick >= 3 && tick < due;
+            testing::require(turret && turret->target == (waiting ? invalid_entity_id : victim),
+                "Move releases the target until the original scan, Stop keeps it");
+            if (waiting) expect(session.combat_state(shooter)->next_scan_frame == due, "Move preserves the scan deadline");
+            if (tick == 3) expect(turret->yaw == previous, "the first idle turn holds yaw");
+            if (tick >= due && tick <= due + 4)
+                expect(turret->yaw > previous, "yaw advances on reacquisition and through Stop");
+            previous = turret->yaw;
+        }
+        for (const auto& event : frame.snapshot->combat_events()) {
+            if (event.kind != CombatEventKind::weapon_fired || event.shooter != shooter) continue;
+            expect(tick > due + 3 && event.target == victim, "the first aligned shot follows Stop on the same enemy");
+            return;
+        }
+    }
+    expect(false, "neither repeated Move nor Stop should impose another scan interval");
+}
+
 void synthetic_turret_contact() {
     auto input = scenario(true, 1);
     auto& shooter = input.content.combat.profiles.back();
@@ -1173,6 +1213,7 @@ void synthetic_turret_contact() {
     turret_contact(input, false, false);
     turret_contact(input, false, true);
     turret_contact(input, true, false);
+    turret_move_stop(input);
     auto armed = take(TacticalSession::create(input.setup, input.content));
     gun.object_turret.reset();
     gun.object_turret_required = false;
@@ -1343,7 +1384,9 @@ void commands_and_armor() {
     must(session.submit({{1, 1, 2}, {1}, StopPayload{}}));
     take(session.step(executor));
     expect(session.unit_state(attacker)->order.kind == OrderKind::stop && !session.combat_state(attacker)->direct
-        && session.combat_state(attacker)->attack_target == 0, "stop clears the ordered target on every member");
+        && session.unit_state(attacker)->order.target == invalid_entity_id
+        && session.combat_state(attacker)->attack_target == victim,
+        "Stop clears the explicit order but the due scan can still acquire the same enemy");
     const auto order = session.unit_state(1)->order;
     must(session.submit({{2, 1, 3}, {1}, AttackPayload{99999}}));
     const auto refused = take(session.step(executor));

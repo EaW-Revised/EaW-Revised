@@ -1106,14 +1106,9 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             if (name == nullptr) return fail("Take_Damage: invalid type for parameter 2.  Expected string.");
             const auto upper = [](std::string text) { for (char& c : text) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A')); return text; };
             const std::string wanted = upper(*name);
-            bool known = false;
-            for (const auto& entry : host->types) {
-                const AiType& candidate = *entry.second;
-                for (std::size_t i = 0; i < candidate.hardpoint_ids.size() && !known; ++i)
-                    if (candidate.hardpoint_ids[i] == wanted) { known = true; mesh = candidate.hardpoint_meshes[i]; }
-                if (known) break;
-            }
-            if (!known) return fail("Take_Damage: unknown hard point " + *name + ".");
+            const auto found = host->hardpoint_mesh(wanted);
+            if (!found) return fail("Take_Damage: unknown hard point " + *name + ".");
+            mesh = *found;
         }
         const auto fixed = numeric::to_fixed(std::get<LuaNumber>(arguments[1].data));
         if (!fixed) return fail("Take_Damage: invalid value for parameter 1.  The amount is out of range.");

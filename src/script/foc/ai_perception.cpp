@@ -676,16 +676,24 @@ Real ThreatGrid::total_force(const Host& host, const WorldView& view, std::uint6
         total_queries_.emplace(key, total);
         return total;
     }
+    // PG-06 cold: look every tracked object up once and keep its term under its owner in ascending entity order, then add
+    // the owners' terms in view player order: the same additions in the same order as walking all objects per owner.
+    std::vector<std::pair<tactical::PlayerId, std::vector<Real>>> terms;
+    for (const auto& [object, tracked] : tracked_) {
+        const ViewUnit* unit = view.find(object);
+        if (unit == nullptr) continue;
+        const AiType* company = company_type(host, *unit);
+        if (company == nullptr || (company->category_bits & category) == 0) continue;
+        auto owner = std::find_if(terms.begin(), terms.end(), [&](const auto& row) { return row.first == unit->owner; });
+        if (owner == terms.end()) owner = terms.insert(terms.end(), {unit->owner, {}});
+        owner->second.push_back(single(power_metric(company) * single(real(1) - attenuator * single(real(1) - unit->health))));
+    }
     Real total{};
     for (const detail::ViewPlayer& owner : view.players) {
         if (player != 0 && (host.neutral(player) || host.allied(player, owner.id) != friendly)) continue;
-        for (const auto& [object, tracked] : tracked_) {
-            const ViewUnit* unit = view.find(object);
-            if (unit == nullptr || unit->owner != owner.id) continue;
-            const AiType* company = company_type(host, *unit);
-            if (company == nullptr || (company->category_bits & category) == 0) continue;
-            total = single(total + single(power_metric(company) * single(real(1) - attenuator * single(real(1) - unit->health))));
-        }
+        const auto found = std::find_if(terms.begin(), terms.end(), [&](const auto& row) { return row.first == owner.id; });
+        if (found == terms.end()) continue;
+        for (const Real term : found->second) total = single(total + term);
     }
     if (preparation) total_queries_.emplace(key, total);
     return total;

@@ -17,6 +17,7 @@
 #include "eawr/sim/tactical/durability.hpp"
 #include "eawr/sim/world.hpp"
 
+#include <unordered_map>
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -184,7 +185,8 @@ struct Host {
     // SAE-02/03: borrowed immutable world during the barrier's script service.
     const tactical::TacticalSession* world{};
     std::shared_ptr<const tactical::TacticalSnapshot> snapshot;
-    std::map<tactical::TypeId, const AiType*> types;
+    // Looked up per object and evaluation (never iterated): a hash table, not an ordered tree (TR has thousands of types).
+    std::unordered_map<tactical::TypeId, const AiType*> types;
     std::map<std::string, const AiType*, std::less<>> types_by_name;
     std::map<tactical::PlayerId, const AiPlayer*> players;
     // Enemy category bit -> friendly weights (FH-30).
@@ -223,6 +225,20 @@ struct Host {
     [[nodiscard]] bool object_script_omitted(const AiType& value) const {
         return !omitted_object_scripts.empty() && omitted_object_scripts.contains(
             "Data/Scripts/GameObject/" + upper(value.lua_script) + ".lua");
+    }
+    // Take_Damage(amount, hardpoint): the type with the LOWEST TypeId whose hardpoint list names `wanted` (upper case), and
+    // the mesh of its first such hardpoint. `types` is a hash table, so the order is taken from the ids, never the iteration.
+    [[nodiscard]] std::optional<std::string> hardpoint_mesh(const std::string& wanted) const {
+        const AiType* best{};
+        tactical::TypeId best_id{};
+        std::size_t best_index{};
+        for (const auto& [id, candidate] : types) {
+            if (best != nullptr && id >= best_id) continue;
+            for (std::size_t i = 0; i < candidate->hardpoint_ids.size(); ++i)
+                if (candidate->hardpoint_ids[i] == wanted) { best = candidate; best_id = id; best_index = i; break; }
+        }
+        if (best == nullptr) return std::nullopt;
+        return best->hardpoint_meshes[best_index];
     }
     [[nodiscard]] const AiType* type(tactical::TypeId id) const {
         const auto found = types.find(id);

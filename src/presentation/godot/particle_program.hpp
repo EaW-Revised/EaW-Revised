@@ -30,7 +30,7 @@ public:
     template<class Build>
     [[nodiscard]] Entry* get(const particles::EmitterRenderPlan& plan, const bool fog, Build&& build) {
         const Key key{plan.blend, plan.phase, plan.depth_test, plan.base_level_sampling, plan.repeat_sampling,
-            fog};
+            plan.nearest_mip_sampling, fog};
         if (const auto found = entries_.find(key); found != entries_.end()) return &found->second;
         auto program = build();
         if (program.empty()) return nullptr;
@@ -38,7 +38,7 @@ public:
     }
 
 private:
-    using Key = std::tuple<particles::Blend, particles::DrawPhase, bool, bool, bool, bool>;
+    using Key = std::tuple<particles::Blend, particles::DrawPhase, bool, bool, bool, bool, bool>;
     std::map<Key, Entry> entries_;
 };
 

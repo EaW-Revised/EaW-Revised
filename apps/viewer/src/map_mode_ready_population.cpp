@@ -27,6 +27,7 @@
 #include <cctype>
 #include <filesystem>
 #include <future>
+#include <utility>
 #include <system_error>
 #include <cmath>
 #include <cstdlib>
@@ -102,6 +103,38 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
     };
     // Steps outlive this call: a nested queue is a copy of the caller's, never its address.
     const EnqueueLoadStep queue_copy = queue ? *queue : EnqueueLoadStep{};
+    // The battle effects' data job, from its launch (battle effects section) to its join (battle effects join section).
+    const auto effects_job = std::make_shared<std::shared_ptr<std::future<void>>>();
+    // Queues the join of the battle effects' data job (a poll step of its own): finish_prepare, the projectile slots, and the
+    // compose's copy of the placed ships.
+    const auto join_battle_effects = [](State& state_ref, const EnqueueLoadStep& enqueue_ref,
+                                        std::shared_ptr<std::future<void>>& job) {
+        if (!job) return;
+        State* const state_ptr = &state_ref;
+        struct JoinEffects final {
+            State* state;
+            EnqueueLoadStep enqueue;
+            std::shared_ptr<std::future<void>> future;
+            bool operator()() const {
+                if (future->wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                    enqueue(*this);
+                    wait_load_worker();
+                    return true;
+                }
+                try { future->get(); }
+                catch (const std::exception& error) {
+                    return state->fail_ready(std::string("battle effects preparation failed: ") + error.what());
+                }
+                state->battle_effects->finish_prepare();
+                state->live_session->attach_projectile_models(*state->battle_effects);
+                // The compose's copy of the placed ships, taken in the battle input section before the projectile slots
+                // were added: taken again, so it is the very list the join-first order gave (slots appended at the end).
+                state->space_place_at = state->live_session->placed_ships();
+                return true;
+            }
+        };
+        enqueue_ref(JoinEffects{state_ptr, enqueue_ref, std::exchange(job, nullptr)});
+    };
     auto* camera_slot = &space_camera_source;
     if (!section([&state, &host, &map, camera_slot]() -> bool {
         static_cast<void>(host); static_cast<void>(map); static_cast<void>(camera_slot);
@@ -219,7 +252,7 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
     state.load_report(presentation::ui::load_stage_effects, 1, 5);
         return true;
     })) return false;
-    if (!section([&state, &host, &map, camera_slot, queue_copy]() -> bool {
+    if (!section([&state, &host, &map, camera_slot, queue_copy, effects_job]() -> bool {
         static_cast<void>(host); static_cast<void>(map); static_cast<void>(camera_slot);
         MenuTimeline::detail("live section battle effects");
     // #456: so do the model projectiles' slots.
@@ -231,33 +264,17 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
     if (queue_copy) {
         // The data-only stage owns no Godot resources. Nothing else accesses the
         // effects until it is joined; the job keeps its inputs alive on teardown.
-        struct PollEffects final {
-            State* state;
-            EnqueueLoadStep enqueue;
-            std::shared_ptr<std::future<void>> future;
-            bool operator()() const {
-                if (future->wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-                    enqueue(*this);
-                    wait_load_worker();
-                    return true;
-                }
-                try { future->get(); }
-                catch (const std::exception& error) {
-                    return state->fail_ready(std::string("battle effects preparation failed: ") + error.what());
-                }
-                state->battle_effects->finish_prepare();
-                state->live_session->attach_projectile_models(*state->battle_effects);
-                state->load_report(presentation::ui::load_stage_effects, 2, 5);
-                return true;
-            }
-        };
         try {
             auto* effects = state.battle_effects.get();
             const auto* tables = state.live_session->tables();
             const auto* combat = state.live_session->combat();
-            auto future = std::make_shared<std::future<void>>(std::async(std::launch::async,
+            *effects_job = std::make_shared<std::future<void>>(std::async(std::launch::async,
                 [effects, tables, combat] { effects->prepare_data(*tables, *combat); }));
-            queue_copy(PollEffects{&state, queue_copy, std::move(future)});
+            // The join is queued after the battle input, fog and audio sections (below), which run on this thread
+            // meanwhile. None of them reads or writes what prepare_data writes (the effects' own tables, looks and
+            // decoded textures); the emitters only read the particle detail set above. The join stays before the
+            // population compose: attach_projectile_models adds the projectile slots to the placed ships.
+            state.load_report(presentation::ui::load_stage_effects, 2, 5);
         } catch (const std::exception& error) {
             return state.fail_ready(std::string("battle effects worker failed: ") + error.what());
         }
@@ -318,6 +335,12 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
         MenuTimeline::detail("live section battle audio");
     state.prepare_battle_audio(host, queue_copy);
     if (!queue_copy) state.load_report(presentation::ui::load_stage_effects, 5, 5);
+        return true;
+    })) return false;
+    if (!section([&state, &host, &map, camera_slot, queue_copy, effects_job, join_battle_effects]() -> bool {
+        static_cast<void>(host); static_cast<void>(map); static_cast<void>(camera_slot);
+        MenuTimeline::detail("live section battle effects join");
+        join_battle_effects(state, queue_copy, *effects_job);
         return true;
     })) return false;
     if (queue) (*queue)([&state]() -> bool {

@@ -12,6 +12,8 @@
 #include "eawr/core/object_type_crc.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/sim/math/trig.hpp"
+#include "eawr/sim/tactical/fighters.hpp"
+#include "eawr/sim/tactical/land_path.hpp"
 #include "eawr/sim/replay.hpp"
 
 #include <algorithm>
@@ -27,19 +29,87 @@ core::Result<void> invalid(const char* message) {
     return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_setup, message));
 }
 
-// #10877: the terrain-relative component of LR6-15 and LR13-12/13. Recompute from the current ground
-// sample, never the previous tick's Z. The movement paths and command wrappers stay planar.
-bool raise_land_member(const session_detail::LandSession& land, UnitState& state) {
-    const auto found = land.member_clearance.find(state.type_id);
-    if (found == land.member_clearance.end()) return true;
-    const auto& water = land.occupancy.terrain().water();
-    auto& z = state.position.z;
-    if (water && water->mode && found->second.from_water) z = std::max(z, water->height);
-    if (!math::try_add(z, found->second.height, z)) return false;
-    if (water && water->mode && found->second.flying) z = std::max(z, water->height);
-    return true;
+// LR13-12. Sample each side independently. Shorten a blocked arm to the admitted portion
+// of the line, with no body radius. A zero reach contributes the centre sample.
+struct GroundSample { Fixed reach, height; };
+GroundSample ground_sample(const LandOccupancy& grid, const LandMovingMember& member, Vec2 axis,
+    Fixed reach, Fixed centre, bool from_water) {
+    const auto& terrain = grid.terrain();
+    GroundSample result{Fixed{}, centre};
+    const auto sample = [&](Fixed distance) {
+        Fixed dx, dy;
+        Vec2 at;
+        if (!math::try_multiply(axis.x, distance, dx) || !math::try_multiply(axis.y, distance, dy)
+            || !math::try_add(member.position.x, dx, at.x) || !math::try_add(member.position.y, dy, at.y)) return false;
+        const auto z = terrain.height_at(at.x, at.y);
+        if (!z || !land_segment_admitted(grid, member.position, at, Fixed{}, member.mask)) return false;
+        result = {distance, from_water ? std::max(*z, terrain.water()->height) : *z};
+        return true;
+    };
+    if (!sample(reach)) {
+        while (reach.raw() - result.reach.raw() > 1) {
+            const auto mid = Fixed::from_raw(result.reach.raw() + (reach.raw() - result.reach.raw()) / 2);
+            if (!sample(mid)) reach = mid;
+        }
+    }
+    return result;
+}
 }
 
+// Rebuild from the planar pose, never from a previously lifted or tilted body.
+bool session_detail::LandSession::pose_deployment(UnitState& state, const LandMovingMember& member) const {
+    Fixed degrees;
+    if (!math::try_multiply(member.facing, Fixed::from_raw(360 * Fixed::scale), degrees)) return false;
+    const auto rotation = yaw_rotation(degrees);
+    if (!rotation) return false;
+    state.rotation = rotation.value();
+    state.position.z = occupancy.terrain().height_at(member.position.x, member.position.y).value_or(Fixed{});
+    return pose_member(state, member, false);
+}
+
+bool session_detail::LandSession::pose_member(UnitState& state, const LandMovingMember& member, bool grounded) const {
+    const auto found = member_clearance.find(state.type_id);
+    if (found == member_clearance.end()) return true;
+    const auto& pose = found->second;
+    const auto& water = occupancy.terrain().water();
+    const bool floor = water && water->mode && pose.from_water;
+    auto& z = state.position.z;
+    if (floor) z = std::max(z, water->height);
+    if (!pose.flying && (pose.length > Fixed{} || pose.width > Fixed{})) {
+        const auto centre = z;
+        const auto direction = math::sin_cos_turn(member.facing);
+        const auto neg = [](Fixed value) { return Fixed::from_raw(-value.raw()); };
+        constexpr auto degrees = Fixed::from_raw(360 * Fixed::scale);
+        CraftState facing;
+        // Local +X is forward. Positive pitch drops the nose, positive roll lifts local +Y.
+        const auto slope = [&](Fixed span, Vec2 axis, Fixed& angle, bool longitudinal) {
+            if (span.raw() <= 0) return true;
+            const auto half = Fixed::from_raw(span.raw() / 2);
+            const auto a = ground_sample(occupancy, member, axis, half, centre, floor);
+            const auto b = ground_sample(occupancy, member, {neg(axis.x), neg(axis.y)}, half, centre, floor);
+            Fixed rise, run;
+            if (!math::try_subtract(a.height, b.height, rise) || !math::try_add(a.reach, b.reach, run)) return false;
+            if (rise == Fixed{}) return true;
+            const auto turns = math::atan2_turn(rise, run);
+            if (!turns || !math::try_multiply(turns.value(), degrees, angle)) return false;
+            if (!longitudinal) return true;
+            // LR13-13: the lift depends on the longitudinal samples alone.
+            const auto lift = rise.raw() / 5;
+            return math::try_add(z, Fixed::from_raw(lift < 0 ? -lift : lift), z);
+        };
+        if (!slope(pose.length, {neg(direction.cosine), neg(direction.sine)}, facing.pitch, true)
+            || !slope(pose.width, {neg(direction.sine), direction.cosine}, facing.roll, false)) return false;
+        if (facing.pitch != Fixed{} || facing.roll != Fixed{}) {
+            if (!math::try_multiply(member.facing, degrees, facing.yaw)) return false;
+            const auto rotation = craft_rotation(facing);
+            if (!rotation) return false;
+            state.rotation = rotation.value();
+        }
+    }
+    if (grounded) return true;
+    if (!math::try_add(z, pose.height, z)) return false;
+    if (water && water->mode && pose.flying) z = std::max(z, water->height);
+    return true;
 }
 
 namespace {
@@ -313,7 +383,7 @@ core::Result<void> TacticalSession::Impl::spawn_land_company(const LandTerrain& 
                     return invalid("land unique-ground passenger attachment failed");
             }
             live.push_back(new_unit(state, 0));
-            if (!raise_land_member(*land, live.back().state)) return invalid("land member clearance overflow");
+            if (!land->pose_member(live.back().state, member, false)) return invalid("land member clearance overflow");
             masks.push_back(member.mask);
             largest = std::max(largest, member.profile.radius);
             if (!math::try_multiply(member.profile.radius, member.profile.radius, a)
@@ -1063,6 +1133,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 detail::diagnostic(diagnostic_codes::invalid_command, "land stop rejected"));
             // Stop cancels a held destination without restarting the exit clock.
             const auto start = stop && launcher != artillery.end() ? unit->state.order.issued_tick : tick;
+            const bool replacing_attack = unit->state.order.kind == OrderKind::attack;
             unit->state.order = Order{};
             unit->state.order.issued_tick = start;
             if (move) {
@@ -1098,8 +1169,11 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 static_cast<void>(land->movement.set_formation(index, 0, {}));
                 unit->state.order.kind = OrderKind::stop;
             }
-            if (!packing) land->combat_state.targets[id] = {attack ? attack->target : invalid_entity_id,
-                attack ? tick : tick + land_opportunity_scan_frames};
+            // Move releases the target. Stop ends a directed attack but leaves a
+            // passive contact alone. Neither restarts the LC-30 opportunity clock.
+            const bool release_target = move || replacing_attack;
+            if (!packing && attack) land->combat_state.targets[id] = {attack->target, tick};
+            else if (!packing && release_target) land->combat_state.targets[id].first = invalid_entity_id;
             // Commands are sparse ordered commits. The ordinary member target/fire service is partitioned.
             for (const auto& member : land->movement.members()) if (member.squad == index) {
                 const auto child = std::lower_bound(live.begin(), live.end(), member.object,
@@ -1113,11 +1187,11 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                     if (slot && child->abilities->slots[*slot].active)
                         static_cast<void>(deactivate_ability(held->abilities[*slot], child->abilities->slots[*slot], tick));
                 }
-                if (child->combat) {
+                if (child->combat && (attack || release_target)) {
                     child->combat->attack_target = attack ? attack->target : invalid_entity_id;
                     child->combat->attack_hardpoint = attack ? attack->hardpoint : no_hardpoint;
                     child->combat->direct = attack != nullptr;
-                    child->combat->next_scan_frame = tick;
+                    if (attack) child->combat->next_scan_frame = tick;
                     for (auto& weapon : child->combat->weapons) weapon.opportunity.target = invalid_entity_id;
                 }
             }
@@ -1314,11 +1388,11 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 const auto rotation = yaw_rotation(degrees);
                 if (!rotation) { publication_errors[partition] = 1; continue; }
                 state.position = {position.x, position.y, land->occupancy.terrain().height_at(position.x, position.y).value_or(Fixed{})};
-                if (body && !land->member_clearance.empty() && !grounded(state.entity_id)
-                    && !grounded(squads[member->squad].object) && !raise_land_member(*land, state)) {
+                state.rotation = rotation.value();
+                if (body && !land->member_clearance.empty() && !land->pose_member(state, *member,
+                        grounded(state.entity_id) || grounded(squads[member->squad].object))) {
                     publication_errors[partition] = 1; continue;
                 }
-                state.rotation = rotation.value();
             }
         });
         if (!published) return core::Result<TacticalTick>::failure(published.error());
@@ -1334,6 +1408,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
     }
     std::vector<Event> events = std::move(command_events);
     std::vector<CombatEvent> combat_events;
+    const auto pose_revision = land->occupancy.revision();
     // G-04..G-07: the named garrison service seam, after the movement and occupancy commit and before combat.
     std::vector<EntityId> unloaded;
     if (auto garrisoned = land_garrison_service(live, executor, unloaded); !garrisoned)
@@ -1373,6 +1448,31 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
         return core::Result<TacticalTick>::failure(garrisons.error());
     if (auto landed = phases.land_reinforcements(live, events, diagnostics); !landed)
         return core::Result<TacticalTick>::failure(landed.error());
+    // A casualty or a freed pad can open a slope sample arm after publication. Restore checks
+    // stationary deployments against the final grid. Refresh only the transform, never the clip.
+    if (pose_revision != land->occupancy.revision() && !land->member_clearance.empty()) {
+        struct {
+            std::vector<LiveUnit>& units;
+            std::array<bool, tick_partition_count> invalid{};
+        } context{live, {}};
+        const auto refreshed = land_phase(executor, "land-deployment-poses", tick_partition_count, [&](std::size_t partition) {
+            const auto members = land->movement.members();
+            const auto range = partition_range(partition, members.size());
+            for (auto i = range.begin; i < range.end; ++i) {
+                const auto& member = members[i];
+                if (member.state < LandWalkState::deploying) continue;
+                auto* body = session_detail::land_live_unit(context.units, member.object);
+                if (!body || !land->pose_deployment(body->state, member)) {
+                    context.invalid[partition] = true;
+                    break;
+                }
+            }
+        });
+        if (!refreshed) return core::Result<TacticalTick>::failure(refreshed.error());
+        if (std::any_of(context.invalid.begin(), context.invalid.end(), [](bool error) { return error; }))
+            return core::Result<TacticalTick>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,
+                "invalid land deployment pose after occupancy change"));
+    }
     // WPR-51: read the final roster after completion, withdrawal, garrison exits and same-frame deployments.
     // Publish before the save boundary and the next order's splice/turn checks. No path or animation is restarted.
     if (previously_held || held_speed()) {

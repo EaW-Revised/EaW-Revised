@@ -68,6 +68,14 @@ void test_particle_program_cache() {
         }
     }
     expect(builds == 6U * 3U * 16U, "build once per blend, pass, depth, sampling, addressing and fog combination");
+    particles::EmitterRenderPlan beam;
+    beam.blend = particles::Blend::additive;
+    const auto create = [&] { return particle_program_source(beam, false, 0.01F); };
+    const auto* ordinary = cache.get(beam, false, create);
+    beam.nearest_mip_sampling = true;
+    const auto* pill = cache.get(beam, false, create);
+    expect(ordinary && pill && pill != ordinary && pill->program.find("round(textureQueryLod") != std::string::npos
+        && ordinary->program.find("textureQueryLod") == std::string::npos, "beam sampling has its own additive program");
 }
 
 void test_collapsed_opaque_quad() {

@@ -525,6 +525,7 @@ BattleEffects::Batch* BattleEffects::batch(const Render render) {
         plan.depth_test = true;
         plan.depth_write = false;
         plan.texture = render == Render::kite ? "p_particle_master.tga" : "W_Laser_Pill.tga";
+        plan.nearest_mip_sampling = render == Render::beam;
         plan.drawable = true;
         target.resource = backend_->create_emitter(plan);
         if (target.resource == 0) {

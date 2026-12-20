@@ -429,7 +429,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
                 for (const auto tag : {"Max_Speed", "Max_Rate_Of_Turn", "OverrideAcceleration", "OverrideDeceleration",
                     "Scale_Factor", "Custom_Soft_Footprint_Radius", "Custom_Hard_XExtent", "Custom_Hard_YExtent",
                     "FormationSpacing", "Walk_Transition", "Has_Pre_Turn_Anim", "Stopped_Rate_Of_Turn", "UnitCollisionClass",
-                    "Hover_Height", "Hover_Offset"})
+                    "Hover_Height", "Hover_Offset", "Overall_Length", "Overall_Width"})
                     if (equal(row.field, tag)) return fail(row.owner, row.field, row.reason);
             }
             if (member.stay_in_transport) return fail(member.type, "Stay_In_Transport_During_Ground_Battle", "transport-only member needs transport creation/unload");
@@ -447,9 +447,12 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
             const auto movement = std::find_if(result.movement_masks.begin(), result.movement_masks.end(),
                 [&](const auto& row) { return equal(row.name, member.movement_class); });
             if (movement == result.movement_masks.end()) return fail(member.type, "MovementClass", "class has no authored mask");
-            if (authored.clearance) {
+            if (authored.clearance || authored.overall_length || authored.overall_width) {
                 auto& pose = binding.company.locomotion[i];
-                pose.clearance = std::clamp(*authored.clearance, Fixed{}, land_physical_limit);
+                const auto factor = authored.scale_factor.value_or(type_default_scale_factor);
+                if (authored.overall_length) pose.overall_length = land_saturated_product(*authored.overall_length, factor);
+                if (authored.overall_width) pose.overall_width = land_saturated_product(*authored.overall_width, factor);
+                if (authored.clearance) pose.clearance = std::clamp(*authored.clearance, Fixed{}, land_physical_limit);
                 pose.clearance_from_water = equal(member.locomotor, "WALK_LOCOMOTOR") && (movement->bits & water_bit) != 0;
             }
             const auto collision = std::find_if(inputs.collision_class_order.begin(), inputs.collision_class_order.end(),

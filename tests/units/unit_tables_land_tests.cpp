@@ -363,7 +363,8 @@ void land_clearance_rows() {
   <LandBehavior>reveal, flying_locomotor</LandBehavior><Hover_Offset>17.5</Hover_Offset>
   <Hover_Height>31</Hover_Height></GroundVehicle>
 <GroundVehicle Name="Mod_Float"><Variant_Of_Existing_Type>Mod_Fly</Variant_Of_Existing_Type>
-  <LandBehavior>IDLE, WALK_LOCOMOTOR</LandBehavior></GroundVehicle>
+  <LandBehavior>IDLE, WALK_LOCOMOTOR</LandBehavior>
+  <Scale_Factor>0.5</Scale_Factor><Overall_Length>64</Overall_Length><Overall_Width>24</Overall_Width></GroundVehicle>
 <GroundVehicle Name="Mod_Zero"><Variant_Of_Existing_Type>Mod_Float</Variant_Of_Existing_Type>
   <Hover_Height>0</Hover_Height></GroundVehicle>
 <GroundVehicle Name="Mod_Jump"><Variant_Of_Existing_Type>Shoot_Tank</Variant_Of_Existing_Type>
@@ -399,6 +400,8 @@ void land_clearance_rows() {
         && !rows[3].clearance && !rows[4].clearance,
         "ordinary locomotor selects inherited unscaled height, excluding secondary and strike flight");
     if (rows.size() != 5) return;
+    expect(rows[1].overall_length == Fixed::from_integer(32).value() && rows[1].overall_width == Fixed::from_integer(12).value()
+        && rows[2].overall_width == rows[1].overall_width && !rows[0].overall_width, "walk spans inherit and scale once");
     tables.land_companies.front().locomotion[2].clearance.reset();
     const auto absent = eawr::skirmish::build_land_bindings(tables, selected, inputs);
     expect(absent && absent.value().identity != bound.value().identity,

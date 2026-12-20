@@ -99,6 +99,11 @@ Nothing here reaches the simulation.
   close camera), so a hovered squadron of several craft showed a wall of oversized bars covering
   them. The squadron's own small bar by its icon (WU-22) already shows its health; hovering the
   icon shows nothing more (owner, hovered squadron health bars).
+- WU-16a (land). Pointing at any body of an unselected land squad shows the squad's one bar over the
+  squad, not the pointed trooper's own bar. No garrison flag shows until the squad is selected. A
+  hovered land vehicle shows its shield bar over its health bar, the same pair as when selected, so
+  WU-17 is a fighter-craft rule only. Retail capture (rig, retail debug build, Naboo, 20 December):
+  a hovered Stormtrooper squad and a hovered T2-B tank.
 - WU-17. A craft of a squadron never shows a shield bar and shows its own health bar only while it
   is shown by the pointer (WU-16); a squadron's container shows no bars in space (its icon does).
   Owner (battle world UI and squadron selection): "hovering a craft shows that craft's stats": the remake shows the hovered craft's
@@ -284,6 +289,8 @@ right-button compass/cancel classification (selection S-2/O-2).
   point and uses `Lower_Effect_Offset` (not authored on `st_ability_icon`; zero default).
   A second slot substituting for an inactive first slot uses the primary icon slot instead.
   Fog, a point behind the camera or off screen hides the entire bracket.
+  A selected land squad's bracket carries the icon centred above the squad's one bar (retail capture,
+  same session, Stormtroopers with Spread Out on).
 - WU-45 (walk WSU-33, WSU-55; debug build, AO-01, AO-02, AO-07; data). A squadron icon shows its
   control-group digit in `st_grab_bar`'s font and colour: EmpireAtWar-Medium, 9 pt, white,
   outlined, `Text_Offset` -10 -6. A bracket shows its unit's digit, or its parent squadron's,

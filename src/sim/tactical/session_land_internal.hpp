@@ -378,8 +378,10 @@ struct LandSession final {
     // Pure-query scratch, one retained crossing buffer per projectile partition.
     std::array<std::vector<math::Fixed>, tick_partition_count> projectile_crossings;
     math::Fixed target_query_margin{}; // derived once from immutable combat geometry
-    // Positive ordinary clearances only. Rebuilt from the same immutable bindings on restore.
-    struct MemberClearance { math::Fixed height; bool from_water, flying; };
+    // Derived from immutable bindings, including on restore. No per-tick orientation history.
+    struct MemberClearance { math::Fixed height, length, width; bool from_water, flying; };
+    [[nodiscard]] bool pose_deployment(UnitState& state, const LandMovingMember& member) const;
+    [[nodiscard]] bool pose_member(UnitState& state, const LandMovingMember& member, bool grounded) const;
     std::map<TypeId, MemberClearance> member_clearance;
     std::vector<EntityId> ground_transfers; // scratch, sorted before partitioned publication
     std::size_t canonical_size_hint{};
@@ -389,11 +391,14 @@ struct LandSession final {
             const auto& rows = binding.company.locomotion;
             const auto& members = binding.company.members;
             for (std::size_t i = 0; i < binding.members.size() && i < rows.size() && i < members.size(); ++i) {
-                if (!rows[i].clearance || rows[i].clearance->raw() <= 0) continue;
+                const auto height = std::max(rows[i].clearance.value_or(math::Fixed{}), math::Fixed{});
+                const auto length = rows[i].overall_length.value_or(math::Fixed{});
+                const auto width = rows[i].overall_width.value_or(math::Fixed{});
+                if (height.raw() <= 0 && length.raw() <= 0 && width.raw() <= 0) continue;
                 const bool flying = core::iequals(members[i].locomotor, "FLYING_LOCOMOTOR");
                 if (!flying && !core::iequals(members[i].locomotor, "WALK_LOCOMOTOR")) continue;
                 member_clearance.emplace(binding.members[i].type,
-                    MemberClearance{*rows[i].clearance, !flying && rows[i].clearance_from_water, flying});
+                    MemberClearance{height, length, width, !flying && rows[i].clearance_from_water, flying});
             }
         }
     }

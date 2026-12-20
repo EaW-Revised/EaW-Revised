@@ -134,6 +134,7 @@ void WorldUiView::draw_bars(const Frame& frame, const RID canvas_item, const flo
         const ui::BattleUnit* unit{};
         sim::EntityId entity{};
         const ui::LandBarGroup* group{};
+        bool hovered_group{}; // an unselected land squad under the pointer
     };
     std::vector<Candidate> candidates;
     const auto add = [&candidates](const ui::BattleUnit& unit, const sim::EntityId entity) {
@@ -144,12 +145,22 @@ void WorldUiView::draw_bars(const Frame& frame, const RID canvas_item, const flo
     const auto& units = *frame.units;
     const bool land = frame.live->land_terrain() != nullptr;
     const auto groups = land ? ui::land_bar_groups(units, *frame.selection) : std::vector<ui::LandBarGroup>{};
+    ui::LandBarGroup hovered_group;
     if (frame.hovered && *frame.hovered < units.size()) {
         const ui::BattleUnit& unit = units[*frame.hovered];
         // A selected land squad already has a bracket. Moving across its bodies
         // must neither replace it with a hovered trooper nor draw both.
-        if (std::none_of(groups.begin(), groups.end(), [&](const auto& group) { return group.root == unit.entity; }))
-            add(unit, unit.part != sim::invalid_entity_id ? unit.part : unit.entity);
+        if (std::none_of(groups.begin(), groups.end(), [&](const auto& group) { return group.root == unit.entity; })) {
+            // WU-16a: pointing at any body of an unselected land squad shows the squad's one bracket.
+            if (land && unit.part != sim::invalid_entity_id && land_team_bars_.contains(unit.type)) {
+                hovered_group.root = unit.entity;
+                for (std::size_t slot = 0; slot < units.size(); ++slot)
+                    if (units[slot].entity == unit.entity && units[slot].part != sim::invalid_entity_id)
+                        hovered_group.slots.push_back(slot);
+            } else {
+                add(unit, unit.part != sim::invalid_entity_id ? unit.part : unit.entity);
+            }
+        }
     }
     for (const ui::BattleUnit& unit : units) {
         // WU-16 (#502): only these reach the bar rules; an unhovered, unselected unit shows none
@@ -158,18 +169,20 @@ void WorldUiView::draw_bars(const Frame& frame, const RID canvas_item, const flo
         const bool selected = !craft && frame.selection->contains(unit.entity);
         if (ui::bar_candidate(false, selected)) add(unit, craft ? unit.part : unit.entity);
     }
-    for (const auto& group : groups) {
-        if (frame.live->snapshot_index().is_script_hidden(group.root)) continue;
+    const auto add_group = [&](const ui::LandBarGroup& group, const bool hovered) {
+        if (frame.live->snapshot_index().is_script_hidden(group.root)) return;
         // A mixed squad can have a non-durable body first. Choose a real
         // contributor without changing the order used to average its members.
         for (const auto slot : group.slots) {
             const auto& member = units[slot];
             const auto* body = frame.live->snapshot_index().instance(member.part);
             if (!body || !body->durability || !types_.contains(body->type_id)) continue;
-            candidates.push_back({&member, member.part, &group});
+            candidates.push_back({&member, member.part, &group, hovered});
             break;
         }
-    }
+    };
+    for (const auto& group : groups) add_group(group, false);
+    if (!hovered_group.slots.empty()) add_group(hovered_group, true);
     const Vec3 up = camera_up_source(*frame.camera);
     const Vec3 eye{frame.camera->eye[0], -frame.camera->eye[2], frame.camera->eye[1]};
     for (const Candidate& candidate : candidates) {
@@ -188,13 +201,14 @@ void WorldUiView::draw_bars(const Frame& frame, const RID canvas_item, const flo
         ui::BarUnit rules;
         rules.neutral = unit.neutral;
         rules.admitted = type->second.bar_admitted;
-        rules.selected = candidate.group != nullptr || (!craft && frame.selection->contains(candidate.entity));
-        rules.hovered = frame.hovered && *frame.hovered < units.size()
+        rules.selected = !candidate.hovered_group
+            && (candidate.group != nullptr || (!craft && frame.selection->contains(candidate.entity)));
+        rules.hovered = candidate.hovered_group || (frame.hovered && *frame.hovered < units.size()
             && (units[*frame.hovered].part != sim::invalid_entity_id ? units[*frame.hovered].part : units[*frame.hovered].entity)
-                == candidate.entity;
-        // A hovered land equipment host has its own shield pool.
+                == candidate.entity);
+        // WU-17 is about fighter craft. On land every body with a shield pool shows it under the pointer.
         const bool ground = frame.live->land_terrain() != nullptr;
-        rules.squadron_member = craft && !(ground && !durability.hardpoints.empty());
+        rules.squadron_member = craft && !ground;
         const float max_hull = to_float(durability.max_hull);
         rules.has_health = max_hull > 0.0F;
         // WSU-52: the display health (the lesser of hull and hardpoints for a type dying with them).
@@ -304,13 +318,17 @@ void WorldUiView::draw_bars(const Frame& frame, const RID canvas_item, const flo
         }
         const std::array<float, 2> bracket{std::trunc((*screen)[0]), std::trunc((*screen)[1])};
         if (land_team) {
+            // WU-44: the squad's bracket carries its active ability, like any other allied bracket.
+            draw_abilities(frame, canvas_item, bracket_id, type->second,
+                frame.live->is_ally_of_local(instance->owner), bracket, false, height, ui_scale);
             draw_group(frame, canvas_item, bracket_id, bracket, false, ui_scale);
             // WU-39a: the team's bracket carries it too (LC-104: the starting squads are the free garrison).
             const bool marked = std::any_of(candidate.group->slots.begin(), candidate.group->slots.end(), [&](const auto slot) {
                 const auto* body = frame.live->snapshot_index().instance(units[slot].part);
                 return body && body->garrison_unit;
             });
-            if (ui::bracket_garrison_flag_shown(marked, frame.live->is_ally_of_local(instance->owner)))
+            if (!candidate.hovered_group
+                && ui::bracket_garrison_flag_shown(marked, frame.live->is_ally_of_local(instance->owner)))
                 draw_garrison_flag(canvas_item, bracket_id, bracket, width,
                     team != land_team_bars_.end() ? team->second.bounds_scale : type->second.bounds_scale, ui_scale);
             bar_rows_.push_back(std::move(row));
