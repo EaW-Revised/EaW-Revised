@@ -136,6 +136,7 @@ The hosted job has no installed game data. It excludes the following CTest names
 - `galactic_orbital_pay_remake`
 - `galactic_origin_starbase_stock`
 - `galactic_planet_ruins_stock`
+- `galactic_prepared_ahead_stock`
 - `galactic_production_domain_stock`
 - `galactic_production_load_notes_stock`
 - `galactic_raid_live_stock`

@@ -1598,9 +1598,11 @@ std::optional<core::Result<void>> execute_economy_production(auto& impl, const P
             const auto* offer = seller->find(builder->faction_id, build->type);
             socket = impl.land->build_site(source);
             const auto* abilities = impl.abilities.find(source.type_id);
-            const auto slot = abilities ? ability_slot(*abilities, AbilityKind::deploy) : std::nullopt;
-            if (!offer || !socket || !slot || !pad->second.abilities || *slot >= pad->second.abilities->slots.size()
-                || !pad->second.abilities->slots[*slot].active || abilities->abilities[*slot].expiration_frames
+            // A missing slot is past every list (an optional here trips gcc 14 -Wmaybe-uninitialized).
+            constexpr auto no_slot = static_cast<std::size_t>(-1);
+            const auto slot = abilities ? ability_slot(*abilities, AbilityKind::deploy).value_or(no_slot) : no_slot;
+            if (!offer || !socket || !pad->second.abilities || slot >= pad->second.abilities->slots.size()
+                || !pad->second.abilities->slots[slot].active || abilities->abilities[slot].expiration_frames
                 || !pad->second.durability || stage.arrivals.contains(pad->first)
                 || (state != stage.pads.end() && state->second.contents_locked))
                 return finish(RejectReason::cannot_produce);
