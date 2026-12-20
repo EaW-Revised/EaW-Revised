@@ -1208,6 +1208,30 @@ void encode_production_campaign_extensions(Encoder& out, const UnitTables& table
             });
         });
     }
+    if (std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) {
+            return std::any_of(unit.production.battlefield_bonuses.begin(), unit.production.battlefield_bonuses.end(),
+                [](const BattlefieldBonus& bonus) { return bonus.deploy_delta != Fixed{}; });
+        })) {
+        out.text("land-deploy-time-v1"); // LR5-10
+        out.each(tables.units, [&](const UnitType& unit) {
+            out.text(unit.id);
+            out.each(unit.production.battlefield_bonuses,
+                [&](const BattlefieldBonus& bonus) { out.fixed(bonus.deploy_delta); });
+        });
+    }
+    if (!tables.campaign_scene && tables.domain == sim::tactical::BattleDomain::land
+        && std::any_of(tables.units.begin(), tables.units.end(),
+            [](const UnitType& unit) { return !unit.production.bounties.empty(); })) {
+        out.text("land-bounty-v1"); // WGCH-164: card rows and multiplayer victim values
+        for (const auto& row : tables.constants.bounty_mp) { out.u64(row.category); out.fixed(row.value); }
+        out.each(tables.units, [&](const UnitType& unit) {
+            out.text(unit.id); out.fixed(unit.bounty_mp);
+            out.each(unit.production.bounties, [&](const Production::Bounty& row) {
+                out.fixed(row.percentage); out.u32(static_cast<std::uint32_t>(row.category)); out.flag(row.all_allies);
+                out.each(row.factions, [&](const auto& faction) { out.text(faction); });
+            });
+        });
+    }
     if (tables.campaign_scene) {
         out.text("campaign-salvage-v1"); out.flag(tables.campaign_multiplayer);
         for (const auto* list : {&tables.constants.bounty_sp, &tables.constants.bounty_mp})

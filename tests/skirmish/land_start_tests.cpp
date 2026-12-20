@@ -1131,8 +1131,13 @@ void builder_products(const skirmish::Fixture& fixture, skirmish::LandStartInput
     expect(!rules.pads.point(member) && !rules.pad_sale(type_id(final.id))
         && fixed && fixed->find(frame) && fixed->find(frame)->available
         && fixed->find(frame)->kind == BuildKind::structure && rules.pads.child(frame)
-        && rules.pads.child(frame)->child_persists && ordinary && ordinary->find(frame)
-        && !ordinary->find(frame)->available, "WBP-06: shared fixed menu survives without enabling an ordinary purchase or sale");
+        && rules.pads.child(frame)->child_persists, "WBP-06: shared fixed menu survives the mobile member's offers");
+    const auto* card = ordinary ? ordinary->find(frame) : nullptr;
+    expect(card && !ordinary->station_producer && ordinary->options.size() == 9 && card->available
+        && card->kind == BuildKind::structure && card->disabled_reason.empty()
+        && card->price == seller.offers.front().credits && card->build_frames
+            == static_cast<std::uint32_t>(seller.offers.front().seconds->trunc_to_integer()) * 30U,
+        "WLAB-17: the member lists what it builds as pad cards, never as a station purchase");
     const auto& store = built.content.land.builder_sellers.at(member);
     expect(store.offers.size() == 9 && !store.find(dusk, frame) && !store.find(dawn, type_id(final.id)),
         "only the explicit faction and unfinished type select an offer");
@@ -1152,6 +1157,8 @@ void builder_products(const skirmish::Fixture& fixture, skirmish::LandStartInput
     seller.offers[1].replacement = saved.offers[0].replacement;
     const auto distinct = build();
     const auto& extra = distinct.content.land.builder_sellers.at(member);
+    expect(distinct.content.economy.menu(member, dusk) && distinct.content.economy.menu(member, dusk)->find(frame),
+        "a faction with no decoded company menu still gets its build card");
     expect(extra.offers.size() == 10 && extra.find(dusk, frame) && extra.find(dawn, frame)
         && extra.find(dawn, saved.offers[1].unfinished), "factions and distinct frames sharing a result remain separate");
     seller = saved;
@@ -2636,8 +2643,13 @@ void stock_mine_research(const EconomyRules& economy, const units::UnitTables& p
         "Skirmish_Ground_Mining_Facility_U", "UL_Extort_Cash_L1_Upgrade", "UL_Extort_Cash_L2_Upgrade", true);
     const auto* palace = economy.menu(skirmish::type_id("U_Ground_Palace"), skirmish::faction_id("Underworld"));
     const auto* salvage = palace ? palace->find(skirmish::type_id("UL_Bounty_Upgrade")) : nullptr;
-    expect(salvage && !salvage->available && !salvage->disabled_reason.empty(),
-        "Salvage remains disabled without a land kill-time payout");
+    const auto* bounty = salvage ? economy.upgrade(salvage->type) : nullptr;
+    expect(salvage && salvage->available && bounty && bounty->bounties.size() == 1,
+        "WGCH-164: stock Underworld salvage sells its land payout");
+    const auto trooper = skirmish::type_id("Squad_Rebel_Trooper");
+    expect(std::any_of(economy.bounty_values.begin(), economy.bounty_values.end(),
+            [&](const auto& row) { return row.first == trooper && row.second > Fixed{}; }),
+        "a company member has a victim value, not only placed structures");
 }
 
 // LE-LOADER (installed data): the map's build pads, their menus and their prices come from the data; a pad without CAPTURE_POINT
@@ -3651,8 +3663,10 @@ int installed(const std::filesystem::path& fixtures, std::string_view scenario =
                         && source.seconds && choice->product.seconds == source.seconds->trunc_to_integer() && !choice->product.child_persists
                         && choice->sale && choice->sale->type == source.replacement && choice->requirements == source.requirements
                         && mounted.content.durability.find(source.unfinished) && mounted.content.durability.find(source.replacement)
-                        && product && product->constructed == source.replacement && (!option || !option->available),
-                        "WBP-10/18: each product has lifecycle data and both durability profiles without an ordinary buy");
+                        && product && product->constructed == source.replacement && option && option->available
+                        && option->kind == sim::tactical::BuildKind::structure && option->price == source.credits
+                        && option->disabled_reason.empty() && !menu->station_producer,
+                        "WBP-10/18: each product has lifecycle data and is listed as a pad card, never an ordinary buy");
                 }
             }
         }

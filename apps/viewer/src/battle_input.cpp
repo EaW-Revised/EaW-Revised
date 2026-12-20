@@ -240,7 +240,8 @@ void BattleInput::collect_pick_units(const LiveSessionView& live, const BattleSc
         if (!box) continue;  // no pick volume (not drawn, or effect-only like a projectile): nothing to point at
         // #6992: a land pad that carries a structure stays drawn under it; the click belongs to the structure (or its
         // construction) when that has a pick volume in this list (pad_yields_to_structure), else the pad stays the target.
-        if (land) if (const auto* pad = live.pad_view(visible.entity);
+        const auto* drawn = land ? live.snapshot_index().instance(visible.entity) : nullptr;
+        if (drawn && !live.mobile_builder(drawn->type_id)) if (const auto* pad = live.pad_view(visible.entity);
             pad != nullptr && ui::pad_yields_to_structure(pad->state.under_construction, pad->state.constructed,
                 [&](const sim::EntityId id) { return std::binary_search(boxed.begin(), boxed.end(), id); }))
             continue;

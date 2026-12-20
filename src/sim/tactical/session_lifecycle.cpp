@@ -66,7 +66,7 @@ namespace session_detail {
 TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const SensorProfile> sensor_table, const DurabilityTable& table,
     const MotionTable& motion_table, const std::optional<FogRules>& fog_rules, const CombatTable& combat_table,
     const VictoryRules& victory_rules, const AbilityTable& ability_table, const EconomyRules& economy_rules,
-    const MapBox& box)
+    const MapBox& box, const LandSessionContent* land_content)
     : SessionStoreRules(source, sensor_table, table, motion_table, combat_table, victory_rules,
           ability_table, economy_rules, box),
       SessionStoreSquadronRoster(source), SessionStoreCommands(source) {
@@ -122,6 +122,15 @@ TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const S
         for (const auto& child : economy.pads.construction) {
             types.push_back(child.type);
             types.push_back(child.constructed);
+        }
+        // Mobile-only offers need the same ownership slots, without a station menu.
+        if (land_content) for (const auto& entry : land_content->builder_sellers) {
+            for (const auto& offer : entry.second.offers) {
+                types.push_back(offer.product.type);
+                types.push_back(offer.product.constructed);
+                const auto& required = offer.requirements.prerequisites;
+                types.insert(types.end(), required.begin(), required.end());
+            }
         }
         for (const auto& menu : economy.menus) {
             types.push_back(menu.station);
@@ -660,7 +669,7 @@ core::Result<TacticalSession> TacticalSession::create(const TacticalSetup& setup
             return core::Result<TacticalSession>::failure(valid.error());
         // Land owns locomotion; the same authored combat and durability rows bind its members.
         auto impl = std::make_unique<Impl>(resolved, content.sensors, owned_durability.value(), MotionTable{},
-            content.fog, content.combat, content.victory, content.abilities, owned_economy.value(), content.map_box);
+            content.fog, content.combat, content.victory, content.abilities, owned_economy.value(), content.map_box, &content.land);
         if (impl->initialization_error) return core::Result<TacticalSession>::failure(*impl->initialization_error);
         if (auto initialized = impl->initialize_land(content); !initialized)
             return core::Result<TacticalSession>::failure(initialized.error());

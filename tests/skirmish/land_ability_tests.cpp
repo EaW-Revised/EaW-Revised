@@ -1716,6 +1716,200 @@ void deployment_fire(const std::shared_ptr<const LandTerrain>& terrain) {
         "LC-31: missing clips cannot create an active slot or a ready gun");
 }
 
+// Synthetic selected-only UC and replacement. No fixed menu, capture or sale profile.
+void paid_builders(Scene input, EntityId a, EntityId b, const std::vector<EntityId>& commands) {
+    constexpr TypeId site = 17, result = 18;
+    const sim::InlineExecutor serial;
+    test_support::ReverseOrderExecutor reverse(4);
+    const AbilityPayload deploy{AbilityKind::deploy, AbilityAction::activate};
+    const AbilityPayload pack{AbilityKind::deploy, AbilityAction::deactivate};
+    for (const auto type : {site, result}) {
+        auto body = input.content.durability.profiles.front();
+        body.type_id = type;
+        body.max_hull = whole(type == site ? 300 : 600);
+        input.content.durability.profiles.push_back(body);
+    }
+    auto& seller = input.content.land.builder_sellers[member_a];
+    seller.blocking_radius = whole(10);
+    seller.offers.push_back({1, {site, result, whole(185), 10, 10, false}, {}, PadSaleProfile{result}});
+    const auto send = [](Driver& run, EntityId id, CommandPayload payload, PlayerId owner = 1) {
+        must(run.session.submit({{run.session.completed_tick(), owner, run.sequence++}, {id}, std::move(payload)}));
+    };
+    const auto ready = [&](Driver& run) {
+        run.order(commands, deploy);
+        run.step(serial, 9);
+    };
+    const auto restore = [&](const Driver& run) {
+        const auto bytes = checkpoint_bytes(run.session);
+        auto loaded = take(checkpoint::load_tactical_checkpoint(bytes,
+            checkpoint::tactical_identities(run.scene.setup.content_identity), factory(run.scene.content), serial));
+        expect(!loaded.work.resimulated_ticks && checkpoint_bytes(loaded.session) == bytes,
+            "WBP-13: paid links restore directly without a second debit");
+        return std::move(loaded.session);
+    };
+    const auto refused = [&](Scene changed, const char* message) {
+        Driver run(std::move(changed));
+        ready(run);
+        const auto balance = run.session.ledgers().front().credits;
+        send(run, a, PadBuildPayload{site});
+        run.step(serial);
+        expect(run.session.pads().empty() && run.session.construction().empty()
+            && run.session.ledgers().front().credits == balance, message);
+    };
+    auto changed = input;
+    changed.content.economy.players.front().credits = whole(184);
+    refused(std::move(changed), "WBP-09: insufficient funds");
+    changed = input;
+    changed.content.land.builder_sellers.at(member_a).offers.front().faction = 2;
+    refused(std::move(changed), "WBP-06: no offer for this faction");
+    changed = input;
+    changed.content.land.builder_sellers.at(member_a).offers.front().requirements.prerequisites = {42};
+    refused(std::move(changed), "WBP-09: missing prerequisite");
+    changed = input;
+    changed.content.economy.players.front().ai = true;
+    refused(std::move(changed), "WBP-10: no AI reservation shortcut");
+    changed = input;
+    changed.content.land.builders.at(member_a).attachment.x = whole(9000);
+    refused(std::move(changed), "WBP-13: socket outside terrain");
+    changed = input;
+    changed.content.land.builder_sellers.at(member_a).blocking_radius = whole(1500);
+    refused(std::move(changed), "WBP-07: hostile physical body inside the blocking radius");
+    changed = input;
+    changed.content.fog = FogRules{{}, whole(1000), whole(10), 100, 100};
+    refused(std::move(changed), "WBP-09: a fogged seller with no revealing sensor");
+
+    Driver run(input);
+    auto& session = run.session;
+    send(run, a, PadBuildPayload{site});
+    run.order(commands, deploy);
+    run.step(serial, 2);
+    run.order({commands.back()}, pack);
+    run.step(serial, 7);
+    send(run, b, PadBuildPayload{site});
+    send(run, commands.front(), PadBuildPayload{site});
+    send(run, a, PadBuildPayload{result});
+    send(run, a, BuyPayload{site});
+    run.step(serial);
+    expect(session.land_builder_seller(a) && !session.land_builder_seller(b)
+        && take(session.pad_build_allowed(1, a)) && !take(session.pad_build_allowed(1, b))
+        && session.pads().empty() && session.ledgers().front().credits == whole(1000),
+        "WBP-09: stowed, cancelled, wrapper, wrong type and ordinary queue requests all fail");
+    const auto start = session.completed_tick();
+    send(run, a, PadBuildPayload{site});
+    send(run, a, PadBuildPayload{site});
+    run.step(serial);
+    const auto uc = session.pads().at(a).under_construction;
+    const auto timer = session.construction().at(uc);
+    expect(uc && timer.parent == a && timer.builder == 1 && timer.start_frame == start && timer.finish_frame == start + 300
+        && session.construction().size() == 1 && !session.pads().contains(b) && session.unit_state(uc)->owner == 1
+        && session.unit_state(uc)->position == *session.land_builder_attachment(a)
+        && session.ledgers().front().credits == whole(815) && session.ledgers().front().lifetime.at(site) == 1
+        && !take(session.pad_build_allowed(1, a)), "WBP-10/13: ordered duplicate requests pay and create exactly once");
+    run.order({commands.front()}, pack);
+    run.order({commands.back()}, deploy);
+    send(run, a, PadBuildPayload{site});
+    send(run, uc, PadSellPayload{});
+    run.step(serial, 12);
+    expect(session.land_builder_seller(a) && session.land_builder_seller(b) && take(session.pad_build_allowed(1, b))
+        && session.construction().at(uc) == timer, "WBP-13: UC vetoes pack and sale while the sibling deploys");
+
+    // Corrupt the reciprocal timer in child-state, leaving the candidate land pose unchanged.
+    auto corrupted = take(session.save_checkpoint_state());
+    auto wrong = timer;
+    wrong.parent = b;
+    sim::tactical::checkpoint_detail::Writer original, replacement;
+    original(timer); replacement(wrong);
+    const auto offset = std::search(corrupted.begin(), corrupted.end(), original.bytes.begin(), original.bytes.end());
+    if (offset == corrupted.end()) throw std::runtime_error("missing mobile timer");
+    std::copy(replacement.bytes.begin(), replacement.bytes.end(), offset);
+    auto invalid = take(TacticalSession::from_replay(session.record(), run.scene.content));
+    expect(!invalid.load_checkpoint_state(corrupted)
+        || !invalid.load_land_checkpoint_state(take(session.save_land_checkpoint_state())),
+        "WBP-13: a sibling cannot adopt the timer on restore");
+
+    auto peer = restore(run);
+    while (session.completed_tick() < timer.finish_frame) {
+        run.step(serial);
+        take(peer.step(reverse));
+    }
+    expect(session.canonical_state_bytes() == peer.canonical_state_bytes()
+        && session.pads().at(a).under_construction == uc, "WBP-16: restored UC grows to the same last frame");
+    run.order({commands.front()}, pack);
+    run.step(serial);
+    const auto final_id = session.pads().at(a).constructed;
+    expect(final_id && !session.unit_state(uc) && session.construction().empty() && session.land_builder_seller(a)
+        && session.unit_state(final_id)->type_id == result && session.unit_state(final_id)->owner == 1
+        && session.pad_sale_allowed(1, final_id) && !session.pad_sale_allowed(2, final_id)
+        && session.ledgers().front().credits == whole(815), "WBP-18: replacement has no pack-up gap or second payment");
+    auto finished = restore(run);
+    expect(finished.pads().at(a).constructed == final_id, "WBP-19: restore the completed link");
+    run.order({commands.front()}, pack);
+    send(run, a, PadBuildPayload{site});
+    send(run, final_id, DamagePayload{whole(20)});
+    run.step(serial);
+    expect(session.land_builder_seller(a) && session.pads().at(a).constructed == final_id
+        && session.durability_state(final_id)->hull < whole(600), "WBP-19: a damaged result still vetoes pack-up");
+    send(run, final_id, PadSellPayload{});
+    send(run, final_id, PadSellPayload{});
+    run.step(serial);
+    expect(!session.unit_state(final_id) && session.pads().empty() && session.unit_state(a)->owner == 1
+        && session.ledgers().front().credits == whole(908), "WBP-31/32: damaged result sells once for rounded half");
+    send(run, a, PadBuildPayload{site});
+    run.order({commands.front()}, pack);
+    run.step(serial);
+    expect(!session.land_builder_seller(a) && session.land_builder_seller(b) && session.pads().empty()
+        && session.ledgers().front().credits == whole(908), "WBP-10: unpaid request loses readiness before delivery");
+    const auto replay = take(parse_replay(take(write_replay(session.record()))));
+    auto playback = take(TacticalSession::from_replay(replay, input.content));
+    for (std::uint64_t tick = 0; tick < replay.final_tick_count; ++tick) take(playback.step(reverse));
+    expect(playback.canonical_state_bytes() == session.canonical_state_bytes(),
+        "WBP-10: paid construction, refusals and sale replay with reversed partitions");
+
+    seller.offers.front().product.seconds = 1;
+    auto allied = input;
+    allied.setup.players.push_back({3, 1, 3, player_flag_commandable});
+    allied.content.economy.players.push_back({3, whole(400), 0});
+    auto& allied_offer = allied.content.land.builder_sellers.at(member_a).offers.front();
+    allied_offer.faction = 3;
+    allied_offer.requirements.current_player = 1;
+    Driver paying(std::move(allied));
+    ready(paying);
+    send(paying, a, PadBuildPayload{site}, 3);
+    send(paying, b, PadBuildPayload{site}, 3);
+    paying.step(serial, 31);
+    const auto tower = paying.session.pads().at(a).constructed;
+    expect(tower && !paying.session.pads().contains(b) && paying.session.unit_state(tower)->owner == 3
+        && paying.session.unit_state(a)->owner == 1 && paying.session.ledgers().front().credits == whole(1000)
+        && paying.session.ledgers().back().credits == whole(215) && !paying.session.pad_sale_allowed(1, tower)
+        && paying.session.pad_sale_allowed(3, tower), "WBP-10: allied buyer owns the result and consumes one current slot");
+
+    for (const bool complete : {false, true}) for (const bool carrier : {false, true}) {
+        Driver loss(input);
+        ready(loss);
+        send(loss, a, PadBuildPayload{site});
+        loss.step(serial, complete ? 31 : 12);
+        const auto& before = loss.session.pads().at(a);
+        const auto id = complete ? before.constructed : before.under_construction;
+        const auto hull = loss.session.durability_state(id)->hull;
+        const auto victim = carrier ? a : id;
+        send(loss, victim, DamagePayload{loss.session.durability_state(victim)->hull});
+        loss.step(serial);
+        expect(!loss.session.unit_state(victim) && loss.session.pads().empty() && loss.session.land_builder_seller(b)
+            && loss.session.ledgers().front().credits == whole(815), "WBP-27: loss clears links without a refund or adoption");
+        if (!carrier) {
+            expect(loss.session.unit_state(a)->owner == 1 && take(loss.session.pad_build_allowed(1, a))
+                && loss.session.construction().empty(), "WBP-28: child loss retains a ready owned carrier");
+            continue;
+        }
+        auto detached = restore(loss);
+        for (int step = 0; step < 32; ++step) take(detached.step(reverse));
+        expect(detached.unit_state(id)->owner == 1 && detached.durability_state(id)->hull == hull
+            && !detached.pad_sale_allowed(1, id) && detached.ledgers().front().credits == whole(815)
+            && (complete ? detached.construction().empty() : !detached.construction().at(id).parent),
+            "WBP-49: detached result or frozen UC survives the old deadline without sale or payment");
+    }
+}
+
 void builder_transitions(const std::shared_ptr<const LandTerrain>& terrain) {
     const sim::InlineExecutor serial;
     const auto scene = [&] {
@@ -1740,6 +1934,7 @@ void builder_transitions(const std::shared_ptr<const LandTerrain>& terrain) {
     expect(bodies.size() == 2 && commands.front() != commands.back(), "WLAB-17: independent builder wrappers");
     if (bodies.size() != 2) return;
     const auto a = bodies.front(), b = bodies.back();
+    paid_builders(scene(), a, b, commands);
     const auto body = [&](EntityId id) -> LandMovingMember {
         const auto all = session.land_movement()->members();
         const auto found = std::ranges::find(all, id, &LandMovingMember::object);

@@ -72,6 +72,7 @@ struct CommandBonusProfile {
     // Last, so positional initializers of the earlier fields stay valid.
     math::Fixed stealth_delta{}, capture_delta{}; // WBR-02: (multiplier - 1) player ledger entries
     bool special_weapons{}; // WBR-03: an Enable_Special_Weapons source
+    math::Fixed deploy_delta{}; // LR5-10: held land unload-wait modifier (multiplier - 1)
     friend bool operator==(const CommandBonusProfile&, const CommandBonusProfile&) = default;
 };
 struct IncomeModifier {
@@ -351,6 +352,8 @@ struct EconomyRules {
     }
     [[nodiscard]] const UpgradeProfile* upgrade(TypeId type) const noexcept;
     [[nodiscard]] const CommandBonusProfile* capture_upgrade(TypeId type) const noexcept;
+    // LR5-10: a held upgrade whose whole effect is the land unload wait.
+    [[nodiscard]] const CommandBonusProfile* deploy_upgrade(TypeId type) const noexcept;
     friend bool operator==(const EconomyRules&, const EconomyRules&) = default;
 };
 

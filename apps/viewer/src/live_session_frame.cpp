@@ -1409,7 +1409,9 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
                     clip_poses.push_back(request);
                 }
             }
-            if (const auto* pad = pad_view(pose.entity)) {
+            // WLAB-17: a mobile builder's clips stay its own; only a map pad poses as emptied.
+            const auto* posed = snapshot_index_.instance(pose.entity);
+            if (const auto* pad = posed && mobile_builder(posed->type_id) ? nullptr : pad_view(pose.entity)) {
                 if (const auto emptied = pad_empty_since_.find(pose.entity); emptied != pad_empty_since_.end()
                     && !pad->state.constructed && !pad->state.under_construction) {
                     if (const auto* player = population.live_clip(*ship); player && player->playable_frames() > 0) {

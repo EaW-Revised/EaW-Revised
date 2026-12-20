@@ -378,6 +378,7 @@ const tactical::PadView* LiveSessionView::pad_view(const sim::EntityId entity) c
 bool LiveSessionView::pad_visible(const sim::EntityId entity) const noexcept {
     const auto* pad = pad_view(entity);
     if (pad == nullptr) return true;
+    if (const auto* body = snapshot_index_.instance(entity); body && mobile_builder(body->type_id)) return true;
     const auto* instance = snapshot_index_.instance(entity);
     if (instance == nullptr || !tables_) return false;
     // #7192: a point nobody owns is a map object every player sees, built-on or not; the empty-pad gate below hides a pad from
@@ -403,6 +404,14 @@ bool LiveSessionView::pad_action_allowed(const sim::EntityId entity) const {
     const auto* pad = pad_view(entity);
     const auto* instance = snapshot_index_.instance(entity);
     const auto faction = local_faction_id();
+    if (instance && faction && mobile_builder(instance->type_id)) {
+        // WLAB-17 / WBP-19: own, deploying or deployed, without a standing child. The
+        // simulation rechecks the held pose, the site and the proximity rule on the order.
+        if (instance->owner != player_ || (pad && (pad->state.under_construction || pad->state.constructed))) return false;
+        const auto* menu = economy_.menu(instance->type_id, *faction);
+        return menu && !menu->options.empty() && std::any_of(instance->abilities.begin(), instance->abilities.end(),
+            [](const auto& status) { return status.kind == tactical::AbilityKind::deploy && status.active; });
+    }
     if (pad == nullptr || instance == nullptr || !faction || !setup_ || !pad_visible(entity)
         || !is_ally_of_local(instance->owner)
         || ((!options_.reveal || local_reveal_) && !std::binary_search(snapshot_index_.visible().begin(), snapshot_index_.visible().end(), entity))) return false;
@@ -425,6 +434,8 @@ bool LiveSessionView::pad_action_allowed(const sim::EntityId entity) const {
 sim::EntityId LiveSessionView::pad_selection_target(const sim::EntityId entity) const noexcept {
     if (const auto found = construction_successors_.find(entity); found != construction_successors_.end()) return found->second;
     const auto* pad = pad_view(entity);
+    const auto* body = pad ? snapshot_index_.instance(entity) : nullptr;
+    if (body && mobile_builder(body->type_id)) return entity; // the builder stays selectable beside its structure
     return pad ? ui::pad_pick_target(entity, !pad_visible(entity), pad->state.under_construction, pad->state.constructed) : entity;
 }
 
@@ -846,6 +857,7 @@ bool LiveSessionView::buy(const sim::EntityId station, const tactical::TypeId ty
         }
     }
     const auto* instance = snapshot_index_.instance(station);
+    if (instance != nullptr && mobile_builder(instance->type_id)) intent.verb = ui::TacticalVerb::pad_build;
     const auto* menu = instance ? producer_menu(*instance) : nullptr;
     const auto* option = menu ? menu->find(type) : nullptr;
     const auto* ledger = local_economy();

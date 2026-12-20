@@ -426,6 +426,8 @@ public:
     // WLAB-17/WBP-13: world socket of a live independent builder at held DEPLOY.
     // A placement alone grants no permission to build.
     [[nodiscard]] std::optional<math::Vec3> land_builder_attachment(EntityId member) const;
+    // Held, terrain-resolved physical member. Use pad_build_allowed for player and empty-site checks.
+    [[nodiscard]] const LandSessionContent::BuilderSeller* land_builder_seller(EntityId member) const;
     // The unit's movement, or nothing when it is not live or its type has no motion profile.
     [[nodiscard]] std::optional<MotionState> motion_state(EntityId unit) const;
     // Diagnostic const query at a completed tick; caller excludes concurrent stepping.

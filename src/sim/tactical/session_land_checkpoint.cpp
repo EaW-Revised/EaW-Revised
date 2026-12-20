@@ -9,6 +9,7 @@
 #include "eawr/core/object_type_crc.hpp"
 
 #include <map>
+#include <set>
 
 namespace eawr::sim::tactical {
 namespace {
@@ -229,7 +230,12 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
                 const auto elapsed = moving.tick - 1 - landing.phase_frame;
                 const auto groups = hold == 0 ? elapsed + 1 : elapsed / hold;
                 const auto deadline = hold == 0 ? moving.tick - 1 : landing.phase_frame + (groups + 1) * hold;
-                if (landing.next_group != groups || landing.hold_until != deadline)
+                // LR5-10: a held deployment card shortens later waits, so the history is not one fixed step.
+                const bool shortened = std::any_of(economy.command_bonuses.begin(), economy.command_bonuses.end(),
+                    [](const CommandBonusProfile& row) { return row.deploy_delta.raw() != 0; });
+                if (shortened ? landing.next_group > elapsed + 1 || landing.hold_until + 1 < moving.tick
+                        || landing.hold_until > moving.tick - 1 + hold
+                    : landing.next_group != groups || landing.hold_until != deadline)
                     throw Invalid("land unload timer disagrees with deployment");
             }
             // LR5-11/17: landed includes old deliveries and casualties. Only the deployed prefix of this
@@ -715,6 +721,81 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
             check_deployment(member);
         }
         for (const auto& squad : restored->movement.squads()) check_position(squad);
+        // WBP-13/18/27: validate both halves against the candidate roster.
+        // No previously published pose or menu can authorize a restored link.
+        if (!restored->content.builder_sellers.empty()) {
+            std::set<EntityId> linked;
+            const auto paid = [&](PlayerId owner, TypeId type) {
+                for (const auto& account : ledgers) if (account.player == owner) {
+                    const auto found = account.lifetime.find(type);
+                    return found != account.lifetime.end() && found->second != 0;
+                }
+                return false;
+            };
+            const auto valid_timer = [&](const ConstructionState& timer, const LiveUnit& child,
+                                         const LandSessionContent::BuilderOffer& offer) {
+                const auto* health = durability.find(offer.product.type);
+                return health && child.durability && child.state.owner == timer.builder && timer.start_frame < completed_tick
+                    && paid(timer.builder, offer.product.type)
+                    && timer == begin_construction(timer.parent, timer.builder, timer.start_frame,
+                        offer.product.seconds, health->max_hull);
+            };
+            for (const auto& [parent_id, site] : pads) {
+                const auto* parent = session_detail::land_live_unit(live, parent_id);
+                if (!parent) throw Invalid("missing land construction parent");
+                for (const auto child : {site.under_construction, site.constructed})
+                    if (child && !linked.insert(child).second) throw Invalid("duplicate land construction link");
+                const auto* seller = restored->seller(parent->state.type_id);
+                if (!seller) {
+                    if (!economy.pads.point(parent->state.type_id)) throw Invalid("unbound land construction parent");
+                    continue;
+                }
+                auto socket = restored->build_site(parent->state);
+                const auto unfinished = site.under_construction;
+                const auto child_id = unfinished ? unfinished : site.constructed;
+                const auto* child = session_detail::land_live_unit(live, child_id);
+                if (!socket || !child || !child->durability || (unfinished && site.constructed)
+                    || site.target != parent->state.owner || site.progress != math::Fixed{} || site.contents_locked
+                    || site.cooldown_start || site.cooldown_until || child->state.rotation != parent->state.rotation
+                    || !std::binary_search(restored->dynamic_children.begin(), restored->dynamic_children.end(), child_id)
+                    || !allied(child->state.owner, parent->state.owner))
+                    throw Invalid("invalid mobile construction link");
+                const auto* buyer = player_of(child->state.owner);
+                if (!buyer) throw Invalid("missing mobile construction player");
+                const auto timer = construction.find(child_id);
+                if (unfinished) {
+                    const auto* offer = seller->find(buyer->faction_id, child->state.type_id);
+                    if (!offer || timer == construction.end() || timer->second.parent != parent_id
+                        || timer->second.finish_frame < completed_tick || !valid_timer(timer->second, *child, *offer))
+                        throw Invalid("invalid mobile construction timer");
+                } else {
+                    if (timer != construction.end() || std::none_of(seller->offers.begin(), seller->offers.end(),
+                        [&](const auto& offer) {
+                            return offer.faction == buyer->faction_id && offer.product.constructed == child->state.type_id
+                                && paid(child->state.owner, offer.product.type);
+                        })) throw Invalid("invalid completed mobile product");
+                    socket->z = math::add(socket->z, math::Fixed::from_raw(math::Fixed::scale / 10)).value();
+                }
+                if (*socket != child->state.position) throw Invalid("mobile child disagrees with socket");
+            }
+            for (const auto& [child_id, timer] : construction) {
+                if (timer.parent) {
+                    const auto site = pads.find(timer.parent);
+                    if (site == pads.end() || site->second.under_construction != child_id)
+                        throw Invalid("missing reciprocal land construction link");
+                    continue;
+                }
+                const auto* child = session_detail::land_live_unit(live, child_id);
+                const auto* buyer = player_of(timer.builder);
+                if (!buyer || !child || linked.contains(child_id)
+                    || !std::binary_search(restored->dynamic_children.begin(), restored->dynamic_children.end(), child_id)
+                    || std::none_of(restored->content.builder_sellers.begin(), restored->content.builder_sellers.end(),
+                        [&](const auto& entry) {
+                            const auto* offer = entry.second.find(buyer->faction_id, child->state.type_id);
+                            return offer && valid_timer(timer, *child, *offer);
+                        })) throw Invalid("invalid detached mobile construction");
+            }
+        }
         land_rebuild_direct(*restored, *this, live);
         land = std::move(restored);
         return core::Result<void>::success();

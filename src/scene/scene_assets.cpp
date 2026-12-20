@@ -416,8 +416,12 @@ struct VfsAssetCache::ModelStore final {
     }
 };
 
-VfsAssetCache::VfsAssetCache(const vfs::Vfs& filesystem)
-    : filesystem_(&filesystem), models_(filesystem.attachment<ModelStore>()) {
+VfsAssetCache::StoreHandle VfsAssetCache::make_private_store() { return std::make_shared<ModelStore>(); }
+
+VfsAssetCache::VfsAssetCache(const vfs::Vfs& filesystem) : VfsAssetCache(filesystem, StoreHandle{}) {}
+
+VfsAssetCache::VfsAssetCache(const vfs::Vfs& filesystem, StoreHandle store)
+    : filesystem_(&filesystem), models_(store ? std::move(store) : filesystem.attachment<ModelStore>()) {
     if (!models_->census_enabled.load(std::memory_order_relaxed)) return;
     std::lock_guard lock(models_->mutex);
     census_next_ = models_->census_wrappers;
@@ -925,8 +929,9 @@ void VfsAssetCache::begin_galactic_preparation() {
     models_->change_policy(ModelStore::Policy::preparation, 0, retired);
 }
 
-VfsAssetCache::ModelPreparationScope::ModelPreparationScope(const vfs::Vfs& filesystem, const std::uint64_t bytes, const bool bounded) {
-    auto store = filesystem.attachment<ModelStore>();
+VfsAssetCache::ModelPreparationScope::ModelPreparationScope(const vfs::Vfs& filesystem, const std::uint64_t bytes, const bool bounded,
+    StoreHandle store) {
+    if (!store) store = filesystem.attachment<ModelStore>();
     std::lock_guard lock(store->mutex);
     if (store->preparation_owner) throw std::logic_error("model preparation window already owned by another preparation");
     if (!bounded) return;

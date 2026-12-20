@@ -39,6 +39,8 @@ namespace eawr::presentation::godot_backend {
 class GalacticHudFixture;
 struct GalacticLaunch;
 struct BattleContent;
+struct SoloRequest;
+class SoloPreparation;
 
 class GalacticMode final {
 public:
@@ -60,6 +62,8 @@ public:
         // The solo setup screen's already validated immutable mount/catalogue snapshot.
         // Direct starts and restores keep their independent fresh-load path.
         std::shared_ptr<const BattleContent> setup_content;
+        // Win 9: the preparation the selection screen may already be running for the chosen campaign.
+        std::shared_ptr<SoloPreparation> prepared_campaign;
         // The local seat (ADR-020); 0 picks the snapshot's first active human seat.
         std::uint32_t seat{};
         bool seat_invalid{};
@@ -125,6 +129,8 @@ public:
     // True when the command line asks for this mode (`--eawr-galactic`).
     [[nodiscard]] static bool requested();
     [[nodiscard]] static Options from_command_line();
+    // The fresh solo preparation these options would start with this mounted content.
+    [[nodiscard]] static SoloRequest solo_request(const Options& options, std::shared_ptr<const BattleContent> content);
 
     explicit GalacticMode(Options options);
     ~GalacticMode();

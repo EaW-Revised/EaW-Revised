@@ -377,7 +377,8 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::create
     std::shared_ptr<const vfs::Vfs> filesystem_owner, const data::Catalog& catalog, const data::galactic::GalacticData& data,
     const units::GalacticTypeTable& types, std::string_view name,
     campaign::CampaignSetupOptions options, std::string_view difficulty, bool install_native_ai,
-    std::array<std::uint64_t, 6> ai_service_periods, bool observe_native_ai, CampaignPrepareObserver* observer) {
+    std::array<std::uint64_t, 6> ai_service_periods, bool observe_native_ai, CampaignPrepareObserver* observer,
+    const campaign::PreparationAhead* ahead) {
     using Result = core::Result<std::unique_ptr<PreparedLiveCampaign>>;
     if (!filesystem_owner) return Result::failure(diagnostic("EAWR-SAVE-0104", "Missing campaign filesystem owner."));
     const auto& filesystem = *filesystem_owner;
@@ -395,8 +396,8 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::create
     if (!plan) return Result::failure(plan.error());
     for (const auto& player : plan.value().player_bindings())
         saved_campaign.factions.push_back({player.player.player_id, player.faction, player.display_name});
-    auto prepared = from_plan(std::move(filesystem_owner), catalog, data, types, std::move(plan).value(),
-        difficulty, install_native_ai, ai_service_periods, observe_native_ai, {}, {}, observer);
+    auto prepared = prepare_campaign(std::move(filesystem_owner), catalog, data, types, std::move(plan).value(),
+        difficulty, install_native_ai, ai_service_periods, observe_native_ai, {}, {}, observer, nullptr, nullptr, ahead);
     if (prepared) prepared.value()->impl_->saved_campaign = std::move(saved_campaign);
     return prepared;
 }
@@ -437,7 +438,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
     bool install_native_ai, std::array<std::uint64_t, 6> ai_service_periods, bool observe_native_ai, std::span<const std::uint8_t> exact_checkpoint, std::array<std::uint8_t, 32> checkpoint_mod_list,
     CampaignPrepareObserver* observer, checkpoint::RecoveredCheckpoint* recovered) {
     return prepare_campaign(std::move(filesystem_owner), catalog, data, types, std::move(plan), difficulty, install_native_ai,
-        ai_service_periods, observe_native_ai, exact_checkpoint, checkpoint_mod_list, observer, recovered, nullptr);
+        ai_service_periods, observe_native_ai, exact_checkpoint, checkpoint_mod_list, observer, recovered, nullptr, nullptr);
 }
 
 core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepare_campaign(
@@ -446,11 +447,17 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
     bool install_native_ai, std::array<std::uint64_t, 6> ai_service_periods, bool observe_native_ai,
     std::span<const std::uint8_t> exact_checkpoint, std::array<std::uint8_t, 32> checkpoint_mod_list,
     CampaignPrepareObserver* observer, checkpoint::RecoveredCheckpoint* recovered,
-    std::shared_ptr<const CampaignServiceConfiguration>* services_only) {
+    std::shared_ptr<const CampaignServiceConfiguration>* services_only, const campaign::PreparationAhead* ahead) {
     using Result = core::Result<std::unique_ptr<PreparedLiveCampaign>>;
     if (!filesystem_owner) return Result::failure(diagnostic("EAWR-SAVE-0104", "Missing campaign filesystem owner."));
     const auto& filesystem = *filesystem_owner;
     const std::shared_ptr<const vfs::Vfs> scoring_files = filesystem_owner;
+    // A preparation ahead of Start is cancelled between the steps below; the started work is joined as the futures die.
+    const auto stopped = [ahead] { return ahead && ahead->stopped(); };
+    const auto cancelled = [] {
+        return Result::failure(diagnostic("EAWR-SAVE-0104", "Campaign preparation cancelled."));
+    };
+    if (stopped()) return cancelled();
     // The space preparation owns its result and load notes. Its VFS model-cache
     // wrapper is private; the mount's shared model store and VFS attachments
     // are internally locked. Nothing is published until the original join.
@@ -459,12 +466,13 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
     const bool overlap = !data::tag_trace::enabled();
     auto space_work = std::async(overlap ? std::launch::async : std::launch::deferred, [&] {
         core::gc_load::Scope space_step("prep.space_entry");
-        return campaign::prepare_stock_space_entry(filesystem, catalog, data, types, plan, difficulty); // WGT-128: solo too
+        return campaign::prepare_stock_space_entry(filesystem, catalog, data, types, plan, difficulty, ahead); // WGT-128: solo too
     });
     std::optional<core::gc_load::Scope> step(std::in_place, "prep.services");
     auto services = campaign::prepare_live_campaign_services(filesystem, catalog, data, types, plan, difficulty);
     if (!services) return Result::failure(services.error());
     step.reset();
+    if (stopped()) return cancelled();
     // The shared unit load reads only the mounted inputs and the immutable
     // plan. Overlap it with fresh root construction, then consume its result
     // at the original point. With tag tracing the deferred task is never run.
@@ -495,6 +503,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
         step.reset();
         if (auto loaded = unit_work.get(); loaded) shared_tables = std::move(loaded).value();
     }
+    if (stopped()) return cancelled();
     // The galactic AI runtime preparation reads only the files, catalog, data, types, plan and the shared unit tables (never the
     // space provider, the services, the root or the session), and it publishes nothing until its result is consumed at its
     // original point below. A fresh start therefore starts it as soon as the shared tables are there, beside the resolver
@@ -510,8 +519,9 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
         if (uses_fog) {
             const bool classic_schedule = script::foc::galactic_ai_lane_setting() == "classic";
             ai_runtime_work = std::async(std::launch::async, [&filesystem, &catalog, &data, &types, &plan, difficulty = std::string(difficulty),
-                ai_service_periods, classic_schedule, uses_fog = *uses_fog, tables = shared_tables]() {
+                ai_service_periods, classic_schedule, uses_fog = *uses_fog, tables = shared_tables, stopped]() -> AiRuntimeResult {
                 core::gc_load::Scope scope("prep.ai_runtime.overlapped");
+                if (stopped()) return AiRuntimeResult::failure(diagnostic("EAWR-SAVE-0104", "Campaign preparation cancelled."));
                 return campaign::prepare_stock_galactic_ai_runtime(filesystem, catalog, data, types, plan, {},
                     std::make_shared<sim::InlineExecutor>(), uses_fog, galactic::galactic_max_objects, galactic::galactic_max_objects, difficulty,
                     ai_service_periods, classic_schedule ? script::foc::galactic_ai::standard_async_schedule : script::foc::galactic_ai::lane_async_schedule,
@@ -524,6 +534,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
         if (auto built = campaign::prepare_auto_resolver_inputs(filesystem, catalog, data, types, plan, shared_tables); built) resolver_inputs = std::move(built).value();
     }
     step.reset();
+    if (stopped()) return cancelled();
     auto provider = space_work.get();
     if (!provider) return Result::failure(provider.error());
     if (observer != nullptr) observer->space_entry_joined();
@@ -554,7 +565,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
             using Services = core::Result<std::shared_ptr<const CampaignServiceConfiguration>>;
             std::shared_ptr<const CampaignServiceConfiguration> made;
             auto prepared = prepare_campaign(filesystem, *catalog, *data, *types, plan->with_seed(seed), difficulty, install_native_ai,
-                ai_service_periods, observe_native_ai, checkpoint, {}, nullptr, nullptr, &made);
+                ai_service_periods, observe_native_ai, checkpoint, {}, nullptr, nullptr, &made, nullptr);
             if (!prepared) return Services::failure(prepared.error());
             return Services::success(std::move(made));
         };
@@ -684,6 +695,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
         } else story_only = scripts.value()->runs_scripts();
     }
     std::vector<NativeAiPlayer> native_ai_players;
+    if (stopped()) return cancelled();
     step.emplace("prep.ai_runtime");
     std::shared_ptr<const campaign::GalacticAiRuntimeSetup> installed_runtime;
     const auto observed_view = std::make_shared<campaign::GalacticAiRuntimeView>();
@@ -869,6 +881,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
         *services_only = std::move(configuration);
         return Result::success(nullptr);
     }
+    if (stopped()) return cancelled();
     // Restore prepares fresh mounted services without startup placement or AI decisions.
     std::vector<core::LoadNote> restore_notes; // #8946: script bindings of the save mapped by name
     auto root = [&]() -> core::Result<campaign::CampaignRoot> {
@@ -904,6 +917,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
     // Install before publishing the prepared snapshot: owner transfer must not
     // reconstruct its galaxy. The off path skips all native AI preparation,
     // validation and restore hooks; native AI saves require the explicit opt-in.
+    if (stopped()) return cancelled();
     step.emplace("prep.ai_install");
     if (exact_checkpoint.empty() && install_native_ai && configuration->configure_native_ai) {
         auto configured = configuration->configure_native_ai(*root.value().game());
@@ -963,6 +977,7 @@ std::vector<core::LoadNote> AgreedCampaignAccess::load_notes(const PreparedLiveC
 std::shared_ptr<const CampaignServiceConfiguration> PreparedLiveCampaign::services() const noexcept { return impl_->services; }
 const campaign::CampaignSetupPlan& PreparedLiveCampaign::plan() const noexcept { return *impl_->root.plan(); }
 const galactic::GalacticSetup& PreparedLiveCampaign::layout() const noexcept { return impl_->root.game()->galaxy().setup(); }
+std::string PreparedLiveCampaign::state_sha256() const { return impl_->root.game()->state_sha256(); }
 std::shared_ptr<const galactic::GalacticSnapshot> PreparedLiveCampaign::snapshot() const { return impl_->root.game()->galaxy().snapshot(); }
 core::Result<void> PreparedLiveCampaign::apply_handoff_starting_tech(std::int64_t level) {
     return impl_->root.game()->apply_handoff_starting_tech(level);

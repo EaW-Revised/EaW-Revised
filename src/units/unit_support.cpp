@@ -1156,7 +1156,8 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
     };
     for (const auto& child : root.children) {
         // WGCH-65: preserve category mappings separately for each tactical mode.
-        if (tables.campaign_scene && (iequals(child.name, "Default_Bounty_By_Category_SP") || iequals(child.name, "Default_Bounty_By_Category_MP"))) {
+        if ((tables.campaign_scene || tables.domain == sim::tactical::BattleDomain::land)
+            && (iequals(child.name, "Default_Bounty_By_Category_SP") || iequals(child.name, "Default_Bounty_By_Category_MP"))) {
             data::tag_trace::used(child);
             const auto row = tokens(child.raw_text);
             if (row.size() != 2) { report.missing("GameConstants", child.name, child.raw_text, "expected category and value"); continue; }

@@ -196,6 +196,7 @@ void ViewerHost::on_map_viewport_size_changed() {
 }
 
 void ViewerHost::on_skirmish_start() {
+    cancel_solo_preparation();
     if (skirmish_setup_) skirmish_setup_->request_start();
 }
 

@@ -615,6 +615,25 @@ public:
     }
     [[nodiscard]] bool pad_visible(sim::EntityId entity) const noexcept;
     [[nodiscard]] bool pad_action_allowed(sim::EntityId entity) const;
+    // WLAB-17: a mobile member whose type builds while deployed (no build pad of its own).
+    [[nodiscard]] bool mobile_builder(sim::tactical::TypeId type) const {
+        return land_content_ && land_content_->land.builder_sellers.contains(type);
+    }
+    // A click or selection names the company; the order and the cards belong to its building member.
+    [[nodiscard]] std::optional<sim::EntityId> builder_member(sim::EntityId entity) const {
+        const auto builds = [&](const sim::EntityId id) {
+            const auto* body = snapshot_index_.instance(id);
+            return body && mobile_builder(body->type_id);
+        };
+        if (builds(entity)) return entity;
+        if (const auto squad = squadron_members_.find(entity); squad != squadron_members_.end())
+            for (const auto member : squad->second) if (builds(member)) return member;
+        return std::nullopt;
+    }
+    [[nodiscard]] sim::EntityId company_of(sim::EntityId member) const {
+        const auto found = squadron_of_.find(member);
+        return found == squadron_of_.end() ? member : found->second;
+    }
     [[nodiscard]] sim::EntityId pad_selection_target(sim::EntityId entity) const noexcept;
     [[nodiscard]] const sim::tactical::ConstructionState* pad_construction(sim::EntityId child) const noexcept;
     // #558: what the ticks completed after `after` cost the simulation thread (empty before the

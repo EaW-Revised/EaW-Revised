@@ -1177,7 +1177,7 @@ void test_land_minimap_surface() {
     sim::tactical::LandOccupation building;
     building.primary_passability = 16;
     building.primary_cells = {7};
-    const std::vector<sim::tactical::LandOccupation> occupations{building};
+    const auto occupations = std::span(&building, 1); // a vector copy trips gcc 14 -Warray-bounds
     const std::vector<sim::tactical::LandMovementMask> masks{{"Obstacle", 16}, {"Water", 256}};
     const auto pixels = land_minimap_passability(classed.value(), occupations, colours, extents, {4, 4}, masks);
     const auto red = [&](const std::size_t column, const std::size_t row) { return pixels[(row * 4 + column) * 4]; };

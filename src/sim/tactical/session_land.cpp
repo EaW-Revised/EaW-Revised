@@ -573,6 +573,50 @@ const Player* session_detail::land_quit_enemy(const TacticalSetup& setup, const 
     return nullptr;
 }
 
+core::Result<bool> TacticalSession::Impl::land_builder_open(PlayerId issuer, const UnitState& source,
+    const LandSessionContent::BuilderSeller& seller, std::span<const session_detail::LiveUnit> live,
+    const PartitionExecutor& executor) const {
+    using Result = core::Result<bool>;
+    const auto* buyer = player_of(issuer);
+    const auto account = economy.player_at(issuer, completed_tick);
+    const auto site = pads.find(source.entity_id);
+    if (!buyer || !buyer->commandable() || !account || account->ai || !allied(source.owner, issuer)
+        || (setup.controllers && (source.control != UnitControl::mobile || source.owner != issuer))
+        || economy.pads.point(source.type_id) || arrivals.contains(source.entity_id)
+        || seller.blocking_radius < Fixed{} || !land->build_site(source)
+        || std::none_of(seller.offers.begin(), seller.offers.end(),
+            [&](const auto& offer) { return offer.faction == buyer->faction_id; })
+        || (site != pads.end() && (session_detail::builder_has_child(pads, source.entity_id)
+            || site->second.contents_locked || completed_tick < site->second.cooldown_until))
+        || (fog && !fog->revealed(static_cast<std::size_t>(buyer - setup.players.data()), source.position)))
+        return Result::success(false);
+
+    CaptureProfile area;
+    area.radius = seller.blocking_radius;
+    std::array<bool, tick_partition_count> blocked{};
+    const auto checked = executor.execute_phase("land-builder-proximity", tick_partition_count,
+        [&](const std::size_t part) {
+            const auto range = partition_range(part, live.size());
+            for (auto i = range.begin; i < range.end; ++i) {
+                const auto& candidate = live[i];
+                const auto& state = candidate.state;
+                // LC-01: wrappers have no physical body.
+                if (land->requests.contains(state.entity_id) || arrivals.contains(state.entity_id)
+                    || (candidate.durability && candidate.durability->hull <= Fixed{})) continue;
+                const auto* rule = economy.pads.candidate(state.type_id);
+                if (rule && !rule->collidable) continue;
+                const CaptureCandidate row{{state.entity_id, state.owner, state.position}, state.type_id};
+                if (!pad_construction_allowed(area, {}, issuer, setup.players, std::span{&row, 1},
+                        economy.pads, source.entity_id, source.position)) {
+                    blocked[part] = true;
+                    break;
+                }
+            }
+        });
+    if (!checked) return Result::failure(checked.error());
+    return Result::success(std::none_of(blocked.begin(), blocked.end(), [](bool value) { return value; }));
+}
+
 core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& session, const PartitionExecutor& executor) {
     core::tick_profile::Scope profile("serial.tactical.land");
     const auto tick = completed_tick;
@@ -671,6 +715,29 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
             continue;
         }
         if (session_detail::land_economy_route(command->second.payload)) {
+            // WBP-07/09: test the selected physical member against the request
+            // frame, before movement or an unpaid order can become occupancy.
+            // The economy rechecks authority and terms after combat. It never
+            // repeats the proximity test on delivery.
+            const auto& order = command->second;
+            const auto* build = std::get_if<PadBuildPayload>(&order.payload);
+            const auto* body = build && !land->content.builder_sellers.empty() && order.units.size() == 1
+                ? session_detail::land_live_unit(live, order.units.front()) : nullptr;
+            const auto* seller = body ? land->seller(body->state.type_id) : nullptr;
+            if (seller) {
+                const auto& source = body->state;
+                const auto* buyer = player_of(issuer);
+                const auto allowed = buyer && seller->find(buyer->faction_id, build->type)
+                    ? land_builder_open(issuer, source, *seller, live, executor) : core::Result<bool>::success(false);
+                if (!allowed) return core::Result<TacticalTick>::failure(allowed.error());
+                if (!allowed.value()) {
+                    command_events.push_back(Event{tick, EventKind::order_rejected, issuer, order.key.sequence,
+                        source.entity_id, OrderKind::pad_build, RejectReason::cannot_produce});
+                    executed.push_back(order);
+                    command = pending.erase(command);
+                    continue;
+                }
+            }
             economy_commands.push_back(command->second);
             executed.push_back(command->second);
             command = pending.erase(command);

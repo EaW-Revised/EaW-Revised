@@ -90,7 +90,9 @@ public:
         Mutex mutex;
         VfsAssetCache* census_wrappers{};
     };
+    using StoreHandle = std::shared_ptr<ModelStore>;
     explicit VfsAssetCache(const vfs::Vfs&);
+    VfsAssetCache(const vfs::Vfs&, StoreHandle);
     ~VfsAssetCache();
     const vfs::Vfs* filesystem_;
     std::shared_ptr<ModelStore> models_;

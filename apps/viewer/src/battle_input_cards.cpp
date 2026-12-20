@@ -87,20 +87,23 @@ void BattleInput::refresh_cards(const LiveSessionView& live) {
         for (const units::UnitType& type : tables->units) card_types_.emplace(battle::type_id(type.id), &type);
     }
     const auto& instances = live.snapshot_index();
-    if (const auto entity = pad_palette_.entity(); entity && !selection_.contains(*entity)) pad_palette_.close();
+    if (const auto entity = pad_palette_.entity(); entity && !selection_.contains(*entity)
+        && !selection_.contains(live.company_of(*entity))) pad_palette_.close();
     if (const auto entity = pad_palette_.entity()) {
         const auto* pad = live.pad_view(*entity);
         const auto* instance = instances.instance(*entity);
         const auto faction = live.local_faction_id();
         const auto* menu = instance && faction ? live.economy().menu(instance->type_id, *faction) : nullptr;
-        if (pad && instance && menu && live.economy().pads.point(instance->type_id)) {
+        const bool builder = instance && live.mobile_builder(instance->type_id) && live.pad_action_allowed(*entity);
+        if (instance && menu && (builder || (pad && live.economy().pads.point(instance->type_id)))) {
             const auto* economy = live.local_economy();
             std::array<std::uint32_t, ui::pad_slot_count> rows{};
             for (std::size_t index = 0; index < std::min(rows.size(), menu->options.size()); ++index) {
                 if (const auto type = card_types_.find(menu->options[index].type); type != card_types_.end()) rows[index] = type->second->gui_row;
             }
             ui::update_pad_buttons(build_buttons_, *menu, economy ? economy->credits : sim::math::Fixed{},
-                latest->completed_tick(), pad->state.cooldown_until, card_slots_, rows, pad->state.cooldown_start);
+                latest->completed_tick(), pad ? pad->state.cooldown_until : 0, card_slots_, rows,
+                pad ? pad->state.cooldown_start : 0);
             ability_bar_ = {};
             return;
         }
@@ -111,6 +114,7 @@ void BattleInput::refresh_cards(const LiveSessionView& live) {
         for (const sim::EntityId entity : selection_.units()) {
             const auto* instance = instances.instance(entity);
             if (instance == nullptr) continue;
+            if (live.builder_member(entity)) continue; // WLAB-17: its cards open like a pad's
             const auto* point = live.economy().pads.point(instance->type_id);
             if (point != nullptr && point->build_pad) continue; // WBP-08: explicit opening action above
             if (!live.is_ally_of_local(instance->owner)) continue;

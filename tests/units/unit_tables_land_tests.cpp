@@ -1855,7 +1855,7 @@ void land_producer_rows() {
     xml.insert(xml.rfind("</Objects>"), R"xml(
 <GroundStructure Name="Shoot_Factory"><Land_Model_Name>test_frigate</Land_Model_Name><Tactical_Health>200</Tactical_Health>
   <LandBehavior>CAPTURE_POINT</LandBehavior><Affiliation>Rebel</Affiliation>
-  <Tactical_Buildable_Objects_Multiplayer>Rebel, Shoot_Priced_Company, Shoot_Free_Company, Test_Capture, Test_Mixed, Test_Double</Tactical_Buildable_Objects_Multiplayer>
+  <Tactical_Buildable_Objects_Multiplayer>Rebel, Shoot_Priced_Company, Shoot_Free_Company, Test_Capture, Test_Mixed, Test_Double, Test_Deploy, Test_Bounty</Tactical_Buildable_Objects_Multiplayer>
 </GroundStructure>
 <GroundStructure Name="Other_Point"><Land_Model_Name>test_frigate</Land_Model_Name>
   <LandBehavior>CAPTURE_POINT</LandBehavior>
@@ -1893,6 +1893,22 @@ void land_producer_rows() {
     <FOW_Reveal_Range_Multiplier>2</FOW_Reveal_Range_Multiplier>
   </Battlefield_Modifier_Ability></Abilities>
 </UpgradeObject>
+<UpgradeObject Name="Test_Deploy">
+  <Variant_Of_Existing_Type>Test_Capture</Variant_Of_Existing_Type>
+  <Abilities SubObjectList="Yes"><Battlefield_Modifier_Ability Name="Faster">
+    <Activation_Style>Ground_Automatic</Activation_Style>
+    <Apply_To_All_Allies>Yes</Apply_To_All_Allies>
+    <Reinforcement_Deploy_Time_Multiplier>0.75</Reinforcement_Deploy_Time_Multiplier>
+    <Disable_Reinforcement_Vulnerability>True</Disable_Reinforcement_Vulnerability>
+  </Battlefield_Modifier_Ability></Abilities>
+</UpgradeObject>
+<UpgradeObject Name="Test_Bounty">
+  <Variant_Of_Existing_Type>Test_Capture</Variant_Of_Existing_Type>
+  <Abilities SubObjectList="Yes"><Bounty_On_Faction_Ability Name="Pay">
+    <Activation_Style>Ground_Automatic</Activation_Style>
+    <Bounty_Percentage_Amount>1.2</Bounty_Percentage_Amount><Target_Faction_Names>Rebel</Target_Faction_Names>
+  </Bounty_On_Faction_Ability></Abilities>
+</UpgradeObject>
 <GroundCompany Name="Shoot_Priced_Company">
   <Company_Units>Shoot_Tank, Shoot_Tank</Company_Units><Max_Squad_Size>1</Max_Squad_Size>
   <Population_Value>2</Population_Value>
@@ -1919,7 +1935,7 @@ void land_producer_rows() {
     const auto& tables = *loaded.tables;
     const auto number = [](const std::int64_t whole) { return Fixed::from_integer(whole).value(); };
     const auto* factory = tables.find("Shoot_Factory");
-    expect(factory && factory->production.buildable.size() == 1 && factory->production.buildable.front().types.size() == 5
+    expect(factory && factory->production.buildable.size() == 1 && factory->production.buildable.front().types.size() == 7
             && factory->production.buildable.front().types.front() == "Shoot_Priced_Company",
         "LR4-01: a completed land structure that authors a menu reads it (it is neither a pad nor a construction child)");
     {
@@ -1947,6 +1963,18 @@ void land_producer_rows() {
             "the loaded capture bonus shortens capture only for a faction admitted by the point");
         expect(mixed && !mixed->available && !mixed->disabled_reason.empty() && !built.value().upgrade(mixed->type),
             "a second unsupported effect in the same handler prevents charging for partial research");
+        const auto* faster = menu ? menu->find(type_id("Test_Deploy")) : nullptr;
+        const auto* deploy = faster ? built.value().deploy_upgrade(faster->type) : nullptr;
+        expect(faster && faster->available && deploy && deploy->all_allies && !built.value().capture_upgrade(faster->type)
+                && deploy->deploy_delta == Fixed::from_ratio(-1, 4).value(),
+            "LR5-10: the deployment card binds its signed unload modifier; the vulnerability switch needs no state");
+        const auto* bounty = menu ? menu->find(type_id("Test_Bounty")) : nullptr;
+        const auto* held = bounty ? built.value().upgrade(bounty->type) : nullptr;
+        expect(bounty && bounty->available && held && held->bounties.size() == 1
+                && held->bounties.front().percentage.raw() > Fixed::scale
+                && held->bounties.front().factions.size() == 1 && held->bounties.front().factions.front() == faction_id("Rebel")
+                && !built.value().bounty_values.empty(),
+            "WGCH-164: the land bounty card binds its rows and the victims' multiplayer values");
 
         const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
         const auto mounted = eawr::vfs::Vfs::mount(mounts);

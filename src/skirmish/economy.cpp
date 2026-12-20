@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <map>
 #include <string>
+#include <set>
 #include <string_view>
 #include <sstream>
 #include <utility>
@@ -45,8 +46,17 @@ inline constexpr std::string_view unsupported_upgrade_reason =
     if (p.level_up || !p.next_level.empty()
         || !type.lua_script.empty() || !type.abilities.empty() || !type.team_abilities.empty()
         || !type.team_special_abilities.empty() || !type.special_unlocks.empty() || type.consume_after_special_fire
-        || !p.income.empty() || !p.income_bonuses.empty() || !p.ability_enables.empty() || !p.bounties.empty()
+        || !p.income.empty() || !p.income_bonuses.empty() || !p.ability_enables.empty()
         || !p.stealth_duration_bonuses.empty() || !p.retreat_prevention.empty()) return false;
+    // WGCH-164: a held bounty card pays on the final blow; every authored node must be one of its rows.
+    if (!p.bounties.empty()) {
+        return type.inactive_abilities.size() == p.bounties.size() && type.special_abilities.empty()
+            && type.team_type.empty() && p.combat_bonuses.empty() && p.battlefield_bonuses.empty() && !p.increments_tech
+            && p.removes_previous.empty() && p.next_upgrade.empty()
+            && std::all_of(p.bounties.begin(), p.bounties.end(), [](const auto& row) {
+                return row.percentage > Fixed{} && !row.factions.empty();
+            });
+    }
     if (!p.battlefield_bonuses.empty()) {
         const auto& row = p.battlefield_bonuses.front();
         return p.battlefield_bonuses.size() == 1 && type.inactive_abilities.size() == 1
@@ -55,7 +65,9 @@ inline constexpr std::string_view unsupported_upgrade_reason =
             && detail::iequals(p.production_queue, "Tactical_Upgrades")
             && row.enabled && !row.reverse && !row.special_weapons && row.defence == Fixed{}
             && row.reveal_delta == Fixed{} && row.stealth_delta == Fixed{}
-            && row.capture_delta.raw() > -Fixed::scale && row.capture_delta.raw() < 0;
+            // Exactly one held effect: the capture time (Secure Area) or the unload wait (LR5-10).
+            && ((row.capture_delta.raw() > -Fixed::scale && row.capture_delta.raw() < 0 && row.deploy_delta == Fixed{})
+                || (row.deploy_delta.raw() > -Fixed::scale && row.deploy_delta.raw() < 0 && row.capture_delta == Fixed{}));
     }
     if ((!p.increments_tech && p.combat_bonuses.empty()) || type.inactive_abilities.size() != p.combat_bonuses.size()
         || type.special_abilities.size() != p.combat_bonuses.size()) return false;
@@ -196,7 +208,7 @@ core::Result<void> load_land_capture_menus(LandStartInputs& inputs, units::LoadI
         for (auto& group : groups) std::erase_if(group.types, [&](const auto& name) {
             const auto* card = tables.find(name);
             return !card || !card->production.upgrade_object || card->production.battlefield_bonuses.empty()
-                || !land_research_supported(*card);
+                || card->production.battlefield_bonuses.front().capture_delta == Fixed{} || !land_research_supported(*card);
         });
         std::erase_if(groups, [](const auto& group) { return group.types.empty(); });
         if (groups.empty()) continue;
@@ -453,20 +465,38 @@ static core::Result<tactical::EconomyRules> build_economy_rules(
 
     if (campaign || tables.domain != tactical::BattleDomain::land || start.setup.domain != tactical::BattleDomain::land)
         placed_menus = {};
+    // Victim values exist where a source can collect them: every campaign, and a land
+    // skirmish whose content sells a bounty card (multiplayer values).
+    const bool land_bounty = !campaign && tables.domain == tactical::BattleDomain::land
+        && start.setup.domain == tactical::BattleDomain::land
+        && std::any_of(tables.units.begin(), tables.units.end(),
+            [](const units::UnitType& type) { return !type.production.bounties.empty(); });
+    // WGCH-65: a negative authored override falls back to the largest category default.
+    const auto victim_value = [&tables](const units::UnitType& type, const bool multiplayer) {
+        auto bounty = (multiplayer ? type.bounty_mp : type.bounty_sp).value_or(Fixed::from_raw(-Fixed::scale));
+        if (bounty < Fixed{}) {
+            bounty = {};
+            for (const auto& row : multiplayer ? tables.constants.bounty_mp : tables.constants.bounty_sp)
+                if ((type.category_bits & row.category) != 0) bounty = std::max(bounty, row.value);
+        }
+        return bounty;
+    };
+    // The pad load has the structures; the companies' members are in the start's own tables.
+    if (land_bounty && inputs.tables && inputs.tables != &tables) {
+        std::set<tactical::TypeId> own;
+        for (const auto& type : tables.units) if (selection.keeps(type)) own.insert(type_id(type.id));
+        for (const auto& type : inputs.tables->units)
+            if (own.insert(type_id(type.id)).second)
+                rules.bounty_values.emplace_back(type_id(type.id), victim_value(type, true));
+    }
     for (std::size_t index = 0; index < tables.units.size() + placed_menus.size(); ++index) {
         const bool placed = index >= tables.units.size();
         const auto& type = placed ? placed_menus[index - tables.units.size()] : tables.units[index];
         if (!placed && !selection.keeps(type)) continue;
         const auto& production = type.production;
-        if (campaign) {
-            auto bounty = (tables.campaign_multiplayer ? type.bounty_mp : type.bounty_sp).value_or(Fixed::from_raw(-Fixed::scale));
-            if (bounty < Fixed{}) {
-                bounty = {};
-                for (const auto& row : tables.campaign_multiplayer ? tables.constants.bounty_mp : tables.constants.bounty_sp)
-                    if ((type.category_bits & row.category) != 0) bounty = std::max(bounty, row.value);
-            }
-            rules.bounty_values.emplace_back(type_id(type.id), bounty);
-        }
+        if ((campaign || land_bounty) && !placed)
+            rules.bounty_values.emplace_back(type_id(type.id),
+                victim_value(type, !campaign || tables.campaign_multiplayer));
         if (!type.company_members.empty() && !type.deployed_space_type.empty()) {
             tactical::HeroDeployment hero{type_id(type.id), type_id(type.deployed_space_type), {}};
             if (type.creates_carried_heroes) {
@@ -531,6 +561,7 @@ static core::Result<tactical::EconomyRules> build_economy_rules(
                 // LC-108: a placed menu contributes capture research only, even
                 // when the pad table also binds this name at a regular factory.
                 if (placed && (!built || !built->production.upgrade_object || built->production.battlefield_bonuses.empty()
+                    || built->production.battlefield_bonuses.front().capture_delta == Fixed{}
                     || !land_research_supported(*built))) continue;
                 if (built != nullptr && built->production.level_up && menu.next_level != 0
                     && rules.disabled_types.contains(menu.next_level)) {
@@ -666,7 +697,10 @@ static core::Result<tactical::EconomyRules> build_economy_rules(
                 const bool land_capture = !campaign && tables.domain == tactical::BattleDomain::land
                     && start.setup.domain == tactical::BattleDomain::land
                     && !costs.battlefield_bonuses.empty() && land_research_supported(*built);
-                if (costs.upgrade_object && !mine && !land_capture && !effect_free && !garrison && !costs.level_up
+                const bool land_bounty_card = !campaign && tables.domain == tactical::BattleDomain::land
+                    && start.setup.domain == tactical::BattleDomain::land
+                    && !costs.bounties.empty() && land_research_supported(*built);
+                if (costs.upgrade_object && !mine && !land_capture && !land_bounty_card && !effect_free && !garrison && !costs.level_up
                     && costs.combat_bonuses.empty() && costs.ability_enables.empty()
                     && !costs.increments_tech
                     && costs.stealth_duration_bonuses.empty() && (!campaign || costs.bounties.empty())
@@ -763,7 +797,7 @@ static core::Result<tactical::EconomyRules> build_economy_rules(
         if (production.upgrade_object && (tables.domain != tactical::BattleDomain::land
             || (!campaign && land_candidate(type)))) {
             tactical::UpgradeProfile upgrade;
-            if (campaign) for (const auto& authored : production.bounties) {
+            if (campaign || land_bounty) for (const auto& authored : production.bounties) {
                 tactical::UpgradeProfile::Bounty bounty;
                 bounty.percentage = authored.percentage; bounty.category = authored.category; bounty.all_allies = authored.all_allies;
                 for (const auto& faction : authored.factions) bounty.factions.push_back(faction_id(faction));
@@ -780,6 +814,7 @@ static core::Result<tactical::EconomyRules> build_economy_rules(
                 profile.all_allies = authored.all_allies;
                 profile.bonus.stacking_category = authored.category;
                 profile.capture_delta = authored.capture_delta;
+                profile.deploy_delta = authored.deploy_delta;
                 // Empty enabled_players prevents live registration. Only a held object contributes.
                 rules.command_bonuses.push_back(std::move(profile));
             }

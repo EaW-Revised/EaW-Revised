@@ -505,6 +505,11 @@ public:
     [[nodiscard]] bool exists(std::string_view logical_path);
     // The returned pointer remains valid until this cache wrapper is destroyed.
     class ModelPreparationScope;
+    // The decoded-model store. Every wrapper of a mount shares the mount's store, unless it is given a private one: a
+    // preparation running ahead beside a shown scene must not change that scene's cache policy. Null means the mount's.
+    using StoreHandle = std::shared_ptr<ModelStore>;
+    [[nodiscard]] static StoreHandle make_private_store();
+    VfsAssetCache(const vfs::Vfs& filesystem, StoreHandle store);
     using ModelIdentity = std::tuple<bool, std::string, std::string, std::string, vfs::AssetOrigin>;
     // Exactly the shared store key; resolves the winning source without reading model bytes.
     [[nodiscard]] ModelIdentity model_identity(std::string_view logical_path) const;
@@ -562,7 +567,7 @@ public:
     // Only requests carrying this scope's token release initial protection; unrelated wrappers cannot consume it.
     class ModelPreparationScope final {
     public:
-        ModelPreparationScope(const vfs::Vfs& filesystem, std::uint64_t bytes, bool bounded = true);
+        ModelPreparationScope(const vfs::Vfs& filesystem, std::uint64_t bytes, bool bounded = true, StoreHandle store = {});
         ~ModelPreparationScope();
         ModelPreparationScope(const ModelPreparationScope&) = delete;
         ModelPreparationScope& operator=(const ModelPreparationScope&) = delete;

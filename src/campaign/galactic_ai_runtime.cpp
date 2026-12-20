@@ -73,6 +73,8 @@ constexpr std::string_view async_lane_component = "galactic-async";
 using foc::LaneRole;
 // Async step 4: where the lane thread's own worker pool comes from (the platform registers it; the campaign layer has no pool of its own).
 GalacticAiLaneExecutorFactory& lane_executor_factory() { static GalacticAiLaneExecutorFactory factory; return factory; }
+// Preparations may run beside one another (one ahead of Start): registration and reads of the factory are serialized.
+std::mutex& lane_executor_factory_mutex() { static std::mutex mutex; return mutex; }
 std::function<bool()>& lane_start_test_hook() { static std::function<bool()> hook; return hook; }
 // EAWR_GCAI_LANE=off (or 0) keeps the window bodies on the main thread (same schedule, same results); anything else leaves the lane thread on.
 bool lane_thread_requested() {
@@ -2576,8 +2578,14 @@ private:
 };
 } // namespace
 
-void set_galactic_ai_lane_executor_factory(GalacticAiLaneExecutorFactory factory) { lane_executor_factory() = std::move(factory); }
-GalacticAiLaneExecutorFactory galactic_ai_lane_executor_factory() { return lane_executor_factory(); }
+void set_galactic_ai_lane_executor_factory(GalacticAiLaneExecutorFactory factory) {
+    const std::lock_guard lock(lane_executor_factory_mutex());
+    lane_executor_factory() = std::move(factory);
+}
+GalacticAiLaneExecutorFactory galactic_ai_lane_executor_factory() {
+    const std::lock_guard lock(lane_executor_factory_mutex());
+    return lane_executor_factory();
+}
 void set_galactic_ai_lane_start_test_hook(std::function<bool()> hook) { lane_start_test_hook() = std::move(hook); }
 
 core::Result<ga::ExecutionRouteInput> copy_stock_execution_input(const GalacticAiRuntimeSetup& setup,
@@ -3186,8 +3194,8 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
     try {
         auto runtime = std::make_shared<Runtime>(); runtime->setup = std::move(setup); runtime->providers = std::move(providers);
         // Async step 4: the late schedule's window body goes to its own thread when the platform registered a pool for it.
-        if (!runtime->setup->story_only && runtime->setup->lifecycle.schedule.late_inline && lane_thread_requested() && lane_executor_factory() && !runtime->providers.observe) {
-            auto pool = lane_executor_factory()();
+        if (!runtime->setup->story_only && runtime->setup->lifecycle.schedule.late_inline && lane_thread_requested() && galactic_ai_lane_executor_factory() && !runtime->providers.observe) {
+            auto pool = galactic_ai_lane_executor_factory()();
             // EAWR_GCAI_LANE=inline (diagnostic): the lane thread on, but its partitions run on the lane thread itself (no worker pool).
             if (foc::galactic_ai_lane_setting() == "inline") pool = std::make_shared<sim::InlineExecutor>();
             if (pool) runtime->lane_executor = std::make_shared<LaneExecutor>(std::move(pool));

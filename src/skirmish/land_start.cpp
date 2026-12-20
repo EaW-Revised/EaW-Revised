@@ -473,11 +473,13 @@ void merge_land_pad_rules(sim::tactical::EconomyRules& land, sim::tactical::Econ
     land.max_queue = builder.max_queue;
     land.pay_as_you_go = builder.pay_as_you_go;
     land.upgrades = std::move(builder.upgrades);
+    land.bounty_values = std::move(builder.bounty_values);
     // Keep normalization's disabled offers out of the land profile index too.
     std::erase_if(land.upgrades, [&](const auto& row) { return builder.disabled_types.contains(row.type); });
-    // Keep only held capture profiles. Live command sources have a separate lifecycle.
+    // Keep only held capture and deployment profiles. Live command sources have a separate lifecycle.
     for (auto& row : builder.command_bonuses)
-        if (row.battlefield && row.capture_delta.raw() && row.enabled_players.empty() && land.upgrade(row.type))
+        if (row.battlefield && (row.capture_delta.raw() || row.deploy_delta.raw()) && row.enabled_players.empty()
+            && land.upgrade(row.type))
             land.command_bonuses.push_back(std::move(row));
     std::sort(land.command_bonuses.begin(), land.command_bonuses.end(), [](const auto& a, const auto& b) {
         return std::pair{a.type, a.slot} < std::pair{b.type, b.slot};
@@ -539,6 +541,8 @@ void bind_land_research(LandStart& result) {
     for (auto& menu : rules.menus) for (auto& option : menu.options) {
         if (option.kind != BuildKind::upgrade || !option.available) continue;
         const auto* profile = rules.upgrade(option.type);
+        if (rules.deploy_upgrade(option.type)) continue; // LR5-10: every land player can call companies down
+        if (profile && !profile->bounties.empty()) continue; // WGCH-164: any enemy of the authored factions pays
         if (const auto* capture = rules.capture_upgrade(option.type)) {
             // Only admitted roots count. A lone neutral seller must be owned
             // before it can sell, so it cannot justify its own research.
@@ -1176,6 +1180,41 @@ void bind_land_builders(LandStart& result, const LandStartInputs& inputs, const 
     }
 }
 
+// WLAB-17 / WBP-06: the producer's cards. The station purchase path refuses
+// these rows (the order is PadBuildPayload on the member), so they only describe
+// what the deployed member builds, in place of the company placement refusal.
+void list_land_builder_cards(LandStart& result) {
+    using namespace sim::tactical;
+    auto& menus = result.content.economy.menus;
+    for (const auto& [member, seller] : result.content.land.builder_sellers) {
+        for (const auto& offer : seller.offers) {
+            auto menu = std::find_if(menus.begin(), menus.end(),
+                [&](const StationMenu& row) { return row.station == member && row.faction == offer.faction; });
+            if (menu == menus.end()) {
+                menu = std::find_if(menus.begin(), menus.end(), [&](const StationMenu& row) {
+                    return std::pair{row.station, row.faction} > std::pair{member, offer.faction};
+                });
+                StationMenu added;
+                added.station = member;
+                added.faction = offer.faction;
+                menu = menus.insert(menu, std::move(added));
+            }
+            menu->station_producer = false; // PU-11: a pad order, never the station queue
+            auto option = std::find_if(menu->options.begin(), menu->options.end(),
+                [&](const BuildOption& row) { return row.type == offer.product.type; });
+            if (option == menu->options.end()) option = menu->options.insert(option, BuildOption{});
+            option->type = offer.product.type;
+            option->kind = BuildKind::structure;
+            option->price = offer.product.price;
+            option->build_frames = offer.product.seconds * 30U;
+            option->ai_build_frames = offer.product.ai_seconds * 30U;
+            option->requirements = offer.requirements;
+            option->available = true;
+            option->disabled_reason.clear();
+        }
+    }
+}
+
 core::Result<LandStart> build_bound_land_start(const Fixture& fixture, const LandStartInputs& inputs,
     const LandStartBindings& bindings, bool mounted) {
     using Result = core::Result<LandStart>;
@@ -1437,6 +1476,7 @@ core::Result<LandStart> build_bound_land_start(const Fixture& fixture, const Lan
         }
     }
     bind_land_builders(result, inputs, bindings.deployed_sellers);
+    list_land_builder_cards(result);
     // LC-31. Only asset-free starts lack evidence for every armed DEPLOY
     // holder. A mounted type with no deployment rules keeps ordinary fire.
     if (!mounted) for (const auto& profile : result.content.abilities.profiles) {
@@ -1771,6 +1811,19 @@ core::Result<LandStart> build_bound_land_start(const Fixture& fixture, const Lan
             if (const auto* capture = result.content.economy.capture_upgrade(profile.type)) {
                 word(capture->bonus.stacking_category); word(capture->all_allies);
                 word(static_cast<std::uint64_t>(capture->capture_delta.raw()));
+            }
+            if (const auto* deploy = result.content.economy.deploy_upgrade(profile.type)) {
+                word(deploy->bonus.stacking_category); word(deploy->all_allies);
+                word(static_cast<std::uint64_t>(deploy->deploy_delta.raw()));
+            }
+            if (!profile.bounties.empty()) for (const auto& [victim, value] : result.content.economy.bounty_values) {
+                word(victim); word(static_cast<std::uint64_t>(value.raw()));
+            }
+            for (const auto& bounty : profile.bounties) {
+                word(static_cast<std::uint64_t>(bounty.percentage.raw()));
+                word(static_cast<std::uint32_t>(bounty.category)); word(bounty.all_allies);
+                word(bounty.factions.size());
+                for (const auto faction : bounty.factions) word(faction);
             }
             for (const auto& bonus : profile.bonuses) {
                 word(bonus.applicable.size());

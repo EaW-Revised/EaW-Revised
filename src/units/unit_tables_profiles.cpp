@@ -313,7 +313,7 @@ void Loader::load_abilities(Object& object, UnitType& unit) {
     // each faction, and what a type costs, takes and counts in a skirmish.
 void Loader::load_production(Object& object, UnitType& unit) {
     core::load_profile::Scope unit_production_scope(core::load_profile::Phase::unit_production);
-        if (input_.campaign_scene) {
+        if (input_.campaign_scene || input_.domain == sim::tactical::BattleDomain::land) {
             unit.bounty_sp = object.fixed("Override_Bounty_SP", report_, false);
             unit.bounty_mp = object.fixed("Override_Bounty_MP", report_, false);
         }

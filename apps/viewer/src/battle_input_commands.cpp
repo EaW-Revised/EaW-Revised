@@ -549,9 +549,15 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
             return;
         }
     }
-    if (picked && live.pad_action_allowed(*picked)) {
-        pad_palette_.open(*picked, true);
-        const std::array<sim::EntityId, 1> selected{*picked};
+    // WLAB-17: the first click selects a deployed builder (its ability buttons stay
+    // reachable); a click on the selected one opens what it builds.
+    const auto builder = picked ? live.builder_member(*picked) : std::nullopt;
+    const bool unselected_builder = builder && !selection_.contains(*picked) && !selection_.contains(live.company_of(*picked));
+    const auto opened = builder ? builder : picked;
+    if (opened && !unselected_builder && live.pad_action_allowed(*opened)) {
+        pad_palette_.open(*opened, true);
+        // A builder keeps its company selected; a pad is selected itself.
+        const std::array<sim::EntityId, 1> selected{builder ? live.company_of(*opened) : *opened};
         selection_.replace(selected);
         cards_snapshot_.reset();
         refresh_cards(live);

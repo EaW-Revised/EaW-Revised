@@ -16,6 +16,7 @@
 #include "orders_internal.hpp"
 #include "staging.hpp"
 #include "session_impl.hpp"
+#include "session_cmd.hpp"
 #include "session_services.hpp"
 #include "tactical_internal.hpp"
 
@@ -523,6 +524,7 @@ SeatId TacticalSession::Impl::output_controller(const PlayerId owner, const Seat
 }
 
 bool TacticalSession::Impl::shared_controller_type(const TypeId type) const {
+    if (land && land->seller(type)) return false;
     const auto* profile = combat.find(type);
     const auto* footprint = motion.footprint(type);
     const bool mobile = motion.find(type) || (footprint && footprint->locomotor)
@@ -965,6 +967,10 @@ PlayerEconomy* TacticalSession::Impl::ledger_of(std::vector<PlayerEconomy>& stag
 
 const BuildOption* TacticalSession::Impl::build_option(const LiveUnit& station, const PlayerId buyer, const TypeId type) const {
         if (economy.disabled_types.contains(type)) return nullptr;
+        if (land) if (const auto* seller = land->seller(station.state.type_id)) {
+            if (std::any_of(seller->offers.begin(), seller->offers.end(),
+                    [&](const auto& offer) { return offer.product.type == type; })) return nullptr;
+        }
         if (!allied(station.state.owner, buyer)) return nullptr;
         const auto* owner = player_of(station.state.owner);
         if (owner == nullptr) return nullptr;
@@ -985,11 +991,15 @@ const BuildOption* TacticalSession::Impl::build_option(const LiveUnit& station, 
             const auto row = std::lower_bound(rows.begin(), rows.end(), type,
                 [](const auto& entry, TypeId id) { return entry.type < id; });
             if (row != rows.end() && row->type == type && (upgrade || option->kind == BuildKind::upgrade)) {
-                if (!economy.capture_upgrade(type) || option->kind != BuildKind::upgrade
-                    || option->queue != BuildQueue::upgrades || option->requirements.current_allies != 1U
-                    || !capture || !capture->captures || buyer != station.state.owner || !owner->commandable()
-                    || capture->radius.raw() <= 0 || !std::binary_search(capture->affiliation.begin(),
-                        capture->affiliation.end(), owner->faction_id)) return nullptr;
+                if (option->kind != BuildKind::upgrade || option->queue != BuildQueue::upgrades
+                    || option->requirements.current_allies != 1U) return nullptr;
+                // WPR-33 / LR5-10. Deployment uses the producer's normal prerequisites.
+                // Only Secure Area requires an owned, eligible capture point.
+                if (!economy.deploy_upgrade(type)
+                    && (!economy.capture_upgrade(type) || !capture || !capture->captures
+                        || buyer != station.state.owner || !owner->commandable() || capture->radius.raw() <= 0
+                        || !std::binary_search(capture->affiliation.begin(), capture->affiliation.end(),
+                            owner->faction_id))) return nullptr;
             } else if (capture && !capture->build_pad && option->kind == BuildKind::upgrade
                 && (!upgrade || (!upgrade->increments_tech && upgrade->bonuses.empty()
                     && upgrade->income_modifiers.empty() && upgrade->ability_enables.empty()))) return nullptr;
@@ -1278,35 +1288,51 @@ std::optional<core::Result<void>> execute_economy_transfers(auto& impl, const Pl
         auto parent = std::find_if(stage.pads.begin(), stage.pads.end(),
             [&](const auto& entry) { return entry.second.constructed == unit.entity_id; });
         const auto* parent_state = parent != stage.pads.end() ? &parent->second : nullptr;
-        if (!pad_sale_permission(issuer, unit.owner, sale != nullptr, parent_state)) {
-            return finish(RejectReason::cannot_produce);
-        }
-        math::Fixed refund;
+        math::Fixed price;
         EntityId parent_id{};
         if (parent != stage.pads.end()) {
             parent_id = parent->first;
             const auto live_parent = staged.find(parent_id);
             const auto* owner = impl.player_of(unit.owner);
-            const auto* menu = live_parent != staged.end() && owner != nullptr
-                ? impl.economy.menu(live_parent->second.state.type_id, owner->faction_id) : nullptr;
-            if (menu != nullptr) {
-                for (const auto& option : menu->options) {
-                    const auto* child = impl.economy.pads.child(option.type);
-                    if (child == nullptr || child->constructed != unit.type_id) continue;
-                    // WBP-31: this is the generic current-mode UC cost, independent
-                    // of health and any adjusted pad debit. Stock skirmish uses MP cost.
-                    const auto amount = math::multiply(impl.setup.campaign ? child->price : option.price, sale->percentage);
-                    if (!amount) return Void::failure(amount.error());
-                    if (amount.value().raw() > 0) {
-                        const auto whole = amount.value().raw() / math::Fixed::scale
-                            + (amount.value().raw() % math::Fixed::scale >= math::Fixed::scale / 2 ? 1 : 0);
-                        const auto rounded = math::Fixed::from_integer(whole);
-                        if (!rounded) return Void::failure(rounded.error());
-                        refund = rounded.value();
+            const auto* seller = impl.land && live_parent != staged.end()
+                ? impl.land->seller(live_parent->second.state.type_id) : nullptr;
+            if (seller) {
+                const auto* offer = owner ? session_detail::LandSession::result_offer(*seller, owner->faction_id, unit.type_id)
+                                          : nullptr;
+                if (!offer || !offer->sale || player->ai || !owner->commandable() || command.origin == CommandOrigin::engine
+                    || !impl.land->build_site(live_parent->second.state)
+                    || session_detail::controller_admission(impl.setup, command, unit) != RejectReason::none)
+                    return finish(RejectReason::cannot_produce);
+                sale = &*offer->sale;
+                price = offer->product.price;
+            } else if (live_parent != staged.end() && owner != nullptr) {
+                if (const auto* menu = impl.economy.menu(live_parent->second.state.type_id, owner->faction_id)) {
+                    for (const auto& option : menu->options) {
+                        const auto* child = impl.economy.pads.child(option.type);
+                        if (!child || child->constructed != unit.type_id) continue;
+                        price = impl.setup.campaign ? child->price : option.price;
+                        break;
                     }
-                    break;
                 }
             }
+        } else if (impl.land && !impl.land->content.builder_sellers.empty()
+                   && std::binary_search(impl.land->dynamic_children.begin(),
+                       impl.land->dynamic_children.end(), unit.entity_id)) {
+            // Neither an unfinished site nor a detached result has a sale builder.
+            return finish(RejectReason::cannot_produce);
+        }
+        if (!pad_sale_permission(issuer, unit.owner, sale != nullptr, parent_state))
+            return finish(RejectReason::cannot_produce);
+        // WBP-31: current-mode UC price, independent of health and any adjusted debit.
+        math::Fixed refund;
+        const auto amount = math::multiply(price, sale->percentage);
+        if (!amount) return Void::failure(amount.error());
+        if (amount.value().raw() > 0) {
+            const auto whole = amount.value().raw() / math::Fixed::scale
+                + (amount.value().raw() % math::Fixed::scale >= math::Fixed::scale / 2 ? 1 : 0);
+            const auto rounded = math::Fixed::from_integer(whole);
+            if (!rounded) return Void::failure(rounded.error());
+            refund = rounded.value();
         }
         const auto balance = change_credits(*ledger, *player, refund);
         if (!balance) return Void::failure(balance.error());
@@ -1554,19 +1580,57 @@ std::optional<core::Result<void>> execute_economy_production(auto& impl, const P
         const auto* profile = impl.economy.pads.point(pad->second.state.type_id);
         const auto state = stage.pads.find(pad->first);
         const auto* builder = impl.player_of(issuer);
-        const auto* menu = builder != nullptr ? impl.economy.menu(pad->second.state.type_id, builder->faction_id) : nullptr;
-        const auto* option = menu != nullptr ? menu->find(build->type) : nullptr;
-        const auto* child = impl.economy.pads.child(build->type);
-        if (profile == nullptr || !profile->build_pad || state == stage.pads.end()
-            || state->second.under_construction != invalid_entity_id || state->second.constructed != invalid_entity_id
-            || tick < state->second.cooldown_until || !impl.allied(pad->second.state.owner, issuer)
-            || option == nullptr || !option->available || child == nullptr
-            || impl.economy.disabled_types.contains(build->type)) return finish(RejectReason::cannot_produce);
-        // WBP-09/10: request visibility is distinct from menu proximity; no proximity recheck here.
-        if (!executing_pad && impl.fog && !impl.fog->revealed(static_cast<std::size_t>(builder - impl.setup.players.data()), pad->second.state.position)) {
-            return finish(RejectReason::cannot_produce);
+        const auto& source = pad->second.state;
+        const auto* seller = impl.land ? impl.land->seller(source.type_id) : nullptr;
+        const ConstructionProfile* child = nullptr;
+        math::Fixed price;
+        std::optional<math::Vec3> socket;
+        if (!builder || !impl.allied(source.owner, issuer) || impl.economy.disabled_types.contains(build->type)
+            || (state != stage.pads.end() && (state->second.under_construction || state->second.constructed
+                || tick < state->second.cooldown_until))) return finish(RejectReason::cannot_produce);
+        if (seller) {
+            // WBP-09/10: use the actual member again after combat and on delayed
+            // delivery. No reservation, station queue, AI shortcut or second fog scan.
+            if (profile || !builder->commandable() || player->ai || command.origin == CommandOrigin::engine
+                || (impl.setup.controllers && source.control != UnitControl::mobile)
+                || session_detail::controller_admission(impl.setup, command, source) != RejectReason::none)
+                return finish(RejectReason::unit_not_controlled);
+            const auto* offer = seller->find(builder->faction_id, build->type);
+            socket = impl.land->build_site(source);
+            const auto* abilities = impl.abilities.find(source.type_id);
+            const auto slot = abilities ? ability_slot(*abilities, AbilityKind::deploy) : std::nullopt;
+            if (!offer || !socket || !slot || !pad->second.abilities || *slot >= pad->second.abilities->slots.size()
+                || !pad->second.abilities->slots[*slot].active || abilities->abilities[*slot].expiration_frames
+                || !pad->second.durability || stage.arrivals.contains(pad->first)
+                || (state != stage.pads.end() && state->second.contents_locked))
+                return finish(RejectReason::cannot_produce);
+            child = &offer->product;
+            price = child->price;
+            auto total = staged.size();
+            for (const auto& row : impl.land->garrison_entries) total += row.second.hidden.size();
+            if (total >= max_units || stage.next_id >= script_creation_namespace
+                || !child->type || !child->constructed || child->constructed == child->type || !child->seconds
+                || price < math::Fixed{} || impl.economy.disabled_types.contains(child->constructed)
+                || !impl.durability.find(child->type) || !impl.durability.find(child->constructed)
+                || stage.next_id == invalid_entity_id) return finish(RejectReason::cannot_produce);
+            BuildOption terms;
+            terms.type = child->type;
+            terms.available = true;
+            terms.requirements = offer->requirements;
+            if (!production_allowed(terms, true,
+                [&](TypeId type) { return impl.production_counts(issuer, type, stage.ledgers); }))
+                return finish(RejectReason::cannot_produce);
+        } else {
+            const auto* menu = impl.economy.menu(source.type_id, builder->faction_id);
+            const auto* option = menu ? menu->find(build->type) : nullptr;
+            child = impl.economy.pads.child(build->type);
+            if (!profile || !profile->build_pad || state == stage.pads.end() || !option || !option->available || !child)
+                return finish(RejectReason::cannot_produce);
+            if (!executing_pad && impl.fog && !impl.fog->revealed(
+                    static_cast<std::size_t>(builder - impl.setup.players.data()), source.position))
+                return finish(RejectReason::cannot_produce);
+            price = impl.setup.campaign ? option->price : child->price;
         }
-        const auto price = impl.setup.campaign ? option->price : child->price;
         if (!player->ai && ledger->credits < price) return finish(RejectReason::insufficient_credits);
         if (!player->ai && !executing_pad) {
             // WBP-09: schedule the human event; WBP-10 rechecks after command delivery.
@@ -1579,23 +1643,31 @@ std::optional<core::Result<void>> execute_economy_production(auto& impl, const P
         const auto seconds = !player->ai ? child->seconds
             : scaled_ai_seconds(child->seconds, player->ai_build_time_multiplier);
         if (health == nullptr || seconds == 0 || stage.next_id == invalid_entity_id) return finish(RejectReason::cannot_produce);
-        const auto transform = math::to_matrix(pad->second.state.rotation, pad->second.state.position);
-        if (!transform) return Void::failure(transform.error());
-        const auto position = math::transform_point(transform.value(), profile->attachment);
-        if (!position) return Void::failure(position.error());
+        if (!socket) {
+            const auto transform = math::to_matrix(source.rotation, source.position);
+            if (!transform) return Void::failure(transform.error());
+            const auto position = math::transform_point(transform.value(), profile->attachment);
+            if (!position) return Void::failure(position.error());
+            socket = position.value();
+        }
         const auto id = stage.next_id;
         const auto pad_id = pad->first; // UnitStage insertion can move the pad.
-        UnitState child_state{id, child->type, issuer, position.value(), pad->second.state.rotation, {}};
+        UnitState child_state{id, child->type, issuer, *socket, source.rotation, {}};
         if (auto assigned = impl.attribute_output(child_state, command.issuing_seat); !assigned) return assigned;
         auto created = impl.new_unit(child_state, tick);
         created.durability->hull = initial_construction_hull;
+        if (seller) {
+            impl.adjust_owned(child_state, true);
+            ++ledger->lifetime[child->type];
+        }
+        stage.pad_stage.touch(pad_id);
+        auto& link = stage.pads.try_emplace(pad_id, PadState{source.owner}).first->second;
         staged.emplace(id, std::move(created));
         stage.construction_stage.touch(id);
         stage.construction.emplace(id, begin_construction(pad_id, issuer, tick, seconds, health->max_hull));
-        stage.pad_stage.touch(pad_id);
-        state->second.under_construction = id;
-        state->second.cooldown_until = 0;
-        state->second.cooldown_start = 0;
+        link.under_construction = id;
+        link.cooldown_until = 0;
+        link.cooldown_start = 0;
         stage.next_id = id == std::numeric_limits<EntityId>::max() ? invalid_entity_id : id + 1;
         const std::array<EntityId, 1> created_defaults{id};
         if (auto defaults = impl.request_creation_defaults(created_defaults, staged, stage, tick); !defaults) return defaults;
@@ -1809,7 +1881,7 @@ void TacticalSession::Impl::complete_builds(const PlayerId player, const std::ui
             if (!queue.empty() && queue.front().complete_frame > tick) queue.front().complete_frame = tick;
     }
     for (auto& [id, building] : construction_stage.values) {
-        if (building.builder != player || building.finish_frame <= tick) continue;
+        if (!building.parent || building.builder != player || building.finish_frame <= tick) continue;
         // The finished object inherits the unfinished one's hull fraction.
         const auto found = staged.find(id);
         if (found == staged.end() || !found->second.durability) continue;

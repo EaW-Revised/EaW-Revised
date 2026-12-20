@@ -215,7 +215,9 @@ void Loader::load_unit_abilities(Object& object, UnitType& unit) {
 
 void Loader::load_bounty_ability(UnitType& unit, const AbilityFields& child_text) {
     const auto& node = child_text.node;
-    if (input_.campaign_scene && iequals(node.name, "Bounty_On_Faction_Ability")) {
+    // Campaign sources, and the held land skirmish research (the Underworld palace card).
+    if ((input_.campaign_scene || (input_.domain == sim::tactical::BattleDomain::land && iequals(unit.xml_type, "UpgradeObject")))
+        && iequals(node.name, "Bounty_On_Faction_Ability")) {
         Production::Bounty bounty;
         bounty.percentage = std::max(Fixed{}, real(unit.id, "Bounty_Percentage_Amount", child_text("Bounty_Percentage_Amount")).value_or(Fixed{}));
         if (const auto category = read_integer(child_text("Stacking_Category"), report_, unit.id, "Stacking_Category"))

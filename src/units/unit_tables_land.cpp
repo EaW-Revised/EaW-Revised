@@ -905,6 +905,14 @@ std::optional<LandDeployedConstruction> load_land_deployed_construction(
     if (std::none_of(deployed.begin(), deployed.end(),
             [](const auto& name) { return detail::iequals(name, "TACTICAL_BUILD_OBJECTS"); })) return std::nullopt;
 
+    // A mobile seller currently has no parent-death policy or rebuild clock.
+    // Keep other authored variants discoverable, but never offer an order
+    // whose child loss would silently override those settings.
+    const auto delay = object->text("Minimum_Time_Before_Pad_Can_Build_Again");
+    const auto destroy = object->text("Destroy_When_Child_Dies");
+    const bool supported_loss = (delay.empty() || deployed_number(delay) == Fixed{})
+        && (destroy.empty() || detail::boolean(destroy) == false);
+
     // WBP-06: use the existing production closure. A child can also belong to a fixed pad.
     LandDeployedConstruction result;
     for (const auto& group : mover->production.buildable) {
@@ -922,7 +930,7 @@ std::optional<LandDeployedConstruction> load_land_deployed_construction(
             if (frame) {
                 const auto price = deployed_number(frame->text("Tactical_Build_Cost_Multiplayer"));
                 const auto seconds = deployed_number(frame->text("Tactical_Build_Time_Seconds"));
-                offer.valid_terms = price && price == child->production.build_cost_multiplayer
+                offer.valid_terms = supported_loss && price && price == child->production.build_cost_multiplayer
                     && seconds && child->production.build_time_seconds
                     && seconds->trunc_to_integer() == child->production.build_time_seconds->trunc_to_integer();
             }

@@ -266,6 +266,34 @@ struct LandSession final {
     [[nodiscard]] std::optional<math::Vec3> builder_attachment(const UnitState& member) const;
     [[nodiscard]] bool order_artillery(const LandMovingSquad& squad, TypeId type,
         const CombatTable& combat, const AbilityTable& abilities) const;
+    [[nodiscard]] const LandSessionContent::BuilderSeller* seller(TypeId type) const {
+        const auto found = content.builder_sellers.find(type);
+        return found == content.builder_sellers.end() ? nullptr : &found->second;
+    }
+    // WBP-31 uses the first explicit result match for the current buying faction.
+    [[nodiscard]] static const LandSessionContent::BuilderOffer* result_offer(
+        const LandSessionContent::BuilderSeller& source, FactionId faction, TypeId result) {
+        for (const auto& offer : source.offers)
+            if (offer.faction == faction && offer.product.constructed == result) return &offer;
+        return nullptr;
+    }
+    [[nodiscard]] std::optional<math::Vec3> build_site(const UnitState& unit) const {
+        // A body can be visible before a transport has handed over control.
+        for (const auto& flight : landings)
+            if (std::binary_search(flight.deployed.begin(), flight.deployed.end(), unit.entity_id)) return std::nullopt;
+        if (!garrison_entries.empty()) {
+            const auto members = movement.members();
+            const auto member = std::lower_bound(members.begin(), members.end(), unit.entity_id,
+                [](const auto& row, EntityId id) { return row.object < id; });
+            if (member == members.end() || member->object != unit.entity_id
+                || garrison_entries.contains(movement.squads()[member->squad].object)) return std::nullopt;
+        }
+        const auto point = builder_attachment(unit);
+        if (!point || !occupancy.terrain().height_at(point->x, point->y)
+            || !occupancy.terrain().playable_centre(point->x, point->y).value_or(true)
+            || !math::add(point->z, math::Fixed::from_raw(math::Fixed::scale / 10))) return std::nullopt;
+        return point;
+    }
     std::map<EntityId, LandSearch> searches;
     std::vector<LandSearch*> search_order;
     std::map<EntityId, LandPathRequest> requests;

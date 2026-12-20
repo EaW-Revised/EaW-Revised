@@ -1247,7 +1247,10 @@ void FrontEndMode::State::show_screen() {
     if (shown && *shown == screen) return;
     const bool was_setup = shown && !over_backdrop(*shown);
     // MNU-34: the campaign staging screen closes when the shell leaves it (Back or Start).
-    if (shown && *shown == model::FrontEndScreen::campaign_setup && campaign_screen) campaign_screen->close();
+    if (shown && *shown == model::FrontEndScreen::campaign_setup && campaign_screen) {
+        campaign_screen->close();
+        if (options.campaign_previewed) options.campaign_previewed(std::nullopt);
+    }
     if (shown && *shown == model::FrontEndScreen::tutorial_picker && tutorial_screen) tutorial_screen->close();
     if (shown && *shown == model::FrontEndScreen::story_selection && story_screen) story_screen->close();
     shown = screen;
@@ -1666,7 +1669,9 @@ std::optional<int> FrontEndMode::State::poll_campaign() {
         if (audio) audio->play(press_event); // WGP-205: the press only; retail GC Start plays no faction start cue
         if (const auto request = campaign_screen->take_start()) start_campaign(*request);
         break;
-    case CampaignSetupScreen::Action::none: break;
+    case CampaignSetupScreen::Action::none:
+        if (options.campaign_previewed) options.campaign_previewed(campaign_screen->selected_request());
+        break;
     }
     return std::nullopt;
 }

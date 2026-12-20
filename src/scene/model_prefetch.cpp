@@ -185,7 +185,7 @@ void ModelPrefetch::reader() {
         std::shared_ptr<const assets::Model> model;
         try {
             if (options_.decode_hook) options_.decode_hook(path);
-            VfsAssetCache cache(*filesystem_); // one wrapper per call: its memo maps are not thread-safe
+            VfsAssetCache cache(*filesystem_, options_.store); // one wrapper per call: its memo maps are not thread-safe
             auto result = cache.shared_model_ahead(path);
             if (result) model = std::move(result).value();
         } catch (const std::exception&) {

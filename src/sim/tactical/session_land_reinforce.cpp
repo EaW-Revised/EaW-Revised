@@ -622,6 +622,29 @@ core::Result<void> session_detail::Tick::land_reinforcements(std::vector<LiveUni
             land.landings.erase(land.landings.begin() + static_cast<std::ptrdiff_t>(index));
         };
         if (binding == nullptr) { refuse("has no company binding", RejectReason::cannot_produce); continue; }
+        // LR5-10: 2 s x (1 + the owner's held modifiers), read when each wait is armed.
+        // A source counts while its seller stands on the buyer's side; one entry per
+        // stacking category (the signed maximum, WBR-02), summed across categories.
+        const auto unload_frames = [&]() -> std::uint32_t {
+            std::map<std::uint32_t, math::Fixed> categories;
+            for (const auto& account : impl_->ledgers) for (const auto& held : account.completed) {
+                if (held.script_identity) continue;
+                const auto* row = impl_->economy.deploy_upgrade(held.type);
+                if (!row || (row->all_allies ? !impl_->allied(account.player, landing.owner)
+                                             : account.player != landing.owner)) continue;
+                const auto holder = std::lower_bound(live.begin(), live.end(), held.station,
+                    [](const LiveUnit& unit, const EntityId id) { return unit.state.entity_id < id; });
+                if (holder == live.end() || holder->state.entity_id != held.station
+                    || (holder->durability && holder->durability->hull.raw() <= 0)
+                    || !impl_->allied(account.player, holder->state.owner)) continue;
+                const auto [entry, added] = categories.emplace(row->bonus.stacking_category, row->deploy_delta);
+                if (!added && entry->second < row->deploy_delta) entry->second = row->deploy_delta;
+            }
+            std::int64_t scale = math::Fixed::scale;
+            for (const auto& [category, delta] : categories)
+                scale = std::max<std::int64_t>(0, scale + delta.raw());
+            return static_cast<std::uint32_t>(static_cast<std::int64_t>(rules.unload_frames) * scale / math::Fixed::scale);
+        };
         const auto& data = binding->company.landing;
         const auto depart = [&] {
             finalize_deployed(landing, *binding);
@@ -647,7 +670,7 @@ core::Result<void> session_detail::Tick::land_reinforcements(std::vector<LiveUni
             if (length == 0 || static_cast<std::int64_t>(tick - landing.phase_frame) * 100 > static_cast<std::int64_t>(length) * landing_end_percent) {
                 landing.phase = static_cast<std::uint8_t>(session_detail::LandLandingPhase::unloading);
                 landing.phase_frame = tick;
-                landing.hold_until = tick + rules.unload_frames;
+                landing.hold_until = tick + unload_frames();
             }
         }
         if (landing.phase_of() == session_detail::LandLandingPhase::unloading && tick >= landing.hold_until) {
@@ -655,7 +678,7 @@ core::Result<void> session_detail::Tick::land_reinforcements(std::vector<LiveUni
             if (!group) { refuse("has no expansion plan", RejectReason::cannot_produce); continue; }
             if (group->begin != group->end) {
                 // LR5-11/13/14: the next entry (or team chunk), created at the transport pose, locked and unselectable.
-                landing.hold_until = tick + rules.unload_frames; // LR5-10: every deployment attempt rearms the hold
+                landing.hold_until = tick + unload_frames(); // LR5-10: every deployment attempt rearms the hold
                 // A group that cannot be deployed ends the unloading without advancing the cursor: nothing deployed refunds the
                 // company at once (LR-REFUND), a partial company finalizes what exists (LR5-17).
                 const auto fail_group = [&](const char* reason, const RejectReason why) {

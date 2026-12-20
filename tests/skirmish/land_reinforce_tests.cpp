@@ -991,6 +991,57 @@ void mixed_unload(const std::shared_ptr<const LandTerrain>& terrain, const std::
     check_unload(mixed_scene(terrain, order, capacity), order, ends);
 }
 
+// LR5-10: a held deployment card shortens each unload wait while its seller is allied.
+void deploy_card_unload(const std::shared_ptr<const LandTerrain>& terrain) {
+    const sim::InlineExecutor serial;
+    constexpr TypeId card = 9100;
+    auto scene = make_two_group_scene(terrain, false);
+    CommandBonusProfile effect;
+    effect.type = card; effect.battlefield = true; effect.all_allies = true;
+    effect.deploy_delta = take(Fixed::from_ratio(-1, 4));
+    scene.content.economy.command_bonuses = {effect};
+    UpgradeProfile upgrade; upgrade.type = card;
+    scene.content.economy.upgrades = {upgrade};
+    expect(scene.content.economy.deploy_upgrade(card) && !scene.content.economy.capture_upgrade(card),
+        "a held unload modifier is not a capture card");
+    BuildOption option;
+    option.type = card; option.kind = BuildKind::upgrade; option.queue = BuildQueue::upgrades;
+    option.price = whole(200); option.build_frames = option.ai_build_frames = 10; option.available = true;
+    option.requirements.current_allies = 1;
+    scene.content.economy.menus.front().options.push_back(option);
+    auto session = take(TacticalSession::create(scene.setup, scene.content));
+    expect(session.build_allowed(1, 4, card), "a regular owned producer sells deployment without a capture point");
+    must(session.submit({{0, 1, 1}, {4}, BuyPayload{card}}));
+    take(session.step(serial));
+    const auto& buyer = session.ledgers().front();
+    expect(buyer.credits == whole(800) && buyer.queues[1].size() == 1 && buyer.queues[1].front().type == card
+        && buyer.completed.empty(), "the purchase charges once and enters the upgrade queue");
+    while (session.completed_tick() < 12) take(session.step(serial));
+    const auto& paid = session.ledgers().front();
+    expect(paid.queues[1].empty() && paid.completed.size() == 1 && paid.completed.front().type == card
+        && paid.completed.front().station == 4 && !session.build_allowed(1, 4, card),
+        "completed deployment stays with its producer and uses the allied limit");
+    must(session.submit({{12, 1, 2}, {4}, BuyPayload{company_type}}));
+    must(session.submit({{72, 1, 3}, {}, ReinforcePayload{company_type, {whole(480), whole(300), {}}}}));
+    const auto hold = scene.content.land.reinforcement.unload_frames;
+    const auto shortened = hold * 3 / 4;
+    std::uint32_t seen = 0;
+    while (session.completed_tick() < 400 && seen < 2) {
+        take(session.step(serial));
+        const auto rows = session.land_landings();
+        if (rows.empty() || rows.front().phase != 2 || rows.front().groups_done != seen) continue;
+        const auto armed = session.completed_tick() - 1;
+        expect(rows.front().hold_until == armed + shortened,
+            "LR5-10: 2 s x (1 - 0.25) arms the first wait and every rearm");
+        const auto saved = checkpoint_bytes(session);
+        const auto resumed = take(checkpoint::load_tactical_checkpoint(saved,
+            checkpoint::tactical_identities(scene.setup.content_identity), factory(scene.content), serial));
+        expect(checkpoint_bytes(resumed.session) == saved, "a shortened unload wait restores byte for byte");
+        ++seen;
+    }
+    expect(seen == 2, "the drop reaches two shortened waits");
+}
+
 void whole_company_fit(const std::shared_ptr<const LandTerrain>& terrain) {
     // LC-43/79/80: the two launchers and the first spotter have overlapping soft circles
     // at the exact lateral steps 68 and 44.25. The final step of 20.5 clears both circles.
@@ -2480,6 +2531,7 @@ void contracts() {
         expect(locked_while_pending, "LR5-14: created objects are locked until the finalize step");
     }
     whole_company_fit(field.terrain);
+    deploy_card_unload(field.terrain);
     mixed_unload(field.terrain, "AABAA", {2, 3, 5});
     mixed_unload(field.terrain, "AABA", {2, 3, 4});
     mixed_unload(field.terrain, "BAA", {1, 3});

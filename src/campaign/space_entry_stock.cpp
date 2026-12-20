@@ -1023,8 +1023,11 @@ StockSpaceEntry::StockSpaceEntry(std::shared_ptr<const Impl> impl) : impl_(std::
 
 core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(const vfs::Vfs& filesystem,
     const data::Catalog& catalog, const data::galactic::GalacticData& data,
-    const units::GalacticTypeTable& galactic, const CampaignSetupPlan& plan, const std::string_view difficulty) {
+    const units::GalacticTypeTable& galactic, const CampaignSetupPlan& plan, const std::string_view difficulty,
+    const PreparationAhead* ahead) {
     using Result = core::Result<std::shared_ptr<const StockSpaceEntry>>;
+    const auto stopped = [ahead] { return ahead && ahead->stopped(); };
+    const auto cancelled = [] { return fail<std::shared_ptr<const StockSpaceEntry>>("space entry preparation cancelled"); };
     auto impl = std::make_shared<StockSpaceEntry::Impl>(plan); impl->galactic = galactic;
     auto relations = prepare_initial_campaign_relations(data, plan.player_bindings());
     if (!relations) return Result::failure(relations.error());
@@ -1271,7 +1274,9 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
         maps.insert(*at);
         ++at;
     }
-    scene::VfsAssetCache cache(filesystem);
+    if (stopped()) return cancelled();
+    const auto private_store = ahead ? scene::VfsAssetCache::make_private_store() : scene::VfsAssetCache::StoreHandle{};
+    scene::VfsAssetCache cache(filesystem, private_store);
     units::LoadInput load; load.campaign_scene = true; load.catalog = &catalog; load.filesystem = &filesystem;
     const auto scanned = script_lookup_scan(filesystem, load);
     if (scanned) load.scanned_script_names = &*scanned;
@@ -1302,7 +1307,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     // Keep the scope around the table load only: projections and any full pins are gone before map/AI preparation.
     std::optional<units::SharedModelPreparation> preparation_models;
     try {
-        preparation_models.emplace(filesystem, catalog, scene::default_model_cache_budget_bytes);
+        preparation_models.emplace(filesystem, catalog, scene::default_model_cache_budget_bytes, private_store);
     } catch (const std::logic_error& refusal) {
         if (trace_model_paths) core::gc_load::trace.mark("unit_model_lifetime.refused=" + std::string(refusal.what()));
         return fail<std::shared_ptr<const StockSpaceEntry>>("model preparation refused: " + std::string(refusal.what()));
@@ -1324,6 +1329,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     const auto facts_lookup = facts.lookup();
     // Preserve BASE's empty model input digests; projections do not change the prepared input report.
     load.model = [&](const std::string_view path) {
+        if (stopped()) return static_cast<const assets::Model*>(nullptr); // unrecorded: the whole result is dropped
         if (trace_model_paths) requested_model_paths.emplace(path);
         const auto* model = facts_lookup(path);
         if (trace_model_paths && model == nullptr) failed_model_paths.emplace(path);
@@ -1341,6 +1347,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     scene::ModelPrefetchOptions model_options;
     model_options.fixed_readers = 2;
     model_options.window_bytes = 256ULL << 20U;
+    model_options.store = private_store;
     if (trace_model_paths) model_options.decode_hook = [&](const std::string_view path) {
         {
             std::lock_guard lock(reader_model_paths_mutex);
@@ -1358,6 +1365,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     // A model with a facts record is not offered to the readers (they would read and decode it for nothing).
     facts.wire_hints(load,
         [&](const std::string& path) {
+            if (stopped()) return;
             if (trace_model_paths && requested_model_paths.contains(path)) late_model_hints.insert(path);
             preparation_models->hint(model_prefetch, path);
         },
@@ -1375,6 +1383,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
         return units::load_unit_tables(load);
     }();
     model_prefetch.finish();
+    if (stopped()) return cancelled();
     {
         // Records of the models this Start decoded are written now (load time, never during gameplay).
         core::gc_load::Scope facts_flush("prep.space_entry.unit_tables_and_models.facts_flush");
@@ -1527,6 +1536,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     skirmish::CampaignStartInputsCache start_inputs_cache;
     start_inputs_cache.object_types = &object_types;
     for (const auto& path : maps) {
+        if (stopped()) return cancelled();
         // Hash the immutable mounted closure at the first original identity-read
         // point, preserving refusal order and avoiding work for an empty map set.
         if (!data_identity) {

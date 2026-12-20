@@ -510,6 +510,11 @@ std::optional<model::CampaignStartRequest> CampaignSetupScreen::take_start() {
     return request;
 }
 
+std::optional<model::CampaignStartRequest> CampaignSetupScreen::selected_request() const {
+    if (!model_ || !visible() || !model_->can_start()) return std::nullopt;
+    return model_->start_request();
+}
+
 std::string CampaignSetupScreen::summary() const {
     if (!model_) return "unavailable";
     std::string out = "rows " + std::to_string(model_->rows().size()) + "; factions "

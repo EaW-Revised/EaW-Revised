@@ -157,7 +157,7 @@ public:
     Impl(const TacticalSetup& source, const std::span<const SensorProfile> sensor_table, const DurabilityTable& table,
         const MotionTable& motion_table, const std::optional<FogRules>& fog_rules, const CombatTable& combat_table,
         const VictoryRules& victory_rules, const AbilityTable& ability_table, const EconomyRules& economy_rules,
-        const MapBox& box);
+        const MapBox& box, const LandSessionContent* land_content = nullptr);
 
     // A counted star base (#77, VT-03) joins the ascending-ID list the victory evaluation walks.
     // Tick lifecycle notifications reconcile destruction and ownership conversion (WBF-31).
@@ -448,6 +448,9 @@ public:
         const LiveUnit& attacker, const std::vector<PlayerEconomy>& staged_ledgers, const NamedAbilityLocks& locks) const;
 
     [[nodiscard]] const Player* player_of(const PlayerId id) const noexcept;
+    [[nodiscard]] core::Result<bool> land_builder_open(PlayerId issuer, const UnitState& source,
+        const LandSessionContent::BuilderSeller& seller, std::span<const session_detail::LiveUnit> live,
+        const PartitionExecutor& executor) const;
 
     // The staged economy a step's commands and service change (#530).
     struct EconomyStage {

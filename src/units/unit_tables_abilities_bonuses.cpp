@@ -56,10 +56,22 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
                 return boolean(trim(field.raw_text)).has_value();
             return iequals(field.name, "Capture_Point_Time_Multiplier") && number(field.raw_text).has_value();
         });
+    // LR5-10: the held deployment card. Land arrivals have no elevated vulnerability to
+    // disable, so the switch is admitted beside the unload multiplier and needs no state.
+    const bool land_deploy = !input_.campaign_scene && input_.domain == sim::tactical::BattleDomain::land
+        && iequals(unit.xml_type, "UpgradeObject") && iequals(node.name, "Battlefield_Modifier_Ability")
+        && iequals(battlefield_style, "Ground_Automatic")
+        && std::any_of(node.children.begin(), node.children.end(),
+            [](const auto& field) { return iequals(field.name, "Reinforcement_Deploy_Time_Multiplier"); })
+        && complete_handler([](const auto& field) {
+            if (iequals(field.name, "Apply_To_All_Allies") || iequals(field.name, "Disable_Reinforcement_Vulnerability"))
+                return boolean(trim(field.raw_text)).has_value();
+            return iequals(field.name, "Reinforcement_Deploy_Time_Multiplier") && number(field.raw_text).has_value();
+        });
     const bool admitted = input_.campaign_scene
         ? (iequals(node.name, "Enhance_Defense_Ability") || iequals(node.name, "Battlefield_Modifier_Ability"))
             && iequals(battlefield_style, automatic_activation_name(input_.domain))
-        : (space_reveal || land_capture) && !battlefield_style.empty()
+        : (space_reveal || land_capture || land_deploy) && !battlefield_style.empty()
             && sim::tactical::automatic_ability_style(battlefield_style, input_.domain, true);
     if (admitted) {
         BattlefieldBonus bonus; bonus.name = name;
@@ -89,10 +101,11 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
                 bonus.stealth_delta = delta_of("Stealth_Duration_Multiplier");
                 bonus.capture_delta = delta_of("Capture_Point_Time_Multiplier");
                 bonus.special_weapons = boolean(child_text("Enable_Special_Weapons")).value_or(false);
+                if (land_deploy) bonus.deploy_delta = delta_of("Reinforcement_Deploy_Time_Multiplier");
             }
         }
         if (bonus.defence != Fixed{} || bonus.reveal_delta != Fixed{} || bonus.stealth_delta != Fixed{}
-            || bonus.capture_delta != Fixed{} || bonus.special_weapons)
+            || bonus.capture_delta != Fixed{} || bonus.deploy_delta != Fixed{} || bonus.special_weapons)
             unit.production.battlefield_bonuses.push_back(std::move(bonus));
     }
     if (iequals(node.name, "Battlefield_Modifier_Ability") && iequals(child_text("Activation_Style"), automatic_activation_name(input_.domain))) {

@@ -190,6 +190,9 @@ private:
         std::shared_ptr<SavedBattlePreparation> prepared;
     };
     std::optional<PendingBattleSave> pending_battle_save_;
+    // The campaign prepared ahead of Start (solo_preparation.hpp); every other start cancels it first.
+    std::shared_ptr<class SoloPreparation> solo_preparation_;
+    void cancel_solo_preparation();
     bool saved_loading_prepared_{};
     bool saved_battle_from_front_end_{};
     // MNU-41: the Load Game page chose a recording; the replay mode takes the window over.
