@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/core/result.hpp"
+#include "eawr/sim/tactical/damage.hpp"
 #include "eawr/sim/tactical/types.hpp"
 #include "eawr/sim/tactical/squadron_table.hpp"
 #include "eawr/sim/math/trig.hpp"
@@ -122,6 +123,23 @@ inline constexpr std::uint32_t idle_cell_search_limit = 64;
 [[nodiscard]] std::optional<CombatCell> idle_cell_claim(
     const math::Vec3& desired, std::span<const CombatCell> taken, const MapBox& box);
 
+// FT-08: the squadron has lost its diversion and does not turn back yet.
+struct SquadronReturnWait {
+    std::uint64_t until{}; // the last frame of the wait: its craft have had their next target scan
+    math::Vec3 point{};    // its idle cell's point once the path it was on is flown to its end
+    friend bool operator==(const SquadronReturnWait&, const SquadronReturnWait&) = default;
+};
+
+// FT-09: the formation a diverted squadron flies in, named by when and by whom it was made. Squadrons with the
+// same order that meet share one; the lowest place leads it.
+struct SquadronFlight {
+    std::uint64_t since{};
+    EntityId founder{};
+    std::uint32_t place{};
+    [[nodiscard]] bool same(const SquadronFlight& other) const noexcept { return since == other.since && founder == other.founder; }
+    friend bool operator==(const SquadronFlight&, const SquadronFlight&) = default;
+};
+
 // WMV-17/18: a team can retain a completed position formation before any player order.
 // An autonomous split copies completion history and may replace that base position.
 struct SquadronFormationState {
@@ -132,6 +150,13 @@ struct SquadronFormationState {
     bool attack_override{};
     EntityId attack_target{}; // WDF-03: movement destination, independent of team sharing
     std::uint32_t attack_hardpoint{attack_hull}; // WSQ-15: retained destination attachment, including implicit attacks
+    // WMV-17: while an attack-move is diverted, where it would be by now at the squadron's speed; its
+    // chase is measured from here.
+    std::optional<math::Vec3> route_point{};
+    // FT-08: on the way back to base_position after a diversion. Such a move looks for targets.
+    bool returning{};
+    std::optional<SquadronReturnWait> wait{};
+    std::optional<SquadronFlight> flight{}; // while diverted from a unit it escorts or guards, and in the wait after
     friend bool operator==(const SquadronFormationState&, const SquadronFormationState&) = default;
 };
 
@@ -159,7 +184,7 @@ struct SquadronAttackRoute {
 struct SquadronAttackPath {
     EntityId target{};
     math::Vec3 cached_position{};
-    std::uint64_t next_refresh_frame{};
+    std::uint64_t next_refresh_frame{}; // zero: drawn at the next service
     std::uint64_t collision_identity{};
     std::uint64_t stack_changed_frame{};
     EntityId escorted_destination{};
@@ -183,11 +208,21 @@ struct SquadronAttackRefresh {
     bool repath_permitted{true};
     bool protected_destination{};
     bool attack_positioning{true};
+    // WMV-17: only a diversion (a target the squadron took itself) is held to a chase range.
+    bool diverted{};
+    bool may_plan_on{true};      // the chase range still admits a new path to the target
+    bool arrived{};              // the path has ended: the fight has begun
+    bool holds_unit{};           // the destination under the diversion is a unit, not a point
+    bool counts_in_reach{};      // a team that has completed a destination is never measured
+    bool engaged_by_target{};    // a lone craft whose target squadron attacks it
 };
 
 // Due visits consume the interval before any retain/refusal gate.
 [[nodiscard]] bool refresh_squadron_attack_path(SquadronAttackPath& path,
     std::uint64_t frame, const SquadronAttackRefresh& observation);
+// WMV-17: whether the due visit gives the diversion up. Read before the refresh consumes the interval.
+[[nodiscard]] bool squadron_diversion_ends(const SquadronAttackPath& path,
+    std::uint64_t frame, const SquadronAttackRefresh& observation) noexcept;
 [[nodiscard]] bool squadron_attack_initialization_due(const SquadronAttackPath& path,
     std::uint64_t frame) noexcept;
 enum class SquadronPathAdmission : std::uint8_t { refused, inserted, active };
@@ -242,6 +277,11 @@ struct SquadronState {
     std::optional<SquadronGroupOrder> group_order{};
     friend bool operator==(const SquadronState&, const SquadronState&) = default;
 };
+
+// FM-26: the point of the idle cell a squadron holds; during a wait (FT-08) its `anchor` is still its destination.
+[[nodiscard]] inline const math::Vec3& idle_hold(const SquadronState& state) noexcept {
+    return state.formation && state.formation->wait ? state.formation->wait->point : state.anchor;
+}
 
 struct SpawnEntryState {
     std::int32_t alive{};     // squadrons of this entry alive now
@@ -478,6 +518,33 @@ void claim_chases(std::span<CraftView> views, std::span<const std::size_t> scann
 
 // One frame of a craft's locomotor (FM-01 to FM-23, FA-01 to FA-06, FD-01 to FD-10).
 [[nodiscard]] core::Result<CraftStep> step_craft(const CraftFrame& frame);
+
+// FT-08: ends the formation's diversion. An idle squadron that held a point flies back to it from `from`;
+// one that escorts or has a move left goes on with that.
+void return_from_diversion(SquadronState& state, const math::Vec3& from, math::Fixed layer_z);
+// FT-08: ends the formation's diversion, but first waits; a path it is still on is flown to its end.
+void wait_to_return(SquadronState& state, const SquadronReturnWait& wait);
+// A new diversion ends that wait and the rest of the old path.
+void stop_waiting(SquadronState& state);
+// WMV-17, FT-09: a squadron that diverts by itself does so in a formation of its own, with a new once-a-second clock;
+// one on an attack-move keeps its clock.
+void start_own_formation(SquadronState& state) noexcept;
+
+// FT-09: a squadron's world box: its craft's boxes together.
+struct FlightBox {
+    math::Vec3 low{};
+    math::Vec3 high{};
+};
+// FT-09: on every axis the centres are at most twice the boxes' summed half sizes apart.
+[[nodiscard]] bool flight_boxes_meet(const FlightBox& left, const FlightBox& right) noexcept;
+// One craft's world box; a craft without a model box is a point.
+[[nodiscard]] core::Result<FlightBox> craft_world_box(const std::optional<CollisionBox>& box, const math::Mat3x4& placed);
+// FO-07: each formation's minimum speed is at most 0.9 of the other's maximum.
+[[nodiscard]] bool formation_speeds_suit(math::Fixed min_speed, math::Fixed max_speed,
+    math::Fixed other_min, math::Fixed other_max) noexcept;
+
+// `from` moved `distance` toward `to` in the plane, at most to it.
+[[nodiscard]] core::Result<math::Vec3> step_toward(const math::Vec3& from, const math::Vec3& to, math::Fixed distance);
 
 // FO-02 (#424): whether a squadron moving from `origin` to `destination` has arrived: its leader
 // stands on or past the line through the destination square to the move in the plane (FoC's

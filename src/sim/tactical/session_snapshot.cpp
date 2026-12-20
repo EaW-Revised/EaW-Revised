@@ -182,7 +182,17 @@ void append_squadron_state(std::vector<std::uint8_t>& bytes, const SquadronState
         append_vec3(bytes, state.formation->base_position);
         sim::detail::append_u64(bytes, state.formation->base_target);
         sim::detail::append_u32(bytes, (state.formation->complete ? 1U : 0U)
-            | (state.formation->has_reached_done ? 2U : 0U) | (state.formation->attack_override ? 4U : 0U));
+            | (state.formation->has_reached_done ? 2U : 0U) | (state.formation->attack_override ? 4U : 0U)
+            | (state.formation->returning ? 8U : 0U) | (state.formation->wait ? 16U : 0U) | (state.formation->flight ? 32U : 0U));
+        if (state.formation->wait) {
+            sim::detail::append_u64(bytes, state.formation->wait->until);
+            append_vec3(bytes, state.formation->wait->point);
+        }
+        if (state.formation->flight) {
+            sim::detail::append_u64(bytes, state.formation->flight->since);
+            sim::detail::append_u64(bytes, state.formation->flight->founder);
+            sim::detail::append_u32(bytes, state.formation->flight->place);
+        }
         // WDF-03: preserve the existing encoding when sharing and movement agree.
         if (state.formation->attack_target != state.target) {
             sim::detail::append_u32(bytes, 0xf04eU); // coordinator-reserved: formation/team target mismatch
@@ -191,6 +201,10 @@ void append_squadron_state(std::vector<std::uint8_t>& bytes, const SquadronState
         if (state.formation->attack_hardpoint != state.target_hardpoint) {
             sim::detail::append_u32(bytes, 0xf04fU); // coordinator-reserved: retained destination hardpoint
             sim::detail::append_u32(bytes, state.formation->attack_hardpoint);
+        }
+        if (state.formation->route_point) {
+            sim::detail::append_u32(bytes, 0xf050U); // coordinator-reserved: diverted attack-move's route point
+            append_vec3(bytes, *state.formation->route_point);
         }
     }
 }

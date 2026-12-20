@@ -69,7 +69,9 @@ core::Result<SquadronTargetCommit> commit_squadron_target(const CombatWorld& wor
             if (selected != destination_state.attack_target) {
                 // WMV-18: only an autonomous find splits the team's base destination; a player's
                 // attack changes the attack destination alone. Both start the FA-07 approach.
+                stop_waiting(team);
                 if (!member.direct) {
+                    start_own_formation(team);
                     if (destination_state.complete && destination_state.base_target == invalid_entity_id)
                         destination_state.base_position = team_position;
                     destination_state.attack_override = true;
@@ -87,7 +89,7 @@ core::Result<SquadronTargetCommit> commit_squadron_target(const CombatWorld& wor
         result.lost = true;
         team.target = invalid_entity_id;
         team.target_hardpoint = attack_hull;
-        team.approach = false;
+        if (!team.formation || !team.formation->wait) team.approach = false;
         for (auto* recipient : roster) {
             if (recipient->attack_target != previous) continue;
             recipient->attack_target = invalid_entity_id;
@@ -96,6 +98,7 @@ core::Result<SquadronTargetCommit> commit_squadron_target(const CombatWorld& wor
         }
         if (team.formation) {
             auto& held = *team.formation;
+            result.diverted = held.attack_override && held.attack_target != invalid_entity_id;
             if (held.attack_override) {
                 held.attack_override = false;
                 held.complete = held.has_reached_done;

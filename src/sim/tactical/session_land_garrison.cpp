@@ -542,7 +542,7 @@ bool leave_host(LandSession& land, std::vector<LiveUnit>& live, LandGarrisonEntr
         Vec2 position;
         Fixed facing;
         if (const auto* member = find_member(land, unit.state.entity_id)) {
-            position = member->position; facing = member->facing;
+            position = member->position; facing = member->hull_facing();
         } else {
             const auto root = std::find_if(squads.begin(), squads.end(),
                 [&unit](const LandMovingSquad& row) { return row.object == unit.state.entity_id; });

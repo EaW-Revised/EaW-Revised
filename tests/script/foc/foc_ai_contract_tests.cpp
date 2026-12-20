@@ -2591,6 +2591,7 @@ int main(int argc, char** argv) {
     shared_view_formation_join();
     shared_input_prepasses();
     threat_preparation();
+    threat_unscoped_cache_equality();
     threat_flat_storage();
     plan_definition_paths();
     mounted_ai_discovery();
@@ -2603,6 +2604,7 @@ int main(int argc, char** argv) {
     taskforce_definitions();
     named_team_authored_order();
     category_team_table_order();
+    region_targets_camera_box();
     required_category_unions();
     scheduler_reads();
     optional_taskforce_startup();

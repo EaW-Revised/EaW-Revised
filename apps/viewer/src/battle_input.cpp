@@ -508,15 +508,25 @@ void BattleInput::cancel() noexcept {
     ignore_left_release_ = false;
 }
 
+bool BattleInput::pointer_left() {
+    const auto selection = left_ && !ignore_left_release_ && !targeting() ? left_ : std::nullopt;
+    cancel();
+    left_ = selection;
+    return left_.has_value();
+}
+
 void BattleInput::clear_selection() noexcept {
     selection_.clear();
 }
 
-bool BattleInput::land_targeting() const {
-    if (!live_ || !live_->land_terrain()) return false;
-    const auto* orders = live_->order_input();
+bool BattleInput::targeting() const {
+    const auto* orders = live_ ? live_->order_input() : nullptr;
     return placing_ || pool_drag_ || ability_target_ || special_target_source_ || beacon_gate_.armed
         || (orders && orders->mode() != ui::OrderMode::none);
+}
+
+bool BattleInput::land_targeting() const {
+    return live_ && live_->land_terrain() && targeting();
 }
 
 ui::SelectionDrag BattleInput::selection_drag(const std::array<float, 2> end) const {
@@ -529,9 +539,6 @@ void BattleInput::observe_pointer(const Ref<InputEvent>& event) {
     if (event.is_null()) return;
     if (const auto* motion = Object::cast_to<InputEventMouseMotion>(event.ptr())) {
         pointer_ = {static_cast<float>(motion->get_position().x), static_cast<float>(motion->get_position().y)};
-        if (left_ && live_ && live_->land_terrain() && !land_targeting()
-            && surface_at(*pointer_) != ui::DropSurface::world)
-            left_.reset();
     } else if (const auto* button = Object::cast_to<InputEventMouseButton>(event.ptr())) {
         pointer_ = {static_cast<float>(button->get_position().x), static_cast<float>(button->get_position().y)};
         // Observe delivery before GUI/world routing, whichever owns the held card.
@@ -544,14 +551,11 @@ void BattleInput::observe_pointer(const Ref<InputEvent>& event) {
                     + (button->is_pressed() ? " press" : " release"));
             }
         }
-        // The HUD can consume the release before the world sees it. Never retain a
-        // world drag after releasing over a control or starting a camera gesture.
-        if (left_ && live_ && live_->land_terrain()) {
-            const auto index = button->get_button_index();
-            if ((index == MOUSE_BUTTON_LEFT && !button->is_pressed() && surface_at(*pointer_) != ui::DropSurface::world)
-                || (button->is_pressed() && index == MOUSE_BUTTON_MIDDLE))
-                left_.reset();
-        }
+        // The world owns motion and release after a world press, including over the HUD.
+        // A land middle-button camera gesture still ends the selection drag.
+        if (left_ && live_ && live_->land_terrain()
+            && button->is_pressed() && button->get_button_index() == MOUSE_BUTTON_MIDDLE)
+            left_.reset();
         // The minimap consumes this release before world input. Read its own
         // modifiers here, even when the previous world click had different ones.
         if (button->get_button_index() == MOUSE_BUTTON_RIGHT && !button->is_pressed()

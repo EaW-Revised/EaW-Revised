@@ -16,6 +16,7 @@
 #include "galactic_ai_selector_runtime.hpp"
 #include "eawr/script/foc/galactic_ai.hpp"
 
+#include <shared_mutex>
 #include <algorithm>
 #include <cstdint>
 #include <array>
@@ -260,6 +261,30 @@ private:
     const WorldView* preparation_view_{};
     mutable std::map<TotalKey, Real> total_queries_;
     mutable std::map<ForceKey, Real> force_queries_;
+    // Queries outside a preparation (script service) repeat the same key many times on one completed view: in an 8-player
+    // TR battle 57 of 58 total-force and 17 of 28 area-force calls per tick. Memoized per view and grid state; the query
+    // player's AI and neutral flags are part of the key (fogged_for, the neutral filter). Cleared with clear_queries, which
+    // every grid change runs (partition, service, load). Parallel Lua readers share it under the lock; a copy starts empty.
+    struct UnscopedQueries {
+        // Bound to the host's current completed view, held (pinned) here: while pinned its address cannot be reused by a
+        // new view and the galactic reader cannot recycle its buffer (it reuses only an unshared one). A query on any
+        // other view is not cached. A new host view (object scripts in the same tick, a new tick) starts a fresh cache.
+        mutable std::shared_mutex lock;
+        std::shared_ptr<const WorldView> pinned;
+        std::uint64_t tick{};
+        std::map<std::pair<TotalKey, std::uint8_t>, Real> totals;
+        std::map<std::pair<ForceKey, std::uint8_t>, Real> forces;
+        UnscopedQueries() = default;
+        UnscopedQueries(const UnscopedQueries&) {}
+        UnscopedQueries& operator=(const UnscopedQueries&) { clear(); return *this; }
+        void clear() noexcept {
+            std::unique_lock guard(lock);
+            pinned.reset(); totals.clear(); forces.clear();
+        }
+        template<class Map, class Key> std::optional<Real> find(const Map& map, const WorldView& at, const Host& host, const Key& key) const;
+        template<class Map, class Key> void store(Map& map, const WorldView& at, const Host& host, const Key& key, Real value);
+    };
+    mutable UnscopedQueries unscoped_;
     // Topology contains no completed-view pointers and changes only with grid membership/zones.
     bool slots_dirty_{true};
     std::vector<ContributionSlot> slots_;

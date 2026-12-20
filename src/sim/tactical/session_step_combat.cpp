@@ -68,6 +68,25 @@ void session_detail::Tick::record_damage_change(const LiveUnit& target, const ma
     damage_changes_.push_back(std::move(change));
 }
 
+void session_detail::Tick::remember_damage(LiveUnit& unit, const math::Fixed hull_before,
+    const math::Fixed shields_before, const EntityId source) const {
+    // WTA-30: a DAMAGE_TRACKING unit remembers what each attacker took from it; a craft's hits count for its
+    // squadron. An attacker no unit could choose as a target is not remembered.
+    if (source == invalid_entity_id || !unit.durability || !impl_->durability.damage
+        || !impl_->durability.damage->attacker_decay) return;
+    const auto* health = impl_->health_profile(unit);
+    if (health == nullptr || !health->damage_tracking) return;
+    const auto lost = hull_before.raw() + shields_before.raw()
+        - unit.durability->hull.raw() - unit.durability->shields.raw();
+    if (lost <= 0) return;
+    const auto* attacker = redirect_unit(source);
+    const auto* type = attacker != nullptr ? impl_->combat.find_target_type(attacker->state.type_id) : nullptr;
+    if (type == nullptr || !type->valid_target || !type->living_projectile_collision) return;
+    const auto& parents = craft_prep_->craft_squadron.value();
+    const auto parent = parents.find(source);
+    remember_attacker(*unit.durability, parent != parents.end() ? parent->second : source, math::Fixed::from_raw(lost));
+}
+
 void session_detail::Tick::end_opportunity_marks(LiveUnit& victim, const bool aimed, const EntityId shooter,
     UnitStage& staged) {
     // POF-03: a hit ends opportunity-fire marks before its damage is worked out: the victim's when the shot was aimed at it
@@ -693,7 +712,9 @@ core::Result<void> session_detail::Tick::retaliation() {
                     if (held.base_target == attacker || team.target == attacker) gate.allows_divert = false;
                     if (team.mode == SquadronMode::escort) {
                         const auto escort = damage_units.find(held.base_target);
-                        const bool escort_threat = threats.contains({held.base_target, attacker});
+                        const bool escort_threat = threats.contains({held.base_target, attacker})
+                            || (escort != damage_units.end() && escort->second.durability
+                                && damaged_by(*escort->second.durability, attacker));
                         if (escort != damage_units.end() && escort->second.motion && escort->second.motion->kind != MotionKind::none
                             && !escort_threat) gate.allows_divert = false;
                     }
@@ -718,15 +739,20 @@ core::Result<void> session_detail::Tick::retaliation() {
         auto& team = minds.at(job.recipient);
         if (team.target == job.result->attack_target) continue;
         const auto previous = team.target;
-        if (previous != invalid_entity_id) end_combat(job.recipient, team, craft_view(job.firing));
+        if (previous != invalid_entity_id) end_combat(job.recipient, team, craft_view(job.firing), false);
         team.target = job.result->attack_target;
         team.target_hardpoint = no_hardpoint;
         team.approach = true;
         if (team.formation) {
+            if (team.formation->wait) {
+                stop_waiting(team);
+                team.formation->attack_target = team.target;
+            }
             if (team.formation->complete && team.formation->base_target == invalid_entity_id)
                 team.formation->base_position = staged.at(job.recipient).state.position;
             team.formation->attack_override = true;
             team.formation->complete = false;
+            start_own_formation(team);
         }
         // EUS-23: target assignment is non-direct. Existing fighter movement owns any
         // later approach; damage notification itself neither turns nor plans movement.
@@ -801,6 +827,7 @@ core::Result<void> session_detail::Tick::deliver_redirected_impact(const EntityI
         impact_cover(impl_->land.get(), unit.state));
     if (!taken) return core::Result<void>::failure(taken.error());
     impl_->track_damage(unit, hull, shields);
+    remember_damage(unit, hull, shields, attacker);
     record_damage_change(unit, hull, attacker, &staged);
     end_opportunity_marks(unit, false, attacker, staged); // a redirected share was aimed at another unit
     if (!taken.value().cancelled) notify_retaliation(unit, attacker, hit.amount);
@@ -857,6 +884,7 @@ core::Result<void> session_detail::Tick::deliver_area_impact(const Projectile& p
         impact_cover(impl_->land.get(), target->second.state));
     if (!taken) return core::Result<void>::failure(taken.error());
     impl_->track_damage(target->second, hull, shields);
+    remember_damage(target->second, hull, shields, projectile.shooter);
     record_damage_change(target->second, hull, projectile.shooter, &staged);
     end_opportunity_marks(target->second, projectile.target == recipient.id, projectile.shooter, staged);
     if (!taken.value().cancelled) notify_retaliation(target->second, projectile.shooter, hit.value().amount);
@@ -961,6 +989,7 @@ core::Result<void> session_detail::CombatPhases::apply_direct_impact(const UnitS
                 + outcome.error().message));
     }
     context_.impl_->track_damage(target->second, hull_before, shields_before);
+    context_.remember_damage(target->second, hull_before, shields_before, projectile.shooter);
     context_.record_damage_change(target->second, hull_before, projectile.shooter, &staged);
     context_.end_opportunity_marks(target->second, projectile.target == target->second.state.entity_id, projectile.shooter, staged);
     if (!outcome.value().cancelled) context_.notify_retaliation(target->second, projectile.shooter, hit.amount);
@@ -1504,6 +1533,7 @@ core::Result<void> session_detail::Tick::late_impacts() {
         auto taken = apply_hit(*impl_->health_profile(unit), *damage_rules, *unit.durability, hit, tick);
         if (!taken) return core::Result<void>::failure(taken.error());
         impl_->track_damage(unit, hull, shields);
+        remember_damage(unit, hull, shields, attacker);
         record_damage_change(unit, hull, attacker, &staged);
         end_opportunity_marks(unit, false, attacker, staged); // a redirected share was aimed at another unit
         if (!taken.value().cancelled) notify_retaliation(unit, attacker, hit.amount);
@@ -1606,6 +1636,7 @@ core::Result<void> session_detail::Tick::late_impacts() {
         const auto taken = apply_hit(*impl_->health_profile(target->second), *damage_rules, *target->second.durability, hit, tick);
         if (!taken) return core::Result<void>::failure(taken.error());
         impl_->track_damage(target->second, hull_before, shields_before);
+        remember_damage(target->second, hull_before, shields_before, service.source);
         record_damage_change(target->second, hull_before, service.source, &staged);
         end_opportunity_marks(target->second, service.source != invalid_entity_id, service.source, staged);
         if (!taken.value().cancelled) notify_retaliation(target->second, service.source, hit.amount);
@@ -1901,6 +1932,7 @@ core::Result<void> session_detail::Tick::service_buzz_droids(UnitStage& staged, 
         const auto taken = apply_hit(*impl_->health_profile(target->second), *damage_rules, *target->second.durability, hit, tick);
         if (!taken) return core::Result<void>::failure(taken.error());
         impl_->track_damage(target->second, hull_before, shields_before);
+        remember_damage(target->second, hull_before, shields_before, attacker);
         record_damage_change(target->second, hull_before, attacker, &staged);
         end_opportunity_marks(target->second, attacker != invalid_entity_id, attacker, staged);
         if (!taken.value().cancelled) notify_retaliation(target->second, attacker, hit.amount);

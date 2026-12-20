@@ -76,6 +76,8 @@ inline constexpr std::array<std::uint8_t, 4> nebula_tag{'N', 'E', 'B', 'C'}; // 
 inline constexpr std::array<std::uint8_t, 4> storm_tag{'S', 'T', 'M', 'C'}; // coordinator-reserved
 // WCC-82: damage tracking, coordinator-reserved; only while a live unit's window or rate is not zero.
 inline constexpr std::array<std::uint8_t, 4> damage_tracking_tag{'D', 'T', 'R', 'K'};
+// WTA-30: the damage each remembered attacker did, coordinator-reserved; only while a live unit remembers one.
+inline constexpr std::array<std::uint8_t, 4> attacker_damage_tag{'D', 'A', 'T', 'K'};
 inline constexpr std::uint32_t victory_block_version = 1;
 // Skirmish purchasing (#530): credits, queues and pools, only with economy rules; arrivals and
 // population shares, only while any.

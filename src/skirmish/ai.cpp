@@ -391,6 +391,21 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         const numeric_value half(2);
         setup.bounds = script::foc::AiBounds{-(width / half), height / half, width / half, -(height / half)};
     }
+    // GS-10a: the region targets cover the map's camera box; without one, the map box less 400 on each side in x and y.
+    const auto corners = [](const std::array<std::uint32_t, 4>& bits) {
+        return script::foc::AiBounds{lua_float(bits[0]), lua_float(bits[3]), lua_float(bits[2]), lua_float(bits[1])};
+    };
+    if (setup.bounds) {
+        if (inputs.map_bounds.camera_box) {
+            setup.cell_bounds = corners(*inputs.map_bounds.camera_box);
+        } else {
+            const auto map = inputs.map_bounds.map_box ? corners(*inputs.map_bounds.map_box) : *setup.bounds;
+            const numeric_value margin(400);
+            using script::foc::ai::to_single;
+            setup.cell_bounds = script::foc::AiBounds{to_single(map.left + margin), to_single(map.top - margin),
+                to_single(map.right - margin), to_single(map.bottom + margin)};
+        }
+    }
     return setup;
 }
 
@@ -413,6 +428,7 @@ script::foc::AiSetup land_ai_setup(const LandStart& land, const LandStartInputs&
             setup.bounds = script::foc::AiBounds{lua(bounds->min_x), lua(bounds->max_y), lua(bounds->max_x), lua(bounds->min_y)};
         }
     }
+    setup.cell_bounds.reset();
     return setup;
 }
 

@@ -468,10 +468,18 @@ MinimapTypeLooks minimap_type_looks(const std::string_view type, const data::Cat
     // MM-21: the behaviour is what makes an object fog at all; initial knowledge is a separate flag.
     for (const auto tag : {"Behavior", "LandBehavior"}) {
         if (const auto value = text(tag)) {
-            const auto behaviours = core::to_lower(*value);
-            looks.hides_when_fogged |= behaviours.find("hide_when_fogged") != std::string::npos;
-            looks.reinforcement_point |= behaviours.find("reinforcement_point") != std::string::npos;
-            looks.base_shield |= behaviours.find("base_shield") != std::string::npos;
+            // Match complete behaviour names. A similarly named mod behaviour
+            // must not make an otherwise fogged unit a live radar contact.
+            auto remaining = *value;
+            while (!remaining.empty()) {
+                const auto end = remaining.find_first_of(", \t\n\r");
+                const auto behaviour = remaining.substr(0, end);
+                looks.hides_when_fogged |= same_name(behaviour, "HIDE_WHEN_FOGGED");
+                looks.reinforcement_point |= same_name(behaviour, "REINFORCEMENT_POINT");
+                looks.base_shield |= same_name(behaviour, "BASE_SHIELD");
+                if (end == std::string_view::npos) break;
+                remaining.remove_prefix(end + 1);
+            }
         }
     }
     if (const auto value = text("Radar_Range_Icon_Name")) looks.range_icon = std::string(*value);

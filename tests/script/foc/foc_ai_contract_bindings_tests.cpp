@@ -5064,6 +5064,57 @@ void category_team_table_order() {
     }
 }
 
+// GS-10, GS-10a: the space region targets cover the map's camera box, the map box less 400 on each side without one.
+void region_targets_camera_box() {
+    const auto box = [](std::int64_t left, std::int64_t top, std::int64_t right, std::int64_t bottom) {
+        return foc::AiBounds{ai::real(left), ai::real(top), ai::real(right), ai::real(bottom)};
+    };
+    const auto same = [](const foc::AiBounds& a, const foc::AiBounds& b) {
+        return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+    };
+    {
+        skirmish::StartInputs inputs;
+        inputs.map_extents = std::pair<std::uint32_t, std::uint32_t>{0x461c4000U, 0x461c4000U}; // 10000 x 10000
+        inputs.map_bounds.map_box = std::array<std::uint32_t, 4>{0xc59c4000U, 0xc59c4000U, 0x459c4000U, 0x459c4000U};
+        inputs.map_bounds.camera_box = std::array<std::uint32_t, 4>{0xc58fc000U, 0xc58fc000U, 0x458fc000U, 0x458fc000U};
+        const auto given = skirmish::ai_setup(skirmish::SkirmishStart{}, inputs, eawr::units::UnitTables{});
+        expect(given.bounds && same(*given.bounds, box(-5000, 5000, 5000, -5000)), "PG-01: the AI map box stays the declared extents");
+        expect(given.cell_bounds && same(*given.cell_bounds, box(-4600, 4600, 4600, -4600)), "GS-10a: the map's camera box covers the regions");
+        inputs.map_bounds.camera_box.reset();
+        inputs.map_bounds.map_box = std::array<std::uint32_t, 4>{0xc5bb8000U, 0xc5bb8000U, 0x45bb8000U, 0x45bb8000U}; // +-6000
+        const auto fallback = skirmish::ai_setup(skirmish::SkirmishStart{}, inputs, eawr::units::UnitTables{});
+        expect(fallback.cell_bounds && same(*fallback.cell_bounds, box(-5600, 5600, 5600, -5600)),
+            "GS-10a: without a camera box the regions cover the bounds record's map box less 400");
+        inputs.map_bounds = {};
+        const auto declared = skirmish::ai_setup(skirmish::SkirmishStart{}, inputs, eawr::units::UnitTables{});
+        expect(declared.cell_bounds && same(*declared.cell_bounds, box(-4600, 4600, 4600, -4600)),
+            "GS-10a: without a bounds record the regions cover the declared extents less 400");
+        inputs.map_extents.reset();
+        expect(!skirmish::ai_setup(skirmish::SkirmishStart{}, inputs, eawr::units::UnitTables{}).cell_bounds,
+            "GS-10a: no map box, no region box");
+    }
+    const auto host = ai::make_tactical_host();
+    host->view = std::make_shared<ai::WorldView>();
+    host->setup.bounds = box(-5000, 5000, 5000, -5000);
+    ai::Engine engine(host, {}, {});
+    auto& player = ai::EngineContractAccess::add_player(engine, 1);
+    const auto region = [&](const std::string& name) -> std::optional<ai::Target> {
+        for (const auto& target : host->ai_world->targets(engine, player)) if (target.name == name) return target;
+        return std::nullopt;
+    };
+    const auto count = [&] { return host->ai_world->targets(engine, player).size(); };
+    const auto plain = region("CELL_4_1");
+    expect(count() == 25U && plain && plain->x == ai::real(4000) && plain->y == ai::real(-2000),
+        "GS-10: without a region box the regions cover the map box");
+    host->setup.cell_bounds = box(-4600, 4600, 4600, -4600);
+    const auto yavin = region("CELL_4_0");
+    expect(count() == 25U && yavin && yavin->x == ai::real(4400) && yavin->y == ai::real(-3600),
+        "GS-10a: region (4,0) of a +-4600 camera box is centred at (4400,-3600), the retail Yavin move point");
+    expect(yavin && yavin->region.x == ai::real(3400) && yavin->region.width == ai::real(1200)
+        && yavin->region.y == ai::real(-4600) && yavin->region.height == ai::real(2000),
+        "GS-10: the last column is clipped to the box's edge");
+}
+
 
 void required_category_unions() {
     World world;

@@ -167,7 +167,7 @@ public:
     void cancel_input();
     void focus(bool focused);
     // Pointer capture ended; keyboard pan can continue while the window is focused.
-    void pointer_left();
+    [[nodiscard]] bool pointer_left();
     // The destination the campaign score published (exit button or Escape); the mode keeps
     // running and only the host decides what it means. Empty until the player chose.
     [[nodiscard]] std::optional<platform::CampaignScoreDestination> score_destination() const;

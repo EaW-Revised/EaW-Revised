@@ -688,6 +688,10 @@ void test_point_and_scale() {
 <Container Name="TbdColour"><Variant_Of_Existing_Type>BlankColour</Variant_Of_Existing_Type><No_Colorization_Color>TBD</No_Colorization_Color></Container>
 <Container Name="OwnColour"><Variant_Of_Existing_Type>TbdColour</Variant_Of_Existing_Type><No_Colorization_Color>1,2,3,255</No_Colorization_Color></Container>
 <Container Name="LoneBlank"><No_Colorization_Color></No_Colorization_Color></Container>
+<Container Name="Landing"><Behavior>REVEAL, reinforcement_point, CAPTURE_POINT</Behavior><Radar_Range_Icon_Name>landing.tga</Radar_Range_Icon_Name></Container>
+<Container Name="Dome"><LandBehavior>SELECTABLE, BASE_SHIELD</LandBehavior><Base_Shield_Radius>75</Base_Shield_Radius></Container>
+<Container Name="Down"><Variant_Of_Existing_Type>Dome</Variant_Of_Existing_Type><Base_Shield_Always_Off>Yes</Base_Shield_Always_Off></Container>
+<Container Name="Other"><LandBehavior>BASE_SHIELD_TARGET, REINFORCEMENT_POINT_PROXY</LandBehavior></Container>
 <Container Name="Background"><Is_Visible_On_Radar>Yes</Is_Visible_On_Radar><In_Background>Yes</In_Background><Radar_Icon_Name>custom.tga</Radar_Icon_Name></Container>
 <Container Name="Foreground"><Variant_Of_Existing_Type>Background</Variant_Of_Existing_Type><Radar_Register_As_Foreground_Object>Yes</Radar_Register_As_Foreground_Object></Container>
 </Objects>)xml");
@@ -698,6 +702,14 @@ void test_point_and_scale() {
     auto loaded = data::load_catalog(filesystem.value(), data::Profile::foc);
     expect(static_cast<bool>(loaded), "radar style fixture loads");
     if (!loaded) return;
+    const auto landing = ui::minimap_type_looks("Landing", &loaded.value().catalog);
+    const auto dome = ui::minimap_type_looks("Dome", &loaded.value().catalog);
+    const auto down = ui::minimap_type_looks("Down", &loaded.value().catalog);
+    const auto other = ui::minimap_type_looks("Other", &loaded.value().catalog);
+    expect(landing.reinforcement_point && landing.range_icon == "landing.tga" && dome.base_shield
+        && dome.shield_radius == 75 && down.base_shield && down.shield_radius == 0,
+        "range icons and active radii follow effective land behaviour and variant settings");
+    expect(!other.base_shield && !other.reinforcement_point, "behaviour substrings cannot expose a hidden contact");
     const auto background = ui::minimap_type_looks("Background", &loaded.value().catalog);
     const auto foreground = ui::minimap_type_looks("Foreground", &loaded.value().catalog);
     expect(background.visible && background.background && background.icon == "custom.tga" && !background.register_foreground
@@ -1257,6 +1269,25 @@ void test_land_minimap_map_objects() {
     auto shown = blips();
     expect(shown.size() == 1 && !shown[0].remembered && shown[0].colour == data::ui::Rgba8{200, 0, 0, 255},
         "a map object without the fog behaviour is live under fog in its owner's colour");
+    // MM-24: the same point changes colour as ownership changes, even outside sight.
+    const auto neutral = ui::neutral_faction_colour(settings);
+    type.reinforcement_point = true;
+    type.range_icon = "landing.tga";
+    point.capture = ui::MinimapCaptureColour{true, neutral, neutral, 0.0};
+    shown = blips();
+    expect(shown.size() == 1 && shown[0].colour == neutral, "an unclaimed post stays neutral");
+    point.capture = ui::MinimapCaptureColour{true, neutral, point.owner_colour, 1.0};
+    point.hostile = true;
+    shown = blips();
+    expect(shown.size() == 1 && shown[0].colour == point.owner_colour && !shown[0].remembered,
+        "an enemy capture changes a never-fogged post to the new owner's colour");
+    point.hostile = false;
+    point.deploy_radius = 15;
+    shown = blips();
+    expect(shown.size() == 2 && shown[0].icon == "landing.tga" && near(shown[0].half_size[0], 0.3)
+        && shown[0].colour.a == 100, "a highlighted landing zone uses its enabling radius");
+    point.deploy_radius = 0;
+    type.reinforcement_point = false;
     point.map_object = false;
     expect(blips().empty(), "a unit without sight stays hidden");
     point.map_object = true;

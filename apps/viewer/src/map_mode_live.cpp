@@ -1714,10 +1714,11 @@ bool MapMode::test_battle_input_live() const {
 
 void MapMode::set_pointer_blocked(const bool blocked) { state_->pointer_blocked = blocked; }
 
-void MapMode::pointer_left() {
-    if (state_->battle) state_->battle->cancel();
+bool MapMode::pointer_left() {
+    const bool selecting = state_->battle && state_->battle->pointer_left();
     if (state_->space) state_->space->camera_pointer_left();
     if (state_->map_camera) state_->map_camera->pointer_left();
+    return selecting;
 }
 
 void MapMode::viewport_changed(const float width, const float height) {

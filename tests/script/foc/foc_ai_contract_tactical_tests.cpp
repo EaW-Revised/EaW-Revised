@@ -21,6 +21,7 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <random>
 #include <vector>
 
 namespace foc_contract {
@@ -1678,6 +1679,7 @@ void threat_preparation() {
     const auto previous = grid.total_force(*world.host, *world.view, all, 0, true, ai::real(1));
     // Use a large contribution so the final single-precision fold cannot hide the change.
     world.view->units[3].health = ai::real(1) / ai::real(7);
+    ++world.view->tick; // a new completed view (the unscoped query cache is bound to the view and its tick)
     const auto current = grid.total_force(*world.host, *world.view, all, 0, true, ai::real(1));
     expect(current.repr != previous.repr, "PG-06: current-view fixture detects stale health");
     {
@@ -1688,6 +1690,109 @@ void threat_preparation() {
     }
 }
 
+
+// PF item 5: queries outside a preparation are memoized per completed view and grid state. Random fixtures over every key kind
+// and owner filter (neutral, allied, unknown owner, exclusions, signed-zero attenuators), with deaths and removals between
+// ticks: every cached answer is bit-equal to a fresh grid's uncached answer, from repeated and from parallel readers.
+void threat_unscoped_cache_equality() {
+    World world;
+    auto& types = world.host->setup.content.types;
+    types.front().combat_power = ai::real(3);
+    types.front().weapons = {{0, ai::real(127), ai::real(431), true, true}, {1, ai::real(251) / ai::real(7), ai::real(719), true, true}};
+    auto large = types.front(); large.type_id = 2; large.name = "LARGE"; large.combat_power = ai::real(16777216); types.push_back(large);
+    auto other = types.front(); other.type_id = 3; other.name = "OTHER"; other.category_bits = 1;
+    other.combat_power = ai::real(73) / ai::real(11); types.push_back(other);
+    world.host->types.clear(); world.host->types_by_name.clear();
+    for (const auto& type : types) world.host->types.emplace(type.type_id, &type);
+    world.host->setup.players.push_back(foc::AiPlayer{3, "NEUTRAL", true, false, ""});
+    world.host->setup.players.push_back(foc::AiPlayer{4, "ALLIED", false, true, ""});
+    world.host->setup.players.front().ai = false;
+    world.host->players.clear();
+    for (const auto& player : world.host->setup.players) world.host->players.emplace(player.player, &player);
+    world.view->players.push_back(foc::detail::ViewPlayer{3, 3, 2});
+    world.view->players.push_back(foc::detail::ViewPlayer{4, 1, 3});
+    std::mt19937_64 random(0x5EEDC0DEULL);
+    const auto pick = [&](std::uint64_t n) { return random() % n; };
+    const std::array<eawr::sim::tactical::PlayerId, 6> owners{0, 1, 2, 3, 4, 9};
+    world.view->units.clear();
+    for (unsigned index = 0; index < 120; ++index) {
+        ai::ViewUnit unit;
+        unit.id = index + 1; unit.type = static_cast<unsigned>(pick(3) + 1); unit.owner = owners[pick(owners.size())];
+        unit.health = ai::real(static_cast<std::int64_t>(pick(9) + 1)) / ai::real(9);
+        unit.visible_to = static_cast<std::uint32_t>(pick(32));
+        unit.position.x = eawr::sim::math::Fixed::from_integer(static_cast<int>(pick(1900)) - 950).value();
+        unit.position.y = eawr::sim::math::Fixed::from_integer(static_cast<int>(pick(1900)) - 950).value();
+        world.view->units.push_back(unit);
+    }
+    ai::ThreatGrid grid;
+    grid.partition(foc::AiBounds{ai::real(-1000), ai::real(1000), ai::real(1000), ai::real(-1000)}, 7, 6, ai::Constants{});
+    const auto all = ~std::uint64_t{};
+    const std::array<Real, 5> attenuators{Real{}, Real::from_repr(0x8000000000000000ULL), ai::real(1), ai::real(1) / ai::real(3), ai::real(5) / ai::real(7)};
+    struct Query { bool area; std::uint64_t category; eawr::sim::tactical::PlayerId player; bool friendly; Real attenuator; ai::Rect rect; eawr::sim::EntityId excluded; };
+    const auto ask = [&](const ai::ThreatGrid& on, const Query& q) {
+        return q.area ? on.force(*world.host, *world.view, q.rect, q.category, q.player, q.friendly, q.attenuator, q.excluded).repr
+                      : on.total_force(*world.host, *world.view, q.category, q.player, q.friendly, q.attenuator).repr;
+    };
+    std::int64_t frame = 0;
+    for (int tick = 0; tick < 5; ++tick) {
+        grid.service(*world.view, *world.host, frame);
+        std::vector<Query> queries;
+        for (int index = 0; index < 80; ++index) {
+            const std::uint64_t categories[3]{all, 1, 2};
+            const auto x = static_cast<int>(pick(2200)) - 1100, y = static_cast<int>(pick(2200)) - 1100;
+            queries.push_back({pick(2) == 0, categories[pick(3)], owners[pick(owners.size())], pick(2) == 0, attenuators[pick(attenuators.size())],
+                {ai::real(x), ai::real(y), ai::real(static_cast<std::int64_t>(pick(1400) + 1)), ai::real(static_cast<std::int64_t>(pick(1400) + 1))},
+                pick(4) == 0 ? static_cast<eawr::sim::EntityId>(pick(130)) : 0});
+        }
+        std::vector<std::uint64_t> expected;
+        for (const auto& q : queries) { const ai::ThreatGrid fresh = grid; expected.push_back(ask(fresh, q)); }
+        std::vector<std::uint64_t> first, again;
+        for (const auto& q : queries) first.push_back(ask(grid, q));
+        for (auto at = queries.rbegin(); at != queries.rend(); ++at) again.insert(again.begin(), ask(grid, *at));
+        expect(first == expected, "item 5: unscoped cached answers equal a fresh grid's uncached answers bit for bit");
+        expect(again == expected, "item 5: repeated unscoped answers (cache hits, reverse order) equal the uncached answers");
+        QueryExecutor executor(4);
+        std::array<std::vector<std::uint64_t>, eawr::sim::tick_partition_count> concurrent;
+        expect(executor.pool.execute(concurrent.size(), [&](const std::size_t partition) {
+            for (const auto& q : queries) concurrent[partition].push_back(ask(grid, q));
+        }).has_value(), "item 5: parallel unscoped readers complete");
+        for (const auto& values : concurrent) expect(values == expected, "item 5: parallel readers through the shared cache answer the uncached bits");
+        // Between ticks: deaths (health), removals and a new completed view.
+        for (int change = 0; change < 6 && !world.view->units.empty(); ++change) {
+            auto& unit = world.view->units[pick(world.view->units.size())];
+            unit.health = ai::real(static_cast<std::int64_t>(pick(9) + 1)) / ai::real(10);
+        }
+        for (int removal = 0; removal < 4 && world.view->units.size() > 1; ++removal)
+            world.view->units.erase(world.view->units.begin() + static_cast<std::ptrdiff_t>(pick(world.view->units.size())));
+        ++world.view->tick;
+        frame += 300;
+        grid.service(*world.view, *world.host, frame);
+        std::vector<std::uint64_t> after, fresh_after;
+        for (const auto& q : queries) { after.push_back(ask(grid, q)); const ai::ThreatGrid fresh = grid; fresh_after.push_back(ask(fresh, q)); }
+        expect(after == fresh_after, "item 5: after deaths and removals no cached answer from the earlier view survives");
+    }
+    // A second completed view in the SAME tick (object scripts after the AI service) with other contents: the host's view
+    // changes, so no answer from the first view may be reused; a query on a view that is not the host's is never cached.
+    std::vector<Query> probe;
+    for (int index = 0; index < 40; ++index)
+        probe.push_back({index % 2 == 0, all, owners[static_cast<std::size_t>(index) % owners.size()], index % 3 == 0, ai::real(1),
+            {ai::real(-1000), ai::real(-1000), ai::real(2000), ai::real(2000)}, 0});
+    std::vector<std::uint64_t> before;
+    for (const auto& q : probe) before.push_back(ask(grid, q));
+    auto second = std::make_shared<ai::WorldView>(*world.view); // same tick
+    for (auto& unit : second->units) unit.health = ai::real(1) / ai::real(3);
+    const auto first_view = world.view;
+    world.view = second;
+    world.host->view = second;
+    std::vector<std::uint64_t> on_second, fresh_second;
+    for (const auto& q : probe) { on_second.push_back(ask(grid, q)); const ai::ThreatGrid fresh = grid; fresh_second.push_back(ask(fresh, q)); }
+    expect(on_second == fresh_second && on_second != before,
+        "item 5: a new host view in the same tick answers from its own contents, not the cached first view");
+    world.view = first_view; // a view that is no longer the host's: answered uncached, equal to a fresh grid
+    std::vector<std::uint64_t> off_host, fresh_off;
+    for (const auto& q : probe) { off_host.push_back(ask(grid, q)); const ai::ThreatGrid fresh = grid; fresh_off.push_back(ask(fresh, q)); }
+    expect(off_host == fresh_off && off_host == before, "item 5: queries on a view that is not the host's are not cached");
+}
 
 void threat_flat_storage() {
     World world;

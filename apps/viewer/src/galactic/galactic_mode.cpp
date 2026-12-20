@@ -2660,7 +2660,10 @@ void GalacticMode::input(const Ref<InputEvent>& event) {
         const auto* mouse = Object::cast_to<InputEventMouse>(event.ptr());
         if (state.battle_dialog->view().phase != galactic_view::BattleDialogPhase::choice) { cancel_input(); return; }
         // WGUI-171: blocking the prompt's mouse surface must not release a held camera key.
-        if (mouse && state.battle_dialog->blocks_world(mouse->get_position())) { pointer_left(); return; }
+        if (mouse && state.battle_dialog->blocks_world(mouse->get_position())) {
+            static_cast<void>(pointer_left());
+            return;
+        }
     }
     if (state.hero_menu.blocker && state.hero_menu.blocker->is_visible_in_tree()) { cancel_input(); return; }
     if (state.weapon_menu.blocker && state.weapon_menu.blocker->is_visible_in_tree()) { cancel_input(); return; }
@@ -2955,12 +2958,12 @@ void GalacticMode::focus(const bool focused) {
     else if (state_->tactical) state_->tactical->focus(true);
 }
 
-void GalacticMode::pointer_left() {
+bool GalacticMode::pointer_left() {
     state_->world_pointer.reset();
     if (state_->planet_search) state_->planet_search->pointer_left();
     if (state_->dragged_fleet && state_->host) state_->host->get_viewport()->gui_cancel_drag();
     state_->cancel_fleet_drag();
-    if (state_->tactical) state_->tactical->pointer_left();
+    const bool selecting = state_->tactical && state_->tactical->pointer_left();
     state_->orbiting = false;
     state_->scrolling = false;
     state_->right_click.cancel();
@@ -2968,6 +2971,7 @@ void GalacticMode::pointer_left() {
     state_->map_input.cancel_pointer();
     state_->ground_hud.pressed = 0; state_->ground_hud.double_release = false;
     if (state_->ground_hud.input) state_->ground_hud.input->queue_redraw();
+    return selecting;
 }
 
 void GalacticMode::input_gates(galactic_view::InputGates gates) {

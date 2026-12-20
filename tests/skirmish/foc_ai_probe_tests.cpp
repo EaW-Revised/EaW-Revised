@@ -172,9 +172,9 @@ int stock_economy_witness(const std::filesystem::path& root) {
     expect(closure->max_instructions < auth::Quotas{}.instructions_per_service / 4,
         "stock economy closure witness stays within the Lua budget");
     expect(closure->pad_constructions_started > 0
-        && closure->pad_constructions_started == closure->pad_constructions_completed
+        && closure->pad_constructions_started == closure->pad_constructions_completed + closure->pad_constructions_destroyed
         && closure->pending_pad_constructions == 0,
-        "stock economy witness completes all started pad constructions by tick 18000");
+        "stock economy witness completes, or loses to the enemy, all started pad constructions by tick 18000");
     // A plan still open at the cutoff counts as in flight when it started within the longest
     // completed secure-pad plan's duration of the cutoff; any older open plan is stuck (#3048).
     std::map<std::string, std::vector<std::uint64_t>> active; // target -> open start ticks
@@ -200,7 +200,8 @@ int stock_economy_witness(const std::filesystem::path& root) {
         "stock economy witness ends every secure-pad plan started a plan's length before tick 18000");
     std::cout << "stock economy closure seed 68 ticks " << closure_window << " AI hits " << closure->stock_hits
         << " first hit " << closure->first_stock_hit << " pad builds " << closure->pad_constructions_started
-        << '/' << closure->pad_constructions_completed << " pending " << closure->pending_pad_constructions
+        << '/' << closure->pad_constructions_completed << " destroyed " << closure->pad_constructions_destroyed
+        << " pending " << closure->pending_pad_constructions
         << " secure plans " << secure_starts << '/' << secure_ends << " in flight " << in_flight
         << " longest " << longest << " seconds " << closure->seconds
         << " final " << closure->hashes.back() << '\n';

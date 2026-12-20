@@ -436,6 +436,7 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
         }
         return;
     }
+    if (live.land_terrain() && surface_at(at) != ui::DropSurface::world) return;
     const auto pick_ray = ray(at[0], at[1]);
     const auto picked_index = pick_ray ? ui::pick_index(*pick_ray, units_) : std::nullopt;
     auto picked = picked_index ? std::optional(special_target_source_

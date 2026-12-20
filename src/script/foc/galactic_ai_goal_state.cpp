@@ -1547,6 +1547,8 @@ core::Result<std::string> native_configuration(const AiSetup& setup) {
             player.ai, player.player_type, player.human);
         bool bounds = setup.bounds.has_value(); ar.item(bounds);
         if (bounds) { auto b = *setup.bounds; ar.fields(b.left, b.top, b.right, b.bottom); }
+        bool cells = setup.cell_bounds.has_value(); ar.item(cells);
+        if (cells) { auto b = *setup.cell_bounds; ar.fields(b.left, b.top, b.right, b.bottom); }
         ai::admission_configuration(ar, setup);
         return core::Result<std::string>::success(core::sha256_hex(ar.bytes));
     } catch (const std::exception& error) { return ai::fail<std::string>(error.what()); }

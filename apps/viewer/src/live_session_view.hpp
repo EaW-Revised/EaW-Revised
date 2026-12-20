@@ -591,7 +591,13 @@ public:
         state.alive = instance != nullptr;
         state.limbo = instance && instance->arrival_hidden();
         // MM-12 / TL-14: a model a script hid gets no live blip either.
-        state.model_hidden = !pad_visible(entity) || snapshot_index_.is_script_hidden(entity);
+        // MM-24: a static capture model can lack a unit-table row. Once captured
+        // it no longer takes the neutral shortcut in pad_visible(). Only a build
+        // pad should then inherit that gate on the land radar.
+        const auto* point = land_content_ && instance && land_capture_models_.contains(instance->type_id)
+            ? economy_.pads.point(instance->type_id) : nullptr;
+        const bool standalone_point = point && point->captures && !point->build_pad;
+        state.model_hidden = snapshot_index_.is_script_hidden(entity) || (!standalone_point && !pad_visible(entity));
         state.radar_faded = !options_.reveal && !fade_.opacity(entity).has_value();
         state.replay = options_.fixture == "replay";
         state.locally_visible = options_.reveal || std::binary_search(snapshot_index_.visible().begin(),

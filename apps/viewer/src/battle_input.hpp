@@ -85,8 +85,10 @@ public:
     // Records pointer position ahead of GUI ownership without issuing a world action.
     void observe_pointer(const godot::Ref<godot::InputEvent>& event);
     [[nodiscard]] std::optional<ui::BattleUnit> encyclopedia_unit() const;
-    // Focus loss or the pointer leaving: a drag in progress ends without selecting.
+    // Focus loss ends a drag without selecting.
     void cancel() noexcept;
+    // A window exit keeps an ordinary selection gesture and cancels other pointer actions.
+    [[nodiscard]] bool pointer_left();
     // SK-ARR-05: the arrival cinematic clears the local selection.
     void clear_selection() noexcept;
     // The report's "battle_input" member, followed by ",\n".
@@ -283,6 +285,7 @@ private:
         std::array<float, 2> end{};
         bool moved{};
     };
+    [[nodiscard]] bool targeting() const;
     [[nodiscard]] bool land_targeting() const;
     [[nodiscard]] ui::SelectionDrag selection_drag(std::array<float, 2> end) const;
     void collect_pick_units(const LiveSessionView& live, const BattleScene& population,

@@ -536,7 +536,7 @@ out and named in the binding notes. The land step reads the tables: Attack order
 projectiles, damage and death run from them (docs/behaviour/land-combat-slice.md), so this is a behaviour
 change; the `land-content` identity domain is version 3, the adapter fingerprint `land-content-adapter-v10` (the
 formation constants, stopped-pair overlap coefficient, container collision class and jiggle distance, and start clip
-clock bind into it). The company record `land-companies-v6` adds landing transport data to the existing formation grouping.
+clock bind into it). The company record `land-companies-v7` adds WLPA-102 hover turn inputs to the existing landing transport and formation data.
 Land checkpoint section 18 version 24 interprets the transport group cursor using the next authored
 member's `Create_Team` and the company's optional `Max_Squad_Size` at each unload call (LR5-11).
 It retains the transport phase, timing, pending objects and cumulative work at the start of each

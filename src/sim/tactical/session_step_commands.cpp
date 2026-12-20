@@ -239,7 +239,8 @@ core::Result<void> session_detail::Tick::abilities_tracking() {
     });
     // WCC-82: the damage-rate window closes for every tracked unit (only those ever hold damage).
     const bool rate_closes = rate_window_closes(tick) && std::any_of(moving.begin(), moving.end(), [](const LiveUnit& unit) {
-        return unit.durability && (unit.durability->window_damage.raw() != 0 || unit.durability->damage_rate.raw() != 0);
+        return unit.durability && (unit.durability->window_damage.raw() != 0 || unit.durability->damage_rate.raw() != 0
+            || !unit.durability->attackers.empty());
     });
     if (!impl_->abilities.profiles.empty() || timed_effect || rate_closes) {
         std::vector<std::uint8_t> speed_changed(moving.size());
@@ -269,7 +270,18 @@ core::Result<void> session_detail::Tick::abilities_tracking() {
             const auto range = partition_range(partition, moving.size());
             for (auto index = range.begin; index < range.end; ++index) {
                 bool speed = moving[index].engines_recovered;
-                if (rate_closes && moving[index].durability) close_rate_window(*moving[index].durability);
+                if (rate_closes && moving[index].durability) {
+                    auto& health = *moving[index].durability;
+                    close_rate_window(health);
+                    // WTA-30: an attacker that left the battle is forgotten, the others fade.
+                    if (!health.attackers.empty()) {
+                        std::erase_if(health.attackers, [&](const AttackerDamage& entry) {
+                            return live_unit(moving, entry.attacker) == nullptr;
+                        });
+                        if (const auto* profile = impl_->health_profile(moving[index]); profile && impl_->durability.damage)
+                            decay_attackers(*profile, impl_->durability.damage->attacker_decay.value_or(math::Fixed{}), health);
+                    }
+                }
                 if (moving[index].abilities) {
                     const auto& profile = *impl_->abilities.find(moving[index].state.type_id);
                     const auto jammer = ability_slot(profile, AbilityKind::sensor_jamming);

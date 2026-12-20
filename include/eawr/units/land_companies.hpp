@@ -154,6 +154,8 @@ struct LandLocomotionData final {
     std::optional<Fixed> formation_spacing;
     // WLPA-90/91: Min_Speed_Fraction_For_Turn and Close_Enough_Angle_For_Move_Start (degrees), as authored.
     std::optional<Fixed> min_speed_fraction_for_turn, close_enough_angle;
+    // WLPA-102: only enabled hover locomotors supply these four authored values.
+    std::optional<Fixed> secondary_angle, secondary_min, secondary_max, secondary_in_place;
     LandCollisionGroup collision_class{LandCollisionGroup::none}; // absent tag = None
     LandFormationGrouping formation_grouping{LandFormationGrouping::standard}; // LMF-02
     bool walk_transition{}, has_pre_turn_animation{};

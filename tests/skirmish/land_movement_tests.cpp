@@ -144,6 +144,48 @@ void stationary_slot_recovery() {
     }
 }
 
+void hover_hull_turn() {
+    sim::InlineExecutor serial;
+    auto field = make_field(std::vector<std::string>(9, std::string(15, '.')));
+    auto saved = movement(field, 1, 1).checkpoint();
+    auto& squad = saved.squads[0];
+    auto& member = saved.members[0];
+    const auto quarter = Fixed::from_ratio(1, 4).value();
+    member.facing = squad.facing = quarter;
+    squad.generic_team = true;
+    squad.collision_class = units::LandCollisionGroup::none;
+    auto control = LandMovement::from_checkpoint(saved).value();
+    member.secondary_facing = quarter;
+    member.profile.secondary_angle = quarter;
+    member.profile.secondary_min = member.profile.secondary_max = Fixed::from_ratio(1, 2).value();
+    member.profile.secondary_in_place = quarter;
+    auto hover = LandMovement::from_checkpoint(saved).value();
+    expect(control.step(field.occupancy, serial, dt) && hover.step(field.occupancy, serial, dt), "hover turn step");
+    const auto& body = hover.members()[0];
+    expect(body.position == control.members()[0].position && body.facing == control.members()[0].facing
+        && control.members()[0].hull_facing() == body.facing, "WLPA-102 preserves the primary path");
+    expect(body.hull_facing() == sim::math::subtract(quarter, sim::math::multiply(dt, member.profile.secondary_max).value()).value(),
+        "WLPA-102 moving hull consumes half the primary turn budget");
+    auto restored = LandMovement::from_checkpoint(hover.checkpoint()).value();
+    expect(hover.step(field.occupancy, serial, dt) && restored.step(field.occupancy, serial, dt)
+        && hover.checkpoint() == restored.checkpoint(), "WLPA-102 restore retains a partially turned hull");
+    squad.generic_team = false;
+    squad.collision_class = units::LandCollisionGroup::infantry;
+    squad.turning = true;
+    auto pivot = LandMovement::from_checkpoint(saved).value();
+    expect(static_cast<bool>(pivot.step(field.occupancy, serial, dt)), "hover pivot step");
+    expect(pivot.members()[0].position == member.position
+        && pivot.members()[0].hull_facing() == sim::math::subtract(quarter, sim::math::multiply(dt, quarter).value()).value(),
+        "WLPA-102 in-place turn uses its own coefficient at zero speed");
+    squad.turning = false;
+    member.facing = member.secondary_facing = squad.facing = squad.turn_start_heading = Fixed::from_ratio(-3, 8).value();
+    auto reversal = LandMovement::from_checkpoint(saved).value();
+    expect(static_cast<bool>(reversal.step(field.occupancy, serial, dt)), "hover reversal step");
+    expect(reversal.members()[0].position == member.position
+        && reversal.members()[0].hull_facing() == sim::math::add(member.facing, sim::math::multiply(dt, quarter).value()).value(),
+        "WLPA-102 a cosine-limited reversal starts the hull turn before translation");
+}
+
 void motion_inputs() {
     sim::InlineExecutor serial;
     auto field = make_field(std::vector<std::string>(9, std::string(15, '.')));
@@ -1091,7 +1133,7 @@ void allocation_and_stress() {
 }
 
 int main() {
-    stationary_slot_recovery();
+    hover_hull_turn(); stationary_slot_recovery();
     motion_inputs(); off_centre_start_walks(); motion_input_formation_and_revert(); speed_rules(); straggler_progress_guard(); straggler_near_hold_paths(); zero_heading_boundaries(); lifecycle_and_gates(); start_clip_clock(); neighbour_contract(); reorder_gate();
     corner_fractions(); research_speed(); corner_trajectories(); cornering_reorder_contracts();
     { sim::InlineExecutor reverse_serial; reverse_start(reverse_serial); }

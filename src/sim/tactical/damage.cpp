@@ -281,6 +281,9 @@ void normalize_damage(DurabilityTable& table, core::LoadNoteBuffer& notes) {
     const auto asteroid = "damage rules: asteroid damage, probability or armor/default damage type is out of range";
     clamp_value(rules.asteroid_damage, 0, health_limit_raw, "Asteroid_Field_Damage", asteroid);
     clamp_value(rules.asteroid_rate, 0, one_raw, "Asteroid_Field_Damage_Rate", asteroid);
+    if (rules.attacker_decay)
+        clamp_value(*rules.attacker_decay, 0, multiplier_limit_raw, "AI_SpaceThreatDecayStep",
+                    "damage rules: the attacker damage decay must be in [0, " + std::to_string(max_damage_multiplier) + "]");
     for (auto* type : {&rules.asteroid_damage_type, &rules.default_damage_type})
         if (*type != no_type_index && *type >= rules.damage_types) {
             record("EAWR-LOAD-0115", "Damage_Type", std::to_string(*type), "no_type_index", asteroid);
@@ -375,6 +378,9 @@ core::Result<void> validate_damage(const DurabilityTable& table) {
             || profile.energy_refresh.raw() < 0 || profile.energy_refresh.raw() > health_limit_raw) {
             return invalid(context + ": energy must be in [0, " + std::to_string(max_durability_health) + "]");
         }
+    }
+    if (rules.attacker_decay && (rules.attacker_decay->raw() < 0 || rules.attacker_decay->raw() > multiplier_limit_raw)) {
+        return invalid("damage rules: the attacker damage decay must be in [0, " + std::to_string(max_damage_multiplier) + "]");
     }
     if (rules.asteroid_damage.raw() < 0 || rules.asteroid_damage.raw() > health_limit_raw
         || rules.asteroid_rate.raw() < 0 || rules.asteroid_rate.raw() > one_raw

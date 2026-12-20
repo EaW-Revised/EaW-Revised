@@ -111,10 +111,10 @@
       "path": "src/sim/tactical/session_step_commands.cpp",
       "start": "    auto& replans = tracked_.value().replans.value();\n    auto& self_destructs = tracked_.value().self_destructs.emplace();",
       "end": "    const auto& table = impl_->motion;\n    const auto& frame = tracked_.value().frame.emplace",
-      "sha256_lf": "0ce6da56207b42b17dc33f73622a698a48157a2d2cbf0ec367df05f2077db794",
-      "reviewer": "Claude",
-      "reason": "Re-reviewed for #9858 (WR-91): a retreat starting or ending queues one speed replan for moving path ships whose owner has a pursuit factor; ability state and the ability-driven replans are unchanged.",
-      "pr": "#9858"
+      "sha256_lf": "1894c15fef672ec257bf529eb207659877d192b59e800df64274d30d9c33d7cb",
+      "reviewer": "Claude, starlarkus",
+      "reason": "Re-reviewed for #9858 (WR-91): a retreat starting or ending queues one speed replan for moving path ships whose owner has a pursuit factor; ability state and the ability-driven replans are unchanged. Re-reviewed for WTA-30: the once-a-second service also forgets attackers that left the battle and fades the others in the damage record; ability state, the replans and everything this census reads are unchanged.",
+      "pr": "#9858, #10400"
     },
     "src/sim/tactical/fighters_spawner.cpp#service_spawner": {
       "path": "src/sim/tactical/fighters_spawner.cpp",

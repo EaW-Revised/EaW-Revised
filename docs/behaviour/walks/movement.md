@@ -112,21 +112,51 @@
 - **WMV-15** (debug build, EMV-08) *The done check*, once a second (every trunc(30 + 0.5)
   frames): when not every member is in range of the destination, a formation that may re-plan
   resets its speed override and plans again; one that may not cancels its diversion (the
-  squadrons' only leash: it applies only to a diversion stacked over a base order). Retail S-99
-  shows a never-ordered squadron chasing for 4150 units; WMV-18's creation read establishes
-  that this observation alone does not prove absence of a formation.
+  squadrons' only leash: it applies only to a diversion stacked over a base order, and a starting
+  squadron's own place is one, WMV-18). The same clock checks a diversion on its way and one whose
+  path has ended. A squadron that takes a target by itself gets a formation of its own, whose first
+  check comes 31 to 60 frames later (FC-44); on an attack-move under way it diverts with its
+  formation, whose clock runs on. Retail (bench runs of 12-13: a standing Acclamator's TIEs against a
+  Nebulon-B 955 and 1100 units away) shows it: of 19 diversions 18 had their first check 32 to 62
+  frames later, whatever the old clock said, and one joined another formation at once (space-fighters
+  FT-09).
+  - *On its way* the check does nothing while the squadron and its target share a combat cell, while
+    a lone craft's target squadron attacks it, and until the target has moved more than half the
+    weapon reach from where the path was planned to (a stopped craft out of reach is checked at
+    once). Then a target the squadron may still divert for (WMV-17) gets a new path; any other is
+    given up, in weapon reach or not.
+  - *With the path ended* a target out of weapon reach gets a new path if the squadron may still
+    divert for it and is given up if not. One in reach is kept. A team that has completed a
+    destination before counts as in reach whatever the distance; a lone craft is measured (not inside
+    its minimum distance, in reach now and one second ahead).
+  - Over a unit (an escort or a guard of a unit) the target is given up as soon as the squadron may
+    not divert for it, in reach or sharing a cell too. A target in the fog is always given up.
+  - After that the squadron goes back to the destination under the diversion: the point it held, the
+    unit it escorts, the rest of its attack-move. A target that dies, changes sides or is lost from
+    sight takes the same way back; one that was the order itself (an attack order) does not
+    (space-fighters FD-09).
+  - The way back is planned at once when every craft still has a target and the squadron has no path
+    left, which is so when it is called back out of a fight. Otherwise the formation first waits for
+    the latest of its craft's next target scans, at least two frames, and for the old path to end
+    (space-fighters FT-08).
+
+  So both retail observations hold: the S-99 team, whose fight had begun, chased for 4150 units, and
+  a lone craft without a chase range (Underworld's IG-2000 at Kessel) returns to its post once its
+  target is out of reach.
 - **WMV-16** (debug build, EMV-05, EMV-10; FO-05) *The attack-move tether*: an attack-move keeps a
-  tether point that advances along the move's path at the formation's maximum speed; it is reset
-  60 frames after the last cancelled diversion. A diversion from an attack-move is measured from
-  the tether point, not from the unit.
+  tether point from the moment it diverts; the point advances along the move's path at the
+  formation's maximum speed. A further diversion is measured from the point, not from the unit. The
+  point goes with the diversion, so the resumed attack-move takes any target its next scan finds, the
+  one it just gave up included. Called back on its approach, its craft still hold that target and it is
+  taken again in the next frame.
 - **WMV-17** (debug build, EMV-10; OR-11, OR-13) *May a unit divert for a target?* Never for a
   ship with a space layer (unless its type sets `Disregard_Space_Layer_For_Guard_Attack_Move`,
   which no FoC type does), for a scripted diversion, a movement-locked unit or a target that is
   already a destination. Otherwise (craft) the allowance is `Guard_Chase_Range` on an escort,
   `Attack_Move_Response_Range` on an attack-move, else `Idle_Chase_Range`, plus
   `Autonomous_Move_Extension_Vs_Attacker` when the target threatens the escorted unit or the
-  unit itself; an escort of a unit that is moving (not drifting) ignores targets that do not
-  threaten it. The distance is measured in the plane from the destination's current position plus
+  unit itself (a team: any of its members, space-fighters FT-08); an escort of a unit that is moving (not drifting) ignores targets that do not
+  threaten it. Moving means that the unit follows a path, which a turn in place is too. The distance is measured in the plane from the destination's current position plus
   the unit's formation offset (not checked once the formation is done), or from the tether point
   on an attack-move; a target beyond the allowance must be attackable from the point on the
   allowance circle toward it.
@@ -234,7 +264,7 @@ Our code: `src/sim/tactical/motion.cpp` (the locomotor and the search), `session
 | WMV-12 | none for squadron escorts (FM-21: the carrier's exact position at `Max_Speed`) | **differs**, filed as squadron escort formation moves (legacy EAWR-692) |
 | WMV-13 | OR-08: the unit flies to its own place from its lost target's last observed position and drops the target within 40 units of it (`session_step_targets.cpp`). Project choices: the move there is planned at the order's next check (OR-06), and the offset is measured from the target's centre. A squadron's attack order: FO-03 ([space-fighters](../space-fighters.md)), with a zero offset and the test on its idle cell's point | same |
 | WMV-14 | none | same for FoC's disabled default; enabled idle drift is not implemented |
-| **WMV-15, WMV-16, WMV-17** | squadrons: FT-01 keeps a target, FO-05 measures from the leader, no cancel check | **differs** (squadron diversions) |
+| WMV-15, WMV-16, WMV-17 | squadrons: the once-a-second check gives up a target the squadron may not divert for, and the squadron returns (space-fighters FT-08); scans and retaliation use the same range, with the extension from the remembered damage (WTA-30) | same, but: an attack-move on its way admits any target its craft find (FO-05), as the original does until it has diverted |
 | **WMV-18** | optional formation presence, base destination and completion history; member scans add allowance only when diversion is admitted | same for creation/presence and completed position bases; full destination stacks and attack-move tethers remain incomplete |
 | WMV-20, WMV-21 | `session_world.cpp` destination snapshot; `combat_aim.cpp` A-04/A-06 | destination centre and combat aim are separate; the team-member choice follows FO-04 |
 | WMV-30, WMV-31 | OR rules, planned attack-approach paths | same once planned attack-approach paths merges |

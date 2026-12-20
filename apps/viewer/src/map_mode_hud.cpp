@@ -904,12 +904,17 @@ void MapMode::State::sync_cards() {
     }
     if (hud->unit_cards() && !ability_hover && !dock_hover && !production_hover) {
         const auto hovered = hud->shell_shown() ? battle->encyclopedia_unit() : std::nullopt;
-        const auto identity = hovered ? std::optional(std::pair{hovered->entity, hovered->type}) : std::nullopt;
+        // A model hover describes the member that supplied the pick volume.
+        // Its squadron icon and selection card still describe the whole group.
+        const auto identity = hovered
+            ? std::optional(hovered->part != sim::invalid_entity_id
+                ? std::pair{hovered->part, hovered->part_type} : std::pair{hovered->entity, hovered->type})
+            : std::nullopt;
         if (identity != encyclopedia_world_hover || encyclopedia_ui_hover) {
             encyclopedia_world_hover = identity;
-            const auto name = hovered ? minimap_type_names.find(hovered->type) : minimap_type_names.end();
-            hud->set_world_hover(hovered && name != minimap_type_names.end()
-                ? std::optional(std::pair{static_cast<std::uint64_t>(hovered->entity), name->second}) : std::nullopt);
+            const auto name = identity ? minimap_type_names.find(identity->second) : minimap_type_names.end();
+            hud->set_world_hover(identity && name != minimap_type_names.end()
+                ? std::optional(std::pair{static_cast<std::uint64_t>(identity->first), name->second}) : std::nullopt);
         }
     }
     encyclopedia_ui_hover = ability_hover || dock_hover || production_hover != nullptr;

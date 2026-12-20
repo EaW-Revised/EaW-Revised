@@ -320,6 +320,10 @@ std::optional<LandMovement> LandMovement::from_checkpoint(Checkpoint saved, cons
             || m.profile.acceleration < zero || m.profile.deceleration < zero || m.profile.turn_rate < zero
             || m.profile.min_speed_fraction_for_turn < zero || m.profile.min_speed_fraction_for_turn > one
             || m.profile.close_enough_angle < zero
+            || m.profile.secondary_angle < zero || m.profile.secondary_min < zero
+            || m.profile.secondary_max < m.profile.secondary_min || m.profile.secondary_in_place < zero
+            || (m.profile.secondary_angle == zero && m.secondary_facing != zero)
+            || math::wrap_turn(m.secondary_facing) != m.secondary_facing
             || m.profile.radius < zero || m.speed < zero || m.speed > m.speed_limit()
             || m.transition_frame < zero || m.deployment_frame < zero || m.straggler_best_lag < Fixed::from_raw(-1)
             || m.assigned_speed < zero || m.collision_speed < zero
@@ -1289,6 +1293,7 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
             auto& p = proposals_[i];
             p = {true, false, m.position, m.facing, m.speed, m.stop_velocity, m.state};
             p.transition_frame = m.transition_frame;
+            p.secondary_facing = m.secondary_facing;
             // WLPA-36/69: only a generic-team member has a terrain record of its own.
             if (s.generic_team) { p.terrain_blocked = parent.terrain_blocked; p.terrain_target = parent.terrain_target; }
             member_visits_[i] = 0;
@@ -1451,6 +1456,21 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
                 if (!s.generic_team && s.has_formation) { if (a.valid) p.position = next; }
                 else if (a.valid && land_segment_admitted(context.grid, m.position, next, m.profile.radius, m.mask)) p.position = next;
                 else { p.speed = zero; p.state = LandWalkState::stopping; p.terrain_blocked = true; p.terrain_target = next; }
+            }
+            // WLPA-102: the visible hull turns independently. Keep the primary heading for
+            // displacement and path tracking, even while the hull catches up after a reversal.
+            const auto& profile = m.profile;
+            // WLPA-90 can also rotate the primary at rest while the corner cosine holds speed at zero.
+            const bool pivot = (!s.generic_team && s.turning) || (p.speed == zero && p.facing != m.facing);
+            if (profile.secondary_angle > zero && allowed
+                && (pivot || (distance > zero && p.speed > zero && maximum > zero && p.state == LandWalkState::moving))) {
+                const auto error_turn = math::wrap_turn(a.sub(heading, m.secondary_facing));
+                const auto coefficient = pivot ? profile.secondary_in_place
+                    : std::clamp(a.mul(a.div(absolute(error_turn), profile.secondary_angle), a.div(p.speed, maximum)),
+                        profile.secondary_min, profile.secondary_max);
+                const auto budget = a.mul(turn, coefficient);
+                p.secondary_facing = math::wrap_turn(a.add(m.secondary_facing,
+                    std::clamp(error_turn, a.sub(zero, budget), budget)));
             }
             // LR13-24: the ordinary moving path consumes a turn budget.
             p.motion_input.turn_fraction_valid = s.generic_team;
@@ -1615,6 +1635,7 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
         member_motion_inputs_[i] = p.motion_input;
         if (m.position != p.position) ++m.progress;
         m.position = p.position; m.facing = p.facing; m.speed = p.speed;
+        m.secondary_facing = p.secondary_facing;
         m.stop_velocity = p.stop_velocity; m.state = p.state;
         if (m.profile.start_clock) m.transition_frame = p.transition_frame;
         m.assigned_speed = p.assigned_speed; m.collision_speed = p.speed; m.terrain_blocked = p.terrain_blocked;

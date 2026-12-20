@@ -424,6 +424,7 @@ core::Result<void> session_detail::Tick::commit_environmental_hits(std::vector<L
         if (!applied) return core::Result<void>::failure(applied.error());
         impl_->track_damage(unit, hull, shields);
         const auto previous_changes = damage_changes_.size();
+        remember_damage(unit, hull, shields, hit.source);
         record_damage_change(unit, hull, hit.source);
         if (damage_changes_.size() > previous_changes && hit.source != invalid_entity_id) {
             const auto source = std::lower_bound(inputs.begin(), inputs.end(), hit.source,
@@ -744,7 +745,7 @@ void session_detail::Tick::service_systems_partition(const std::size_t& partitio
         }
         if (const auto squadron = squadron_states.find(unit.state.entity_id); squadron != squadron_states.end()) {
             instances[index].squadron_in_idle_grid = squadron->second.idle_cell.has_value();
-            if (squadron->second.idle_cell) instances[index].squadron_idle_anchor = squadron->second.anchor;
+            if (squadron->second.idle_cell) instances[index].squadron_idle_anchor = idle_hold(squadron->second);
             // SND-46: copied path state in this existing disjoint snapshot slot; no new sim pass.
             const auto& flight = squadron->second;
             instances[index].has_movement_path = flight.mode == SquadronMode::move || flight.approach

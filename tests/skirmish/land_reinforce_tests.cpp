@@ -711,12 +711,22 @@ void console_company_contracts() {
             sim::invalid_entity_id, OrderKind::script_create_object, RejectReason::battle_decided}) != loss_events.end(),
         "a spawn in the last casualty tick cannot revive the losing side");
 
-    // The start squad scans before the spawn on tick zero. The new squad can fire on tick one,
-    // before the start squad has recharged. Attack and stop set up the kill without servicing the ledger.
+    // The new squad can scan on tick one, before the start squad has recharged.
+    // Stop does not suppress opportunity fire. Give the casualty an unarmed profile.
     Mode fight;
     fight.fight = true;
     fight.use_points = false;
     auto combat = make_scene(field.terrain, fight);
+    constexpr TypeId unarmed = 14;
+    combat.content.land.companies.front().members.front().type = unarmed;
+    auto victim = combat.content.combat.profiles.front();
+    victim.type_id = unarmed;
+    victim.weapons.clear();
+    combat.content.combat.profiles.push_back(std::move(victim));
+    combat.content.combat.footprints.push_back({unarmed, whole(2), whole(2), whole(2)});
+    auto health = combat.content.durability.profiles.front();
+    health.type_id = unarmed;
+    combat.content.durability.profiles.push_back(health);
     combat.setup.debug_permitted = true;
     combat.content.land.reinforcement.base_capacity = 4;
     auto battle = take(TacticalSession::create(combat.setup, combat.content));
@@ -731,7 +741,6 @@ void console_company_contracts() {
         && charge->second.share == population_share(fight.population, fight.members),
         "the spawned member carries the entire company charge for player two");
     must(battle.submit({{1, 1, 21}, {1}, AttackPayload{target}}));
-    must(battle.submit({{1, 2, 1}, {target}, StopPayload{}}));
     while (battle.completed_tick() < 120 && battle.unit_state(target)) take(battle.step(serial));
     const auto casualty = battle.snapshot();
     const auto destroyed = [&](sim::EntityId id) {

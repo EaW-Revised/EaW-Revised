@@ -502,6 +502,17 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
                 return fail(member.type, "Custom_Hard_XExtent/Custom_Hard_YExtent", "hard footprint requires authored extents or model collision bounds");
             if (!scaled(*hard_x, output.hard_x) || !scaled(*hard_y, output.hard_y))
                 return fail(member.type, "Custom_Hard_XExtent/Custom_Hard_YExtent", "scaled hard footprint overflows");
+            // WLPA-102: leave primary-only steering for incomplete profiles. No inferred mod coefficients.
+            if (authored.secondary_angle && *authored.secondary_angle > Fixed{}
+                && authored.secondary_min && *authored.secondary_min >= Fixed{}
+                && authored.secondary_max && *authored.secondary_max >= *authored.secondary_min
+                && authored.secondary_in_place && *authored.secondary_in_place >= Fixed{}) {
+                if (!sim::math::try_divide(*authored.secondary_angle, Fixed::from_raw(360 * Fixed::scale), p.secondary_angle))
+                    return fail(member.type, "SecondaryTurnAngle", "angle conversion overflows");
+                p.secondary_min = *authored.secondary_min;
+                p.secondary_max = *authored.secondary_max;
+                p.secondary_in_place = *authored.secondary_in_place;
+            }
             p.walk_transition = authored.walk_transition;
             p.collision_class = authored.collision_class;
             // WLPA-90/91: a negative or unauthored fraction is the type default 0 (never stop to turn); one is the most. An
@@ -739,6 +750,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
             if (member.formation_spacing) fixed(*member.formation_spacing);
             fixed(member.hard_x); fixed(member.hard_y);
             const auto& p = member.locomotion;
+            fixed(p.secondary_angle); fixed(p.secondary_min); fixed(p.secondary_max); fixed(p.secondary_in_place);
             fixed(p.maximum_speed); fixed(p.acceleration); fixed(p.deceleration); fixed(p.turn_rate); fixed(p.radius); fixed(p.min_speed_fraction_for_turn); fixed(p.close_enough_angle); number(p.start_clock); number(p.start_clip_ticks); number(p.walk_transition); number(static_cast<std::uint8_t>(p.collision_class));
         }
     }

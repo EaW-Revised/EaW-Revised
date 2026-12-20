@@ -1302,7 +1302,7 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
     }
     // L2a: land company profiles bind as a trailing record only when a land load produced some.
     if (tables.domain == sim::tactical::BattleDomain::land && !tables.land_companies.empty()) {
-        out.text("land-companies-v6");
+        out.text("land-companies-v7");
         out.text("land-tail-format-2");
         out.each(tables.land_companies, [&](const LandCompany& company) {
             out.text(company.id);
@@ -1332,6 +1332,8 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
                 out.fixed(value.formation_spacing); out.u8(static_cast<std::uint8_t>(value.collision_class));
                 out.u8(static_cast<std::uint8_t>(value.formation_grouping));
                 out.fixed(value.min_speed_fraction_for_turn); out.fixed(value.close_enough_angle);
+                out.fixed(value.secondary_angle); out.fixed(value.secondary_min);
+                out.fixed(value.secondary_max); out.fixed(value.secondary_in_place);
                 out.flag(value.walk_transition); out.flag(value.has_pre_turn_animation);
                 out.fixed(value.movement_animation_speed); out.flag(value.start_clip_read);
                 out.u32(value.start_clip_frames); out.fixed(value.start_clip_fps);

@@ -158,7 +158,7 @@ skipped. IDs from 0x8000 are never part of a state hash.
 | 8 | victory | conditions, pending result, waits | galaxy sections |
 | 9 | scripts | one scheduler save per Lua host ([Lua persistence](lua-persistence.md)) | galaxy sections |
 | 10 | child-log | a battle as its entry and commands | v1, below |
-| 11 | child-state | a battle's full state | v10, below |
+| 11 | child-state | a battle's full state | v12, below |
 | 12 | mod-list | ordered mounted mod descriptions | v1 |
 | 13 | tactical-return | persistent hero returns, upgrades and structure markers; latest tactical result and its conflict context | v1 |
 | 14 | galactic-ai | completed boundary and versioned native AI components, including retained funding and the async lane's pending slices plus, when it is not empty, the queue of world events the AI has not received yet (`galactic-async`; optional trailing block tagged `eawr-gcai-lane-inbox` v4: v2 (legacy EAWR-6378) actor notifications carry the world scripts' AI-usage writes; v3 (legacy EAWR-6917) the story's AI control switches are queued until the next window start; v4 (async step 2b) refusal entries carry the consequence of a hop or purchase the world refused while a slice applied (kind 8: consequence kind, player, fleet or purchase identity, the movement requests the hop leaves open). The block is absent only when the queue is empty and no applied control switch is recorded), followed on the async schedule by the billing view (`eawr-gcai-billing-view` v4: the visible and pending window publications, each with the AI funding ledgers, the purchase billing rows, the AI-owned native sync digests, the AI scheduler sync hash, the plan scripts' story-plot edits, the window's load diagnostics, its runtime load notes and the AI's GlobalValue writes, plus the credit and bill log since the visible one; absent while no publication exists) and the story-owned GlobalValue store (`eawr-gcai-story-globals` v1; async schedule only), followed by the actors the async stage lost that the world has not yet applied or has refused (`eawr-gcai-stage-losses` v1: per actor the window's snapshot tick and the virtual tick of the slice that holds the loss; optional trailing block, zero bytes when the set is empty, so a save without a pending stage loss is unchanged) (legacy EAWR-6337), followed by a window the AI finished that the world has not adopted yet (`eawr-gcai-finished-window` v1, async step 3b: the AI tick that adopts it, the window's batch (snapshot tick, identity frontier, lane floor, slices) and its billing publication; optional trailing block, written only while such a window waits, which happens only on a test schedule that adopts a window's output after the window, so production saves are unchanged) | v2 (native state v2, lifecycle v3, outbox v2, lane inbox v4, billing view v4, story globals v1, stage losses v1, finished window v1; an older lane inbox or billing view block no longer loads, no back-compat before 1.0) |
@@ -344,7 +344,7 @@ Version 5 adds each member's own terrain detour (WLPA-69): a short temporary pat
 owned by the member's locomotor while a terrain contact is installed. The squad route is unchanged.
 Versions 1 to 5 are refused.
 
-### Child state (ID 11, version 9)
+### Child state (ID 11, version 12)
 
 New tactical saves include both the child log and the required child-state section. The log
 retains the setup, input frontier and replay history; the state restores the completed tick
@@ -359,7 +359,12 @@ field lists in `src/sim/tactical/checkpoint_fields_internal.hpp` and the owning 
 values are excluded. A field-order change requires a section-version change after release.
 Version 9 adds to each unit's last-seen record of its order's target the unit's own place from that
 target (three int64 Q24 raws after the last seen point;
-[movement](behaviour/walks/movement.md) WMV-13). Versions 1 to 8 are refused.
+[movement](behaviour/walks/movement.md) WMV-13). Version 10 retains the script fog reveals (V-25). Version 11 stores the campaign squadron a further
+battle team belongs to (FL-23, with galaxy section 69). Version 12 adds the damage each unit remembers per attacker, after its damage window and rate
+([tactical AI](behaviour/walks/tactical-ai.md) WTA-30), and the point a diverted attack-move would
+have reached on its route, whether a squadron is on its way back from a diversion, its wait before
+that (last frame, circling point) and the formation it diverts in (frame, founder, place), after the squadron's attack
+hardpoint ([fighters](behaviour/space-fighters.md) FT-08, FT-09). Versions 1 to 11 are refused.
 The current field list includes
 `AbilityState::stealth_end`, the independent cloak deadline sampled from
 Stealth_Duration_Multiplier (WST-03/04). It also retains damage-tracking

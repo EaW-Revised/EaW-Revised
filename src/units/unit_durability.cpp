@@ -284,6 +284,7 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
     damage.asteroid_rate = scalar("Asteroid_Field_Damage_Rate").value_or(Fixed{});
     damage.ion_storm_disable_seconds = scalar("Ion_Storm_Shield_Disable_Time").value_or(Fixed{});
     if (tables.domain == tactical::BattleDomain::space) {
+        damage.attacker_decay = scalar("AI_SpaceThreatDecayStep").value_or(Fixed::from_raw(Fixed::scale)); // WTA-30
         for (const auto& unit : tables.units) {
             if (unit.under_construction && type_selection.keeps(unit))
                 damage.under_construction_types.push_back(assets::object_type_crc(unit.id));

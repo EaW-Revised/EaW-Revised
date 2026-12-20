@@ -592,6 +592,8 @@ struct AiSetup {
     // The goal system (#449): the map extent, and the AI XML by logical path (required_xml()).
     // Without bounds or XML only the freestore runs, as in #79.
     std::optional<AiBounds> bounds;
+    // GS-10a: the box the space region targets cover (the map's camera box); the map extent above when unset.
+    std::optional<AiBounds> cell_bounds;
     std::map<std::string, std::string, std::less<>> xml;
     // Where the goal system writes its journal; none when null.
     std::shared_ptr<AiJournal> journal;

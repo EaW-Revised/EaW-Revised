@@ -780,6 +780,7 @@ SHA-256 consumes, without padding:
 | optional | With live nebula contact state (WHZ-20/21): ASCII `NEBC`, uint64 count, then ascending-ID records of uint64 unit ID, uint8 present, uint8 has-frame and uint64 last contact frame (zero when has-frame is zero). Absent when empty. |
 | optional | With cached ion-storm contact (WHZ-30/31): ASCII `STMC`, uint64 count, then ascending-ID records of uint64 unit ID and uint64 last shield-service contact frame. Absent when empty. |
 | optional | While a live unit's damage tracking holds damage (WCC-82, AB-42): coordinator-reserved ASCII `DTRK`, uint64 count, then ascending-ID records of uint64 unit ID, int64 window damage raw (hull and shield lost since the rate window last closed) and int64 damage rate raw (per second). Absent when every window and rate is zero. |
+| optional | While a live unit remembers an attacker's damage (WTA-30; space battles only): coordinator-reserved ASCII `DATK`, uint64 count, then ascending-ID records of uint64 unit ID, uint64 entry count and per entry in ascending attacker ID the uint64 attacker (a craft's squadron container for a craft) and int64 damage raw, less the decay so far. Absent when no unit remembers one. |
 | optional | With any unit holding a Lua `Make_Invulnerable(true)` flag (TL-03): ASCII `SINV`, uint32 block version 1, uint64 flagged count, then the uint64 IDs of the flagged units in ascending order. It follows the garrison birth marks and precedes the craft block; it is absent while no unit is flagged, so other sessions hash as before. The same flag is archived in the tactical checkpoint (see the checkpoint format). |
 | optional | With any unit under a Lua `Prevent_All_Fire(true)` flag: ASCII `SHFR`, uint32 block version 1, uint64 flagged count, then the uint64 IDs of the flagged units in ascending order. It follows `SINV` and precedes the craft block; it is absent while no unit is flagged, so other sessions hash as before. The same flag is archived in the tactical checkpoint (child-state domain +8: domains 45 to 52). |
 | optional | With any unit under a Lua `Suspend_Locomotor(true)` flag: ASCII `SLOC`, uint32 block version 1, uint64 flagged count and the flagged uint64 IDs in ascending order. It follows `SHFR` and precedes `SVEW`; it is absent when no unit is held. The checkpoint adds 256 to the child-state domain and carries the per-unit flag. |
@@ -793,7 +794,7 @@ SHA-256 consumes, without padding:
 
 The optional state blocks come in one fixed order, which is part of the format: the purchasing blocks
 (`ECON`, `ARRV`, `PADS`, `POPS`, station purchasing and WBP-01..19, then `AVUL`, WR-41, and `UPGD` for station upgrades) follow the collection block, then come the outcome and ability blocks
-(`VICT`, `ABIL`), then `STLH` and `STLX` (cloaks), `IONS` (ion weapon handling), `ASTD` (asteroid contact), `EDIS` (temporary engine disable), `NEBC` (nebula contact), `STMC` (ion-storm contact), `DTRK` (damage tracking), `HBON` (hero command sources), `HERO` (converted hero identity), `PDEF` (projectile-defence registration), `SPAB` (nested special handlers), `CFIR` (concentrate-fire recipients), `HABL` (spawned hero abilities), `BUZZ` (buzz droids), and the spin-away block (`SPIN`, fighter spin-away deaths). The order is a
+(`VICT`, `ABIL`), then `STLH` and `STLX` (cloaks), `IONS` (ion weapon handling), `ASTD` (asteroid contact), `EDIS` (temporary engine disable), `NEBC` (nebula contact), `STMC` (ion-storm contact), `DTRK` (damage tracking), `DATK` (damage per attacker), `HBON` (hero command sources), `HERO` (converted hero identity), `PDEF` (projectile-defence registration), `SPAB` (nested special handlers), `CFIR` (concentrate-fire recipients), `HABL` (spawned hero abilities), `BUZZ` (buzz droids), and the spin-away block (`SPIN`, fighter spin-away deaths). The order is a
 deliberate choice: the purchasing blocks sit with the economy's other per-player state before the battle outcome, and
 the later blocks keep the order they landed on the integration branch. A session with none of them hashes
 as before, and a battle with several hashes in this order. The snapshot bytes carry `IONS`, then `ASTD`, `NEBC`, `STMC`, then `SPIN`; the
@@ -913,14 +914,19 @@ same at every tick. Worker count, storage order, events and diagnostics are excl
 Squadron state records (`SQST`) append the optional marker `0xf04d` only while a formation is
 present (WMV-17/18). It carries int64 base-position x, y and z raw, uint64 base target (zero
 for a position destination), and uint32 flags: bit 0 completed, bit 1 reached completion
-previously, and bit 2 autonomous attack override. Completion history survives an individual
+previously, bit 2 autonomous attack override, bit 3 on the way back to the base position after
+a diversion, bit 4 waiting before that way back (space-fighters FT-08), and bit 5 in a diversion's
+formation (FT-09). With bit 4 the uint64 last frame of the wait and the int64 x, y and z raw of the point
+it circles follow the flags; with bit 5 then the uint64 frame and uint64 founder that name the
+formation and the uint32 place in it. Completion history survives an individual
 split; a completed single-team position base is reset to the team's current position.
 Records without a formation omit the marker and its payload.
 When the formation attack target differs from the shared team target, marker `0xf04e`
 and a uint64 destination target follow. When the retained destination hardpoint differs
 from the team's ordered hardpoint, marker `0xf04f` and its uint32 index follow; the
 all-ones index means no attachment. An ordinary attack can retain an implicit attachment
-without changing the explicit team order.
+without changing the explicit team order. While an attack-move is diverted, marker `0xf050` and
+int64 x, y and z raw of the point going on along its route follow (space-fighters FT-08).
 
 ## Snapshot and events
 

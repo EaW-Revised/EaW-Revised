@@ -684,6 +684,11 @@
    "documented": false
   },
   {
+   "tag": "DATK",
+   "constant": "attacker_damage_tag",
+   "documented": true
+  },
+  {
    "tag": "DDMG",
    "constant": "blast_tag",
    "documented": true

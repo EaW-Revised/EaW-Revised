@@ -75,6 +75,7 @@ void test_canonical_encoder_oracle(const std::string& fixtures) {
         unit.durability->engines_disabled_until = index;
         unit.durability->ion_storm_contact = index;
         unit.durability->window_damage = math::Fixed::from_raw(31);
+        unit.durability->attackers = {{index + 3, math::Fixed::from_raw(47)}, {index + 9, math::Fixed::from_raw(53)}};
         unit.upgrade_bonuses[0] = math::Fixed::from_raw(7);
         unit.combat.emplace();
         unit.combat->weapons.resize(2);
@@ -230,6 +231,7 @@ void test_canonical_encoder_oracle(const std::string& fixtures) {
     block([&](auto& bytes) { state.append_canonical_nebula_state(bytes, live); }, "nebula_state");
     block([&](auto& bytes) { state.append_canonical_storms_state(bytes, live); }, "storms_state");
     block([&](auto& bytes) { state.append_canonical_damage_tracking_state(bytes, live); }, "damage_tracking_state");
+    block([&](auto& bytes) { state.append_canonical_attacker_damage_state(bytes, live); }, "attacker_damage_state");
     block([&](auto& bytes) { state.append_canonical_command_bonuses_state(bytes); }, "command_bonuses_state");
     block([&](auto& bytes) { state.append_canonical_heroes_state(bytes, live); }, "heroes_state");
     block([&](auto& bytes) { state.append_canonical_projectile_defence_state(bytes); }, "projectile_defence_state");

@@ -22,6 +22,7 @@ struct CanonicalCounts {
     std::uint64_t manual_weapons{};
     std::uint64_t turret_count{};
     std::uint64_t tracked{};
+    std::uint64_t remembering{};
     std::uint64_t vulnerable{};
     std::uint64_t token_units{};
     std::uint64_t modified_count{};
@@ -60,6 +61,7 @@ struct CanonicalCounts {
         disabled_engines += (unit.durability && unit.durability->engines_disabled_until) ? 1U : 0U;
         stunned += (unit.ion_stun.has_value()) ? 1U : 0U;
         tracked += (unit.durability && (unit.durability->window_damage.raw() != 0 || unit.durability->damage_rate.raw() != 0)) ? 1U : 0U;
+        remembering += (unit.durability && !unit.durability->attackers.empty()) ? 1U : 0U;
         vulnerable += (unit.arrival_vulnerable_until.has_value()) ? 1U : 0U;
         token_units += (unit.state.purchase_token != 0) ? 1U : 0U;
         modified_count += (unit.upgrade_bonuses != CombatBonuses{} || (unit.durability && (std::any_of(unit.durability->disabled.begin(), unit.durability->disabled.end(), [](bool v) { return v; }) || std::any_of(unit.durability->repairing_players.begin(), unit.durability->repairing_players.end(), [](const auto& v) { return !v.empty(); })))) ? 1U : 0U;
@@ -108,6 +110,7 @@ struct CanonicalCounts {
         manual_weapons += other.manual_weapons;
         turret_count += other.turret_count;
         tracked += other.tracked;
+        remembering += other.remembering;
         vulnerable += other.vulnerable;
         token_units += other.token_units;
         modified_count += other.modified_count;

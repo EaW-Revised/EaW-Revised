@@ -527,7 +527,7 @@ inline std::vector<Target> TacticalWorld::targets(const Engine& engine, const Pl
         result.push_back(std::move(target));
     }
     if (!host_.setup.bounds) return result;
-    const AiBounds& bounds = *host_.setup.bounds;
+    const AiBounds& bounds = host_.setup.cell_bounds ? *host_.setup.cell_bounds : *host_.setup.bounds;
     const Real size = engine.data().constants.region_size;
     const std::int64_t columns = ceiling(to_single((bounds.right - bounds.left) / size));
     const std::int64_t rows = ceiling(to_single((bounds.top - bounds.bottom) / size));

@@ -13,7 +13,9 @@
 #include <godot_cpp/classes/input_event_mouse_motion.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
+#include <godot_cpp/classes/scene_tree.hpp>
 #include <godot_cpp/classes/viewport.hpp>
+#include <godot_cpp/classes/window.hpp>
 #include <godot_cpp/classes/world2d.hpp>
 
 #include <algorithm>
@@ -75,6 +77,14 @@ void BattleInput::replay(const LiveSessionView::ScriptedInput& scripted, LiveSes
     };
     const std::string name = "scripted " + scripted.kind
         + (scripted.frame ? " at frame " + std::to_string(*scripted.frame) : " at tick " + std::to_string(scripted.tick));
+    if (scripted.kind == "window") {
+        if (!host_ || !host_->get_tree()) return;
+        // Exercise the same notification path as a native window crossing.
+        host_->get_tree()->get_root()->propagate_notification(scripted.key == "exit"
+            ? Node::NOTIFICATION_WM_MOUSE_EXIT : Node::NOTIFICATION_WM_MOUSE_ENTER);
+        ++scripted_fired_;
+        return;
+    }
     if (scripted.kind == "wheel") {
         std::array<float, 2> at{viewport_[0] * 0.5F, viewport_[1] * 0.5F};
         if (scripted.key.ends_with("@cursor")) {

@@ -88,7 +88,11 @@ orders, as next-tick commands.
   is a click at the release point. The box is drawn once it passes that distance, or on first motion
   while nothing is selected. The viewer draws the outline and translucent fill in viewport pixels
   using the resolved local faction or neutral UI colour, with a minimum side of 3 pixels. Land uses
-  the same palette rule as space. A land drag ends on Escape, focus loss or entering the HUD.
+  the same palette rule as space. Retail Naboo and Coruscant captures show the rectangle held
+  over the command bar and the enclosed units selected on release (legacy EAWR-11077). Revised keeps
+  a world drag's pointer capture over the HUD and across a window exit until release. In the windowed
+  Naboo and Coruscant retail captures (2026-12-20), releasing outside the window selected the
+  enclosed groups. Escape and focus loss cancel the drag.
   A camera gesture, placement or targeting mode does not preview a land selection.
 - S-3 (SEL-4; walk WSU-19, WSU-21, WSU-22). A box adds the local player's selectable squadron
   icons whose entire quads are inside it first. Its model pass then selects own selectable

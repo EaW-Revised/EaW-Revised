@@ -71,6 +71,13 @@ other land behaviour.
   uses the deployment preview for highlight and a live shield without
   `Base_Shield_Always_Off` as a proxy for raised status. Dynamic base shield
   power state is unavailable in the land snapshot.
+
+  In a 20 December debug-build skirmish on Naboo, the original game reported
+  two Rebel-owned central reinforcement points and one neutral point. The radar
+  showed two red points and a grey one both before and after the local Empire
+  player revealed the map. The earlier all-red frame lacks an ownership read.
+  Compare colours at the same ownership state. A two-human start with three
+  unclaimed points should show three grey markers until capture (MM-21).
 - MM-22 (debug build; map data). The radar frames the map's playable box (map
   mini chunk 0x103, fields 5 and 6), widened to a square (MM-02). A map without
   a non-zero pair frames its height samples (project fallback).

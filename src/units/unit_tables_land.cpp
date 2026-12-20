@@ -522,6 +522,13 @@ LandLocomotionData Loader::land_locomotion(Object& object) {
     member.acceleration = object.retail_float("OverrideAcceleration", report_);
     member.deceleration = object.retail_float("OverrideDeceleration", report_);
     member.rate_of_turn = object.retail_float("Max_Rate_Of_Turn", report_);
+    if (iequals(ordinary, "WALK_LOCOMOTOR") && iequals(trim(object.text("MovementClass")), "Hover")
+        && flag(object, "UseSecondaryFacing", false).value_or(false)) {
+        member.secondary_angle = object.retail_float("SecondaryTurnAngle", report_);
+        member.secondary_min = object.retail_float("MinSecondaryTurnROTCoefficient", report_);
+        member.secondary_max = object.retail_float("MaxSecondaryTurnROTCoefficient", report_);
+        member.secondary_in_place = object.retail_float("SecondaryTurnInPlaceROTCoefficient", report_);
+    }
     member.stopped_rate_of_turn = object.retail_float("Stopped_Rate_Of_Turn", report_);
     member.scale_factor = object.retail_float("Scale_Factor", report_);
     member.soft_radius = object.retail_float("Custom_Soft_Footprint_Radius", report_);

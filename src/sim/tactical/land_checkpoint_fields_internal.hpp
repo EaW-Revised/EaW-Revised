@@ -81,7 +81,8 @@ template <> struct Fields<units::LandCompanyMember> {
 template <> struct Fields<LandLocomotionProfile> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.maximum_speed, v.acceleration, v.deceleration, v.turn_rate, v.radius, v.walk_transition, v.collision_class,
-            v.min_speed_fraction_for_turn, v.close_enough_angle, v.start_clock, v.start_clip_ticks);
+            v.min_speed_fraction_for_turn, v.close_enough_angle, v.start_clock, v.start_clip_ticks,
+            v.secondary_angle, v.secondary_min, v.secondary_max, v.secondary_in_place);
     }
 };
 template <> struct Fields<LandMotionGates> {
@@ -96,7 +97,7 @@ template <> struct Fields<LandMovingMember> {
             v.transition_frame, v.deployment_frame, v.state, v.gates, v.collision_class, v.pass_admitted,
             v.path_around_admitted, v.offset_compatible, v.terrain_blocked, v.assigned_speed, v.collision_speed,
             v.collision_lock, v.terrain_target, v.escape_aligned_admitted, v.escape_opposed_admitted, v.progress,
-            v.next_node, v.temporary_next, v.hard_x, v.hard_y, v.gap, v.straggler_best_lag);
+            v.next_node, v.temporary_next, v.hard_x, v.hard_y, v.gap, v.straggler_best_lag, v.secondary_facing);
     }
 };
 template <> struct Fields<LandMovingSquad> {

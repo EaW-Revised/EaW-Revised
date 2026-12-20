@@ -59,7 +59,7 @@ GroundSample ground_sample(const LandOccupancy& grid, const LandMovingMember& me
 // Rebuild from the planar pose, never from a previously lifted or tilted body.
 bool session_detail::LandSession::pose_deployment(UnitState& state, const LandMovingMember& member) const {
     Fixed degrees;
-    if (!math::try_multiply(member.facing, Fixed::from_raw(360 * Fixed::scale), degrees)) return false;
+    if (!math::try_multiply(member.hull_facing(), Fixed::from_raw(360 * Fixed::scale), degrees)) return false;
     const auto rotation = yaw_rotation(degrees);
     if (!rotation) return false;
     state.rotation = rotation.value();
@@ -77,7 +77,7 @@ bool session_detail::LandSession::pose_member(UnitState& state, const LandMoving
     if (floor) z = std::max(z, water->height);
     if (!pose.flying && (pose.length > Fixed{} || pose.width > Fixed{})) {
         const auto centre = z;
-        const auto direction = math::sin_cos_turn(member.facing);
+        const auto direction = math::sin_cos_turn(member.hull_facing());
         const auto neg = [](Fixed value) { return Fixed::from_raw(-value.raw()); };
         constexpr auto degrees = Fixed::from_raw(360 * Fixed::scale);
         CraftState facing;
@@ -100,7 +100,7 @@ bool session_detail::LandSession::pose_member(UnitState& state, const LandMoving
         if (!slope(pose.length, {neg(direction.cosine), neg(direction.sine)}, facing.pitch, true)
             || !slope(pose.width, {neg(direction.sine), direction.cosine}, facing.roll, false)) return false;
         if (facing.pitch != Fixed{} || facing.roll != Fixed{}) {
-            if (!math::try_multiply(member.facing, degrees, facing.yaw)) return false;
+            if (!math::try_multiply(member.hull_facing(), degrees, facing.yaw)) return false;
             const auto rotation = craft_rotation(facing);
             if (!rotation) return false;
             state.rotation = rotation.value();
@@ -262,6 +262,7 @@ core::Result<void> TacticalSession::Impl::spawn_land_company(const LandTerrain& 
         member.source = company.members[i]; member.profile = content.locomotion; member.mask = *mask;
         member.collision_class = content.collision_class;
         member.facing = facing.value();
+        if (member.profile.secondary_angle > Fixed{}) member.secondary_facing = math::wrap_turn(member.facing);
         member.hard_x = content.hard_x; member.hard_y = content.hard_y;
         if (!math::try_multiply(content.formation_spacing.value_or(binding->formation_spacing),
                 Fixed::from_raw(land_formation_spacing_scale * Fixed::scale), member.gap)) return invalid("land member gap overflow");
@@ -1352,7 +1353,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 Fixed facing;
                 const bool body = member != members.end() && member->object == state.entity_id;
                 if (body) {
-                    position = member->position; facing = member->facing;
+                    position = member->position; facing = member->hull_facing();
                     // Visit once per committed member, even with a dropped movement
                     // order. Frame zero belongs to the switch tick.
                     if (member->state >= LandWalkState::deploying && land->movement.builder_locked(member->squad)) {

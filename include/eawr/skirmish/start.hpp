@@ -182,6 +182,14 @@ inline constexpr std::uint32_t multiplayer_colour_count = 9; // WSS-20.
 namespace eawr::script::foc { class AiDifficultyTable; }
 namespace eawr::skirmish {
 
+// The map's bounds record (chunk 259 inside mode chunk 1): x and y of the map box's corners (minis 4 and 5) and of the
+// camera box's corners (minis 7 and 8), minimum corner first, as binary32 bit patterns. A camera box given as all zeros
+// counts as none (GS-10a).
+struct MapBoundsBits final {
+    std::optional<std::array<std::uint32_t, 4>> map_box;
+    std::optional<std::array<std::uint32_t, 4>> camera_box;
+};
+
 struct StartInputs final {
     std::string map{};
     std::string map_sha256{};
@@ -202,6 +210,8 @@ struct StartInputs final {
     // The map's declared extents (root fields 0x10 and 0x11) as binary32 bit patterns, when its
     // header has them (#449).
     std::optional<std::pair<std::uint32_t, std::uint32_t>> map_extents{};
+    // The map's bounds record (GS-10a): the camera box the space AI lays its cell targets over.
+    MapBoundsBits map_bounds{};
     // gameconstants.xml's DesiredSpaceFOWCellSize and SpaceFOWRegrowTime (FoC: 100 and 6 s), the
     // fog grid's cell and regrow time (#495).
     sim::math::Fixed fog_cell_size{sim::math::Fixed::from_raw(std::int64_t{100} * sim::math::Fixed::scale)};
@@ -247,6 +257,9 @@ struct StartInputs final {
 // 4-byte field the decoder reported.
 [[nodiscard]] std::optional<std::pair<std::uint32_t, std::uint32_t>> declared_extent_bits(
     std::span<const std::uint8_t> ted, const assets::Map& map);
+
+// The map's bounds record (GS-10a). A box is kept only when both corners have all three values finite.
+[[nodiscard]] MapBoundsBits map_bounds_bits(const assets::Map& map);
 
 struct DataIdentity {
     std::string script_manifest_digest, ai_data_digest;

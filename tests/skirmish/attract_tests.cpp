@@ -5,7 +5,9 @@
 #include "../support/self_test.hpp"
 #include "../support/check.hpp"
 #include "eawr/skirmish/attract.hpp"
+#include "eawr/skirmish/start.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -368,6 +370,26 @@ void saved_camera() {
     expect(!skirmish::attract_camera(eawr::assets::Map{}), "MAT-10: a map with no chunks has no camera");
 }
 
+void bounds_record() {
+    const auto yavin = skirmish::map_bounds_bits(map_with_camera({{4, {-5000.0F, -5000.0F, -5000.0F}},
+        {5, {5000.0F, 5000.0F, 5000.0F}}, {7, {-4600.0F, -4600.0F, -5000.0F}}, {8, {4600.0F, 4600.0F, 5000.0F}}}, 259));
+    expect(yavin.map_box == std::array<std::uint32_t, 4>{bits_of(-5000.0F), bits_of(-5000.0F), bits_of(5000.0F), bits_of(5000.0F)},
+        "GS-10a: the bounds record's map box, x and y of the minimum then the maximum corner");
+    expect(yavin.camera_box == std::array<std::uint32_t, 4>{bits_of(-4600.0F), bits_of(-4600.0F), bits_of(4600.0F), bits_of(4600.0F)},
+        "GS-10a: the bounds record's camera box");
+    const auto zeros = skirmish::map_bounds_bits(map_with_camera({{4, {-5000.0F, -5000.0F, -5000.0F}},
+        {5, {5000.0F, 5000.0F, 5000.0F}}, {7, {0.0F, -0.0F, 0.0F}}, {8, {0.0F, 0.0F, 0.0F}}}, 259));
+    expect(zeros.map_box.has_value() && !zeros.camera_box, "GS-10a: a camera box of zeros is none");
+    const auto half = skirmish::map_bounds_bits(map_with_camera({{4, {-5000.0F, -5000.0F, -5000.0F}},
+        {5, {5000.0F, 5000.0F, 5000.0F}}, {7, {-4600.0F, -4600.0F, -5000.0F}}}, 259));
+    expect(half.map_box.has_value() && !half.camera_box, "GS-10a: a camera box without its maximum corner is none");
+    const auto flat = skirmish::map_bounds_bits(map_with_camera({{7, {-4600.0F, -4600.0F}}, {8, {4600.0F, 4600.0F}}}, 259));
+    expect(!flat.map_box && !flat.camera_box, "GS-10a: a corner needs x, y and z");
+    const auto other = skirmish::map_bounds_bits(map_with_camera({{7, {-4600.0F, -4600.0F, -5000.0F}},
+        {8, {4600.0F, 4600.0F, 5000.0F}}}, 261));
+    expect(!other.map_box && !other.camera_box, "GS-10a: only chunk 1/259 is the bounds record");
+}
+
 } // namespace
 
 int main() {
@@ -387,6 +409,7 @@ int main() {
     no_maps();
     ai_players();
     saved_camera();
+    bounds_record();
     if (failures != 0) {
         std::cerr << failures << " attract check(s) failed\n";
         return 1;

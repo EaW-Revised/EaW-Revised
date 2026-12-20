@@ -253,7 +253,17 @@ struct FormationAttackContext {
     const CombatUnit* leader{};
     EntityId base_attack_target{invalid_entity_id};
     std::uint32_t base_attack_hardpoint{no_hardpoint};
+    // WMV-17: the extension against a target that damaged any member of the unit's team (a craft's squadron, or
+    // a formation's craft for the leash) or the unit it escorts. `escort` is set only for an escorted unit that
+    // moves and tracks its damage.
+    math::Fixed attacker_extension{};
+    std::span<const DurabilityState* const> members{};
+    const DurabilityState* escort{};
+    bool escort_moving{};
 };
+// WMV-17: the chase range against `target` (a unit or a team container); none when the escort may not leave for it.
+[[nodiscard]] std::optional<math::Fixed> diversion_range(const FormationAttackContext& formation,
+    EntityId target, math::Fixed divert) noexcept;
 // WCC-25: ordinary ship-level type admission. A non-team object needs its effective living-projectile
 // collision and Is_Valid_Target; a team container bypasses both. Scans, adoption and a team's share
 // to its members all read it (retail's member service adopts a formation target only through it).

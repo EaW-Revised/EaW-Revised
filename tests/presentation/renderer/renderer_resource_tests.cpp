@@ -490,7 +490,7 @@ void upload_identity_streaming_contracts() {
         mesh.bone = static_cast<std::int32_t>(mesh_index);
         assets::Submesh submesh;
         // Well past the 64 KiB flush size of the streaming writer, so it flushes mid-vertex-list several times.
-        submesh.vertices.resize(1500 + 700 * mesh_index);
+        submesh.vertices.resize(4000 + 700 * mesh_index);
         for (std::size_t index = 0; index < submesh.vertices.size(); ++index) {
             submesh.vertices[index].position = {static_cast<float>(index), static_cast<float>(mesh_index), 2.0F};
             submesh.vertices[index].texcoord[0] = {0.5F, static_cast<float>(index % 7)};
@@ -500,7 +500,7 @@ void upload_identity_streaming_contracts() {
         mesh.submeshes.push_back(std::move(submesh));
         model->meshes.push_back(std::move(mesh));
     }
-    // A mip larger than the flush size (fed to the hasher without a copy), one below it, and an empty one.
+    // The identity reads the texture through its digest: mips of different sizes and an empty one go into that.
     auto texture = std::make_shared<assets::Texture>();
     texture->width = 512;
     texture->height = 512;
@@ -530,9 +530,9 @@ void upload_identity_streaming_contracts() {
         auto inputs = std::make_shared<UploadIdentityInputs>();
         inputs->model = model;
         inputs->surface = surface;
-        inputs->texture = texture;
+        inputs->texture = assets::compute_texture_digest(*texture);
         inputs->material = material;
-        inputs->bindings.emplace_back("cloud", cloud);
+        inputs->bindings.emplace_back("cloud", assets::compute_texture_digest(*cloud));
         inputs->cost = 1024U;
         check(inputs->evaluate() == expected, "an identity job evaluates to the canonical digest");
 

@@ -586,6 +586,44 @@ std::optional<std::pair<std::uint32_t, std::uint32_t>> declared_extent_bits(
     return std::pair{*first, *second};
 }
 
+MapBoundsBits map_bounds_bits(const assets::Map& map) {
+    const assets::RawChunk* record = nullptr;
+    for (const auto& root : map.chunks) {
+        if (root.id != 1U) continue;
+        for (const auto& child : root.children) {
+            if (child.id == 259U && !child.group) record = &child;
+        }
+    }
+    MapBoundsBits result;
+    if (record == nullptr) return result;
+    const auto corner = [&](const std::uint8_t id) -> std::optional<std::array<std::uint32_t, 3>> {
+        const auto mini = detail::mini_of(record->payload, id);
+        if (!mini || mini->size() != 12U) return std::nullopt;
+        std::array<std::uint32_t, 3> values{};
+        for (std::size_t axis = 0; axis < values.size(); ++axis) {
+            const auto bits = detail::binary32_bits(*mini, axis);
+            if (!bits) return std::nullopt;
+            values[axis] = *bits;
+        }
+        return values;
+    };
+    const auto box = [&](const std::uint8_t low, const std::uint8_t high) -> std::optional<std::array<std::uint32_t, 4>> {
+        const auto minimum = corner(low);
+        const auto maximum = corner(high);
+        if (!minimum || !maximum) return std::nullopt;
+        return std::array<std::uint32_t, 4>{(*minimum)[0], (*minimum)[1], (*maximum)[0], (*maximum)[1]};
+    };
+    result.map_box = box(4, 5);
+    // GS-10a: a camera box of six zeros (either sign) is no camera box.
+    const auto camera_low = corner(7);
+    const auto camera_high = corner(8);
+    const auto zero = [](const std::array<std::uint32_t, 3>& values) {
+        return std::all_of(values.begin(), values.end(), [](const std::uint32_t bits) { return (bits & 0x7FFFFFFFU) == 0U; });
+    };
+    if (camera_low && camera_high && !(zero(*camera_low) && zero(*camera_high))) result.camera_box = box(7, 8);
+    return result;
+}
+
 namespace {
 bool valid_map_path(const std::string_view path) {
     const auto prefix = path.starts_with("data/art/maps/") ? std::string_view("data/art/maps/")
@@ -997,6 +1035,7 @@ core::Result<StartInputs> read_start_inputs(
     auto map = assets::load_map(bytes.value(), assets::source_from(record.value()), object_types);
     if (!map) return Result::failure(map.error());
     inputs.map_extents = declared_extent_bits(octets, map.value());
+    inputs.map_bounds = map_bounds_bits(map.value());
     inputs.new_markers = map.value().lobby.new_markers == true;
 
     if (!reuse) {

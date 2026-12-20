@@ -620,7 +620,7 @@ void TacticalSession::Impl::publish_staged(const std::vector<LiveUnit>& live, st
             }
             if (const auto squadron = minds.find(unit.state.entity_id); squadron != minds.end()) {
                 instance.squadron_in_idle_grid = squadron->second.idle_cell.has_value();
-                if (squadron->second.idle_cell) instance.squadron_idle_anchor = squadron->second.anchor;
+                if (squadron->second.idle_cell) instance.squadron_idle_anchor = idle_hold(squadron->second);
                 const auto& flight = squadron->second;
                 instance.has_movement_path = flight.mode == SquadronMode::move || flight.approach
                     || (flight.mode == SquadronMode::escort && !flight.idle_cell);
@@ -1066,6 +1066,7 @@ std::vector<std::uint8_t> TacticalSession::Impl::canonical_bytes(const std::span
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.nebula"); append_canonical_nebula_state(bytes, units, counts); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.storms"); append_canonical_storms_state(bytes, units, counts); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.damage_tracking"); append_canonical_damage_tracking_state(bytes, units, counts); }
+        { core::tick_profile::Scope section_scope("serial.tactical.finish.section.attacker_damage"); append_canonical_attacker_damage_state(bytes, units, counts); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.command_bonuses"); append_canonical_command_bonuses_state(bytes); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.heroes"); append_canonical_heroes_state(bytes, units, counts); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.projectile_defence"); append_canonical_projectile_defence_state(bytes); }

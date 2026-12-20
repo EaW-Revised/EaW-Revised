@@ -216,6 +216,7 @@ constexpr std::string_view combat_scalars[] = {
     "FormationMaximumSideError",          // #599
     "SpaceIdleMovementSpeed",             // WSQ-05 (#8117)
     "SpacePathfindFrameDelayDelta", "SpaceStaticObstacleAvoidanceBonusDistance",
+    "AI_SpaceThreatDecayStep",            // WTA-30: optional; the debug build defaults to 1.0
 };
 
 // LMF-02..LMF-05: the game constants a land group move reads (docs/behaviour/walks/land-pathing.md). Land tables only, and
@@ -1068,7 +1069,7 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
             continue; // WCC-41: no affected recipient in this content selection; preserve its identity.
         // WSQ-05: only the space craft idle reads it; land content keeps its identity.
         if ((space_tag == "SpaceIdleMovementSpeed" || space_tag == "SpacePathfindFrameDelayDelta"
-             || space_tag == "SpaceStaticObstacleAvoidanceBonusDistance")
+             || space_tag == "SpaceStaticObstacleAvoidanceBonusDistance" || space_tag == "AI_SpaceThreatDecayStep")
             && tables.domain != sim::tactical::BattleDomain::space) continue;
         const auto tag = domain_variant(tables.domain, space_tag); // BF-2: land reads its own multipliers
         NamedConstant constant{std::string(tag), std::nullopt, {}};
@@ -1105,7 +1106,7 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
         const bool optional_tag = tag == "MP_Default_Start_Tech_Level" || tag == "MP_Default_Max_Tech_Level"
             || tag == "Credit_Cap_Per_Planet" || tag == "Space_Station_Destruction_Forces_Retreat"
             || tag == "SpaceIdleMovementSpeed" || tag == "SpacePathfindFrameDelayDelta"
-            || tag == "SpaceStaticObstacleAvoidanceBonusDistance"; // WSQ-05: the debug build's initializer is 1
+            || tag == "SpaceStaticObstacleAvoidanceBonusDistance" || tag == "AI_SpaceThreatDecayStep"; // WSQ-05: the debug build's initializer is 1
         if (node == nullptr && placeholder_only) {
             // AU-80/81: an empty or TBD constant changes nothing, so the built-in default stays (a note, no refusal row).
             report.note("GameConstants", constant.tag, {}, "AU-80: empty or TBD constant; the built-in default stays");

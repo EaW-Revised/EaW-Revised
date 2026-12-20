@@ -265,7 +265,7 @@ public:
     // #9910: a reinforcement unit is held out of the pool (the GUI drag keeps the mouse focus until the left release).
     [[nodiscard]] bool pool_drag_held() const noexcept;
     void focus(bool focused);
-    void pointer_left();
+    [[nodiscard]] bool pointer_left();
     [[nodiscard]] bool pointer_confine_allowed(bool allow_movie = false) const;
     [[nodiscard]] bool test_battle_input_live() const;
     void set_pointer_blocked(bool blocked);

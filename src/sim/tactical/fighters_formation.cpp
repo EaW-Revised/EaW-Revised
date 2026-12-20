@@ -9,6 +9,7 @@
 #include "tactical_internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <optional>
 #include <string>
@@ -18,10 +19,23 @@
 namespace eawr::sim::tactical {
 using namespace fighters_detail;
 
+core::Result<Vec3> step_toward(const Vec3& from, const Vec3& to, const Fixed distance) {
+    if (within_range(from, to, distance, RangeMetric::planar)) return core::Result<Vec3>::success(to);
+    Calc calc;
+    const auto direction = math::normalize(math::Vec2{calc.sub(to.x, from.x), calc.sub(to.y, from.y)});
+    if (!direction) return core::Result<Vec3>::failure(direction.error());
+    const Vec3 next{calc.add(from.x, calc.mul(direction.value().x, distance)),
+        calc.add(from.y, calc.mul(direction.value().y, distance)), from.z};
+    if (!calc.ok()) return core::Result<Vec3>::failure(calc.error("diverted attack-move route point"));
+    return core::Result<Vec3>::success(next);
+}
+
 bool refresh_squadron_attack_path(SquadronAttackPath& path, const std::uint64_t frame,
     const SquadronAttackRefresh& observation) {
     if (frame < path.next_refresh_frame) return false;
     path.next_refresh_frame = frame + logical_frames_per_second;
+    if (observation.diverted && (!observation.may_plan_on || observation.engaged_by_target
+        || (observation.arrived && observation.counts_in_reach))) return false;
     if (observation.shared_cell || !observation.visible || !observation.repath_permitted
         || observation.protected_destination || !observation.attack_positioning
         || (observation.in_attack_reach && !observation.pursuing)) return false;
@@ -29,6 +43,99 @@ bool refresh_squadron_attack_path(SquadronAttackPath& path, const std::uint64_t 
     const auto half_reach = Fixed::from_raw(std::max<std::int64_t>(0, observation.effective_reach.raw()) / 2);
     return observation.completed_or_stopping || !within_range(path.cached_position,
         observation.target_position, half_reach, RangeMetric::planar);
+}
+
+bool squadron_diversion_ends(const SquadronAttackPath& path, const std::uint64_t frame,
+    const SquadronAttackRefresh& observation) noexcept {
+    if (!observation.diverted || frame < path.next_refresh_frame) return false;
+    if (!observation.visible) return true;
+    if (observation.may_plan_on) return false;
+    if (observation.holds_unit) return true;
+    const bool in_reach = observation.in_attack_reach || observation.counts_in_reach;
+    if (observation.arrived) return !in_reach;
+    if (path.stack.empty() || observation.shared_cell || observation.engaged_by_target) return false;
+    const auto half_reach = Fixed::from_raw(std::max<std::int64_t>(0, observation.effective_reach.raw()) / 2);
+    return !within_range(path.cached_position, observation.target_position, half_reach, RangeMetric::planar)
+        || (!in_reach && observation.completed_or_stopping);
+}
+
+namespace {
+
+void end_diversion(SquadronFormationState& held) {
+    held.attack_target = invalid_entity_id;
+    held.attack_hardpoint = attack_hull;
+    held.attack_override = false;
+    held.complete = false;
+    held.route_point.reset();
+    held.wait.reset();
+}
+
+} // namespace
+
+void wait_to_return(SquadronState& state, const SquadronReturnWait& wait) {
+    end_diversion(*state.formation);
+    state.formation->wait = wait;
+    state.approach = state.attack_path && !state.attack_path->stack.empty();
+}
+
+void stop_waiting(SquadronState& state) {
+    if (!state.formation || !state.formation->wait) return;
+    state.formation->wait.reset();
+    state.idle_cell.reset();
+    if (state.attack_path) state.attack_path->stack.clear();
+}
+
+bool flight_boxes_meet(const FlightBox& left, const FlightBox& right) noexcept {
+    const auto meets = [](const Fixed low, const Fixed high, const Fixed other_low, const Fixed other_high) {
+        const auto twice_apart = (low.raw() + high.raw()) - (other_low.raw() + other_high.raw());
+        const auto sizes = (high.raw() - low.raw()) + (other_high.raw() - other_low.raw());
+        return (twice_apart < 0 ? -twice_apart : twice_apart) <= 2 * sizes;
+    };
+    return meets(left.low.x, left.high.x, right.low.x, right.high.x)
+        && meets(left.low.y, left.high.y, right.low.y, right.high.y)
+        && meets(left.low.z, left.high.z, right.low.z, right.high.z);
+}
+
+core::Result<FlightBox> craft_world_box(const std::optional<CollisionBox>& box, const math::Mat3x4& placed) {
+    Calc calc;
+    const CollisionBox own = box.value_or(CollisionBox{});
+    const std::array<Fixed, 3> low{own.min.x, own.min.y, own.min.z};
+    const std::array<Fixed, 3> high{own.max.x, own.max.y, own.max.z};
+    std::array<Fixed, 3> from{}, to{};
+    for (std::size_t row = 0; row < 3; ++row) {
+        from[row] = to[row] = placed.rows[row][3];
+        for (std::size_t column = 0; column < 3; ++column) {
+            const auto one = calc.mul(placed.rows[row][column], low[column]);
+            const auto other = calc.mul(placed.rows[row][column], high[column]);
+            from[row] = calc.add(from[row], std::min(one, other));
+            to[row] = calc.add(to[row], std::max(one, other));
+        }
+    }
+    if (!calc.ok()) return core::Result<FlightBox>::failure(calc.error("craft world box"));
+    return core::Result<FlightBox>::success({{from[0], from[1], from[2]}, {to[0], to[1], to[2]}});
+}
+
+bool formation_speeds_suit(const Fixed min_speed, const Fixed max_speed, const Fixed other_min, const Fixed other_max) noexcept {
+    const auto suits = [](const Fixed low, const Fixed high) { return low.raw() * 10 <= high.raw() * 9; };
+    return max_speed.raw() > 0 && other_max.raw() > 0 && suits(other_min, max_speed) && suits(min_speed, other_max);
+}
+
+void start_own_formation(SquadronState& state) noexcept {
+    if (state.formation) state.formation->flight.reset();
+    if (state.attack_path && state.diversion != SquadronDiversion::attack_move) state.attack_path->next_refresh_frame = 0;
+}
+
+void return_from_diversion(SquadronState& state, const Vec3& from, const Fixed layer_z) {
+    auto& held = *state.formation;
+    end_diversion(held);
+    held.flight.reset();
+    state.idle_cell.reset();
+    if (state.mode != SquadronMode::idle || held.base_target != invalid_entity_id) return;
+    state.mode = SquadronMode::move;
+    state.move_origin = from;
+    state.anchor = {held.base_position.x, held.base_position.y, layer_z};
+    state.escorted = invalid_entity_id;
+    held.returning = true;
 }
 
 bool squadron_attack_initialization_due(const SquadronAttackPath& path, const std::uint64_t frame) noexcept {

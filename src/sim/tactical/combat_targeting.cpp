@@ -389,9 +389,25 @@ bool target_type_admissible(const CombatWorld& world, const CombatUnit& target) 
     return target.profile->living_projectile_collision && target.profile->valid_target;
 }
 
+std::optional<math::Fixed> diversion_range(const FormationAttackContext& formation,
+    const EntityId target, const math::Fixed divert) noexcept {
+    const auto extended = math::Fixed::from_raw(divert.raw() + formation.attacker_extension.raw());
+    if (formation.escort != nullptr) {
+        if (damaged_by(*formation.escort, target)) return extended;
+        if (formation.escort_moving) return std::nullopt;
+    }
+    for (const auto* member : formation.members)
+        if (member != nullptr && damaged_by(*member, target)) return extended;
+    return divert;
+}
+
 core::Result<bool> formation_can_attack(const CombatWorld& world, const CombatUnit& target,
-    const math::Fixed divert, const math::Vec3 anchor, const FormationAttackContext& formation) {
+    const math::Fixed base_divert, const math::Vec3 anchor, const FormationAttackContext& formation) {
     if (!formation.present || !formation.allows_divert) return core::Result<bool>::success(false);
+    const auto parent = world.container_of(target.id);
+    const auto range = diversion_range(formation, parent != invalid_entity_id ? parent : target.id, base_divert);
+    if (!formation.unbounded && !range) return core::Result<bool>::success(false);
+    const auto divert = range.value_or(base_divert);
     if (formation.unbounded || within_range(anchor, target.position, divert, RangeMetric::planar))
         return core::Result<bool>::success(true);
     const auto* leader = formation.leader;

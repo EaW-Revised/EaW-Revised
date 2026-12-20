@@ -50,7 +50,10 @@ struct Seat {
 inline constexpr std::uint16_t child_log_section_version = 1;
 // Child state version 9: an order's last-seen record also keeps the unit's own place from its target (WMV-13).
 // Child state version 10: script fog reveals (V-25, FogOfWar.Reveal) follow the fog archive's full-reveal players.
-inline constexpr std::uint16_t child_state_section_version = 11; // Combined campaign and Skirmish continuation with retained squadron hardpoints and the station ship ledger (#3956), section 11
+// Child state version 11: the campaign squadron a further battle team belongs to (FL-23).
+// Child state version 12: damage per remembered attacker (WTA-30), a diverted attack-move's route point, a squadron's way back
+// and the wait before it (WMV-17, FT-08) and the formation it diverts in (FT-09).
+inline constexpr std::uint16_t child_state_section_version = 12; // Combined campaign and Skirmish continuation with retained squadron hardpoints and the station ship ledger (#3956), section 11
 // Version 9: a formation squad is one collision body (container class, jiggle, own terrain refusal, contact speeds); soldier detours removed.
 // Version 10 (Q2 PR2): corner speed and start gate retain the squad's first-corner heading,
 // the splice-anchor flag and the profile's move-start angle and minimum turn speed fraction.
@@ -78,7 +81,8 @@ inline constexpr std::uint16_t child_state_section_version = 11; // Combined cam
 // Version 23 (LP-14): each pending path search stores its pass's starting work count after its statistics.
 // Version 24 (LR5-11, coordinator-reserved): each counted unload group takes its size from its first authored entry.
 // Version 25 (LC-71, coordinator-reserved): optional Domination recipient and remaining services after clear_bit.
-inline constexpr std::uint16_t land_state_section_version = 25;
+// Version 26 (WLPA-102): hover hull heading and independent turning coefficients.
+inline constexpr std::uint16_t land_state_section_version = 26;
 // Section 22 (DC-4 #8372): u32 tag 1, u64 command count, u64 first tick, u64 last tick, u32 last inner opcode. Written only by a
 // battle that used debug commands, so a clean save has no such section; a load checks it against the battle's own log.
 inline constexpr std::uint16_t battle_debug_section_version = 1;
