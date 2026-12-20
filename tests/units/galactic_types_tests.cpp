@@ -510,6 +510,21 @@ void synthetic() {
         && eawr::units::resolve_initial_galactic_type(table, "OverflowTech")
         && table.find("OverflowTech")->build_advances_tech_level == 2147483647,
         "LSA-P1 overflow saturates before unsigned interpretation");
+    {
+        // A type's bad values refuse it whether its rows were there when the name index was built or were added later.
+        eawr::units::GalacticTypeTable manual;
+        for (const auto* name : {"Early", "Late", "Clean"}) manual.types.emplace_back().name = name;
+        const auto bad = [&](const char* owner) {
+            manual.issues.push_back({eawr::data::galactic::IssueKind::bad_value, "x.xml", 1, owner, "Build_Cost_Credits", {}, "bad"});
+        };
+        bad("EARLY");
+        manual.rebuild_name_index();
+        bad("Late");
+        expect(!eawr::units::resolve_initial_galactic_type(manual, "Early")
+            && !eawr::units::resolve_initial_galactic_type(manual, "late")
+            && eawr::units::resolve_initial_galactic_type(manual, "Clean"),
+            "a bad value refuses its owner only, before and after the index was built");
+    }
     const auto* carrier = table.find("carrier");
     const auto* variant = table.find("Variant");
     expect(carrier && variant && carrier->control_abilities.size() == 2 && variant->control_abilities.size() == 2

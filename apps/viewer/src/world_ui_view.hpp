@@ -195,6 +195,8 @@ private:
         std::vector<HardpointUi> hardpoints;
         std::array<std::uint32_t, 2> abilities{};
         std::array<std::optional<godot::Rect2>, 2> ability_regions{};
+        std::array<godot::RID, 2> ability_textures{}; // the atlas, or a mod's loose icon
+        std::array<std::string, 2> ability_icons{};
     };
     struct GroupText final {
         godot::Ref<godot::Font> font;
@@ -210,6 +212,7 @@ private:
         std::uint32_t ability{};
         bool squadron{};
         float x{}, y{}, width{}, height{};
+        std::string icon{};
     };
     struct GroupRow final {
         sim::EntityId entity{};

@@ -16,18 +16,17 @@ Godot `EawrMinimap` control (drawing, pointer) and the viewer's live battle glue
 only: it reads the newest snapshot, the selection and the camera; a left press or drag moves the
 camera, a right click becomes the same move order as a right click on empty space.
 
-## Live land radar (project presentation policy)
+## Live land radar
 
 Land uses the same shell radar rectangle, world-to-radar transform, owner and
-capture colours, and clipped white guide as space. The square encloses the
-camera's sample rectangle, from zero to (sample count minus one) times spacing
-on each axis. Source +Y points up. The static relief uses the map's heights and
-water plane with a project palette. It is rebuilt at the new radar pixel size
-on resize. The guide follows the current viewport rays against the same terrain
-as picking, with the pivot-height plane for corners beyond the map.
+capture colours, and clipped white guide as space. The frame and the terrain
+layer follow MM-20, MM-22 and MM-23, map objects under fog MM-21. Source +Y
+points up. The terrain layer is rebuilt at the new radar pixel size on resize.
+The guide follows the current viewport rays against the same terrain as
+picking, with the pivot-height plane for corners beyond the map.
 
 The land backdrop, fog colour and guide shape read `Land_Backdrop_Texture_Name`,
-`Land_FOW_Color` and `Land_Is_Guide_Rectangle`. Missing settings leave the relief
+`Land_FOW_Color` and `Land_Is_Guide_Rectangle`. Missing settings leave the terrain
 without a grid, with half-dark shading and a four-corner guide. Scaled icons
 use `Radar_Icon_Scale_Land` when available, retaining the authored fixed size
 when land dimensions or scale are unavailable.
@@ -36,7 +35,7 @@ The [land visibility grid](walks/land-combat.md) (LC-85/87) has its own origin
 and cell spacing. Its extent includes one more spacing than the camera.
 Each changed local grid is shown together, with the published visibility bytes
 modulating the fog colour. The reveal bypass clears this layer. Ordinary contacts
-still read the snapshot's visibility and the observer's radar permission.
+read the snapshot's visibility, independent of the space radar grant (MM-24).
 A missing or mismatched normal grid clears the contacts.
 
 Each unteamed vehicle keeps its physical ID and type. Formed teams use one
@@ -45,8 +44,45 @@ sight, and the mean of visible members only. This conservative land policy
 keeps hidden motion out of the marker. Live structures, capture points and
 retained models use [WNO-41/43/44](walks/neutral-objects.md). A retained
 marker reads the stored identity, position and owner until its model retires.
-The palette, team policy and terrain guide are project choices. The space
-evidence below does not establish exact land behaviour.
+The team policy and terrain guide are project choices. MM-20 to MM-23 were read
+in the FoC debug build for land; the space evidence below does not establish
+other land behaviour.
+
+- MM-20 (debug build; `RadarMap.xml`). Each `Passability_Color_Settings` entry
+  under `RadarMapSettings` names an environment (Temperate, Arctic, Desert,
+  Forest, Swamp, Volcanic, Urban, or Default) and colours per cell class
+  (`passability_clear`, `_steep`, `_water`, `_obstacle`, `_wall`,
+  `_impassable`, `_infantryonly`). The map header's mini chunk 6 selects the
+  environment. The Default fallback for an unnamed environment or colour
+  follows the authored comment in the file.
+- MM-21 (debug build; object XML). A map object without the
+  `HIDE_WHEN_FOGGED` behaviour counts as never fogged: it stays on the radar
+  under fog, and its capture colour is its owner's, not the fogged grey (stock
+  `Reinforcement_Point`). A capture point with the behaviour and
+  `Initial_State_Visible_Under_FOW` (stock mineral, outpost and shield pads)
+  shows from the start as a grey memory. An initially known non-capturable
+  reinforcement point keeps its owner colour in memory (Naboo start capture).
+- MM-24 (Naboo start capture, debug build, object XML). The enemy landing
+  point and the two shields show through fog. Land uses local sight or reveal
+  for ordinary enemies, with the type, stealth and jamming exclusions retained
+  (project policy for standalone battles). A raised base shield or highlighted
+  reinforcement point submits its range icon in the marker colour at alpha
+  100, with world half-size equal to the shield or enabling radius. The viewer
+  uses the deployment preview for highlight and a live shield without
+  `Base_Shield_Always_Off` as a proxy for raised status. Dynamic base shield
+  power state is unavailable in the land snapshot.
+- MM-22 (debug build; map data). The radar frames the map's playable box (map
+  mini chunk 0x103, fields 5 and 6), widened to a square (MM-02). A map without
+  a non-zero pair frames its height samples (project fallback).
+- MM-23 (debug build). One sample per radar pixel, taken at its top-left
+  corner. Outside the playable box the pixel is black. A cell is water if its
+  passability has the water bit, or the map's water render mode is not 0 and
+  the ground is at or below the water elevation. Otherwise the first of steep,
+  obstacle, infantry only, impassable, wall (either faction) and clear decides.
+  Primary occupation classes combine with the map by name (WLPA-03/63). The original builds the layer
+  at load, not during the battle. The radar fog colour (`Land_FOW_Color`) and
+  grid lie over it. Not modelled: river tracks raising the water elevation,
+  and a secondary occupant's own class.
 
 ## Interface
 

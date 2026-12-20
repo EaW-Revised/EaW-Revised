@@ -61,6 +61,22 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
     std::vector<sim::RenderInstance>& instances, sim::AssetId& next_asset, sim::EntityId& next_entity,
     const EnqueueLoadStep* enqueue) {
     if (!ready_land_session(host, map)) return false;
+    // MM-22: map mini chunks 5 and 6 are the playable box; the original ignores a zero vector.
+    minimap_land_playable.reset();
+    for (const auto& volume : map.volumes) {
+        const auto zero = [](const assets::SourceVec3& value) { return value.x == 0 && value.y == 0 && value.z == 0; };
+        if (volume.min_field_id == 5 && !zero(volume.minimum) && !zero(volume.maximum))
+            minimap_land_playable = {volume.minimum.x, volume.minimum.y, volume.maximum.x, volume.maximum.y};
+    }
+    // MM-23: map header mini chunk 6 is the environment number.
+    minimap_land_environment = -1;
+    for (const auto& field : map.root_fields) {
+        if (field.id != 6 || field.bytes.size() != 4) continue;
+        std::uint32_t value = 0;
+        for (unsigned byte = 0; byte < 4; ++byte)
+            value |= std::to_integer<std::uint32_t>(field.bytes[byte]) << (8U * byte);
+        minimap_land_environment = static_cast<std::int32_t>(value);
+    }
     std::string error;
     if (options.interactive && !map_camera) {
         if (!map.terrain || !tactical || !live_session->start_data())

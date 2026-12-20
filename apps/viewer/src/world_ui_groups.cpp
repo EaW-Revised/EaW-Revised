@@ -127,9 +127,9 @@ void WorldUiView::draw_abilities(const Frame& frame, const RID canvas_item, cons
         const auto rect = ui::world_ability_rect(centre, {region.size.x, region.size.y}, offset,
                                                 squadron ? 1.0F : bracket_icon_scale_, ui_scale);
         RenderingServer::get_singleton()->canvas_item_add_texture_rect_region(canvas_item,
-            Rect2(rect.x, rect.y, rect.width, rect.height), atlas_->get_rid(), region);
+            Rect2(rect.x, rect.y, rect.width, rect.height), type.ability_textures[slot], region);
         ability_rows_.push_back({entity, shown[slot], squadron, rect.x + rect.width * 0.5F,
-                                rect.y + rect.height * 0.5F, rect.width, rect.height});
+                                rect.y + rect.height * 0.5F, rect.width, rect.height, type.ability_icons[slot]});
     }
 }
 

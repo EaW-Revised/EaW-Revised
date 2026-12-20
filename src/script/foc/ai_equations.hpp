@@ -57,6 +57,12 @@ private:
     std::uint32_t seed_{};
 };
 
+// PL-01: the order in which a goal's plan draw walks the plan definitions, given their upper-case names in load order
+// (indices into that list).
+[[nodiscard]] std::vector<std::size_t> plan_walk_order(const std::vector<std::string>& names);
+// PL-01: the entry a draw in [0, total] picks from cumulative weights (each the running total so far).
+[[nodiscard]] std::size_t weighted_choice(const std::vector<Real>& cumulative, Real draw) noexcept;
+
 // A parameter value of a token lookup: a number (numbers, converter constants) or an
 // upper-case string (quoted names).
 using ParameterValue = std::variant<Real, std::string>;

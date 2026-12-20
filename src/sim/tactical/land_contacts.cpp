@@ -869,7 +869,15 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
             c.first_stopped = false; c.second_stopped = false;
             return;
         }
-        if (c.kind == LandContactKind::moving_moving && observation.same_direction) {
+        // WLPA-97 / LR3-11: the deadlock check belongs to the whole moving/moving dispatch, the speed roles included. A
+        // same-direction pair the swept guard holds still (both speeds below their acceleration thresholds, no progress)
+        // counts down like any other moving pair and then escapes; before, two hard bodies holding each other in this
+        // role waited for ever (stock Naboo/Endor mixed group orders froze M1s, AT-STs and squads at the start).
+        const bool held_same_direction = c.kind == LandContactKind::moving_moving && observation.same_direction
+            && (c.state == LandContactState::deadlocked || c.state == LandContactState::recovery
+                || land_deadlock_visit(c, a.assigned_speed, b.assigned_speed, a.collision_speed, b.collision_speed,
+                    a.acceleration, b.acceleration, true, first_progressed || second_progressed));
+        if (c.kind == LandContactKind::moving_moving && observation.same_direction && !held_same_direction) {
             c.state = LandContactState::same_direction_speed;
             // WLPA-98: a generic member can have an individual bonus. Preserve the existing squad fallback otherwise.
             const auto leader_limit = [&](const Body& body, const LandMovingSquad& squad) {

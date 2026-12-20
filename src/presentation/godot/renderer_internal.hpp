@@ -31,6 +31,7 @@
 
 namespace eawr::presentation::shader_material::routing { struct Surface; }
 
+#include <unordered_set>
 #include <godot_cpp/classes/global_constants.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/image.hpp>
@@ -720,6 +721,10 @@ private:
         std::span<const std::uint8_t> changes = {}, SkinPoseWork* work = nullptr,
         SkinWriteCensus* census = nullptr, std::size_t path = 1);
 
+    // Billboard instances set_camera re-aims: walking every instance each frame cost ~1.5 ms in an 8-player
+    // battle. Candidates are noted when an instance gets its asset and dropped lazily once gone or not billboarded;
+    // an upload that gives a resource billboard bones makes the next set_camera rebuild the set from all instances.
+    void note_billboard_candidate(sim::EntityId entity, sim::AssetId asset);
     void refresh_billboards(RenderingServer& rendering, const sim::EntityId entity,
                             const Instance& instance, const Resource& resource);
 
@@ -805,6 +810,8 @@ private:
     RID viewport_;
     RID camera_;
     Transform3D view_transform_;
+    std::unordered_set<sim::EntityId> billboard_candidates_;
+    bool billboard_candidates_stale_ = true;
     RID environment_;
     stored_output::Compositor stored_compositor_;
     // Declared before resources so it also outlives their digest futures.

@@ -66,6 +66,7 @@ bool object_turn_supports(const AbilityKind kind) noexcept {
     case AbilityKind::super_laser:
     case AbilityKind::deploy_squad:
     case AbilityKind::lucky_shot:
+    case AbilityKind::spread_out:
         return true;
     default:
         return false;
@@ -287,6 +288,9 @@ core::Result<RejectReason> session_detail::Tick::apply_object_turn_use(const Obj
             if (slot.ready_tick > tick) slot.ready_tick = tick + 1;
         return Result::success(RejectReason::none);
     }
+    // AB-72: only the space path is bound here; a land squad's SPREAD_OUT needs its team formation (WLAB-12).
+    if (use.ability == AbilityKind::spread_out && impl_->setup.domain == BattleDomain::land)
+        return Result::success(RejectReason::ability_unavailable);
     const auto original_order = unit->state.order;
     const auto release_cloak_team = [&](LiveUnit& container) {
         auto& team_minds = *craft_prep_->minds;

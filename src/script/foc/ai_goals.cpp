@@ -410,7 +410,7 @@ bool Engine::plan_goal(PlayerAi& player, Goal& goal) {
     const GoalFunctionEntry& function = player.functions[goal.function];
     std::vector<std::pair<std::size_t, Real>> usable;
     Real total{};
-    for (std::size_t index = 0; index < plans_.size(); ++index) {
+    for (const std::size_t index : plan_walk_) {
         const PlanDef& plan = plans_[index];
         if (std::find(plan.goals.begin(), plan.goals.end(), function.goal_name) == plan.goals.end()) continue;
         if (player.mode_template != nullptr) {
@@ -424,23 +424,17 @@ bool Engine::plan_goal(PlayerAi& player, Goal& goal) {
             rate = to_single(real(found->second.first) / real(found->second.second));
         }
         const Real weight = to_single(rate + real(1));
-        usable.emplace_back(index, weight);
         total = to_single(total + weight);
+        usable.emplace_back(index, total);
     }
     if (usable.empty()) return false;
     const Real draw = [&] {
         core::tick_profile::Scope scope("serial.goal.ordered-rng");
         return stream(player).uniform(Real{}, total);
     }();
-    std::size_t chosen = usable.back().first;
-    Real sum{};
-    for (const auto& [index, weight] : usable) {
-        sum = to_single(sum + weight);
-        if (draw < sum) {
-            chosen = index;
-            break;
-        }
-    }
+    std::vector<Real> totals;
+    for (const auto& entry : usable) totals.push_back(entry.second);
+    const std::size_t chosen = usable[weighted_choice(totals, draw)].first;
     PotentialPlan potential;
     potential.plan = chosen;
     const bool valid = select_units(player, goal, potential, true);

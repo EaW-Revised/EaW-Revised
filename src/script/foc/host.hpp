@@ -559,6 +559,14 @@ inline LuaNumber average_contrast(const Host& host, const AiType& self, std::uin
 
 // ---- Unit abilities (#76, docs/behaviour/space-abilities.md AB-44) ------------------------
 
+// The kind a script's ability name reaches. AB-72: SPREAD_OUT is modelled for scripts in space only; in a land battle
+// the calls answer as for any unmodelled ability.
+inline tactical::AbilityKind script_ability_kind(const Host& host, std::string_view name) {
+    const auto kind = tactical::ability_kind(name);
+    return kind == tactical::AbilityKind::spread_out && host.setup.domain == tactical::BattleDomain::land
+        ? tactical::AbilityKind::none : kind;
+}
+
 // One modelled ability of a unit as the Lua ability calls read it. A squadron container stands
 // for its live craft that have it (AB-15): it has the ability when one does, is ready when all
 // are, and is on or on autofire when all are.
@@ -643,7 +651,7 @@ inline bool authored_ability(const Host& host, const ViewUnit& unit, const std::
 // Answers whether a BUZZ_DROIDS activation was issued (WAB-76: the unit call reports it to its script).
 inline bool request_ability(BindingContext& context, const Host& host, const ViewUnit& unit, const std::string& ability,
     const Value* on) {
-    const auto kind = tactical::ability_kind(ability);
+    const auto kind = script_ability_kind(host, ability);
     if (kind == tactical::AbilityKind::none) {
         if (authored_ability(host, unit, ability)) {
             context.report(authoritative::codes::unsupported_api, "Activate_Ability(" + ability + ") ignored: the ability is cut (#76)");

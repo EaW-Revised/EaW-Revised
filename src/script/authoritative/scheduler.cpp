@@ -650,6 +650,8 @@ void Instance::rollback(const Mark& mark) {
         const ::std::size_t end = ::std::min(flat.find('/', start), flat.size());
         ::std::string part = flat.substr(start, end - start);
         start = end + 1;
+        // "." and a repeated separator name no folder: "./../X" climbs above the first segment, as "../X" does.
+        if (part == "." || (part.empty() && !parts.empty())) continue;
         if (part == "..") {
             if (parts.empty()) return ::std::nullopt;
             parts.pop_back();

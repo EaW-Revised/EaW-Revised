@@ -125,6 +125,7 @@ GodotRenderer::ProxyResult GodotRenderer::reserve_proxy_instances(
                 return {ProxyOutcome::allocation_failed, bytes, "proxy_instance_allocation"};
             }
             const auto& resource = impl_->resources_.at(proxy.asset);
+            impl_->note_billboard_candidate(proxy.entity, proxy.asset);
             rendering->instance_set_base(instance.rid, resource.mesh);
             rendering->instance_set_scenario(instance.rid, impl_->scenario_);
             rendering->instance_set_visible(instance.rid, false);
@@ -1642,6 +1643,7 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
                     .skeleton = {}, .shared_idle_skeleton = {}, .object_transform = {}, .placement = {}, .diagnostic_cast_rid = {}}).first;
             presence_.inserted(instances_, created, buckets);
             instance = instance_lookup_.remember(created);
+            note_billboard_candidate(source.entity_id, source.asset_id);
             instance->second.created_casts = !non_casting_.contains(source.asset_id);
             if (render_categories::enabled) {
                 const auto role = category_roles_.find(source.entity_id);
@@ -1675,6 +1677,7 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
             rendering->instance_set_base(instance->second.rid, resource->mesh);
             instance->second.asset_id = source.asset_id;
             instance->second.rigid_bone = -1;
+            note_billboard_candidate(source.entity_id, source.asset_id);
             instance->second.bone_transform = Transform3D();
             const auto pending = skin_poses_.find(source.entity_id);
             // A replacement no longer has the reservation's projectile recipe.

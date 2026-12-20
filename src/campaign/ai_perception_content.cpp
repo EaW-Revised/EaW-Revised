@@ -101,16 +101,21 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticPerceptionSetup>> pr
                 : script::numeric::from_fixed(*faction->maintenance_cost));
             out->players.push_back(std::move(row));
         }
+        // Type rows by upper-case name and by id, built once: a big mod has thousands of types and asks once per planet and per
+        // authored spawn entry. The first row in map order keeps a name, as a scan from the front found it.
+        std::map<std::string_view, sim::galactic::TypeId, std::less<>> ids_by_name;
+        for (const auto& [id, row] : content.types) ids_by_name.try_emplace(row.name, id);
+        std::map<sim::galactic::TypeId, const script::foc::AiType*> metrics_by_id;
+        for (const auto& row : content.ai.types) metrics_by_id.try_emplace(row.type_id, &row);
         for (const auto& location : plan.locations()) if (location.planet) {
             const auto authored = content.planets.find(location.planet->id);
             // CGS-22: selection content leaves out a planet whose type could not be loaded (noted by space-entry preparation).
             if (authored == content.planets.end()) continue;
             const auto* planet = data.planet(location.original_type);
-            const auto original = std::find_if(content.types.begin(), content.types.end(), [&](const auto& row) {
-                return row.second.name == ai::upper_case(location.original_type);
-            });
-            if (original == content.types.end()) throw std::runtime_error("stock planet constructor identity unavailable");
-            out->planets.push_back({location.planet->id, location.original_type, original->first,
+            const auto name = ai::upper_case(location.original_type);
+            const auto original = ids_by_name.find(name);
+            if (original == ids_by_name.end()) throw std::runtime_error("stock planet constructor identity unavailable");
+            out->planets.push_back({location.planet->id, location.original_type, original->second,
                 normalized_income(planet->planet_credit_value.value_or(sim::math::Fixed{})),
                 planet->special_structures_land ? std::optional{ai::to_single(ai::real(*planet->special_structures_land) / maximum_slots)} : std::nullopt,
                 planet->special_structures_land ? std::optional{ai::real(std::min<std::int64_t>(*planet->special_structures_land, 5)) / *out->maximum_ground_level} : std::nullopt,
@@ -119,9 +124,9 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticPerceptionSetup>> pr
         // RGC-22: a name that resolves to no type stays a null reference (0); an explicit None is null without a report.
         using TypeKey = std::remove_cv_t<std::remove_reference_t<decltype(content.types.begin()->first)>>;
         const auto identity = [&](std::string_view name) -> TypeKey {
-            for (const auto& [id, original] : content.types)
-                if (original.name == ai::upper_case(name)) return id;
-            return 0;
+            const auto upper = ai::upper_case(name);
+            const auto found = ids_by_name.find(upper);
+            return found == ids_by_name.end() ? TypeKey{} : found->second;
         };
         if (content.registered_types.size() != content.types.size())
             throw std::runtime_error("registered economy type order is incomplete");
@@ -129,10 +134,10 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticPerceptionSetup>> pr
             const auto& original_value = content.types.at(id);
             const auto* type = original_value.original.get();
             const auto original = content.types.find(id);
-            const auto metrics = std::find_if(content.ai.types.begin(), content.ai.types.end(),
-                [&](const auto& row) { return row.type_id == id; });
-            if (!type || original == content.types.end() || metrics == content.ai.types.end())
+            const auto found_metrics = metrics_by_id.find(id);
+            if (!type || original == content.types.end() || found_metrics == metrics_by_id.end())
                 throw std::runtime_error("stock force original metrics unavailable");
+            const auto* metrics = found_metrics->second;
             ai::GalacticForceType force; force.type = id; force.categories = metrics->category_bits;
             force.power = metrics->combat_power; force.transport = original->second.transport;
             force.max_attack_distance = metrics->max_attack_distance; force.min_attack_distance = metrics->min_attack_distance;

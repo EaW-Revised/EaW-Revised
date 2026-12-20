@@ -1204,6 +1204,55 @@ void test_projectile_defence_transaction() {
 }
 
 
+// #10844: SPREAD_OUT on a space unit. The original's handler acts only on a team container; any other unit takes the modal
+// tail (the slot goes active) and its authored multipliers apply through the ordinary slot path. No formation effect.
+void test_spread_out_space() {
+    using Kind = tactical::AbilityKind;
+    expect(tactical::ability_kind("spread_out") == Kind::spread_out && tactical::to_string(Kind::spread_out) == "SPREAD_OUT",
+        "#10844: a space table binds SPREAD_OUT");
+    tactical::AbilityProfile row;
+    row.kind = Kind::spread_out;
+    row.list_entry = 0;
+    row.modifiers.speed = decimal("0.5");
+    row.modifiers.take_damage = decimal("0.5");
+    const tactical::UnitAbilityProfile profile{corvette_type, {row}, false};
+    auto state = tactical::initial_abilities(profile);
+    expect(tactical::ability_multiplier(profile, state, tactical::AbilityModifier::speed) == units(1),
+        "#10844: an inactive SPREAD_OUT changes nothing");
+    const tactical::AbilityGate gate;
+    const auto change = tactical::activate_ability(profile.abilities[0], state.slots[0], gate, 0);
+    expect(state.slots[0].active && change.speed, "#10844: SPREAD_OUT switches on without a formation and asks for a re-plan");
+    expect(tactical::ability_multiplier(profile, state, tactical::AbilityModifier::speed) == decimal("0.5")
+            && tactical::ability_multiplier(profile, state, tactical::AbilityModifier::take_damage) == decimal("0.5"),
+        "#10844: SPEED_MULTIPLIER and TAKE_DAMAGE_MULTIPLIER apply while SPREAD_OUT is on");
+
+    // The player's command and an object script's Activate_Ability both reach the slot.
+    for (const bool object_turn : {false, true}) {
+        auto table = laser_defence_abilities();
+        table.profiles[0].abilities = {row};
+        table.profiles[0].special.clear();
+        auto created = tactical::TacticalSession::create(laser_defence_setup(800), laser_defence_sensors(),
+            laser_defence_durability(), motion(), std::nullopt, laser_defence_combat(true), {}, table);
+        expect(static_cast<bool>(created), "#10844: the SPREAD_OUT session is created");
+        if (!created) continue;
+        auto session = std::move(created).value();
+        if (object_turn) {
+            expect(static_cast<bool>(session.submit_object_turn({2,
+                {2, 0, Kind::spread_out, tactical::AbilityAction::activate, 0, {}}})),
+                "#10844: the object-turn use is recorded");
+        } else {
+            expect(static_cast<bool>(session.submit(command(2, 2, 0, 2,
+                tactical::AbilityPayload{Kind::spread_out, tactical::AbilityAction::activate}))),
+                "#10844: the SPREAD_OUT command is recorded");
+        }
+        const eawr::platform::ThreadWorkerAdapter executor(1);
+        for (unsigned tick = 0; tick < 4; ++tick)
+            expect(static_cast<bool>(session.step(executor)), "#10844: the SPREAD_OUT step succeeds");
+        const auto state = session.ability_state(2);
+        expect(state && !state->slots.empty() && state->slots[0].active, "#10844: SPREAD_OUT is on");
+    }
+}
+
 // WLS-01..03: shield-only drain, the owner's damage bonus, admission and release.
 void test_leech_shields() {
     using K = tactical::AbilityKind;

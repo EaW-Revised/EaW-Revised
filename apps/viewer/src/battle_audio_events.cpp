@@ -2212,23 +2212,34 @@ void BattleAudio::present_land_sfx(const LiveSessionView& live, const std::vecto
     audio::LandTerminals created;
     for (const auto& terminal : terminals)
         created.emplace(battle::type_id(terminal.projectile), terminal.position);
-    for (const auto& record : frame.reached) {
-        if (record.tick <= delivered || record.tick > now) continue;
-        delivered = record.tick;
-        const auto after = snapshot(record.tick);
-        const auto before = snapshot(record.tick - 1);
-        if (!after || !before) continue; // Lost history cannot authorize a hidden source.
+    // BA-L-01: LiveEventLog omits ordinary shots and can omit the entire
+    // firing tick. Read combat once from each completed snapshot, including
+    // override shots that also appear in the sparse log.
+    if (now > delivered + 1 && !snapshot(delivered)) {
+        // A restored battle can start far into the match. Only a retained
+        // pair of snapshots can authorize a cue, so skip the missing prefix.
+        const auto history = live.history_copy();
+        if (!history.empty()) delivered = std::clamp(history.back()->completed_tick(), delivered, now - 1);
+    }
+    auto reached = frame.reached.begin();
+    while (delivered < now) {
+        const auto tick = ++delivered;
+        while (reached != frame.reached.end() && reached->tick < tick) ++reached;
+        const bool logged = reached != frame.reached.end() && reached->tick == tick;
+        const auto after = snapshot(tick);
+        if (!after || (!logged && after->combat_events().empty())) continue;
+        const auto before = snapshot(tick - 1);
+        if (!before) continue; // Lost history cannot authorize a hidden source.
         const auto body = [&](const sim::EntityId id) -> const tactical::TacticalInstance* {
             if (silent(id)) return nullptr;
             const auto* current = space::find_instance(*after, id);
-            const bool died = !current && std::any_of(record.events.begin(), record.events.end(), [id](const auto& event) {
-                return event.unit == id && event.kind == tactical::EventKind::unit_destroyed;
-            });
+            const bool died = !current && logged && std::any_of(reached->events.begin(), reached->events.end(),
+                [id](const auto& event) { return event.unit == id && event.kind == tactical::EventKind::unit_destroyed; });
             return audio::land_sound_body(died ? space::find_instance(*before, id) : nullptr, current, bit, died);
         };
         const auto flights = before->projectiles();
         const bool reflected = std::any_of(flights.begin(), flights.end(), [](const auto& shot) { return shot.reflected; });
-        for (const auto& event : record.combat_events) {
+        for (const auto& event : after->combat_events()) {
             const bool fire = event.kind == tactical::CombatEventKind::weapon_fired;
             if (!fire && event.kind != tactical::CombatEventKind::projectile_hit
                 && event.kind != tactical::CombatEventKind::projectile_expired) continue;
@@ -2264,7 +2275,8 @@ void BattleAudio::present_land_sfx(const LiveSessionView& live, const std::vecto
                 defender ? defender->redirect_block : nullptr);
             once(cue, vec(fire ? event.origin : event.aim), fire ? "land_fire" : redirected ? "land_block" : "land_hit");
         }
-        for (const auto& event : record.events) {
+        if (!logged) continue;
+        for (const auto& event : reached->events) {
             const bool died = event.kind == tactical::EventKind::unit_destroyed;
             if (!died && event.kind != tactical::EventKind::hardpoint_destroyed) continue;
             if (died) last_seen_.erase(event.unit);
@@ -2284,7 +2296,7 @@ void BattleAudio::present_land_sfx(const LiveSessionView& live, const std::vecto
                 once(sounds->hardpoint_deaths[event.hardpoint], point, "land_hardpoint");
             }
         }
-        audio::present_unit_losses(record.unit_losses, local, types_,
+        audio::present_unit_losses(reached->unit_losses, local, types_,
             [this](const audio::SfxEvent* cue, auto, bool, const char*) {
                 if (cue->play_count != -1) play(cue, std::nullopt, false, "land_unit_lost");
             });

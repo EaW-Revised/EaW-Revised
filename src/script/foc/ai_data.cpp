@@ -34,6 +34,43 @@ bool iequal(std::string_view a, std::string_view b) {
     return true;
 }
 
+// GS-02: the place of a goal function set's entry before the table mask: FNV-1a (64-bit) of its upper-case name, then
+// one Park-Miller step (multiplier 16807, in Schrage's form with 127773 and 2836) over the low 31 bits.
+std::uint64_t set_entry_hash(const std::string_view name) {
+    std::uint64_t hashed = 0xcbf29ce484222325ULL;
+    for (const char character : name) hashed = (hashed ^ static_cast<unsigned char>(character)) * 0x100000001b3ULL;
+    const auto value = static_cast<std::int64_t>(hashed & 0x7fffffffULL);
+    auto mixed = 16807 * (value % 127773) - 2836 * (value / 127773);
+    if (mixed < 0) mixed += 0x7fffffff;
+    return static_cast<std::uint64_t>(mixed);
+}
+
+// GS-02: a goal function set is walked in the order of the original's hash table of its entry names, not in file order:
+// 8 buckets, eight times as many (twice from 512) before the entries would outnumber them; an entry whose bucket is empty
+// goes to the end of the list, any other joins its bucket, which stays in ascending name order.
+using SetEntry = std::pair<std::string, GoalFunction>;
+std::vector<SetEntry> table_order(std::vector<SetEntry> entries) {
+    std::vector<SetEntry> walk;
+    std::uint64_t buckets = 8;
+    const auto place = [&](std::vector<SetEntry>& list, SetEntry entry) {
+        const auto bucket = set_entry_hash(entry.first) & (buckets - 1);
+        const auto in_bucket = [&](const SetEntry& other) { return (set_entry_hash(other.first) & (buckets - 1)) == bucket; };
+        auto at = std::find_if(list.begin(), list.end(), in_bucket);
+        while (at != list.end() && in_bucket(*at) && at->first < entry.first) ++at;
+        list.insert(at, std::move(entry));
+    };
+    for (SetEntry& entry : entries) {
+        if (walk.size() + 1 > buckets) {
+            buckets = buckets < 512 ? buckets * 8 : buckets * 2;
+            std::vector<SetEntry> regrouped;
+            for (SetEntry& kept : walk) place(regrouped, std::move(kept));
+            walk = std::move(regrouped);
+        }
+        place(walk, std::move(entry));
+    }
+    return walk;
+}
+
 class XmlReader {
 public:
     XmlReader(std::string_view path, std::string_view text) : path_(path), text_(text) {}
@@ -383,13 +420,18 @@ core::Result<AiData> load_ai_data_files(
             // The set is named by its file (basicoffensivespaceset.xml -> BASICOFFENSIVESPACESET).
             std::string name = path.substr(path.rfind('/') + 1);
             name = upper_case(name.substr(0, name.size() - 4));
-            std::vector<GoalFunction> functions;
+            std::vector<SetEntry> entries;
             for (const XmlElement& element : root.children) {
+                // GS-02: entries are keyed by element name; a repeated name keeps the first.
+                std::string key = upper_case(element.name);
+                if (std::any_of(entries.begin(), entries.end(), [&](const SetEntry& entry) { return entry.first == key; })) continue;
                 // WGA-93: a later Function within one entry replaces its earlier binding.
                 std::string function;
                 for (const auto& child : element.children) if (iequal(child.name, "Function")) function = trimmed(child.text);
-                functions.push_back(GoalFunction{upper_case(element.child_text("Goal")), std::move(function)});
+                entries.emplace_back(std::move(key), GoalFunction{upper_case(element.child_text("Goal")), std::move(function)});
             }
+            std::vector<GoalFunction> functions;
+            for (SetEntry& entry : table_order(std::move(entries))) functions.push_back(std::move(entry.second));
             data.function_sets.emplace(std::move(name), std::move(functions));
         } else if (path.find("/goals/") != std::string::npos) {
             for (const XmlElement& element : root.children) {

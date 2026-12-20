@@ -30,7 +30,7 @@ struct KindName {
     std::string_view name;
 };
 
-constexpr std::array<KindName, 34> kind_names{{
+constexpr std::array<KindName, 35> kind_names{{
     {AbilityKind::defend, "DEFEND"},
     {AbilityKind::turbo, "TURBO"},
     {AbilityKind::power_to_weapons, "POWER_TO_WEAPONS"},
@@ -65,6 +65,8 @@ constexpr std::array<KindName, 34> kind_names{{
     {AbilityKind::lucky_shot, "LUCKY_SHOT"},
     {AbilityKind::targeted_invulnerability, "TARGETED_INVULNERABILITY"}, // #10843: spawned-object kinds, space too
     {AbilityKind::area_effect_heal, "AREA_EFFECT_HEAL"},
+    // #10844: SPREAD_OUT on a space unit; the land session keeps its own vocabulary (land_ability_kind).
+    {AbilityKind::spread_out, "SPREAD_OUT"},
 }};
 
 [[nodiscard]] bool iequals(const std::string_view left, const std::string_view right) noexcept {

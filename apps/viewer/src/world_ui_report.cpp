@@ -266,7 +266,7 @@ void WorldUiView::write_report(std::ostream& output) const {
         const auto& row = ability_rows_[index];
         output << (index ? ", " : "") << "{\"entity\": " << row.entity << ", \"squadron\": "
                << (row.squadron ? "true" : "false") << ", \"ability\": \"" << ui::ability_name(row.ability)
-               << "\", \"icon\": \"" << ui::ability_icon(row.ability) << "\", \"centre\": [" << row.x << ", " << row.y
+               << "\", \"icon\": \"" << row.icon << "\", \"centre\": [" << row.x << ", " << row.y
                << "], \"size\": [" << row.width << ", " << row.height << "]}";
     }
     output << "], \"control_groups\": [";

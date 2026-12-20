@@ -79,6 +79,7 @@ int main(int argc, char* argv[]) {
     test_corrupt_systems();
     test_full_salvo();
     test_mode_entries();
+    test_spread_out_space();
     test_rocket_attack();
     test_stealth_session();
     test_stealth_duration_modifiers();

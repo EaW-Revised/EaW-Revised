@@ -1516,6 +1516,7 @@ private:
     std::map<sim::EntityId, PadReservation> pad_reservations_;
     AiData data_;
     std::vector<PlanDef> plans_;
+    std::vector<std::size_t> plan_walk_; // PL-01: the order the plan draw walks plans_
     mutable std::string native_configuration_; // immutable closure, computed once
     ThreatGrid grid_;
     std::vector<PlayerAi> players_;

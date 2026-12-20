@@ -1,9 +1,9 @@
 #pragma once
 
+#include "eawr/core/from_chars.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/presentation/audio/sfx.hpp"
 
-#include <charconv>
 #include <cmath>
 #include <numbers>
 
@@ -26,7 +26,7 @@ inline std::optional<double> weather_number(std::string_view text) {
     text = text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
     double value{};
     const auto end = text.data() + text.size();
-    const auto result = std::from_chars(text.data(), end, value);
+    const auto result = core::from_chars(text.data(), end, value);
     if (result.ec != std::errc{} || result.ptr != end || !std::isfinite(value) || value < 0) return {};
     return value;
 }

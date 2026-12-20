@@ -1719,10 +1719,12 @@ void MapMode::State::sync_minimap() {
     const auto terrain = live.land_terrain();
     TacticalHud::MinimapView view;
     if (terrain) {
-        view.extents = land_minimap_extents(*terrain);
+        view.extents = land_minimap_extents(*terrain, minimap_land_playable);
         auto* radar = hud->minimap();
         const auto size = radar->pixel_size();
-        if (size != radar->terrain_size()) radar->set_terrain(land_minimap_relief(*terrain, view.extents, size), size);
+        if (size != radar->terrain_size()) radar->set_terrain(land_minimap_passability(*terrain,
+            live.land_static_occupations(), hud->minimap_passability(minimap_land_environment), view.extents, size,
+            live.land_passability_bits()), size);
         const auto& cells = live.battle_frame().fog;
         // LC-85: never substitute sensor circles or keep the previous observer's
         // blips when the matching local grid is unavailable.
@@ -1745,7 +1747,8 @@ void MapMode::State::sync_minimap() {
     }
     const auto local_radar = std::find_if(latest->players().begin(), latest->players().end(),
         [&](const auto& player) { return player.player_id == live.local_player(); });
-    const bool display_enemies = local_radar != latest->players().end() && local_radar->radar_enabled;
+    // MM-24: the space radar grant does not control land sight.
+    const bool display_enemies = terrain || (local_radar != latest->players().end() && local_radar->radar_enabled);
     fill_type_names();
     if (!terrain && !minimap_height) {
         // MM-09: the mean height of the lobby players' radar-visible units, taken once there are any
@@ -1925,6 +1928,9 @@ void MapMode::State::sync_minimap() {
         blip.y = pose ? pose->position[1] : to_double(instance.fixed_transform.rows[1][3]);
         blip.yaw_degrees = pose ? pose->yaw_degrees : 0.0;
         if (terrain) {
+            const auto& looks = hud->minimap_looks(blip.type);
+            blip.map_object = live.land_map_object(instance.type_id) || looks.base_shield || looks.reinforcement_point;
+            if (looks.reinforcement_point && battle->placing()) blip.deploy_radius = live.land_deploy_radius(instance);
             if (instance.script_hidden) blip.radar.limbo = true;
             // Static map objects may have no live slot. An actual slot with no
             // model differs from a missing pick box, just as in MM-17.

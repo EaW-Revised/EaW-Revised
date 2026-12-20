@@ -271,7 +271,8 @@ right-button compass/cancel classification (selection S-2/O-2).
   hovered individual craft. Space squadron containers get their icon instead. The first active
   slot sets the bracket's icon. An active second slot replaces it if the first is off, or becomes
   the lower effect if both are active. Enemies show neither. This uses the same second-state
-  predicate and art lookup as WU-43, including timed abilities while active (AO-05: starting
+  predicate and art lookup as WU-43 (so a unit ability's authored `Alternate_Icon_Name` is
+  also the world icon; seen in the retail game on an Awakening of the Rebellion squadron), including timed abilities while active (AO-05: starting
   the reversed expiration timer leaves the recharge counter at zero); a duration dial,
   recharge or autofire by itself adds no world overlay. The `st_ability_icon` component draws
   the texture's native width and height at its component scale (default 1), independent of the

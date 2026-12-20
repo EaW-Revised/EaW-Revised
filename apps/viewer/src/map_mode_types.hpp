@@ -556,6 +556,9 @@ struct MapMode::State final {
     std::map<sim::tactical::TypeId, std::size_t> minimap_land_companies;
     std::map<sim::tactical::TypeId, std::array<double, 3>> minimap_hazard_sizes;
     std::vector<presentation::ui::MinimapBackground> minimap_backgrounds;
+    // MM-22/23: the land map's playable box and environment number, read at load.
+    std::optional<std::array<double, 4>> minimap_land_playable;
+    std::int32_t minimap_land_environment{-1};
     std::optional<FixedCamera> minimap_background_camera;
     std::array<double, 3> minimap_background_reference{};
     void collect_minimap_background(const scene::Placement&, const assets::Model&, const assets::Map&, const FixedCamera&);

@@ -49,6 +49,13 @@ struct RadarEventData {
 };
 [[nodiscard]] std::optional<RadarEventData> radar_event_data(const data::XmlNode* radar_map, std::string_view name);
 
+// MM-20: the colours of one `Passability_Color_Settings` entry, one per land cell class.
+struct MinimapPassabilityColours {
+    data::ui::Rgba8 steep{0, 0, 0, 255}, water{0, 0, 0, 255}, obstacle{0, 0, 0, 255}, wall{0, 0, 0, 255},
+        impassable{0, 0, 0, 255}, infantry_only{0, 0, 0, 255}, clear{0, 0, 0, 255};
+    friend bool operator==(const MinimapPassabilityColours&, const MinimapPassabilityColours&) = default;
+};
+
 // MM-01, MM-05: RadarMap.xml's tactical settings and the GameConstants radar colours.
 struct MinimapSettings {
     data::ui::Rgba8 background{12, 30, 51, 255};    // MM-14: <Color name="space"> under RadarMapSettings
@@ -78,9 +85,14 @@ struct MinimapSettings {
     // PROVISIONAL (#8359): Factions.xml `Coop_Player_Colours` per faction name, the colour order of the local side's
     // team mates in a campaign battle (1st mate first). Only factions with a valid, non-empty list have an entry.
     std::vector<std::pair<std::string, std::vector<data::ui::Rgba8>>> faction_coop_colours;
+    // MM-20: RadarMap.xml `Passability_Color_Settings` by environment name, land only.
+    std::vector<std::pair<std::string, MinimapPassabilityColours>> passability;
     std::vector<core::Diagnostic> diagnostics;
     bool land{};
 };
+// MM-20: the colours for a map's environment number (0 Temperate .. 6 Urban). An environment without an entry, or a
+// number outside that range, takes the `Default` entry; without one, opaque black.
+[[nodiscard]] MinimapPassabilityColours minimap_passability(const MinimapSettings& settings, std::int32_t environment);
 // Any root may be null. Missing files keep the domain's fallback settings.
 [[nodiscard]] MinimapSettings minimap_settings(const data::XmlNode* radar_map, const data::XmlNode* game_constants,
                                                const data::XmlNode* factions = nullptr, bool land = false);
@@ -136,6 +148,12 @@ struct MinimapTypeLooks {
     bool visible_when_fogged{};                     // WNO-41: only the two early presentation gates
     std::optional<data::ui::Rgba8> no_colorization;
     std::optional<double> land_scale{}; // Radar_Icon_Scale_Land
+    bool hides_when_fogged{};           // MM-21: HIDE_WHEN_FOGGED in Behavior or LandBehavior
+    std::string range_icon{};
+    bool reinforcement_point{};
+    bool base_shield{};
+    double shield_radius{};
+    bool initially_known{};             // MM-21: Initial_State_Visible_Under_FOW
 };
 [[nodiscard]] MinimapTypeLooks minimap_type_looks(std::string_view type, const data::Catalog* objects);
 
@@ -209,6 +227,8 @@ struct MinimapUnit {
     std::array<double, 2> world_half_size{}; // model's world bounds, before the radar scale
     bool team{};         // MM-17: a model-free team's extent is the authored radar scale itself
     MinimapLiveState radar{};
+    double deploy_radius{}; // MM-24: highlighted allied reinforcement point
+    bool map_object{}; // MM-21: a placed land map object, not a unit
     std::optional<MinimapCaptureColour> capture{};
     // MM-15: a squadron's live craft supply radar permission; its team type supplies style.
     std::optional<bool> team_radar_visible{};

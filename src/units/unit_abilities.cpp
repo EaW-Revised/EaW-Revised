@@ -390,6 +390,8 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
             }
             if (kind == tactical::AbilityKind::hunt) profile.hunt_reveal_range = unit.fow_reveal_range.value_or(Fixed{});
             entry.expiration_frames = frames(ability.expiration_seconds);
+            // #10844 (AB-72): the original starts SPREAD_OUT's expiration timer only for a team container, never for a lone unit.
+            if (kind == tactical::AbilityKind::spread_out) entry.expiration_frames = 0;
             // WSD-01 (#5702): retain positive sub-frame SELF_DESTRUCT expirations as one frame so the type loads.
             // BARRAGE loads like SELF_DESTRUCT; barrage-specific expiry timing is not verified against retail.
             if (entry.expiration_frames == 0 && ability.expiration_seconds && ability.expiration_seconds->raw() > 0

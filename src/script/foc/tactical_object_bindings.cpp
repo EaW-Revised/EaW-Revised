@@ -233,7 +233,7 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
             context.report(authoritative::codes::script_warning, "Cancel_Ability: object does not have ability " + normalized);
             return none();
         }
-        const auto kind = tactical::ability_kind(normalized);
+        const auto kind = script_ability_kind(*host, normalized);
         if (kind == tactical::AbilityKind::none) {
             context.report(authoritative::codes::unsupported_api, "Cancel_Ability(" + normalized + ") is not modelled");
             return none();

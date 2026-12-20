@@ -2615,6 +2615,7 @@ int main(int argc, char** argv) {
     buzz_droids_lua_point();
     buzz_droids_lua_point(true);
     barrage_lua_point();
+    spread_out_script_is_space_only();
     corrupt_systems_stand_in();
     corrupt_systems_cluster_coordinates();
     point_defence_stand_in();

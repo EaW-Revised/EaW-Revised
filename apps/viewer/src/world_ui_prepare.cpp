@@ -600,7 +600,13 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
         }
         for (std::size_t slot = 0; slot < std::min(type.abilities.size(), ui_type.abilities.size()); ++slot) {
             ui_type.abilities[slot] = ui::ability_index(type.abilities[slot].type);
-            ui_type.ability_regions[slot] = atlas_region(std::string(ui::ability_icon(ui_type.abilities[slot])));
+            // WU-44: the unit's authored Alternate_Icon_Name, as on its button and card.
+            run->cache_art(ui::ability_card_looks(type.id, ui_type.abilities[slot], &catalog, nullptr).icon);
+            auto& icon = ui_type.ability_icons[slot];
+            icon = ui::resolved_ability_icon(type.id, ui_type.abilities[slot], &catalog,
+                [this](const std::string_view name) { return atlas_region(std::string(name)).has_value(); });
+            ui_type.ability_regions[slot] = atlas_region(icon);
+            ui_type.ability_textures[slot] = art_texture(icon);
         }
         std::string ship_class;
         std::optional<int> bracket;

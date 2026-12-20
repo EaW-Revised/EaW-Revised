@@ -423,12 +423,26 @@ void GodotRenderer::Impl::set_camera(const FixedCamera& authored_camera) {
         distance_band::cameras().insert_or_assign(scenario_.get_id(), camera);
         update_diagnostic_instances(*rendering);
     }
-    for (auto& [entity, instance] : instances_) {
-        const auto resource = resources_.find(instance.asset_id);
-        if (resource != resources_.end() && !resource->second.billboard_modes.empty()) {
-            refresh_billboards(*rendering, entity, instance, resource->second);
-        }
+    if (billboard_candidates_stale_) {
+        billboard_candidates_.clear();
+        for (const auto& [entity, instance] : instances_) note_billboard_candidate(entity, instance.asset_id);
+        billboard_candidates_stale_ = false;
     }
+    for (auto candidate = billboard_candidates_.begin(); candidate != billboard_candidates_.end();) {
+        const auto instance = instances_.find(*candidate);
+        const auto resource = instance == instances_.end() ? resources_.end() : resources_.find(instance->second.asset_id);
+        if (resource == resources_.end() || resource->second.billboard_modes.empty()) {
+            candidate = billboard_candidates_.erase(candidate);
+            continue;
+        }
+        refresh_billboards(*rendering, instance->first, instance->second, resource->second);
+        ++candidate;
+    }
+}
+
+void GodotRenderer::Impl::note_billboard_candidate(const sim::EntityId entity, const sim::AssetId asset) {
+    const auto resource = resources_.find(asset);
+    if (resource != resources_.end() && !resource->second.billboard_modes.empty()) billboard_candidates_.insert(entity);
 }
 
 [[nodiscard]] core::Result<CaptureResult> GodotRenderer::Impl::capture(const FixedCamera& camera) {

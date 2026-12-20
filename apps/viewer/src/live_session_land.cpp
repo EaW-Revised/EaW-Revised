@@ -247,6 +247,7 @@ bool LiveSessionView::prepare_land(const vfs::Vfs& filesystem, const data::Catal
         // As in space, the local skirmish grants permission at setup. A spectator has no console orders.
         setup_->debug_permitted = !options_.view_only;
         land_content_ = std::move(start.value().content);
+        land_passability_bits_ = bindings.unverified_passability_bits;
         content_.emplace(); // The complete tactical content, including LC-35/36 fog, is in land_content_.
         economy_ = land_content_->economy; victory_ = land_content_->victory;
         tables_ = std::move(tables).value();
@@ -522,6 +523,7 @@ std::size_t land_clip_type(const animation::LandClip kind, const std::uint32_t s
     using enum animation::LandClip;
     switch (kind) {
     case move: return types::move; case walk: return types::walk_move; case crouch: return types::crouch_move;
+    case crouch_idle: return types::crouch_idle;
     case start: return types::move_start;
     case stop: return types::move_end_first + std::min<std::size_t>(stop_index, types::move_end_last - types::move_end_first);
     case turn_left: return types::turn_left; case turn_right: return types::turn_right;
@@ -756,6 +758,7 @@ void LiveSessionView::advance_land_playback(BattleScene& population, const platf
         input.stop_point = member.stop_point; input.blending = playback.blending;
         input.has_walk = population.land_clip(*ship_index, animation::clip_types::walk_move) != nullptr;
         input.has_crouch = population.land_clip(*ship_index, animation::clip_types::crouch_move) != nullptr;
+        input.has_crouch_idle = population.land_clip(*ship_index, types::crouch_idle) != nullptr;
         constexpr std::array<std::size_t, 10> turn_types{types::turn_left, types::turn_right, types::turn_left_begin,
             types::turn_left_end, types::turn_right_begin, types::turn_right_end, types::turn_left_half, types::turn_left_quarter,
             types::turn_right_half, types::turn_right_quarter};

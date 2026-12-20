@@ -149,6 +149,20 @@ void random_and_hash() {
     }
     expect(same, "PE-11: the AI random is the engine's linear congruential generator");
     expect(ai::crc32("123456789") == 0xCBF43926U, "PE-12: the target name hash is CRC-32");
+    // PL-01: the plan draw walks the definitions in the order of the original's hash table of their name CRCs, built from
+    // its name-keyed definition table, not in load order. Ten names outgrow both tables' first 8 buckets.
+    const std::vector<std::string> plans{"DESTROYUNIT", "SWEEPAREA", "BOMBUNIT", "DISABLEUNIT", "ESCORT", "HIDETRANSPORTS",
+        "SCOUT", "RETURNTOBASE", "TURBOATTACK", "ARTILLERY"};
+    std::vector<std::string> walked;
+    for (const auto index : ai::plan_walk_order(plans)) walked.push_back(plans.at(index));
+    expect(walked == std::vector<std::string>{"DESTROYUNIT", "SCOUT", "DISABLEUNIT", "RETURNTOBASE", "HIDETRANSPORTS",
+               "SWEEPAREA", "BOMBUNIT", "ESCORT", "TURBOATTACK", "ARTILLERY"},
+        "PL-01: the plan draw walks the definitions in the original's table order");
+    // PL-01: a draw on a running total picks the entry that total ends; zero picks the first.
+    const std::vector<ai::Real> totals{ai::real(1), ai::real(2), ai::real(3)};
+    expect(ai::weighted_choice(totals, ai::Real{}) == 0 && ai::weighted_choice(totals, ai::real(1)) == 0
+            && ai::weighted_choice(totals, ai::real(2)) == 1 && ai::weighted_choice(totals, ai::real(3)) == 2,
+        "PL-01: a draw on a running total picks the entry that total ends");
 }
 
 
@@ -1673,6 +1687,21 @@ void mounted_ai_discovery() {
     expect(data && data.value().players.at("CUSTOM").goal_set_extension == 7
         && data.value().players.at("OTHER").goal_set_extension == 2,
         "GS-30: authored goal extension overrides the omitted-tag engine default");
+    // GS-02: ten entries outgrow the table's first 8 buckets. The goals come out in the table's order, not the file's,
+    // and a repeated entry name keeps the first.
+    auto ordered_xml = setup.xml;
+    std::string entries = "<GoalFunctions>";
+    for (const auto name : {"Destroy_Unit", "Destroy_Unit_Minimal", "Disable_Unit", "Bomb_Unit", "Sweep_Area",
+             "Space_Escort_Goal", "Space_Scout", "Hide_Transports", "Hide_Surprise_Units", "Return_To_Base"})
+        entries += std::string("<") + name + "><Goal>" + name + "</Goal><Function>Score</Function></" + name + ">";
+    entries += "<BOMB_UNIT><Goal>Ignored</Goal><Function>Score</Function></BOMB_UNIT></GoalFunctions>";
+    ordered_xml["data/xml/ai/goalfunctions/ordered.xml"] = entries;
+    const auto ordered = ai::load_ai_data(ordered_xml, {});
+    std::vector<std::string> goals;
+    if (ordered) for (const auto& function : ordered.value().function_sets.at("ORDERED")) goals.push_back(function.goal);
+    expect(goals == std::vector<std::string>{"DESTROY_UNIT", "DESTROY_UNIT_MINIMAL", "SWEEP_AREA", "DISABLE_UNIT", "BOMB_UNIT",
+               "SPACE_ESCORT_GOAL", "HIDE_TRANSPORTS", "SPACE_SCOUT", "HIDE_SURPRISE_UNITS", "RETURN_TO_BASE"},
+        "GS-02: a goal function set is walked in the original's table order");
     expect(foc::freestore_module(setup, setup.players[0]) == "Data/Scripts/FreeStore/CustomFree.lua"
         && foc::freestore_module(setup, setup.players[1]) == "Data/Scripts/FreeStore/OtherFree.lua",
         "AI-16: each controller selects its own authored freestore");

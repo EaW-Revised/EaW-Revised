@@ -318,25 +318,39 @@ bool is_foc_object_class(const std::string_view name) {
     return std::binary_search(foc_object_classes.begin(), foc_object_classes.end(), std::string_view(key));
 }
 
+namespace {
+
+core::Result<EffectiveObject> copied(const core::Result<std::shared_ptr<const EffectiveObject>>& resolved) {
+    if (!resolved) return core::Result<EffectiveObject>::failure(resolved.error());
+    return core::Result<EffectiveObject>::success(*resolved.value());
+}
+
+} // namespace
+
 core::Result<EffectiveObject> Catalog::resolve(const std::string_view object_id) const {
-    return resolve_in(object_id, std::nullopt);
+    return copied(resolve_in(object_id, std::nullopt));
 }
 
 core::Result<EffectiveObject> Catalog::resolve(const std::string_view object_id, const Category category) const {
+    return copied(resolve_in(object_id, category));
+}
+
+core::Result<std::shared_ptr<const EffectiveObject>> Catalog::resolve_shared(
+    const std::string_view object_id, const Category category) const {
     return resolve_in(object_id, category);
 }
 
-core::Result<EffectiveObject> Catalog::resolve_in(const std::string_view object_id,
+core::Result<std::shared_ptr<const EffectiveObject>> Catalog::resolve_in(const std::string_view object_id,
     const std::optional<Category> category) const {
     // One check per call without a recording; with one, the calls, total and slowest call of the load-check report.
     core::load_profile::Scope resolve_scope(core::load_profile::Phase::catalog_resolve);
-    if (!impl_) return core::Result<EffectiveObject>::failure(diagnostic(
+    if (!impl_) return core::Result<std::shared_ptr<const EffectiveObject>>::failure(diagnostic(
         diagnostic_codes::object_not_found, "catalog is empty"));
     const auto key = (category ? std::string(to_string(*category)) : std::string("untyped")) + ":" + ascii_lower(object_id);
     // An overlay (with_overrides) caches apart from the load it shares.
     auto& cache_mutex = overlay_ ? overlay_->cache_mutex : impl_->cache_mutex;
     auto& resolve_cache = overlay_ ? overlay_->resolve_cache : impl_->resolve_cache;
-    std::optional<EffectiveObject> cached;
+    std::shared_ptr<const EffectiveObject> cached;
     {
         const std::scoped_lock lock(cache_mutex);
         const auto found = resolve_cache.find(key);
@@ -344,12 +358,12 @@ core::Result<EffectiveObject> Catalog::resolve_in(const std::string_view object_
     }
     if (cached) {
         trace_chain(*this, *cached, category);
-        return core::Result<EffectiveObject>::success(std::move(*cached));
+        return core::Result<std::shared_ptr<const EffectiveObject>>::success(std::move(cached));
     }
     core::load_profile::Scope build_scope(core::load_profile::Phase::catalog_resolve_build);
     core::load_profile::ResolveDepthScope depth_scope;
     const Definition* current = category ? find(object_id, *category) : find(object_id);
-    if (current == nullptr) return core::Result<EffectiveObject>::failure(diagnostic(
+    if (current == nullptr) return core::Result<std::shared_ptr<const EffectiveObject>>::failure(diagnostic(
         diagnostic_codes::object_not_found, "object not found: " + std::string(object_id)));
 
     std::vector<const Definition*> chain;
@@ -359,7 +373,7 @@ core::Result<EffectiveObject> Catalog::resolve_in(const std::string_view object_
         const auto current_key = ascii_lower(current->id);
         if (!visited.insert(current_key).second) {
             chain_names.push_back(current->id);
-            return core::Result<EffectiveObject>::failure(diagnostic(
+            return core::Result<std::shared_ptr<const EffectiveObject>>::failure(diagnostic(
                 diagnostic_codes::variant_cycle,
                 "variant cycle: " + join_chain(chain_names),
                 &current->root.source));
@@ -372,7 +386,7 @@ core::Result<EffectiveObject> Catalog::resolve_in(const std::string_view object_
         current = category ? find(parent_id, *category) : find(parent_id);
         if (current == nullptr) {
             chain_names.push_back(parent_id);
-            return core::Result<EffectiveObject>::failure(diagnostic(
+            return core::Result<std::shared_ptr<const EffectiveObject>>::failure(diagnostic(
                 diagnostic_codes::variant_missing_base,
                 "missing variant base: " + join_chain(chain_names),
                 &parent->source));
@@ -477,12 +491,13 @@ core::Result<EffectiveObject> Catalog::resolve_in(const std::string_view object_
         result.type_name = "Squadron";
         result.class_origin = "tags:Squadron";
     }
+    auto shared = std::make_shared<const EffectiveObject>(std::move(result));
     {
         const std::scoped_lock lock(cache_mutex);
-        resolve_cache.insert_or_assign(key, result);
+        resolve_cache.insert_or_assign(key, shared);
     }
-    trace_chain(*this, result, category);
-    return core::Result<EffectiveObject>::success(std::move(result));
+    trace_chain(*this, *shared, category);
+    return core::Result<std::shared_ptr<const EffectiveObject>>::success(std::move(shared));
 }
 
 

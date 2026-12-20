@@ -26,7 +26,7 @@ void Catalog::release_resolved_objects() const {
     // As in resolve_in, an override has a separate cache. Destroy the (often
     // very large) merged XML copies outside the lock. A concurrent resolve
     // can safely retain its value or populate the new cache.
-    std::unordered_map<std::string, EffectiveObject> retired;
+    std::unordered_map<std::string, std::shared_ptr<const EffectiveObject>> retired;
     const std::scoped_lock lock(overlay_ ? overlay_->cache_mutex : impl_->cache_mutex);
     retired.swap(overlay_ ? overlay_->resolve_cache : impl_->resolve_cache);
 }
@@ -65,11 +65,13 @@ void census_definition(Census& output, const Definition& definition) noexcept {
     output.string(Census::xml_definitions, definition.schema_type_name);
     census_node(output, Census::xml_definitions, definition.root);
 }
-void census_resolved(Census& output, const std::unordered_map<std::string, EffectiveObject>& cache) noexcept {
+void census_resolved(Census& output, const std::unordered_map<std::string, std::shared_ptr<const EffectiveObject>>& cache) noexcept {
     for (const auto& entry : cache) {
-        const auto& [key, object] = entry;
+        const auto& [key, held] = entry;
+        const EffectiveObject& object = *held;
         if (!output.step(Census::xml_resolved)) break;
         output.range(Census::xml_resolved, &entry, sizeof(entry));
+        output.range(Census::xml_resolved, held.get(), sizeof(EffectiveObject));
         output.string(Census::xml_resolved, key);
         output.string(Census::xml_resolved, object.object_id);
         output.string(Census::xml_resolved, object.type_name);

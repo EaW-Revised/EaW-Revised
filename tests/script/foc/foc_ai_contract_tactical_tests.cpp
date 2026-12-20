@@ -2708,6 +2708,71 @@ void barrage_lua_point() {
         "BARR-06: the world places the ship's barrage target");
 }
 
+// AB-72: the stock AI's Try_Ability(unit, "SPREAD_OUT") (pgevents.lua) reaches the slot in space. In a land battle the
+// name stays unmodelled for scripts: nothing reads ready or active and no command is issued.
+void spread_out_script_is_space_only() {
+    namespace tactical = eawr::sim::tactical;
+    namespace math = eawr::sim::math;
+    const auto fixed = [](std::int64_t value) { return math::Fixed::from_integer(value).value(); };
+    const auto decimal = [](const char* text) { return math::Fixed::from_decimal(text).value(); };
+    tactical::TacticalSetup setup;
+    setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+    setup.units = {{10, 100, 1, math::Vec3{}, math::identity_quat(), {}}};
+    tactical::AbilityProfile spread;
+    spread.kind = tactical::AbilityKind::spread_out;
+    spread.recharge_frames = 30;
+    tactical::UnitAbilityProfile abilities;
+    abilities.type_id = 100;
+    abilities.abilities = {spread};
+    tactical::AbilityTable table;
+    table.profiles = {abilities};
+    const std::vector<tactical::SensorProfile> sensors{{100, fixed(2000)}};
+    const tactical::MotionTable motion{{fixed(15), fixed(300)},
+        {{100, decimal("3.72"), decimal("0.06"), decimal("0.06"), decimal("1.5"), fixed(2), decimal("0.24"), fixed(15)}},
+        std::nullopt, {}, {}};
+    for (const bool land : {false, true}) {
+        auto created = tactical::TacticalSession::create(setup, sensors, {}, motion, std::nullopt, {}, {}, table);
+        expect(created.has_value(), "AB-72: spread-out world starts" + (created ? std::string{} : " (" + created.error().message + ")"));
+        if (!created) return;
+        auto world = std::move(created).value();
+        auto host = ai::make_tactical_host();
+        foc::AiType type;
+        type.type_id = 100; type.locomotor = true; type.category_bits = 1;
+        type.abilities = {"SPREAD_OUT"};
+        host->setup.content.types = {type};
+        host->types.emplace(type.type_id, &host->setup.content.types[0]);
+        auth::ModuleManifest modules;
+        expect(modules.add("SPREAD.LUA",
+            "function Try(unit)\n"
+            " ready = unit.Is_Ability_Ready('SPREAD_OUT')\n"
+            " unit.Activate_Ability('SPREAD_OUT', true)\n"
+            "end\n").has_value(), "AB-72: fixture loads");
+        auth::SessionConfig config;
+        config.tick_duration = {1, 30};
+        auto scripts = auth::ScriptScheduler::create(config, std::move(modules));
+        if (!scripts) { expect(false, "AB-72: scheduler starts"); return; }
+        std::vector<eawr::core::Diagnostic> errors;
+        foc::tactical_ai_detail::register_methods(scripts.value(), host, errors);
+        expect(errors.empty() && scripts.value().create_instance(1, "SPREAD.LUA").has_value(), "AB-72: object bindings register");
+        const eawr::platform::ThreadWorkerAdapter executor(1);
+        expect(world.step(executor).has_value(), "AB-72: world steps once");
+        host->view = foc::detail::build_view(world, *world.snapshot());
+        // The snapshot is a space one; the domain the bindings read is what differs.
+        if (land) host->setup.domain = tactical::BattleDomain::land;
+        auth::ScriptEvent event;
+        event.key = {scripts.value().completed_tick() + 1, auth::first_simulation_producer, 1, 0};
+        event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Try";
+        event.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 10}}};
+        expect(scripts.value().submit_event(std::move(event)).has_value(), "AB-72: call queues");
+        const auto served = scripts.value().service(executor);
+        const auto ready = scripts.value().read_global(1, "ready");
+        expect(ready && ready.value() && std::get<bool>(ready.value()->data) == !land,
+            "AB-72: a script reads SPREAD_OUT ready in space only");
+        expect(served && served.value().commands.size() == (land ? 0U : 1U),
+            "AB-72: a script's Activate_Ability(SPREAD_OUT) issues a command in space only");
+    }
+}
+
 // WSPL-10: the ship a laser order aims at is the shooter's attack target for scripts, from the order until the target is
 // gone. Stock Underworld mission 12 waits on it and starts the cut scene of the first shot from it.
 void laser_target_is_attack_target() {

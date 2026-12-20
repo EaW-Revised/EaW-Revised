@@ -199,6 +199,10 @@ public:
     [[nodiscard]] std::vector<const Definition*> find_all(std::string_view object_id) const;
     [[nodiscard]] core::Result<EffectiveObject> resolve(std::string_view object_id) const;
     [[nodiscard]] core::Result<EffectiveObject> resolve(std::string_view object_id, Category category) const;
+    // The memoized object itself, not a copy of it: for readers that only look at a few tags. A catalog-wide pass pays
+    // a deep copy of every object with resolve(). The object stays valid after release_resolved_objects().
+    [[nodiscard]] core::Result<std::shared_ptr<const EffectiveObject>> resolve_shared(
+        std::string_view object_id, Category category) const;
     // Drop memoized resolve() results shared by this catalog's copies. Neither
     // definitions nor already returned values depend on this storage.
     void release_resolved_objects() const;
@@ -216,7 +220,7 @@ private:
     struct Overlay;
     explicit Catalog(std::shared_ptr<Impl> impl);
     [[nodiscard]] const Definition& definition_at(std::size_t index) const noexcept;
-    [[nodiscard]] core::Result<EffectiveObject> resolve_in(std::string_view object_id,
+    [[nodiscard]] core::Result<std::shared_ptr<const EffectiveObject>> resolve_in(std::string_view object_id,
         std::optional<Category> category) const;
     std::shared_ptr<Impl> impl_;
     std::shared_ptr<const Overlay> overlay_; // with_overrides: replaced definitions over a shared load

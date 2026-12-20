@@ -2749,11 +2749,40 @@ void ladder_stands_pinned() {
     }
 }
 
+// WLPA-97 / LR3-11: a same-direction moving pair that the swept guard holds still counts down to the deadlock escape like
+// any other moving pair (stock Naboo/Endor mixed group orders froze M1s and AT-STs at the start for ever). Observed progress
+// still never counts (deadlock()).
+void held_same_direction_pair_escapes() {
+    sim::InlineExecutor serial;
+    auto field = make_field(std::vector<std::string>(9, std::string(15, '.')));
+    const auto run = [&]() {
+        auto saved = seed(field);
+        saved.contact_settings.minimum_prediction_distance = whole(250);
+        saved.contact_settings.complexity_quota = 0;
+        saved.squads[1].facing = Fixed{}; saved.members[1].facing = Fixed{};
+        auto row = retained(); row.state = LandContactState::same_direction_speed;
+        saved.contacts.push_back(row);
+        auto movement = LandMovement::from_checkpoint(saved).value(); publish(field, movement);
+        bool deadlocked = false;
+        std::uint8_t lowest = 30;
+        for (std::uint64_t frame = 1; frame <= 40 && !movement.contacts().empty(); ++frame) {
+            expect(static_cast<bool>(movement.service_contacts(field.occupancy, serial, frame)), "held same-direction service");
+            if (movement.contacts().empty()) break;
+            const auto& c = movement.contacts()[0];
+            lowest = std::min(lowest, c.deadlock_remaining);
+            deadlocked |= c.state == LandContactState::deadlocked || c.state == LandContactState::recovery || c.installed;
+        }
+        return std::pair{deadlocked, lowest};
+    };
+    const auto held = run();
+    expect(held.first && held.second == 0, "a held still same-direction pair counts down and escapes");
+}
+
 int main() {
     ladder_stands_pinned();
     quota_and_states(); roles_and_prediction(); terrain_and_dynamic_inputs(); live_subtype_and_bounded_escape_retries();
     deadlock(); head_on(); pushed_squad_pusher_dies(); stopped_path_around(); squad_turning_state(); rotating_pair_is_not_deadlocked(); member_terrain_detours();
-    authored_class_eligibility(); peer_guard_reads_both_classes(); idle_peer_passes_without_a_row(); moving_pair_peer_classes(); same_direction_threshold_and_stalled(); soft_crossing_contracts(); soft_crowd_contracts();
+    authored_class_eligibility(); peer_guard_reads_both_classes(); idle_peer_passes_without_a_row(); moving_pair_peer_classes(); same_direction_threshold_and_stalled(); held_same_direction_pair_escapes(); soft_crossing_contracts(); soft_crowd_contracts();
     rows_layout_contract(); rows_remap_contracts(); reached_on_parent_arrival(); squad_body_contracts(); stock_stormtrooper_push_contracts();
     corner_leg_contracts(); refused_escape_charges_nothing(); lock_refused_mover_still_pushes(); generic_route_released();
     lock_refused_route_exists_contracts(); generic_leader_profile_walks_the_legs();

@@ -1035,8 +1035,17 @@ int get_galactic_time(lua_State* state) {
 
 // ---- Modules (L-03, L-03a) ----
 
+// The chunk name of the module whose code calls the running binding (the first Lua frame above it); empty when there is none.
+::std::string_view calling_chunk(lua_State* state, lua_Debug& frame) {
+    for (int level = 1; level < 64 && lua_getstack(state, level, &frame) != 0; ++level) {
+        if (lua_getinfo(state, "S", &frame) != 0 && frame.source != nullptr && frame.source[0] == '@') return frame.source;
+    }
+    return {};
+}
+
 // Finds the first manifest module for the request; fills the chunk name.
-const ScriptText* find_module(const Instance& instance, ::std::string_view request, char* chunk_name, ::std::size_t capacity) {
+const ScriptText* find_module(const Instance& instance, ::std::string_view request, ::std::string_view caller, char* chunk_name,
+    ::std::size_t capacity) {
     ::std::vector<::std::string> patterns{"./?.lua", "./?.lc"};
     for (const ::std::string& directory : instance.shared->config.script_directories) {
         patterns.push_back(directory + "?.lua");
@@ -1051,7 +1060,8 @@ const ScriptText* find_module(const Instance& instance, ::std::string_view reque
                 candidate.push_back(character);
             }
         }
-        if (candidate.find("..") != ::std::string::npos) {
+        const bool climbs = candidate.find("..") != ::std::string::npos;
+        if (climbs) {
             auto folded = ModuleManifest::fold_parent_steps(candidate);
             if (!folded) continue;
             candidate = ::std::move(*folded);
@@ -1059,6 +1069,8 @@ const ScriptText* find_module(const Instance& instance, ::std::string_view reque
         const ScriptText* script = instance.shared->manifest.find(candidate);
         if (script == nullptr) continue;
         const ::std::string name = "@" + *ModuleManifest::normalise(candidate);
+        // A ".." name that folds back onto the requiring module would load it again under a second _LOADED key, without end.
+        if (climbs && name == caller) continue;
         const ::std::size_t length = ::std::min(name.size(), capacity - 1);
         name.copy(chunk_name, length);
         chunk_name[length] = '\0';
@@ -1079,8 +1091,9 @@ int require_module(lua_State* state) {
     if (lua_toboolean(state, -1)) return 1;
     lua_pop(state, 1);
     char chunk_name[512];
-    const ScriptText* script = find_module(
-        instance, ::std::string_view(lua_tostring(state, 1), lua_strlen(state, 1)), chunk_name, sizeof(chunk_name));
+    lua_Debug frame{};
+    const ScriptText* script = find_module(instance, ::std::string_view(lua_tostring(state, 1), lua_strlen(state, 1)),
+        calling_chunk(state, frame), chunk_name, sizeof(chunk_name));
     if (script == nullptr) {
         return luaL_error(state, "EAWR-SCRIPT-0207: module `%s' is not in the session manifest", lua_tostring(state, 1));
     }

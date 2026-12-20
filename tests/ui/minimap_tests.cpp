@@ -68,6 +68,21 @@ void test_settings() {
     radar.children.front().children.push_back(tag("Land_Backdrop_Texture_Name", "mod_grid.tga"));
     radar.children.front().children.push_back(tag("Land_FOW_Color", "4, 8, 12, 144"));
     radar.children.front().children.push_back(tag("Land_Is_Guide_Rectangle", "Yes"));
+    // MM-20: passability colours by environment, over the Default entry.
+    const auto entry = [](std::string name, std::vector<std::pair<std::string, std::string>> colours) {
+        data::XmlNode node = tag("Passability_Color_Settings", "");
+        node.attributes.push_back(attribute("name", std::move(name)));
+        for (auto& [key, value] : colours) {
+            data::XmlNode child = tag("Color", std::move(value));
+            child.attributes.push_back(attribute("name", key));
+            node.children.push_back(std::move(child));
+        }
+        return node;
+    };
+    radar.children.front().children.push_back(
+        entry("Temperate", {{"passability_clear", "152,203,95,255"}, {"passability_impassable", "43,105,33,255"}}));
+    radar.children.front().children.push_back(
+        entry("Default", {{"passability_clear", "228,228,228,255"}, {"passability_steep", "124,124,124,255"}}));
     data::XmlNode constants = tag("GameConstants", "");
     constants.children = {tag("Radar_Colorize_Selected_Units", "Yes"), tag("Radar_Selected_Units_Color", "209, 255, 209, 255"),
                           tag("Nebula_Effect_Color", "255, 255, 255, 64"),
@@ -76,6 +91,13 @@ void test_settings() {
     const auto land = ui::minimap_settings(&radar, &constants, nullptr, true);
     expect(land.land && land.backdrop == "mod_grid.tga" && land.fog == data::ui::Rgba8{4, 8, 12, 144}
         && land.guide_rectangle, "land selects its own authored backdrop, fog and guide");
+    const auto temperate = ui::minimap_passability(land, 0);
+    expect(temperate.clear == data::ui::Rgba8{152, 203, 95, 255} && temperate.impassable == data::ui::Rgba8{43, 105, 33, 255}
+        && temperate.steep == data::ui::Rgba8{124, 124, 124, 255} && temperate.water == data::ui::Rgba8{0, 0, 0, 255},
+        "an environment overrides the Default entry; an unnamed colour is black");
+    expect(ui::minimap_passability(land, 1).clear == data::ui::Rgba8{228, 228, 228, 255}
+        && ui::minimap_passability(land, -1) == ui::minimap_passability(land, 7),
+        "an environment without an entry takes Default");
     expect(read.diagnostics.empty(), "the FoC settings parse without warnings");
     expect(read.backdrop == "i_radar_map_grid.tga" && read.fog == data::ui::Rgba8{25, 66, 120, 100} && !read.guide_rectangle,
            "MM-01 space backdrop, fog colour and trapezoid guide");
@@ -1131,7 +1153,7 @@ void test_land_minimap_surface() {
     for (int y = 0; y < 3; ++y) input.heights.insert(input.heights.end(), 5, fixed(y * 10));
     input.surfaces.resize(15);
     input.passability.resize(15);
-    const auto built = sim::tactical::LandTerrain::build(std::move(input));
+    const auto built = sim::tactical::LandTerrain::build(sim::tactical::LandTerrainInput(input));
     expect(static_cast<bool>(built), "land radar terrain fixture");
     if (!built) return;
     const auto& terrain = built.value();
@@ -1140,12 +1162,38 @@ void test_land_minimap_surface() {
         && extents.min_y == -100 && extents.max_y == 300, "terrain sample bounds, square radar and vertical padding");
     expect(ui::minimap_world(extents, {-0.5, 0.25}) == std::array<double, 2>{100, 150}
         && ui::minimap_point(extents, 100, 150) == ui::MinimapPoint{-0.5, 0.25}, "land input and terrain share source XY");
-    const auto pixels = land_minimap_relief(terrain, extents, {4, 4});
-    expect(pixels.size() == 64 && pixels[3] == 0 && pixels[51] == 0
-        && pixels[19] == 255 && pixels[35] == 255 && pixels[16] > pixels[32],
-        "north is the high row, both bands beyond the terrain are transparent");
-    expect(land_minimap_relief(terrain, extents, {8, 8}).size() == 256
-        && land_minimap_relief(terrain, extents, {0, 0}).empty(), "resize and deferred layout");
+    // MM-23: the cell classes, bottom row (y 0) then middle row (y 100).
+    ui::MinimapPassabilityColours colours;
+    colours.clear = {10, 0, 0, 255};
+    colours.steep = {20, 0, 0, 255};
+    colours.impassable = {30, 0, 0, 255};
+    colours.water = {40, 0, 0, 255};
+    colours.obstacle = {50, 0, 0, 255};
+    auto classes = input;
+    classes.passability = {1, 2, 256, 32, 1, 256, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    const auto classed = sim::tactical::LandTerrain::build(std::move(classes));
+    expect(static_cast<bool>(classed), "land radar passability fixture");
+    if (!classed) return;
+    sim::tactical::LandOccupation building;
+    building.primary_passability = 16;
+    building.primary_cells = {7};
+    const std::vector<sim::tactical::LandOccupation> occupations{building};
+    const std::vector<sim::tactical::LandMovementMask> masks{{"Obstacle", 16}, {"Water", 256}};
+    const auto pixels = land_minimap_passability(classed.value(), occupations, colours, extents, {4, 4}, masks);
+    const auto red = [&](const std::size_t column, const std::size_t row) { return pixels[(row * 4 + column) * 4]; };
+    // Pixel corners: x 0, 100, 200, 300 and y 300 (clamped, outside), 200, 100, 0.
+    expect(pixels.size() == 64 && red(0, 0) == 0 && pixels[3] == 255, "beyond the playable box is black");
+    expect(red(0, 3) == 10 && red(1, 3) == 20 && red(2, 3) == 30 && red(3, 3) == 40,
+        "clear, steep, impassable and water cells take their colours");
+    expect(red(0, 2) == 30 && red(1, 2) == 10 && red(2, 2) == 50, "north is up; a static occupant is an obstacle");
+    building.primary_passability = 256;
+    const auto wet = land_minimap_passability(classed.value(), std::span(&building, 1), colours, extents, {4, 4}, masks);
+    expect(wet[(2 * 4 + 2) * 4] == 40, "primary Water override uses binding bit 256 despite map Water bit 32");
+    expect(land_minimap_passability(classed.value(), {}, colours, extents, {8, 8}).size() == 256
+        && land_minimap_passability(classed.value(), {}, colours, extents, {0, 0}).empty(), "resize and deferred layout");
+    const auto framed = land_minimap_extents(classed.value(), std::array<double, 4>{100, 0, 300, 100});
+    expect(framed.playable_min_x == 100 && framed.min_x == 100 && framed.max_x == 300 && framed.min_y == -50
+        && framed.max_y == 150, "the authored playable box frames the radar, squared");
 
     presentation::FixedCamera camera;
     camera.width = camera.height = 100;
@@ -1184,6 +1232,59 @@ void test_land_minimap_surface() {
     expect(fog.advance_land(extents, cells, tint, true) && fog.fogged() == 32, "resize rebuilds every row");
     expect(fog.advance_land(extents, cells, tint, false) && !fog.fogged(), "reveal clears only the radar overlay");
     expect(fog.advance_land(extents, cells, tint, true) && fog.fogged() == 32, "normal fog is restored");
+}
+
+// MM-21: land map objects under fog.
+void test_land_minimap_map_objects() {
+    ui::MinimapSettings settings;
+    settings.land = true;
+    const auto extents = ui::minimap_extents(0, 100, 0, 100);
+    ui::MinimapTypeLooks type;
+    type.visible = true;
+    const auto looks = [&](std::string_view) -> const ui::MinimapTypeLooks& { return type; };
+    ui::MinimapUnit point;
+    point.id = 5;
+    point.type = "Point";
+    point.x = point.y = 50;
+    point.owner_colour = {200, 0, 0, 255};
+    point.map_object = true;
+    point.radar.locally_visible = false;
+    point.radar.radar_faded = true; // the viewer has no fade for what it never saw
+    point.capture = ui::MinimapCaptureColour{true, {200, 0, 0, 255}, {200, 0, 0, 255}, 0.0};
+    const auto blips = [&](std::span<const ui::MinimapMemory> memories = {}) {
+        return ui::minimap_blips(std::span<const ui::MinimapUnit>(&point, 1), looks, extents, settings, memories);
+    };
+    auto shown = blips();
+    expect(shown.size() == 1 && !shown[0].remembered && shown[0].colour == data::ui::Rgba8{200, 0, 0, 255},
+        "a map object without the fog behaviour is live under fog in its owner's colour");
+    point.map_object = false;
+    expect(blips().empty(), "a unit without sight stays hidden");
+    point.map_object = true;
+    type.hides_when_fogged = true;
+    expect(blips().empty(), "a fogging object not known from the start stays hidden");
+    type.initially_known = true;
+    shown = blips();
+    expect(shown.size() == 1 && shown[0].remembered && shown[0].colour == ui::neutral_faction_colour(settings),
+        "an initially known capture point is a grey memory");
+    point.hostile = true;
+    point.capture.reset();
+    type.reinforcement_point = true;
+    shown = blips();
+    expect(shown.size() == 1 && shown[0].remembered && shown[0].colour == point.owner_colour,
+        "an initially known enemy landing point retains its owner colour");
+    type.reinforcement_point = false;
+    type.base_shield = true;
+    type.hides_when_fogged = false;
+    type.range_icon = "range.tga";
+    type.shield_radius = 25;
+    shown = blips();
+    expect(shown.size() == 2 && shown[0].icon == "range.tga" && near(shown[0].half_size[0], 0.5)
+        && shown[0].colour.a == 100 && shown[1].colour == point.owner_colour, "base shield range and live marker");
+    point.radar.stealthed = true;
+    expect(blips().empty(), "a hidden enemy leaks no range");
+    point.radar.stealthed = false;
+    settings.land = false;
+    expect(blips().empty(), "space keeps its own memory route");
 }
 
 void test_land_minimap_contacts() {
@@ -1367,6 +1468,7 @@ int main() {
     test_wheel_turns_the_field_of_view();
     minimap_frame_types();
     test_land_minimap_surface();
+    test_land_minimap_map_objects();
     test_land_minimap_contacts();
     minimap_ordered_membership();
     minimap_squadron_preparation();

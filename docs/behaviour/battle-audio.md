@@ -29,6 +29,10 @@ cursor, prepared cues and loop state live only in the viewer. This is a
 presentation policy for the owner-reported silence (legacy EAWR-10870). Exact land
 timing and mix relative to the original remain unverified.
 
+- Read combat events from every newly completed snapshot, even on ticks
+  absent from the presentation event log. The log omits ordinary shots
+  and retains some ability shots. Reading both sources for fire would
+  double those ability cues. Use the log for deaths and the loss ledger.
 - Use the emitting body's effective definition. Preload the land combat
   profiles even when the start roster names only their companies. A
   `weapon_fired` receipt uses its own origin and weapon slot (LC-69,

@@ -445,6 +445,7 @@ void squadron_lost_order_context();
 void squadron_escort_underway_context();
 void buzz_droids_lua_point(const bool corrupt = false);
 void barrage_lua_point();
+void spread_out_script_is_space_only();
 void laser_target_is_attack_target();
 void squadron_movement_blocks();
 void guard_block_lifecycle();

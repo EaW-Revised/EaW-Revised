@@ -445,13 +445,13 @@ void purchase_policy_facts(StartInputs& inputs, const data::Catalog& catalog) {
             // This catalog index does not load each candidate's profile into the M2 scene.
             // Only the resolve is unrecorded; the policy flag reads below remain traced.
             const data::tag_trace::Unrecorded index_resolve;
-            return catalog.resolve(definition.id, data::Category::game_object);
+            return catalog.resolve_shared(definition.id, data::Category::game_object);
         }();
         if (!object) continue;
-        if (own_label) classes = fast_class(object.value().type_name);
+        if (own_label) classes = fast_class(object.value()->type_name);
         if (!hero_type && !upgrade_type) continue;
         const auto enabled = [&](const std::string_view tag) {
-            const auto* field = object.value().value(tag);
+            const auto* field = object.value()->value(tag);
             if (!field) return false;
             data::tag_trace::used(field->value);
             return detail::retail_flag(field->value.raw_text, false);

@@ -351,6 +351,8 @@ public:
     void set_minimap_handlers(std::function<void(double, double, bool)> look, std::function<void(double, double, bool)> move);
     // MM-07: a faction's colour from Factions.xml, for owners without a lobby colour.
     [[nodiscard]] std::optional<data::ui::Rgba8> faction_colour(std::string_view faction, bool no_colorization = false) const;
+    // MM-23: the radar's passability colours for a map's environment number.
+    [[nodiscard]] presentation::ui::MinimapPassabilityColours minimap_passability(std::int32_t environment) const;
     // MM-06: a type's minimap looks from its XML (cached).
     [[nodiscard]] const presentation::ui::MinimapTypeLooks& minimap_looks(std::string_view type);
     // A minimap point (x, y from -1 to 1) in viewport pixels while the minimap is shown.

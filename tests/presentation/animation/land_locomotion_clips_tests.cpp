@@ -94,6 +94,34 @@ int main() {
     if (select_land_clip(input).kind != LandClip::walk) return 2;
     input.spread_out = true; input.has_crouch = true;
     if (select_land_clip(input).kind != LandClip::crouch) return 3;
+    {
+        auto cover = input;
+        cover.motion = LandMotion::stopped;
+        cover.speed = 0;
+        if (select_land_clip(cover).kind != LandClip::idle) return 102;
+        cover.has_crouch_idle = true;
+        cover.has_crouch = false;
+        const auto resting = select_land_clip(cover, false);
+        if (resting.kind != LandClip::crouch_idle || !resting.loop || resting.rate != 1) return 103;
+        cover.active = resting.kind;
+        cover.has_crouch = true;
+        cover.motion = LandMotion::moving;
+        cover.speed = 0.3F;
+        cover.crouch_idle_walk_blend = 0.25F;
+        const auto stride = select_land_clip(cover);
+        if (stride.kind != LandClip::crouch || stride.blend_seconds != 0.25F) return 104;
+        cover.active = stride.kind;
+        cover.motion = LandMotion::stopping;
+        cover.speed = 0;
+        if (select_land_clip(cover).kind != LandClip::crouch_idle) return 105;
+        cover.motion = LandMotion::stopped;
+        cover.has_attack = true;
+        cover.ticks_since_shot = 0;
+        if (select_land_clip(cover).kind != LandClip::attack) return 106;
+        cover.ticks_since_shot = land_no_shot;
+        cover.spread_out = false;
+        if (select_land_clip(cover).kind != LandClip::idle) return 107;
+    }
     input.blending = true; input.active = LandClip::walk;
     if (select_land_clip(input).kind != LandClip::walk) return 7;
     input.blending = false;

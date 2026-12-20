@@ -1002,11 +1002,11 @@ void SpacePopulation::compose_piece_animation(ComposeContext& context, ComposeBa
             const auto exists = [&](const std::string& path) { return static_cast<bool>(context.filesystem.stat(path)); };
             // WLAN-03..05, 10, 11: every clip type the land presenter can select, as named in clip_types.
             namespace clips = animation::clip_types;
-            constexpr std::array<std::size_t, 22> types{clips::move, clips::turn_left, clips::turn_right, clips::turn_left_begin,
+            constexpr std::array<std::size_t, 23> types{clips::move, clips::turn_left, clips::turn_right, clips::turn_left_begin,
                 clips::turn_left_end, clips::turn_right_begin, clips::turn_right_end, clips::move_start, clips::move_end_first,
                 clips::move_end_first + 1, clips::move_end_first + 2, clips::move_end_last, clips::turn_left_half,
                 clips::turn_left_quarter, clips::turn_right_half, clips::turn_right_quarter, clips::walk_move, clips::crouch_move,
-                clips::attack, clips::attack_idle, clips::deploy, clips::undeploy};
+                clips::crouch_idle, clips::attack, clips::attack_idle, clips::deploy, clips::undeploy};
             for (const auto type : types) {
                 const auto paths = animation::model_clip_paths(placement.model_path, type, exists, override_name);
                 if (paths.empty()) continue;

@@ -83,6 +83,7 @@ void test_leech_hit_saturation();
 void test_targeted_autofire();
 void test_full_salvo();
 void test_mode_entries();
+void test_spread_out_space();
 void test_rocket_attack();
 void test_squadron_stealth();
 void test_squadron_stealth_orders();

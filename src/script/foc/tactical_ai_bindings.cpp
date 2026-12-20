@@ -1340,7 +1340,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             return fail("Force_Ability_Recharge -- " + (type != nullptr ? type->name : std::string("object")) + " has no ability timer; cannot force it to recharging state.");
         const auto* name = as_text(arguments[1]);
         if (name == nullptr) return fail("Force_Ability_Recharge -- invalid type for parameter 1.  Expected string.");
-        const auto kind = tactical::ability_kind(upper(*name));
+        const auto kind = script_ability_kind(*host, upper(*name));
         if (kind == tactical::AbilityKind::none) return fail("Force_Ability_Recharge -- unknown ability " + *name + ".");
         std::int64_t frames = -1;
         if (count == 2) {
@@ -1623,7 +1623,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             if (unit == nullptr) return none();
             if (arguments.size() < 2 || as_text(arguments[1]) == nullptr) return fail(name + " expects an ability name");
             const std::string ability = upper(*as_text(arguments[1]));
-            const auto kind = tactical::ability_kind(ability);
+            const auto kind = script_ability_kind(*host, ability);
             if (kind == tactical::AbilityKind::none) {
                 const bool has = authored_ability(*host, *unit, ability);
                 if (has && field != 0) {

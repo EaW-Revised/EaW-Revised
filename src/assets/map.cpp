@@ -35,9 +35,9 @@ ObjectTypeCatalog object_type_catalog(const data::Catalog& catalog) {
         // The model chain is read from the resolved effective object so an
         // inherited model is found.  A failed resolution leaves every tag
         // absent rather than substituting the definition's own partial view.
-        if (auto effective = catalog.resolve(definition.id, data::Category::game_object)) {
+        if (const auto effective = catalog.resolve_shared(definition.id, data::Category::game_object)) {
             const auto declared = [&](const std::string_view tag) -> std::optional<std::string> {
-                const auto* value = effective.value().value(tag);
+                const auto* value = effective.value()->value(tag);
                 if (value == nullptr || value->value.raw_text.empty()) return std::nullopt;
                 return value->value.raw_text;
             };

@@ -125,5 +125,9 @@ std::optional<data::ui::Rgba8> TacticalHud::faction_colour(const std::string_vie
     return model::faction_colour(state_->minimap_settings, faction, no_colorization);
 }
 
+model::MinimapPassabilityColours TacticalHud::minimap_passability(const std::int32_t environment) const {
+    return model::minimap_passability(state_->minimap_settings, environment);
+}
+
 
 } // namespace eawr::presentation::godot_backend

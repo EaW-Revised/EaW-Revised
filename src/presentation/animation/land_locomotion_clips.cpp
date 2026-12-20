@@ -127,8 +127,12 @@ LandClipChoice select_land_clip(const LandClipInputs& i, const std::optional<boo
     }
     if (standing && (i.active == LandClip::attack || i.active == LandClip::attack_idle))
         result.blend_seconds = i.attack_idle_blend; // the stance ends: back to idle over the stance blend
-    if (standing || (i.motion != LandMotion::moving && i.motion != LandMotion::stopping)) return result;
-    if (!i.walk_transition && i.speed <= 0 && i.turn_fraction <= 0) return result;
+    if (standing || (i.motion != LandMotion::moving && i.motion != LandMotion::stopping)
+        || (!i.walk_transition && i.speed <= 0 && i.turn_fraction <= 0)) {
+        // LR13-07: Spread Out changes base idle independently of the moving crouch clip.
+        if (i.spread_out && i.has_crouch_idle) result.kind = LandClip::crouch_idle;
+        return result;
+    }
     result.kind = !i.walk_transition && i.spread_out && i.has_crouch ? LandClip::crouch :
         (!i.walk_transition && i.has_walk && i.speed < i.maximum_speed * i.cutoff ? LandClip::walk : LandClip::move);
     if (!i.walk_transition && i.blending &&
@@ -140,7 +144,7 @@ LandClipChoice select_land_clip(const LandClipInputs& i, const std::optional<boo
     result.start_frame = i.walk_transition ? LandStartFrame::carried :
         (i.active == LandClip::move || i.active == LandClip::walk || i.active == LandClip::crouch ?
             LandStartFrame::normalized : LandStartFrame::random);
-    if (!i.walk_transition && i.active == LandClip::idle)
+    if (!i.walk_transition && (i.active == LandClip::idle || i.active == LandClip::crouch_idle))
         result.blend_seconds = result.kind == LandClip::crouch ? i.crouch_idle_walk_blend : i.idle_walk_blend;
     return result;
 }

@@ -112,6 +112,23 @@ public:
     [[nodiscard]] std::shared_ptr<const sim::tactical::LandTerrain> land_terrain() const {
         return land_content_ ? land_content_->land_terrain : nullptr;
     }
+    // MM-23: the static map objects' load-time occupation.
+    [[nodiscard]] std::span<const sim::tactical::LandOccupation> land_static_occupations() const {
+        if (!land_content_) return {};
+        return land_content_->land.occupations;
+    }
+    [[nodiscard]] std::span<const sim::tactical::LandMovementMask> land_passability_bits() const {
+        return land_passability_bits_;
+    }
+    [[nodiscard]] double land_deploy_radius(const sim::tactical::TacticalInstance& instance) const {
+        if (!land_content_) return 0;
+        const auto& rules = land_content_->land.reinforcement;
+        if (!rules.enabled || !rules.use_points || !is_ally_of_local(instance.owner)) return 0;
+        const auto* point = rules.point(instance.type_id);
+        return point ? static_cast<double>(point->enabling_radius.raw()) / sim::math::Fixed::scale : 0;
+    }
+    // MM-21: whether a type is a placed land map object rather than a unit.
+    [[nodiscard]] bool land_map_object(const sim::tactical::TypeId type) const { return land_object_names_.contains(type); }
     // No intent leaves the ordinary path in charge. An empty unit list consumes a refused host click.
     [[nodiscard]] std::optional<ui::TacticalIntent> land_garrison_click(const ui::BattleUnit& hit, ui::RightRelease gesture,
         ui::OrderMode mode, ui::Modifiers modifiers, std::span<const sim::EntityId> selected);
@@ -1598,6 +1615,7 @@ private:
     std::map<sim::EntityId, sim::tactical::TypeId> land_reinforcement_stations_;
     // Display-only reinforcement slots by ship index. Keep the marker until its replacement passes scene admission.
     std::map<std::size_t, std::uint32_t> land_point_records_;
+    std::vector<sim::tactical::LandMovementMask> land_passability_bits_;
     std::map<sim::tactical::TypeId, std::string> land_object_names_; // every static row's name, for the report and the undrawn log
     // #7251: the type of every member of every land company the tables hold (the selected ones and those a structure's menu sells).
     std::set<sim::tactical::TypeId> land_member_types_;
