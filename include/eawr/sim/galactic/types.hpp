@@ -412,6 +412,7 @@ struct ControlPlanet {
     math::Fixed capture_reward{};
     std::vector<TacticalBuiltStructure> built_structures; // retained build order, WGT-84
     std::vector<GroundLayoutEntry> ground_layout; // assigned markers, sorted by object identity
+    bool income_ability_terminated{}; // WGEP-170: retained until a qualifying callback
     friend bool operator==(const ControlPlanet&, const ControlPlanet&) = default;
 };
 struct ControlRoute {
@@ -953,6 +954,14 @@ struct IncomeBlocker {
     std::uint64_t first_expired_frame{}; // first GC frame at which it no longer holds
     friend bool operator==(const IncomeBlocker&, const IncomeBlocker&) = default;
 };
+// WGEP-176: source identity is retained independently of its current value.
+struct IncomeModifierIdentity {
+    PlanetId planet{};
+    EntityId source{};
+    std::uint8_t kind{};
+    friend bool operator==(const IncomeModifierIdentity&, const IncomeModifierIdentity&) = default;
+};
+
 // WGEP-10: an income source starts on whatever planet its object is at; an ownership
 // change there ends it for the old owner's objects. The row lasts while the object stays.
 struct IncomeWithdrawal {
@@ -966,6 +975,7 @@ struct IncomeState {
     std::uint64_t random_draws{};
     std::vector<IncomeBlocker> blockers; // ascending (planet, source); only unexpired rows
     std::vector<IncomeWithdrawal> withdrawn; // ascending (planet, source); WGEP-10
+    std::vector<IncomeModifierIdentity> modifier_order; // ascending planet, insertion order within each planet
     friend bool operator==(const IncomeState&, const IncomeState&) = default;
 };
 

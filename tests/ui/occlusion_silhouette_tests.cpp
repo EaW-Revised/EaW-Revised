@@ -92,7 +92,7 @@ void colour_selection() {
     input.type_enabled = true;
     input.lobby_colour = std::array<std::uint8_t, 3>{10, 20, 30};
     input.faction_colour = std::array<std::uint8_t, 3>{200, 150, 100};
-    // OS-05: a multiplayer mode takes the lobby colour; a solo game and a skirmish take the faction colour.
+    // OS-05: a multiplayer mode takes the lobby colour; a solo space game takes the faction colour.
     input.multiplayer_mode = true;
     auto style = ui::occlusion_silhouette_style(input);
     expect(style && style->rgb == std::array<std::uint8_t, 3>{10, 20, 30}, "multiplayer: the lobby colour");
@@ -105,6 +105,34 @@ void colour_selection() {
     input.multiplayer_mode = true;
     input.lobby_colour.reset();
     expect(!ui::occlusion_silhouette_style(input), "no lobby colour: no silhouette");
+}
+
+void land_player_colour() {
+    ui::OcclusionSilhouetteInput input;
+    input.type_enabled = true;
+    input.land_player_view = true;
+    const std::array<std::uint8_t, 3> faction{203, 91, 61};
+    const std::array<std::uint8_t, 3> chosen{37, 149, 211};
+    const std::array<std::uint8_t, 3> captured{119, 17, 93};
+    input.faction_colour = faction;
+    input.lobby_colour = chosen;
+    auto style = ui::occlusion_silhouette_style(input);
+    expect(style && style->rgb == chosen && style->alpha == 0x80, "solo land uses the chosen player tint");
+    input.lobby_colour = captured;
+    input.faction_colour.reset();
+    style = ui::occlusion_silhouette_style(input);
+    expect(style && style->rgb == captured, "new owner needs no faction palette entry");
+    input.lobby_colour.reset();
+    expect(!ui::occlusion_silhouette_style(input), "no colour retains no prior tint");
+    input.faction_colour = faction;
+    style = ui::occlusion_silhouette_style(input);
+    expect(style && style->rgb == faction, "a non-lobby owner keeps its faction colour");
+    input.lobby_colour = chosen;
+    input.dead = true;
+    expect(!ui::occlusion_silhouette_style(input), "a dead land unit loses the overlay");
+    input.dead = false;
+    input.constant_enabled = false;
+    expect(!ui::occlusion_silhouette_style(input), "disabled silhouettes override the chosen tint");
 }
 
 void alpha() {
@@ -128,6 +156,7 @@ int main() {
     constant();
     enable_matrix();
     colour_selection();
+    land_player_colour();
     alpha();
     if (test::ui::failures() != 0) {
         std::cerr << test::ui::failures() << " occlusion silhouette contract(s) failed\n";

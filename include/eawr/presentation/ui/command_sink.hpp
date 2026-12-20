@@ -44,6 +44,8 @@ enum class TacticalVerb : std::uint8_t {
     beacon = 15, // HCB-12: player-owned point placement, no selection.
     gift = 16, // ADR-020: selected mobile controller transfer.
     tactical_superweapon = 17, // HCB-47: the Death Star switch; one unit, `tsw_stage`.
+    land_garrison, // LC-97: entrant roots in units, host in target, entrance bone in index.
+    land_unload,   // LC-98: one host in units, all residents.
 };
 
 // Where an intent came from. Presentation-only: it never enters a command, so a HUD button and
@@ -120,7 +122,7 @@ struct PendingCommand {
 using PendingBuildOption = std::function<const sim::tactical::BuildOption*(sim::EntityId, sim::tactical::TypeId)>;
 [[nodiscard]] sim::tactical::EconomyView pending_economy(sim::tactical::EconomyView snapshot,
     std::span<const PendingCommand> pending, const PendingBuildOption& option_of,
-    std::optional<std::uint64_t> completed_tick = std::nullopt);
+    std::optional<std::uint64_t> completed_tick = std::nullopt, bool pay_as_you_go = false);
 [[nodiscard]] sim::tactical::ProductionCounts pending_production_counts(
     sim::tactical::ProductionCounts base, const sim::tactical::EconomyView& ledger,
     std::uint64_t completed_tick, std::span<const PendingCommand> pending,
@@ -197,6 +199,7 @@ public:
     void note_execution(std::uint64_t sequence, std::uint64_t tick);
     void present_event_gap(std::uint64_t lost_through);
     [[nodiscard]] std::vector<PendingCommand> reservations() const;
+    [[nodiscard]] std::vector<sim::tactical::TypeId> pending_buys(std::uint64_t completed_tick) const;
     [[nodiscard]] bool consumed(const TacticalIntent& intent) const;
     [[nodiscard]] std::uint64_t reservation_revision() const;
 

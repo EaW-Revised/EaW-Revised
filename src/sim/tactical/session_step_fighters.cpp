@@ -40,11 +40,91 @@
 namespace eawr::sim::tactical {
 
 
+core::Result<void> session_detail::Tick::observe_diversion(const SquadronState& state, const LiveUnit& target,
+    const detail::CombatUnit* target_view, const detail::CombatUnit* leader_view, const LiveUnit& leader,
+    const SquadronOutcome& outcome, const auto& find,
+    const detail::MapStage<SquadronState>& minds, const detail::CombatWorld& combat_world, SquadronAttackRefresh& observation) const {
+    using Result = core::Result<void>;
+    const auto& formation = *state.formation;
+    const auto& members = outcome.members;
+    // FT-09: a formation of several squadrons is measured from its middle, for the squadron nearest to it.
+    const auto* flight = outcome.flight;
+    const auto& centre = flight != nullptr ? flight->centre : outcome.centre;
+    const auto& nearest = flight != nullptr ? *flight->leader : leader;
+    const auto* nearest_view = flight != nullptr ? combat_world.find(nearest.state.entity_id) : leader_view;
+    const auto* profile = impl_->motion.squadrons.find_squadron(flight != nullptr ? flight->type : state.squadron_type);
+    if (profile == nullptr || target_view == nullptr || leader_view == nullptr || nearest_view == nullptr) return Result::success();
+    observation.diverted = true;
+    observation.holds_unit = formation.base_target != invalid_entity_id;
+    const bool teamless = members.size() == 1 && members.front() == state.container;
+    observation.counts_in_reach = !teamless && formation.has_reached_done;
+    if (teamless) {
+        const auto theirs = minds.find(formation.attack_target);
+        observation.engaged_by_target = theirs != minds.end() && theirs->second.target == state.container
+            && !(theirs->second.roster.size() == 1 && theirs->second.roster.front() == formation.attack_target);
+        // WMV-17: a lone craft is measured: not inside its minimum distance, and still in reach one second ahead.
+        const auto* combat = leader_view->profile;
+        if (observation.in_attack_reach && combat != nullptr && combat->min_attack_distance.raw() > 0
+            && within_range(leader.state.position, observation.target_position,
+                math::Fixed::from_raw(combat->min_attack_distance.raw() - 1), RangeMetric::planar))
+            observation.in_attack_reach = false;
+        if (observation.in_attack_reach && target.position_history) {
+            const auto ahead = [&](const math::Fixed point, const math::Fixed now, const math::Fixed before) {
+                const auto step = math::subtract(now, before);
+                if (!step) return step;
+                const auto second = math::multiply(step.value(),
+                    math::Fixed::from_raw(static_cast<std::int64_t>(logical_frames_per_second) * math::Fixed::scale));
+                return second ? math::add(point, second.value()) : second;
+            };
+            const auto& before = target.position_history->previous;
+            const auto x = ahead(observation.target_position.x, target.state.position.x, before.x);
+            const auto y = ahead(observation.target_position.y, target.state.position.y, before.y);
+            if (!x || !y) return Result::failure(!x ? x.error() : y.error());
+            observation.in_attack_reach = within_range(leader.state.position,
+                math::Vec3{x.value(), y.value(), observation.target_position.z},
+                observation.effective_reach, RangeMetric::planar);
+        }
+    }
+    if (!observation.visible) {
+        observation.may_plan_on = false;
+        return Result::success();
+    }
+    const bool attack_move = state.diversion == SquadronDiversion::attack_move;
+    const bool escort = state.mode == SquadronMode::escort && !attack_move;
+    const auto range = attack_move ? profile->attack_move_response_range
+        : escort || state.diversion == SquadronDiversion::guard ? profile->guard_chase_range
+        : profile->idle_chase_range;
+    auto hold = formation.base_position;
+    const auto* base = find(formation.base_target);
+    if (base != nullptr) hold = base->state.position;
+    if (attack_move && state.mode != SquadronMode::idle) hold = formation.route_point.value_or(centre);
+    auto unit = *nearest_view;
+    unit.position = nearest.state.position;
+    detail::FormationAttackContext context{true, true, false, &unit};
+    context.attacker_extension = profile->autonomous_move_extension_vs_attacker;
+    if (escort) escort_context(context, base);
+    std::vector<const DurabilityState*> records;
+    for (const auto member : flight != nullptr ? flight->craft : members) {
+        const auto* craft = find(member);
+        if (craft != nullptr && craft->durability) records.push_back(&*craft->durability);
+    }
+    context.members = records;
+    const auto allowance = detail::diversion_range(context, formation.attack_target, range);
+    if (!allowance || !strictly_within_range(centre, hold, *allowance, RangeMetric::planar)) {
+        observation.may_plan_on = false;
+        return Result::success();
+    }
+    auto admitted = detail::formation_can_attack(combat_world, *target_view, range, hold, context);
+    if (!admitted) return Result::failure(admitted.error());
+    observation.may_plan_on = admitted.value();
+    return Result::success();
+}
+
 bool session_detail::Tick::squadron_refresh_skips(const LiveUnit*& target, const CraftProfile*& craft, const SquadronState& state,
     detail::MapStage<SquadronState>& minds, SquadronOutcome& outcome, const EntityId& target_id,
     const std::uint64_t& frame, const LiveUnit*& leader, const detail::CombatWorld& combat_world,
     std::vector<const LiveUnit*>& attack_leaders, std::size_t& index, const LiveUnit*& container,
-    detail::MapStage<CraftState>& crafts, auto& finish_base) {
+    detail::MapStage<CraftState>& crafts, auto& find, auto& finish_base) {
     if (target != nullptr && craft != nullptr && (state.attack_path || state.approach)) {
         const auto& retained = outcome.attack_path ? outcome.attack_path : state.attack_path;
         if (retained && retained->target == target_id && frame < retained->next_refresh_frame
@@ -56,8 +136,8 @@ bool session_detail::Tick::squadron_refresh_skips(const LiveUnit*& target, const
         // No worker writes the shared squadron state or re-runs a flight.
         SquadronAttackPath path = outcome.attack_path ? *outcome.attack_path
             : state.attack_path.value_or(SquadronAttackPath{});
-        if (!state.attack_path) {
-            // FC-44: constructor clock, independent of target scans.
+        if (path.next_refresh_frame == 0) {
+            // FC-44, WMV-17: a formation's clock starts when it is made.
             CombatRandom draw(impl_->setup.seed, frame, state.container, 0xfffe000fU);
             const auto fps = logical_frames_per_second;
             path.next_refresh_frame = frame + fps + draw.uniform(1, fps);
@@ -127,6 +207,24 @@ bool session_detail::Tick::squadron_refresh_skips(const LiveUnit*& target, const
             || !ability_movement_disabled(*impl_->abilities.find(leader->state.type_id), *leader->abilities);
         observation.protected_destination = path.collision_identity != 0
             && path.collision_identity != state.container;
+        if (state.formation->attack_override) {
+            auto held = observe_diversion(state, *target, target_view, leader_view, *leader, outcome,
+                find, minds, combat_world, observation);
+            if (!held) { outcome.error = held.error(); return true; }
+            observation.arrived = !outcome.attack_approach.value_or(state.approach);
+            // FC-72: a diversion plans once when it begins; a fight that has begun owes no first path.
+            if (observation.arrived) path.initialization_pending = false;
+            if (squadron_diversion_ends(path, frame, observation)) {
+                path.next_refresh_frame = frame + logical_frames_per_second;
+                path.target = invalid_entity_id;
+                path.initialization_pending = false;
+                if (observation.arrived) path.stack.clear();
+                outcome.attack_path = std::move(path);
+                outcome.diversion_ended = true;
+                outcome.return_waits = !observation.arrived || !observation.visible;
+                return true;
+            }
+        }
         // Full moving-escort copying/guard threshold, per-member mapping
         // and exceptional attack-positioning producers remain UFS-34/36.
         const bool refresh = refresh_squadron_attack_path(path, frame, observation);
@@ -212,7 +310,7 @@ void session_detail::Tick::prepare_squadron_outcomes_partition(const std::size_t
             && squadron_inputs[index]->members.front() == squadron_inputs[index]->container;
         if (const auto mind = minds.find(squadron_inputs[index]->container);
             !solo && mind != minds.end() && mind->second.idle_cell) {
-            outcome.centre = mind->second.anchor;
+            outcome.centre = idle_hold(mind->second);
         }
         outcome.rotation = container->state.rotation;
         outcome.transform = container->placement_cache->matrix;
@@ -248,7 +346,7 @@ void session_detail::Tick::prepare_squadron_outcomes_partition(const std::size_t
                 // WMV-11/18: done records history only for the sole base,
                 // after ordinary flight; an override cannot complete it.
                 if ((state.formation->complete && state.formation->has_reached_done)
-                    || state.formation->attack_override || state.mode == SquadronMode::move
+                    || state.formation->attack_override || state.formation->wait || state.mode == SquadronMode::move
                     || outcome.attack_approach.value_or(state.approach)) return;
                 // WMV-18 seam: FM-24's arrived escort hold stands in for
                 // its base path. A distant escort is not done at birth.
@@ -300,7 +398,7 @@ void session_detail::Tick::prepare_squadron_outcomes_partition(const std::size_t
                 if (route.nodes.size() < 2 || segment >= route.nodes.size() - 1)
                     outcome.attack_approach = false;
             }
-            if (squadron_refresh_skips(target, craft, state, minds, outcome, target_id, frame, leader, combat_world, attack_leaders, index, container, crafts, finish_base)) continue;
+            if (squadron_refresh_skips(target, craft, state, minds, outcome, target_id, frame, leader, combat_world, attack_leaders, index, container, crafts, find, finish_base)) continue;
             finish_base();
         }
     }
@@ -469,6 +567,39 @@ core::Result<void> session_detail::Tick::commit_squadron_outcomes(std::vector<co
         if (outcome.attack_approach) minds.at(container).approach = *outcome.attack_approach;
         if (outcome.attack_hardpoint && minds.at(container).formation)
             minds.at(container).formation->attack_hardpoint = *outcome.attack_hardpoint;
+        if (outcome.diversion_ended) {
+            auto& state = minds.at(container);
+            const auto& held = *state.formation;
+            const auto dropped = held.attack_target;
+            const auto& leader = *find(outcome.members.front());
+            const auto* craft = impl_->motion.squadrons.find_craft(leader.state.type_id);
+            const auto layer_z = craft != nullptr ? craft->layer_z : held.base_position.z;
+            state.cell.reset();
+            state.joined = false;
+            const bool waits = outcome.flight != nullptr ? outcome.flight->waits : outcome.return_waits;
+            std::uint64_t scanned = tick + 3;
+            for (const auto member : outcome.members) {
+                const auto& combat = find(member)->combat;
+                if (combat) scanned = std::max(scanned, combat->next_scan_frame);
+            }
+            if (waits) {
+                // The craft keep the target while it is in their reach (FS-20's tail).
+                wait_to_return(state, {scanned + 1, {leader.state.position.x, leader.state.position.y, layer_z}});
+            } else {
+                for (const auto member : outcome.members) {
+                    auto& combat = survivors[static_cast<std::size_t>(find(member) - survivors.data())].combat;
+                    if (!combat || combat->attack_target != dropped) continue;
+                    combat->attack_target = invalid_entity_id;
+                    combat->attack_hardpoint = no_hardpoint;
+                    combat->direct = false;
+                }
+                if (state.target == dropped) {
+                    state.target = invalid_entity_id;
+                    state.target_hardpoint = attack_hull;
+                }
+                return_from_diversion(state, leader.state.position, layer_z);
+            }
+        }
         if (completed_bases[index] != 0) {
             auto& state = minds.at(container);
             if (completed_bases[index] == 1 || state.idle_cell) {
@@ -497,6 +628,158 @@ core::Result<void> session_detail::Tick::commit_squadron_outcomes(std::vector<co
     squadrons = std::move(kept);
     mark("squadron_commit", false);
     return core::Result<void>::success();
+}
+
+
+core::Result<std::vector<SquadronFlightView>> session_detail::Tick::view_squadron_flights(
+    const std::vector<const Squadron*>& squadron_inputs, const detail::MapStage<SquadronState>& minds,
+    const auto& find, std::vector<SquadronOutcome>& outcomes) const {
+    using Result = core::Result<std::vector<SquadronFlightView>>;
+    std::map<std::pair<std::uint64_t, EntityId>, std::vector<std::pair<std::uint32_t, std::size_t>>> formations;
+    for (std::size_t index = 0; index < squadron_inputs.size(); ++index) {
+        const auto mind = minds.find(squadron_inputs[index]->container);
+        if (mind == minds.end() || !mind->second.formation) continue;
+        const auto& held = *mind->second.formation;
+        if (held.flight && held.attack_override && !held.wait)
+            formations[{held.flight->since, held.flight->founder}].emplace_back(held.flight->place, index);
+    }
+    std::vector<SquadronFlightView> views;
+    std::vector<std::pair<std::size_t, std::size_t>> flown; // squadron, view
+    for (auto& [name, places] : formations) {
+        if (places.size() < 2) continue;
+        std::sort(places.begin(), places.end());
+        SquadronFlightView view;
+        std::vector<std::pair<math::Vec3, std::size_t>> centres;
+        for (const auto& [place, index] : places) {
+            std::optional<FlightBox> span;
+            for (const auto member : squadron_inputs[index]->members) {
+                const auto* craft = find(member);
+                if (craft == nullptr) continue;
+                const auto& at = craft->state.position;
+                if (!span) span = FlightBox{at, at};
+                span->low = {std::min(span->low.x, at.x), std::min(span->low.y, at.y), std::min(span->low.z, at.z)};
+                span->high = {std::max(span->high.x, at.x), std::max(span->high.y, at.y), std::max(span->high.z, at.z)};
+                view.craft.push_back(member);
+            }
+            if (!span || find(squadron_inputs[index]->container) == nullptr) continue;
+            centres.emplace_back(math::Vec3{math::Fixed::from_raw(midpoint(span->low.x.raw(), span->high.x.raw())),
+                math::Fixed::from_raw(midpoint(span->low.y.raw(), span->high.y.raw())),
+                math::Fixed::from_raw(midpoint(span->low.z.raw(), span->high.z.raw()))}, index);
+        }
+        if (centres.size() < 2) continue;
+        std::int64_t x = 0, y = 0, z = 0;
+        for (const auto& [centre, index] : centres) {
+            x += centre.x.raw();
+            y += centre.y.raw();
+            z += centre.z.raw();
+        }
+        const auto count = static_cast<std::int64_t>(centres.size());
+        view.centre = {math::Fixed::from_raw(x / count), math::Fixed::from_raw(y / count), math::Fixed::from_raw(z / count)};
+        std::optional<math::Fixed> shortest;
+        for (const auto& [centre, index] : centres) {
+            const auto away = math::length(math::Vec3{math::Fixed::from_raw(centre.x.raw() - view.centre.x.raw()),
+                math::Fixed::from_raw(centre.y.raw() - view.centre.y.raw()), math::Fixed::from_raw(centre.z.raw() - view.centre.z.raw())});
+            if (!away) return Result::failure(away.error());
+            flown.emplace_back(index, views.size());
+            if (shortest && away.value() >= *shortest) continue;
+            shortest = away.value();
+            const auto& members = squadron_inputs[index]->members;
+            view.leader = find(*std::find_if(members.begin(), members.end(), [&](const EntityId id) { return find(id) != nullptr; }));
+            view.type = minds.read(squadron_inputs[index]->container).squadron_type;
+        }
+        views.push_back(std::move(view));
+    }
+    for (const auto& [index, view] : flown) outcomes[index].flight = &views[view];
+    return Result::success(std::move(views));
+}
+
+core::Result<void> session_detail::Tick::join_squadron_flights(detail::MapStage<SquadronState>& minds,
+    const std::vector<Squadron>& squadrons, const auto& find) const {
+    using Result = core::Result<void>;
+    struct Formation {
+        SquadronFlight name;
+        std::vector<std::pair<std::uint32_t, const Squadron*>> places;
+        std::optional<FlightBox> box;
+    };
+    using Order = std::tuple<SquadronMode, SquadronDiversion, EntityId, EntityId, std::uint32_t>;
+    std::map<std::pair<std::uint64_t, EntityId>, Formation> formations;
+    for (const auto& squadron : squadrons) {
+        const auto mind = minds.find(squadron.container);
+        if (mind == minds.end() || !mind->second.formation) continue;
+        const auto& held = *mind->second.formation;
+        const bool diverted = held.attack_override && held.attack_target != invalid_entity_id
+            && held.base_target != invalid_entity_id && !held.wait;
+        if (!diverted) {
+            if (held.flight && !held.wait) minds.at(squadron.container).formation->flight.reset();
+            continue;
+        }
+        if (!held.flight) minds.at(squadron.container).formation->flight = SquadronFlight{tick, squadron.container, 0};
+        const auto flight = *minds.read(squadron.container).formation->flight;
+        auto& formation = formations[{flight.since, flight.founder}];
+        formation.name = flight;
+        formation.places.emplace_back(flight.place, &squadron);
+    }
+    // The formation made first takes the others in (the map's order); its leader stands for it.
+    std::map<Order, std::vector<Formation*>> orders;
+    for (auto& [name, formation] : formations) {
+        std::sort(formation.places.begin(), formation.places.end());
+        const auto& state = minds.read(formation.places.front().second->container);
+        if (!state.attack_path || state.attack_path->next_refresh_frame == 0) continue;
+        orders[{state.mode, state.diversion, state.formation->base_target, state.formation->attack_target,
+            state.formation->attack_hardpoint}].push_back(&formation);
+    }
+    const auto box_of = [&](Formation& formation) -> Result {
+        for (const auto member : formation.places.front().second->members) {
+            const auto* craft = find(member);
+            if (craft == nullptr) continue;
+            const auto* profile = impl_->combat.find(craft->state.type_id);
+            auto placed = unit_transform(*craft);
+            if (!placed) return Result::failure(placed.error());
+            auto size = craft_world_box(profile != nullptr ? profile->collision : std::nullopt, placed.value());
+            if (!size) return Result::failure(size.error());
+            const auto& [low, high] = size.value();
+            if (!formation.box) formation.box = size.value();
+            formation.box->low = {std::min(formation.box->low.x, low.x), std::min(formation.box->low.y, low.y), std::min(formation.box->low.z, low.z)};
+            formation.box->high = {std::max(formation.box->high.x, high.x), std::max(formation.box->high.y, high.y), std::max(formation.box->high.z, high.z)};
+        }
+        return Result::success();
+    };
+    const auto& table = impl_->motion.squadrons;
+    const auto speeds_of = [&](const Formation& formation) {
+        const auto& squadron = *formation.places.front().second;
+        const auto* profile = table.find_squadron(minds.read(squadron.container).squadron_type);
+        const auto* first = find(squadron.members.front());
+        const auto* craft = first != nullptr ? table.find_craft(first->state.type_id) : nullptr;
+        const auto own = craft != nullptr ? craft->max_speed : math::Fixed{};
+        return profile != nullptr ? std::pair{profile->formation_min_speed, profile->formation_merge_max_speed.value_or(own)}
+                                  : std::pair{math::Fixed{}, math::Fixed{}};
+    };
+    for (auto& [order, group] : orders) {
+        if (group.size() < 2) continue;
+        for (auto* formation : group)
+            if (auto sized = box_of(*formation); !sized) return sized;
+        std::vector<std::uint8_t> taken(group.size());
+        for (std::size_t index = 0; index < group.size(); ++index) {
+            if (taken[index] != 0 || !group[index]->box) continue;
+            auto& formation = *group[index];
+            const auto [min_speed, max_speed] = speeds_of(formation);
+            auto place = formation.places.back().first;
+            const auto clock = minds.read(formation.places.front().second->container).attack_path->next_refresh_frame;
+            for (std::size_t other = index + 1; other < group.size(); ++other) {
+                if (taken[other] != 0 || !group[other]->box) continue;
+                const auto [other_min, other_max] = speeds_of(*group[other]);
+                if (!formation_speeds_suit(min_speed, max_speed, other_min, other_max)
+                    || !flight_boxes_meet(*formation.box, *group[other]->box)) continue;
+                taken[other] = 1;
+                for (const auto& [old, squadron] : group[other]->places) {
+                    auto& state = minds.at(squadron->container);
+                    state.formation->flight = SquadronFlight{formation.name.since, formation.name.founder, ++place};
+                    if (state.attack_path) state.attack_path->next_refresh_frame = clock;
+                }
+            }
+        }
+    }
+    return Result::success();
 }
 
 
@@ -552,13 +835,24 @@ core::Result<void> session_detail::Tick::prepare_squadron_outcomes(detail::MapSt
         std::vector<SquadronOutcome> outcomes(squadron_inputs.size());
         std::vector<std::uint8_t> completed_bases(squadron_inputs.size());
         std::vector<std::pair<std::size_t, PlayerId>> final_killers(squadron_inputs.size());
+        auto flights = view_squadron_flights(squadron_inputs, minds, find, outcomes);
+        if (!flights) return core::Result<void>::failure(flights.error());
         const auto grouped = executor.execute_phase("squadrons", tick_partition_count, [&](const std::size_t partition) {
             prepare_squadron_outcomes_partition(partition, squadron_inputs, outcomes, find, minds, final_killers, squadron_table, completed_bases, movement_starts, movement_steps, combat_world, attack_leaders, crafts, frame);
         });
         if (!grouped) {
             return core::Result<void>::failure(grouped.error());
         }
+        for (auto& outcome : outcomes) {
+            if (!outcome.diversion_ended) continue;
+            for (const auto member : outcome.members) {
+                const auto& combat = find(member)->combat;
+                outcome.return_waits = outcome.return_waits || (combat && combat->attack_target == invalid_entity_id);
+            }
+            if (outcome.flight != nullptr) outcome.flight->waits = outcome.flight->waits || outcome.return_waits;
+        }
         if (auto result = commit_squadron_outcomes(squadron_inputs, outcomes, minds, find, final_killers, completed_bases, survivors, instances, squadrons); !result) return result;
+        if (auto joined = join_squadron_flights(minds, squadrons, find); !joined) return joined;
     }
 
     return core::Result<void>::success();

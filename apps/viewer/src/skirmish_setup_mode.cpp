@@ -1250,6 +1250,14 @@ void SkirmishSetupMode::State::filter_maps() {
 void SkirmishSetupMode::State::refresh_map(const int index) {
     if (index < 0 || static_cast<std::size_t>(index) >= maps.size()) return;
     selected = index;
+    // #10946: a land map is listed from its header; this one map is decoded now that it is shown.
+    if (auto& listed = maps[static_cast<std::size_t>(index)]; listed.pending) {
+        if (const auto* decoded = all_maps.resolve(listed.path)) listed = *decoded;
+        if (!listed.unavailable.empty()) {
+            list->set_item_text(index, text(listed.name) + String(" (") + caption(model::SetupText::unavailable) + String(")"));
+            list->set_item_tooltip(index, text(listed.unavailable));
+        }
+    }
     const auto& map = maps[static_cast<std::size_t>(index)];
     skirmish::repair_setup_selection(selection, map);
     list_factions(&map);

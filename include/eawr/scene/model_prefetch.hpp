@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/assets/assets.hpp"
+#include "eawr/scene/scene.hpp"
 #include "eawr/vfs/vfs_fwd.hpp"
 
 #include <condition_variable>
@@ -28,6 +29,7 @@ struct ModelPrefetchOptions final {
     std::uint64_t window_bytes{};
     // Called on a reader thread before it decodes a path; tests use it to block or count decodes.
     std::function<void(std::string_view)> decode_hook;
+    VfsAssetCache::StoreHandle store; // the store the readers decode into; null: the mount's
 };
 
 struct ModelPrefetchStats final {

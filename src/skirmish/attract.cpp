@@ -78,12 +78,9 @@ std::string attract_map_path(const std::string& name) {
     return std::move(canonical).value();
 }
 
-namespace {
+namespace detail {
 
-// One mini of a chunk payload: its id byte, its size byte, then that many bytes. The first of an id
-// wins (the same as the other chunk readers).
-[[nodiscard]] std::optional<std::span<const std::byte>> mini_of(const std::vector<std::byte>& payload,
-                                                                const std::uint8_t id) {
+std::optional<std::span<const std::byte>> mini_of(const std::vector<std::byte>& payload, const std::uint8_t id) {
     std::size_t offset = 0;
     while (offset + 2 <= payload.size()) {
         const auto mini_id = static_cast<std::uint8_t>(payload[offset]);
@@ -96,10 +93,7 @@ namespace {
     return std::nullopt;
 }
 
-// The binary32 bit pattern of the index-th value of a mini, little-endian; nullopt for a short
-// mini, an infinity or a NaN.
-[[nodiscard]] std::optional<std::uint32_t> binary32_bits(const std::span<const std::byte> bytes,
-                                                         const std::size_t index = 0) {
+std::optional<std::uint32_t> binary32_bits(const std::span<const std::byte> bytes, const std::size_t index) {
     if (bytes.size() < (index + 1U) * 4U) return std::nullopt;
     std::uint32_t bits{};
     for (std::size_t byte = 0; byte < 4; ++byte) {
@@ -108,6 +102,13 @@ namespace {
     if (((bits >> 23U) & 0xFFU) == 0xFFU) return std::nullopt;
     return bits;
 }
+
+} // namespace detail
+
+namespace {
+
+using detail::binary32_bits;
+using detail::mini_of;
 
 // A positive normal number: sign clear, exponent neither zero nor all ones.
 [[nodiscard]] bool positive_normal(const std::uint32_t bits) noexcept {

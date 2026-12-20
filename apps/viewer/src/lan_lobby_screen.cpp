@@ -2,6 +2,7 @@
 #include "eawr/mods/game_layout.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/platform/setup_map_facts.hpp"
+#include "eawr/skirmish/land_start.hpp"
 #include "viewer_load_notes.hpp"
 #include "viewer_mounted_mods.hpp"
 #include "lan_lobby_screen_internal.hpp"
@@ -123,8 +124,10 @@ bool EawrLanLobby::build(Options options, const skirmish::SetupMapCache* shared_
     query.kind = skirmish::setup_map_kind(options_.domain);
     query.custom.reset();
     const auto* shared = shared_maps ? shared_maps->find(filesystem, *resources.content->catalog, query) : nullptr;
-    if (shared) resources.maps = *shared;
-    else {
+    if (shared) {
+        resources.maps = *shared;
+        resources.resolve_map = shared_maps->resolver();
+    } else {
         std::string land_failure;
         auto maps = skirmish::setup_domain_maps(filesystem, *resources.content->catalog, query,
             skirmish::land_skirmish_enabled, &land_failure, platform::process_setup_map_facts_store().get());
@@ -134,6 +137,8 @@ bool EawrLanLobby::build(Options options, const skirmish::SetupMapCache* shared_
             return false;
         }
         resources.maps = std::move(maps).value();
+        resources.resolve_map = skirmish::land_setup_resolver(resources.content->filesystem, resources.content->catalog,
+            platform::process_setup_map_facts_store());
     }
 
     auto dialogs = data::load_dialog_catalog(filesystem);
@@ -429,6 +434,7 @@ void EawrLanLobby::on_item_selected(const int64_t index, String id) {
     if (gadget == "IDC_STAGING_MAP_LIST") {
         if (index >= 0 && static_cast<std::size_t>(index) < impl.listed.size()) {
             const auto chosen = impl.listed[static_cast<std::size_t>(index)];
+            resources.decode_map(chosen);
             if (!lan_map_supports_rows(resources.maps[chosen], impl.selection.slots)) {
                 note_chat(model::ChatKind::error, "Choose a map with a player row for every human.");
                 if (auto* list = EAWR_CONTROL(EawrUiList, "IDC_STAGING_MAP_LIST")) {

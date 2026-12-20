@@ -453,7 +453,7 @@ report's `ai` lists its players, Lua load and the engine calls it could not make
 - `--eawr-perf-render-timing-sync` (with `--eawr-perf-trace`): read the render times with the main-thread getters, as traces
   did before. Each read synchronizes with the render thread, so the traced frames include that stall; use it only to compare
   with older traces.
-- `--eawr-frame-diag` (legacy EAWR-8058) (P3; `--eawr-frame-diag-csv <path>` writes the joined frames, `--eawr-frame-diag-calibrate` reads the
+- `--eawr-frame-diag` (legacy EAWR-8058) (P3; `--eawr-frame-diag-csv <path>` writes the joined frames of the whole run (front end, galaxy and battles) when the game ends through its Exit Game button or a closed window, not when the process is killed; the folder is created, `--eawr-frame-diag-calibrate` reads the
   old main-thread getters too): frame entry/exit timing, the render CPU/GPU time read inside a render-thread callback (no per-frame
   synchronization of the Separate render thread), the session-lock wait, stale frames and pipeline compilations, as the `frame_diag`
   object of the report. GPU samples have no source frame identifier and are reported separately from matched CPU frames.

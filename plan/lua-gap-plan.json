@@ -2952,7 +2952,6 @@
    "names": [
     "Set_Check_Contested_Space",
     "Set_Event_Parameter",
-    "Set_Importance",
     "Set_Reward_Parameter"
    ],
    "owner_lane": "sk",

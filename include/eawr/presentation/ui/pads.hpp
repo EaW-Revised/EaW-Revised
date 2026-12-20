@@ -10,6 +10,22 @@
 
 namespace eawr::presentation::ui {
 
+// LC-108: a placed seller has a static model and no physical unit row.
+// Identify it from the loaded offers across factions. Availability and the
+// current owner's menu govern purchases separately.
+[[nodiscard]] inline bool placed_research_model(const sim::tactical::EconomyRules& rules,
+    const sim::tactical::CaptureProfile& point, const sim::tactical::PadState& state) noexcept {
+    if (point.build_pad || !point.captures || state.constructed || state.under_construction) return false;
+    auto menu = std::lower_bound(rules.menus.begin(), rules.menus.end(), point.type,
+        [](const auto& row, auto type) { return row.station < type; });
+    for (; menu != rules.menus.end() && menu->station == point.type; ++menu) {
+        if (!menu->station_producer) continue;
+        for (const auto& option : menu->options)
+            if (option.kind == sim::tactical::BuildKind::upgrade && rules.capture_upgrade(option.type)) return true;
+    }
+    return false;
+}
+
 // WBP-35, WSU-10: the hidden parent resolves to UC first, then its completed child.
 [[nodiscard]] inline sim::EntityId pad_pick_target(const sim::EntityId pad, const bool hidden,
     const sim::EntityId constructing, const sim::EntityId constructed) noexcept {

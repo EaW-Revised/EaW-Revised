@@ -69,6 +69,8 @@ public:
     // Start (the request is then taken with take_start()).
     [[nodiscard]] Action poll();
     [[nodiscard]] std::optional<presentation::ui::CampaignStartRequest> take_start();
+    // What Start would request now; nothing while Start is off.
+    [[nodiscard]] std::optional<presentation::ui::CampaignStartRequest> selected_request() const;
 
     // Test and report seams: the model, a gadget by its resource name, one line of facts.
     [[nodiscard]] const presentation::ui::CampaignSetupModel* model() const noexcept { return model_.get(); }

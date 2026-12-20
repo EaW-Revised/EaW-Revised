@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 #include <variant>
+#include "eawr/core/stop_thread.hpp"
 
 namespace eawr::scene {
 
@@ -415,8 +416,12 @@ struct VfsAssetCache::ModelStore final {
     }
 };
 
-VfsAssetCache::VfsAssetCache(const vfs::Vfs& filesystem)
-    : filesystem_(&filesystem), models_(filesystem.attachment<ModelStore>()) {
+VfsAssetCache::StoreHandle VfsAssetCache::make_private_store() { return std::make_shared<ModelStore>(); }
+
+VfsAssetCache::VfsAssetCache(const vfs::Vfs& filesystem) : VfsAssetCache(filesystem, StoreHandle{}) {}
+
+VfsAssetCache::VfsAssetCache(const vfs::Vfs& filesystem, StoreHandle store)
+    : filesystem_(&filesystem), models_(store ? std::move(store) : filesystem.attachment<ModelStore>()) {
     if (!models_->census_enabled.load(std::memory_order_relaxed)) return;
     std::lock_guard lock(models_->mutex);
     census_next_ = models_->census_wrappers;
@@ -554,7 +559,7 @@ std::shared_ptr<const VfsAssetCache::Loaded> VfsAssetCache::loaded_model(const s
         // The file hash of a larger model runs on its own thread beside the parse (both only read `bytes`); the join below
         // is the only place this thread waits for it. Declared after `bytes`, so it is joined before they are released.
         std::string beside_sha;
-        std::jthread sha_thread;
+        core::jthread sha_thread;
         // A hash the store already holds for this exact source: used instead of hashing the bytes (G6). Never in a view with a
         // content contract (a multiplayer preparation view hashes the verified bytes it reads).
         std::string cached_sha;
@@ -588,7 +593,7 @@ std::shared_ptr<const VfsAssetCache::Loaded> VfsAssetCache::loaded_model(const s
                 }
                 if (cached_sha.empty() && bytes->value().size() >= beside_sha_min_bytes) {
                     try {
-                        sha_thread = std::jthread([&beside_sha, &data = bytes->value()] {
+                        sha_thread = core::jthread([&beside_sha, &data = bytes->value()] {
                             beside_sha = sim::sha256_hex(std::span<const std::uint8_t>(
                                 reinterpret_cast<const std::uint8_t*>(data.data()), data.size()));
                         });
@@ -924,8 +929,9 @@ void VfsAssetCache::begin_galactic_preparation() {
     models_->change_policy(ModelStore::Policy::preparation, 0, retired);
 }
 
-VfsAssetCache::ModelPreparationScope::ModelPreparationScope(const vfs::Vfs& filesystem, const std::uint64_t bytes, const bool bounded) {
-    auto store = filesystem.attachment<ModelStore>();
+VfsAssetCache::ModelPreparationScope::ModelPreparationScope(const vfs::Vfs& filesystem, const std::uint64_t bytes, const bool bounded,
+    StoreHandle store) {
+    if (!store) store = filesystem.attachment<ModelStore>();
     std::lock_guard lock(store->mutex);
     if (store->preparation_owner) throw std::logic_error("model preparation window already owned by another preparation");
     if (!bounded) return;

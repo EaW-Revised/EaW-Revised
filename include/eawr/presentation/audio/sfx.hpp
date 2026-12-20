@@ -190,7 +190,7 @@ template<class Samples, class Failures, class Resolved>
 
 using Vec3 = std::array<double, 3>;
 
-// audio.xml's space factors and the engine's fixed maximum distance (BA-10, BA-11).
+// Tactical audio.xml factors and the engine's fixed maximum distance (BA-10, BA-11).
 struct Space3D final {
     double saturation_factor{};  // Audio_Space_3D_Saturation_Distance_Mod
     double rolloff_factor{};     // Audio_Space_3D_Rolloff_Distance_Mod
@@ -200,6 +200,7 @@ struct Space3D final {
 // BA-10: authored settings have no sourced missing-tag defaults. Invalid data
 // reports EAWR-AUDIO-0301; the viewer keeps playback in its 2D path.
 [[nodiscard]] std::optional<Space3D> space_3d(std::span<const Field> fields, std::vector<std::string>& problems);
+[[nodiscard]] std::optional<Space3D> land_3d(std::span<const Field> fields, std::vector<std::string>& problems);
 // SND-46: the ambient behavior must exist, and a locomotor takes precedence over the droid exception.
 [[nodiscard]] constexpr bool ambient_movement_eligible(const bool has_locomotor, const bool moving,
                                                         const bool buzz_droids, const bool ambient_service) noexcept {
@@ -481,6 +482,14 @@ struct MusicEvent final {
     bool internal_loop{}; // WGP-26: stream loops even while the music service is starved.
 };
 [[nodiscard]] MusicEvent parse_music_event(std::string_view name, std::span<const Field> fields);
+// Repeated faction rows use one environment for both playlists. Report a fallback
+// when the TED record name cannot be mapped to an authored music selector.
+struct LandMusicLists final {
+    std::string environment;
+    std::vector<std::string> ambient, battle;
+    bool fallback{};
+};
+[[nodiscard]] LandMusicLists land_music_lists(std::span<const Field> fields, std::string_view environment);
 
 // SND-54: first opposing-faction override, including an authored blank, else default.
 [[nodiscard]] std::string tactical_music_event(std::span<const Field> fields, bool won,

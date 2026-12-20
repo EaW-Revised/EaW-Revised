@@ -85,8 +85,10 @@ public:
     // Records pointer position ahead of GUI ownership without issuing a world action.
     void observe_pointer(const godot::Ref<godot::InputEvent>& event);
     [[nodiscard]] std::optional<ui::BattleUnit> encyclopedia_unit() const;
-    // Focus loss or the pointer leaving: a drag in progress ends without selecting.
+    // Focus loss ends a drag without selecting.
     void cancel() noexcept;
+    // A window exit keeps an ordinary selection gesture and cancels other pointer actions.
+    [[nodiscard]] bool pointer_left();
     // SK-ARR-05: the arrival cinematic clears the local selection.
     void clear_selection() noexcept;
     // The report's "battle_input" member, followed by ",\n".
@@ -231,6 +233,7 @@ public:
     [[nodiscard]] bool selected(sim::EntityId entity) const { return selection_.contains(entity); }
     // The player's current selection, however it was made (click, box, group, Select All, card).
     [[nodiscard]] const std::vector<sim::EntityId>& selection() const noexcept { return selection_.units(); }
+    [[nodiscard]] bool local_order_selection(const LiveSessionView& live) const;
     // #10014: the pointer the pick used this frame, in viewport pixels (a scripted hover included).
     [[nodiscard]] std::optional<std::array<float, 2>> pointer() const noexcept { return pointer_; }
     [[nodiscard]] std::optional<sim::EntityId> hovered_subject() const {
@@ -239,6 +242,7 @@ public:
         return unit.part ? unit.part : unit.entity;
     }
     [[nodiscard]] std::optional<std::array<std::array<double, 2>, 4>> ground_corners(double height) const;
+    void land_minimap_look(double x, double y, bool double_click, const LiveSessionView& live, BattleCamera& view);
     bool minimap_move(double x, double y, bool double_click, LiveSessionView& live);
     // TT-6..TT-13 (#9832, docs/behaviour/tactical-camera-tether.md): the tether camera keeps the tactical camera looking at the
     // first selected unit. update_tether runs once per frame after the live step has composed the unit's presented position,
@@ -282,6 +286,9 @@ private:
         std::array<float, 2> end{};
         bool moved{};
     };
+    [[nodiscard]] bool targeting() const;
+    [[nodiscard]] bool land_targeting() const;
+    [[nodiscard]] ui::SelectionDrag selection_drag(std::array<float, 2> end) const;
     void collect_pick_units(const LiveSessionView& live, const BattleScene& population,
                             std::vector<ui::BattleUnit>& rows) const;
     void refresh_pick_units(const LiveSessionView& live, const BattleScene& population, bool presented);
@@ -329,7 +336,6 @@ private:
                      std::uint32_t hardpoint = sim::tactical::attack_hull,
                      std::optional<sim::math::Vec3> destination = std::nullopt);
     [[nodiscard]] std::vector<sim::EntityId> controlled_selection(const LiveSessionView& live) const;
-    [[nodiscard]] bool local_order_selection(const LiveSessionView& live) const;
     void refresh_cards(const LiveSessionView& live);
     void refresh_hero_types(const units::UnitTables* tables);
     void follow(const LiveSessionView& live, BattleCamera& space);

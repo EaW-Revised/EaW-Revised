@@ -198,6 +198,8 @@ std::optional<ui::OcclusionSilhouetteStyle> LiveSessionView::occlusion_silhouett
     input.constant_enabled = silhouette_settings_.occlusion_silhouettes;
     // OS-03: this pass only sees live units; a death clone and a dead unit are never posed here.
     input.multiplayer_mode = observer_multiplayer();
+    // prepare_land accepts only standalone skirmishes. Keep view-only sessions on their existing mode.
+    input.land_player_view = land_content_ && !options_.view_only;
     input.lobby_colour = player_colour(owner);
     if (const auto faction = ui::faction_colour(silhouette_settings_, player_faction(owner))) {
         // OS-05: the owner faction's resolver colour, as the unit icon tint takes it (WGUI-187).
@@ -223,7 +225,10 @@ std::optional<std::array<std::uint8_t, 3>> LiveSessionView::drag_box_colour() co
     // (also an input of the rule) is not modelled in the tactical view yet; the option alone drives it here.
     const auto* saved = ActiveSettings::get();
     const bool simplified = saved && saved->gameplay.simplified_faction_colours;
-    const auto colour = ui::select_box_colour(faction_colours_, local_faction(), simplified);
+    // Land already loads the effective palette for silhouettes (even when those are disabled).
+    // Keep the choice local to the box so it cannot recolour models, icons or the radar.
+    const auto& palette = land_content_ ? silhouette_settings_ : faction_colours_;
+    const auto colour = ui::select_box_colour(palette, local_faction(), simplified);
     if (!colour) return std::nullopt;
     return std::array<std::uint8_t, 3>{colour->r, colour->g, colour->b};
 }
@@ -373,15 +378,20 @@ const tactical::PadView* LiveSessionView::pad_view(const sim::EntityId entity) c
 bool LiveSessionView::pad_visible(const sim::EntityId entity) const noexcept {
     const auto* pad = pad_view(entity);
     if (pad == nullptr) return true;
+    if (const auto* body = snapshot_index_.instance(entity); body && mobile_builder(body->type_id)) return true;
     const auto* instance = snapshot_index_.instance(entity);
     if (instance == nullptr || !tables_) return false;
     // #7192: a point nobody owns is a map object every player sees, built-on or not; the empty-pad gate below hides a pad from
     // those who do not own it, which would hide a neutral capture point (drawn by its own slot) until someone captured it.
     if (instance->owner == economy_.pads.neutral && !pad->state.under_construction && !pad->state.constructed) return true;
     const auto named = presentation_types_.find(instance->type_id);
-    if (named == presentation_types_.end()) return false;
     // WBP-01/35: empty-pad visibility gates build pads, not ordinary capturable structures.
     const auto* profile = economy_.pads.point(instance->type_id);
+    if (named == presentation_types_.end()) {
+        return land_content_ && !economy_.campaign && !options_.lan && profile
+            && land_capture_models_.contains(instance->type_id)
+            && ui::placed_research_model(economy_, *profile, pad->state);
+    }
     if (profile != nullptr && !profile->build_pad) return true;
     // WBP-35: object visibility and fog remain separate gates.
     if (pad->state.under_construction || pad->state.constructed) return !named->second->hides_when_built_on;
@@ -394,9 +404,17 @@ bool LiveSessionView::pad_action_allowed(const sim::EntityId entity) const {
     const auto* pad = pad_view(entity);
     const auto* instance = snapshot_index_.instance(entity);
     const auto faction = local_faction_id();
+    if (instance && faction && mobile_builder(instance->type_id)) {
+        // WLAB-17 / WBP-19: own, deploying or deployed, without a standing child. The
+        // simulation rechecks the held pose, the site and the proximity rule on the order.
+        if (instance->owner != player_ || (pad && (pad->state.under_construction || pad->state.constructed))) return false;
+        const auto* menu = economy_.menu(instance->type_id, *faction);
+        return menu && !menu->options.empty() && std::any_of(instance->abilities.begin(), instance->abilities.end(),
+            [](const auto& status) { return status.kind == tactical::AbilityKind::deploy && status.active; });
+    }
     if (pad == nullptr || instance == nullptr || !faction || !setup_ || !pad_visible(entity)
         || !is_ally_of_local(instance->owner)
-        || (!options_.reveal && !std::binary_search(snapshot_index_.visible().begin(), snapshot_index_.visible().end(), entity))) return false;
+        || ((!options_.reveal || local_reveal_) && !std::binary_search(snapshot_index_.visible().begin(), snapshot_index_.visible().end(), entity))) return false;
     const auto* profile = economy_.pads.point(instance->type_id);
     const auto* menu = economy_.menu(instance->type_id, *faction);
     if (profile == nullptr || !profile->build_pad || menu == nullptr || menu->options.empty()) return false;
@@ -416,6 +434,8 @@ bool LiveSessionView::pad_action_allowed(const sim::EntityId entity) const {
 sim::EntityId LiveSessionView::pad_selection_target(const sim::EntityId entity) const noexcept {
     if (const auto found = construction_successors_.find(entity); found != construction_successors_.end()) return found->second;
     const auto* pad = pad_view(entity);
+    const auto* body = pad ? snapshot_index_.instance(entity) : nullptr;
+    if (body && mobile_builder(body->type_id)) return entity; // the builder stays selectable beside its structure
     return pad ? ui::pad_pick_target(entity, !pad_visible(entity), pad->state.under_construction, pad->state.constructed) : entity;
 }
 
@@ -424,30 +444,59 @@ const tactical::ConstructionState* LiveSessionView::pad_construction(const sim::
     return found == presented_construction_.end() ? nullptr : &found->second;
 }
 
+std::optional<ui::UnitAbilityState> LiveSessionView::Abilities::land_state(const sim::EntityId unit,
+                                                                          const std::uint32_t ability) const {
+    const auto& snapshot = view_.ability_snapshot_;
+    if (!snapshot) return std::nullopt;
+    const ui::UnitAbilityState disabled{ui::AbilityStatus::disabled};
+    const auto kind = ui::land_toggle_kind(ability);
+    if (kind == tactical::AbilityKind::none || view_.options_.ability_demo || view_.replay_
+        || !view_.land_content_ || !view_.scheduler_ || view_.phase() != Phase::running) return disabled;
+    const auto& land = view_.land_content_->land;
+    if (!land.ability_effects || !land.ability_effects->find(kind)) return disabled;
+    const ui::LandAbilityCards cards{view_.squadron_of_, view_.squadron_members_};
+    const auto lookup = [&](sim::EntityId id) { return space::find_instance(*snapshot, id); };
+    const auto commandable = [&](const tactical::TacticalInstance& company) {
+        if (company.owner != view_.player_ || !view_.can_control(company)
+            || std::none_of(land.companies.begin(), land.companies.end(),
+                [&](const auto& binding) { return binding.type == company.type_id; })) return false;
+        ui::TacticalIntent pending;
+        pending.verb = ui::TacticalVerb::ability;
+        pending.unit_ability = kind;
+        pending.units = {company.entity_id};
+        return !view_.command_pending(pending);
+    };
+    if (kind == tactical::AbilityKind::spread_out)
+        return cards.state(unit, lookup, commandable, view_.land_content_->abilities);
+
+    const auto* feed = dynamic_cast<const platform::StandaloneTacticalFeed*>(view_.session_.get());
+    if (!feed || view_.outcome_ || view_.view_only() || !view_.battle_participant(view_.player_)
+        || snapshot != view_.battle_frame_.latest) return disabled;
+    const auto& visible = view_.snapshot_index_.visible();
+    const auto root_id = cards.root(unit);
+    const auto controlled = [&](const tactical::TacticalInstance& holder) {
+        if (!std::binary_search(visible.begin(), visible.end(), holder.entity_id)) return false;
+        if (holder.entity_id == root_id) return commandable(holder);
+        return holder.owner == view_.player_ && view_.can_control(holder);
+    };
+    if (kind == tactical::AbilityKind::hunt) {
+        const auto allowed = [&](sim::EntityId root, const auto& holders, bool active) {
+            return feed->land_hunt_allowed(snapshot->completed_tick(), root, holders, active);
+        };
+        return cards.hunt_state(unit, lookup, controlled, allowed, view_.land_content_->abilities);
+    }
+    if (kind == tactical::AbilityKind::deploy) {
+        const auto allowed = [&](sim::EntityId root, sim::EntityId member) {
+            return feed->land_deploy_allowed(snapshot->completed_tick(), root, member);
+        };
+        return cards.deploy_state(unit, lookup, controlled, allowed, land, view_.land_content_->abilities);
+    }
+    return disabled;
+}
+
 std::optional<ui::UnitAbilityState> LiveSessionView::Abilities::state(const sim::EntityId unit,
                                                                      const std::uint32_t ability) const {
-    if (view_.options_.land) {
-        const auto& snapshot = view_.ability_snapshot_;
-        if (!snapshot) return std::nullopt;
-        if (ui::ability_name(ability) != "SPREAD_OUT" || view_.options_.ability_demo || view_.replay_
-            || !view_.land_content_ || !view_.scheduler_ || view_.phase() != Phase::running)
-            return ui::UnitAbilityState{ui::AbilityStatus::disabled};
-        const auto& land = view_.land_content_->land;
-        const auto lookup = [&](sim::EntityId id) { return space::find_instance(*snapshot, id); };
-        const auto allowed = [&](const tactical::TacticalInstance& company) {
-            if (company.owner != view_.player_ || !view_.can_control(company)
-                || !land.ability_effects || !land.ability_effects->find(tactical::AbilityKind::spread_out)) return false;
-            if (std::none_of(land.companies.begin(), land.companies.end(),
-                [&](const auto& binding) { return binding.type == company.type_id; })) return false;
-            ui::TacticalIntent pending;
-            pending.verb = ui::TacticalVerb::ability;
-            pending.unit_ability = tactical::AbilityKind::spread_out;
-            pending.units = {company.entity_id};
-            return !view_.command_pending(pending);
-        };
-        return ui::LandSpreadCards{view_.squadron_of_, view_.squadron_members_}.state(
-            unit, lookup, allowed, view_.land_content_->abilities);
-    }
+    if (view_.options_.land) return land_state(unit, ability);
     const tactical::AbilityKind kind = tactical::ability_kind(ui::ability_name(ability));
     // An unsupported ability: a kind the unit's type authors keeps its button, never usable.
     if (kind == tactical::AbilityKind::none) return ui::UnitAbilityState{ui::AbilityStatus::disabled, 1.0, false};
@@ -521,10 +570,19 @@ std::optional<ui::UnitAbilityState> LiveSessionView::Abilities::state(const sim:
 
 void LiveSessionView::Abilities::request(const ui::AbilityRequest& request) {
     if (view_.options_.land) {
-        const auto intent = ui::LandSpreadCards{view_.squadron_of_, view_.squadron_members_}.intent(request, *this);
+        const ui::LandAbilityCards cards{view_.squadron_of_, view_.squadron_members_};
+        const auto intent = cards.intent(request, *this);
         if (intent && view_.scheduler_ && !view_.view_only()
             && (view_.input_sink_ ? *view_.input_sink_ : *view_.scheduler_).issue(*intent)) {
             ++issued_;
+            // BA-52: keep card order for the first speaker. The submitted
+            // roots are sorted and may omit cards that were not ready.
+            auto units = request.units;
+            std::erase_if(units, [&](const auto id) {
+                return !std::binary_search(intent->units.begin(), intent->units.end(), cards.root(id));
+            });
+            view_.ability_clicks_.push_back({intent->unit_ability,
+                intent->ability_action == tactical::AbilityAction::activate, std::move(units), false});
         } else {
             ++refused_;
         }
@@ -580,7 +638,7 @@ const tactical::EconomyView* LiveSessionView::local_economy() const {
                 }
                 for (const auto& menu : economy_.menus) if (const auto* option = menu.find(type)) return option;
                 return nullptr;
-            }, battle_frame_.latest->completed_tick());
+            }, battle_frame_.latest->completed_tick(), economy_.pay_as_you_go);
             pending_economy_state_.tick = battle_frame_.latest->completed_tick();
             pending_economy_state_.revision = revision;
         }
@@ -611,8 +669,22 @@ ui::BuildOptionState LiveSessionView::build_menu_state(const tactical::BuildOpti
     };
     if (session_) {
         std::shared_ptr<const tactical::TacticalSnapshot> research_snapshot;
-        const auto state = ui::build_option_state(option, [&](const tactical::TypeId type) {
-            const auto view = session_->production_view(player_, type);
+        // Ask the payment path about capture targets and pending equivalent vehicle switches.
+        const auto* research = land_research && !options_.lan ? economy_.upgrade(option.type) : nullptr;
+        const bool capture = research && economy_.capture_upgrade(option.type);
+        const auto* standalone = research && (capture || !research->ability_enables.empty())
+            ? dynamic_cast<const platform::StandaloneTacticalFeed*>(session_.get()) : nullptr;
+        if (capture && (!standalone || !pad_visible(producer))) return {false, false};
+        bool allowed = true;
+        auto state = ui::build_option_state(option, [&](const tactical::TypeId type) {
+            platform::LiveSession::ProductionView view;
+            if (standalone && type == option.type) {
+                auto verdict = standalone->land_research_view(player_, producer, type, [&](std::uint64_t tick) {
+                    return scheduler_ ? scheduler_->pending_buys(tick) : std::vector<tactical::TypeId>{};
+                });
+                view = std::move(verdict.first);
+                allowed = verdict.second;
+            } else view = session_->production_view(player_, type);
             // Use the option's own tick for the seller and held upgrades, even if a
             // prerequisite or successor is queried from a later tick.
             if (land_research && type == option.type) research_snapshot = view.snapshot;
@@ -631,6 +703,7 @@ ui::BuildOptionState LiveSessionView::build_menu_state(const tactical::BuildOpti
             }
             return view.counts;
         });
+        state.enabled = state.enabled && allowed;
         return finish(state, research_snapshot.get());
     }
     const auto snapshot = battle_frame_.latest;
@@ -737,6 +810,7 @@ bool LiveSessionView::superweapon_request(const sim::EntityId unit, const sim::t
 }
 
 bool LiveSessionView::hardpoint_repair_allowed(const sim::EntityId station, const std::uint32_t hardpoint) const {
+    if (land_content_) return false; // Land has no paid hardpoint repair command, even for a host with a menu.
     ui::TacticalIntent pending; pending.verb = ui::TacticalVerb::repair_hardpoint; pending.units = {station}; pending.hardpoint = hardpoint;
     if (command_pending(pending)) return false;
     const auto* instance = snapshot_index_.instance(station);
@@ -783,10 +857,13 @@ bool LiveSessionView::buy(const sim::EntityId station, const tactical::TypeId ty
         }
     }
     const auto* instance = snapshot_index_.instance(station);
+    if (instance != nullptr && mobile_builder(instance->type_id)) intent.verb = ui::TacticalVerb::pad_build;
     const auto* menu = instance ? producer_menu(*instance) : nullptr;
     const auto* option = menu ? menu->find(type) : nullptr;
     const auto* ledger = local_economy();
-    if (!option || !ledger || ledger->credits < option->price
+    // PU-15: a queued purchase billed as it builds needs no credits up front; a pad does.
+    const bool billed_later = economy_.pay_as_you_go && intent.verb == ui::TacticalVerb::buy;
+    if (!option || !ledger || (!billed_later && ledger->credits < option->price)
         || !build_menu_state(*option, intent.verb == ui::TacticalVerb::buy ? station : sim::invalid_entity_id).enabled
         || (intent.verb == ui::TacticalVerb::buy && ledger->queues[static_cast<std::size_t>(option->queue)].size() >= economy_.max_queue)) {
         ++economy_requests_.refused; return false;
@@ -823,12 +900,7 @@ bool LiveSessionView::rotate_reinforcement(const double detents) {
     constexpr double degrees_per_detent = 15.0; // WR-X01: owner-requested project constant
     const auto step = scene::fixed_from_binary32(static_cast<float>(std::fmod(detents * degrees_per_detent, 360.0)));
     if (!step) return false;
-    constexpr auto turn = 360 * sim::math::Fixed::scale;
-    auto yaw = (reinforcement_facing().raw() % turn + step.value().raw()) % turn;
-    if (yaw < 0) yaw += turn;
-    deployment_facing_ = sim::math::Fixed::from_raw(yaw);
-    ui::placement_facing_changed(preview_checked_tick_); // #10000: the drawn verdict stays until the new facing answers
-    return true;
+    return ui::rotate_placement(options_.land, reinforcement_facing(), step.value(), deployment_facing_, preview_checked_tick_);
 }
 
 bool LiveSessionView::reinforce(const tactical::TypeId type, const sim::math::Vec3& point) {

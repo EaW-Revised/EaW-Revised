@@ -73,7 +73,13 @@ std::string members_of(const std::vector<sim::EntityId>& units) {
 } // namespace engine_internal
 
 Engine::Engine(std::shared_ptr<Host> host, AiData data, std::vector<PlanDef> plans)
-    : host_(std::move(host)), data_(std::move(data)), plans_(std::move(plans)) {}
+    : host_(std::move(host)), data_(std::move(data)), plans_(std::move(plans)) {
+    // PL-01: the plan draw's walk over the definitions, fixed by their names.
+    std::vector<std::string> names;
+    names.reserve(plans_.size());
+    for (const auto& plan : plans_) names.push_back(upper_case(plan.name));
+    plan_walk_ = plan_walk_order(names);
+}
 
 // ---- Reads ------------------------------------------------------------------------------------
 

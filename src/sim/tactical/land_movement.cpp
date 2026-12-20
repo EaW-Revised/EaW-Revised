@@ -320,6 +320,10 @@ std::optional<LandMovement> LandMovement::from_checkpoint(Checkpoint saved, cons
             || m.profile.acceleration < zero || m.profile.deceleration < zero || m.profile.turn_rate < zero
             || m.profile.min_speed_fraction_for_turn < zero || m.profile.min_speed_fraction_for_turn > one
             || m.profile.close_enough_angle < zero
+            || m.profile.secondary_angle < zero || m.profile.secondary_min < zero
+            || m.profile.secondary_max < m.profile.secondary_min || m.profile.secondary_in_place < zero
+            || (m.profile.secondary_angle == zero && m.secondary_facing != zero)
+            || math::wrap_turn(m.secondary_facing) != m.secondary_facing
             || m.profile.radius < zero || m.speed < zero || m.speed > m.speed_limit()
             || m.transition_frame < zero || m.deployment_frame < zero || m.straggler_best_lag < Fixed::from_raw(-1)
             || m.assigned_speed < zero || m.collision_speed < zero
@@ -900,6 +904,50 @@ bool LandMovement::set_formation(std::size_t index, EntityId lead, Vec2 slot) {
     state_.squads[index].formation = lead; state_.squads[index].formation_slot = lead ? slot : Vec2{};
     return true;
 }
+bool LandMovement::builder_locked(const std::size_t squad) const noexcept {
+    if (squad >= squad_members_.size() || state_.squads[squad].has_formation
+        || state_.squads[squad].generic_team || squad_members_[squad].size() != 1) return false;
+    const auto& member = state_.members[squad_members_[squad].front()];
+    return member.gates.animation_prevents_movement && member.state >= LandWalkState::deploying;
+}
+
+void LandMovement::begin_builder_transition(const std::size_t squad, const bool deploying) {
+    if (squad >= squad_members_.size() || state_.squads[squad].has_formation
+        || state_.squads[squad].generic_team || squad_members_[squad].size() != 1) return;
+    // The command already dropped this order. A retained path, turn or residual
+    // speed must not resume when the last UNDEPLOY visit releases the lock.
+    auto& parent = state_.squads[squad];
+    parent.path = {}; parent.next_node = 0; parent.turning = false; parent.awaiting_splice = false;
+    parent.yielding_to = 0; parent.blocker_progress = 0;
+    parent.speed = {}; parent.assigned_speed = {}; parent.collision_speed = {};
+    auto& member = state_.members[squad_members_[squad].front()];
+    member.next_node = 0; member.transition_frame = {}; member.deployment_frame = {};
+    member.speed = {}; member.stop_velocity = {}; member.assigned_speed = {}; member.collision_speed = {};
+    member.state = deploying ? LandWalkState::deploying : LandWalkState::undeploying;
+    member.gates.animation_prevents_movement = true;
+    member.gates.deployment_almost_finished = false;
+}
+
+void LandMovement::advance_builder(const std::size_t index, const bool first_visit,
+    const std::uint64_t almost, const std::uint64_t held) {
+    if (index >= state_.members.size() || almost > held
+        || held > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max() / Fixed::scale)) return;
+    auto& member = state_.members[index];
+    if (!member.gates.turret_aligned || !builder_locked(member.squad)) return;
+    // Integral logical frames in Q24. Never integrate a rounded clip increment.
+    auto elapsed = static_cast<std::uint64_t>(member.deployment_frame.raw() / Fixed::scale);
+    if (!first_visit && elapsed < held) ++elapsed;
+    member.deployment_frame = Fixed::from_raw(static_cast<std::int64_t>(elapsed) * Fixed::scale);
+    member.gates.deployment_almost_finished = elapsed >= almost;
+    if (!member.gates.deployment_almost_finished) return;
+    if (member.state == LandWalkState::undeploying) {
+        member.state = LandWalkState::stopped;
+        member.deployment_frame = {};
+        member.gates.animation_prevents_movement = false;
+        member.gates.deployment_almost_finished = false;
+    } else member.state = LandWalkState::deployed;
+}
+
 bool LandMovement::set_gates(EntityId object, LandMotionGates gates) {
     for (auto& m : state_.members) if (m.object == object) { m.gates = gates; return true; }
     return false;
@@ -1245,10 +1293,14 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
             auto& p = proposals_[i];
             p = {true, false, m.position, m.facing, m.speed, m.stop_velocity, m.state};
             p.transition_frame = m.transition_frame;
+            p.secondary_facing = m.secondary_facing;
             // WLPA-36/69: only a generic-team member has a terrain record of its own.
             if (s.generic_team) { p.terrain_blocked = parent.terrain_blocked; p.terrain_target = parent.terrain_target; }
             member_visits_[i] = 0;
             p.next_node = m.next_node; p.temporary_next = m.temporary_next;
+            // Hold the actual member pose, including facing. The parent may have
+            // stopped short of its slot and must not steer the construction socket.
+            if (m.gates.animation_prevents_movement && builder_locked(m.squad)) continue;
             Arithmetic a;
             const auto axis = forward(parent.facing);
             Vec2 target;
@@ -1404,6 +1456,21 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
                 if (!s.generic_team && s.has_formation) { if (a.valid) p.position = next; }
                 else if (a.valid && land_segment_admitted(context.grid, m.position, next, m.profile.radius, m.mask)) p.position = next;
                 else { p.speed = zero; p.state = LandWalkState::stopping; p.terrain_blocked = true; p.terrain_target = next; }
+            }
+            // WLPA-102: the visible hull turns independently. Keep the primary heading for
+            // displacement and path tracking, even while the hull catches up after a reversal.
+            const auto& profile = m.profile;
+            // WLPA-90 can also rotate the primary at rest while the corner cosine holds speed at zero.
+            const bool pivot = (!s.generic_team && s.turning) || (p.speed == zero && p.facing != m.facing);
+            if (profile.secondary_angle > zero && allowed
+                && (pivot || (distance > zero && p.speed > zero && maximum > zero && p.state == LandWalkState::moving))) {
+                const auto error_turn = math::wrap_turn(a.sub(heading, m.secondary_facing));
+                const auto coefficient = pivot ? profile.secondary_in_place
+                    : std::clamp(a.mul(a.div(absolute(error_turn), profile.secondary_angle), a.div(p.speed, maximum)),
+                        profile.secondary_min, profile.secondary_max);
+                const auto budget = a.mul(turn, coefficient);
+                p.secondary_facing = math::wrap_turn(a.add(m.secondary_facing,
+                    std::clamp(error_turn, a.sub(zero, budget), budget)));
             }
             // LR13-24: the ordinary moving path consumes a turn budget.
             p.motion_input.turn_fraction_valid = s.generic_team;
@@ -1568,6 +1635,7 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
         member_motion_inputs_[i] = p.motion_input;
         if (m.position != p.position) ++m.progress;
         m.position = p.position; m.facing = p.facing; m.speed = p.speed;
+        m.secondary_facing = p.secondary_facing;
         m.stop_velocity = p.stop_velocity; m.state = p.state;
         if (m.profile.start_clock) m.transition_frame = p.transition_frame;
         m.assigned_speed = p.assigned_speed; m.collision_speed = p.speed; m.terrain_blocked = p.terrain_blocked;

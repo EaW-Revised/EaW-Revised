@@ -107,14 +107,21 @@ bool CorruptionParticles::service_effects(std::span<const viewer::galactic::Gala
         auto [definition, inserted] = systems_.try_emplace(effect.particle_type);
         if (inserted) definition->second = viewer::galactic::load_galactic_particle(*filesystem_, catalog, effect.particle_type);
         if (!definition->second) continue;
-        auto spawned = budget_.spawn(*registry_, *definition->second, ++seed_);
+        // GOL-21: a script may hold hundreds of particle objects, so each reserves what its emitters can fill.
+        const auto capacity = effect.kind == viewer::galactic::GalacticEffectKind::script_particle
+            ? particles::continuous_capacity(*definition->second, 4096) : std::size_t{4096};
+        auto spawned = budget_.spawn(*registry_, *definition->second, ++seed_, capacity);
         if (!spawned) { failure = core::format_diagnostic(spawned.error()); return false; }
         if (!spawned.value()) continue;
         const auto handle = *spawned.value();
         particles::EmitterFrame frame;
         frame.origin = {effect.position->x, effect.position->y, effect.position->z};
+        // GOL-21: an attached particle object's authored offsets turn with its planet. Its Scale_Factor changes neither
+        // them nor the particle sizes (matched against the original's picture).
+        const bool attached = effect.kind == viewer::galactic::GalacticEffectKind::script_particle;
+        if (attached && effect.turned) frame.basis = {{0.0F, 1.0F, 0.0F}, {-1.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 1.0F}};
         const auto posed = registry_->set_frame(handle, frame);
-        const auto scaled = registry_->set_dynamic(handle, effect.scale, 1);
+        const auto scaled = registry_->set_dynamic(handle, attached ? 1.0F : effect.scale, 1);
         if (!posed || !scaled) { failure = core::format_diagnostic(!posed ? posed.error() : scaled.error()); return false; }
         // Catch up once only when the WGP-03 animation clock is advancing.
         const auto caught_up = viewer::galactic::catch_up_corruption_effect(
@@ -123,9 +130,12 @@ bool CorruptionParticles::service_effects(std::span<const viewer::galactic::Gala
         one_shots_.emplace(effect.sequence, OneShot{handle, born, effect.lifetime_seconds, false});
         ++one_shots_started_;
     }
+    // Objects attached together expire together; end them in the same slices they are created in.
+    std::size_t endings = viewer::galactic::script_particles_per_service;
     for (auto it = one_shots_.begin(); it != one_shots_.end();) {
         auto& effect = it->second;
-        if (!effect.draining && effect.lifetime && age(effect.born) >= *effect.lifetime) {
+        if (!effect.draining && endings > 0 && effect.lifetime && age(effect.born) >= *effect.lifetime) {
+            --endings;
             const auto detached = budget_.detach(*registry_, effect.handle);
             if (!detached) { failure = core::format_diagnostic(detached.error()); return false; }
             if (detached.value() == particles::EffectDetachState::released) { it = one_shots_.erase(it); continue; }
@@ -144,7 +154,7 @@ bool CorruptionParticles::service_effects(std::span<const viewer::galactic::Gala
 }
 
 bool CorruptionParticles::service_model_particles(const std::span<const GalacticModelParticle> desired,
-    const FixedCamera& camera, const double elapsed, std::string& failure) {
+    const bool backdrop, const FixedCamera& camera, const double elapsed, std::string& failure) {
     const auto key_of = [](const GalacticModelParticle& item) { return std::pair{item.object, item.ordinal}; };
     for (auto it = model_particles_.begin(); it != model_particles_.end();) {
         const auto found = std::find_if(desired.begin(), desired.end(), [&](const auto& item) {
@@ -165,24 +175,28 @@ bool CorruptionParticles::service_model_particles(const std::span<const Galactic
             if (inserted) {
                 if (auto bytes = filesystem_->open(item.effect)) {
                     if (auto loaded = particles::load_alo(bytes.value(), std::string(item.effect)); loaded) {
-                        if (std::none_of(loaded.value().emitters.begin(), loaded.value().emitters.end(),
-                                [](const auto& emitter) { return emitter.mesh_mode != particles::MeshSpawnMode::disabled; })) {
-                            // Backdrop model effects (layers above the planets) are the galaxy shooting-star path.
-                            loaded.value().base_level_sampling = true;
-                            entry->second = std::move(loaded.value());
-                        }
+                        // Backdrop model effects (layers above the planets) are the galaxy shooting-star path.
+                        loaded.value().base_level_sampling = backdrop;
+                        entry->second = std::move(loaded.value());
                     }
                 }
-                if (!entry->second) std::clog << "galactic model particle could not be loaded or needs a mesh binding: "
-                                              << item.effect << '\n';
+                if (!entry->second) std::clog << "galactic model particle could not be loaded: " << item.effect << '\n';
             }
             if (!entry->second || entry->second->emitters.empty()) continue;
+            const bool needs_mesh = std::any_of(entry->second->emitters.begin(), entry->second->emitters.end(),
+                [](const auto& emitter) { return emitter.mesh_mode != particles::MeshSpawnMode::disabled; });
+            if (needs_mesh && !item.mesh) continue;
             const auto capacity = particles::continuous_capacity(*entry->second, 4096);
-            auto spawned = budget_.spawn(*registry_, *entry->second, ++seed_, capacity);
+            auto spawned = budget_.spawn(*registry_, *entry->second, ++seed_, capacity,
+                needs_mesh ? std::optional(item.mesh->binding) : std::nullopt);
             if (!spawned) { failure = core::format_diagnostic(spawned.error()); return false; }
             if (!spawned.value()) continue;
             live = model_particles_.emplace(key, ModelParticle{*spawned.value(), std::string(item.model),
-                std::string(item.effect)}).first;
+                std::string(item.effect), needs_mesh}).first;
+        }
+        if (live->second.meshed) {
+            auto placed = registry_->set_mesh_frame(live->second.handle, item.mesh_frame);
+            if (!placed) { failure = core::format_diagnostic(placed.error()); return false; }
         }
         auto posed = registry_->set_frame(live->second.handle, item.frame);
         if (!posed) { failure = core::format_diagnostic(posed.error()); return false; }

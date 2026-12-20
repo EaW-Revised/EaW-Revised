@@ -347,27 +347,22 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
     // `model` is the view of the very snapshot the recipe keeps (the ModelUpload overload); any other view (a derived copy)
     // keeps the serialised path below.
     if (authoritative && &model.original == resource.recipe->model.snapshot().get()) {
-        // The identity is built and hashed on a pool worker from shared immutable snapshots (the model the recipe keeps,
-        // the texture snapshots, a copy of the small material): nothing is serialised here. The digest is the same
-        // byte-for-byte sequence as upload_identity_bytes (the streaming writer feeds the same stream to SHA-256).
+        // The identity is built and hashed on a pool worker from the model the recipe keeps, the textures' digests (taken
+        // above, so the job neither reads nor holds the pixels) and a copy of the small material: nothing is serialised
+        // here. The digest is the same byte-for-byte sequence as upload_identity_bytes (the streaming writer feeds the
+        // same stream to SHA-256).
         std::shared_ptr<const detail::UploadIdentityInputs> inputs;
         {
             core::load_profile::DetailScope copy(core::load_profile::Phase::upload_identity_copy);
-            const auto share = [](const std::shared_ptr<detail::TextureRecipe>& kept, const assets::Texture& source) {
-                return kept ? kept->snapshot_or_copy(source) : std::make_shared<const assets::Texture>(source);
-            };
             auto built = std::make_shared<detail::UploadIdentityInputs>();
             built->model = resource.recipe->model.snapshot();
             built->surface = resource.recipe->model.surface();
-            built->texture = cached ? cached : share(resource.recipe->texture, texture);
+            built->texture = {texture_gpu_item->key, texture_gpu_item->check};
             built->material = description;
             std::size_t cost = 0;
-            for (const auto& mip : built->texture->mips) cost += mip.bytes.size();
             for (std::size_t index = 0; index < binding_textures.size(); ++index) {
-                const auto& binding = binding_textures[index];
-                built->bindings.emplace_back(binding.binding, binding.cached ? binding.cached
-                    : share(resource.recipe->bindings[index].second, binding.image()));
-                for (const auto& mip : built->bindings.back().second->mips) cost += mip.bytes.size();
+                built->bindings.emplace_back(binding_textures[index].binding,
+                    assets::TextureDigest{binding_items[index].key, binding_items[index].check});
             }
             for (const auto& mesh : model.meshes) {
                 for (const auto& surface : mesh.submeshes) {

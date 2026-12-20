@@ -1,16 +1,21 @@
 #include "land_test_support.hpp"
+#include "../../src/skirmish/land_reflect_research.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/checkpoint/tactical.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/tick_profile.hpp"
+#include "eawr/sim/math/trig.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/presentation/space/snapshot_index.hpp"
 #include "../../apps/viewer/src/land_fog_grid.hpp"
 #include "eawr/skirmish/land_content.hpp"
 #include "eawr/skirmish/land_fog.hpp"
+#include "eawr/skirmish/land_surface_binding.hpp"
+#include "eawr/sim/tactical/damage.hpp"
 #include "eawr/scene/scene.hpp"
 #include "../support/env.hpp"
 #include "../support/reverse_partition_executor.hpp"
+#include "../../src/sim/tactical/checkpoint_access_internal.hpp"
 #include "../../src/sim/tactical/session_land_combat_internal.hpp"
 #include "../../src/sim/tactical/combat_algorithms.hpp"
 
@@ -21,6 +26,7 @@
 #include <memory>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -57,6 +63,120 @@ template<class T> T take(core::Result<T> value) {
     return std::move(value).value();
 }
 void must(core::Result<void> value) { if (!value) throw std::runtime_error(value.error().message); }
+
+void surface_turns() {
+    using State = LandSurfaceState;
+    using Stat = LandSurfaceStat;
+    const auto scalar = [](Fixed value) { return LandSurfaceScalar{State::authored, value}; };
+    LandSurfaceSettings good, high, high2, slow, wet, lava, lava2, incomplete;
+    good.defense_mod = scalar(whole(-1));
+    good.damage_mod = scalar(whole(2));
+    high.fow_reveal_range_mod = scalar(whole(1));
+    high.fire_range_mod = scalar(whole(2));
+    high2.fow_reveal_range_mod = scalar(whole(3));
+    high2.fire_range_mod = {State::ambiguous, std::nullopt};
+    slow.speed_mod = scalar(whole(-1));
+    wet.speed_mod = scalar(whole(-2));
+    lava.terrain_damage = scalar(whole(2));
+    lava.terrain_damage_delay_seconds = scalar(whole(1));
+    lava2.terrain_damage = scalar(whole(3));
+    lava2.terrain_damage_delay_seconds = scalar(take(Fixed::from_ratio(3, 16))); // 5.625 frames
+    incomplete.terrain_damage = scalar(whole(9));
+    constexpr auto valid = State::authored;
+    units::UnitTables tables;
+    tables.land_surface_selectors["body"] = {true, valid, {"Blank", "A", "a", "B", "unknown", "bad"}};
+    tables.land_surface_profiles = {
+        {"Blank", valid, 7, valid, {}},
+        {"A", valid, 42, valid, {{12, valid, good}, {13, valid, high}, {14, valid, slow},
+            {4, valid, wet}, {8, valid, lava}, {15, valid, incomplete}}},
+        {"B", valid, 9, valid, {{13, valid, high2}, {8, valid, lava2}}},
+        {"bad", State::ambiguous, std::nullopt, valid, {{13, valid, high}}}};
+    expect(skirmish::bind_land_surface(tables, 11, "Body").occurrences().empty(), "space has no land surface service");
+    tables.domain = BattleDomain::land;
+    const auto binding = skirmish::bind_land_surface(tables, 11, "Body");
+    tables.land_surface_profiles[2].materials.back().settings.terrain_damage_delay_seconds = scalar({});
+    const auto immediate = skirmish::bind_land_surface(tables, 11, "Body");
+    tables.land_surface_profiles[2].materials.back().settings.terrain_damage_delay_seconds = scalar(Fixed::from_raw(-1));
+    const auto negative = skirmish::bind_land_surface(tables, 11, "Body");
+    tables.land_surface_selectors["body"].surface_fx = false;
+    expect(skirmish::bind_land_surface(tables, 11, "Body").occurrences().empty(), "names need SURFACE_FX");
+    tables.land_surface_profiles.clear();
+
+    LandTerrainInput input;
+    input.width = 8; input.height = 2; input.spacing = whole(1);
+    input.heights.resize(16); input.passability.resize(16);
+    input.surfaces = {12, 13, 14, 4, 6, 8, 15, 0, 12, 13, 14, 4, 6, 8, 15, 0};
+    const auto terrain = take(LandTerrain::build(std::move(input)));
+    LandSurfaceActor actor{17, 11, {}, {}, {}};
+    const auto step = [&](int column, std::uint64_t frame, bool converted = false, bool combat = true) {
+        return take(service_land_surface(binding, actor, terrain, {frame, whole(column), {}, converted, combat}));
+    };
+    expect(step(5, 0).empty() && actor.previous == std::vector<std::optional<std::int32_t>>(6)
+        && !actor.hazard, "first due surface service creates slots without sampling lava");
+    step(1, 1);
+    const std::vector<LandSurfaceModifier> ranges{{42, Stat::reveal_range, whole(1)}, {42, Stat::fire_range, whole(2)},
+        {42, Stat::reveal_range, whole(1)}, {42, Stat::fire_range, whole(2)}, {9, Stat::reveal_range, whole(3)}};
+    expect(actor.modifiers == ranges, "ordered repeats share a source and ambiguous values add nothing");
+    step(1, 2, true);
+    expect(actor.modifiers == ranges, "conversion is checked only on entry");
+    step(0, 3, true);
+    expect(actor.modifiers.empty(), "exit removes every repeat and converted entry skips good ground");
+    step(5, 5);
+    expect(actor.hazard == LandSurfaceHazard{whole(3), take(Fixed::from_ratio(3, 16)), 10},
+        "last positive hazard wins with truncated delay");
+    expect(step(5, 10, false, false).empty(), "no combat data leaves the due hazard unspent");
+    const auto saved = actor;
+    const auto hits = step(5, 15);
+    expect(hits == std::vector<LandSurfaceHitRequest>{{17, 15, 0, whole(3)}, {17, 15, 1, whole(3)}}
+        && actor.hazard && actor.hazard->deadline == 20, "even a blank profile spends one old deadline");
+    if (!hits.empty()) {
+        const auto hit = hits.front().ordinary_hit(0);
+        DurabilityProfile profile;
+        profile.max_hull = whole(12);
+        auto health = full_durability(profile);
+        static_cast<void>(take(apply_hit(profile, DamageRules{}, health, hit, hits.front().frame)));
+        expect(hit.kind == HitKind::ordinary && !hit.projectile && hit.source == invalid_entity_id
+            && health.hull == whole(9), "an ordinary terrain request has no attacker");
+    }
+    actor = saved;
+    expect(step(6, 15).empty() && actor.hazard == saved.hazard, "due hazard swap skips hit and replacement");
+    step(3, 16);
+    expect(actor.modifiers.empty() && actor.hazard == saved.hazard, "hazard exit removes new water speed");
+    step(4, 17);
+    expect(actor.modifiers.empty() && actor.hazard == saved.hazard, "mud adds nothing and retains the clock");
+    expect(step(6, 18).empty() && actor.hazard == saved.hazard && step(6, 19).size() == 2,
+        "missing delay cannot rearm and the retained clock resumes only on stay");
+    expect(step(5, 20).empty() && actor.hazard && actor.hazard->deadline == 20,
+        "damage ground to lava skips even a positive replacement");
+    expect(step(7, 21).empty() && !actor.hazard, "ordinary exit clears the hazard even when due");
+    step(2, 22);
+    expect(actor.modifiers.size() == 2, "slow speed admits both repeated sources");
+    step(3, 23); step(3, 24);
+    expect(actor.modifiers.empty(), "slow to water removes speed without replacing it on entry or stay");
+    step(0, 25);
+    expect(actor.modifiers.size() == 4, "good ground admits both signed stats for each occurrence");
+    step(1, 26, true);
+    expect(actor.modifiers.empty(), "converted high entry skips both ranges");
+    const auto before = actor;
+    const auto invalid = service_land_surface(negative, actor, terrain, {27, whole(5), {}, false, true});
+    expect(!invalid && invalid.error().code == sim::tactical::diagnostic_codes::invalid_setup && actor == before,
+        "a negative Q24 delay cannot truncate to an immediate hit or publish an earlier arm");
+    const auto last = std::numeric_limits<std::uint64_t>::max();
+    const auto overflow = service_land_surface(binding, actor, terrain, {last, whole(5), {}, false, true});
+    expect(!overflow && overflow.error().code == sim::math::diagnostic_codes::overflow && actor == before,
+        "deadline overflow publishes no partial transition");
+    actor = saved;
+    actor.hazard.value().deadline = last - 5;
+    const auto late = service_land_surface(binding, actor, terrain, {last, whole(5), {}, false, true});
+    expect(!late && late.error().code == sim::math::diagnostic_codes::overflow && actor.hazard->deadline == last - 5,
+        "overflow on the second due occurrence rolls back the first");
+    actor = {17, 11, {}, {}, {}};
+    const auto zero = [&](std::uint64_t frame) {
+        return take(service_land_surface(immediate, actor, terrain, {frame, whole(5), {}, false, true}));
+    };
+    expect(zero(0).empty() && zero(1).empty() && zero(2).size() == 4 && zero(3).size() == 4
+        && actor.hazard && actor.hazard->deadline == 1, "zero delay fires once per resolved occurrence on each stay");
+}
 
 struct Scenario { TacticalSetup setup; TacticalContent content; };
 Scenario scenario(bool tank = false, std::size_t count = 4) {
@@ -394,6 +514,543 @@ void battle_switches() {
     }
 }
 
+Scenario reflect_duel() {
+    auto field = scenario(true, 1);
+    auto& content = field.content;
+    content.combat.profiles.front().weapons.front().shot->redirect_blockable = true;
+    content.combat.profiles.back().weapons.clear(); // only a replacement can leave the defender
+    UnitState factory;
+    factory.entity_id = 3; factory.owner = 1; factory.type_id = 31;
+    factory.position = {whole(400), whole(400), {}};
+    field.setup.units.push_back(factory);
+    content.land.point_objects = {factory.type_id};
+    content.economy.players = {{1, whole(1000), 0}, {2, whole(1000), 0}};
+    StationMenu menu;
+    menu.station = factory.type_id; menu.faction = 1;
+    BuildOption option;
+    option.type = 41; option.kind = BuildKind::upgrade; option.queue = BuildQueue::upgrades;
+    option.price = whole(100); option.available = true;
+    option.requirements.current_allies = 1;
+    option.build_frames = option.ai_build_frames = 1;
+    menu.options.push_back(option);
+    content.economy.menus.push_back(menu);
+    UpgradeProfile upgrade;
+    upgrade.type = option.type;
+    upgrade.ability_enables.push_back({"plate", {22}, true});
+    content.economy.upgrades.push_back(upgrade);
+    UnitAbilityProfile receiver;
+    receiver.type_id = 22;
+    SpecialAbilityProfile handler;
+    handler.name = "Plate"; handler.kind = SpecialAbilityKind::redirect_blaster;
+    handler.initially_enabled = false; handler.filter.applicable_categories = 1;
+    handler.block_chance = whole(1); handler.reaction_arc = whole(360);
+    handler.max_redirect_angle = whole(10);
+    receiver.special.push_back(handler);
+    content.abilities.profiles.push_back(receiver);
+
+    return field;
+}
+
+void reflect_admission(const Scenario& field, const auto& check_unmatched_hit) {
+    const auto& content = field.content;
+    const auto& option = content.economy.menus.front().options.front();
+    const auto& upgrade = content.economy.upgrades.front();
+    const auto& handler = content.abilities.profiles.front().special.front();
+    sim::InlineExecutor serial;
+    const auto admission = [&](const Scenario& input, bool supported) {
+        skirmish::LandStart start;
+        start.start.setup = input.setup;
+        start.content = input.content;
+        skirmish::detail::bind_land_reflectors(start);
+        const auto& rules = start.content.economy;
+        const auto& card = rules.menus.front().options.front();
+        expect(card.available == supported && card.disabled_reason.empty() == supported
+            && rules.upgrades.front().ability_enables.front().applicable.empty() != supported,
+            "only a bound defender and opposing direct projectile qualify the card");
+        auto session = take(TacticalSession::create(start.start.setup, start.content));
+        expect(session.build_allowed(1, 3, 41) == supported, "the owner sees the same gate as the menu");
+        must(session.submit({{0, 1, 1}, {3}, BuyPayload{41}}));
+        take(session.step(serial));
+        const auto& account = session.ledgers().front();
+        expect(account.credits == whole(supported ? 900 : 1000) && account.queues[1].empty() != supported,
+            "a rejected direct order never charges or queues");
+    };
+    admission(field, true);
+    {
+        auto factory = field;
+        factory.setup.players.push_back({3, 3, 3, 0});
+        auto& rules = factory.content.economy;
+        rules.pads.neutral = 3;
+        rules.pads.capture.push_back({31, whole(50), whole(2), {1, 2}, true, false, false});
+        // WBP-33: an ordinary factory can itself be capturable. It needs no
+        // second point for its vehicle research, unlike a capture modifier.
+        admission(factory, true);
+        CommandBonusProfile capture;
+        capture.type = option.type;
+        capture.battlefield = true;
+        capture.capture_delta = Fixed::from_ratio(-1, 2).value();
+        rules.command_bonuses.push_back(capture);
+        auto session = take(TacticalSession::create(factory.setup, factory.content));
+        expect(!session.build_allowed(1, 3, option.type), "a mixed capture and block card cannot use either route");
+        must(session.submit({{0, 1, 1}, {3}, BuyPayload{option.type}}));
+        take(session.step(serial));
+        const auto& account = session.ledgers().front();
+        expect(account.credits == whole(1000) && account.queues[1].empty() && account.completed.empty(),
+            "a direct mixed order at a capturable factory has no cost or effect");
+    }
+    auto missing = field;
+    missing.content.abilities.profiles.clear();
+    admission(missing, false);
+    auto category = field;
+    category.content.combat.profiles.front().category_bits = 0;
+    auto excluded = field;
+    excluded.content.combat.profiles.front().weapons.front().shot->redirect_blockable = false;
+    auto wrapper = field;
+    wrapper.content.economy.upgrades.front().ability_enables.front().applicable = {21};
+    auto unrelated = field;
+    unrelated.content.abilities.profiles.front().special.front().name = "Another plate";
+    for (const auto* negative : {&category, &excluded, &wrapper, &unrelated}) {
+        admission(*negative, false);
+        check_unmatched_hit(*negative);
+    }
+    auto ambiguous = field;
+    ambiguous.content.abilities.profiles.front().special.push_back(handler);
+    admission(ambiguous, false);
+    auto restricted = field;
+    restricted.content.combat.profiles.front().weapons.front().category_restrictions = 2;
+    admission(restricted, false);
+    auto delayed = field;
+    delayed.content.combat.profiles.front().weapons.front().shot->damage_delay = whole(1);
+    admission(delayed, false);
+    auto immune = field;
+    immune.content.durability.damage->armor_mods[1] = {};
+    admission(immune, false);
+    {
+        auto purchase = field;
+        purchase.setup.queue_identities = true;
+        auto& rules = purchase.content.economy;
+        rules.menus.front().options.front().build_frames = 4;
+        auto session = take(TacticalSession::create(purchase.setup, purchase.content));
+        must(session.submit({{0, 1, 1}, {3}, BuyPayload{41}}));
+        take(session.step(serial));
+        session = restore(session, purchase.content, serial);
+        const auto ledgers_rows = session.ledgers(); // named: clang -Wdangling-gsl
+        const auto& paid = ledgers_rows.front().queues[1];
+        testing::require(paid.size() == 1 && paid.front().paid == whole(100) && paid.front().entry_id,
+            "a paid vehicle block keeps its entry identity across restore");
+        must(session.submit({{1, 1, 2}, {}, CancelPayload{1, 0, paid.front().entry_id}}));
+        take(session.step(serial));
+        const auto& refunded = session.ledgers().front();
+        expect(refunded.queues[1].empty() && refunded.completed.empty() && refunded.credits == whole(1000)
+            && session.build_allowed(1, 3, 41), "cancellation releases the limit and refunds only the paid amount");
+        rules.menus.front().options.front().price = whole(1001);
+        auto shortfall = take(TacticalSession::create(purchase.setup, purchase.content));
+        must(shortfall.submit({{0, 1, 1}, {3}, BuyPayload{41}}));
+        const auto refused = take(shortfall.step(serial));
+        const auto& account = shortfall.ledgers().front();
+        expect(account.credits == whole(1000) && account.completed.empty() && account.queues[1].empty()
+            && std::any_of(refused.snapshot->events().begin(), refused.snapshot->events().end(), [](const auto& event) {
+                return event.kind == EventKind::order_rejected && event.reason == RejectReason::insufficient_credits;
+            }), "an unfunded vehicle block creates no payment, queue or held switch");
+    }
+
+    // Different product IDs can switch on exactly the same allied handler.
+    for (const TypeId first : {41U, 42U}) {
+        skirmish::LandStart start;
+        start.start.setup = field.setup;
+        start.content = content;
+        auto& rules = start.content.economy;
+        auto alias = option;
+        alias.type = 42;
+        rules.menus.front().options.push_back(alias);
+        auto copy = upgrade;
+        copy.type = alias.type;
+        rules.upgrades.push_back(copy);
+        start.start.setup.players.push_back({3, 1, 1, player_flag_commandable});
+        rules.players.push_back({3, whole(1000), 0});
+        auto allied_factory = start.start.setup.units.back();
+        allied_factory.entity_id = 4;
+        allied_factory.owner = 3;
+        allied_factory.position.x = whole(300);
+        start.start.setup.units.push_back(allied_factory);
+        auto allied_tank = start.start.setup.units.front();
+        allied_tank.entity_id = 5;
+        allied_tank.owner = 3;
+        allied_tank.position.y = whole(250);
+        start.start.setup.units.push_back(allied_tank);
+        skirmish::detail::bind_land_reflectors(start);
+        auto session = take(TacticalSession::create(start.start.setup, start.content));
+        const TypeId other = first == 41 ? 42 : 41;
+        const std::array pending{first};
+        expect(session.build_allowed(1, 3, first) && session.build_allowed(1, 3, other)
+            && session.build_allowed(3, 4, other) && !session.build_allowed(1, 3, other, pending),
+            "either card can reserve the block before handoff");
+        must(session.submit({{0, 1, 1}, {3}, BuyPayload{first}}));
+        must(session.submit({{0, 1, 2}, {3}, BuyPayload{other}}));
+        take(session.step(serial));
+        const auto ledgers_rows = session.ledgers(); // named: clang -Wdangling-gsl
+        const auto& queue = ledgers_rows.front().queues[1];
+        expect(queue.size() == 1 && queue.front().type == first && session.ledgers().front().credits == whole(900)
+            && !session.build_allowed(1, 3, other) && !session.build_allowed(3, 4, other),
+            "a staged or queued block prevents a second debit by another card");
+        take(session.step(serial));
+        session = restore(session, start.content, serial);
+        expect(!session.build_allowed(1, 3, other) && !session.build_allowed(3, 4, other),
+            "the restored allied holding still covers the other product");
+        must(session.submit({{2, 1, 3}, {3}, BuyPayload{other}}));
+        take(session.step(serial));
+        const auto& account = session.ledgers().front();
+        expect(account.completed.size() == 1 && account.completed.front().type == first
+            && account.queues[1].empty() && account.credits == whole(900), "a held block cannot be bought under another name");
+    }
+
+    // The lower level is held before trying the upper one. A rejected
+    // replacement must neither spend credits nor withdraw that lower level.
+    for (const bool improves : {false, true}) {
+        skirmish::LandStart start;
+        start.start.setup = field.setup;
+        start.content = content;
+        auto& rules = start.content.economy;
+        auto upper = option;
+        upper.type = 42;
+        upper.requirements.prerequisites = {41};
+        rules.menus.front().options.push_back(upper);
+        auto level = upgrade;
+        level.type = 42;
+        level.removes_previous = 41;
+        level.ability_enables.front().ability_name = "second";
+        rules.upgrades.push_back(level);
+        auto alternate = option;
+        alternate.type = 43;
+        rules.menus.front().options.push_back(alternate);
+        auto alternate_level = upgrade;
+        alternate_level.type = alternate.type;
+        rules.upgrades.push_back(alternate_level);
+        auto& handlers = start.content.abilities.profiles.front().special;
+        if (improves) handlers.front().block_chance = Fixed::from_ratio(1, 2).value();
+        handlers.push_back(handler);
+        handlers.back().name = "Second";
+        skirmish::detail::bind_land_reflectors(start);
+        {
+            auto reverse = take(TacticalSession::create(start.start.setup, start.content));
+            must(reverse.submit({{0, 1, 1}, {3}, BuyPayload{43}}));
+            take(reverse.step(serial));
+            take(reverse.step(serial));
+            reverse = restore(reverse, start.content, serial);
+            expect(reverse.ledgers().front().credits == whole(900) && !reverse.build_allowed(1, 3, 42)
+                && reverse.build_allowed(1, 3, 41) == improves && !reverse.build_allowed(1, 3, 43),
+                "an alias cannot satisfy the named prerequisite or justify a useless lower tier");
+            must(reverse.submit({{2, 1, 2}, {3}, BuyPayload{41}}));
+            must(reverse.submit({{2, 1, 3}, {3}, BuyPayload{41}}));
+            take(reverse.step(serial));
+            expect(!reverse.build_allowed(1, 3, 41) && !reverse.build_allowed(1, 3, 42),
+                "a queued prerequisite cannot be repeated or used before completion");
+            take(reverse.step(serial));
+            reverse = restore(reverse, start.content, serial);
+            expect(reverse.ledgers().front().credits == whole(improves ? 800 : 900)
+                && !reverse.build_allowed(1, 3, 41) && reverse.build_allowed(1, 3, 42) == improves,
+                "only the paid and completed lower object unlocks the improving replacement");
+            must(reverse.submit({{4, 1, 4}, {3}, BuyPayload{42}}));
+            take(reverse.step(serial));
+            take(reverse.step(serial));
+            reverse = restore(reverse, start.content, serial);
+            must(reverse.submit({{6, 1, 5}, {3}, BuyPayload{41}}));
+            must(reverse.submit({{6, 1, 6}, {3}, BuyPayload{43}}));
+            take(reverse.step(serial));
+            const auto& result = reverse.ledgers().front();
+            expect(result.credits == whole(improves ? 700 : 900) && result.queues[1].empty()
+                && result.completed.size() == (improves ? 2U : 1U)
+                && std::any_of(result.completed.begin(), result.completed.end(), [](const auto& held) { return held.type == 43; })
+                && std::any_of(result.completed.begin(), result.completed.end(), [](const auto& held) { return held.type == 42; }) == improves
+                && !reverse.build_allowed(1, 3, 41) && !reverse.build_allowed(1, 3, 43),
+                "the replacement retires only its prerequisite and neither lower card can charge again");
+        }
+        auto session = take(TacticalSession::create(start.start.setup, start.content));
+        must(session.submit({{0, 1, 1}, {3}, BuyPayload{41}}));
+        must(session.submit({{0, 1, 2}, {3}, BuyPayload{41}}));
+        take(session.step(serial));
+        take(session.step(serial));
+        expect(!session.build_allowed(1, 3, 43), "a second product for the held lower switch is redundant");
+        expect(session.build_allowed(1, 3, 42) == improves, "only an improving block can replace L1");
+        must(session.submit({{2, 1, 3}, {3}, BuyPayload{42}}));
+        take(session.step(serial));
+        take(session.step(serial));
+        session = restore(session, start.content, serial);
+        const auto& account = session.ledgers().front();
+        expect(account.completed.size() == 1 && account.completed.front().type == (improves ? 42U : 41U)
+            && account.queues[1].empty() && account.credits == whole(improves ? 800 : 900)
+            && !session.build_allowed(1, 3, 41) && !session.build_allowed(1, 3, 43),
+            "one charge per effective tier and no retired rebuy through either product after restore");
+    }
+}
+
+void reflect_holder_loss(const Scenario& field) {
+    const auto& factory = field.setup.units.back();
+    sim::InlineExecutor serial;
+    // LR4-24. Destroy the active seller with a real hit, restore and shoot
+    // the vehicle. Only a surviving seller can retain the original object.
+    for (const bool alternate : {false, true}) {
+        auto loss = field;
+        auto& data = loss.content;
+        loss.setup.units.back().position = {whole(190), whole(165), {}};
+        auto building = data.combat.profiles.back();
+        building.type_id = factory.type_id;
+        data.combat.profiles.push_back(building);
+        data.combat.footprints.push_back({factory.type_id, whole(2), whole(2), whole(2)});
+        auto health = data.durability.profiles.front();
+        health.type_id = factory.type_id;
+        health.max_hull = whole(4);
+        data.durability.profiles.push_back(health);
+        if (alternate) {
+            auto spare = factory;
+            spare.entity_id = 4;
+            loss.setup.units.push_back(spare);
+        }
+        auto session = take(TacticalSession::create(loss.setup, data));
+        const auto defender = session.land_movement()->members().front().object;
+        must(session.submit({{0, 1, 1}, {3}, BuyPayload{41}}));
+        must(session.submit({{0, 2, 1}, {2}, AttackPayload{3}}));
+        take(session.step(serial));
+        take(session.step(serial));
+        testing::require(session.ledgers().front().completed.size() == 1, "the factory holds a paid vehicle block");
+        const auto object = session.ledgers().front().completed.front().object;
+        for (int i = 0; i < 100 && session.unit_state(3); ++i) take(session.step(serial));
+        testing::require(!session.unit_state(3), "the first factory was destroyed");
+        session = restore(session, data, serial);
+        const auto ledgers_rows = session.ledgers(); // named: clang -Wdangling-gsl
+        const auto& held = ledgers_rows.front().completed;
+        expect(alternate ? held.size() == 1 && held.front().station == 4 && held.front().object == object : held.empty(),
+            "a vehicle block transfers intact or is withdrawn on holder loss");
+        must(session.submit({{session.completed_tick(), 2, 2}, {2}, AttackPayload{1}}));
+        bool hit = false;
+        for (int i = 0; i < 120 && !hit; ++i) {
+            const auto before_hit = session.durability_state(defender)->hull;
+            const auto frame = take(session.step(serial));
+            for (const auto& event : frame.snapshot->combat_events()) {
+                if (event.kind != CombatEventKind::projectile_hit || event.target != defender) continue;
+                hit = true;
+                expect(((event.outcome & hit_outcome_redirected) != 0) == alternate
+                    && (session.durability_state(defender)->hull == before_hit) == alternate,
+                    "the next contact reads the surviving held source");
+            }
+        }
+        expect(hit, "the restored defender takes a real contact after factory loss");
+    }
+}
+
+// WRB-03/05/06/09..11. A certain synthetic block isolates admission and the
+// impact boundary. The installed combat contract checks the authored odds.
+void land_reflect_impacts(const TacticalContent* stock = nullptr) {
+    const auto field = reflect_duel();
+    sim::InlineExecutor serial;
+    enum class Variant { stationary, replacement, walking };
+    struct Result {
+        std::uint32_t contact{};
+        std::vector<std::string> hashes;
+        Bytes checkpoint;
+    };
+    const auto run = [&](const Scenario& input, std::uint32_t duration, bool block,
+                         const sim::PartitionExecutor& executor, bool resume, Variant variant = Variant::stationary) {
+        const bool replace = variant == Variant::replacement;
+        const bool walking = variant == Variant::walking;
+        auto rules = input.content;
+        TypeId lower = 0, upper = 0;
+        for (auto& product : rules.economy.menus.front().options) {
+            if (duration) product.build_frames = product.ai_build_frames = duration;
+            if (rules.economy.upgrade(product.type)->removes_previous) upper = product.type;
+            else lower = product.type;
+        }
+        auto session = take(TacticalSession::create(input.setup, rules));
+        const auto defender = session.land_movement()->members().front().object;
+        const auto shooter = session.land_movement()->members().back().object;
+        expect(session.unit_state(defender)->type_id == rules.land.companies.back().members.front().type
+            && session.unit_state(shooter)->type_id == rules.land.companies.front().members.front().type,
+            "the victim and attacker are expanded land members");
+        if (duration) must(session.submit({{0, 1, 1}, {3}, BuyPayload{lower}}));
+        if (walking) must(session.submit({{0, 1, duration ? 2U : 1U}, {1}, MovePayload{{whole(300), whole(100), {}}}}));
+        must(session.submit({{0, 2, 1}, {2}, AttackPayload{1}}));
+        Result result;
+        std::optional<Projectile> incoming;
+        for (std::uint32_t tick = 0; tick < 100; ++tick) {
+            if (replace && tick == duration + 1) must(session.submit({{tick, 1, 2}, {3}, BuyPayload{upper}}));
+            const auto before = session.durability_state(defender)->hull;
+            const auto frame = take(session.step(executor));
+            result.hashes.push_back(frame.state_sha256);
+            if (duration && (tick == duration || (replace && tick == 2 * duration + 1))) {
+                const auto ledgers_rows = session.ledgers(); // named: clang -Wdangling-gsl
+                const auto& held = ledgers_rows.front().completed;
+                expect(held.size() == 1 && held.front().type == (tick == duration ? lower : upper),
+                    "research enters the ledger after combat and replaces the previous level");
+            }
+            for (const auto& event : frame.snapshot->combat_events()) {
+                if (event.kind != CombatEventKind::projectile_hit || event.target != defender || event.shooter != shooter) continue;
+                result.contact = tick;
+                const auto after = session.durability_state(defender)->hull;
+                const auto& member = session.land_movement()->members().front();
+                expect(member.object == defender && (member.state == LandWalkState::moving) == walking,
+                    "the physical recipient has the requested movement state at impact");
+                const bool cancelled = block && !walking;
+                expect(incoming && ((event.outcome & hit_outcome_redirected) != 0) == cancelled
+                    && (cancelled ? after == before : after < before), "only a stationary block cancels direct damage");
+                const auto shots = session.projectiles();
+                const auto back = std::find_if(shots.begin(), shots.end(), [](const auto& shot) { return shot.reflected; });
+                expect(std::count_if(shots.begin(), shots.end(), [](const auto& shot) { return shot.reflected; })
+                    == (block ? 1 : 0), "a successful roll emits exactly one return even while walking");
+                expect(block ? back != shots.end() && incoming && back->id > incoming->id
+                        && back->owner == session.unit_state(defender)->owner && !back->internal_damage_misc
+                        && back->shooter == defender && back->target == invalid_entity_id && back->profile_key
+                        && back->profile_key == incoming->profile_key && back->damage == incoming->damage
+                        && back->damage_type == incoming->damage_type && back->speed == incoming->speed
+                        && back->step.x.raw() > 0 && back->pitch >= whole(-60) && back->pitch <= whole(30)
+                    : back == shots.end(), "a block emits one untargeted return with the original launch binding");
+                if (block && back != shots.end() && incoming) {
+                    // This duel fires an ordinary straight shot. Check the keyed
+                    // direction independently from the success roll and launch.
+                    const auto& active = rules.abilities.profiles.front().special[replace ? 1 : 0];
+                    CombatRandom direction(input.setup.seed, tick, incoming->id, redirect_blaster_direction_slot);
+                    const auto spread = direction.symmetric_raw(active.max_redirect_angle.raw());
+                    const auto heading = take(sim::math::atan2_turn(incoming->step.y, incoming->step.x));
+                    const auto yaw = (heading.raw() * 360 + whole(540).raw() + spread) % whole(360).raw();
+                    const auto pitch = direction.uniform(0, static_cast<std::uint32_t>(Fixed::scale - 1)) < Fixed::scale / 2
+                        ? whole(-60).raw() + direction.uniform(0, static_cast<std::uint32_t>(whole(90).raw())) : 0;
+                    expect(back->yaw.raw() == yaw && back->pitch.raw() == pitch, "the return uses the held angle and keyed scatter");
+                }
+                if (resume) session = restore(session, rules, executor);
+                result.hashes.push_back(take(session.step(executor)).state_sha256);
+                result.checkpoint = save(session);
+                if (!stock && block && !resume) {
+                    auto replay = take(TacticalSession::from_replay(take(parse_replay(take(write_replay(session.record())))), rules));
+                    for (const auto& hash : result.hashes)
+                        expect(take(replay.step(executor)).state_sha256 == hash, "land block replays at the same tick");
+                    expect(save(replay) == result.checkpoint, "replay preserves the reflected shot");
+                }
+                return result;
+            }
+            if (!incoming && !session.projectiles().empty()) {
+                incoming = session.projectiles().front();
+                if (resume) session = restore(session, rules, executor);
+            }
+        }
+        throw std::runtime_error("no incoming land impact");
+    };
+    if (stock) {
+        // Use the installed rule, both handlers and the attacking member's
+        // category and shot eligibility in the same one-way, flat-range duel.
+        // Only the harness supplies geometry, timing, price and the two guns' roles.
+        const auto tank = skirmish::type_id("T2B_Tank");
+        const auto* gun = stock->combat.find(tank);
+        testing::require(gun != nullptr, "the stock T2-B supplies an attacking body");
+        const auto blaster = std::find_if(gun->weapons.begin(), gun->weapons.end(), [](const auto& weapon) {
+            return weapon.shot && weapon.shot->redirect_blockable && !weapon.shot->damage_delay.raw()
+                && weapon.shot->damage.raw() > 0 && weapon.shot->hitpoint_damage && !weapon.requires_manual_target;
+        });
+        testing::require(blaster != gun->weapons.end(), "the stock T2-B supplies an eligible direct shot");
+        const auto by_type = [](const auto& a, const auto& b) { return a.type_id < b.type_id; };
+        for (const bool heavy : {false, true}) {
+            const auto body = skirmish::type_id(heavy ? "M1_Repulsor_Tank" : "AT_ST_Walker");
+            const auto* abilities = stock->abilities.find(body);
+            testing::require(abilities && abilities->special.size() == 2, "the stock vehicle binds just its two blocks");
+            auto duel = field;
+            auto& data = duel.content;
+            data.land.companies.front().members.front().type = tank;
+            data.land.companies.back().members.front().type = body;
+            data.combat.profiles.front().category_bits = gun->category_bits;
+            data.combat.profiles.front().weapons.front().shot->redirect_blockable = blaster->shot->redirect_blockable;
+            const auto rebind = [&](auto& rows) {
+                rows.front().type_id = tank;
+                rows.back().type_id = body;
+                std::sort(rows.begin(), rows.end(), by_type);
+            };
+            rebind(data.combat.profiles);
+            rebind(data.combat.footprints);
+            rebind(data.durability.profiles);
+            data.abilities.profiles.front().type_id = body;
+            data.abilities.profiles.front().special = abilities->special;
+            const std::string prefix = heavy ? "EL_Heavy_" : "EL_Light_";
+            data.economy.upgrades.clear();
+            auto& cards = data.economy.menus.front().options;
+            cards.clear();
+            for (const bool upper : {false, true}) {
+                const auto type = skirmish::type_id(prefix + (upper ? "Reflective_Armor_L2_Upgrade" : "Reflective_Armor_L1_Upgrade"));
+                const auto* level = stock->economy.upgrade(type);
+                testing::require(level && level->ability_enables.size() == 1, "the installed upgrade has one switch");
+                const auto& rule = level->ability_enables.front();
+                const auto& plate = abilities->special[upper ? 1 : 0];
+                testing::require(rule.all_allies && std::binary_search(rule.applicable.begin(), rule.applicable.end(), body)
+                    && core::iequals(plate.name, rule.ability_name) && plate.initially_enabled == false
+                    && plate.kind == SpecialAbilityKind::redirect_blaster && plate.redirect_chance == Fixed{}
+                    && plate.block_chance == take(Fixed::from_decimal(upper ? "0.30" : "0.15"))
+                    && plate.reaction_arc == whole(360) && plate.max_redirect_angle == whole(heavy ? 30 : 10)
+                    && special_type_matches(plate.filter, tank, gun->category_bits), "stock member and handler match the held tier");
+                auto card = field.content.economy.menus.front().options.front();
+                card.type = type;
+                if (upper) {
+                    testing::require(level->removes_previous == cards.front().type, "L2 retires its own L1");
+                    card.requirements.prerequisites = {level->removes_previous};
+                }
+                data.economy.upgrades.push_back(*level);
+                cards.push_back(card);
+            }
+            const auto by_card = [](const auto& a, const auto& b) { return a.type < b.type; };
+            std::sort(cards.begin(), cards.end(), by_card);
+            std::sort(data.economy.upgrades.begin(), data.economy.upgrades.end(), by_card);
+            bool lower_block = false, upper_only = false;
+            for (std::uint64_t seed = 1; seed <= 128 && !(lower_block && upper_only); ++seed) {
+                duel.setup.seed = seed;
+                const auto contact = run(duel, 0, false, serial, false).contact;
+                testing::require(contact > 3, "the hit follows both possible completion ticks");
+                CombatRandom draws(seed, contact, 1, redirect_blaster_slot); // single gun, first projectile
+                constexpr auto limit = static_cast<std::uint32_t>(Fixed::scale - 1);
+                static_cast<void>(draws.uniform(0, limit)); // zero redirect still consumes the first draw
+                const auto roll = draws.uniform(0, limit);
+                const bool low = roll < abilities->special.front().block_chance.raw();
+                if (roll >= abilities->special.back().block_chance.raw() || (low ? lower_block : upper_only)) continue;
+                expect(run(duel, 1, low, serial, true).contact == contact, "L1 uses only its own block roll");
+                expect(run(duel, 1, true, serial, true, Variant::replacement).contact == contact, "L2 blocks on the same eligible hit");
+                (low ? lower_block : upper_only) = true;
+            }
+            expect(lower_block && upper_only, "both stock chances have a deterministic distinguishing hit");
+        }
+        return;
+    }
+    const auto control = run(field, 0, false, serial, false);
+    if (control.contact <= 1) throw std::runtime_error("land block needs a multi-frame shot");
+    const auto before = control.contact - 1;
+    const auto baseline = run(field, before, true, serial, false);
+    auto allied = field;
+    allied.setup.players.push_back({3, 1, 1, player_flag_commandable});
+    allied.content.economy.players.push_back({3, whole(1000), 0});
+    allied.setup.units.front().owner = 3;
+    static_cast<void>(run(allied, 1, true, serial, true));
+    allied.content.economy.upgrades.front().ability_enables.front().all_allies = false;
+    static_cast<void>(run(allied, 1, false, serial, true));
+    expect(baseline.contact == control.contact && run(field, control.contact, false, serial, true).contact == control.contact,
+        "an in-flight shot sees a prior completion but never one on its impact tick");
+    reflect_holder_loss(field);
+    reflect_admission(field, [&](const Scenario& negative) {
+        // Deliberately retain a held switch to exercise the consumer independently of admission.
+        expect(run(negative, before, false, serial, false).contact == control.contact,
+            "the wrong shooter category, shot class, recipient or handler cannot cancel the hit");
+    });
+    // Walk along the incoming line so the same shot can hit without lateral tracking.
+    const auto unresearched = run(field, 0, false, serial, false, Variant::walking);
+    if (unresearched.contact <= 1) throw std::runtime_error("moving hit must follow research completion");
+    const auto walking = run(field, 1, true, serial, false, Variant::walking);
+    expect(walking.contact == unresearched.contact, "the held switch leaves moving contact timing unchanged");
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter parallel(workers);
+        test_support::ReverseOrderExecutor reverse(workers);
+        for (const auto* runner : std::array<const sim::PartitionExecutor*, 2>{&parallel, &reverse}) {
+            const auto candidate = run(field, before, true, *runner, true);
+            expect(candidate.hashes == baseline.hashes && candidate.checkpoint == baseline.checkpoint,
+                "incoming and reflected projectile restores agree on 1/2/4/8 and reversed partitions");
+            const auto moving = run(field, 1, true, *runner, true, Variant::walking);
+            expect(moving.contact == walking.contact && moving.hashes == walking.hashes
+                && moving.checkpoint == walking.checkpoint, "moving damage and return survive restore and partition order");
+        }
+    }
+}
+
 void land_muzzle_origins() {
     auto input = scenario(true, 1);
     auto& weapon = input.content.combat.profiles.back().weapons.front();
@@ -417,7 +1074,300 @@ void land_muzzle_origins() {
     expect(fired >= 2, "the land muzzle witness fired both barrels");
 }
 
+// A stationary shooter facing +X. Use the same small field, command roots and target
+// locomotion for synthetic and installed profiles. Only the moving case orders an attack.
+void turret_contact(Scenario input, bool building, bool moving) {
+    auto& land = input.content.land;
+    const auto type = land.companies.back().members.front().type;
+    const auto victim_type = land.companies.front().members.front().type;
+    for (auto& profile : input.content.combat.profiles)
+        if (profile.type_id == victim_type) profile.weapons.clear();
+    input.setup.units[0].position = {whole(200), whole(300), {}};
+    input.setup.units[1].position = {whole(300), whole(210), {}};
+    const auto* profile = input.content.combat.find(type);
+    testing::require(profile && !profile->weapons.empty(), "turret shooter needs a weapon");
+    if (building) {
+        land.companies.pop_back();
+        input.setup.units[0].type_id = type;
+        land.static_objects.push_back(type);
+        LandOccupation occupation;
+        occupation.object = 1;
+        land.occupations.push_back(occupation);
+    }
+    if (!moving && profile->min_attack_distance > whole(15)) {
+        // A nearer, equally ranked enemy inside minimum range must not monopolize the scan.
+        auto close = input.setup.units[1];
+        close.entity_id = 3;
+        close.position = {whole(215), whole(300), {}};
+        input.setup.units.push_back(close);
+    }
+    const auto& gun = profile->weapons.back();
+    testing::require(gun.hardpoint == object_weapon && gun.object_turret_required && gun.object_turret
+        && gun.shot && !gun.muzzles.empty(), "body weapon needs a turret, a shot and a muzzle");
+    auto session = take(TacticalSession::create(input.setup, input.content));
+    const auto members = session.land_movement()->members();
+    testing::require(members.size() == input.setup.units.size() - (building ? 1U : 0U), "one body per test company");
+    const auto shooter = building ? EntityId{1} : members.front().object;
+    const auto victim = members[building ? 0 : 1].object;
+    if (moving) {
+        must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+        must(session.submit({{0, 2, 1}, {2}, MovePayload{{whole(300), whole(450), {}}}}));
+    }
+    const auto pose = [shooter](const TacticalSession& live) -> std::optional<WeaponState::TurretState> {
+        for (const auto& unit : live.snapshot()->instances())
+            if (unit.entity_id == shooter) return unit.object_turret;
+        return std::nullopt;
+    };
+    sim::InlineExecutor executor;
+    std::optional<TacticalSession> resumed;
+    bool fired = false;
+    for (int tick = 0; tick < 140 && !fired; ++tick) {
+        const auto before = session.unit_state(victim);
+        const auto previous = pose(session);
+        const auto frame = take(session.step(executor));
+        const auto after = session.unit_state(victim);
+        const auto turret = pose(session);
+        testing::require(frame.diagnostics.empty() && before && after && turret, "turret contact stays live");
+        if (resumed) {
+            const auto other = take(resumed->step(executor));
+            expect(frame.state_sha256 == other.state_sha256 && pose(*resumed) == turret,
+                "direct restore tracks the same hostile with the same angles and shot state");
+        } else if (turret->target == victim && !turret->ready && turret->yaw != Fixed{}) {
+            expect(turret->yaw == Fixed::from_raw(-gun.object_turret->speed.raw())
+                && turret->desired_yaw < turret->yaw, "first turn takes one negative yaw step toward the hostile");
+            resumed.emplace(restore(session, input.content, executor));
+            expect(pose(*resumed) == turret, "checkpoint publishes the unfinished turn before another step");
+        }
+        for (const auto& event : frame.snapshot->combat_events()) {
+            if (event.kind != CombatEventKind::weapon_fired || event.shooter != shooter) continue;
+            testing::require(event.weapon == object_weapon && event.target == victim && turret->target == victim
+                && turret->ready && turret->yaw == turret->desired_yaw && turret->pitch == turret->desired_pitch
+                && event.presentation_muzzle && *event.presentation_muzzle < gun.muzzles.size(),
+                "only the aligned body gun fires at the reachable hostile from a valid muzzle");
+            if (moving != (before->position != after->position)) continue;
+            const auto body = session.unit_state(shooter).value();
+            const auto transform = take(sim::math::to_matrix(body.rotation, body.position));
+            const auto unposed = take(sim::math::transform_point(transform, gun.muzzles[*event.presentation_muzzle]));
+            fired = turret->yaw != Fixed{} && event.origin != unposed && event.origin != body.position
+                && (!moving || (previous && previous->desired_yaw != turret->desired_yaw));
+        }
+    }
+    expect(resumed && fired, "a land turret acquires, turns, restores and fires from its rotated muzzle");
+}
+
+void turret_move_stop(Scenario input) {
+    input.content.combat.profiles.front().weapons.clear();
+    input.setup.units[1].position = {whole(190), whole(190), {}};
+    auto session = take(TacticalSession::create(input.setup, input.content));
+    const auto members = session.land_movement()->members();
+    const auto shooter = members.front().object, victim = members.back().object;
+    sim::InlineExecutor executor;
+    take(session.step(executor));
+    const auto due = session.combat_state(shooter)->next_scan_frame;
+    testing::require(due >= logical_frames_per_second && session.combat_state(shooter)->attack_target == victim,
+        "the first opportunity scan acquires the enemy and sets a deadline");
+    const MovePayload move{{whole(260), whole(100), {}}};
+    must(session.submit({{3, 1, 1}, {1}, move}));
+    must(session.submit({{due - 1, 1, 2}, {1}, move}));
+    must(session.submit({{due + 3, 1, 3}, {1}, StopPayload{}}));
+    Fixed previous{};
+    for (std::uint64_t tick = 1; tick < due + logical_frames_per_second; ++tick) {
+        const auto frame = take(session.step(executor));
+        testing::require(frame.diagnostics.empty(), "turret Move and Stop orders are accepted");
+        for (const auto& unit : frame.snapshot->instances()) {
+            if (unit.entity_id != shooter) continue;
+            const auto& turret = unit.object_turret;
+            const bool waiting = tick >= 3 && tick < due;
+            testing::require(turret && turret->target == (waiting ? invalid_entity_id : victim),
+                "Move releases the target until the original scan, Stop keeps it");
+            if (waiting) expect(session.combat_state(shooter)->next_scan_frame == due, "Move preserves the scan deadline");
+            if (tick == 3) expect(turret->yaw == previous, "the first idle turn holds yaw");
+            if (tick >= due && tick <= due + 4)
+                expect(turret->yaw > previous, "yaw advances on reacquisition and through Stop");
+            previous = turret->yaw;
+        }
+        for (const auto& event : frame.snapshot->combat_events()) {
+            if (event.kind != CombatEventKind::weapon_fired || event.shooter != shooter) continue;
+            expect(tick > due + 3 && event.target == victim, "the first aligned shot follows Stop on the same enemy");
+            return;
+        }
+    }
+    expect(false, "neither repeated Move nor Stop should impose another scan interval");
+}
+
+void synthetic_turret_contact() {
+    auto input = scenario(true, 1);
+    auto& shooter = input.content.combat.profiles.back();
+    shooter.min_attack_distance = whole(30);
+    auto& gun = shooter.weapons.front();
+    gun.min_recharge_hundredths = gun.max_recharge_hundredths = 0;
+    gun.object_turret_required = true;
+    auto& pivot = gun.object_turret.emplace();
+    pivot.speed = whole(3);
+    pivot.yaw_extent = whole(90);
+    pivot.pitch_extent = whole(40);
+    pivot.pivot.z = whole(10);
+    pivot.axes = {sim::math::Vec3{whole(1), {}, {}}, sim::math::Vec3{{}, whole(1), {}}, sim::math::Vec3{{}, {}, whole(1)}};
+    gun.muzzles = {{whole(8), {}, whole(10)}};
+    input.content.durability.profiles.front().max_hull = whole(10000);
+    turret_contact(input, false, false);
+    turret_contact(input, false, true);
+    turret_contact(input, true, false);
+    turret_move_stop(input);
+    auto armed = take(TacticalSession::create(input.setup, input.content));
+    gun.object_turret.reset();
+    gun.object_turret_required = false;
+    auto fixed = take(TacticalSession::create(input.setup, input.content));
+    const auto bytes = take(fixed.save_checkpoint_state());
+    expect(!armed.load_checkpoint_state(bytes), "a land checkpoint cannot silently lose the turret with the same gun count");
+}
+
+// A directed hit goes to the XML slot, even when it is neither the nearest part nor
+// at the same index in the sparse target and gun lists.
+Bytes hardpoint_contact(const sim::PartitionExecutor& executor, bool resume, bool structure) {
+    auto input = scenario(true, 1);
+    auto& host = input.content.combat.profiles.front();
+    auto& health = input.content.durability.profiles.front();
+    health.max_shields = whole(100);
+    health.destroyed_with_hardpoints = !structure;
+    health.hardpoints.resize(5);
+    for (const auto slot : {0U, 2U, 4U}) {
+        auto& part = health.hardpoints[slot];
+        part.role = slot == 2 ? HardpointRole::weapon : HardpointRole::shield_generator;
+        part.destroyable = true;
+        part.max_health = whole(5);
+        host.hardpoints.push_back({slot, {{}, {}, whole(slot == 0 ? 0 : 1)}, true});
+    }
+    health.hardpoints[1].role = HardpointRole::weapon;
+    auto mount = host.weapons.front();
+    mount.min_recharge_hundredths = mount.max_recharge_hundredths = 0;
+    mount.pulse_count = 1;
+    mount.cone_width = whole(360);
+    mount.cone_height = whole(180);
+    mount.hardpoint = 1;
+    host.weapons.insert(host.weapons.begin(), mount);
+    mount.hardpoint = 2;
+    host.weapons.insert(host.weapons.begin() + 1, mount);
+    input.content.durability.profiles.back().max_hull = whole(10000);
+    auto& gun = input.content.combat.profiles.back().weapons.front();
+    gun.shot->shield_damage = false; // a live pool witnesses the last generator's loss
+    gun.shot->speed = whole(10);
+    gun.min_recharge_hundredths = gun.max_recharge_hundredths = 0;
+    gun.pulse_count = 1;
+    gun.object_turret_required = true;
+    auto& pivot = gun.object_turret.emplace();
+    pivot.speed = whole(30);
+    pivot.yaw_extent = whole(180);
+    pivot.pitch_extent = whole(90);
+    pivot.axes = {sim::math::Vec3{whole(1), {}, {}}, sim::math::Vec3{{}, whole(1), {}}, sim::math::Vec3{{}, {}, whole(1)}};
+    gun.muzzles = {{whole(1), {}, whole(1)}};
+    if (structure) {
+        input.setup.units[1].type_id = host.type_id;
+        input.content.land.static_objects.push_back(host.type_id);
+        LandOccupation occupation;
+        occupation.object = 2;
+        input.content.land.occupations.push_back(occupation);
+    }
+    auto session = take(TacticalSession::create(input.setup, input.content));
+    const auto members = session.land_movement()->members();
+    testing::require(members.size() == (structure ? 1U : 2U), "hardpoint contact hosts are present");
+    const auto shooter = members.front().object;
+    const auto victim = structure ? EntityId{2} : members.back().object;
+    if (!structure) must(session.submit({{0, 2, 1}, {2}, AttackPayload{shooter}}));
+    std::uint32_t sequence = 0;
+    const auto attack = [&](EntityId id, std::uint32_t slot) {
+        must(session.submit({{session.completed_tick(), 1, ++sequence}, {1}, AttackPayload{id, slot}}));
+    };
+    attack(victim, 2);
+    attack(victim, 1); // ordinary mount
+    attack(victim, 3); // hole
+    attack(victim, 5); // outside the table
+    if (!structure) attack(2, 2); // team wrapper
+    const std::array order{2U, 4U, 0U};
+    std::size_t lost = 0;
+    bool aimed = false, returned_fire = false, ordinary_after_loss = false, saved_flight = false;
+    bool refused_dead = false, member_death = false, wrapper_death = false;
+    for (int tick = 0; tick < 160 && lost < order.size(); ++tick) {
+        const auto frame = take(session.step(executor));
+        if (tick == 0) {
+            expect(frame.diagnostics.size() == (structure ? 3U : 4U)
+                && session.unit_state(1)->order.hardpoint == 2 && session.unit_state(shooter)->order.hardpoint == 2
+                && session.combat_state(shooter)->attack_hardpoint == 2,
+                "#10881: invalid selectors preserve the directed host and gun slot");
+        } else if (refused_dead) {
+            expect(frame.diagnostics.size() == 1 && session.unit_state(1)->order.hardpoint == order[lost],
+                "#10881: a destroyed part cannot displace the next valid selector");
+            refused_dead = false;
+        }
+        for (const auto& event : frame.snapshot->combat_events()) {
+            if (event.kind != CombatEventKind::weapon_fired) continue;
+            if (event.shooter == shooter && event.target == victim) {
+                expect(event.weapon == object_weapon && event.target_hardpoint == order[lost],
+                    "#10881: aimed body gun retains the directed part");
+                aimed = true;
+            }
+            if (event.shooter != victim) continue;
+            if (event.weapon == 2) {
+                expect(lost == 0, "#10881: the destroyed gun cannot fire again");
+                returned_fire = true;
+            }
+            if (event.weapon == 1 && lost != 0) ordinary_after_loss = true;
+        }
+        if (!saved_flight && aimed && !frame.snapshot->projectiles().empty()) {
+            if (resume) session = restore(session, input.content, executor);
+            saved_flight = true;
+        }
+        for (const auto& event : frame.snapshot->events()) {
+            if (event.kind == EventKind::unit_destroyed) {
+                if (event.unit == victim) member_death = lost == order.size();
+                if (event.unit == 2) wrapper_death = member_death;
+            }
+            if (event.kind != EventKind::hardpoint_destroyed) continue;
+            testing::require(lost < order.size() && event.unit == victim && event.hardpoint == order[lost],
+                "#10881: one ordered destruction record per part");
+            ++lost;
+            if (lost == order.size() && !structure) continue;
+            const auto state = session.durability_state(victim);
+            testing::require(state && state->hardpoints.size() == 5 && state->hardpoints[event.hardpoint] == Fixed{},
+                "#10881: the published slot is destroyed");
+            expect(state->hull == health.max_hull && state->shields == (lost == 3 ? Fixed{} : health.max_shields),
+                "#10881: bypassing shots leave hull and shields intact until the last generator drops the shield");
+            if (resume) session = restore(session, input.content, executor);
+            const auto view = session.snapshot();
+            const auto instances = view->instances();
+            const auto host_view = std::find_if(instances.begin(), instances.end(),
+                [victim](const auto& unit) { return unit.entity_id == victim; });
+            expect(host_view != instances.end() && host_view->durability && host_view->durability->hardpoints.size() == 5
+                && host_view->durability->hardpoints[1].enabled && !host_view->durability->hardpoints[2].enabled
+                && host_view->durability->hardpoints[event.hardpoint].state == HardpointState::destroyed
+                && host_view->durability->shields_online == (lost != 3),
+                "#10881: publication preserves slot disablement and generator state across restore");
+            if (lost < order.size()) {
+                attack(victim, order[lost]);
+                attack(victim, event.hardpoint);
+                refused_dead = true;
+            }
+        }
+    }
+    expect(aimed && saved_flight && lost == 3, "#10881: direct fire removes all three selected parts");
+    if (structure) {
+        expect(session.unit_state(victim).has_value(), "#10881: a structure can survive loss of all its parts");
+    } else {
+        expect(returned_fire && ordinary_after_loss && member_death && wrapper_death
+            && !session.unit_state(victim) && !session.unit_state(2),
+            "#10881: only the destroyed mount falls silent before the last part kills the member and wrapper");
+    }
+    return save(session);
+}
+
 void commands_and_armor() {
+    sim::InlineExecutor inline_runner;
+    test_support::ReverseOrderExecutor reverse(4);
+    for (const bool structure : {false, true}) {
+        const auto direct = hardpoint_contact(inline_runner, false, structure);
+        expect(hardpoint_contact(reverse, true, structure) == direct,
+            "#10881: direct restore and reverse partitions preserve the order and destruction journal");
+    }
     auto input = scenario(false, 1);
     // Give the one target an explicit half-damage armor row and no gun.
     input.content.durability.profiles[0].max_hull = whole(100);
@@ -434,7 +1384,9 @@ void commands_and_armor() {
     must(session.submit({{1, 1, 2}, {1}, StopPayload{}}));
     take(session.step(executor));
     expect(session.unit_state(attacker)->order.kind == OrderKind::stop && !session.combat_state(attacker)->direct
-        && session.combat_state(attacker)->attack_target == 0, "stop clears the ordered target on every member");
+        && session.unit_state(attacker)->order.target == invalid_entity_id
+        && session.combat_state(attacker)->attack_target == victim,
+        "Stop clears the explicit order but the due scan can still acquire the same enemy");
     const auto order = session.unit_state(1)->order;
     must(session.submit({{2, 1, 3}, {1}, AttackPayload{99999}}));
     const auto refused = take(session.step(executor));
@@ -479,7 +1431,226 @@ void terrain_contacts() {
         "terrain before an object spends the shot at ground");
 }
 
+// LC-31: direct session content bypasses the skirmish binding step.
+void deployment_permissions() {
+    enum class Case { ordinary, squad, timed, short_clip, builder };
+    const sim::InlineExecutor serial;
+    for (const auto kind : {Case::ordinary, Case::squad, Case::timed, Case::short_clip, Case::builder}) {
+        auto input = scenario(true, 1);
+        auto& content = input.content;
+        content.combat.profiles.front().weapons.clear();
+        content.durability.profiles.front().max_hull = whole(10000);
+        auto& host = content.combat.profiles.back();
+        content.land.companies.back().company.members.front().create_team = kind == Case::squad;
+        content.land.ability_effects = make_land_ability_effects();
+        auto& actor = content.abilities.profiles.emplace_back();
+        actor.type_id = host.type_id;
+        auto& slot = actor.abilities.emplace_back();
+        slot.kind = AbilityKind::deploy;
+        slot.team = ability_kind_flags(slot.kind).team;
+        if (kind == Case::timed) slot.expiration_frames = 10;
+        if (kind != Case::ordinary) {
+            auto mount = host.weapons.front();
+            mount.hardpoint = 1;
+            mount.cone_width = whole(360);
+            mount.cone_height = whole(180);
+            host.weapons.insert(host.weapons.begin(), mount);
+            auto& policy = content.land.fire_deployments[host.type_id];
+            policy.body = {false, true};
+            policy.mounts = {{}, {true, false}};
+            const LandDeploymentClip entry{10, whole(15), 6, 8}, pack{11, whole(24), 5, 6};
+            if (kind == Case::builder) {
+                content.land.builders[host.type_id] = {entry, pack, whole(2), {whole(1), whole(2), whole(3)}};
+            } else {
+                policy.clocks = LandFireDeployment::Clocks{entry, pack, whole(2)};
+                if (kind == Case::short_clip) policy.clocks->deploy = {1, whole(15), 0, 0};
+            }
+        }
+        auto session = take(TacticalSession::create(input.setup, content));
+        const auto shooter = session.land_movement()->members().front().object;
+        if (kind != Case::ordinary) {
+            must(session.submit({{0, 1, 1}, {1}, AbilityPayload{AbilityKind::deploy, AbilityAction::activate}}));
+            const auto first = take(session.step(serial));
+            const bool unsupported = kind == Case::timed || kind == Case::short_clip;
+            expect(first.diagnostics.empty() == !unsupported
+                    && session.ability_state(shooter).value().slots.front().active == !unsupported,
+                "LC-31: an unsupported clock refuses only the independent deployment switch");
+        }
+        if (kind == Case::builder) {
+            for (int tick = 0; tick < 8; ++tick) take(session.step(serial));
+            expect(session.land_builder_attachment(shooter).has_value(),
+                "WLAB-17: armed builders keep the construction clock and held attachment");
+            static_cast<void>(restore(session, content, serial));
+            continue;
+        }
+        must(session.submit({{session.completed_tick(), 1, 2}, {1}, AttackPayload{2}}));
+        bool fired = false;
+        for (int tick = 0; tick < 90; ++tick) {
+            const auto frame = take(session.step(serial));
+            for (const auto& event : frame.snapshot->combat_events()) {
+                if (event.kind != CombatEventKind::weapon_fired || event.shooter != shooter) continue;
+                expect(event.weapon == (kind == Case::ordinary ? object_weapon : 1U),
+                    "LC-31: a modal request alone never grants the deployed body weapon");
+                fired = true;
+            }
+        }
+        expect(fired, "LC-31: ordinary guns and permitted mobile mounts keep firing");
+    }
+}
+
+// LC-27/29/31-33: a mobile escort gun and a longer-range artillery turret.
+// The target in the gap has the same priority as the reachable one.
+void mixed_weapon_targets() {
+    auto input = scenario(true, 1);
+    input.content.combat.profiles.front().weapons.clear();
+    input.content.durability.profiles.front().max_hull = whole(10000);
+    auto& host = input.content.combat.profiles.back();
+    host.min_attack_distance = whole(100);
+    auto mount = host.weapons.front();
+    mount.hardpoint = 1;
+    mount.range = whole(60);
+    mount.min_range = whole(20);
+    mount.cone_width = whole(360);
+    mount.cone_height = whole(180);
+    host.weapons.insert(host.weapons.begin(), mount);
+    auto& body = host.weapons.back();
+    body.object_turret_required = true;
+    auto& pivot = body.object_turret.emplace();
+    pivot.speed = whole(5);
+    pivot.yaw_extent = whole(180);
+    pivot.pitch_extent = whole(40);
+    pivot.axes = {sim::math::Vec3{whole(1), {}, {}}, sim::math::Vec3{{}, whole(1), {}}, sim::math::Vec3{{}, {}, whole(1)}};
+
+    // Test the same admission used by the session at exact boundaries, without movement snapping.
+    detail::CombatWorld world;
+    CombatState state;
+    detail::CombatUnit scanner;
+    auto& target = world.units.emplace_back();
+    target.id = 2;
+    scanner.profile = &host;
+    scanner.combat = &state;
+    scanner.transform = sim::math::identity_matrix();
+    target.profile = &input.content.combat.profiles.front();
+    target.footprint = &input.content.combat.footprints.front();
+    LandFireDeployment policy;
+    policy.body = {false, true};
+    policy.mounts = {{}, {true, false}};
+    scanner.deployment = &policy;
+    using Form = detail::CombatUnit::FireForm;
+    const auto accepts = [&](int x, int y = 0) {
+        target.position = {whole(x), whole(y), {}};
+        return detail::combat_detail::UnitCombat(world, scanner).land_can_engage(target);
+    };
+    auto& escort = host.weapons.front();
+    expect(!accepts(19) && accepts(20) && accepts(62) && !accepts(63) && !accepts(120),
+        "LC-31: only the mobile gun counts, with radius at maximum only");
+    escort.category_restrictions = 1;
+    expect(!accepts(40), "LC-27: an inactive gun cannot lend its category to a restricted mount");
+    escort.category_restrictions = 0;
+    escort.fire_in_normal_mode = false;
+    expect(!accepts(40), "a rocket-only mount cannot keep a normal-mode target");
+    scanner.rocket_attack = true;
+    expect(accepts(40), "switching to rocket mode admits the mount");
+    escort.fire_in_turbo_mode = false;
+    scanner.mode_ability[1] = AbilityKind::turbo;
+    expect(!accepts(40), "a second active ability can still close the mount");
+    scanner.mode_ability[1] = AbilityKind::none;
+    scanner.rocket_attack = false;
+    escort.fire_in_normal_mode = true;
+    escort.cone_width = whole(60);
+    expect(accepts(40) && !accepts(0, 40), "the fixed mount must point at the target");
+    escort.manual_turret_required = true;
+    auto& swivel = escort.manual_turret.emplace();
+    swivel.coordinate_axes = pivot.axes;
+    swivel.axes = {sim::math::Vec3{{}, whole(-1), {}}, pivot.axes[0], pivot.axes[2]};
+    swivel.speed = whole(5);
+    swivel.yaw_extent = whole(90);
+    swivel.pitch_extent = whole(90);
+    expect(accepts(40) && !accepts(0, 40), "HPT-02: wait for a reachable yaw but reject a point outside the traverse");
+    escort.manual_turret_required = false;
+    escort.manual_turret.reset();
+    escort.cone_width = whole(360);
+    DurabilityProfile parts;
+    parts.hardpoints.resize(2);
+    parts.hardpoints[1].role = HardpointRole::weapon;
+    parts.hardpoints[1].destroyable = true;
+    DurabilityState health;
+    health.hardpoints = {{}, whole(1)};
+    scanner.durability_profile = &parts;
+    scanner.durability = &health;
+    expect(accepts(40), "a live gun uses its original slot after an inert attachment");
+    health.disabled = {false, true};
+    expect(!accepts(40), "a disabled gun cannot hold the target");
+    health.disabled[1] = false;
+    health.hardpoints[1] = {};
+    expect(!accepts(40), "a destroyed gun cannot hold the target");
+    scanner.durability_profile = nullptr;
+    scanner.durability = nullptr;
+    scanner.fire_form = Form::changing;
+    expect(!accepts(40) && !accepts(120), "neither gun can hold a target during deployment");
+    scanner.fire_form = Form::deployed;
+    expect(!accepts(40) && !accepts(99) && accepts(100) && accepts(130),
+        "a closed escort cannot fill the body minimum, whose boundary is inclusive");
+    pivot.yaw_extent = whole(30);
+    expect(!accepts(0, 120), "a deployed body cannot acquire outside its pivot arc");
+    pivot.yaw_extent = whole(180);
+
+    auto farther = input.setup.units[1];
+    farther.entity_id = 3;
+    farther.position = {whole(100), whole(230), {}};
+    input.setup.units.push_back(farther);
+    const sim::InlineExecutor serial;
+    const auto run = [&](bool moving, bool ordered) {
+        input.setup.units[1].position.x = whole(moving ? 140 : 190);
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        const auto members = session.land_movement()->members();
+        const auto shooter = members[0].object, close = members[1].object, distant = members[2].object;
+        if (moving) must(session.submit({{60, 2, 1}, {2}, MovePayload{{whole(190), whole(100), {}}}}));
+        if (ordered) must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+        bool near_shot = false, far_shot = false;
+        for (int tick = 0; tick < 240; ++tick) {
+            const auto frame = take(session.step(serial));
+            const auto held = session.combat_state(shooter);
+            testing::require(held.has_value(), "mixed shooter keeps its combat state");
+            if (ordered) expect(held->direct && held->attack_target == close,
+                "LC-29: an explicit order inside the gap stays protected");
+            else if (!moving) expect(held->attack_target != close, "no autonomous acquisition inside the gap");
+            for (const auto& event : frame.snapshot->combat_events()) {
+                if (event.kind != CombatEventKind::weapon_fired || event.shooter != shooter) continue;
+                near_shot |= event.target == close && event.weapon == 1;
+                far_shot |= event.target == distant && event.weapon == object_weapon;
+                expect((event.target == close && event.weapon == 1) || (event.target == distant && event.weapon == object_weapon),
+                    "the turret never fires below minimum and the mount never reaches the distant target");
+            }
+        }
+        expect(near_shot == moving && far_shot == !ordered,
+            "LC-29: replace a priority-one hold when it leaves mount range, while protecting a direct order");
+    };
+    run(false, false);
+    run(true, false);
+    run(false, true);
+
+    // Both weapons are active. A refusal at the body pivot must not clear the mount's target.
+    input.setup.units.resize(2);
+    input.setup.units[1].position = {whole(100), whole(220), {}};
+    pivot.yaw_extent = whole(30);
+    escort.range = whole(130);
+    auto session = take(TacticalSession::create(input.setup, input.content));
+    const auto shooter = session.land_movement()->members().front().object;
+    bool fired = false;
+    for (int tick = 0; tick < 90 && !fired; ++tick) {
+        const auto frame = take(session.step(serial));
+        for (const auto& event : frame.snapshot->combat_events())
+            if (event.kind == CombatEventKind::weapon_fired && event.shooter == shooter && event.weapon == 1)
+                fired = true;
+    }
+    expect(fired, "LC-32: a body arc refusal does not suppress the escort gun");
+}
+
 void range_policy() {
+    mixed_weapon_targets();
+    deployment_permissions();
+    synthetic_turret_contact();
     auto input = scenario(false, 1);
     input.setup.units[1].position.x = whole(251); // 151 from a 150-range weapon, inside target extent 2.
     auto session = take(TacticalSession::create(input.setup, input.content));
@@ -639,6 +1810,118 @@ EntityId member_of(const TacticalSession& session, const EntityId root) {
     for (const auto& member : session.land_movement()->members())
         if (session.land_movement()->squads()[member.squad].object == root) return member.object;
     return invalid_entity_id;
+}
+
+void material_cover() {
+    const auto half = Fixed::from_ratio(1, 2).value();
+    const auto quarter = Fixed::from_ratio(1, 4).value();
+    const auto amplified = Fixed::from_ratio(5, 4).value();
+    auto input = scenario(true, 1);
+    auto& content = input.content;
+    for (auto& profile : content.durability.profiles) profile.max_hull = whole(200);
+    content.combat.profiles[0].weapons.clear();
+    auto& weapon = content.combat.profiles[1].weapons.front();
+    weapon.pulse_count = 1;
+    weapon.min_recharge_hundredths = weapon.max_recharge_hundredths = 1000;
+    content.land.cover_damage_factors = {{12, half}, {22, quarter}};
+
+    // LC-22: 128 x 1.25 x (1 - 0.5) gives 80 before cover and protection.
+    auto profile = content.durability.profiles.front();
+    profile.max_shields = whole(10);
+    profile.shield_armor_type = 0;
+    const auto remaining = [&](Fixed factor, bool projectile) {
+        DurabilityState state;
+        state.hull = profile.max_hull;
+        state.shields = profile.max_shields;
+        Hit hit;
+        hit.amount = whole(128);
+        hit.damage_type = 0;
+        hit.projectile = projectile;
+        hit.allow_diminishing_firepower = false;
+        hit.defense = half;
+        hit.cause_damage_multiplier = amplified;
+        const auto result = take(apply_hit(profile, *content.durability.damage, state, hit, 1, factor));
+        expect(result.absorbed == whole(10), "LC-21: shields take the covered amount first");
+        return state.hull;
+    };
+    expect(remaining(half, true) == whole(170) && remaining(whole(1), true) == whole(130)
+        && remaining(amplified, true) == whole(110) && remaining(half, false) == whole(50),
+        "LC-21: cover stacks once after defense, accepts factors above unity and leaves scripted damage alone");
+    {
+        // Q24 ties round to even. Five raw units become two after defense, then two
+        // after cover. Applying cover first would give six followed by three.
+        DurabilityState state;
+        state.hull = profile.max_hull;
+        state.shields = profile.max_shields;
+        Hit hit;
+        hit.amount = Fixed::from_raw(5);
+        hit.damage_type = 0;
+        hit.projectile = true;
+        hit.allow_diminishing_firepower = false;
+        hit.defense = half;
+        expect(take(apply_hit(profile, *content.durability.damage, state, hit, 1, amplified)).absorbed == Fixed::from_raw(2),
+            "LC-22: defense rounds before material cover");
+        hit.take_damage_multiplier = {};
+        expect(take(apply_hit(profile, *content.durability.damage, state, hit, 2, amplified)).absorbed == Fixed{},
+            "LC-21: cover leaves a blocked damage mode at zero");
+    }
+
+    LandTerrainInput field;
+    field.width = 32; field.height = 16; field.spacing = whole(20);
+    field.heights.resize(32 * 16); field.surfaces.assign(32 * 16, 1); field.passability.assign(32 * 16, clear);
+    field.movement_masks = {{"walker", walker}};
+    const sim::InlineExecutor serial;
+    {
+        // The shot lands in forest. The other infantry body stands on ordinary grass,
+        // and a second tank in shrubbery takes its own factor and armor from the same blast.
+        auto scene = input;
+        auto& blast = scene.content.combat.profiles[1].weapons.front().shot->blast;
+        blast.damage = whole(8); blast.radius = whole(100); blast.max_delay = {};
+        auto other = scene.setup.units.back();
+        other.entity_id = 3; other.position.y = whole(160);
+        scene.setup.units.push_back(other);
+        other.entity_id = 4; other.type_id = 21; other.position.y = whole(60);
+        scene.setup.units.push_back(other);
+        auto terrain = field;
+        for (const auto column : {9U, 10U}) {
+            terrain.surfaces[5 * 32 + column] = 9;
+            terrain.surfaces[3 * 32 + column] = 10;
+        }
+        scene.content.land_terrain = std::make_shared<const LandTerrain>(take(LandTerrain::build(std::move(terrain))));
+        auto session = take(TacticalSession::create(scene.setup, scene.content));
+        const auto direct = member_of(session, 2), grass = member_of(session, 3), shrub = member_of(session, 4);
+        must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+        for (int tick = 0; tick < 400 && session.durability_state(direct)->hull == whole(200); ++tick)
+            take(session.step(serial));
+        expect(session.durability_state(direct)->hull == whole(192) && session.durability_state(grass)->hull == whole(184)
+            && session.durability_state(shrub)->hull == whole(198),
+            "LC-21: direct and two blast recipients use their own material, type and armor");
+    }
+
+    // Delayed damage is queued on grass. Only a recipient that walks past x=210
+    // before delivery reaches tall grass. The original shooter remains in the open.
+    for (std::size_t i = 0; i < field.surfaces.size(); ++i) if (i % 32 >= 11) field.surfaces[i] = 11;
+    content.land_terrain = std::make_shared<const LandTerrain>(take(LandTerrain::build(std::move(field))));
+    weapon.shot->damage_delay = whole(8);
+    auto live = take(TacticalSession::create(input.setup, content));
+    const auto victim = member_of(live, 2);
+    must(live.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+    bool queued = false;
+    for (std::uint64_t tick = 0; tick < 400 && !queued; ++tick) {
+        const auto frame = take(live.step(serial));
+        for (const auto& event : frame.snapshot->combat_events())
+            if (event.kind == CombatEventKind::projectile_hit && event.target == victim) queued = true;
+        if (queued) must(live.submit({{tick + 1, 2, 1}, {2}, MovePayload{{whole(350), whole(100), {}}}}));
+    }
+    expect(queued && live.durability_state(victim)->hull == whole(200), "LC-21: contact defers the hit");
+    if (!queued) return;
+    test_support::ReverseOrderExecutor reverse(4);
+    auto resumed = restore(live, content, reverse);
+    for (int tick = 0; tick < 250 && live.durability_state(victim)->hull == whole(200); ++tick)
+        expect(take(live.step(serial)).state_sha256 == take(resumed.step(reverse)).state_sha256,
+            "LC-21: pending impact and walk agree across restore and reverse partitions");
+    expect(live.unit_state(victim)->position.x >= whole(210) && live.durability_state(victim)->hull == whole(192)
+        && resumed.durability_state(victim)->hull == whole(192), "LC-21: delayed hit samples tall grass at delivery");
 }
 
 // The attacker's held targets in order of acquisition, repeats and gaps dropped; the last tick's target is
@@ -1137,7 +2420,113 @@ int stress() {
 
 enum class StockStart { ordinary, contact, vehicles };
 
-skirmish::LandStart stock_start(const std::filesystem::path& root, StockStart mode = StockStart::ordinary) {
+// Inspect the ordinary roster before the combat witness removes its structures.
+void stock_outfitter(const skirmish::LandStartInputs& inputs, const skirmish::LandStart& built) {
+    const auto seller = skirmish::type_id("Secondary_Mercenary_Outfitter");
+    const auto& rules = built.content.economy;
+    const auto& roots = built.start.units;
+    const auto matches = [&](const auto& unit) { return unit.state.type_id == seller; };
+    const auto root = std::find_if(roots.begin(), roots.end(), matches);
+    testing::require(std::count_if(roots.begin(), roots.end(), matches) == 1, "Naboo needs one placed Outfitter");
+    const auto id = root->state.entity_id;
+    const auto& placements = inputs.common.placements;
+    expect(root->role == battle::UnitRole::map_object && root->map_record
+        && std::any_of(placements.begin(), placements.end(), [&](const auto& row) {
+            return row.record == root->record && skirmish::type_id(row.type) == seller && row.position == root->state.position;
+        }), "the Outfitter preserves the map record and position");
+    const auto* point = rules.pads.point(seller);
+    const auto* flags = rules.pads.candidate(seller);
+    const auto& occupations = built.content.land.occupations;
+    expect(point && point->captures && !point->build_pad && point->ownership_sticks
+        && point->radius.raw() > 0 && point->transition_seconds.raw() > 0
+        && flags && flags->collidable && !flags->influences
+        && std::count_if(occupations.begin(), occupations.end(), [&](const auto& row) { return row.object == id; }) == 1,
+        "the Outfitter keeps its static occupation, collision and sticky timed capture profile");
+
+    auto setup = built.start.setup;
+    const auto placed = std::find_if(setup.units.begin(), setup.units.end(), [&](const auto& unit) { return unit.entity_id == id; });
+    std::cout << "Naboo Outfitter record=" << root->record << " entity=" << id << " owner=" << root->state.owner
+        << " neutral=" << rules.pads.neutral << " admitted=" << (placed != setup.units.end()) << '\n';
+    if (placed == setup.units.end()) for (const auto& note : built.notes)
+        if (note.find(root->type) != std::string::npos) std::cout << note << '\n';
+    testing::require(placed != setup.units.end() && *placed == root->state, "Outfitter enters the physical setup unchanged");
+    const auto initial = take(TacticalSession::create(setup, built.content));
+    const auto live = initial.unit_state(id);
+    const auto slot = initial.pads().find(id);
+    expect(live && live->type_id == seller && live->owner == rules.pads.neutral && rules.pads.neutral == placed->owner
+        && slot != initial.pads().end() && slot->second == PadState{placed->owner},
+        "the neutral seller starts with an empty capture slot targeting its owner");
+
+    for (const auto* faction : {"Rebel", "Empire", "Underworld"}) {
+        const auto prefix = std::string(1, faction[0]);
+        const auto card = skirmish::type_id(prefix + "_Secure_Area_Upgrade");
+        const auto* menu = rules.menu(seller, skirmish::faction_id(faction));
+        const auto* offer = menu ? menu->find(card) : nullptr;
+        const auto* effect = rules.capture_upgrade(card);
+        const auto buyer = std::find_if(setup.players.begin(), setup.players.end(), [&](const auto& player) {
+            return player.commandable() && player.faction_id == skirmish::faction_id(faction);
+        });
+        const bool seated = buyer != setup.players.end();
+        std::cout << "Naboo Secure Area " << faction << " seated=" << seated << " available=" << (offer && offer->available)
+            << " reason=" << (offer ? offer->disabled_reason : "missing") << '\n';
+        expect(menu && menu->station_producer && menu->options.size() == 1 && offer && offer->available == seated
+            && offer->disabled_reason.empty() == seated && offer->kind == BuildKind::upgrade && offer->queue == BuildQueue::upgrades
+            && offer->price == whole(1000) && offer->build_frames == 25U * logical_frames_per_second
+            && offer->requirements.current_allies == 1U && effect && effect->all_allies && effect->bonus.stacking_category == 3
+            && effect->capture_delta == Fixed::from_decimal("-0.15").value(),
+            "only the faction's Secure Area card binds and only seated factions have a matching target");
+        if (seated) expect(!initial.build_allowed(buyer->player_id, id, card), "neither opponent owns the neutral seller");
+    }
+
+    // Change only ownership. Check the public offer before issuing both orders.
+    constexpr PlayerId rebel = 1;
+    placed->owner = rebel;
+    auto owned = take(TacticalSession::create(setup, built.content));
+    const auto controlled = owned.unit_state(id);
+    expect(live && controlled && controlled->owner == rebel && controlled->type_id == live->type_id
+        && controlled->position == live->position && controlled->rotation == live->rotation,
+        "the ownership control preserves the placed seller's physical identity");
+    const auto secure = skirmish::type_id("R_Secure_Area_Upgrade");
+    const auto unsupported = skirmish::type_id("R_Magnetically_Sealed_Structure_Upgrade");
+    const auto* offer = owned.build_option(rebel, id, secure);
+    expect(offer && offer->price == whole(1000) && owned.build_allowed(rebel, id, secure)
+        && !owned.build_option(rebel, id, unsupported) && !owned.build_allowed(rebel, id, unsupported)
+        && !owned.build_allowed(rebel, id, skirmish::type_id("E_Secure_Area_Upgrade")),
+        "the owned Outfitter sells only the supported Rebel upgrade");
+    must(owned.submit({{0, rebel, 1}, {id}, BuyPayload{unsupported}}));
+    must(owned.submit({{0, rebel, 2}, {id}, BuyPayload{secure}}));
+    const auto purchase = take(owned.step(sim::InlineExecutor{}));
+    const auto events = purchase.snapshot->events();
+    expect(std::any_of(events.begin(), events.end(), [](const Event& event) {
+        return event.kind == EventKind::order_rejected && event.sequence == 1 && event.reason == RejectReason::cannot_produce;
+    }) && !owned.build_allowed(rebel, id, secure), "the unsupported order rejects and the paid card cannot be bought twice");
+    const auto accounts = owned.ledgers();
+    const auto account = std::find_if(accounts.begin(), accounts.end(), [](const auto& row) { return row.player == rebel; });
+    testing::require(account != accounts.end(), "missing controlled Rebel ledger");
+    const auto& queue = account->queues[1];
+    std::cout << "Naboo controlled Rebel upgrades=" << queue.size()
+        << " secure=" << (!queue.empty() && queue.front().type == secure) << '\n';
+    expect(account->queues[0].empty() && queue.size() == 1 && queue.front().station == id
+        && queue.front().type == secure && queue.front().paid == whole(1000),
+        "the controlled Outfitter queues only Secure Area at its authored price");
+    if (queue.empty() || !offer) return;
+    const auto& ledger = checkpoint_detail::Access::state_for_testing(owned).command_ledger;
+    expect(ledger.capture_adjustments.empty(), "the placed body and paid queue grant no capture benefit");
+    const auto due = queue.front().complete_frame;
+    testing::require(due == offer->build_frames, "Secure Area uses the paid duration from frame zero");
+    while (owned.completed_tick() <= due) take(owned.step(sim::InlineExecutor{}));
+    const auto after = owned.ledgers();
+    const auto buyer = std::find_if(after.begin(), after.end(), [](const auto& row) { return row.player == rebel; });
+    const auto* effect = rules.capture_upgrade(secure);
+    expect(buyer != after.end() && buyer->queues[1].empty()
+        && std::any_of(buyer->completed.begin(), buyer->completed.end(), [&](const auto& held) {
+            return held.type == secure && held.station == id && held.object != invalid_entity_id;
+        }) && effect && ledger.capture_adjustments.size() == 1 && ledger.capture_adjustments.front().first == rebel
+        && ledger.capture_adjustments.front().second == effect->capture_delta,
+        "the completed purchase on the owned Naboo Outfitter publishes its authored capture adjustment");
+}
+
+skirmish::LandStart stock_start(const std::filesystem::path& root, StockStart mode = StockStart::ordinary, bool check_outfitter = false) {
     std::vector<vfs::MountSpec> mounts;
     for (const auto* folder : {"corruption", "GameData"})
         mounts.push_back(take(vfs::resolve_manifest_mount(folder, root / folder / "Data")).mount);
@@ -1177,7 +2566,9 @@ skirmish::LandStart stock_start(const std::filesystem::path& root, StockStart mo
     load.types.assign(requested.begin(), requested.end()); tables = take(units::load_unit_tables(load));
     auto inputs = take(skirmish::read_land_start_inputs(fixture, filesystem, catalog, tables));
     select_forces(inputs);
-    return take(skirmish::build_land_start(fixture, inputs, take(skirmish::authored_land_content_inputs(tables))));
+    auto built = take(skirmish::build_land_start(fixture, inputs, take(skirmish::authored_land_content_inputs(tables))));
+    if (check_outfitter) stock_outfitter(inputs, built);
+    return built;
 }
 
 std::vector<UnitState> armed_pair(const skirmish::LandStart& built, bool contact) {
@@ -1270,6 +2661,7 @@ int installed() {
     installed_combat(*root);
     {
         const auto host = stock_start(*root, StockStart::vehicles);
+        land_reflect_impacts(&host.content);
         // Select command roots only. Both peers keep the entire home deployment.
         std::vector<UnitState> tanks;
         for (const auto* name : {"Imperial_Armor_Group", "Rebel_Light_Tank_Brigade"}) {
@@ -1286,7 +2678,7 @@ int installed() {
 }
 
 void installed_combat(const std::filesystem::path& root) {
-    const auto built = stock_start(root);
+    const auto built = stock_start(root, StockStart::ordinary, true);
     auto initial = built.start.setup;
     auto pair = armed_pair(built, false);
     // Keep the full-map order test alongside the staged two-seat and single-session battles.
@@ -1368,6 +2760,46 @@ void installed_combat(const std::filesystem::path& root) {
 }
 }
 
+void installed_turret_contact(units::LoadInput load) {
+    load.types = {"T2B_Tank", "T4B_Tank", "AT_ST_Walker", "Empire_Anti_Vehicle_Turret", "M1_Repulsor_Tank",
+        "AT_AA_Walker", "Empire_Grenade_Mortar"};
+    const auto tables = take(units::load_unit_tables(load));
+    const auto bindings = take(skirmish::build_land_bindings(tables, {}, take(skirmish::authored_land_content_inputs(tables))));
+    for (const auto* id : {"AT_AA_Walker", "Empire_Grenade_Mortar"}) {
+        const auto* host = bindings.combat.find(skirmish::type_id(id));
+        testing::require(host && !host->weapons.empty(), "stock pivot-only weapon is present");
+        const auto& gun = host->weapons.back();
+        expect(gun.object_turret && !gun.object_turret->barrel && !gun.muzzles.empty(),
+            "a missing stock barrel retains the resolved pivot and muzzle list");
+    }
+    const auto check = [&](const char* id, std::size_t muzzles, bool tank, bool building) {
+        const auto type = skirmish::type_id(id);
+        const auto* host = bindings.combat.find(type);
+        testing::require(host && !host->weapons.empty(), "stock turret shooter is armed");
+        const auto& gun = host->weapons.back();
+        testing::require(gun.object_turret && gun.object_turret->barrel && gun.muzzles.size() == muzzles
+            && gun.object_turret->pivot != gun.muzzles.front(), "stock body pivot, barrel and muzzle list resolve");
+        if (tank) {
+            const auto* unit = tables.find(id);
+            expect(unit && unit->object_turret && unit->object_turret->turret.bone == "Turret_00"
+                && unit->object_turret->barrel.bone == "MuzzleA_00" && gun.object_turret->barrel_pivot == gun.muzzles.front()
+                && gun.object_turret->speed == whole(3) && gun.object_turret->yaw_extent == whole(360)
+                && gun.object_turret->pitch_extent == whole(40), "stock tank binds the authored pivot, first muzzle and limits");
+        }
+        auto input = scenario(true, 1);
+        input.content.combat = bindings.combat;
+        input.content.durability = bindings.durability;
+        input.content.land.companies.front().members.front().type = skirmish::type_id("M1_Repulsor_Tank");
+        input.content.land.companies.back().members.front().type = type;
+        turret_contact(input, building, false);
+        if (tank) turret_contact(input, false, true);
+    };
+    check("T2B_Tank", 4, true, false);
+    check("T4B_Tank", 2, true, false);
+    check("AT_ST_Walker", 2, false, false);
+    check("Empire_Anti_Vehicle_Turret", 1, false, true);
+}
+
 // #6145 (LR13-17): a stock walker (AT-ST, Walk_Transition) ordered from a standstill must leave its place. Nothing published
 // the start-clip gate in a live session, so such a unit stood for ever after its first order. The Empire side is given the
 // stock "Imperial_Heavy_Scout_Squad" (four AT-ST walkers, one object per squad); the Rebel side only supplies the witness
@@ -1390,6 +2822,7 @@ int installed_walker() {
     for (auto& faction : discovered.factions) if (faction.faction == "Empire") faction.forces = {walkers};
     units::LoadInput load;
     load.domain = BattleDomain::land; load.catalog = &loaded.catalog; load.filesystem = &filesystem; load.model = cache.access().model;
+    installed_turret_contact(load);
     std::set<std::string> requested;
     for (const auto& faction : discovered.factions) requested.insert(faction.forces.begin(), faction.forces.end());
     load.types.assign(requested.begin(), requested.end());
@@ -1485,8 +2918,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--installed") return installed();
         if (argc == 2 && std::string_view(argv[1]) == "--installed-walker") return installed_walker();
         if (argc == 2 && std::string_view(argv[1]) == "--stress") return stress();
+        material_cover();
         research_impacts();
+        surface_turns();
         battle_switches();
+        land_reflect_impacts();
         terrain_contacts(); range_policy(); ground_blast_once(); retained_contact_death(); direct_body_wrapper(); land_muzzle_origins(); commands_and_armor(); target_priorities_and_replacement(); replacement_deterministic(); fog_targeting(); fog_two_enemies(); deterministic(); return checks.finish();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
 }

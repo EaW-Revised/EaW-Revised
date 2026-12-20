@@ -158,7 +158,13 @@ void TacticalSession::Impl::append_canonical_upgrades_state(std::vector<std::uin
             const auto* initial = economy.player(account.player);
             return (initial != nullptr && account.tech_level != initial->start_tech) || !account.completed.empty()
                 || std::any_of(account.lifetime.begin(), account.lifetime.end(), [&](const auto& built) {
-                    return economy.upgrade(built.first) != nullptr && built.second != 0;
+                    if (!built.second) return false;
+                    if (economy.upgrade(built.first)) return true;
+                    // WBP-10: mobile UC admissions also consume lifetime limits.
+                    if (land) for (const auto& entry : land->content.builder_sellers)
+                        for (const auto& offer : entry.second.offers)
+                            if (offer.product.type == built.first) return true;
+                    return false;
                 });
         };
         const auto modified_count = (counts ? counts->modified_count : static_cast<std::uint64_t>(std::count_if(units.begin(), units.end(), modified)));

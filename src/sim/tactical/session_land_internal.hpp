@@ -1,10 +1,12 @@
 #pragma once
 
+#include "eawr/core/text.hpp"
 #include "eawr/sim/tactical/content.hpp"
 #include "session_types.hpp"
 
 #include "eawr/sim/tactical/land_placement.hpp"
 #include "eawr/sim/tactical/pads.hpp"
+#include "eawr/sim/tactical/snapshot.hpp"
 #include "eawr/sim/world.hpp"
 
 #include <algorithm>
@@ -12,26 +14,29 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <span>
 #include <variant>
 #include <vector>
 
 namespace eawr::sim::tactical {
 
-// A company's members placed so far; a candidate position inside any of them is refused (creation and landing admission).
+// Existing bodies and positions chosen by open-ground searches retain their full clearance.
 class LandSpawnFilter final : public LandPlacementFilter {
 public:
     struct Body { math::Vec2 position; math::Fixed radius; };
     std::vector<Body> bodies;
     math::Fixed radius;
+    static bool overlaps(const Body& a, const Body& b) {
+        math::Vec2 delta;
+        math::Fixed distance, sum;
+        return !math::try_subtract(a.position.x, b.position.x, delta.x)
+            || !math::try_subtract(a.position.y, b.position.y, delta.y)
+            || !math::try_length(delta, distance) || !math::try_add(a.radius, b.radius, sum)
+            || distance < sum;
+    }
     bool rejects(const math::Vec2 position) const override {
-        for (const auto& body : bodies) {
-            math::Vec2 delta;
-            math::Fixed distance, sum;
-            if (!math::try_subtract(position.x, body.position.x, delta.x)
-                || !math::try_subtract(position.y, body.position.y, delta.y)
-                || !math::try_length(delta, distance) || !math::try_add(radius, body.radius, sum)
-                || distance < sum) return true;
-        }
+        for (const auto& body : bodies)
+            if (overlaps({position, radius}, body)) return true;
         return false;
     }
 };
@@ -171,6 +176,12 @@ struct LandUnloadRange { std::size_t begin, end; };
     return 0;
 }
 
+// WBP-13/19: neither an unfinished link nor its replacement permits pack-up.
+[[nodiscard]] inline bool builder_has_child(const std::map<EntityId, PadState>& sites, const EntityId member) {
+    const auto site = sites.find(member);
+    return site != sites.end() && (site->second.under_construction || site->second.constructed);
+}
+
 // Derived, never archived. Movement advances before the roster changes. Until publication
 // (including a failed step), public queries still use the old live census.
 struct LandProductionIndex {
@@ -229,14 +240,60 @@ struct LandObjectBinding {
     explicit LandObjectBinding(std::pair<TypeId, PlayerId> key) : first(key.first), second(key.second) {}
 };
 
+// LC-71: a transfer nominates one player. Eligibility to register is a separate expiry test.
+struct LandDominationHold {
+    PlayerId player{};
+    std::int64_t remaining{};
+    friend bool operator==(const LandDominationHold&, const LandDominationHold&) = default;
+};
+
+[[nodiscard]] bool domination_control(const VictoryRules& rules, std::span<const SnapshotPlayer> players,
+    std::span<const StarbaseEntry> points, PlayerId player, EntityId switching = invalid_entity_id);
+void domination_transfer(std::optional<LandDominationHold>& hold, const VictoryRules& rules,
+    std::span<const SnapshotPlayer> players, std::span<const StarbaseEntry> points, StarbaseEntry transfer,
+    std::optional<std::int64_t> services);
+[[nodiscard]] std::optional<PlayerId> service_domination(std::optional<LandDominationHold>& hold, bool can_test);
+
 // Stable allocation: searches retain references to this occupancy and arena.
 struct LandSession final {
     LandSessionContent content;
+    std::optional<LandDominationHold> domination;
     LandOccupancy occupancy;
     LandZoneCache destination_zones; // derived from occupancy; rebuilt on revision changes
     LandPathArena arena;
     LandSliceScheduler scheduler;
     LandMovement movement;
+    [[nodiscard]] std::optional<math::Vec3> builder_attachment(const UnitState& member) const;
+    [[nodiscard]] bool order_artillery(const LandMovingSquad& squad, TypeId type,
+        const CombatTable& combat, const AbilityTable& abilities) const;
+    [[nodiscard]] const LandSessionContent::BuilderSeller* seller(TypeId type) const {
+        const auto found = content.builder_sellers.find(type);
+        return found == content.builder_sellers.end() ? nullptr : &found->second;
+    }
+    // WBP-31 uses the first explicit result match for the current buying faction.
+    [[nodiscard]] static const LandSessionContent::BuilderOffer* result_offer(
+        const LandSessionContent::BuilderSeller& source, FactionId faction, TypeId result) {
+        for (const auto& offer : source.offers)
+            if (offer.faction == faction && offer.product.constructed == result) return &offer;
+        return nullptr;
+    }
+    [[nodiscard]] std::optional<math::Vec3> build_site(const UnitState& unit) const {
+        // A body can be visible before a transport has handed over control.
+        for (const auto& flight : landings)
+            if (std::binary_search(flight.deployed.begin(), flight.deployed.end(), unit.entity_id)) return std::nullopt;
+        if (!garrison_entries.empty()) {
+            const auto members = movement.members();
+            const auto member = std::lower_bound(members.begin(), members.end(), unit.entity_id,
+                [](const auto& row, EntityId id) { return row.object < id; });
+            if (member == members.end() || member->object != unit.entity_id
+                || garrison_entries.contains(movement.squads()[member->squad].object)) return std::nullopt;
+        }
+        const auto point = builder_attachment(unit);
+        if (!point || !occupancy.terrain().height_at(point->x, point->y)
+            || !occupancy.terrain().playable_centre(point->x, point->y).value_or(true)
+            || !math::add(point->z, math::Fixed::from_raw(math::Fixed::scale / 10))) return std::nullopt;
+        return point;
+    }
     std::map<EntityId, LandSearch> searches;
     std::vector<LandSearch*> search_order;
     std::map<EntityId, LandPathRequest> requests;
@@ -321,9 +378,30 @@ struct LandSession final {
     // Pure-query scratch, one retained crossing buffer per projectile partition.
     std::array<std::vector<math::Fixed>, tick_partition_count> projectile_crossings;
     math::Fixed target_query_margin{}; // derived once from immutable combat geometry
+    // Derived from immutable bindings, including on restore. No per-tick orientation history.
+    struct MemberClearance { math::Fixed height, length, width; bool from_water, flying; };
+    [[nodiscard]] bool pose_deployment(UnitState& state, const LandMovingMember& member) const;
+    [[nodiscard]] bool pose_member(UnitState& state, const LandMovingMember& member, bool grounded) const;
+    std::map<TypeId, MemberClearance> member_clearance;
+    std::vector<EntityId> ground_transfers; // scratch, sorted before partitioned publication
     std::size_t canonical_size_hint{};
     explicit LandSession(LandSessionContent source, LandOccupancy field)
-        : content(std::move(source)), occupancy(std::move(field)) {}
+        : content(std::move(source)), occupancy(std::move(field)) {
+        for (const auto& binding : content.companies) {
+            const auto& rows = binding.company.locomotion;
+            const auto& members = binding.company.members;
+            for (std::size_t i = 0; i < binding.members.size() && i < rows.size() && i < members.size(); ++i) {
+                const auto height = std::max(rows[i].clearance.value_or(math::Fixed{}), math::Fixed{});
+                const auto length = rows[i].overall_length.value_or(math::Fixed{});
+                const auto width = rows[i].overall_width.value_or(math::Fixed{});
+                if (height.raw() <= 0 && length.raw() <= 0 && width.raw() <= 0) continue;
+                const bool flying = core::iequals(members[i].locomotor, "FLYING_LOCOMOTOR");
+                if (!flying && !core::iequals(members[i].locomotor, "WALK_LOCOMOTOR")) continue;
+                member_clearance.emplace(binding.members[i].type,
+                    MemberClearance{height, length, width, !flying && rows[i].clearance_from_water, flying});
+            }
+        }
+    }
 };
 
 // LE-OCCUPY (WLPA-66, FD-82, #6976): hands the movement the pads that exist now. A static root whose type has a pad body row

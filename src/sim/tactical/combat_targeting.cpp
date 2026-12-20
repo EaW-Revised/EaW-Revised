@@ -389,9 +389,25 @@ bool target_type_admissible(const CombatWorld& world, const CombatUnit& target) 
     return target.profile->living_projectile_collision && target.profile->valid_target;
 }
 
+std::optional<math::Fixed> diversion_range(const FormationAttackContext& formation,
+    const EntityId target, const math::Fixed divert) noexcept {
+    const auto extended = math::Fixed::from_raw(divert.raw() + formation.attacker_extension.raw());
+    if (formation.escort != nullptr) {
+        if (damaged_by(*formation.escort, target)) return extended;
+        if (formation.escort_moving) return std::nullopt;
+    }
+    for (const auto* member : formation.members)
+        if (member != nullptr && damaged_by(*member, target)) return extended;
+    return divert;
+}
+
 core::Result<bool> formation_can_attack(const CombatWorld& world, const CombatUnit& target,
-    const math::Fixed divert, const math::Vec3 anchor, const FormationAttackContext& formation) {
+    const math::Fixed base_divert, const math::Vec3 anchor, const FormationAttackContext& formation) {
     if (!formation.present || !formation.allows_divert) return core::Result<bool>::success(false);
+    const auto parent = world.container_of(target.id);
+    const auto range = diversion_range(formation, parent != invalid_entity_id ? parent : target.id, base_divert);
+    if (!formation.unbounded && !range) return core::Result<bool>::success(false);
+    const auto divert = range.value_or(base_divert);
     if (formation.unbounded || within_range(anchor, target.position, divert, RangeMetric::planar))
         return core::Result<bool>::success(true);
     const auto* leader = formation.leader;
@@ -454,13 +470,15 @@ CombatState UnitCombat::target_state(const math::Fixed divert, const EntityId fo
     return std::move(state_);
 }
 
-void UnitCombat::point_object_turret_target() {
+void UnitCombat::point_object_turret_target(const BattleDomain domain) {
     for (std::size_t slot = 0; slot < profile_.weapons.size(); ++slot) {
         const auto& weapon = profile_.weapons[slot];
         auto& state = state_.weapons[slot];
         if (!state.turret) continue;
         auto& turret = *state.turret;
         turret.ready = false;
+        // An inactive body turret must not reject the target of an active mount.
+        if (!unit_.deployment_allows(weapon)) { turret.target = invalid_entity_id; continue; }
         const auto* target = world_.resolve_target(world_.find(state_.attack_target), unit_.position);
         if (!target || !hostile(*target)) { turret.target = invalid_entity_id; continue; }
         turret.target = target->id;
@@ -469,11 +487,16 @@ void UnitCombat::point_object_turret_target() {
         const auto reach = take(target_attack_distance(world_.motion, *target, unit_.position,
             *unit_.attack_distance(), has_aim_hardpoint(*target)));
         if (!within_range(unit_.position, target->position, reach, RangeMetric::planar)) continue;
-        if (profile_.min_attack_distance.raw() > 0 && within_range(unit_.position, target->position,
-                math::Fixed::from_raw(profile_.min_attack_distance.raw() - 1), RangeMetric::planar)) continue;
+        if (domain == BattleDomain::land
+                ? strictly_within_range(unit_.position, target->position, profile_.min_attack_distance, RangeMetric::planar)
+                : profile_.min_attack_distance.raw() > 0 && within_range(unit_.position, target->position,
+                    math::Fixed::from_raw(profile_.min_attack_distance.raw() - 1), RangeMetric::planar)) continue;
         // FS-33/FC-60/FD-51: geometry refusal clears; aiming keeps the target for later calls.
         if (!point_object_turret(weapon, turret, *target)) {
-            state_.attack_target = turret.target = invalid_entity_id;
+            turret.target = invalid_entity_id;
+            // LC-29/32: the land order or another gun can still own this target.
+            if (domain == BattleDomain::land) continue;
+            state_.attack_target = invalid_entity_id;
             state_.attack_hardpoint = no_hardpoint;
             state_.direct = false;
         }
@@ -496,13 +519,20 @@ void UnitCombat::point_object_turret_target() {
         return in_attack_range(target);
     }
 
-[[nodiscard]] UnitCombat::Suitability UnitCombat::ship_suitable(const CombatUnit& target) {
+[[nodiscard]] UnitCombat::Suitability UnitCombat::ship_suitable(const CombatUnit& target, const BattleDomain domain) {
         Suitability result;
         if (target.profile == nullptr || !hostile(target) || !visible_to_me(target)) return result;
         // WCC-25: the held team object bypasses type admission; its members do not.
         if (!target_type_admissible(world_, target)
             || target.in_limbo || (target.durability && target.durability->hull.raw() <= 0)
             || (target.profile->special_weapon && !target.profile->star_base)) return result;
+        if (domain == BattleDomain::land) {
+            // Standalone land objects use the same weapon gates as squad leaders.
+            if (profile_.weapons.empty() || !land_can_engage(target)) return result;
+            result.priority = priority(target);
+            result.suitable = result.priority.has_value();
+            return result;
+        }
         bool armed = false;
         for (const auto& weapon : profile_.weapons) {
             if (weapon_up(weapon) && !restricted(weapon, target)) {
@@ -595,7 +625,7 @@ core::Result<CombatState> UnitCombat::retaliation_state(const CombatUnit& attack
         if (current_damaged != damaged(candidate)) return !current_damaged;
         if (*current_priority > *candidate_priority) return true;
         for (const auto& weapon : profile_.weapons) {
-            if (weapon.hardpoint != object_weapon) continue;
+            if (weapon.hardpoint != object_weapon || !unit_.deployment_allows(weapon)) continue;
             const bool current_hit = !restricted(weapon, *current);
             if (current_hit != !restricted(weapon, candidate)) return !current_hit;
         }
@@ -603,7 +633,7 @@ core::Result<CombatState> UnitCombat::retaliation_state(const CombatUnit& attack
                    squared(unit_.position, current->position, RangeMetric::planar)) < 0;
     }
 
-[[nodiscard]] std::pair<const CombatUnit*, std::optional<math::Fixed>> UnitCombat::scan() {
+[[nodiscard]] std::pair<const CombatUnit*, std::optional<math::Fixed>> UnitCombat::scan(const BattleDomain domain) {
         if (world_.frame < state_.next_scan_frame) return {nullptr, std::nullopt};
         // WST-10: a cloaked unit does not scan, and its next scan frame stays as it was.
         if (unit_.stealth_on) return {nullptr, std::nullopt};
@@ -627,7 +657,7 @@ core::Result<CombatState> UnitCombat::retaliation_state(const CombatUnit& attack
             for (const auto id : world_.candidates(unit_.position, range, player.player_id)) {
                 const auto* candidate = world_.find(id);
                 if (candidate == nullptr || candidate->opportunity_fire_prevented) continue; // POF-02
-                const auto suitability = ship_suitable(*candidate);
+                const auto suitability = ship_suitable(*candidate, domain);
                 if (!suitability.suitable || !better(*candidate, suitability.priority, best, carried)) continue;
                 best = candidate;
                 carried = suitability.priority;
@@ -708,7 +738,7 @@ bool UnitCombat::adopt_attack_target(const EntityId target, const std::uint32_t 
     return true;
 }
 
-void UnitCombat::ship_target() {
+void UnitCombat::ship_target(const BattleDomain domain) {
         // OR-12 (debug build): before its own choice, an unlocked ship locks the unit its order names as soon
         // as it can fire at it, as a squadron does its formation's (WSQ-41), even when it is marked against opportunity
         // fire (POF-02). The held-target checks below then apply to it. A failed range sum ends the step (run()).
@@ -755,7 +785,7 @@ void UnitCombat::ship_target() {
         if (!unit_.attack_distance()) return;
         if (state_.attack_target == invalid_entity_id) {
             if (unit_.opportunity_fire_prevented) return; // POF-02: a marked unit picks no target of its own
-            const auto [found, found_priority] = scan();
+            const auto [found, found_priority] = scan(domain);
             static_cast<void>(found_priority);
             if (found != nullptr) {
                 state_.attack_target = found->id;
@@ -764,15 +794,16 @@ void UnitCombat::ship_target() {
             return;
         }
         if (state_.direct) return;
-        const auto current_state = ship_suitable(*current);
+        const auto current_state = ship_suitable(*current, domain);
         // WCC-14: a suitable target is kept without a scan at priority 1.0 or while sticky (WCC-15).
         // Stickiness is only read when a scan is due: before that the scan finds nothing anyway.
         if (current_state.suitable && current_state.priority && (current_state.priority->raw() == one_raw
             || (world_.frame >= state_.next_scan_frame && sticky(*current)))) return;
-        const auto [found, found_priority] = scan();
+        const auto [found, found_priority] = scan(domain);
         if (found == nullptr || found->id == current->id) {
-            // T-08: only reach ends the hold here; a target in reach that no weapon can hit is kept.
-            if (unit_.immobile && !in_immobile_reach(*current)) {
+            // T-08 keeps in-range space targets. LC-29 also drops an unsuitable land hold between scans.
+            if ((domain == BattleDomain::land && !current_state.suitable)
+                || (unit_.immobile && !in_immobile_reach(*current))) {
                 state_.attack_target = invalid_entity_id;
                 state_.attack_hardpoint = no_hardpoint;
             }

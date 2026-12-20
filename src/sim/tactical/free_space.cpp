@@ -41,7 +41,11 @@ using math::Vec3;
 
 core::Result<PlacementBox> blocker_bounds(const PlacementBox& box, const Vec3 position, const Fixed yaw_degrees) {
     using BoxResult = core::Result<PlacementBox>;
-    auto turns = turns_of(yaw_degrees);
+    // The box is in model space: the blocker's model transform turns it, not just its facing (#10773).
+    Fixed turned_degrees;
+    if (!math::try_add(yaw_degrees, Fixed::from_raw(model_turn_degrees * Fixed::scale), turned_degrees))
+        return BoxResult::failure(overflow("model turn"));
+    auto turns = turns_of(turned_degrees);
     if (!turns) return BoxResult::failure(turns.error());
     const auto [sin, cos] = math::sin_cos_turn(turns.value());
     const Fixed abs_sin = Fixed::from_raw(sin.raw() < 0 ? -sin.raw() : sin.raw());

@@ -1,9 +1,11 @@
 #include "../support/temp_dir.hpp"
 #include "../support/env.hpp"
 #include "../support/check.hpp"
+#include "eawr/core/text.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/units/unit_tables.hpp"
 #include "eawr/skirmish/start.hpp"
+#include "eawr/skirmish/land_start.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
 #include "eawr/sim/tactical/motion.hpp"
 #include "eawr/sim/tactical/session.hpp"
@@ -157,12 +159,74 @@ static int mode_ineligible_upgrades() {
             "<Land_Model_Name>Probe</Land_Model_Name><Tactical_Build_Cost_Multiplayer>150</Tactical_Build_Cost_Multiplayer>"
             "<Tactical_Build_Time_Seconds>4</Tactical_Build_Time_Seconds><Tactical_Production_Queue>Tactical_Upgrades</Tactical_Production_Queue>"
             "<Abilities SubObjectList=\"Yes\"><Combat_Bonus_Ability Name=\"" + id + "\"><Activation_Style>Ground_Automatic</Activation_Style>"
-            "<Applicable_Unit_Types>Probe_Member</Applicable_Unit_Types><Defense_Bonus_Percentage>0.25</Defense_Bonus_Percentage>"
+            "<Applicable_Unit_Types>Probe_Member</Applicable_Unit_Types>"
             + extra + "</Combat_Bonus_Ability></Abilities></UpgradeObject>";
     };
-    objects += "<GroundStructure Name=\"Probe_Lab\"><Tactical_Buildable_Objects_Multiplayer>Probe_Faction,Probe_Armor,Probe_Mixed"
-        "</Tactical_Buildable_Objects_Multiplayer></GroundStructure><GroundInfantry Name=\"Probe_Member\"><Tactical_Health>20</Tactical_Health></GroundInfantry>"
-        + research("Probe_Armor", "") + research("Probe_Mixed", "<Ability_Recharge_Bonus_Percentage>-0.15</Ability_Recharge_Bonus_Percentage>");
+    const std::string defence_field = "<Defense_Bonus_Percentage>0.25</Defense_Bonus_Percentage>";
+    const std::string recharge = "<Ability_Recharge_Bonus_Percentage>-0.15</Ability_Recharge_Bonus_Percentage>";
+    const std::string icon = "<Icon_Name>x</Icon_Name>";
+    const std::string zero = "<Ability_Recharge_Bonus_Percentage>0</Ability_Recharge_Bonus_Percentage>";
+    const std::pair<const char*, std::string> unsupported[]{
+        {"Probe_Reverse", recharge + "<Reverse_Application_Logic>Yes</Reverse_Application_Logic>"},
+        {"Probe_Private", recharge + "<Apply_To_All_Allies>No</Apply_To_All_Allies>"},
+        {"Probe_Ally", recharge + "<Affects_All_Allies>Yes</Affects_All_Allies>"},
+        {"Probe_Build", recharge + "<Tactical_Build_Time_Bonus_Percentage>-0.1</Tactical_Build_Time_Bonus_Percentage>"},
+        {"Probe_Disabled", recharge + "<Initially_Enabled>No</Initially_Enabled>"},
+        {"Probe_Stack", recharge + "<Stacking_Category>1.5</Stacking_Category>"},
+        {"Probe_Duplicate", recharge + "<Ability_Recharge_Bonus_Percentage>0</Ability_Recharge_Bonus_Percentage>"},
+        {"Probe_Nested", recharge + "<Damage_Bonus_Percentage><Extra>1</Extra></Damage_Bonus_Percentage>"},
+        {"Probe_Zero_First", defence_field + zero + recharge},
+        {"Probe_Empty", defence_field + "<Ability_Recharge_Bonus_Percentage/>"},
+        {"Probe_Invalid", defence_field + "<Ability_Recharge_Bonus_Percentage>bad</Ability_Recharge_Bonus_Percentage>"},
+        {"Probe_Nested_Zero", defence_field + "<Ability_Recharge_Bonus_Percentage>0<Extra/></Ability_Recharge_Bonus_Percentage>"},
+        {"Probe_Extra", recharge + icon}
+    };
+    std::string probe_menu;
+    for (const auto& [id, field] : unsupported) {
+        objects += research(id, field);
+        probe_menu += "," + std::string(id);
+    }
+    for (const bool reverse : {false, true}) {
+        const std::string id = reverse ? "Probe_Reverse_Capture" : "Probe_Owner_Capture";
+        probe_menu += "," + id;
+        objects += "<UpgradeObject Name=\"" + id + "\"><Behavior>DUMMY_UPGRADE</Behavior><Affiliation>Probe_Faction</Affiliation>"
+            "<Tactical_Build_Cost_Multiplayer>150</Tactical_Build_Cost_Multiplayer><Tactical_Build_Time_Seconds>4</Tactical_Build_Time_Seconds>"
+            "<Tactical_Production_Queue>Tactical_Upgrades</Tactical_Production_Queue><Build_Limit_Current_For_All_Allies>1</Build_Limit_Current_For_All_Allies>"
+            "<Abilities SubObjectList=\"Yes\"><Battlefield_Modifier_Ability Name=\"" + id + "\"><Activation_Style>Ground_Automatic</Activation_Style>"
+            "<Capture_Point_Time_Multiplier>0.5</Capture_Point_Time_Multiplier>"
+            + (reverse ? "<Reverse_Application_Logic>Yes</Reverse_Application_Logic>" : "")
+            + "</Battlefield_Modifier_Ability></Abilities></UpgradeObject>";
+    }
+    objects += "<GroundStructure Name=\"Probe_Lab\"><Tactical_Buildable_Objects_Multiplayer>Probe_Faction,Probe_Armor,Probe_Speed,Probe_Mixed,Probe_Recharge"
+        + probe_menu + "</Tactical_Buildable_Objects_Multiplayer></GroundStructure><GroundInfantry Name=\"Probe_Member\"><Tactical_Health>20</Tactical_Health></GroundInfantry>"
+        + research("Probe_Armor", defence_field + icon) + research("Probe_Mixed", defence_field + recharge)
+        + research("Probe_Speed", icon + zero + "<Movement_Speed_Bonus_Percentage>0.25</Movement_Speed_Bonus_Percentage>")
+        + research("Probe_Recharge", recharge + "<Applicable_Unit_Categories>Foot | Command</Applicable_Unit_Categories>");
+    write(dir/"XML/enum/gameobjectcategorytype.xml", "<EnumDefinition><ProbeCategory>8</ProbeCategory></EnumDefinition>");
+    const auto plate = [](const std::string& id, const std::string& extra) {
+        return "<Redirect_Blaster_Ability Name=\"" + id + "\"><Initially_Enabled>No</Initially_Enabled>"
+            "<Activation_Style>Take_Damage</Activation_Style><Redirect_Chance>0</Redirect_Chance><Block_Chance>0.25</Block_Chance>"
+            "<Reaction_Arc_In_Degrees>360</Reaction_Arc_In_Degrees><Turn_To_Face_Unblockable_Shots>No</Turn_To_Face_Unblockable_Shots>"
+            "<Max_Projectile_Redirection_Angle_In_Degrees>20</Max_Projectile_Redirection_Angle_In_Degrees>"
+            "<Applicable_Unit_Categories>ProbeCategory</Applicable_Unit_Categories>" + extra + "</Redirect_Blaster_Ability>";
+    };
+    objects += "<GroundVehicle Name=\"Probe_Vehicle\"><Abilities SubObjectList=\"Yes\">"
+        + plate("Probe_Plate", "") + plate("Locked_Plate", "<Must_Be_Bought_On_Black_Market>Yes</Must_Be_Bought_On_Black_Market>")
+        + plate("Duplicate_Plate", "<Block_Chance>1</Block_Chance>")
+        + plate("Nested_Plate", "<SFXEvent_Activate><Other_Condition/></SFXEvent_Activate>")
+        + "<Laser_Defense_Ability Name=\"Not_A_Block\"/></Abilities></GroundVehicle>"
+          "<GroundStructure Name=\"Probe_Structure\"><Abilities SubObjectList=\"Yes\">"
+        + plate("Sealed", "") + "</Abilities></GroundStructure>"
+          "<UpgradeObject Name=\"Vehicle_Upgrade\"><Behavior>DUMMY_UPGRADE</Behavior>"
+          "<Build_Limit_Current_For_All_Allies>1</Build_Limit_Current_For_All_Allies>"
+          "<Tactical_Production_Queue>Tactical_Upgrades</Tactical_Production_Queue><Abilities SubObjectList=\"Yes\">"
+          "<Enable_Ability Name=\"Plate_Switch\"><Ability_Name>Probe_Plate</Ability_Name>"
+          "<Applicable_Unit_Types>Probe_Vehicle</Applicable_Unit_Types><Affects_All_Allies>Yes</Affects_All_Allies>"
+          "</Enable_Ability></Abilities></UpgradeObject>"
+          "<UpgradeObject Name=\"Ambiguous_Switch\"><Behavior>DUMMY_UPGRADE</Behavior><Abilities SubObjectList=\"Yes\">"
+          "<Enable_Ability Name=\"Ambiguous\"><Ability_Name>Probe_Plate</Ability_Name>"
+          "<Applicable_Unit_Types>Probe_Vehicle</Applicable_Unit_Types><Affects_All_Allies>Yes</Affects_All_Allies>"
+          "<Affects_All_Allies>No</Affects_All_Allies></Enable_Ability></Abilities></UpgradeObject>";
     write(dir/"XML/probe.xml", "<Objects><SpaceBuildable Name=\"Probe_Station\"><Affiliation>Probe_Faction</Affiliation>"
         "<Tactical_Buildable_Objects_Multiplayer>Probe_Faction" + menu + "</Tactical_Buildable_Objects_Multiplayer></SpaceBuildable>"
         "<SpaceUnit Name=\"Probe_Receiver\"><Abilities SubObjectList=\"Yes\">"
@@ -252,11 +316,87 @@ static int mode_ineligible_upgrades() {
     expect(armor && armor->available && armor->kind == t::BuildKind::upgrade && armor->price == Fixed::from_raw(150 * Fixed::scale)
         && profile && profile->bonuses.size() == 1 && profile->bonuses.front().applicable == std::vector<t::TypeId>{sk::type_id("Probe_Member")},
         "land upgrade identity survives a same-name nested ability and a land model");
+    const auto* speed = lab ? lab->find(sk::type_id("Probe_Speed")) : nullptr;
+    const auto* movement = land.value().upgrade(sk::type_id("Probe_Speed"));
+    expect(speed && speed->available && movement && movement->bonuses.size() == 1
+        && movement->bonuses.front().percentages[5] == Fixed::from_raw(Fixed::scale / 4),
+        "a single zero recharge and icon metadata preserve the speed bonus");
     expect(mixed && !mixed->available && !mixed->disabled_reason.empty(), "recharge plus defense never charges for partial support");
+    const auto* pending = lab ? lab->find(sk::type_id("Probe_Recharge")) : nullptr;
+    const auto* decoded_recharge = ground.value().find("Probe_Recharge");
+    expect(pending && !pending->available && !pending->disabled_reason.empty()
+        && decoded_recharge && decoded_recharge->production.combat_bonuses.size() == 1
+        && decoded_recharge->production.combat_bonuses.front().ability_recharge == Fixed::from_decimal("-0.15").value()
+        && decoded_recharge->production.combat_bonuses.front().categories.size() == 2,
+        "signed recharge and combined category mask decode, and the unbound card stays disabled");
+    const auto* owner_only = lab ? lab->find(sk::type_id("Probe_Owner_Capture")) : nullptr;
+    const auto* effect = owner_only ? land.value().capture_upgrade(owner_only->type) : nullptr;
+    expect(owner_only && owner_only->available && effect && !effect->all_allies && effect->bonus.stacking_category == 0,
+        "an omitted battlefield scope is owner-only and omitted category is zero");
+    const auto* reversed = lab ? lab->find(sk::type_id("Probe_Reverse_Capture")) : nullptr;
+    expect(reversed && !reversed->available && !reversed->disabled_reason.empty()
+        && !land.value().upgrade(reversed->type), "a reversed battlefield effect cannot sell as forward");
+    for (const auto& entry : unsupported) {
+        const auto* card = ground.value().find(entry.first);
+        const auto* option = lab ? lab->find(sk::type_id(entry.first)) : nullptr;
+        // An unbound valid card is disabled too. Require the loader itself
+        // to refuse the partial handler, independent of recipient binding.
+        expect(card && card->production.combat_bonuses.empty() && option && !option->available
+            && !option->disabled_reason.empty() && !land.value().upgrade(option->type), entry.first);
+        if (!option) continue;
+        t::PlayerEconomy account; account.player = 1; account.credits = Fixed::from_raw(500 * Fixed::scale);
+        t::EconomyPlayer buyer; buyer.player = 1;
+        expect(t::queue_build(account, buyer, land.value(), *option, 1, 0) == t::RejectReason::cannot_produce
+            && account.credits == Fixed::from_raw(500 * Fixed::scale) && account.queues[1].empty(), entry.first);
+    }
+    const auto original = eawr::units::content_identity(ground.value());
+    for (auto& unit : ground.value().units) if (unit.id == "Probe_Recharge" && !unit.production.combat_bonuses.empty())
+        unit.production.combat_bonuses.front().ability_recharge = Fixed::from_ratio(-1, 4).value();
     const auto identity = eawr::units::content_identity(ground.value());
+    expect(identity != original, "land recharge percentage changes content identity");
     for (auto& unit : ground.value().units) if (unit.id == "Probe_Armor" && !unit.production.combat_bonuses.empty())
         unit.production.combat_bonuses.front().percentages[4] = Fixed::from_raw(Fixed::scale / 2);
     expect(eawr::units::content_identity(ground.value()) != identity, "land research defense changes content identity");
+    input.types = {"Probe_Vehicle", "Probe_Structure", "Vehicle_Upgrade", "Ambiguous_Switch"};
+    for (const auto domain : {t::BattleDomain::space, t::BattleDomain::land}) for (bool campaign : {false, true}) {
+        input.domain = domain;
+        input.campaign_scene = campaign;
+        auto decoded = eawr::units::load_unit_tables(input);
+        if (!decoded) return 2;
+        const auto& rows = decoded.value();
+        expect(std::any_of(rows.categories.begin(), rows.categories.end(), [](const auto& entry) {
+            return eawr::core::iequals(entry.name, "ProbeCategory") && entry.value == 8;
+        }), "the data mount resolves XML/enum/gameobjectcategorytype.xml and its explicit bit");
+        const auto* vehicle = rows.find("Probe_Vehicle");
+        const auto* structure = rows.find("Probe_Structure");
+        const auto* card = rows.find("Vehicle_Upgrade");
+        const bool active = domain == t::BattleDomain::land && !campaign;
+        const auto redirect_count = [](const auto& unit) {
+            return std::count_if(unit.special_abilities.begin(), unit.special_abilities.end(),
+                [](const auto& handler) { return handler.kind == t::SpecialAbilityKind::redirect_blaster; });
+        };
+        // An unresolved explicit name can still have a placeholder row.
+        expect(vehicle && eawr::core::iequals(vehicle->xml_type, "GroundVehicle")
+            && structure && eawr::core::iequals(structure->xml_type, "GroundStructure")
+            && card && eawr::core::iequals(card->xml_type, "UpgradeObject"),
+            "explicit vehicle, structure and upgrade names resolve to their authored classes in every mode");
+        if (!vehicle || !structure || !card) continue;
+        expect(!redirect_count(*structure)
+            && redirect_count(*vehicle) == (active ? 1 : 0)
+            && card->production.ability_enables.size() == (active ? 1U : 0U),
+            "only standalone land retains the passive vehicle handler and its switch");
+        if (!active) continue;
+        const auto* ambiguous = rows.find("Ambiguous_Switch");
+        expect(ambiguous && ambiguous->production.ability_enables.empty(), "a contradictory switch is never partly applied");
+        const auto profiles = eawr::units::land_ability_table(rows, eawr::units::ContentErrors::strict);
+        const auto* bound = profiles ? profiles.value().find(sk::type_id("Probe_Vehicle")) : nullptr;
+        expect(bound && bound->abilities.empty() && bound->special.size() == 1
+            && bound->special.front().filter.applicable_categories == 8 && bound->special.front().initially_enabled == false,
+            "a passive block has no command slot and uses the loaded category bit");
+        const auto unbound = sk::economy_rules(start, {}, rows);
+        expect(unbound && !unbound.value().upgrade(sk::type_id("Vehicle_Upgrade")),
+            "without a physical start no vehicle switch is admitted");
+    }
     eawr::testing::remove_temp_directory(dir);
     return failures ? 1 : 0;
 }
@@ -347,6 +487,58 @@ int stock_contract() {
     auto filesystem=eawr::vfs::Vfs::mount(mounts); if(!filesystem) return 2;
     auto loaded=eawr::data::load_catalog(filesystem.value(),eawr::data::Profile::foc); if(!loaded) return 2;
     eawr::units::LoadInput input; input.catalog=&loaded.value().catalog; input.filesystem=&filesystem.value();
+    {
+        auto land = input;
+        land.domain = eawr::sim::tactical::BattleDomain::land;
+        // The outfitter omits both capture timings. Use the existing U1
+        // defaults of the static loader and the real faction-group parser.
+        namespace sk = eawr::skirmish;
+        sk::LandStartInputs placed;
+        const std::vector<std::string> sellers{"Secondary_Mercenary_Outfitter"};
+        placed.static_tables = eawr::units::load_land_static_tables(*land.catalog, sellers);
+        sk::MapPlacement placement; placement.type = sellers.front();
+        placed.common.placements.push_back(placement);
+        const auto& points = placed.static_tables.land_static_objects;
+        expect(points.size() == 1 && points.front().capture_point && points.front().ownership_sticks
+            && points.front().capture_radius == Fixed::from_raw(200 * Fixed::scale)
+            && points.front().capture_seconds == Fixed::from_raw(2 * Fixed::scale)
+            && !points.front().influences_capture && points.front().living_projectile_collision,
+            "stock placed outfitter retains static capture defaults and candidate flags");
+        if (auto menus = sk::load_land_capture_menus(placed, land); !menus) {
+            std::cerr << menus.error().message << '\n'; return 2;
+        }
+        sk::SkirmishStart start; start.setup.domain = land.domain;
+        const auto rules = sk::economy_rules(start, {}, placed.pad_tables, false, nullptr, placed.static_tables.units);
+        if (!rules) { std::cerr << rules.error().message << '\n'; return 2; }
+        for (const auto* faction : {"Empire", "Rebel", "Underworld"}) {
+            const auto* menu = rules.value().menu(sk::type_id(sellers.front()), sk::faction_id(faction));
+            const auto name = std::string(1, faction[0]) + "_Secure_Area_Upgrade";
+            const auto* option = menu ? menu->find(sk::type_id(name)) : nullptr;
+            const auto* effect = rules.value().capture_upgrade(sk::type_id(name));
+            expect(menu && menu->options.size() == 1 && option && option->available
+                && option->price == Fixed::from_raw(1000 * Fixed::scale) && option->requirements.current_allies == 1U
+                && effect && effect->all_allies && effect->bonus.stacking_category == 3
+                && effect->capture_delta == Fixed::from_decimal("-0.15").value(),
+                name + " is the isolated authored capture candidate before map admission");
+        }
+        land.types = {"UL_Ability_Recharge_L1_Upgrade", "UL_Ability_Recharge_L2_Upgrade"};
+        const auto cards = eawr::units::load_unit_tables(land);
+        if (!cards) { std::cerr << cards.error().message << '\n'; return 2; }
+        for (const auto& name : land.types) {
+            const auto* card = cards.value().find(name);
+            expect(card && card->production.upgrade_object && card->production.combat_bonuses.size() == 1,
+                name + " decodes its automatic combat handler");
+            if (!card || card->production.combat_bonuses.size() != 1) continue;
+            const auto& bonus = card->production.combat_bonuses.front();
+            const auto& mask = bonus.categories;
+            const bool second = name == land.types.back();
+            expect(bonus.ability_recharge == Fixed::from_decimal("-0.15").value() && bonus.stacking_category == 3
+                && mask.size() == (second ? 2U : 1U) && std::find(mask.begin(), mask.end(), "Infantry") != mask.end()
+                && (!second || (std::find(mask.begin(), mask.end(), "LandHero") != mask.end()
+                    && card->production.removes_previous == land.types.front())),
+                name + " keeps the signed reduction and widens the target mask on replacement");
+        }
+    }
     input.types.clear();
     for(int level=1;level<=5;++level) input.types.push_back("Skirmish_Underworld_Star_Base_"+std::to_string(level));
     input.types.push_back("Underworld_Mineral_Extractor");

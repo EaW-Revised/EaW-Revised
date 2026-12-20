@@ -5,6 +5,7 @@
 // Lua raises errors with longjmp. Each lua_CFunction here does its C++ work in
 // a body function whose objects are destroyed before the wrapper raises.
 
+#include "eawr/core/script_profile.hpp"
 #include "scheduler_internal.hpp"
 
 #include "eawr/script/authoritative/tray_api.hpp"
@@ -501,6 +502,29 @@ int generic_body(lua_State* state, bool drop_self, bool bound = false) {
         lua_insert(state, 1);
     }
     const BindingEntry& entry = instance.shared->bindings[index];
+    // #10939 script profile (off unless EAWR_SCRIPT_PROFILE is set): argument conversion, the binding and result conversion of this call.
+    struct ApiProfile final {
+        const bool on;
+        const Instance& instance;
+        const BindingEntry& entry;
+        ::std::uint64_t start{}, call_begin{}, call_end{}, arg_units{}, result_units{};
+        ApiProfile(const Instance& owner, const BindingEntry& binding) noexcept
+            : on(::eawr::core::script_profile::enabled()), instance(owner), entry(binding) {
+            if (on) start = ::eawr::core::script_profile::now_ns();
+        }
+        ~ApiProfile() {
+            if (!on) return;
+            namespace sp = ::eawr::core::script_profile;
+            const auto end = sp::now_ns();
+            if (entry.profile_name == nullptr) entry.profile_name = sp::intern(entry.name);
+            const auto script = instance.profile_script ? instance.profile_script : sp::current();
+            const auto args_end = call_begin ? call_begin : end;
+            sp::record_api(script, entry.profile_name, args_end - start, call_begin ? call_end - call_begin : 0,
+                call_end ? end - call_end : 0, arg_units, result_units);
+        }
+        ApiProfile(const ApiProfile&) = delete;
+        ApiProfile& operator=(const ApiProfile&) = delete;
+    } api_profile(instance, entry);
     const bool local_handler = bound && (entry.name.ends_with(".Event_Object_In_Range") ||
         entry.name.ends_with(".Cancel_Event_Object_In_Range"));
     ValueList arguments(static_cast<::std::size_t>(lua_gettop(state)));
@@ -542,7 +566,9 @@ int generic_body(lua_State* state, bool drop_self, bool bound = false) {
     if (eligible) work_after_arguments = instance.sandbox->work_mark();
     InstanceContext context(instance, state, local_handler, eligible);
     const Mark mark = instance.mark();
+    if (api_profile.on) { api_profile.arg_units = list_units(arguments); api_profile.call_begin = ::eawr::core::script_profile::now_ns(); }
     auto results = entry.binding(context, arguments);
+    if (api_profile.on) { api_profile.call_end = ::eawr::core::script_profile::now_ns(); if (results) api_profile.result_units = list_units(results.value()); }
     if (context.serial_requested && instance.sandbox->fault() == sf::SandboxFault::none) {
         // A fault the attempt or the argument charge recorded wins over the request (the ordinary run would have faulted too):
         // the call raises as today. Otherwise the attempt must have staged and drawn nothing: it is aborted and run again in the
@@ -1009,8 +1035,17 @@ int get_galactic_time(lua_State* state) {
 
 // ---- Modules (L-03, L-03a) ----
 
+// The chunk name of the module whose code calls the running binding (the first Lua frame above it); empty when there is none.
+::std::string_view calling_chunk(lua_State* state, lua_Debug& frame) {
+    for (int level = 1; level < 64 && lua_getstack(state, level, &frame) != 0; ++level) {
+        if (lua_getinfo(state, "S", &frame) != 0 && frame.source != nullptr && frame.source[0] == '@') return frame.source;
+    }
+    return {};
+}
+
 // Finds the first manifest module for the request; fills the chunk name.
-const ScriptText* find_module(const Instance& instance, ::std::string_view request, char* chunk_name, ::std::size_t capacity) {
+const ScriptText* find_module(const Instance& instance, ::std::string_view request, ::std::string_view caller, char* chunk_name,
+    ::std::size_t capacity) {
     ::std::vector<::std::string> patterns{"./?.lua", "./?.lc"};
     for (const ::std::string& directory : instance.shared->config.script_directories) {
         patterns.push_back(directory + "?.lua");
@@ -1025,9 +1060,17 @@ const ScriptText* find_module(const Instance& instance, ::std::string_view reque
                 candidate.push_back(character);
             }
         }
+        const bool climbs = candidate.find("..") != ::std::string::npos;
+        if (climbs) {
+            auto folded = ModuleManifest::fold_parent_steps(candidate);
+            if (!folded) continue;
+            candidate = ::std::move(*folded);
+        }
         const ScriptText* script = instance.shared->manifest.find(candidate);
         if (script == nullptr) continue;
         const ::std::string name = "@" + *ModuleManifest::normalise(candidate);
+        // A ".." name that folds back onto the requiring module would load it again under a second _LOADED key, without end.
+        if (climbs && name == caller) continue;
         const ::std::size_t length = ::std::min(name.size(), capacity - 1);
         name.copy(chunk_name, length);
         chunk_name[length] = '\0';
@@ -1048,8 +1091,9 @@ int require_module(lua_State* state) {
     if (lua_toboolean(state, -1)) return 1;
     lua_pop(state, 1);
     char chunk_name[512];
-    const ScriptText* script = find_module(
-        instance, ::std::string_view(lua_tostring(state, 1), lua_strlen(state, 1)), chunk_name, sizeof(chunk_name));
+    lua_Debug frame{};
+    const ScriptText* script = find_module(instance, ::std::string_view(lua_tostring(state, 1), lua_strlen(state, 1)),
+        calling_chunk(state, frame), chunk_name, sizeof(chunk_name));
     if (script == nullptr) {
         return luaL_error(state, "EAWR-SCRIPT-0207: module `%s' is not in the session manifest", lua_tostring(state, 1));
     }

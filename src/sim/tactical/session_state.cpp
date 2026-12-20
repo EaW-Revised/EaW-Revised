@@ -291,6 +291,16 @@ core::Result<void> TacticalSession::load_checkpoint_state(const std::span<const 
                 const auto* profile = impl_->combat.find(unit.state.type_id);
                 if (!profile || unit.combat->weapons.size() != profile->weapons.size())
                     throw checkpoint_detail::Invalid("combat binding disagrees with content");
+                for (std::size_t index = 0; index < profile->weapons.size(); ++index) {
+                    const auto& gun = profile->weapons[index];
+                    if (impl_->setup.domain == BattleDomain::land
+                        && unit.combat->weapons[index].turret.has_value() != gun.object_turret_required)
+                        throw checkpoint_detail::Invalid("land object turret state disagrees with content");
+                    const bool needs_pose = gun.requires_manual_target || gun.manual_turret_required;
+                    if (unit.combat->weapons[index].manual.has_value() != needs_pose
+                        || (needs_pose && base && !unit.durability))
+                        throw checkpoint_detail::Invalid("manual weapon or turret state disagrees with content");
+                }
             }
         }
         for (const auto& [id, spawner] : impl_->spawners) {
@@ -610,7 +620,7 @@ void TacticalSession::Impl::publish_staged(const std::vector<LiveUnit>& live, st
             }
             if (const auto squadron = minds.find(unit.state.entity_id); squadron != minds.end()) {
                 instance.squadron_in_idle_grid = squadron->second.idle_cell.has_value();
-                if (squadron->second.idle_cell) instance.squadron_idle_anchor = squadron->second.anchor;
+                if (squadron->second.idle_cell) instance.squadron_idle_anchor = idle_hold(squadron->second);
                 const auto& flight = squadron->second;
                 instance.has_movement_path = flight.mode == SquadronMode::move || flight.approach
                     || (flight.mode == SquadronMode::escort && !flight.idle_cell);
@@ -740,6 +750,11 @@ TacticalInstance TacticalSession::Impl::instance_for(const LiveUnit& unit, const
         instance.garrison_unit = unit.garrison_unit;
         if (const auto team = minds.find(unit.state.entity_id); team != minds.end())
             instance.garrison_unit = team->second.garrison_unit;
+        // LC-104/105, WU-37: the members of a land free garrison (the starting forces and their refills) are garrison units.
+        // Read from the registration, so canonical state is unchanged.
+        if (land) for (const auto& garrison : free_garrisons)
+            instance.garrison_unit = instance.garrison_unit
+                || std::binary_search(garrison.registered.begin(), garrison.registered.end(), unit.state.entity_id);
         detail::CombatUnit targeting;
         targeting.type_id = unit.state.type_id;
         targeting.profile = combat.find(unit.state.type_id);
@@ -793,15 +808,21 @@ TacticalInstance TacticalSession::Impl::instance_for(const LiveUnit& unit, const
                     }
                 }
                 if (!weapon.manual || profile == nullptr) continue;
+                const auto& gun = profile->weapons[index];
+                const auto admission = manual_admission_profiles.find({unit.state.type_id, gun.hardpoint});
+                if (admission == manual_admission_profiles.end()) continue;
+                bool available = gun.fires_in_mode(instance.rocket_attack);
+                if (available && instance.durability) {
+                    const auto& parts = instance.durability->hardpoints;
+                    available = gun.hardpoint < parts.size()
+                        ? parts[gun.hardpoint].role == HardpointRole::weapon && parts[gun.hardpoint].enabled
+                        : setup.domain == BattleDomain::land && parts.empty() && !gun.requires_manual_target && gun.manual_turret;
+                }
                 const auto& manual = *weapon.manual;
-                auto& views = profile->weapons[index].requires_manual_target
-                    ? instance.manual_weapons : instance.hardpoint_turrets;
-                views.push_back({profile->weapons[index].hardpoint, manual.target,
+                auto& views = gun.requires_manual_target ? instance.manual_weapons : instance.hardpoint_turrets;
+                views.push_back({gun.hardpoint, manual.target,
                     manual.requesting_player, manual.assigned_frame, manual.yaw, manual.pitch,
-                    weapon.countdown, weapon.pulses_left, profile->weapons[index].fires_in_mode(instance.rocket_attack)
-                        && (!unit.durability || weapon_enabled(
-                            *health_profile(unit), *unit.durability, profile->weapons[index].hardpoint)),
-                    manual_admission_profiles.at({unit.state.type_id, profile->weapons[index].hardpoint})});
+                    weapon.countdown, weapon.pulses_left, available, admission->second});
             }
         }
         if (ion_stunned(unit.ion_stun, now)) {
@@ -1045,6 +1066,7 @@ std::vector<std::uint8_t> TacticalSession::Impl::canonical_bytes(const std::span
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.nebula"); append_canonical_nebula_state(bytes, units, counts); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.storms"); append_canonical_storms_state(bytes, units, counts); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.damage_tracking"); append_canonical_damage_tracking_state(bytes, units, counts); }
+        { core::tick_profile::Scope section_scope("serial.tactical.finish.section.attacker_damage"); append_canonical_attacker_damage_state(bytes, units, counts); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.command_bonuses"); append_canonical_command_bonuses_state(bytes); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.heroes"); append_canonical_heroes_state(bytes, units, counts); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.projectile_defence"); append_canonical_projectile_defence_state(bytes); }

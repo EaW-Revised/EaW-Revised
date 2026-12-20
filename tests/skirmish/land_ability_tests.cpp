@@ -5,9 +5,12 @@
 #include "eawr/checkpoint/tactical.hpp"
 #include "eawr/platform/live_session.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/presentation/live/land_deployment.hpp"
 #include "eawr/sim/tactical/land_abilities.hpp"
+#include "eawr/skirmish/land_fog.hpp"
 #include "land_test_support.hpp"
 #include "../support/reverse_partition_executor.hpp"
+#include "../../src/sim/tactical/checkpoint_access_internal.hpp"
 #include "../../src/sim/tactical/checkpoint_fields_internal.hpp"
 #include "../../src/sim/tactical/land_checkpoint_fields_internal.hpp"
 
@@ -16,6 +19,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <set>
+#include <span>
 #include <string>
 
 namespace {
@@ -418,6 +422,155 @@ struct Driver {
 
 bool last_mentions(const Driver& driver, const std::string_view text) {
     return !driver.messages.empty() && driver.messages.back().find(text) != std::string::npos;
+}
+
+// WPR-22/51, WLAB-03/09, WAB-11. A different-faction ally purchases both tiers.
+// Only the second tier reaches the team switch. Both shorten the member timers.
+void paid_recharge(const std::shared_ptr<const LandTerrain>& terrain) {
+    auto scene = make_scene(terrain);
+    scene.setup.players.push_back({3, 1, 3, player_flag_commandable});
+    UnitState producer;
+    producer.entity_id = 3; producer.owner = 3; producer.type_id = 31;
+    producer.position = {whole(400), whole(400), {}};
+    scene.setup.units.push_back(producer);
+    scene.content.land.point_objects = {producer.type_id};
+    auto& economy = scene.content.economy;
+    economy.players.push_back({3, whole(1000), 0});
+    StationMenu menu;
+    menu.station = producer.type_id; menu.faction = 3;
+    constexpr TypeId first = 41, second = 42;
+    for (const auto type : {first, second}) {
+        BuildOption option;
+        option.type = type; option.kind = BuildKind::upgrade; option.queue = BuildQueue::upgrades;
+        option.price = whole(100); option.build_frames = option.ai_build_frames = 2; option.available = true;
+        option.requirements.current_allies = 1;
+        if (type == second) option.requirements.prerequisites = {first};
+        menu.options.push_back(option);
+        UpgradeProfile upgrade;
+        upgrade.type = type;
+        if (type == second) upgrade.removes_previous = first;
+        UpgradeBonus bonus;
+        bonus.stacking_category = 3; bonus.ability_recharge = take(Fixed::from_decimal("-0.15"));
+        bonus.applicable = {member_a};
+        if (type == second) bonus.applicable.push_back(container_type);
+        upgrade.bonuses.push_back(bonus);
+        economy.upgrades.push_back(upgrade);
+    }
+    economy.menus.push_back(menu);
+    enum class InvalidRecharge { mixed, empty, no_deadline, no_effect };
+    for (const auto reason : {InvalidRecharge::mixed, InvalidRecharge::empty, InvalidRecharge::no_deadline, InvalidRecharge::no_effect}) {
+        auto invalid = scene;
+        auto& bonus = invalid.content.economy.upgrades.front().bonuses.front();
+        if (reason == InvalidRecharge::mixed) bonus.percentages[1] = take(Fixed::from_ratio(1, 2));
+        if (reason == InvalidRecharge::empty) bonus.applicable.clear();
+        if (reason == InvalidRecharge::no_deadline) bonus.applicable = {member_b};
+        if (reason == InvalidRecharge::no_effect) invalid.content.land.ability_effects.reset();
+        Driver driver(std::move(invalid));
+        expect(!driver.session.build_allowed(3, 3, first), "partial or unbound recharge is unavailable");
+        must(driver.session.submit({{0, 3, 1}, {3}, BuyPayload{first}}));
+        driver.step(sim::InlineExecutor{});
+        const auto& buyer = driver.session.ledgers().back();
+        expect(buyer.credits == whole(1000) && buyer.queues[1].empty() && buyer.completed.empty(),
+            "a direct order cannot pay for partial or unbound recharge");
+    }
+    // 0.864 x 30 = 25.92. Truncating before scaling gives 21 instead of 22.
+    scene.content.abilities.profiles.front().abilities[2].land_recharge_seconds = take(Fixed::from_decimal("0.864"));
+    const auto run = [&](const sim::PartitionExecutor& executor, bool restore) {
+        Driver driver(scene);
+        auto& session = driver.session;
+        const auto ids = find_ids(session);
+        const auto resume = [&] {
+            if (!restore) return;
+            const auto saved = checkpoint_bytes(session);
+            auto resumed = take(checkpoint::load_tactical_checkpoint(saved,
+                checkpoint::tactical_identities(scene.setup.content_identity), factory(scene.content), executor));
+            expect(!resumed.work.resimulated_ticks && checkpoint_bytes(resumed.session) == saved,
+                "paid land recharge restores held objects and absolute deadlines directly");
+            session = std::move(resumed.session);
+        };
+        const auto aim = [&](AbilityKind kind, EntityId target) {
+            driver.order({ids.container}, AbilityPayload{kind, AbilityAction::activate, target});
+        };
+        must(session.submit({{0, 3, 1}, {3}, BuyPayload{first}}));
+        driver.order({1}, {AbilityKind::sprint, AbilityAction::activate});
+        driver.step(executor, 2);
+        aim(AbilityKind::force_lightning, ids.b);
+        driver.step(executor);
+        expect(slot_of(session, ids.a, AbilityKind::force_lightning).ready_tick == 2 + light_rech
+            && session.ledgers().back().completed.size() == 1, "command precedes completion on the same tick");
+        resume();
+        must(session.submit({{3, 3, 2}, {3}, BuyPayload{second}}));
+        driver.step(executor, 3);
+        const auto& buyer = session.ledgers().back();
+        expect(buyer.credits == whole(800) && buyer.completed.size() == 1 && buyer.completed.front().type == second,
+            "a paid widening tier replaces its predecessor");
+        aim(AbilityKind::targeted_hack, ids.a);
+        driver.step(executor, 5);
+        expect(slot_of(session, ids.container, AbilityKind::targeted_hack).ready_tick == 6 + 34
+            && slot_of(session, ids.a, AbilityKind::sprint).ready_tick == 10 + 17
+            && slot_of(session, ids.a, AbilityKind::force_lightning).ready_tick == 27,
+            "expiry samples held research once and leaves earlier deadlines intact");
+        resume();
+        driver.step(executor, 16);
+        aim(AbilityKind::force_lightning, ids.b);
+        driver.order({1}, {AbilityKind::sprint, AbilityAction::activate});
+        driver.step(executor, 5);
+        driver.order({1}, {AbilityKind::sprint, AbilityAction::deactivate});
+        driver.step(executor);
+        expect(slot_of(session, ids.a, AbilityKind::force_lightning).ready_tick == 27 + 22
+            && slot_of(session, ids.a, AbilityKind::sprint).ready_tick == 32 + 9,
+            "truncate the full recharge once before rounding an early half-duration switch-off");
+        resume();
+        // Isolate last-holder loss from the producer destruction tests in land_session_contracts.
+        checkpoint_detail::Access::state_for_testing(session).ledgers.back().completed.clear();
+        driver.step(executor, 16);
+        expect(slot_of(session, ids.a, AbilityKind::force_lightning).ready_tick == 49,
+            "loss after direct restore leaves the running recharge alone");
+        aim(AbilityKind::force_lightning, ids.b);
+        driver.step(executor);
+        expect(slot_of(session, ids.a, AbilityKind::force_lightning).ready_tick == 49 + light_rech,
+            "the first switch after loss uses the full duration");
+        return session.canonical_state_bytes();
+    };
+    sim::InlineExecutor serial;
+    const auto straight = run(serial, false);
+    test_support::ReverseOrderExecutor reverse(4);
+    expect(run(reverse, true) == straight, "paid clocks agree after direct restores and reversed partitions");
+
+    // Isolate WHE-55 with two categories on a held source. The less
+    // negative value wins the first category before the categories add.
+    for (const bool capped : {false, true}) {
+        auto stacked = scene;
+        auto& bonuses = stacked.content.economy.upgrades.back().bonuses;
+        auto extra = bonuses.front();
+        extra.ability_recharge = take(Fixed::from_ratio(-1, 2));
+        bonuses.push_back(extra);
+        extra.stacking_category = 4;
+        extra.ability_recharge = take(Fixed::from_ratio(capped ? -9 : -1, 10));
+        bonuses.push_back(extra);
+        stacked.content.abilities.profiles[1].abilities[1].recharge_frames = 300;
+        Driver driver(std::move(stacked));
+        checkpoint_detail::Access::state_for_testing(driver.session).ledgers.back().completed.push_back({second, 3, 100});
+        const auto ids = find_ids(driver.session);
+        driver.order({1}, {AbilityKind::targeted_hack, AbilityAction::activate, ids.a});
+        driver.step(serial);
+        // The nearest Q24 value of 0.01 lies just below the decimal.
+        expect(slot_of(driver.session, 1, AbilityKind::targeted_hack).ready_tick == (capped ? 2U : 225U),
+            "signed category maxima add, with the WHE-55 floor before truncation");
+    }
+
+    for (const auto holder : {EntityId{1}, EntityId{2}, EntityId{3}}) {
+        auto refusal = scene;
+        if (holder == 3) refusal.setup.players.back().team_id = 2;
+        Driver driver(std::move(refusal));
+        auto& held = checkpoint_detail::Access::state_for_testing(driver.session).ledgers.back().completed;
+        held.push_back({second, holder, 100});
+        const auto ids = find_ids(driver.session);
+        driver.order({1}, {AbilityKind::targeted_hack, AbilityAction::activate, ids.a});
+        driver.step(serial);
+        expect(slot_of(driver.session, 1, AbilityKind::targeted_hack).ready_tick == hack_rech,
+            "a holder's own type, a hostile holder and an enemy's research confer no reduction");
+    }
 }
 
 void session_contracts(const std::shared_ptr<const LandTerrain>& terrain) {
@@ -1054,6 +1207,928 @@ Scene make_jump_scene(const std::shared_ptr<const LandTerrain>& terrain) {
     scene.content.abilities.profiles[2].abilities.push_back(deploy_b);
     scene.content.land.multi_locomotor_types = {member_a};
     return scene;
+}
+
+// LC-31/WLAB-17: one clocked body gun, no mobile weapon or alternate battery.
+void deployment_orders(const Scene& source) {
+    const sim::InlineExecutor serial;
+    test_support::ReverseOrderExecutor reverse(4);
+    Driver driver(source);
+    auto& session = driver.session;
+    const auto ids = find_ids(session);
+    const auto body = [&](const TacticalSession& game, EntityId id) -> LandMovingMember {
+        const auto all = game.land_movement()->members();
+        const auto found = std::ranges::find(all, id, &LandMovingMember::object);
+        if (found == all.end()) throw std::runtime_error("missing artillery member");
+        return *found;
+    };
+    const auto root = session.land_movement()->squads()[body(session, ids.a).squad].object;
+    const auto spotter = session.land_movement()->squads()[body(session, ids.b).squad].object;
+    const auto identities = checkpoint::tactical_identities(source.setup.content_identity);
+    const auto restore = [&](const TacticalSession& game) {
+        const auto bytes = checkpoint_bytes(game);
+        auto peer = take(checkpoint::load_tactical_checkpoint(bytes, identities, factory(source.content), serial));
+        expect(peer.work.resimulated_ticks == 0 && checkpoint_bytes(peer.session) == bytes,
+            "LC-31: restore the switch, order and clock directly");
+        return peer;
+    };
+    const auto advance = [&](int count, bool fire) {
+        bool fired = false;
+        for (int i = 0; i < count; ++i) {
+            const auto output = take(session.step(serial));
+            for (const auto& event : output.snapshot->combat_events())
+                if (event.shooter == ids.a && event.kind == CombatEventKind::weapon_fired) {
+                    expect(body(session, ids.a).state == LandWalkState::deployed && event.weapon == object_weapon,
+                        "LC-31: only a ready body fires");
+                    fired = true;
+                }
+        }
+        expect(fired == fire, "LC-31: firing respects the physical switch");
+    };
+    const auto resume = [&](int count, bool fire) {
+        auto peer = restore(session);
+        advance(count, fire);
+        for (int i = 0; i < count; ++i) take(peer.session.step(reverse));
+        expect(checkpoint_bytes(peer.session) == checkpoint_bytes(session),
+            "LC-31: restored order continues identically across reversed partitions");
+    };
+    const auto issue = [&](CommandPayload payload) {
+        must(session.submit({{session.completed_tick(), 1, driver.sequence++}, {root}, std::move(payload)}));
+    };
+    const auto origin = session.unit_state(ids.a)->position;
+    advance(60, false);
+    const auto target = session.combat_state(ids.a)->attack_target;
+    expect(target && session.unit_state(target)->type_id == enemy_member && !session.combat_state(ids.a)->direct
+        && !slot_of(session, ids.a, AbilityKind::deploy).active && session.unit_state(ids.a)->position == origin,
+        "LC-31: passive sight tracks the hostile while packed, without movement or activation");
+    issue(AttackPayload{2});
+    advance(1, false);
+    expect(body(session, ids.a).state == LandWalkState::deploying && body(session, ids.a).deployment_frame == Fixed{}
+        && session.unit_state(root)->order.target == 2 && session.combat_state(ids.a)->attack_target == target
+        && session.combat_state(ids.a)->direct && slot_of(session, ids.a, AbilityKind::deploy).active,
+        "LC-31: explicit attack deploys at zero and keeps the resolved physical target");
+    resume(3, false);
+    resume(90, true);
+    issue(MovePayload{{whole(-500), whole(150), {}}});
+    driver.step(serial);
+    expect(body(session, ids.a).state == LandWalkState::deployed && session.unit_state(root)->order.target == 2,
+        "LC-31: a refused destination cannot pack a held launcher");
+
+    const MovePayload move{{whole(150), whole(50), {}}};
+    auto cancelled = restore(session);
+    auto& mixed = cancelled.session;
+    const auto tick = mixed.completed_tick();
+    must(mixed.submit({{tick, 1, driver.sequence++}, {root, spotter}, MovePayload{{whole(150), whole(250), {}}}}));
+    take(mixed.step(serial));
+    expect(body(mixed, ids.a).state == LandWalkState::undeploying && mixed.unit_state(ids.b)->order.kind == OrderKind::move
+        && mixed.record().commands.back().units == std::vector<EntityId>{root, spotter},
+        "LC-31: mixed selection keeps both roots and gives the spotter independent travel");
+    must(mixed.submit({{tick + 1, 1, driver.sequence++}, {root}, StopPayload{}}));
+    take(mixed.step(serial));
+    expect(body(mixed, ids.a).deployment_frame == whole(1) && mixed.unit_state(root)->order.issued_tick == tick,
+        "LC-31: cancellation preserves the exit visit and timestamp");
+    auto stopped = restore(mixed);
+    for (int i = 0; i < 30; ++i) {
+        take(mixed.step(serial));
+        take(stopped.session.step(reverse));
+    }
+    expect(mixed.unit_state(ids.a)->order.kind == OrderKind::stop && mixed.unit_state(ids.a)->position == origin
+        && body(mixed, ids.a).state == LandWalkState::stopped && checkpoint_bytes(mixed) == checkpoint_bytes(stopped.session),
+        "LC-31: stop cancels pending travel without extending pack-up or reviving the destination on restore");
+
+    issue(move);
+    advance(1, false);
+    expect(body(session, ids.a).state == LandWalkState::undeploying && body(session, ids.a).deployment_frame == Fixed{}
+        && session.unit_state(ids.a)->order.destination == move.destination && !slot_of(session, ids.a, AbilityKind::deploy).active,
+        "LC-31: accepted move starts pack-up at zero with the requested destination");
+    resume(4, false);
+    expect(body(session, ids.a).deployment_frame == whole(4) && session.unit_state(ids.a)->position == origin
+        && body(session, ids.a).speed == Fixed{} && session.combat_state(ids.a)->attack_target == target,
+        "LC-31: pack-up keeps the target with no early path or drift");
+    {
+        auto peer = restore(session);
+        auto bytes = take(session.save_land_checkpoint_state());
+        const auto start = session.land_movement()->squads()[body(session, ids.a).squad].position;
+        sim::tactical::checkpoint_detail::Writer before, after;
+        before(start, move.destination.x, move.destination.y);
+        after(start, move.destination.x, whole(70));
+        const auto found = std::search(bytes.begin(), bytes.end(), before.bytes.begin(), before.bytes.end());
+        if (found == bytes.end() || before.bytes.size() != after.bytes.size()) throw std::runtime_error("held move encoding");
+        std::copy(after.bytes.begin(), after.bytes.end(), found);
+        expect(!peer.session.load_land_checkpoint_state(bytes), "LC-31: a substituted pack-up destination fails restore");
+    }
+    resume(1, false);
+    expect(body(session, ids.a).state == LandWalkState::stopped && session.unit_state(ids.a)->position == origin,
+        "LC-31: exit releases only after the last frozen visit");
+    resume(150, false);
+    expect(session.unit_state(root)->position == move.destination && session.unit_state(ids.a)->position != origin
+        && session.combat_state(ids.a)->attack_target == target, "LC-31: the held move completes with target retained");
+    const auto parked = session.unit_state(ids.a)->position;
+    issue(AbilityPayload{AbilityKind::deploy, AbilityAction::activate});
+    advance(90, true);
+    issue(AbilityPayload{AbilityKind::deploy, AbilityAction::deactivate});
+    advance(40, false);
+    expect(session.unit_state(ids.a)->position == parked && session.unit_state(root)->order.kind == OrderKind::stop
+        && session.combat_state(ids.a)->attack_target == target, "LC-31: manual pack-up retains contact without travel");
+    const auto replay = take(parse_replay(take(write_replay(session.record()))));
+    expect(replay.commands.size() == 5 && std::holds_alternative<AttackPayload>(replay.commands.front().payload)
+        && std::get<MovePayload>(replay.commands[2].payload).destination == move.destination,
+        "LC-31: only issued orders in replay, including the refused click");
+    auto playback = take(TacticalSession::from_replay(replay, source.content));
+    for (std::uint64_t i = 0; i < replay.final_tick_count; ++i) take(playback.step(reverse));
+    expect(playback.canonical_state_bytes() == session.canonical_state_bytes(), "LC-31: replay reconstructs both switches");
+
+    const auto stays_packed = [&](Scene scene, PlayerId issuer, AttackPayload attack) {
+        Driver refused(std::move(scene));
+        must(refused.session.submit({{0, issuer, 1}, {root}, attack}));
+        refused.step(serial, 12);
+        expect(!slot_of(refused.session, ids.a, AbilityKind::deploy).active && refused.session.unit_state(ids.a)->position == origin,
+            "LC-31: refused or unreachable attack does not deploy or chase");
+    };
+    stays_packed(source, 2, AttackPayload{2});
+    stays_packed(source, 1, AttackPayload{spotter});
+    stays_packed(source, 1, AttackPayload{2, 0});
+    // A replacement may meet a pending search. Only a successful switch
+    // can discard that search and install the new attack.
+    for (const bool enabled : {false, true}) {
+        auto queued = source;
+        if (!enabled) queued.content.land.ability_effects.reset();
+        Driver pending(std::move(queued));
+        must(pending.session.submit({{0, 1, 1}, {root}, move}));
+        must(pending.session.submit({{0, 1, 2}, {root}, AttackPayload{2}}));
+        pending.step(serial, 20);
+        const auto unit = pending.session.unit_state(ids.a).value();
+        expect(enabled ? unit.order.kind == OrderKind::attack && unit.position == origin
+                           && body(pending.session, ids.a).state == LandWalkState::deployed
+                       : unit.order.kind == OrderKind::move && unit.position != origin && pending.diagnostics != 0,
+            "LC-31: the WLAB-17 result controls replacement of a pending move");
+    }
+    auto distant = source;
+    distant.setup.units[1].position.x = whole(700);
+    stays_packed(std::move(distant), 1, AttackPayload{2});
+    auto too_close = source;
+    too_close.content.combat.profiles.front().min_attack_distance = whole(140);
+    stays_packed(std::move(too_close), 1, AttackPayload{2});
+    auto hidden = source;
+    const auto& terrain = *hidden.content.land_terrain;
+    hidden.content.fog = take(skirmish::land_fog_rules(terrain.width(), terrain.height(), terrain.spacing(), whole(20), whole(6)));
+    stays_packed(std::move(hidden), 1, AttackPayload{2});
+}
+
+// WLAB-07/17/20: a mod can give both switches to one independent member.
+void deployment_hunt(const Scene& scene) {
+    const sim::InlineExecutor serial;
+    test_support::ReverseOrderExecutor reverse(4);
+    const AbilityPayload hunt{AbilityKind::hunt, AbilityAction::activate};
+    for (const bool timed : {false, true}) {
+        auto source = scene;
+        source.content.abilities.profiles.front().abilities.push_back(row(AbilityKind::hunt, timed ? 3U : 0U, 0));
+        Driver driver(std::move(source));
+        auto& session = driver.session;
+        const auto ids = find_ids(session);
+        driver.order({ids.container}, hunt);
+        driver.order({ids.container}, {AbilityKind::deploy, AbilityAction::activate});
+        driver.step(serial);
+        driver.order({ids.container}, {AbilityKind::deploy, AbilityAction::deactivate});
+        driver.step(serial, 2);
+        expect(!driver.diagnostics && slot_of(session, ids.a, AbilityKind::hunt).active
+            && !slot_of(session, ids.a, AbilityKind::deploy).active, "manual pack-up keeps the earlier Hunt switch");
+        if (!timed) driver.order({ids.container}, {AbilityKind::hunt, AbilityAction::deactivate});
+        driver.step(serial);
+        const auto stop = session.unit_state(ids.a)->order;
+        expect(!slot_of(session, ids.a, AbilityKind::hunt).active && stop.kind == OrderKind::stop
+            && stop.issued_tick == 1 && session.unit_state(ids.container)->order == stop,
+            "cancelling or expiring Hunt preserves the exit timestamp on both orders");
+        driver.order({ids.container}, hunt);
+        driver.step(serial);
+        expect(last_mentions(driver, "movement locked") && !slot_of(session, ids.a, AbilityKind::hunt).active,
+            "the physical exit still blocks a new Hunt after the deploy slot clears");
+        const auto saved = checkpoint_bytes(session);
+        auto peer = take(checkpoint::load_tactical_checkpoint(saved,
+            checkpoint::tactical_identities(driver.scene.setup.content_identity), factory(driver.scene.content), serial));
+        driver.step(serial, 2);
+        take(peer.session.step(reverse));
+        take(peer.session.step(reverse));
+        expect(peer.work.resimulated_ticks == 0 && checkpoint_bytes(peer.session) == checkpoint_bytes(session),
+            "the original exit clock survives direct restore and reversed continuation");
+        driver.order({ids.container}, hunt);
+        driver.step(serial);
+        expect(driver.diagnostics == 1 && slot_of(session, ids.a, AbilityKind::hunt).active,
+            "Hunt can start again after physical release");
+    }
+}
+
+// Present an older frame while the driven session is already mobile again.
+void live_deployment_pose(Scene scene) {
+    namespace clips = presentation::animation::clip_types;
+    using presentation::live::land_deployment_pose;
+    constexpr auto frame = presentation::animation::land_clip_subdivisions;
+    platform::LiveSession::Options options;
+    options.workers = 2;
+    options.local_land_player = 1;
+    options.pacing = platform::LiveSession::Pacing::driven;
+    scene.content.abilities.profiles.front().abilities.push_back(row(AbilityKind::hunt, 0, 0));
+    auto live = take(platform::LiveSession::start(scene.setup, scene.content, options));
+    EntityId launcher{}, spotter{}, root{};
+    for (const auto& instance : live->frame().latest->instances()) {
+        if (instance.type_id == member_a) launcher = instance.entity_id;
+        if (instance.type_id == member_b) spotter = instance.entity_id;
+    }
+    for (const auto& [entity, squad] : live->land_roster()) if (entity == launcher) root = squad;
+    if (!launcher || !spotter || !root) throw std::runtime_error("missing live deployment roster");
+    must(live->submit({1, {root}, AbilityPayload{AbilityKind::deploy, AbilityAction::activate}, 0}));
+    live->advance_to(10);
+    expect(live->wait_for(10, std::chrono::seconds(30)), "live deployment reaches hold");
+    must(live->submit({1, {root}, AbilityPayload{AbilityKind::deploy, AbilityAction::deactivate}, 10}));
+    live->advance_to(16);
+    expect(live->wait_for(16, std::chrono::seconds(30)), "live deployment exits");
+    // Repeat with the ordinary attack and move. The same publications drive the
+    // HUD and the hull, even when the viewer reads them after both switches.
+    must(live->submit({1, {root}, AttackPayload{2}, 16}));
+    must(live->submit({1, {root}, MovePayload{{whole(150), whole(50), {}}}, 26}));
+    live->advance_to(32);
+    expect(live->wait_for(32, std::chrono::seconds(30)), "live move releases the launcher");
+    live->stop();
+    expect(!live->failure() && live->rejected_orders().empty(), "manual and order-driven switches admitted");
+    const auto commands = live->record().commands;
+    expect(commands.size() == 4 && commands[0].key.tick == 0 && commands[1].key.tick == 10
+        && commands[2].key.tick == 16 && commands[3].key.tick == 26
+        && std::holds_alternative<AttackPayload>(commands[2].payload) && std::holds_alternative<MovePayload>(commands[3].payload)
+        && std::ranges::all_of(commands, [&](const auto& command) {
+            return command.units.size() == 1 && command.units.front() == root;
+        }), "LC-31: automatic switches add no commands and retain the independent root and issued ticks");
+
+    auto& content = scene.content.land;
+    const auto frames = [](std::size_t type) { return type == clips::deploy ? 9U : type == clips::undeploy ? 10U : 0U; };
+    std::vector<platform::LiveLandMotion> history;
+    const auto member = [&](std::uint64_t tick, EntityId entity) {
+        const auto count = live->land_motion_through(tick - 1, tick, history);
+        if (count != 1 || history.front().tick != tick) throw std::runtime_error("missing live deployment tick");
+        const auto& members = history.front().members;
+        const auto found = std::ranges::find(members, entity, &platform::LiveLandMemberMotion::entity);
+        if (found == members.end()) throw std::runtime_error("missing live deployment member");
+        return *found;
+    };
+    const auto matches = [&](std::uint64_t tick, LandWalkState state, std::uint64_t elapsed,
+                             std::size_t clip, std::uint64_t position) {
+        const auto sample = member(tick, launcher);
+        const auto pose = land_deployment_pose(content, member_a, sample, frames);
+        return sample.state == state && sample.deployment_ticks == elapsed && pose && pose->type == clip
+            && pose->rate == whole(2) && pose->position == position;
+    };
+    expect(matches(1, LandWalkState::deploying, 0, clips::deploy, 0)
+        && matches(5, LandWalkState::deploying, 4, clips::deploy, 4 * frame)
+        && matches(7, LandWalkState::deployed, 6, clips::deploy, 6 * frame)
+        && matches(9, LandWalkState::deployed, 8, clips::deploy, 8 * frame)
+        && matches(10, LandWalkState::deployed, 8, clips::deploy, 8 * frame),
+        "LC-31: readiness precedes the saturated pose, excluding the duplicate sample");
+    expect(matches(11, LandWalkState::undeploying, 0, clips::undeploy, 0)
+        && matches(15, LandWalkState::undeploying, 4, clips::undeploy, 4 * 24 * 2 * frame / 30),
+        "LC-31: exit restarts at zero and uses its own FPS without accumulating step rounding");
+    const auto hud = [&](std::uint64_t tick, bool active, bool allowed) {
+        const auto snapshot = live->snapshot_at(tick);
+        if (!snapshot) return false;
+        for (const auto& body : snapshot->instances()) if (body.entity_id == launcher) {
+            const auto slot = std::ranges::find(body.abilities, AbilityKind::deploy, &AbilityStatus::kind);
+            return slot != body.abilities.end() && slot->active == active && (!active || slot->started_tick == 16)
+                && live->land_deploy_allowed(tick, root, launcher) == allowed;
+        }
+        return false;
+    };
+    expect(hud(17, true, true) && matches(17, LandWalkState::deploying, 0, clips::deploy, 0)
+        && hud(23, true, true) && matches(23, LandWalkState::deployed, 6, clips::deploy, 6 * frame)
+        && hud(27, false, false) && matches(27, LandWalkState::undeploying, 0, clips::undeploy, 0)
+        && hud(31, false, false) && hud(32, false, true) && member(32, launcher).state == LandWalkState::stopped
+        && member(32, launcher).position == member(16, launcher).position
+        && !live->land_deploy_allowed(17, root, spotter),
+        "WLAB-17: attack marks entry before readiness, move clears the mark before travel and exit blocks re-entry");
+    const auto can_hunt = [&](std::uint64_t tick) {
+        return live->land_hunt_allowed(tick, root, std::span<const EntityId>(&launcher, 1), false);
+    };
+    expect(can_hunt(0) && !can_hunt(1) && !can_hunt(10) && !can_hunt(15) && can_hunt(16)
+        && !can_hunt(17) && !can_hunt(23) && !can_hunt(27) && !can_hunt(31) && can_hunt(32),
+        "WLAB-07: the retained Hunt gate follows both physical cycles at the displayed tick");
+    const auto released = member(16, launcher);
+    expect(released.state == LandWalkState::stopped && !released.deployment_ticks
+        && !land_deployment_pose(content, member_a, released, frames)
+        && !land_deployment_pose(content, member_a, member(9, spotter), frames),
+        "LC-31: no deployment on recovery or on a different physical member");
+    const auto held = member(9, launcher);
+    expect(matches(15, LandWalkState::undeploying, 4, clips::undeploy, 4 * 24 * 2 * frame / 30),
+        "LC-31: presenting the same exit tick again after other samples preserves its phase");
+    expect(!land_deployment_pose(content, member_a, held, [](std::size_t) { return 0U; })
+        && !land_deployment_pose(content, member_a, held, [](std::size_t) { return 10U; })
+        && !land_deployment_pose(content, member_b, held, frames),
+        "LC-31: a missing clip, mismatched player or unbound type cannot reuse the held pose");
+    auto& builder = content.builders[member_b];
+    builder.rate = whole(1);
+    builder.deploy = {10, Fixed::from_ratio(45, 2).value(), 10, 11};
+    auto ready = held;
+    ready.deployment_ticks = builder.deploy.almost_finished_ticks;
+    const auto partial = land_deployment_pose(content, member_b, ready, frames);
+    expect(partial && partial->type == clips::deploy && partial->position == 15 * frame / 2,
+        "WLAB-17: a builder uses its own fractional mounted FPS and rate even at deployed readiness");
+}
+
+// LC-31: body only, mobile escort mounts, then a mobile body with deployed mounts.
+// The second independent wrapper has no DEPLOY slot (the spotter shape).
+void deployment_fire(const std::shared_ptr<const LandTerrain>& terrain) {
+    const sim::InlineExecutor serial;
+    const AbilityPayload deploy{AbilityKind::deploy, AbilityAction::activate};
+    const AbilityPayload pack{AbilityKind::deploy, AbilityAction::deactivate};
+    const auto scene = [&](bool mount, bool mobile_body) {
+        auto result = make_jump_scene(terrain);
+        result.setup.units[1].position = {whole(230), whole(150), {}};
+        for (auto& member : result.content.land.companies.front().company.members) member.create_team = false;
+        std::erase_if(result.content.abilities.profiles[2].abilities,
+            [](const auto& ability) { return ability.kind == AbilityKind::deploy; });
+        auto& policy = result.content.land.fire_deployments[member_a];
+        policy.body = {mobile_body, !mobile_body};
+        policy.clocks = LandFireDeployment::Clocks{{10, whole(15), 6, 8}, {11, whole(24), 5, 6}, whole(2)};
+        if (mount) {
+            // An inert slot before the gun discriminates hardpoint ID from weapon ordinal.
+            policy.mounts = {{}, {!mobile_body, mobile_body}};
+            for (auto& gun : result.content.combat.profiles) if (gun.type_id == member_a) {
+                auto weapon = gun.weapons.front();
+                weapon.hardpoint = 1;
+                weapon.cone_width = whole(360);
+                weapon.cone_height = whole(180);
+                gun.weapons.insert(gun.weapons.begin(), weapon);
+            }
+        }
+        return result;
+    };
+    deployment_orders(scene(false, false));
+    deployment_hunt(scene(false, false));
+    live_deployment_pose(scene(false, false));
+    // The local HUD reads a particular published tick, even when the sim has
+    // already completed the next one. Use the same independent launcher/spotter pair.
+    {
+        const auto example = scene(false, false);
+        platform::LiveSession::Options options;
+        options.pacing = platform::LiveSession::Pacing::driven;
+        options.workers = 2;
+        options.land_landing_player = 1;
+        auto spectator = take(platform::LiveSession::start(example.setup, example.content, options));
+        spectator->stop();
+        options.local_land_player = 1;
+        auto live = take(platform::LiveSession::start(example.setup, example.content, options));
+        EntityId launcher{}, spotter{};
+        const auto initial = live->frame().latest;
+        for (const auto& instance : initial->instances()) {
+            if (instance.type_id == member_a) launcher = instance.entity_id;
+            if (instance.type_id == member_b) spotter = instance.entity_id;
+        }
+        EntityId root{}, other{};
+        for (const auto& [member, squad] : live->land_roster()) {
+            if (member == launcher) root = squad;
+            if (member == spotter) other = squad;
+        }
+        const auto allowed = [&](std::uint64_t tick) { return live->land_deploy_allowed(tick, root, launcher); };
+        expect(root && other && root != other && allowed(0) && !allowed(1)
+            && !live->land_deploy_allowed(0, other, launcher) && !live->land_deploy_allowed(0, other, spotter)
+            && !spectator->land_deploy_allowed(0, root, launcher),
+            "WLAB-17: require local authority, a matching motion sample and the independent physical holder");
+        must(live->submit({1, {root}, deploy, 0}));
+        live->advance_to(1);
+        expect(live->wait_for(1, std::chrono::seconds(30)) && allowed(1), "WLAB-17: entry is cancellable");
+        must(live->submit({1, {root}, pack, 1}));
+        live->advance_to(7);
+        expect(live->wait_for(7, std::chrono::seconds(30)) && allowed(1) && !allowed(2) && !allowed(6) && allowed(7),
+            "WLAB-17: exit frame zero through four block re-entry, the fifth frame releases it");
+        live->stop();
+        expect(!live->failure() && live->rejected_orders().empty(), "WLAB-17: local deployment and cancellation admitted");
+    }
+    // LC-31: an enemy structure clips the launcher's front sample until the lethal shot.
+    // Save on that very tick, before another movement publication can hide a stale transform.
+    {
+        auto manual = scene(false, false);
+        auto& chassis = manual.content.land.companies.front().company;
+        chassis.members.front().locomotor = "WALK_LOCOMOTOR";
+        chassis.locomotion.resize(chassis.members.size());
+        chassis.locomotion.front().overall_length = whole(160);
+        LandTerrainInput ramp;
+        ramp.width = 48; ramp.height = 40; ramp.spacing = whole(20);
+        ramp.movement_masks = {{"walker", walker}};
+        ramp.surfaces.resize(48 * 40); ramp.passability.assign(48 * 40, clear);
+        for (int j = 0; j < 48 * 40; ++j) ramp.heights.push_back(whole(j % 48));
+        manual.content.land_terrain = std::make_shared<const LandTerrain>(take(LandTerrain::build(std::move(ramp))));
+        auto& target = manual.setup.units[1];
+        target.type_id = enemy_member;
+        target.position = {whole(210), whole(150), whole(18)};
+        manual.content.land.static_objects = {enemy_member};
+        LandOccupation blocker;
+        blocker.object = target.entity_id;
+        blocker.primary_passability = wall;
+        for (std::uint32_t y = 5; y <= 9; ++y) blocker.primary_cells.push_back(y * 48 + 10);
+        manual.content.land.occupations.push_back(blocker);
+        for (auto& health : manual.content.durability.profiles)
+            if (health.type_id == enemy_member) health.max_hull = whole(1);
+        // Aim above the ramp at the centre of a tall structure. Only the launcher can fire.
+        for (auto& gun : manual.content.combat.profiles) {
+            if (gun.type_id == member_a) {
+                gun.weapons.front().shot->damage_type = 0;
+                gun.weapons.front().cone_width = whole(360);
+                gun.weapons.front().cone_height = whole(180);
+            } else {
+                gun.weapons.clear();
+                if (gun.type_id == member_b) gun.living_projectile_collision = false;
+                else gun.collision = CollisionBox{{whole(-10), whole(-10), whole(-10)}, {whole(10), whole(10), whole(10)}};
+            }
+        }
+        Driver driver(std::move(manual));
+        auto& session = driver.session;
+        driver.step(serial);
+        const auto id = find_ids(session).a;
+        const auto members = session.land_movement()->members();
+        const auto launcher = std::ranges::find(members, id, &LandMovingMember::object);
+        if (launcher == members.end()) throw std::runtime_error("missing slope launcher");
+        const auto root = session.land_movement()->squads()[launcher->squad].object;
+        driver.order({root}, deploy);
+        driver.step(serial);
+        const auto clipped = session.unit_state(id)->position.z;
+        must(session.submit({{session.completed_tick(), 1, driver.sequence++}, {root}, AttackPayload{blocker.object}}));
+        bool fired = false;
+        for (int i = 0; i < 90 && session.unit_state(blocker.object); ++i) {
+            const auto tick = take(session.step(serial));
+            for (const auto& event : tick.snapshot->combat_events())
+                if (event.kind == CombatEventKind::weapon_fired && event.shooter == id) fired = true;
+        }
+        expect(fired, "LC-31: deployed launcher fires at the slope blocker");
+        expect(!session.unit_state(blocker.object), "LC-31: the lethal shot removes the static blocker");
+        expect(session.unit_state(id)->position.z > clipped,
+            "LC-31: destruction opens the sample arm and lifts the deployed body on the same tick");
+        const auto saved = checkpoint_bytes(session);
+        const auto identities = checkpoint::tactical_identities(driver.scene.setup.content_identity);
+        auto peer = take(checkpoint::load_tactical_checkpoint(saved, identities, factory(driver.scene.content), serial));
+        expect(peer.work.resimulated_ticks == 0 && checkpoint_bytes(peer.session) == saved,
+            "LC-31: destruction-tick deployment restores against the final occupancy");
+    }
+    for (const auto& [mount, mobile_body] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
+        auto manual = scene(mount, mobile_body);
+        // The old packed attack expectation was contradicted for the single launcher.
+        // Keep the closed-battery checks on the distinct WLAB-19 layout.
+        if (!mount) manual.content.abilities.profiles.front().abilities.push_back(row(AbilityKind::swap_weapons, 0, 0));
+        Driver driver(std::move(manual));
+        auto& session = driver.session;
+        driver.step(serial);
+        const auto ids = find_ids(session);
+        const auto body = [&](EntityId id) -> LandMovingMember {
+            const auto all = session.land_movement()->members();
+            const auto found = std::ranges::find(all, id, &LandMovingMember::object);
+            if (found == all.end()) throw std::runtime_error("missing independent member");
+            return *found;
+        };
+        const auto root = session.land_movement()->squads()[body(ids.a).squad].object;
+        const auto spotter = session.land_movement()->squads()[body(ids.b).squad].object;
+        expect(root != spotter, "LC-31: the spotter keeps a separate command root");
+        const auto attack = [&] {
+            must(session.submit({{session.completed_tick(), 1, driver.sequence++}, {root}, AttackPayload{2}}));
+        };
+        const auto move = [&] {
+            must(session.submit({{session.completed_tick(), 1, driver.sequence++}, {root, spotter},
+                MovePayload{{whole(400), whole(150), {}}}}));
+        };
+        const auto shots = [&](int count, std::optional<std::uint32_t> allowed) {
+            bool fired = false;
+            for (int i = 0; i < count; ++i) {
+                const auto output = take(session.step(serial));
+                for (const auto& event : output.snapshot->combat_events()) {
+                    if (event.shooter != ids.a || (event.kind != CombatEventKind::weapon_fired
+                        && event.kind != CombatEventKind::target_acquired)) continue;
+                    expect(allowed && event.weapon == *allowed, "LC-31: no shot or opportunity acquisition by a closed weapon");
+                    fired = fired || event.kind == CombatEventKind::weapon_fired;
+                }
+                if (!allowed) {
+                    const auto state = session.combat_state(ids.a);
+                    expect(state && !state->direct && !state->attack_target,
+                        "LC-31: a closed battery acquires neither an ordered nor an idle target");
+                }
+            }
+            if (allowed) expect(fired, "LC-31: the eligible weapon actually fires");
+        };
+        const auto mobile = mobile_body ? object_weapon : 1U;
+        attack();
+        if (mount) shots(90, mobile);
+        else shots(90, std::nullopt);
+        driver.order({root}, deploy);
+        shots(1, std::nullopt);
+        attack();
+        move();
+        shots(4, std::nullopt);
+        const auto at = session.unit_state(ids.a).value();
+        expect(at.order.kind == OrderKind::attack && body(ids.a).deployment_frame == whole(4)
+            && session.unit_state(ids.b)->order.kind == OrderKind::move && !session.land_builder_attachment(ids.a),
+            "LC-31: retargeting leaves entry intact and a mixed move moves only the spotter");
+        const auto saved = checkpoint_bytes(session);
+        const auto identities = checkpoint::tactical_identities(driver.scene.setup.content_identity);
+        auto peer = take(checkpoint::load_tactical_checkpoint(saved, identities, factory(driver.scene.content), serial));
+        expect(peer.work.resimulated_ticks == 0 && checkpoint_bytes(peer.session) == saved,
+            "LC-31: restore the deployment start and the later attack order independently");
+        auto forged = body(ids.a);
+        sim::tactical::checkpoint_detail::Writer before, after;
+        before(forged);
+        forged.state = LandWalkState::deployed;
+        forged.gates.deployment_almost_finished = true;
+        after(forged);
+        auto bytes = take(session.save_land_checkpoint_state());
+        const auto found = std::search(bytes.begin(), bytes.end(), before.bytes.begin(), before.bytes.end());
+        if (found == bytes.end() || before.bytes.size() != after.bytes.size()) throw std::runtime_error("deployment encoding");
+        std::copy(after.bytes.begin(), after.bytes.end(), found);
+        expect(!peer.session.load_land_checkpoint_state(bytes), "LC-31: a forged early deployed state fails restore");
+        test_support::ReverseOrderExecutor reverse(4);
+        shots(1, std::nullopt);
+        shots(90, mobile_body ? 1U : object_weapon);
+        for (int i = 0; i < 91; ++i) take(peer.session.step(reverse));
+        expect(session.canonical_state_bytes() == peer.session.canonical_state_bytes()
+            && body(ids.a).state == LandWalkState::deployed && body(ids.a).deployment_frame == whole(8)
+            && session.unit_state(ids.a)->position == at.position,
+            "LC-31: reverse partitions agree through completion and the held frame");
+        driver.order({root}, pack);
+        move();
+        shots(5, std::nullopt);
+        expect(body(ids.a).state == LandWalkState::undeploying && body(ids.a).deployment_frame == whole(4)
+            && session.unit_state(ids.a)->order.kind == OrderKind::stop, "LC-31: pack-up keeps mobility and guns locked");
+        const auto exiting = checkpoint_bytes(session);
+        auto resumed = take(checkpoint::load_tactical_checkpoint(exiting, identities, factory(driver.scene.content), serial));
+        driver.step(serial);
+        take(resumed.session.step(reverse));
+        expect(body(ids.a).state == LandWalkState::stopped && body(ids.a).deployment_frame == Fixed{}
+            && checkpoint_bytes(resumed.session) == checkpoint_bytes(session), "LC-31: restored exit retires at completion");
+        attack();
+        if (mount) shots(90, mobile);
+        else shots(90, std::nullopt);
+        must(session.submit({{session.completed_tick(), 1, driver.sequence++}, {root},
+            MovePayload{{whole(150), whole(450), {}}}}));
+        bool travelling_shot = false;
+        for (int i = 0; i < 80; ++i) {
+            const auto output = take(session.step(serial));
+            for (const auto& event : output.snapshot->combat_events()) {
+                if (event.shooter != ids.a || event.kind != CombatEventKind::weapon_fired) continue;
+                expect(mount && event.weapon == mobile, "LC-31: automatic fire after release uses only the mobile gun");
+                travelling_shot = travelling_shot || body(ids.a).speed > Fixed{};
+            }
+        }
+        expect(session.unit_state(ids.a)->order.kind == OrderKind::move && session.unit_state(ids.a)->position != at.position
+            && travelling_shot == mount, "LC-31: normal travel resumes with the mobile weapon after explicit pack-up");
+    }
+    auto missing = scene(false, false);
+    missing.content.land.fire_deployments.at(member_a).clocks.reset();
+    Driver closed(std::move(missing));
+    closed.order({1}, deploy);
+    closed.step(serial);
+    expect(closed.diagnostics && !slot_of(closed.session, find_ids(closed.session).a, AbilityKind::deploy).active,
+        "LC-31: missing clips cannot create an active slot or a ready gun");
+}
+
+// Synthetic selected-only UC and replacement. No fixed menu, capture or sale profile.
+void paid_builders(Scene input, EntityId a, EntityId b, const std::vector<EntityId>& commands) {
+    constexpr TypeId site = 17, result = 18;
+    const sim::InlineExecutor serial;
+    test_support::ReverseOrderExecutor reverse(4);
+    const AbilityPayload deploy{AbilityKind::deploy, AbilityAction::activate};
+    const AbilityPayload pack{AbilityKind::deploy, AbilityAction::deactivate};
+    for (const auto type : {site, result}) {
+        auto body = input.content.durability.profiles.front();
+        body.type_id = type;
+        body.max_hull = whole(type == site ? 300 : 600);
+        input.content.durability.profiles.push_back(body);
+    }
+    auto& seller = input.content.land.builder_sellers[member_a];
+    seller.blocking_radius = whole(10);
+    seller.offers.push_back({1, {site, result, whole(185), 10, 10, false}, {}, PadSaleProfile{result}});
+    const auto send = [](Driver& run, EntityId id, CommandPayload payload, PlayerId owner = 1) {
+        must(run.session.submit({{run.session.completed_tick(), owner, run.sequence++}, {id}, std::move(payload)}));
+    };
+    const auto ready = [&](Driver& run) {
+        run.order(commands, deploy);
+        run.step(serial, 9);
+    };
+    const auto restore = [&](const Driver& run) {
+        const auto bytes = checkpoint_bytes(run.session);
+        auto loaded = take(checkpoint::load_tactical_checkpoint(bytes,
+            checkpoint::tactical_identities(run.scene.setup.content_identity), factory(run.scene.content), serial));
+        expect(!loaded.work.resimulated_ticks && checkpoint_bytes(loaded.session) == bytes,
+            "WBP-13: paid links restore directly without a second debit");
+        return std::move(loaded.session);
+    };
+    const auto refused = [&](Scene changed, const char* message) {
+        Driver run(std::move(changed));
+        ready(run);
+        const auto balance = run.session.ledgers().front().credits;
+        send(run, a, PadBuildPayload{site});
+        run.step(serial);
+        expect(run.session.pads().empty() && run.session.construction().empty()
+            && run.session.ledgers().front().credits == balance, message);
+    };
+    auto changed = input;
+    changed.content.economy.players.front().credits = whole(184);
+    refused(std::move(changed), "WBP-09: insufficient funds");
+    changed = input;
+    changed.content.land.builder_sellers.at(member_a).offers.front().faction = 2;
+    refused(std::move(changed), "WBP-06: no offer for this faction");
+    changed = input;
+    changed.content.land.builder_sellers.at(member_a).offers.front().requirements.prerequisites = {42};
+    refused(std::move(changed), "WBP-09: missing prerequisite");
+    changed = input;
+    changed.content.economy.players.front().ai = true;
+    refused(std::move(changed), "WBP-10: no AI reservation shortcut");
+    changed = input;
+    changed.content.land.builders.at(member_a).attachment.x = whole(9000);
+    refused(std::move(changed), "WBP-13: socket outside terrain");
+    changed = input;
+    changed.content.land.builder_sellers.at(member_a).blocking_radius = whole(1500);
+    refused(std::move(changed), "WBP-07: hostile physical body inside the blocking radius");
+    changed = input;
+    changed.content.fog = FogRules{{}, whole(1000), whole(10), 100, 100};
+    refused(std::move(changed), "WBP-09: a fogged seller with no revealing sensor");
+
+    Driver run(input);
+    auto& session = run.session;
+    send(run, a, PadBuildPayload{site});
+    run.order(commands, deploy);
+    run.step(serial, 2);
+    run.order({commands.back()}, pack);
+    run.step(serial, 7);
+    send(run, b, PadBuildPayload{site});
+    send(run, commands.front(), PadBuildPayload{site});
+    send(run, a, PadBuildPayload{result});
+    send(run, a, BuyPayload{site});
+    run.step(serial);
+    expect(session.land_builder_seller(a) && !session.land_builder_seller(b)
+        && take(session.pad_build_allowed(1, a)) && !take(session.pad_build_allowed(1, b))
+        && session.pads().empty() && session.ledgers().front().credits == whole(1000),
+        "WBP-09: stowed, cancelled, wrapper, wrong type and ordinary queue requests all fail");
+    const auto start = session.completed_tick();
+    send(run, a, PadBuildPayload{site});
+    send(run, a, PadBuildPayload{site});
+    run.step(serial);
+    const auto uc = session.pads().at(a).under_construction;
+    const auto timer = session.construction().at(uc);
+    expect(uc && timer.parent == a && timer.builder == 1 && timer.start_frame == start && timer.finish_frame == start + 300
+        && session.construction().size() == 1 && !session.pads().contains(b) && session.unit_state(uc)->owner == 1
+        && session.unit_state(uc)->position == *session.land_builder_attachment(a)
+        && session.ledgers().front().credits == whole(815) && session.ledgers().front().lifetime.at(site) == 1
+        && !take(session.pad_build_allowed(1, a)), "WBP-10/13: ordered duplicate requests pay and create exactly once");
+    run.order({commands.front()}, pack);
+    run.order({commands.back()}, deploy);
+    send(run, a, PadBuildPayload{site});
+    send(run, uc, PadSellPayload{});
+    run.step(serial, 12);
+    expect(session.land_builder_seller(a) && session.land_builder_seller(b) && take(session.pad_build_allowed(1, b))
+        && session.construction().at(uc) == timer, "WBP-13: UC vetoes pack and sale while the sibling deploys");
+
+    // Corrupt the reciprocal timer in child-state, leaving the candidate land pose unchanged.
+    auto corrupted = take(session.save_checkpoint_state());
+    auto wrong = timer;
+    wrong.parent = b;
+    sim::tactical::checkpoint_detail::Writer original, replacement;
+    original(timer); replacement(wrong);
+    const auto offset = std::search(corrupted.begin(), corrupted.end(), original.bytes.begin(), original.bytes.end());
+    if (offset == corrupted.end()) throw std::runtime_error("missing mobile timer");
+    std::copy(replacement.bytes.begin(), replacement.bytes.end(), offset);
+    auto invalid = take(TacticalSession::from_replay(session.record(), run.scene.content));
+    expect(!invalid.load_checkpoint_state(corrupted)
+        || !invalid.load_land_checkpoint_state(take(session.save_land_checkpoint_state())),
+        "WBP-13: a sibling cannot adopt the timer on restore");
+
+    auto peer = restore(run);
+    while (session.completed_tick() < timer.finish_frame) {
+        run.step(serial);
+        take(peer.step(reverse));
+    }
+    expect(session.canonical_state_bytes() == peer.canonical_state_bytes()
+        && session.pads().at(a).under_construction == uc, "WBP-16: restored UC grows to the same last frame");
+    run.order({commands.front()}, pack);
+    run.step(serial);
+    const auto final_id = session.pads().at(a).constructed;
+    expect(final_id && !session.unit_state(uc) && session.construction().empty() && session.land_builder_seller(a)
+        && session.unit_state(final_id)->type_id == result && session.unit_state(final_id)->owner == 1
+        && session.pad_sale_allowed(1, final_id) && !session.pad_sale_allowed(2, final_id)
+        && session.ledgers().front().credits == whole(815), "WBP-18: replacement has no pack-up gap or second payment");
+    auto finished = restore(run);
+    expect(finished.pads().at(a).constructed == final_id, "WBP-19: restore the completed link");
+    run.order({commands.front()}, pack);
+    send(run, a, PadBuildPayload{site});
+    send(run, final_id, DamagePayload{whole(20)});
+    run.step(serial);
+    expect(session.land_builder_seller(a) && session.pads().at(a).constructed == final_id
+        && session.durability_state(final_id)->hull < whole(600), "WBP-19: a damaged result still vetoes pack-up");
+    send(run, final_id, PadSellPayload{});
+    send(run, final_id, PadSellPayload{});
+    run.step(serial);
+    expect(!session.unit_state(final_id) && session.pads().empty() && session.unit_state(a)->owner == 1
+        && session.ledgers().front().credits == whole(908), "WBP-31/32: damaged result sells once for rounded half");
+    send(run, a, PadBuildPayload{site});
+    run.order({commands.front()}, pack);
+    run.step(serial);
+    expect(!session.land_builder_seller(a) && session.land_builder_seller(b) && session.pads().empty()
+        && session.ledgers().front().credits == whole(908), "WBP-10: unpaid request loses readiness before delivery");
+    const auto replay = take(parse_replay(take(write_replay(session.record()))));
+    auto playback = take(TacticalSession::from_replay(replay, input.content));
+    for (std::uint64_t tick = 0; tick < replay.final_tick_count; ++tick) take(playback.step(reverse));
+    expect(playback.canonical_state_bytes() == session.canonical_state_bytes(),
+        "WBP-10: paid construction, refusals and sale replay with reversed partitions");
+
+    seller.offers.front().product.seconds = 1;
+    auto allied = input;
+    allied.setup.players.push_back({3, 1, 3, player_flag_commandable});
+    allied.content.economy.players.push_back({3, whole(400), 0});
+    auto& allied_offer = allied.content.land.builder_sellers.at(member_a).offers.front();
+    allied_offer.faction = 3;
+    allied_offer.requirements.current_player = 1;
+    Driver paying(std::move(allied));
+    ready(paying);
+    send(paying, a, PadBuildPayload{site}, 3);
+    send(paying, b, PadBuildPayload{site}, 3);
+    paying.step(serial, 31);
+    const auto tower = paying.session.pads().at(a).constructed;
+    expect(tower && !paying.session.pads().contains(b) && paying.session.unit_state(tower)->owner == 3
+        && paying.session.unit_state(a)->owner == 1 && paying.session.ledgers().front().credits == whole(1000)
+        && paying.session.ledgers().back().credits == whole(215) && !paying.session.pad_sale_allowed(1, tower)
+        && paying.session.pad_sale_allowed(3, tower), "WBP-10: allied buyer owns the result and consumes one current slot");
+
+    for (const bool complete : {false, true}) for (const bool carrier : {false, true}) {
+        Driver loss(input);
+        ready(loss);
+        send(loss, a, PadBuildPayload{site});
+        loss.step(serial, complete ? 31 : 12);
+        const auto& before = loss.session.pads().at(a);
+        const auto id = complete ? before.constructed : before.under_construction;
+        const auto hull = loss.session.durability_state(id)->hull;
+        const auto victim = carrier ? a : id;
+        send(loss, victim, DamagePayload{loss.session.durability_state(victim)->hull});
+        loss.step(serial);
+        expect(!loss.session.unit_state(victim) && loss.session.pads().empty() && loss.session.land_builder_seller(b)
+            && loss.session.ledgers().front().credits == whole(815), "WBP-27: loss clears links without a refund or adoption");
+        if (!carrier) {
+            expect(loss.session.unit_state(a)->owner == 1 && take(loss.session.pad_build_allowed(1, a))
+                && loss.session.construction().empty(), "WBP-28: child loss retains a ready owned carrier");
+            continue;
+        }
+        auto detached = restore(loss);
+        for (int step = 0; step < 32; ++step) take(detached.step(reverse));
+        expect(detached.unit_state(id)->owner == 1 && detached.durability_state(id)->hull == hull
+            && !detached.pad_sale_allowed(1, id) && detached.ledgers().front().credits == whole(815)
+            && (complete ? detached.construction().empty() : !detached.construction().at(id).parent),
+            "WBP-49: detached result or frozen UC survives the old deadline without sale or payment");
+    }
+}
+
+void builder_transitions(const std::shared_ptr<const LandTerrain>& terrain) {
+    const sim::InlineExecutor serial;
+    const auto scene = [&] {
+        auto result = make_jump_scene(terrain);
+        auto& company = result.content.land.companies.front();
+        for (auto& source : company.company.members) source.create_team = false;
+        company.members.back().type = member_a;
+        result.content.land.builders[member_a] = {
+            {10, whole(15), 6, 8}, {11, whole(24), 5, 6}, whole(2), {whole(1), whole(2), whole(3)}};
+        return result;
+    };
+    const AbilityPayload deploy{AbilityKind::deploy, AbilityAction::activate};
+    const AbilityPayload pack{AbilityKind::deploy, AbilityAction::deactivate};
+    Driver driver(scene());
+    const auto& session = driver.session;
+    std::vector<EntityId> bodies, commands;
+    for (const auto& member : session.land_movement()->members()) {
+        if (session.unit_state(member.object).value().type_id != member_a) continue;
+        bodies.push_back(member.object);
+        commands.push_back(session.land_movement()->squads()[member.squad].object);
+    }
+    expect(bodies.size() == 2 && commands.front() != commands.back(), "WLAB-17: independent builder wrappers");
+    if (bodies.size() != 2) return;
+    const auto a = bodies.front(), b = bodies.back();
+    paid_builders(scene(), a, b, commands);
+    const auto body = [&](EntityId id) -> LandMovingMember {
+        const auto all = session.land_movement()->members();
+        const auto found = std::ranges::find(all, id, &LandMovingMember::object);
+        if (found == all.end()) throw std::runtime_error("missing builder");
+        return *found;
+    };
+    must(driver.session.submit({{session.completed_tick(), 1, driver.sequence++}, {commands.front()},
+        MovePayload{{whole(400), whole(150), {}}}}));
+    driver.step(serial, 4);
+    expect(session.unit_state(a)->order.kind == OrderKind::move, "WLAB-17: independent builder accepted a walk");
+    driver.order(commands, deploy);
+    driver.step(serial);
+    const auto initial = session.unit_state(a).value();
+    expect(initial.order.kind == OrderKind::stop && body(a).speed == Fixed{} && body(a).stop_velocity == Fixed{}
+        && slot_of(session, a, AbilityKind::deploy).active && body(a).state == LandWalkState::deploying
+        && body(a).deployment_frame == Fixed{} && !session.land_builder_attachment(a),
+        "WLAB-17: the switch starts at zero and cannot sell");
+    driver.step(serial, 2);
+    driver.order({commands.back()}, pack);
+    driver.step(serial);
+    expect(body(b).state == LandWalkState::undeploying && body(b).deployment_frame == Fixed{}
+        && !session.land_ability_motion(b)->deployed && !session.land_builder_attachment(b),
+        "WLAB-17: a cancelled entry starts a separate exit and never opens a site");
+    driver.order({commands.back()}, deploy);
+    must(driver.session.submit({{session.completed_tick(), 1, driver.sequence++}, commands,
+        MovePayload{{whole(400), whole(150), {}}}}));
+    driver.step(serial, 2);
+    expect(body(a).state == LandWalkState::deploying && body(a).deployment_frame == whole(5)
+        && !body(a).gates.deployment_almost_finished && body(b).deployment_frame == whole(2)
+        && !slot_of(session, b, AbilityKind::deploy).active && session.unit_state(a)->order == initial.order,
+        "WLAB-17: neither move nor re-entry bypasses either clock");
+
+    const auto saved = checkpoint_bytes(session);
+    const auto identities = checkpoint::tactical_identities(driver.scene.setup.content_identity);
+    auto peer = take(checkpoint::load_tactical_checkpoint(saved, identities, factory(driver.scene.content), serial));
+    expect(peer.work.resimulated_ticks == 0 && checkpoint_bytes(peer.session) == saved,
+        "WLAB-17: restore both directions directly and byte for byte");
+    const auto section = take(session.save_land_checkpoint_state());
+    const auto accepts = [&](const LandMovingMember& changed) {
+        sim::tactical::checkpoint_detail::Writer before, after;
+        before(body(changed.object)); after(changed);
+        auto bytes = section;
+        const auto start = std::search(bytes.begin(), bytes.end(), before.bytes.begin(), before.bytes.end());
+        if (start == bytes.end() || before.bytes.size() != after.bytes.size()) throw std::runtime_error("builder encoding");
+        std::copy(after.bytes.begin(), after.bytes.end(), start);
+        return static_cast<bool>(peer.session.load_land_checkpoint_state(bytes));
+    };
+    auto invalid = body(a);
+    expect(accepts(invalid), "WLAB-17: valid progress loads");
+    invalid.deployment_frame = whole(6);
+    expect(!accepts(invalid), "WLAB-17: premature completion refused");
+    invalid = body(a); invalid.gates.animation_prevents_movement = false;
+    expect(!accepts(invalid), "WLAB-17: unlocked entry refused");
+    invalid = body(a); invalid.state = LandWalkState::undeploying;
+    expect(!accepts(invalid), "WLAB-17: modal mismatch refused");
+    invalid = body(b); invalid.deployment_frame = whole(5);
+    expect(!accepts(invalid), "WLAB-17: expired exit refused");
+    invalid = body(b); invalid.facing = Fixed::from_ratio(1, 4).value();
+    expect(!accepts(invalid), "WLAB-17: movement and published facing must agree");
+    test_support::ReverseOrderExecutor reverse(4);
+    const auto advance = [&] {
+        driver.step(serial);
+        take(peer.session.step(reverse));
+        expect(session.canonical_state_bytes() == peer.session.canonical_state_bytes(),
+            "WLAB-17: reverse partitions after direct restore keep the uninterrupted state");
+    };
+    advance();
+    expect(body(a).state == LandWalkState::deployed && body(a).gates.deployment_almost_finished
+        && !session.land_builder_attachment(a), "LR13-19: completion precedes the held socket");
+    advance();
+    expect(!session.land_builder_attachment(a) && body(b).state == LandWalkState::undeploying,
+        "WLAB-17: both gates hold one visit short");
+    advance();
+    const auto ready = session.land_builder_attachment(a);
+    expect(ready && body(a).deployment_frame == whole(8) && !session.land_builder_attachment(commands.front())
+        && body(b).state == LandWalkState::stopped && !body(b).gates.animation_prevents_movement
+        && body(b).deployment_frame == Fixed{}, "WLAB-17: entry holds while the other member stows");
+    driver.order({commands.back()}, deploy);
+    driver.step(serial, 9);
+    const auto sibling = session.land_builder_attachment(b);
+    expect(sibling && sibling != ready && session.land_builder_attachment(a) == ready
+        && session.unit_state(a)->position == initial.position && session.unit_state(a)->rotation == initial.rotation,
+        "WBP-13: two held sockets follow their own stable member poses");
+    std::map<EntityId, PadState> links;
+    links[a].under_construction = 91;
+    expect(session_detail::builder_has_child(links, a) && !session_detail::builder_has_child(links, b),
+        "WBP-13: an unfinished child vetoes only its builder");
+    links[a].under_construction = 0; links[a].constructed = 92;
+    expect(session_detail::builder_has_child(links, a), "WBP-19: the replacement also vetoes pack-up");
+    driver.order({commands.front()}, pack);
+    driver.step(serial, 5);
+    expect(!session.land_builder_attachment(a) && body(a).state == LandWalkState::undeploying
+        && body(a).deployment_frame == whole(4), "WLAB-17: normal pack-up retires the socket and holds movement");
+    driver.step(serial);
+    expect(body(a).state == LandWalkState::stopped && session.land_builder_attachment(b) == sibling,
+        "WLAB-17: pack-up completes at the exit threshold without disturbing the sibling");
+    must(driver.session.submit({{session.completed_tick(), 1, driver.sequence++}, {commands.front()},
+        MovePayload{{whole(400), whole(150), {}}}}));
+    driver.step(serial, 4);
+    expect(session.unit_state(a)->order.kind == OrderKind::move && session.unit_state(a)->position != initial.position,
+        "WLAB-17: stowing admits a fresh walk");
+    const auto replay = take(parse_replay(take(write_replay(session.record()))));
+    auto playback = take(TacticalSession::from_replay(replay, driver.scene.content));
+    for (std::uint64_t tick = 0; tick < replay.final_tick_count; ++tick) take(playback.step(reverse));
+    expect(playback.canonical_state_bytes() == session.canonical_state_bytes(),
+        "WLAB-17: the original selections and refusals replay across both transitions");
+
+    auto short_scene = scene();
+    auto& short_clip = short_scene.content.land.builders.at(member_a);
+    short_clip.deploy = short_clip.undeploy = {3, whole(15), 0, 1};
+    Driver brief(std::move(short_scene));
+    brief.order({commands.front()}, deploy);
+    brief.step(serial);
+    expect(!brief.session.land_builder_attachment(a), "WLAB-17: zero lead threshold still waits for held playback");
+    brief.step(serial);
+    expect(brief.session.land_builder_attachment(a).has_value(), "WLAB-17: one elapsed tick reaches the socket");
+    brief.order({commands.front()}, pack);
+    brief.step(serial);
+    expect(!brief.session.land_builder_attachment(a) && !brief.session.land_movement()->builder_locked(body(a).squad),
+        "WLAB-17: zero exit threshold finishes on the switch visit");
+    auto team_scene = make_jump_scene(terrain);
+    team_scene.content.land.builders = driver.scene.content.land.builders;
+    Driver team(std::move(team_scene));
+    const auto ids = find_ids(team.session);
+    team.order({ids.container}, deploy);
+    team.step(serial, 9);
+    expect(team.session.land_ability_motion(ids.a)->deployed && !team.session.land_builder_attachment(ids.a)
+        && !team.session.land_movement()->builder_locked(0),
+        "WLAB-17: the same type in a team keeps its ordinary modal switch");
 }
 
 void jump_and_deploy(const std::shared_ptr<const LandTerrain>& terrain) {
@@ -2076,6 +3151,265 @@ void weapon_modes_and_swaps(const std::shared_ptr<const LandTerrain>& terrain) {
     }
 }
 
+void hunt_orders(const std::shared_ptr<const LandTerrain>& terrain) {
+    const sim::InlineExecutor serial;
+    test_support::ReverseOrderExecutor reverse(4);
+    const auto scene = [&](const bool visible, const bool sensitive) {
+        auto source = make_scene(terrain);
+        source.content.land.ability_effects = make_land_ability_effects();
+        source.content.fog = take(skirmish::land_fog_rules(terrain->width(), terrain->height(), terrain->spacing(),
+            whole(20), whole(6)));
+        SensorProfile eyes;
+        eyes.type_id = member_a;
+        eyes.reveal_range = visible ? whole(1200) : whole(50);
+        source.content.sensors.push_back(eyes);
+        source.setup.units[1].position = {whole(520), whole(150), {}};
+        for (auto& holder : source.content.abilities.profiles) {
+            if (holder.type_id == container_type) continue;
+            holder.abilities = {row(AbilityKind::hunt, 0, 0)};
+            holder.force_sensitive = sensitive;
+            holder.hunt_reveal_range = eyes.reveal_range;
+        }
+        return source;
+    };
+    const AbilityPayload on{AbilityKind::hunt, AbilityAction::activate};
+    const AbilityPayload off{AbilityKind::hunt, AbilityAction::deactivate};
+    {
+        auto source = scene(true, false);
+        // A second authored mode on one member locks the whole group's activation.
+        auto lock = row(AbilityKind::sprint, 0, 0);
+        lock.disable_movement = true;
+        source.content.abilities.profiles.back().abilities.push_back(lock);
+        platform::LiveSession::Options options;
+        options.workers = 2;
+        options.pacing = platform::LiveSession::Pacing::driven;
+        options.land_landing_player = 1;
+        auto watched = take(platform::LiveSession::start(source.setup, source.content, options));
+        watched->stop();
+        options.local_land_player = 1;
+        auto live = take(platform::LiveSession::start(source.setup, source.content, options));
+        std::vector<EntityId> members;
+        for (const auto& [member, root] : live->land_roster()) if (root == 1) members.push_back(member);
+        const auto allowed = [&](std::uint64_t tick, bool cancelling) {
+            return live->land_hunt_allowed(tick, 1, members, cancelling);
+        };
+        expect(members.size() == 2 && allowed(0, false) && !allowed(0, true) && !allowed(1, false)
+            && !watched->land_hunt_allowed(0, 1, members, false) && !live->land_hunt_allowed(0, 2, members, false)
+            && !live->land_hunt_allowed(0, 1, std::span<const EntityId>(members).first(1), false),
+            "WLAB-03: exact member list, tick, direction, root and local seat");
+        const auto step = [&](std::uint64_t tick, const AbilityPayload& payload) {
+            must(live->submit({1, {1}, payload, tick}));
+            live->advance_to(tick + 1);
+            expect(live->wait_for(tick + 1, std::chrono::seconds(30)), "live Hunt command completed");
+        };
+        step(0, on);
+        step(1, {AbilityKind::sprint, AbilityAction::activate});
+        expect(allowed(0, false) && allowed(1, true) && allowed(2, true) && !allowed(2, false),
+            "WLAB-02: cancellation bypasses the movement lock and older samples retain their direction");
+        step(2, off);
+        expect(!allowed(3, false) && !allowed(3, true), "WLAB-07: the lock prevents another activation");
+        step(3, {AbilityKind::sprint, AbilityAction::deactivate});
+        expect(allowed(4, false) && !allowed(3, false), "the release only reaches the matching snapshot");
+        live->stop();
+        expect(!live->failure() && live->rejected_orders().empty(), "admitted live Hunt toggles reach the session");
+    }
+    const auto order = [](const Driver& run, const EntityId id) { return run.session.unit_state(id).value().order; };
+    const auto active = [](const Driver& run, const EntityId id) { return slot_of(run.session, id, AbilityKind::hunt).active; };
+    {
+        auto source = scene(true, false);
+        source.setup.units[1].position.x = whole(230);
+        Driver normal(std::move(source));
+        const auto crew = find_ids(normal.session);
+        must(normal.session.submit({{0, 1, normal.sequence++}, {crew.container}, AttackPayload{2}}));
+        bool shot = false;
+        for (int tick = 0; tick < 60; ++tick) {
+            const auto output = take(normal.session.step(serial));
+            for (const auto& event : output.snapshot->combat_events())
+                if (event.kind == CombatEventKind::weapon_fired && event.shooter == crew.a) shot = true;
+        }
+        expect(shot && !active(normal, crew.a) && order(normal, crew.container).kind == OrderKind::attack,
+            "a Hunt holder can fire a direct attack without switching on Hunt");
+    }
+    Driver run(scene(true, true));
+    const auto ids = find_ids(run.session);
+    const auto issue = [&](const auto& payload) {
+        must(run.session.submit({{run.session.completed_tick(), 1, run.sequence++}, {ids.container}, payload}));
+    };
+    EntityId enemy{};
+    for (const auto& instance : run.session.snapshot()->instances())
+        if (instance.type_id == enemy_member) enemy = instance.entity_id;
+    const auto destination = run.session.unit_state(enemy).value().position;
+    const auto start = run.session.unit_state(ids.container).value().position;
+    issue(AttackPayload{2});
+    issue(on);
+    run.step(serial);
+    const auto patrol = order(run, ids.container);
+    expect(!run.diagnostics && active(run, ids.a) && active(run, ids.b) && patrol.kind == OrderKind::attack_move
+        && patrol.target == invalid_entity_id && patrol.destination == destination
+        && order(run, ids.a) == patrol && order(run, ids.b) == patrol && !run.session.combat_state(ids.a).value().direct,
+        "LR11-03/04: Hunt replaces a direct target with one leader point for the entire squad");
+    issue(AttackPayload{ids.a});
+    run.step(serial);
+    expect(active(run, ids.a) && order(run, ids.container) == patrol, "WAB-51: a refused friendly attack preserves Hunt");
+    const auto bytes = checkpoint_bytes(run.session);
+    auto restored = take(checkpoint::load_tactical_checkpoint(bytes, checkpoint::tactical_identities(run.scene.setup.content_identity),
+        factory(run.scene.content), reverse));
+    bool fired = false;
+    for (int tick = 0; tick < 140; ++tick) {
+        const auto output = take(run.session.step(serial));
+        static_cast<void>(take(restored.session.step(reverse)));
+        for (const auto& event : output.snapshot->combat_events())
+            if (event.kind == CombatEventKind::weapon_fired && (event.shooter == ids.a || event.shooter == ids.b)) fired = true;
+    }
+    expect(run.session.unit_state(ids.container).value().position.x > start.x && fired && active(run, ids.a),
+        "WAB-56: the actual path brings the patrol into ordinary weapon range");
+    expect(restored.work.resimulated_ticks == 0 && checkpoint_bytes(restored.session) == checkpoint_bytes(run.session),
+        "a mid-patrol checkpoint resumes under reversed partitions with the same orders, targeting and fire");
+    const auto replay = take(parse_replay(take(write_replay(run.session.record()))));
+    auto playback = take(TacticalSession::from_replay(replay, run.scene.content));
+    for (std::uint64_t t = 0; t < replay.final_tick_count; ++t) static_cast<void>(take(playback.step(reverse)));
+    expect(playback.canonical_state_bytes() == run.session.canonical_state_bytes(), "Hunt patrols derive from replayed commands");
+
+    issue(StopPayload{});
+    run.step(serial);
+    expect(!active(run, ids.a) && !active(run, ids.b) && order(run, ids.container).kind == OrderKind::stop,
+        "WAB-51: Stop cancels Hunt on both members");
+    issue(MovePayload{{whole(100), whole(300), {}}});
+    issue(on);
+    run.step(serial);
+    expect(active(run, ids.a) && order(run, ids.container).kind == OrderKind::move, "WAB-04: Hunt preserves an accepted move");
+    issue(AttackPayload{2});
+    run.step(serial);
+    expect(!active(run, ids.a) && !active(run, ids.b) && order(run, ids.container).kind == OrderKind::attack
+        && order(run, ids.a).target == 2, "WAB-51: the player's new target survives Hunt cancellation");
+    issue(on);
+    issue(MovePayload{{whole(300), whole(300), {}}});
+    run.step(serial);
+    expect(!active(run, ids.a) && order(run, ids.container).kind == OrderKind::move, "WAB-51: a new move cancels Hunt");
+
+    // Force sensitivity skips the fog-probe draw branch, so an illicit hidden candidate
+    // would select its exact coordinates instead of the common no-candidate result.
+    const auto hidden_point = [&](const std::int64_t x) {
+        auto source = scene(false, true);
+        source.setup.units[1].position.x = whole(x);
+        Driver hidden(std::move(source));
+        hidden.order({ids.container}, on);
+        hidden.step(reverse);
+        const auto search = order(hidden, ids.container);
+        expect(search.kind == OrderKind::attack_move && search.target == invalid_entity_id
+            && hidden.session.combat_state(ids.a).value().attack_target == invalid_entity_id,
+            "LC-90: no visible target permits exploration without a combat lock");
+        hidden.order({ids.container}, off);
+        hidden.step(serial, 32);
+        expect(!active(hidden, ids.a) && order(hidden, ids.container).kind == OrderKind::stop,
+            "WAB-05: explicit switch-off stops exploration across the next service turn");
+        return search.destination;
+    };
+    expect(hidden_point(520) == hidden_point(780), "a hidden enemy's position cannot steer the patrol");
+    {
+        Driver moving(scene(false, true));
+        must(moving.session.submit({{0, 1, moving.sequence++}, {ids.container}, MovePayload{{whole(210), whole(150), {}}}}));
+        moving.step(serial);
+        moving.order({ids.container}, on);
+        moving.step(serial);
+        expect(order(moving, ids.container).kind == OrderKind::move, "Hunt waits for the current route to finish");
+        moving.step(reverse, 120);
+        const auto next = order(moving, ids.container);
+        expect(next.kind == OrderKind::attack_move && next.issued_tick > 1 && (next.issued_tick - 1) % 30 == 0,
+            "FC-49: the next idle Hunt turn uses the phase of a nonzero activation tick");
+    }
+    Driver ordinary(scene(true, false));
+    ordinary.order({ids.container}, on);
+    ordinary.step(serial);
+    const auto point = order(ordinary, ids.container).destination;
+    expect(point.x > destination.x && point.y > destination.y && point.z == start.z,
+        "LR11-05: a non-sensitive holder offsets both axes and keeps its height");
+}
+
+// #10864: A has a rocket-only mount plus a normal body. B has only a mount, with an earlier nonweapon slot.
+void mounted_weapon_fire(const std::shared_ptr<const LandTerrain>& terrain) {
+    auto scene = make_weapon_scene(terrain);
+    for (auto& gun : scene.content.combat.profiles) {
+        if (gun.type_id != member_a && gun.type_id != member_b) continue;
+        auto mount = gun.weapons.front();
+        mount.hardpoint = gun.type_id == member_a ? 0U : 1U;
+        mount.fire_in_normal_mode = gun.type_id == member_b;
+        mount.fire_in_rocket_mode = true;
+        mount.cone_width = whole(360);
+        mount.cone_height = whole(180);
+        if (gun.type_id == member_b) {
+            gun.weapons.clear();
+            mount.manual_turret_required = true;
+            mount.cone_width = whole(20);
+            auto& turret = mount.manual_turret.emplace();
+            const sim::math::Vec3 x{whole(1), {}, {}}, y{{}, whole(1), {}}, z{{}, {}, whole(1)};
+            turret.axes = {sim::math::Vec3{{}, whole(-1), {}}, x, z};
+            turret.coordinate_axes = {x, y, z};
+            turret.speed = whole(10);
+            turret.yaw_extent = whole(180);
+            turret.pitch_extent = whole(90);
+        }
+        gun.weapons.insert(gun.weapons.begin(), mount);
+    }
+    Driver driver(std::move(scene));
+    const sim::InlineExecutor serial;
+    driver.step(serial, 2);
+    const auto ids = find_ids(driver.session);
+    const auto turret_view = [&](const TacticalSession& session) -> std::optional<ManualWeaponView> {
+        for (const auto& unit : session.snapshot()->instances()) {
+            if (unit.entity_id != ids.b) continue;
+            if (unit.durability && unit.durability->hardpoints.empty() && unit.manual_weapons.empty()
+                && unit.hardpoint_turrets.size() == 1) return unit.hardpoint_turrets.front();
+        }
+        return std::nullopt;
+    };
+    const auto initial = turret_view(driver.session);
+    expect(initial && initial->hardpoint == 1 && initial->available && initial->admission_profile
+        && initial->admission_profile->hardpoint == 1 && initial->admission_profile->manual_turret_required
+        && initial->admission_profile->manual_turret && !initial->admission_profile->requires_manual_target,
+        "#10864: a hull without parts publishes its automatic turret and the matching mount profile");
+    expect(!take(manual_special_fire_admission(*driver.session.snapshot(), ids.b, 2, false)),
+        "#10864: an automatic land turret cannot accept a manual target");
+    must(driver.session.submit({{driver.session.completed_tick(), 1, driver.sequence++}, {ids.container}, AttackPayload{2}}));
+    const auto firing = [&](bool rocket) {
+        bool switched = false, mounted = false;
+        for (int tick = 0; tick < 90; ++tick) {
+            const auto output = take(driver.session.step(serial));
+            bool a = false, b = false;
+            for (const auto& event : output.snapshot->combat_events()) {
+                if (event.kind != CombatEventKind::weapon_fired) continue;
+                if (event.shooter == ids.a) {
+                    expect(!a && event.weapon == (rocket ? 0U : object_weapon),
+                        "#10864: body and rocket mount never double fire or fire in each other's mode");
+                    a = true;
+                }
+                if (event.shooter == ids.b) {
+                    expect(!b && event.weapon == 1, "#10864: mounted-only shooter fires once from its authored slot");
+                    b = true;
+                }
+            }
+            switched = switched || a;
+            mounted = mounted || b;
+        }
+        expect(switched && mounted, "#10864: both the mode-switching unit and mounted-only unit fire");
+    };
+    firing(false);
+    driver.order({ids.container}, AbilityPayload{AbilityKind::rocket_attack, AbilityAction::activate});
+    driver.step(serial);
+    firing(true);
+    const auto saved = checkpoint_bytes(driver.session);
+    auto resumed = take(checkpoint::load_tactical_checkpoint(saved,
+        checkpoint::tactical_identities(driver.scene.setup.content_identity), factory(driver.scene.content), serial));
+    expect(resumed.work.resimulated_ticks == 0 && checkpoint_bytes(resumed.session) == saved,
+        "#10864: mounted fire and active Rocket mode restore directly");
+    const auto fired = turret_view(driver.session);
+    expect(fired && fired->available && fired->target != invalid_entity_id && turret_view(resumed.session) == fired,
+        "#10864: direct restore republishes the fired turret's pose, target, availability and profile");
+    driver.order({ids.container}, AbilityPayload{AbilityKind::rocket_attack, AbilityAction::deactivate});
+    driver.step(serial);
+    firing(false);
+}
+
 void contracts() {
     vocabulary_and_flags();
     timers();
@@ -2083,12 +3417,17 @@ void contracts() {
     range();
     auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
     session_contracts(field.terrain);
+    paid_recharge(field.terrain);
     movement_abilities(field.terrain);
     jump_and_deploy(field.terrain);
+    builder_transitions(field.terrain);
+    deployment_fire(field.terrain);
     jump_capability(field.terrain);
     jump_flight(field.terrain);
     jump_during_boarding(field.terrain);
     weapon_modes_and_swaps(field.terrain);
+    hunt_orders(field.terrain);
+    mounted_weapon_fire(field.terrain);
     force_disabling(field.terrain);
     force_disabling_in_flight(field.terrain);
     determinism(field.terrain);

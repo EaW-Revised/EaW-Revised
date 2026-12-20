@@ -73,6 +73,8 @@ constexpr std::string_view async_lane_component = "galactic-async";
 using foc::LaneRole;
 // Async step 4: where the lane thread's own worker pool comes from (the platform registers it; the campaign layer has no pool of its own).
 GalacticAiLaneExecutorFactory& lane_executor_factory() { static GalacticAiLaneExecutorFactory factory; return factory; }
+// Preparations may run beside one another (one ahead of Start): registration and reads of the factory are serialized.
+std::mutex& lane_executor_factory_mutex() { static std::mutex mutex; return mutex; }
 std::function<bool()>& lane_start_test_hook() { static std::function<bool()> hook; return hook; }
 // EAWR_GCAI_LANE=off (or 0) keeps the window bodies on the main thread (same schedule, same results); anything else leaves the lane thread on.
 bool lane_thread_requested() {
@@ -1495,7 +1497,11 @@ public:
                 // use the shared engine's separate first_plan_instance domain.
                 bool syntax_error = false;
                 if (auto created = active_scripts.get()->create_instance(player, "Data/Scripts/FreeStore/" + std::string(module) + ".lua", &syntax_error); !created) {
-                    if (!syntax_error) return created;
+                    // Owner rule 12-08 (never stricter than retail; audit S1): a freestore script that cannot load for any cause of its
+                    // own content (syntax, bytecode, a failing root chunk, a module outside the manifest, a missing file, a spent
+                    // budget) leaves that player without a freestore and the game goes on, exactly as for a syntax error. Only the
+                    // host's own refusals (session_abort, invalid_request, ...) still end the session.
+                    if (!syntax_error && !auth::codes::is_script_content_fault(created.error().code)) return created;
                     note_diagnostic("galactic freestore disabled for player " + std::to_string(player) + ": " + created.error().message);
                 } else if (auto attached = ga::attach_freestore(*active_scripts.get(), {player, player}, true); !attached) return attached;
                 else if (!retyped) lifecycle->open_startup_window(player); // WGA-496: the starting units arrive before the AI is initialized
@@ -2572,8 +2578,14 @@ private:
 };
 } // namespace
 
-void set_galactic_ai_lane_executor_factory(GalacticAiLaneExecutorFactory factory) { lane_executor_factory() = std::move(factory); }
-GalacticAiLaneExecutorFactory galactic_ai_lane_executor_factory() { return lane_executor_factory(); }
+void set_galactic_ai_lane_executor_factory(GalacticAiLaneExecutorFactory factory) {
+    const std::lock_guard lock(lane_executor_factory_mutex());
+    lane_executor_factory() = std::move(factory);
+}
+GalacticAiLaneExecutorFactory galactic_ai_lane_executor_factory() {
+    const std::lock_guard lock(lane_executor_factory_mutex());
+    return lane_executor_factory();
+}
 void set_galactic_ai_lane_start_test_hook(std::function<bool()> hook) { lane_start_test_hook() = std::move(hook); }
 
 core::Result<ga::ExecutionRouteInput> copy_stock_execution_input(const GalacticAiRuntimeSetup& setup,
@@ -3182,8 +3194,8 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
     try {
         auto runtime = std::make_shared<Runtime>(); runtime->setup = std::move(setup); runtime->providers = std::move(providers);
         // Async step 4: the late schedule's window body goes to its own thread when the platform registered a pool for it.
-        if (!runtime->setup->story_only && runtime->setup->lifecycle.schedule.late_inline && lane_thread_requested() && lane_executor_factory() && !runtime->providers.observe) {
-            auto pool = lane_executor_factory()();
+        if (!runtime->setup->story_only && runtime->setup->lifecycle.schedule.late_inline && lane_thread_requested() && galactic_ai_lane_executor_factory() && !runtime->providers.observe) {
+            auto pool = galactic_ai_lane_executor_factory()();
             // EAWR_GCAI_LANE=inline (diagnostic): the lane thread on, but its partitions run on the lane thread itself (no worker pool).
             if (foc::galactic_ai_lane_setting() == "inline") pool = std::make_shared<sim::InlineExecutor>();
             if (pool) runtime->lane_executor = std::make_shared<LaneExecutor>(std::move(pool));

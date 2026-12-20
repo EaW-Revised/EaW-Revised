@@ -19,7 +19,7 @@
 namespace eawr::assets {
 
 // The part of a decoded model the unit-table loader reads: all bones (name, parent, visibility, transform), collidable
-// mesh geometry, and named COLLISIONBOX bounds/placement even when noncollidable.
+// mesh geometry, and the bounds/placement of every other mesh (the named COLLISIONBOX, an attached model's box).
 [[nodiscard]] Model simulation_projection(const Model& full);
 
 // Record body. The facts of `model` (a full decode or a projection): bones, then collision meshes/box metadata. Nothing when a count
@@ -47,6 +47,7 @@ inline constexpr std::size_t file_hash_record_bytes = file_hash_body_bytes + fil
 // The store-wide facts format (the segment header carries it): bump it when a record layout changes, or when its meaning
 // changes outside the directories hashed by cmake/EawrFactsCodeId.cmake. Older formats are refused rather than decoded.
 // 3: adds the file hash record (kind 3).
-inline constexpr std::uint32_t model_facts_format = 3;
+// 4: every mesh is recorded, a noncollidable one with its bounds and bone only: an attached model's box takes all its meshes in (DG-41).
+inline constexpr std::uint32_t model_facts_format = 4;
 
 } // namespace eawr::assets

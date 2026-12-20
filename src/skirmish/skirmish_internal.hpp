@@ -3,8 +3,10 @@
 #include "eawr/skirmish/start.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -33,6 +35,13 @@ namespace eawr::skirmish::detail {
 // A positive binary32 bit pattern as Q24 raw, exactly (bits below 2^-24 are dropped); nullopt for
 // zero, a negative, a subnormal, an infinity, a NaN or a value past the Q24 range.
 [[nodiscard]] std::optional<std::int64_t> q24_from_binary32_bits(std::uint32_t bits) noexcept;
+
+// One mini of a chunk payload: its id byte, its size byte, then that many bytes. The first of an id
+// wins (the same as the other chunk readers).
+[[nodiscard]] std::optional<std::span<const std::byte>> mini_of(const std::vector<std::byte>& payload, std::uint8_t id);
+// The binary32 bit pattern of the index-th value of a mini, little-endian; nullopt for a short
+// mini, an infinity or a NaN.
+[[nodiscard]] std::optional<std::uint32_t> binary32_bits(std::span<const std::byte> bytes, std::size_t index = 0);
 
 // SK-20b: a team structure marker other than the team's Space_Station one: a placement whose object class is
 // MultiplayerStructureMarker, named with the team prefix ("Team_NN_", any case) and carrying a

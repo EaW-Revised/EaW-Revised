@@ -39,6 +39,7 @@ class OwnerCensusContracts(unittest.TestCase):
 #include <iostream>
 #include <new>
 #include <sstream>
+#include <memory>
 #include <unordered_map>
 #include <atomic>
 #include <mutex>
@@ -89,7 +90,9 @@ public:
         Mutex mutex;
         VfsAssetCache* census_wrappers{};
     };
+    using StoreHandle = std::shared_ptr<ModelStore>;
     explicit VfsAssetCache(const vfs::Vfs&);
+    VfsAssetCache(const vfs::Vfs&, StoreHandle);
     ~VfsAssetCache();
     const vfs::Vfs* filesystem_;
     std::shared_ptr<ModelStore> models_;
@@ -181,8 +184,8 @@ int main() {
     resolved.values[0].value = definition.root;
     resolved.values[0].displaced_value = definition.root;
     resolved.values[0].inherited_real.emplace().value = definition.root;
-    std::unordered_map<std::string, eawr::data::EffectiveObject> cache;
-    cache.emplace("object", std::move(resolved));
+    std::unordered_map<std::string, std::shared_ptr<const eawr::data::EffectiveObject>> cache;
+    cache.emplace("object", std::make_shared<const eawr::data::EffectiveObject>(std::move(resolved)));
     Census xml(4096, 8);
     const auto xml_before = allocations;
     eawr::data::census_definition(xml, definition);

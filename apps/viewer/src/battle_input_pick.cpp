@@ -1,4 +1,5 @@
 #include "battle_input.hpp"
+#include "land_hardpoint_ui.hpp"
 
 #include "eawr/presentation/ui/command_sink.hpp"
 #include "eawr/presentation/ui/minimap.hpp"
@@ -147,7 +148,7 @@ void BattleInput::update_hover() {
     // WU-41: a reticle under the pointer keeps its unit hovered, ahead of an icon and the pick.
     if (const auto reticle = world_ui_->reticle_at(*pointer_)) {
         const auto unit = std::find_if(units_.begin(), units_.end(), [&](const ui::BattleUnit& candidate) {
-            return candidate.entity == reticle->entity && candidate.part == sim::invalid_entity_id;
+            return matches_reticle(candidate, reticle->selection, reticle->entity);
         });
         if (unit != units_.end()) {
             hovered_ = static_cast<std::size_t>(unit - units_.begin());

@@ -251,6 +251,28 @@ struct WeakenProfile {
     std::string status_effect{};
     friend bool operator==(const WeakenProfile&, const WeakenProfile&) = default;
 };
+// #10843, LR11-12: Projectile_Cause_Invulnerability_*. The original target is handled first without the radius and mask;
+// further allies (and the owner) need capacity left, a positive radius and the mask. Duration is in logical frames.
+struct InvulnerabilityProfile {
+    bool on_detonation{};
+    math::Fixed radius{};
+    std::uint32_t duration_frames{}, max_targets{};
+    std::uint64_t categories{};
+    std::string status_effect{};
+    TypeId status_type{}; // the Spawn_Effect object each recipient gets, and its Particle_Lifetime_Frames
+    std::uint32_t status_frames{};
+    friend bool operator==(const InvulnerabilityProfile&, const InvulnerabilityProfile&) = default;
+};
+// #10843, LR11-13: Projectile_Instant_Heal_*. An instant hull-health write, no duration.
+struct InstantHealProfile {
+    bool on_detonation{};
+    math::Fixed radius{}, health_increase{};
+    std::uint64_t categories{};
+    std::string status_effect{};
+    TypeId status_type{};
+    std::uint32_t status_frames{};
+    friend bool operator==(const InstantHealProfile&, const InstantHealProfile&) = default;
+};
 struct SpawnedAbilityProfile {
     TypeId type{};
     math::Fixed damage{}, reach{}, z_offset{};
@@ -258,6 +280,8 @@ struct SpawnedAbilityProfile {
     bool shield_damage{true}, hitpoint_damage{true};
     BlastProfile blast;
     WeakenProfile weaken;
+    InvulnerabilityProfile invulnerability; // #10843
+    InstantHealProfile heal; // #10843
     // WCB-02 and WFP-01: ordinary projectile flight, and owner-only fog source data.
     math::Fixed speed{}, max_travel{};
     std::optional<math::Fixed> lifetime{};
@@ -271,6 +295,9 @@ struct WeakenRecipient {
     std::uint64_t expires{};
     friend constexpr bool operator==(const WeakenRecipient&, const WeakenRecipient&) = default;
 };
+// #10843: a recipient entry whose expiry carries this bit is the status particle object of an invulnerability or heal
+// delivery (attached to the target until the remaining bits' tick), not a timed effect on it.
+inline constexpr std::uint64_t status_particle_entry = std::uint64_t{1} << 63;
 // WHE-28/29/61: independent spawned object identity and its surviving timed recipients.
 struct AbilitySpawnState {
     std::uint64_t id{};
@@ -402,6 +429,7 @@ struct AbilityProfile {
     // #7940: this row's position in the type's authored unit-ability list (a type authored twice counts at its
     // first position), counting rows the remake does not model; `unlisted_entry` when the profile was not built from a list.
     std::uint32_t list_entry{unlisted_entry};
+    math::Fixed land_recharge_seconds{}; // WAB-11 needs the fractional frame before truncation
     friend bool operator==(const AbilityProfile&, const AbilityProfile&) = default;
 };
 
@@ -478,6 +506,11 @@ struct AbilityTable {
 };
 
 inline constexpr std::uint32_t max_ability_frames = 30U * 3600U;
+// #10843: the two spawned-object kinds a space unit carries beyond the 32 space kinds (the original takes the kind from the
+// type table in both domains). Their command payloads follow the land rule: an object when targeted (AB-09), else none.
+[[nodiscard]] constexpr bool space_spawned_object_kind(const AbilityKind kind) noexcept {
+    return kind == AbilityKind::targeted_invulnerability || kind == AbilityKind::area_effect_heal;
+}
 // WLD-02a: a LASER_DEFENSE run is the one time limit not held to an hour. The original counts it in a signed 32-bit
 // integer, and an authored duration that integer cannot hold leaves the shield up for good.
 inline constexpr std::uint32_t max_defence_frames = std::numeric_limits<std::int32_t>::max();
@@ -598,19 +631,21 @@ void service_charged_blast(std::optional<ChargedBlastState>&, std::uint32_t elig
     return state.stealth_on && frame > state.stealth_detected && frame - state.stealth_detected > hold;
 }
 
-// WST-03: the cloak's own count, trunc(seconds x factor x 30) frames, from the exact product of the
-// fixed-point values (the debug build multiplies floats; the stock values 60/80 s and 1.25/1.5 are
-// exact in both). A factor of 0 or less counts as 1, as in the debug build.
-[[nodiscard]] inline std::uint64_t stealth_frames(const math::Fixed seconds, const math::Fixed factor) noexcept {
-    if (seconds.raw() <= 0) return 0;
+// Exact trunc(seconds x factor x logical FPS) for bounded ability profiles (WST-03, WAB-11).
+[[nodiscard]] inline std::uint64_t scaled_ability_frames(const math::Fixed seconds, const math::Fixed factor) noexcept {
+    if (seconds.raw() <= 0 || factor.raw() <= 0) return 0;
     const auto scaled = static_cast<std::uint64_t>(seconds.raw()) * logical_frames_per_second; // < 2^41 within max_ability_frames
-    const auto multiplier = factor.raw() > 0 ? static_cast<std::uint64_t>(factor.raw())
-                                             : static_cast<std::uint64_t>(math::Fixed::scale);
+    const auto multiplier = static_cast<std::uint64_t>(factor.raw());
     // floor(scaled x multiplier / 2^48) in two steps; each product stays below 2^64 for a factor below 2^14.
     constexpr int split = 16;
     const auto high = scaled * (multiplier >> split);
     const auto low = scaled * (multiplier & ((std::uint64_t{1} << split) - 1U));
     return (high + (low >> split)) >> (2 * math::Fixed::fractional_bits - split);
+}
+
+// WST-03: the cloak treats a nonpositive factor as one.
+[[nodiscard]] inline std::uint64_t stealth_frames(const math::Fixed seconds, const math::Fixed factor) noexcept {
+    return scaled_ability_frames(seconds, factor.raw() > 0 ? factor : math::Fixed::from_raw(math::Fixed::scale));
 }
 
 // WRA-03: first authored active positive range; absent/nonpositive leaves ordinary reach.
@@ -688,7 +723,8 @@ struct AbilitySwitch {
     const AbilityGate& gate, std::uint64_t tick) noexcept;
 // AB-12: switches the ability off at `tick`. A time-limited ability ended early recharges for
 // the share of its duration that ran; one that ran out recharges fully (expire_abilities).
-[[nodiscard]] AbilitySwitch deactivate_ability(const AbilityProfile& profile, AbilitySlot& slot, std::uint64_t tick) noexcept;
+[[nodiscard]] AbilitySwitch deactivate_ability(const AbilityProfile& profile, AbilitySlot& slot, std::uint64_t tick,
+    std::optional<std::uint32_t> recharge_frames = std::nullopt) noexcept;
 // AB-11: ends every ability whose time limit is up at `tick` and starts its full recharge.
 [[nodiscard]] AbilitySwitch expire_abilities(
     const UnitAbilityProfile& profile, AbilityState& state, std::uint64_t tick) noexcept;

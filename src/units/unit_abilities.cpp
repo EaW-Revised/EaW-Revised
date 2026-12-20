@@ -390,6 +390,8 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
             }
             if (kind == tactical::AbilityKind::hunt) profile.hunt_reveal_range = unit.fow_reveal_range.value_or(Fixed{});
             entry.expiration_frames = frames(ability.expiration_seconds);
+            // #10844 (AB-72): the original starts SPREAD_OUT's expiration timer only for a team container, never for a lone unit.
+            if (kind == tactical::AbilityKind::spread_out) entry.expiration_frames = 0;
             // WSD-01 (#5702): retain positive sub-frame SELF_DESTRUCT expirations as one frame so the type loads.
             // BARRAGE loads like SELF_DESTRUCT; barrage-specific expiry timing is not verified against retail.
             if (entry.expiration_frames == 0 && ability.expiration_seconds && ability.expiration_seconds->raw() > 0
@@ -476,7 +478,7 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
                 }
             } else if (kind == tactical::AbilityKind::harmonic_bomb || kind == tactical::AbilityKind::weaken_enemy
                 || kind == tactical::AbilityKind::self_destruct || kind == tactical::AbilityKind::cluster_bomb
-                || kind == tactical::AbilityKind::fow_reveal_ping) {
+                || kind == tactical::AbilityKind::fow_reveal_ping || tactical::space_spawned_object_kind(kind)) {
                 auto projectile_index = ability.spawned_projectile_index;
                 if (kind == tactical::AbilityKind::cluster_bomb) {
                     if (!unit.cluster_bomb || unit.cluster_bomb->name != ability.gui_activated_ability_name
@@ -513,6 +515,12 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
                     spawned.damage_type = damage_types.damage(projectile.damage_type);
                     spawned.blast = projectile.blast;
                     spawned.weaken = projectile.weaken;
+                    spawned.invulnerability = projectile.invulnerability; // #10843
+                    spawned.heal = projectile.heal;
+                    if (!spawned.invulnerability.status_effect.empty())
+                        spawned.invulnerability.status_type = assets::object_type_crc(spawned.invulnerability.status_effect);
+                    if (!spawned.heal.status_effect.empty())
+                        spawned.heal.status_type = assets::object_type_crc(spawned.heal.status_effect);
                     spawned.shield_damage = projectile.does_shield_damage;
                     spawned.hitpoint_damage = projectile.does_hitpoint_damage;
                     spawned.countdown_frames = frames(ability.bomb_countdown_seconds);
@@ -763,6 +771,8 @@ core::Result<tactical::AbilityTable> land_ability_table(const UnitTables& tables
         const auto listed = list_entries(rows);
         for (std::size_t row = 0; row < rows.size(); ++row) {
             const auto& ability = rows[row];
+            // WLAB-20: the land body already reported a missing Hunt behaviour.
+            if (ability.type.empty() && core::iequals(ability.authored_type, "HUNT")) continue;
             const auto kind = tactical::land_ability_kind(ability.type);
             if (kind == tactical::AbilityKind::none) {
                 note("unit '" + owner + "' authors Unit_Ability '" + ability.authored_type
@@ -794,6 +804,9 @@ core::Result<tactical::AbilityTable> land_ability_table(const UnitTables& tables
                 entry.recharge_frames = frames(ability.recharge_seconds);
                 break;
             }
+            if (entry.recharge_frames && ability.recharge_seconds
+                && ability.recharge_seconds->raw() <= Fixed::scale * tactical::max_ability_frames / tactical::logical_frames_per_second)
+                entry.land_recharge_seconds = *ability.recharge_seconds;
             // WSD-01 (#5702): a positive sub-frame SELF_DESTRUCT expiration keeps one frame, as the space loader does.
             if (kind == tactical::AbilityKind::self_destruct && entry.expiration_frames == 0
                 && ability.expiration_seconds && ability.expiration_seconds->raw() > 0) entry.expiration_frames = 1;
@@ -813,8 +826,26 @@ core::Result<tactical::AbilityTable> land_ability_table(const UnitTables& tables
         return profile;
     };
     for (const auto& unit : tables.units) {
-        if (unit.abilities.empty()) continue;
-        if (auto profile = build(unit.id, unit.abilities)) table.profiles.push_back(std::move(*profile));
+        if (unit.abilities.empty() && unit.special_abilities.empty() && !unit.force_sensitive) continue;
+        auto profile = build(unit.id, unit.abilities);
+        // WRB-02/05: a passive handler needs no command slot. Keep every other
+        // nested ability (including logical upgrade effects) out of land play.
+        if (!tables.campaign_scene && core::iequals(unit.xml_type, "GroundVehicle"))
+            for (const auto& handler : unit.special_abilities) {
+                if (handler.kind != tactical::SpecialAbilityKind::redirect_blaster || handler.initially_enabled != false) continue;
+                if (profile && std::any_of(profile->abilities.begin(), profile->abilities.end(), [&](const auto& ability) {
+                        return core::iequals(ability.gui_activated_ability_name, handler.name);
+                    })) continue; // never satisfy WLAB-11 with an impact handler
+                if (!profile) profile.emplace().type_id = assets::object_type_crc(unit.id);
+                profile->special.push_back(handler);
+            }
+        // LR11-04: even a candidate without abilities may be Force sensitive.
+        if (!profile && !unit.force_sensitive) continue;
+        if (!profile) profile.emplace().type_id = assets::object_type_crc(unit.id);
+        profile->force_sensitive = unit.force_sensitive;
+        if (tactical::ability_slot(*profile, tactical::AbilityKind::hunt))
+            profile->hunt_reveal_range = unit.fow_reveal_range.value_or(Fixed{});
+        table.profiles.push_back(std::move(*profile));
     }
     for (const auto& company : tables.land_companies) {
         std::vector<Ability> rows = company.abilities;

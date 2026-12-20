@@ -203,6 +203,7 @@ void ViewerHost::fail_skirmish_start() {
 }
 
 std::string ViewerHost::queue_saved_battle(const presentation::ui::SavedGameRequest& request) {
+    cancel_solo_preparation();
     // A save load is a battle load: its phases are reported like a Start press (origin start_pressed), from the
     // activation of the save to the first drawn frame after the first battle step.
     const bool measured = !startup_trace.pending() && (!options_->report_path.empty() || options_->startup_metrics);
@@ -675,6 +676,7 @@ void ViewerHost::process_battle_setup_frame() {
     }
     if (auto lan = skirmish_setup_->lan_match()) {
         if (auto launch = lan->take_galactic_launch()) {
+            cancel_solo_preparation();
             GalacticMode::Options campaign_options;
             viewer::galactic::apply_lobby_launch(campaign_options, std::move(launch));
             campaign_options.game_root = options_->game_root;

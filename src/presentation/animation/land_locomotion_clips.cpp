@@ -3,8 +3,27 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numbers>
 
 namespace eawr::presentation::animation {
+std::optional<float> land_aim_yaw(const std::optional<float> previous, const float movement_yaw,
+    const float degrees_per_tick, const bool moving, const LandAimDirection bearing, const LandAimDirection muzzle) noexcept {
+    const bool tracking = bearing.x != 0.0 || bearing.y != 0.0;
+    if (!tracking && (!moving || !previous)) return previous;
+    if (!(degrees_per_tick > 0.0F)) return moving ? std::nullopt : previous;
+    float desired = movement_yaw;
+    if (tracking) {
+        // Placement maps model -Y to facing. A sideways or rear-facing marker
+        // cannot define a forward rifle pose. In that case aim the body alone.
+        const double offset = muzzle.y < 0.0 ? std::atan2(muzzle.x, -muzzle.y) : 0.0;
+        desired = static_cast<float>((std::atan2(bearing.y, bearing.x) - offset) * 180.0 / std::numbers::pi);
+    }
+    const float yaw = previous.value_or(movement_yaw);
+    const float error = std::remainder(desired - yaw, 360.0F);
+    if (!tracking && std::abs(error) <= degrees_per_tick) return std::nullopt;
+    return std::remainder(yaw + std::clamp(error, -degrees_per_tick, degrees_per_tick), 360.0F);
+}
+
 double land_clip_fraction(const double presented_tick, const std::uint64_t tick, const std::uint64_t shot_step) noexcept {
     // Combat events carry the step's starting tick. The snapshot counts completed steps.
     if (tick && shot_step == tick - 1) return 0.0;
@@ -49,7 +68,7 @@ void LandClipInputs::set_linear_speeds(const float world_speed, const float worl
     maximum_speed = world_maximum / world_units_per_authored_speed;
 }
 
-LandClipChoice select_land_clip(const LandClipInputs& i) noexcept {
+LandClipChoice select_land_clip(const LandClipInputs& i, const std::optional<bool> tracking) noexcept {
     LandClipChoice result;
     if (i.bike) {
         result.blend_seconds = 0.5F;
@@ -99,17 +118,21 @@ LandClipChoice select_land_clip(const LandClipInputs& i) noexcept {
         && i.speed <= 0.0F && i.turn_fraction <= 0.0F);
     // UA-04: a member standing still that fired lately plays ATTACK once per shot (0.1 s blend from an attack clip) and
     // otherwise holds ATTACKIDLE (looped); a model without ATTACKIDLE returns to idle when ATTACK has ended.
-    if (standing && i.ticks_since_shot <= land_attack_hold_ticks) {
+    if (standing && (tracking.has_value() || i.ticks_since_shot <= land_attack_hold_ticks)) {
         const bool in_attack = i.active == LandClip::attack, in_stance = i.active == LandClip::attack_idle;
         if (i.has_attack && (i.ticks_since_shot == 0 || (in_attack && !i.attack_finished)))
             return {LandClip::attack, 1, in_attack || in_stance ? 0.1F : i.attack_blend, LandStartFrame::zero, false};
-        if (i.has_attack_idle)
+        if (i.has_attack_idle && tracking.value_or(true))
             return {LandClip::attack_idle, 1, in_attack ? 0.1F : i.attack_idle_blend, LandStartFrame::random, true};
     }
     if (standing && (i.active == LandClip::attack || i.active == LandClip::attack_idle))
         result.blend_seconds = i.attack_idle_blend; // the stance ends: back to idle over the stance blend
-    if (standing || (i.motion != LandMotion::moving && i.motion != LandMotion::stopping)) return result;
-    if (!i.walk_transition && i.speed <= 0 && i.turn_fraction <= 0) return result;
+    if (standing || (i.motion != LandMotion::moving && i.motion != LandMotion::stopping)
+        || (!i.walk_transition && i.speed <= 0 && i.turn_fraction <= 0)) {
+        // LR13-07: Spread Out changes base idle independently of the moving crouch clip.
+        if (i.spread_out && i.has_crouch_idle) result.kind = LandClip::crouch_idle;
+        return result;
+    }
     result.kind = !i.walk_transition && i.spread_out && i.has_crouch ? LandClip::crouch :
         (!i.walk_transition && i.has_walk && i.speed < i.maximum_speed * i.cutoff ? LandClip::walk : LandClip::move);
     if (!i.walk_transition && i.blending &&
@@ -121,7 +144,7 @@ LandClipChoice select_land_clip(const LandClipInputs& i) noexcept {
     result.start_frame = i.walk_transition ? LandStartFrame::carried :
         (i.active == LandClip::move || i.active == LandClip::walk || i.active == LandClip::crouch ?
             LandStartFrame::normalized : LandStartFrame::random);
-    if (!i.walk_transition && i.active == LandClip::idle)
+    if (!i.walk_transition && (i.active == LandClip::idle || i.active == LandClip::crouch_idle))
         result.blend_seconds = result.kind == LandClip::crouch ? i.crouch_idle_walk_blend : i.idle_walk_blend;
     return result;
 }

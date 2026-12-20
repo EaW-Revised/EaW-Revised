@@ -14,6 +14,9 @@ inline constexpr bool land_share_leader_target = true;
 inline constexpr bool land_attack_chases = false; // Q3: no auto-move until the attack move branch is sourced
 inline constexpr bool land_free_occupancy_at_death = true; // Q4: corpse persistence is presentation only
 
+// LC-31: preview the deployed gun against the same physical target and published fog as combat.
+[[nodiscard]] bool land_deploy_attack(const detail::CombatWorld& world, EntityId member, EntityId target);
+
 // LR2-02/12: object wins an exact tie; a ground terminal uses the shared expiry/blast path once.
 [[nodiscard]] core::Result<detail::ProjectileStep> land_projectile_contact(
     const LandTerrain& terrain, detail::ProjectileStep flight, std::vector<math::Fixed>* crossings = nullptr);

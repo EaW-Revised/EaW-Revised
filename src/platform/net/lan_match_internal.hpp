@@ -28,6 +28,7 @@
 #include <thread>
 #include <set>
 #include <utility>
+#include "eawr/core/stop_thread.hpp"
 
 namespace eawr::presentation::godot_backend::lan_detail {
 
@@ -200,7 +201,7 @@ class LoadTransportPump final {
 public:
     explicit LoadTransportPump(BufferedTransport& transport) : transport_(transport) {
         if (transport_.tcp) transport_.tcp->stop_checkpoint();
-        worker_ = std::jthread([this](std::stop_token stop) {
+        worker_ = core::jthread([this](core::stop_token stop) {
         // A steady mesh peer sends one 63-byte report per second to the host.
         // Eight peers over 30 minutes use 907,200 payload bytes; allow 64 MiB
         // for incident bursts, queued setup and per-frame allocation overhead.
@@ -233,7 +234,7 @@ public:
 private:
     BufferedTransport& transport_;
     std::optional<core::Diagnostic> failure_;
-    std::jthread worker_;
+    core::jthread worker_;
 };
 // Runs one blocking local derivation (a campaign session build) with the stream serviced, so the peers' keepalives
 // and acks keep flowing for as long as the build takes. The caller's thread must not touch the transport meanwhile;
@@ -294,7 +295,7 @@ public:
         // before extension unload, while this caller returns without router waits.
         std::erase_if(workers_, [](const Worker& worker) { return worker.finished->load(); });
         auto finished = std::make_shared<std::atomic_bool>(false);
-        workers_.push_back({finished, std::jthread([mapping = std::move(mapping), finished]() mutable {
+        workers_.push_back({finished, core::jthread([mapping = std::move(mapping), finished]() mutable {
             // Mapping destruction requests stop and waits for bounded router cleanup.
             // Keep that wait off the UI thread, just like the terminal stream drain.
             mapping.reset();
@@ -305,7 +306,7 @@ public:
         const std::lock_guard lock(mutex_);
         std::erase_if(workers_, [](const Worker& worker) { return worker.finished->load(); });
         auto finished = std::make_shared<std::atomic_bool>(false);
-        workers_.push_back({finished, std::jthread([work = std::move(work), finished] { work(); finished->store(true); })});
+        workers_.push_back({finished, core::jthread([work = std::move(work), finished] { work(); finished->store(true); })});
     }
     void start(std::unique_ptr<TerminalIo> io) {
         const std::lock_guard lock(mutex_);
@@ -314,7 +315,7 @@ public:
         // has finished; the join synchronizes the worker's final return.
         std::erase_if(workers_, [](const Worker& worker) { return worker.finished->load(); });
         auto finished = std::make_shared<std::atomic_bool>(false);
-        workers_.push_back({finished, std::jthread([io = std::move(io), finished] {
+        workers_.push_back({finished, core::jthread([io = std::move(io), finished] {
             while (io->transport.tcp) {
                 if (!io->pump()) break;
                 if (io->transport.tcp) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -335,7 +336,7 @@ public:
 private:
     struct Worker {
         std::shared_ptr<std::atomic_bool> finished;
-        std::jthread thread;
+        core::jthread thread;
     };
     std::mutex mutex_;
     bool shutting_down_{};
@@ -692,6 +693,7 @@ public:
     explicit TcpLanMatch(std::filesystem::path root, std::uint64_t delay, bool smoke_progress, std::filesystem::path trace);
     bool lobby_enabled() const override;
     void configure_lobby(std::string name, std::uint32_t colour, std::vector<skirmish::SetupMap> maps, LanLobbyBuilder builder) override;
+    void configure_map_resolver(std::shared_ptr<skirmish::SetupMapResolver> resolver) override { map_resolver_ = std::move(resolver); }
     void configure_skirmish_content(std::function<core::Result<core::PreparedContentIdentity>()>) override;
     bool lobby_select(net::LobbySelection selection) override;
     bool lobby_assign(net::PeerIndex peer, net::LobbySelection selection) override;
@@ -734,7 +736,17 @@ private:
     std::string lobby_name_;
     std::uint32_t lobby_colour_{};
     net::PeerIndex lobby_self_{};
-    std::vector<skirmish::SetupMap> lobby_maps_;
+    mutable std::vector<skirmish::SetupMap> lobby_maps_; // pending entries are decoded on first use (lobby_map)
+    std::shared_ptr<skirmish::SetupMapResolver> map_resolver_;
+    // The configured map at `path`, decoded if it was pending; null when the list has none.
+    [[nodiscard]] const skirmish::SetupMap* lobby_map(const std::string& path) const {
+        for (auto& map : lobby_maps_) {
+            if (map.path != path) continue;
+            if (map_resolver_) map_resolver_->resolve(map);
+            return &map;
+        }
+        return nullptr;
+    }
     LanLobbyBuilder lobby_builder_;
     std::future<core::Result<core::PreparedContentIdentity>> admission_content_job_;
     std::optional<core::PreparedContentIdentity> admission_content_;

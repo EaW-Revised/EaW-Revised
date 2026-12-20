@@ -7,6 +7,7 @@
 #include <thread>
 #include <system_error>
 #include <utility>
+#include "eawr/core/stop_thread.hpp"
 
 namespace eawr::net {
 std::recursive_mutex& checkpoint_io_mutex() { static std::recursive_mutex mutex; return mutex; }
@@ -44,7 +45,7 @@ private:
 class GalacticCheckpointWorker::Impl {
 public:
     GalacticCheckpointTransfer protocol;
-    std::jthread thread;
+    core::jthread thread;
     std::atomic<bool> attached{};
     mutable std::mutex mutex;
     enum class Kind { select, cancel, reset, new_room, receive, host_restored };
@@ -154,7 +155,7 @@ public:
             apply(transport, std::move(command), callback, now);
         }
     }
-    void run(MessageTransport& native, std::stop_token stop) {
+    void run(MessageTransport& native, core::stop_token stop) {
         NativeAccess transport(native);
         const auto restore_callback = [this](const auto& manifest, auto bytes) {
             return request_restore(manifest, std::move(bytes));
@@ -207,7 +208,7 @@ void GalacticCheckpointWorker::start(MessageTransport& native) {
     { const std::lock_guard lock(impl_->mutex); impl_->error.reset(); }
     impl_->publish();
     impl_->attached.store(true, std::memory_order_release);
-    try { impl_->thread = std::jthread([this, &native](std::stop_token stop) { impl_->run(native, stop); }); }
+    try { impl_->thread = core::jthread([this, &native](core::stop_token stop) { impl_->run(native, stop); }); }
     catch (const std::system_error&) {
         impl_->attached.store(false, std::memory_order_release);
         const std::lock_guard lock(impl_->mutex); impl_->error = worker_error("Could not start checkpoint worker.");

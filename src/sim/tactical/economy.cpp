@@ -204,6 +204,39 @@ const UpgradeProfile* EconomyRules::upgrade(const TypeId type) const noexcept {
     return found != upgrades.end() && found->type == type ? &*found : nullptr;
 }
 
+// A held effect has no live-body registrations. Never pay for a subset of a
+// mixed card, even when a caller supplies already assembled economy rules.
+namespace {
+const CommandBonusProfile* held_profile(const EconomyRules& rules, const TypeId type) noexcept {
+    const auto& rows = rules.command_bonuses;
+    const auto found = std::lower_bound(rows.begin(), rows.end(), type,
+        [](const CommandBonusProfile& row, TypeId id) { return row.type < id; });
+    if (found == rows.end() || found->type != type || !found->battlefield
+        || !found->enabled_players.empty() || (found + 1 != rows.end() && (found + 1)->type == type)
+        || found->specific_faction || found->apply_to_self || found->retreat_prevention || found->special_weapons
+        || found->reveal_delta.raw() || found->stealth_delta.raw() || found->bonus.ability_recharge.raw()
+        || !found->bonus.applicable.empty() || found->bonus.percentages != CombatBonuses{}) return nullptr;
+    const auto* card = rules.upgrade(type);
+    return card && !card->level_up && !card->increments_tech && !card->removes_previous && card->bonuses.empty()
+        && card->income_modifiers.empty() && card->stealth_duration.empty() && card->ability_enables.empty()
+        && card->special_unlocks.empty() && !card->consume_after_special_fire && card->bounties.empty()
+        && !rules.earner_stream(type) ? &*found : nullptr;
+}
+[[nodiscard]] bool shortening(const math::Fixed delta) noexcept {
+    return delta.raw() < 0 && delta.raw() > -math::Fixed::scale;
+}
+} // namespace
+
+const CommandBonusProfile* EconomyRules::capture_upgrade(const TypeId type) const noexcept {
+    const auto* found = held_profile(*this, type);
+    return found && shortening(found->capture_delta) && !found->deploy_delta.raw() ? found : nullptr;
+}
+
+const CommandBonusProfile* EconomyRules::deploy_upgrade(const TypeId type) const noexcept {
+    const auto* found = held_profile(*this, type);
+    return found && shortening(found->deploy_delta) && !found->capture_delta.raw() ? found : nullptr;
+}
+
 void normalize_economy(EconomyRules& rules, core::LoadNoteBuffer& notes) {
     constexpr auto unit = math::Fixed::scale;
     constexpr auto coordinate = max_motion_coordinate * unit;
@@ -576,11 +609,13 @@ RejectReason queue_build(PlayerEconomy& state, const EconomyPlayer& player, cons
     }
     auto& queue = state.queues[static_cast<std::size_t>(option.queue)];
     if (!player.ai && queue.size() >= rules.max_queue) return RejectReason::queue_full;
-    if (!prepaid) {
+    // PU-15: a human under pay-as-you-go is billed by the queue service instead.
+    const bool billed_later = !player.ai && rules.pay_as_you_go;
+    if (!prepaid && !billed_later) {
         if (state.credits < option.price) return RejectReason::insufficient_credits;
         state.credits = math::Fixed::from_raw(state.credits.raw() - option.price.raw());
     }
-    QueueEntry entry{option.type, station, option.price,
+    QueueEntry entry{option.type, station, billed_later ? math::Fixed{} : option.price,
         player.ai ? scaled_ai_frames(option.ai_build_frames, player.ai_build_time_multiplier) : option.build_frames, 0};
     entry.entry_id = state.next_queue_entry_id++;
     if (queue.empty()) entry.complete_frame = frame + entry.frames;
@@ -622,10 +657,27 @@ core::Result<void> change_credits(PlayerEconomy& state, const EconomyPlayer& pla
     return core::Result<void>::success();
 }
 
+math::Fixed production_share(const math::Fixed price, const std::uint32_t built, const std::uint32_t frames) noexcept {
+    if (frames == 0 || built >= frames) return price;
+    // Quotient and remainder apart: the product of a large price and its frames would not fit.
+    const auto each = price.raw() / std::int64_t{frames};
+    const auto rest = price.raw() % std::int64_t{frames};
+    return math::Fixed::from_raw(each * built + rest * built / std::int64_t{frames});
+}
+
+math::Fixed built_share(const QueueEntry& entry, const std::size_t index, const std::uint64_t frame) noexcept {
+    if (index != 0 || frame == 0) return {};
+    const auto last = frame - 1;
+    const auto left = entry.complete_frame > last ? entry.complete_frame - last : 0U;
+    const auto built = entry.frames - static_cast<std::uint32_t>(std::min<std::uint64_t>(left, entry.frames));
+    return production_share(entry.paid, built, entry.frames);
+}
+
 core::Result<bool> cancel_build(PlayerEconomy& state, const EconomyPlayer& player, const BuildQueue which, const std::uint32_t index, const std::uint64_t frame) {
     auto& queue = state.queues[static_cast<std::size_t>(which)];
     if (index >= queue.size()) return core::Result<bool>::success(false);
-    const auto refunded = change_credits(state, player, queue[index].paid);
+    const auto refunded = change_credits(state, player,
+        player.ai ? built_share(queue[index], index, frame) : queue[index].paid);
     if (!refunded) return core::Result<bool>::failure(refunded.error());
     queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(index));
     if (index == 0 && !queue.empty()) queue.front().complete_frame = frame + queue.front().frames;

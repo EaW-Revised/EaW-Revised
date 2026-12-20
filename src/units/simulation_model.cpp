@@ -39,7 +39,7 @@ std::uint64_t window_bytes() {
 } // namespace
 
 struct SharedModelPreparation::State final {
-    explicit State(const vfs::Vfs& filesystem) : cache(filesystem) {}
+    State(const vfs::Vfs& filesystem, const PrivateModelStore& store) : cache(filesystem, store) {}
     scene::VfsAssetCache cache;
     std::optional<bool> hash_cache_before; // set once the preparation changed the mount's file hash cache setting
     std::unique_ptr<scene::VfsAssetCache::ModelPreparationScope> window;
@@ -59,8 +59,8 @@ struct SharedModelPreparation::State final {
 };
 
 SharedModelPreparation::SharedModelPreparation(const vfs::Vfs& filesystem, const data::Catalog& catalog,
-                                             const std::uint64_t budget_bytes)
-    : state_(std::make_unique<State>(filesystem)) {
+                                             const std::uint64_t budget_bytes, PrivateModelStore store)
+    : state_(std::make_unique<State>(filesystem, store)) {
     // Body, attachment and obstacle geometry lookups use these tags, through detail::model_path. Scan effective values (rather
     // than definition roots) so inherited values and catalog overrides are included, without loading any model bytes.
     const data::tag_trace::Unrecorded quiet; // policy preflight does not consume catalog values
@@ -89,7 +89,7 @@ SharedModelPreparation::SharedModelPreparation(const vfs::Vfs& filesystem, const
         state_->stats.fallback_reason = "an incoming finite model-cache policy requires legacy retention";
     // Only the bounded path owns policy. Legacy loading leaves the store and viewer transitions exactly as on BASE.
     state_->window = std::make_unique<scene::VfsAssetCache::ModelPreparationScope>(filesystem, budget_bytes,
-        state_->stats.fallback_reason.empty());
+        state_->stats.fallback_reason.empty(), std::move(store));
     if (!state_->window->fallback_reason().empty()) state_->stats.fallback_reason = state_->window->fallback_reason();
     state_->stats.bounded = state_->stats.fallback_reason.empty();
     state_->stats.protected_initial_bytes = state_->window->initial_bytes();

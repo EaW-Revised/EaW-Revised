@@ -468,7 +468,7 @@
       "summary": "Shows the whole galaxy on your screen. With no argument it toggles.",
       "example": "reveal on",
       "record": "Draw-only and local to your screen: the game, saves and replays never see it.",
-      "limits": "Refused when more than one human plays."
+      "limits": "In multiplayer it needs the host's Allow cheats and changes only your screen."
     },
     {
       "scope": "battle",
@@ -586,7 +586,7 @@
       "summary": "Reveals the whole map to a faction until `reveal off` puts its own fog back.",
       "example": "reveal p2 off",
       "record": "Journaled as a cheat command (one replay command with a reveal or restore mode); replays repeat it exactly.",
-      "limits": "Space and land battles both take it."
+      "limits": "Space and land battles both take it. In multiplayer it needs the host's Allow cheats, takes only your own faction, sends nothing and changes only your screen."
     },
     {
       "scope": "battle",

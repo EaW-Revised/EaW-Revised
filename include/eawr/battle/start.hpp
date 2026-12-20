@@ -65,10 +65,15 @@ struct MapPlacement final {
     // LC-44..53: a land-map placement whose type carries the REINFORCEMENT_POINT behaviour. Stock points are Marker
     // objects, so this keeps them out of the marker set; space maps never set it.
     bool reinforcement_point{};
+    // BHR-10: a space-map marker whose type authors an automatic ability: a live map object that serves it.
+    bool ability_source{};
     // BHR-01: the type carries the HINT behaviour, so the object joins the battle's hint list; `hint` is the string the
     // map stores on the placement (empty when it stores none). Both feed the script hosts only: no unit is created.
     bool hint_behavior{};
     std::string hint{};
+    // MAT-23: the type's effective Lua_Script (variant chain resolved), blank when none. The demo attract runs it
+    // for a marker that is no unit.
+    std::string lua_script{};
 };
 
 struct LobbyColour final {

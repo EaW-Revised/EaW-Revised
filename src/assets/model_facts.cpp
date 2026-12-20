@@ -1,5 +1,4 @@
 #include "eawr/assets/model_facts.hpp"
-#include "eawr/core/text.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -9,8 +8,10 @@
 namespace eawr::assets {
 namespace {
 
-bool kept_mesh(const Mesh& mesh) {
-    return mesh.collidable || core::iequals(mesh.name, "COLLISIONBOX");
+// Every mesh is kept: a noncollidable one keeps its name, bone and bounds only. The named COLLISIONBOX is read for FD-10, and
+// a hardpoint's attached model adds the bounds of all its meshes to its owner's model box (DG-41, SSU-13), collidable or not.
+bool kept_mesh(const Mesh&) {
+    return true;
 }
 
 void put_u8(std::vector<std::uint8_t>& out, const std::uint8_t value) { out.push_back(value); }
@@ -94,7 +95,7 @@ Model simulation_projection(const Model& full) {
         kept.bone = mesh.bone;
         if (!mesh.collidable) {
             result.meshes.push_back(std::move(kept));
-            continue; // FD-10 reads only the named box's bounds and placement.
+            continue; // Noncollidable: only its bounds and placement are read (FD-10, DG-41).
         }
         kept.submeshes.reserve(mesh.submeshes.size());
         for (const auto& submesh : mesh.submeshes) {

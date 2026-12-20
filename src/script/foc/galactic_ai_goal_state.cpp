@@ -1052,9 +1052,11 @@ core::Result<void> GoalStateContributor::validate(const Engine& e, const detail:
             + std::to_string(location.line()) + ")");
     };
     try {
-        const auto running = e.ordered_runtime(&PlayerAi::running);
-        const auto taskforces = e.ordered_runtime(&PlayerAi::taskforces);
-        const auto blocks = e.ordered_runtime(&PlayerAi::blocks);
+        // This check looks rows up by id: keyed copies of the id-ordered rows.
+        const auto keyed = [](const auto& rows) { return std::map(rows.begin(), rows.end()); };
+        const auto running = keyed(e.ordered_runtime(&PlayerAi::running));
+        const auto taskforces = keyed(e.ordered_runtime(&PlayerAi::taskforces));
+        const auto blocks = keyed(e.ordered_runtime(&PlayerAi::blocks));
         std::map<std::uint64_t, std::uint64_t> instances;
         for (const auto& owner : e.players_) for (const auto& [id, row] : owner.plan_of_instance)
             check(instances.emplace(id, row).second);
@@ -1090,7 +1092,8 @@ core::Result<void> GoalStateContributor::validate(const Engine& e, const detail:
         tactical::PlayerId previous{};
         for (const auto& p : e.players_) {
             const auto admission = e.host_->setup.player_ai_start_ticks.find(p.player);
-            check(!p.admission_pending || (admission != e.host_->setup.player_ai_start_ticks.end() && admission->second != 0));
+            check(!p.admission_pending || (admission != e.host_->setup.player_ai_start_ticks.end() && admission->second != 0)
+                || std::ranges::find(e.host_->setup.switch_players, p.player) != e.host_->setup.switch_players.end());
             check(p.player > previous && p.galactic == galactic && (!galactic || !p.mode_template) && p.type && p.next_goal_id && p.per_frame >= 1
                 && p.sleep_frames >= 0 && p.nontrivial >= 0 && p.next_function <= p.functions.size() && p.next_target <= p.targets.size());
             previous = p.player;
@@ -1544,6 +1547,8 @@ core::Result<std::string> native_configuration(const AiSetup& setup) {
             player.ai, player.player_type, player.human);
         bool bounds = setup.bounds.has_value(); ar.item(bounds);
         if (bounds) { auto b = *setup.bounds; ar.fields(b.left, b.top, b.right, b.bottom); }
+        bool cells = setup.cell_bounds.has_value(); ar.item(cells);
+        if (cells) { auto b = *setup.cell_bounds; ar.fields(b.left, b.top, b.right, b.bottom); }
         ai::admission_configuration(ar, setup);
         return core::Result<std::string>::success(core::sha256_hex(ar.bytes));
     } catch (const std::exception& error) { return ai::fail<std::string>(error.what()); }

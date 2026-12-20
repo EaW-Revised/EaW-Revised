@@ -709,7 +709,10 @@ void probe_reads_frozen_view_while_the_lane_writes() {
     auto shadow = world.begin_native_actions(4);
     if (!shadow) throw std::runtime_error(shadow.error().message);
     const auto base = world.snapshot();
-    const std::vector<Change> births{change(Kind::created, 900)};
+    // #10829: the dry run holds what the changes name and no more, so they name every actor this case asks about: 300, 301 and
+    // the first ones the writer below adds (a probe that read the live store would find those).
+    std::vector<Change> births{change(Kind::created, 900), change(Kind::changed, 300), change(Kind::changed, 301)};
+    for (eawr::sim::EntityId id = 1000; id < 1020; ++id) births.push_back(change(Kind::changed, id));
     expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(actions.qualified_freestore(), std::vector<Change>{change(Kind::created, 300)}, reader, executor)),
         "the AI's store holds actor 300");
     // 1. The window body is handed over: the sim thread freezes the store; the body (here: this test) then changes the live store.

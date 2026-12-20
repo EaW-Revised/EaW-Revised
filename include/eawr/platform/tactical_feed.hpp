@@ -4,6 +4,7 @@
 
 #include <functional>
 #include <optional>
+#include <utility>
 
 namespace eawr::platform {
 
@@ -108,6 +109,10 @@ public:
 class StandaloneTacticalFeed final : public TacticalFeed {
 public:
     explicit StandaloneTacticalFeed(std::unique_ptr<LiveSession> session) : session_(std::move(session)) {}
+    [[nodiscard]] std::vector<sim::EntityId> land_garrison_units(sim::tactical::PlayerId player,
+        sim::EntityId host, sim::tactical::OrderKind order, std::span<const sim::EntityId> selected) const {
+        return session_->land_garrison_units(player, host, order, selected);
+    }
     void submit(LiveOrder order) override { (void)try_submit(std::move(order)); }
     core::Result<void> try_submit(LiveOrder order) override { return session_->submit(std::move(order)); }
     std::optional<core::Diagnostic> submission_notice() const override { return session_->submission_notice(); }
@@ -125,6 +130,13 @@ public:
     std::optional<LiveLandMotion> land_motion() const override { return session_->land_motion(); }
     std::vector<LiveLandMotion> land_motion_after(std::uint64_t tick) const override { return session_->land_motion_after(tick); }
     std::size_t land_motion_through(std::uint64_t after, std::uint64_t through, std::vector<LiveLandMotion>& output) const override { return session_->land_motion_through(after, through, output); }
+    [[nodiscard]] bool land_deploy_allowed(std::uint64_t tick, sim::EntityId root, sim::EntityId member) const {
+        return session_->land_deploy_allowed(tick, root, member);
+    }
+    [[nodiscard]] bool land_hunt_allowed(std::uint64_t tick, sim::EntityId root,
+                                         std::span<const sim::EntityId> holders, bool active) const {
+        return session_->land_hunt_allowed(tick, root, holders, active);
+    }
     std::shared_ptr<const LiveFog> fog_at(std::uint64_t tick) const override { return session_->fog_at(tick); }
     LiveEvents events_after(std::uint64_t after, std::uint64_t through) const override { return session_->events_after(after, through); }
     std::vector<LiveTickCost> tick_costs_after(std::uint64_t after) const override { return session_->tick_costs_after(after); }
@@ -157,6 +169,10 @@ public:
     }
     LiveSession::ProductionView production_view(sim::tactical::PlayerId player, sim::tactical::TypeId type) const override {
         return session_->production_view(player, type);
+    }
+    std::pair<LiveSession::ProductionView, bool> land_research_view(sim::tactical::PlayerId player,
+        sim::EntityId seller, sim::tactical::TypeId type, const LiveSession::PendingLandBuys& pending) const {
+        return session_->land_research_view(player, seller, type, pending);
     }
     void command_source(std::function<std::vector<sim::tactical::PlayerCommand>(std::uint64_t)>) override {}
 private:

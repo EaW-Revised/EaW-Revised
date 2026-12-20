@@ -12,7 +12,7 @@
 #include <deque>
 #include <mutex>
 #include <thread>
-#include <stop_token>
+#include "eawr/core/stop_thread.hpp"
 #endif
 
 namespace eawr::net {
@@ -28,7 +28,7 @@ bool valid(const NetworkIntroductionOptions& o, bool token_optional) { return cl
 // When no hostname resolves the message keeps its rendezvous and carries no relay credentials. A service that issues
 // several providers sends one user and password per server: each keeps its own through the rewrite, and `provider`
 // drops the servers of the other provider first (EAWR docs/deploy/coturn-fallback.md).
-Bytes numeric_turn(Bytes bytes, GnsTurnProvider provider, const TurnLog& log, TurnOrder& order, std::stop_token stop) {
+Bytes numeric_turn(Bytes bytes, GnsTurnProvider provider, const TurnLog& log, TurnOrder& order, core::stop_token stop) {
     if (bytes.size() < 2 || bytes[0] != 2 || static_cast<Kind>(bytes[1]) != Kind::paired) return bytes;
     Reader reader{std::span(bytes).subspan(2)};
     const auto session = reader.string(32), local = reader.string(gns_identity_max_bytes), remote = reader.string(gns_identity_max_bytes);
@@ -61,7 +61,7 @@ public:
         worker_.request_stop();
         if (worker_.joinable()) worker_.join();
     }
-    void start() { worker_ = std::jthread([this](std::stop_token stop) { run(stop); }); }
+    void start() { worker_ = core::jthread([this](core::stop_token stop) { run(stop); }); }
     core::Result<void> wait() {
         std::unique_lock lock(mutex_);
         if (!condition_.wait_for(lock, options_.timeout, [&] { return admitted_ || failure_; }))
@@ -130,7 +130,7 @@ private:
     std::deque<Bytes> outbound_;
     std::deque<GnsSignal> inbound_;
     std::size_t outbound_bytes_{}, inbound_bytes_{};
-    std::jthread worker_;
+    core::jthread worker_;
     void fail(core::Diagnostic diagnostic) {
         std::lock_guard lock(mutex_);
         if (!failure_) failure_ = std::move(diagnostic);
@@ -208,7 +208,7 @@ private:
         } else malformed();
         condition_.notify_all();
     }
-    void run(std::stop_token stop) {
+    void run(core::stop_token stop) {
         const auto deadline = Clock::now() + options_.timeout;
         auto ctx = client_context(options_.ca_file, options_.certificate_sha256);
         if (!ctx) { fail(ctx.error()); return; }

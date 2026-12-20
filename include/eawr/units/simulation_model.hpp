@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/assets/assets.hpp"
+#include "eawr/scene/scene.hpp"
 #include "eawr/units/unit_tables.hpp"
 #include "eawr/vfs/vfs_fwd.hpp"
 
@@ -27,10 +28,12 @@ namespace eawr::units {
 // cache survivors. Preflight checks effective model references; aliases use legacy retention. Existing full entries
 // are protected until their first ordered request, rather than evicted and decoded again.
 // No projection is published as a full model. This scope ends before gameplay and restores the incoming cache budget.
+using PrivateModelStore = scene::VfsAssetCache::StoreHandle;
+
 class SharedModelPreparation final {
 public:
     SharedModelPreparation(const vfs::Vfs& filesystem, const data::Catalog& catalog,
-                           std::uint64_t budget_bytes);
+                           std::uint64_t budget_bytes, PrivateModelStore store = {});
     ~SharedModelPreparation();
     SharedModelPreparation(const SharedModelPreparation&) = delete;
     SharedModelPreparation& operator=(const SharedModelPreparation&) = delete;

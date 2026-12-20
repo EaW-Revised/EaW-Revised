@@ -23,10 +23,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-sys.path.insert(0, str(ROOT / "tools" / "offload"))
 sys.path.insert(0, str(ROOT / "tools" / "common"))
 import hidden_console  # noqa: E402
-import linux_glibc_floor  # noqa: E402
 from shader_runtime_package.package import digest, logical_path, pe_imports  # noqa: E402
 
 # configure, make and the compiler run without a console window of their own on Windows.
@@ -161,6 +159,10 @@ def check_configuration(lock: dict, build: Path) -> None:
 
 def check_libraries(lock: dict, platform: str, folder: Path) -> dict[str, list[str]]:
     """Every library names only its siblings and the listed system libraries. Returns what each one needs."""
+    if platform == "linux-x64":
+        # Imported here: the public tree has no tools/offload, and the macOS release job builds from it.
+        sys.path.insert(0, str(ROOT / "tools" / "offload"))
+        import linux_glibc_floor
     spec = lock["platforms"][platform]
     own = [spec["library"], *spec["ffmpeg_libraries"]]
     needed = {}

@@ -66,6 +66,18 @@ enum class AbilityTimer : std::uint8_t {
 // `has_expiration` is whether the authored Expiration_Seconds is above zero (only JET_PACK reads it).
 [[nodiscard]] AbilityTimer ability_timer(AbilityKind kind, bool has_expiration) noexcept;
 
+// WAB-11: scale the authored duration once, before converting to whole frames.
+// Profiles supplied directly in frames have no fractional part to recover.
+[[nodiscard]] inline std::uint32_t land_recharge_frames(const AbilityProfile& ability, math::Fixed percentage) noexcept {
+    if (percentage.raw() >= 0 || !ability.recharge_frames) return ability.recharge_frames;
+    // WHE-55 floors the combined delta at -0.99 (nearest fixed representation).
+    constexpr auto floor = -(99 * math::Fixed::scale + 50) / 100;
+    const auto factor = math::Fixed::from_raw(math::Fixed::scale + (percentage.raw() < floor ? floor : percentage.raw()));
+    if (ability.land_recharge_seconds.raw() > 0)
+        return static_cast<std::uint32_t>(scaled_ability_frames(ability.land_recharge_seconds, factor));
+    return static_cast<std::uint32_t>(ability.recharge_frames * factor.raw() / math::Fixed::scale);
+}
+
 // WLAB-06, WLAB-07: the first gate a switch-on fails, in the documented order.
 enum class AbilityRefusal : std::uint8_t {
     none = 0,
@@ -187,6 +199,18 @@ public:
     std::vector<std::pair<AbilityKind, std::shared_ptr<const LandAbilityEffect>>> rows;
     [[nodiscard]] const LandAbilityEffect* find(AbilityKind kind) const noexcept;
 };
+// A paid reduction needs an installed switch that can actually start a shorter deadline.
+[[nodiscard]] inline bool land_recharge_improves_timer(const AbilityProfile& ability,
+    const LandAbilityEffects& effects, math::Fixed percentage) {
+    if (!effects.find(ability.kind) || ability.kind == AbilityKind::self_destruct || ability.recharge_at_activation
+        || ability.market_purchase_required || ability.nested_market_purchase_required
+        || land_ability_enabled(ability.kind, {}, true, true) != AbilityRefusal::none
+        || !ability_ready(ability, {}, {}, 0)) return false;
+    const auto timer = ability_timer(ability.kind, ability.expiration_frames != 0);
+    return timer != AbilityTimer::none && (timer != AbilityTimer::expiration || ability.expiration_frames)
+        && land_recharge_frames(ability, percentage) < ability.recharge_frames;
+}
+
 // #3239 G2: the effects of the movement and weapon-mode kinds (each PR of the group appends its rows, in ascending kind).
 [[nodiscard]] std::shared_ptr<const LandAbilityEffects> make_land_ability_effects();
 

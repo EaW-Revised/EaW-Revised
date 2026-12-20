@@ -9,6 +9,22 @@
 using namespace eawr::presentation::animation;
 int main() {
     {
+        // Q5. Opposite targets, a moving shot and death between shots.
+        // The muzzle's model +X leans 45 degrees left of model forward (-Y).
+        constexpr LandAimDirection north{0, 7}, south{0, -4}, rifle{1, -1};
+        auto yaw = land_aim_yaw({}, 0, 15, false, north, rifle);
+        if (yaw != 15) return 90;
+        yaw = land_aim_yaw(yaw, 0, 15, false, north, rifle);
+        yaw = land_aim_yaw(yaw, 0, 15, false, north, rifle);
+        if (yaw != 45) return 91; // +45 placement yaw plus the local rifle angle points north
+        if (land_aim_yaw(yaw, 0, 15, false, {}, {}) != yaw) return 92; // hold when target is lost
+        if (land_aim_yaw(yaw, 0, 15, false, south, {}) != 30) return 93; // replacement, no snap
+        if (land_aim_yaw(yaw, 0, 15, true, {}, {}) != 30 || land_aim_yaw(15, 0, 15, true, {}, {})) return 94;
+        if (land_aim_yaw({}, 0, 0, false, north, {}) || land_aim_yaw({}, 0, 15, false, {}, rifle)) return 95;
+        if (land_aim_yaw({}, 170, 15, true, south, {}) != -175) return 96;
+        if (land_aim_yaw({}, 80, 15, false, north, {0, 1}) != 90) return 97;
+    }
+    {
         constexpr auto no_shot = std::numeric_limits<std::uint64_t>::max();
         constexpr auto frame = land_clip_subdivisions;
         const auto fraction = land_clip_fraction(42.5, 42, no_shot);
@@ -78,6 +94,34 @@ int main() {
     if (select_land_clip(input).kind != LandClip::walk) return 2;
     input.spread_out = true; input.has_crouch = true;
     if (select_land_clip(input).kind != LandClip::crouch) return 3;
+    {
+        auto cover = input;
+        cover.motion = LandMotion::stopped;
+        cover.speed = 0;
+        if (select_land_clip(cover).kind != LandClip::idle) return 102;
+        cover.has_crouch_idle = true;
+        cover.has_crouch = false;
+        const auto resting = select_land_clip(cover, false);
+        if (resting.kind != LandClip::crouch_idle || !resting.loop || resting.rate != 1) return 103;
+        cover.active = resting.kind;
+        cover.has_crouch = true;
+        cover.motion = LandMotion::moving;
+        cover.speed = 0.3F;
+        cover.crouch_idle_walk_blend = 0.25F;
+        const auto stride = select_land_clip(cover);
+        if (stride.kind != LandClip::crouch || stride.blend_seconds != 0.25F) return 104;
+        cover.active = stride.kind;
+        cover.motion = LandMotion::stopping;
+        cover.speed = 0;
+        if (select_land_clip(cover).kind != LandClip::crouch_idle) return 105;
+        cover.motion = LandMotion::stopped;
+        cover.has_attack = true;
+        cover.ticks_since_shot = 0;
+        if (select_land_clip(cover).kind != LandClip::attack) return 106;
+        cover.ticks_since_shot = land_no_shot;
+        cover.spread_out = false;
+        if (select_land_clip(cover).kind != LandClip::idle) return 107;
+    }
     input.blending = true; input.active = LandClip::walk;
     if (select_land_clip(input).kind != LandClip::walk) return 7;
     input.blending = false;
@@ -196,21 +240,25 @@ int main() {
     input = {}; input.motion = LandMotion::stopped; input.has_attack = input.has_attack_idle = true;
     input.attack_blend = 0.2F; input.attack_idle_blend = 0.4F;
     if (select_land_clip(input).kind != LandClip::idle) return 20;                       // never fired
+    if (select_land_clip(input, true).kind != LandClip::attack_idle) return 98;
     input.ticks_since_shot = 0;
     const auto shot = select_land_clip(input);
     if (shot.kind != LandClip::attack || shot.loop || shot.blend_seconds != 0.2F || shot.start_frame != LandStartFrame::zero) return 21;
     input.active = LandClip::attack; input.ticks_since_shot = 3;
     if (select_land_clip(input).kind != LandClip::attack) return 22;                      // still playing
+    if (select_land_clip(input, false).kind != LandClip::attack) return 99; // victim gone, finish the shot
     input.ticks_since_shot = 0;
     if (select_land_clip(input).blend_seconds != 0.1F) return 23;                         // a new shot from an attack clip
     input.ticks_since_shot = 10; input.attack_finished = true;
     const auto stance = select_land_clip(input);
+    if (select_land_clip(input, false).kind != LandClip::idle) return 100;
     if (stance.kind != LandClip::attack_idle || !stance.loop || stance.blend_seconds != 0.1F) return 24;
     input.active = LandClip::attack_idle; input.attack_finished = false; input.ticks_since_shot = land_attack_hold_ticks;
     const auto held = select_land_clip(input);
     if (held.kind != LandClip::attack_idle || held.blend_seconds != 0.4F) return 25;
     input.ticks_since_shot = land_attack_hold_ticks + 1;
     const auto released = select_land_clip(input);
+    if (select_land_clip(input, true).kind != LandClip::attack_idle) return 101;
     if (released.kind != LandClip::idle || released.blend_seconds != 0.4F) return 26;      // stance over
     // A model without ATTACKIDLE (a walker): ATTACK, then idle once it has ended.
     input = {}; input.motion = LandMotion::stopped; input.has_attack = true; input.attack_blend = 0.2F; input.ticks_since_shot = 0;

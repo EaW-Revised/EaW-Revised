@@ -150,6 +150,14 @@ std::string particle_program_source(const particles::EmitterRenderPlan& plan, co
     case particles::Blend::bump_alpha: base = bump_alpha_program; break;
     }
     std::string source(base);
+    if (plan.nearest_mip_sampling) {
+        // BP-06. Keep bilinear filtering inside the chosen level. The project sampler otherwise
+        // blends in the narrow, bright centre of the adjacent level on small laser pills.
+        constexpr std::string_view sample = "texture(eawr_particle_texture, UV)";
+        const auto at = source.find(sample);
+        if (plan.blend != particles::Blend::additive || plan.base_level_sampling || at == std::string::npos) return {};
+        source.replace(at, sample.size(), "textureLod(eawr_particle_texture, UV, round(textureQueryLod(eawr_particle_texture, UV).x))");
+    }
     // A galaxy backdrop kite sprite is a quad about one pixel wide and tens of pixels long (the shooting stars): the texture cell
     // spans that sub-pixel width, so a mip chain picks a level that averages the whole cell and the streak draws at about a
     // third of its colour. The retail stills keep the authored colour (head peak 184-223 of 255 at 1920x1080), so the base level
@@ -159,6 +167,14 @@ std::string particle_program_source(const particles::EmitterRenderPlan& plan, co
         constexpr std::string_view mip = "filter_linear_mipmap";
         for (std::size_t at = source.find(mip); at != std::string::npos; at = source.find(mip, at))
             source.replace(at, mip.size(), "filter_linear");
+    }
+    if (plan.repeat_sampling) {
+        const std::size_t sampler = source.find("uniform sampler2D eawr_particle_texture");
+        if (sampler == std::string::npos) return {};
+        constexpr std::string_view clamp = "repeat_disable";
+        const std::size_t at = source.find(clamp, sampler);
+        if (at == std::string::npos) return {};
+        source.replace(at, clamp.size(), "repeat_enable");
     }
     constexpr std::string_view marker = "%DEPTH_TEST%";
     const std::size_t position = source.find(marker);

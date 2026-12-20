@@ -144,6 +144,24 @@ struct SurfaceMaterial final {
     std::string skip;                                          // not empty: the surface cannot be drawn, and why
 };
 
+// ALDEFAULT-01: a surface no adapter draws, whose effect is in no mounted file (source or compiled), draws the built-in
+// opaque green placeholder instead of nothing. A mounted effect without an adapter stays skipped.
+[[nodiscard]] std::optional<SurfaceMaterial> missing_effect_plan(const vfs::Vfs& filesystem, const space::SceneSurface& surface) {
+    if (surface.route != space::SceneRoute::unsupported) return std::nullopt;
+    scene::AssetAccess access{};
+    access.exists = [&](const std::string_view path) { return static_cast<bool>(filesystem.stat(path)); };
+    if (!scene::missing_material_effect(access, surface.shader)) return std::nullopt;
+    const auto& selector = scene::missing_effect_selector();
+    SurfaceMaterial result;
+    result.material.schema_version = MaterialDescription::current_schema_version;
+    result.material.route = MaterialRoute::legacy_effect;
+    result.material.pass = RenderPass::opaque;
+    result.material.program = std::string(selector.program);
+    result.material.technique = std::string(selector.technique);
+    result.material.pass_name = std::string(selector.pass);
+    return result;
+}
+
 // The surface hangs on a mode-6 billboard bone: the sunlight glow (a planet's glow quad or atmosphere ring).
 [[nodiscard]] bool surface_takes_sunlight(const assets::Model& model, const space::SceneSurface& surface) noexcept {
     return surface.mesh_bone >= 0 && static_cast<std::size_t>(surface.mesh_bone) < model.bones.size()
@@ -837,7 +855,7 @@ bool GalacticMode::State::upload_models() {
         }
         // Layer models may attach authored particle systems to their bones.
         // Resolve every proxy through the same asset rule as map attachments.
-        if (upload.layer != 0 && !model.proxies.empty()) {
+        if (!model.proxies.empty()) {
             scene::AssetAccess access{};
             access.exists = [&](const std::string_view path) { return static_cast<bool>(filesystem->stat(path)); };
             const auto effects = scene::model_proxy_effects(access, model);
@@ -846,7 +864,9 @@ bool GalacticMode::State::upload_models() {
                 if (!proxy.visible || proxy.bone >= model.bones.size() || effects[ordinal].resolved.empty()
                     || !viewer::galactic::surface_uploaded(proxy.name, levels.lod)) continue;
                 upload.proxies.push_back({ordinal, proxy.bone, effects[ordinal].resolved,
-                    eawr::viewer::model_preview::mesh_levels(proxy.name).alt});
+                    eawr::viewer::model_preview::mesh_levels(proxy.name).alt, {}});
+                if (auto binding = particles::bind_proxy_mesh(model, ordinal))
+                    upload.proxies.back().mesh = std::move(binding.value());
             }
             if (!upload.proxies.empty()) {
                 if (idle_clip) upload.proxy_player = degraded.bind(*filesystem, model, *idle_clip, idle_path);
@@ -883,6 +903,8 @@ bool GalacticMode::State::upload_models() {
                 upload.surfaces.push_back(std::move(item));
             };
             SurfaceMaterial planned = plan_surface_material(model, surface, inputs, planet_alias, defaults);
+            const auto placeholder = planned.skip.empty() ? std::nullopt : missing_effect_plan(*filesystem, surface);
+            if (placeholder) planned = *placeholder;
             if (!planned.skip.empty()) {
                 skip(std::move(planned.skip));
                 continue;
@@ -896,6 +918,8 @@ bool GalacticMode::State::upload_models() {
             SharedTexture primary;
             std::vector<GodotRenderer::BindingTexture> extra;
             std::string missing;
+            if (placeholder) // the placeholder samples no texture stage
+                primary = std::make_shared<const assets::Texture>(family_placeholder_texture(legacy::TexturePlaceholder::black));
             for (const auto& [binding, name] : declared) {
                 std::string logical;
                 auto texture = load_texture(name, logical, declared_processing(planned, surface.route, binding, item.sunlight_glow));
@@ -963,6 +987,8 @@ bool GalacticMode::State::upload_models() {
             upload.status = "drawn";
             upload.surfaces.push_back(std::move(item));
         }
+        // A model may be particles only (hidden meshes and proxies): the planet still takes it.
+        if (!upload.proxies.empty()) upload.status = "drawn";
         if (upload.status != "drawn" && upload.cause.empty()) upload.cause = "no surface of the model could be drawn";
         finish();
     }
@@ -1081,6 +1107,7 @@ bool GalacticMode::State::refresh_model_instances() {
     });
     for (auto& scene : scenes)
         std::erase_if(scene.applied_visibility, [this](const auto& entry) { return !instance_planets.contains(entry.first); });
+    std::erase_if(hidden_pieces, [this](const auto entity) { return !instance_planets.contains(entity); });
     apply_distance_fade();
     return true;
 }
@@ -1198,25 +1225,51 @@ bool GalacticMode::State::service_corruption(const double elapsed) {
         }
         effect_event_cursor = events.through;
     }
+    // GOL-21: the particle objects story scripts made on planets since the last frame. They live their authored time.
+    script_particle_effects.clear();
+    if (game && audio_catalog) {
+        const auto attached = game->particle_attaches_after(script_particle_cursor);
+        script_particle_cursor = attached.through;
+        for (const auto& [cursor, attach] : attached.rows) {
+            const auto planet = std::find_if(galaxy->planets.begin(), galaxy->planets.end(),
+                [&](const auto& row) { return row.id == attach.object; });
+            if (planet == galaxy->planets.end()) continue; // a unit or fleet receiver is not drawn
+            auto [art, inserted] = script_particle_art.try_emplace(attach.type);
+            if (inserted) art->second = galactic_view::load_particle_object_art(*audio_catalog, attach.type);
+            // The sequence's top bit keeps these apart from the ability effects in the owner's one-shot table.
+            script_particle_backlog.push_back({cursor | (std::uint64_t{1} << 63), attach.object,
+                galactic_view::GalacticEffectKind::script_particle, attach.type, planet->position,
+                static_cast<std::size_t>(art->second.layer), art->second.lifetime_seconds, attach.galactic_frame,
+                1.0F, !fixture_enabled(GalacticHudFixture::Feature::unaligned_planets) && planet_layer(attach.object) == 0});
+        }
+    }
     for (auto& fact : publication.planets) galactic_view::configure_corruption(fact, content->corruption_parameters);
     corruption_visuals.update(*galaxy, publication, content->corruption_style.link_distance);
     const auto mounted = filesystem ? filesystem : (battle_content ? battle_content->filesystem : nullptr);
     if (!mounted || !audio_catalog) return true;
+    const auto injected_frame = options.hud_provider ? options.hud_provider->corruption_display_frame() : std::nullopt;
+    const auto logical_frame = injected_frame.value_or(displayed_snapshot ? displayed_snapshot->clock().galactic_frame : 0);
+    galactic_view::take_spawn_slice(script_particle_backlog, script_particle_effects,
+        galactic_view::script_particles_per_service, [&](const galactic_view::GalacticEffectFact& row) {
+            const auto born = row.born_frame.value_or(logical_frame);
+            return row.lifetime_seconds && logical_frame >= born
+                && static_cast<double>(logical_frame - born) / sim::galactic::galactic_frames_per_second >= *row.lifetime_seconds;
+        });
     std::array<bool, 4> occupied_layers{};
-    for (const auto& effect : corruption_visuals.one_shots) if (effect.layer) occupied_layers.at(*effect.layer) = true;
+    script_particle_effects.insert(script_particle_effects.end(), corruption_visuals.one_shots.begin(),
+        corruption_visuals.one_shots.end());
+    for (const auto& effect : script_particle_effects) if (effect.layer) occupied_layers.at(*effect.layer) = true;
     for (const auto& attachment : corruption_visuals.attachments) {
         auto [entry, inserted] = corruption_particle_layers.try_emplace(attachment.fact.particle_type);
         if (inserted) entry->second = static_cast<std::size_t>(galactic_view::galactic_particle_layer(*audio_catalog, attachment.fact.particle_type));
         occupied_layers.at(entry->second) = true;
     }
-    const auto injected_frame = options.hud_provider ? options.hud_provider->corruption_display_frame() : std::nullopt;
-    const auto logical_frame = injected_frame.value_or(displayed_snapshot ? displayed_snapshot->clock().galactic_frame : 0);
     for (std::size_t layer = 0; layer < corruption_particles.size(); ++layer) {
         auto& particles = corruption_particles[layer];
         if (!particles && occupied_layers[layer] && scenes[layer].host)
             particles = std::make_unique<CorruptionParticles>(*scenes[layer].host, mounted);
         if (particles && !particles->service(corruption_visuals, *audio_catalog, *content, layer, camera, elapsed, failure)) return false;
-        if (particles && !particles->service_effects(corruption_visuals.one_shots, *audio_catalog, layer,
+        if (particles && !particles->service_effects(script_particle_effects, *audio_catalog, layer,
             logical_frame, camera, elapsed, failure)) return false;
     }
     const auto& style = content->corruption_style;
@@ -1492,6 +1545,8 @@ PreparedPlanetModel prepare_planet_thumbnail_model(const vfs::Vfs& filesystem, c
     for (const space::SceneSurface& surface : space::scene_surfaces(model)) {
         if (!galactic_view::surface_drawn(eawr::viewer::model_preview::mesh_levels(surface.mesh_name).alt, alternate)) continue;
         SurfaceMaterial planned = plan_surface_material(model, surface, inputs, planet_alias, defaults);
+        const auto placeholder = planned.skip.empty() ? std::nullopt : missing_effect_plan(filesystem, surface);
+        if (placeholder) planned = *placeholder;
         if (!planned.skip.empty()) { last_skip = std::move(planned.skip); continue; }
         PreparedPlanetSurface item;
         item.geometry = model;
@@ -1499,6 +1554,7 @@ PreparedPlanetModel prepare_planet_thumbnail_model(const vfs::Vfs& filesystem, c
         item.geometry.meshes.front().submeshes = {model.meshes[surface.mesh_index].submeshes[surface.submesh_index]};
         item.material = planned.material;
         std::optional<assets::Texture> primary;
+        if (placeholder) primary = family_placeholder_texture(legacy::TexturePlaceholder::black);
         bool missing = false;
         for (const auto& [binding, name] : planned.declared) {
             auto texture = load_texture(name, declared_processing(planned, surface.route, binding, surface_takes_sunlight(model, surface)));

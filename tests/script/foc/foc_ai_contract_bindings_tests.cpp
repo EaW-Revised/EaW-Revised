@@ -149,6 +149,20 @@ void random_and_hash() {
     }
     expect(same, "PE-11: the AI random is the engine's linear congruential generator");
     expect(ai::crc32("123456789") == 0xCBF43926U, "PE-12: the target name hash is CRC-32");
+    // PL-01: the plan draw walks the definitions in the order of the original's hash table of their name CRCs, built from
+    // its name-keyed definition table, not in load order. Ten names outgrow both tables' first 8 buckets.
+    const std::vector<std::string> plans{"DESTROYUNIT", "SWEEPAREA", "BOMBUNIT", "DISABLEUNIT", "ESCORT", "HIDETRANSPORTS",
+        "SCOUT", "RETURNTOBASE", "TURBOATTACK", "ARTILLERY"};
+    std::vector<std::string> walked;
+    for (const auto index : ai::plan_walk_order(plans)) walked.push_back(plans.at(index));
+    expect(walked == std::vector<std::string>{"DESTROYUNIT", "SCOUT", "DISABLEUNIT", "RETURNTOBASE", "HIDETRANSPORTS",
+               "SWEEPAREA", "BOMBUNIT", "ESCORT", "TURBOATTACK", "ARTILLERY"},
+        "PL-01: the plan draw walks the definitions in the original's table order");
+    // PL-01: a draw on a running total picks the entry that total ends; zero picks the first.
+    const std::vector<ai::Real> totals{ai::real(1), ai::real(2), ai::real(3)};
+    expect(ai::weighted_choice(totals, ai::Real{}) == 0 && ai::weighted_choice(totals, ai::real(1)) == 0
+            && ai::weighted_choice(totals, ai::real(2)) == 1 && ai::weighted_choice(totals, ai::real(3)) == 2,
+        "PL-01: a draw on a running total picks the entry that total ends");
 }
 
 
@@ -771,6 +785,32 @@ void time_till_dead_bindings() {
         && std::get<bool>(flees.value()->data), "WTA-36: the time test of Default_Unit_Damaged fires");
 }
 
+
+// Take_Damage(amount, hardpoint) resolves the mesh from the type with the LOWEST TypeId that names the hardpoint
+// (the order an ordered type table gave); Host::types is a hash table, so the choice must not follow its iteration.
+void hardpoint_mesh_lowest_type() {
+    World world;
+    auto base = world.host->setup.content.types.front();
+    std::vector<foc::AiType> types;
+    for (const std::uint64_t id : {41u, 7u, 93u, 18u, 3u, 77u, 56u, 12u, 64u, 29u, 88u, 35u, 5u, 70u, 21u, 99u, 46u, 14u, 60u, 9u}) {
+        auto type = base;
+        type.type_id = id;
+        type.name = "T" + std::to_string(id);
+        type.hardpoint_ids = {"HP_OTHER", "HP_SHARED"};
+        type.hardpoint_meshes = {"OTHER_" + std::to_string(id), "MESH_" + std::to_string(id)};
+        types.push_back(type);
+    }
+    types.back().hardpoint_ids = {"HP_ONLY_NINE"};
+    types.back().hardpoint_meshes = {"MESH_NINE"};
+    world.host->setup.content.types = types;
+    world.host->types.clear();
+    for (const auto& entry : world.host->setup.content.types) world.host->types.emplace(entry.type_id, &entry);
+    expect(world.host->hardpoint_mesh("HP_SHARED") == std::optional<std::string>("MESH_3"),
+        "Take_Damage: a hardpoint several types name resolves from the lowest TypeId (3)");
+    expect(world.host->hardpoint_mesh("HP_ONLY_NINE") == std::optional<std::string>("MESH_NINE"),
+        "Take_Damage: a hardpoint one type names resolves from that type");
+    expect(!world.host->hardpoint_mesh("HP_NONE").has_value(), "Take_Damage: an unknown hardpoint has no mesh");
+}
 
 // FH-23: Get_Hull answers the lower of the health share and the destroyable hardpoints' share for a type that dies with its
 // hardpoints, the health share for any other. TL-09: the calling script reads its own Take_Damage at once, and each read is
@@ -1673,6 +1713,21 @@ void mounted_ai_discovery() {
     expect(data && data.value().players.at("CUSTOM").goal_set_extension == 7
         && data.value().players.at("OTHER").goal_set_extension == 2,
         "GS-30: authored goal extension overrides the omitted-tag engine default");
+    // GS-02: ten entries outgrow the table's first 8 buckets. The goals come out in the table's order, not the file's,
+    // and a repeated entry name keeps the first.
+    auto ordered_xml = setup.xml;
+    std::string entries = "<GoalFunctions>";
+    for (const auto name : {"Destroy_Unit", "Destroy_Unit_Minimal", "Disable_Unit", "Bomb_Unit", "Sweep_Area",
+             "Space_Escort_Goal", "Space_Scout", "Hide_Transports", "Hide_Surprise_Units", "Return_To_Base"})
+        entries += std::string("<") + name + "><Goal>" + name + "</Goal><Function>Score</Function></" + name + ">";
+    entries += "<BOMB_UNIT><Goal>Ignored</Goal><Function>Score</Function></BOMB_UNIT></GoalFunctions>";
+    ordered_xml["data/xml/ai/goalfunctions/ordered.xml"] = entries;
+    const auto ordered = ai::load_ai_data(ordered_xml, {});
+    std::vector<std::string> goals;
+    if (ordered) for (const auto& function : ordered.value().function_sets.at("ORDERED")) goals.push_back(function.goal);
+    expect(goals == std::vector<std::string>{"DESTROY_UNIT", "DESTROY_UNIT_MINIMAL", "SWEEP_AREA", "DISABLE_UNIT", "BOMB_UNIT",
+               "SPACE_ESCORT_GOAL", "HIDE_TRANSPORTS", "SPACE_SCOUT", "HIDE_SURPRISE_UNITS", "RETURN_TO_BASE"},
+        "GS-02: a goal function set is walked in the original's table order");
     expect(foc::freestore_module(setup, setup.players[0]) == "Data/Scripts/FreeStore/CustomFree.lua"
         && foc::freestore_module(setup, setup.players[1]) == "Data/Scripts/FreeStore/OtherFree.lua",
         "AI-16: each controller selects its own authored freestore");
@@ -3416,6 +3471,18 @@ function Poll_Failing() c.IsFinished() b.IsFinished() error('a failed poll') end
         const bool* read = value && value.value() ? std::get_if<bool>(&value.value()->data) : nullptr;
         return read != nullptr && *read;
     };
+    // The created ship comes in through a reinforcement's hyperspace arrival (TL-20, PU-35), so its block finishes only when
+    // that arrival is over.
+    const auto* flying = host->view->find(made[0]);
+    expect(flying != nullptr && flying->arrival_exit && service({"Read_Block"}).empty() && !flag("finished") && flag("result"),
+        "TL-20: a polled Reinforce_Unit flies its hyperspace arrival and its block is not finished yet");
+    for (int frame = 0; frame < 200; ++frame) {
+        const auto* ship = host->view->find(made[0]);
+        if (ship == nullptr || !ship->arrival_exit) break;
+        expect(world.step(executor).has_value(), "TL-20 flight: the battle steps");
+        host->snapshot = world.snapshot();
+        host->view = foc::detail::build_view(world, *host->snapshot);
+    }
     const auto landed = host->view;
     const auto with_ship = [&](const bool present) {
         auto view = std::make_shared<foc::detail::WorldView>(*landed);
@@ -4995,6 +5062,57 @@ void category_team_table_order() {
                 && !kinds.contains(skirmish::type_id("Moving_Field")) && !kinds.contains(skirmish::type_id("Layerless_Field")),
             "Find_Nearest_Space_Field: ai_setup classifies the field types from the unit tables' footprints");
     }
+}
+
+// GS-10, GS-10a: the space region targets cover the map's camera box, the map box less 400 on each side without one.
+void region_targets_camera_box() {
+    const auto box = [](std::int64_t left, std::int64_t top, std::int64_t right, std::int64_t bottom) {
+        return foc::AiBounds{ai::real(left), ai::real(top), ai::real(right), ai::real(bottom)};
+    };
+    const auto same = [](const foc::AiBounds& a, const foc::AiBounds& b) {
+        return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+    };
+    {
+        skirmish::StartInputs inputs;
+        inputs.map_extents = std::pair<std::uint32_t, std::uint32_t>{0x461c4000U, 0x461c4000U}; // 10000 x 10000
+        inputs.map_bounds.map_box = std::array<std::uint32_t, 4>{0xc59c4000U, 0xc59c4000U, 0x459c4000U, 0x459c4000U};
+        inputs.map_bounds.camera_box = std::array<std::uint32_t, 4>{0xc58fc000U, 0xc58fc000U, 0x458fc000U, 0x458fc000U};
+        const auto given = skirmish::ai_setup(skirmish::SkirmishStart{}, inputs, eawr::units::UnitTables{});
+        expect(given.bounds && same(*given.bounds, box(-5000, 5000, 5000, -5000)), "PG-01: the AI map box stays the declared extents");
+        expect(given.cell_bounds && same(*given.cell_bounds, box(-4600, 4600, 4600, -4600)), "GS-10a: the map's camera box covers the regions");
+        inputs.map_bounds.camera_box.reset();
+        inputs.map_bounds.map_box = std::array<std::uint32_t, 4>{0xc5bb8000U, 0xc5bb8000U, 0x45bb8000U, 0x45bb8000U}; // +-6000
+        const auto fallback = skirmish::ai_setup(skirmish::SkirmishStart{}, inputs, eawr::units::UnitTables{});
+        expect(fallback.cell_bounds && same(*fallback.cell_bounds, box(-5600, 5600, 5600, -5600)),
+            "GS-10a: without a camera box the regions cover the bounds record's map box less 400");
+        inputs.map_bounds = {};
+        const auto declared = skirmish::ai_setup(skirmish::SkirmishStart{}, inputs, eawr::units::UnitTables{});
+        expect(declared.cell_bounds && same(*declared.cell_bounds, box(-4600, 4600, 4600, -4600)),
+            "GS-10a: without a bounds record the regions cover the declared extents less 400");
+        inputs.map_extents.reset();
+        expect(!skirmish::ai_setup(skirmish::SkirmishStart{}, inputs, eawr::units::UnitTables{}).cell_bounds,
+            "GS-10a: no map box, no region box");
+    }
+    const auto host = ai::make_tactical_host();
+    host->view = std::make_shared<ai::WorldView>();
+    host->setup.bounds = box(-5000, 5000, 5000, -5000);
+    ai::Engine engine(host, {}, {});
+    auto& player = ai::EngineContractAccess::add_player(engine, 1);
+    const auto region = [&](const std::string& name) -> std::optional<ai::Target> {
+        for (const auto& target : host->ai_world->targets(engine, player)) if (target.name == name) return target;
+        return std::nullopt;
+    };
+    const auto count = [&] { return host->ai_world->targets(engine, player).size(); };
+    const auto plain = region("CELL_4_1");
+    expect(count() == 25U && plain && plain->x == ai::real(4000) && plain->y == ai::real(-2000),
+        "GS-10: without a region box the regions cover the map box");
+    host->setup.cell_bounds = box(-4600, 4600, 4600, -4600);
+    const auto yavin = region("CELL_4_0");
+    expect(count() == 25U && yavin && yavin->x == ai::real(4400) && yavin->y == ai::real(-3600),
+        "GS-10a: region (4,0) of a +-4600 camera box is centred at (4400,-3600), the retail Yavin move point");
+    expect(yavin && yavin->region.x == ai::real(3400) && yavin->region.width == ai::real(1200)
+        && yavin->region.y == ai::real(-4600) && yavin->region.height == ai::real(2000),
+        "GS-10: the last column is clipped to the box's edge");
 }
 
 

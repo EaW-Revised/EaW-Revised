@@ -123,12 +123,21 @@ public:
         return goals_ && found != host_->players.end() && found->second->ai && !found->second->player_type.empty();
     }
 
+    // WGS-136: the plot switches a prepared side to its AI player; its goals start with its next turn.
+    bool admit_battle_ai(const tactical::PlayerId player, const std::string_view type) override {
+        const auto found = host_->players.find(player);
+        if (found == host_->players.end() || !found->second->ai || upper(found->second->player_type) != upper(type)) return false;
+        host_->switch_pending.erase(player);
+        return true;
+    }
+
     core::Result<std::shared_ptr<tactical::ObjectTurnService>> object_turn_service(
         const tactical::TacticalSession& world, ScriptScheduler& scripts) override {
         scripts_ = &scripts;
         host_->world = &world;
         host_->snapshot = world.snapshot();
-        host_->view = build_view(world, *host_->snapshot, nullptr, hint_rows_);
+        host_->view = build_view(world, *host_->snapshot, nullptr, hint_rows_, nullptr,
+            &host_->setup.status_particle_types);
         const sim::InlineExecutor executor;
         // A root chunk may create threads before Base_Definitions/Object are
         // delivered. Fresh attachments still initialize at the first barrier.
@@ -285,7 +294,8 @@ public:
     }
 
     core::Result<void> initialize_fresh(const tactical::TacticalSession& world, ScriptScheduler& scripts) override {
-        host_->view = build_view(world, *world.snapshot(), nullptr, hint_rows_);
+        host_->view = build_view(world, *world.snapshot(), nullptr, hint_rows_, nullptr,
+            &host_->setup.status_particle_types);
         host_->world = &world;
         host_->snapshot = world.snapshot();
         // L-55: a campaign battle starts from the campaign's registry (#8532); the scorer's start writes follow. Both are
@@ -372,7 +382,8 @@ public:
             || has_scoring != unsigned(bool(host_->setup.scoring)) || has_goals != unsigned(bool(goals_))
             || (!has_scoring && !scoring.empty()) || (!has_goals && !native.empty())) return refuse();
         host_->world = &world; host_->snapshot = world.snapshot();
-        host_->view = build_view(world, *host_->snapshot, nullptr, hint_rows_);
+        host_->view = build_view(world, *host_->snapshot, nullptr, hint_rows_, nullptr,
+            &host_->setup.status_particle_types);
         scoring_seed_.clear(); // L-55: the saved registry already holds the scorer's start writes
         if (goals_) {
             const std::vector<std::uint8_t> state(native.begin(), native.end());
@@ -465,7 +476,8 @@ public:
         executor_ = &executor;
         host_->view = [&] {
             core::tick_profile::Scope scope("serial.ai.view");
-            return build_view(world, *tick.snapshot, &executor, hint_rows_, &view_buffers_);
+            return build_view(world, *tick.snapshot, &executor, hint_rows_, &view_buffers_,
+                &host_->setup.status_particle_types);
         }();
         host_->world = &world;
         host_->snapshot = tick.snapshot;
@@ -795,6 +807,15 @@ core::Result<void> tactical_ai_detail::service_objects(const sim::PartitionExecu
     if (!prepared) return prepared;
     std::vector<authoritative::ObjectScript> objects;
     for (auto& proposal : proposed) if (proposal) objects.push_back(std::move(*proposal));
+    // MAT-23: a scripted marker is a hidden view row, not a unit; it attaches like one and never dies.
+    std::uint64_t allocation = first_map_object_allocation;
+    for (const AiHintObject* marker : scripted_map_objects(host_->setup)) {
+        ++allocation;
+        auto module = "Data/Scripts/GameObject/" + upper(marker->lua_script) + ".lua";
+        if (host_->omitted_object_scripts.contains(module)) continue;
+        objects.push_back({{handle_game_object, marker->entity}, allocation, first_object_instance + allocation,
+            std::move(module)});
+    }
     auto reconciled = scripts.reconcile_objects(std::move(objects));
     if (!reconciled) return core::Result<void>::failure(reconciled.error());
     auto diagnostics = std::move(reconciled).value();
@@ -873,6 +894,7 @@ core::Result<PreparedAiSession> prepare_session(
     using SessionResult = core::Result<PreparedAiSession>;
     auto host = std::make_shared<Host>();
     host->setup = setup;
+    host->switch_pending = {setup.switch_players.begin(), setup.switch_players.end()};
     host->story_plots = setup.story_plots; // WST-56: Get_Story_Plot and Story_Event reach the battle's own plot
     auto load_notes = object_script_load_notes(setup, modules);
     for (const auto& note : load_notes) host->omitted_object_scripts.insert(*note.logical_path);
@@ -1012,6 +1034,7 @@ core::Result<PreparedAiSession> prepare_session(
     auto bind = [host, goals, closure, notes = std::move(notes)](authoritative::ScriptedTacticalSession& session) -> core::Result<void> {
         // SOS-46: native stand-ins are implementations of the omitted attachment,
         // not independent abilities. Reapply admission when rebuilding a checkpoint.
+        host->switch_pending = {host->setup.switch_players.begin(), host->setup.switch_players.end()}; // the story restore re-admits
         if (!host->omitted_object_scripts.empty()) {
             std::vector<tactical::TypeId> omitted_types;
             for (const auto& type : host->setup.content.types)

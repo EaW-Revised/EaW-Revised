@@ -4,6 +4,7 @@
 
 set(EAWR_SIM_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/tactical/land_terrain.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/tactical/land_surface_state.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/tactical/land_path.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/tactical/land_path_service.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/tactical/land_placement.cpp"

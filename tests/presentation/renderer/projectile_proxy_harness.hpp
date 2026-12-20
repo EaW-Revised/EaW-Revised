@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <new>
+#include <unordered_set>
 #include <set>
 #include <span>
 #include <unordered_map>
@@ -96,8 +97,14 @@ public:
         std::map<sim::EntityId, render_categories::Role> category_roles_;
         std::map<sim::EntityId, int> diagnostic_owners_;
         std::map<sim::EntityId, int> light_scales_, colorizations_, holograms_, opacities_, distance_fades_;
+        std::map<sim::EntityId, int> tread_offsets_;
         std::map<sim::EntityId, std::uint32_t> silhouettes_; // occlusion silhouettes (legacy #9822): forget_instance_pose clears them
         std::set<sim::AssetId> non_casting_;
+        std::unordered_set<sim::EntityId> billboard_candidates_;
+        void note_billboard_candidate(sim::EntityId entity, sim::AssetId asset) { // as renderer.cpp
+            const auto resource = resources_.find(asset);
+            if (resource != resources_.end() && !resource->second.billboard_modes.empty()) billboard_candidates_.insert(entity);
+        }
         struct Reservations {
             PayloadBudget fallback;
             PresentationBudget* budget{&fallback};
@@ -159,7 +166,9 @@ int main() {
     budget.set_limit(ResourceKind::gpu_proxy, 1024 * 1024, true);
     // Refuse after a real instance and skeleton have already been created.
     int attempts = 0;
+    renderer.impl_->tread_offsets_[proxies.front().entity] = 1;
     result = renderer.reserve_proxy_instances(proxies, [&] { return ++attempts < 3; });
+    assert(renderer.impl_->tread_offsets_.empty());
     assert(result.outcome == ProxyOutcome::allocation_failed && server->live.empty());
     assert(renderer.impl_->instances_.empty() && renderer.impl_->skin_poses_.empty());
     assert(renderer.impl_->light_scales_.empty() && renderer.impl_->colorizations_.empty() && renderer.impl_->holograms_.empty() && renderer.impl_->opacities_.empty() && renderer.impl_->distance_fades_.empty() && renderer.impl_->silhouettes_.empty());
@@ -255,6 +264,8 @@ int main() {
     result = renderer.reserve_proxy_instances(mixed);
     assert(result.outcome == ProxyOutcome::reserved && result.bytes == charge * mixed.size());
     assert(server->live.size() == 19 && server->bones.size() == 9);
+    // set_camera re-aims only noted billboard candidates: the billboard proxy is one, the rest are not.
+    assert(impl.billboard_candidates_ == std::unordered_set<eawr::sim::EntityId>{73});
     const auto& rigid = impl.instances_.at(71);
     assert(rigid.rigid_bone == 1 && !rigid.skeleton.is_valid() && rigid.bone_transform.values[3] == 1e-12F);
     for (const auto& copy : mixed) {

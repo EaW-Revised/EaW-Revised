@@ -167,6 +167,8 @@ void GalacticMode::State::reset_story_gui() {
     hud_text_styles.clear(); // its keys are the freed labels
     story_gui_properties = {};
     story_gui_cursor = 0;
+    script_particle_cursor = 0;
+    script_particle_backlog.clear();
     forced_click_cursor = 0;
     story_click_gate = {}; // WST-136: another timeline starts with everything allowed
     // EawrTray: the other game's filter goes; the refresh order brings this one's back.
@@ -336,6 +338,13 @@ void GalacticMode::State::service_story_gui() {
             // The line is rasterised at its authored point size, bold request included, and the whole cell is then shrunk or
             // grown by the authored Scale, about the anchor.
             configure_command_bar_text(placement, *label, *component, *anchor, false, false);
+            // A line at its own size (no Scale) has the original's solid one pixel ring; a scaled one is a shrunk or
+            // grown cell and keeps the command bar's drawing.
+            if (component->flag(data::ui::Field::text_outline)
+                && component->number(data::ui::Field::scale).value_or(1.0F) == 1.0F)
+                label->set_ring_font(label->font(), hud_fonts->device_widths(
+                    hud_fonts->resolve({label->style().text.face, label->style().text.point_size}, "english"),
+                    label->glyph_pixels()));
             const auto colour = component->color(data::ui::Field::text_color)
                 .value_or(component->color(data::ui::Field::color).value_or(data::ui::Rgba8{255,255,255,255}));
             label->set_colour(Color(colour.r/255.0F, colour.g/255.0F, colour.b/255.0F, colour.a/255.0F));

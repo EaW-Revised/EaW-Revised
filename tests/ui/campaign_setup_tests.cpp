@@ -92,8 +92,8 @@ void factions_and_start() {
     expect(model.factions()[0].name == "Wardens" && model.factions()[1].name == "Raiders"
                && model.factions()[2].name == "Syndicate",
            "WGP-40a: the drop-down lists the playable factions in the faction table's order");
-    expect(model.selected_faction() == std::size_t{2} && model.factions()[*model.selected_faction()].name == "Syndicate",
-           "WGP-40: with nothing chosen the last playable faction is selected");
+    expect(model.selected_faction() == std::size_t{0} && model.factions()[*model.selected_faction()].name == "Wardens",
+           "DEV-52: with nothing chosen the first offered side is selected");
     expect(!model.selected_row() && model.description().empty() && !model.can_start(),
            "WGP-40/66: opening selects no campaign and Start is off");
     expect(!model.start_request() && !model.start_disabled_reason().empty(), "Start without a campaign says why");
@@ -112,7 +112,7 @@ void factions_and_start() {
 
     model.select_row(1);
     expect(model.selected() != nullptr && model.selected()->title == "Beta Origin", "a row selects");
-    model.select_faction(0); // Wardens: the list is in table order, the default is its last row
+    model.select_faction(0); // Wardens: the list is in table order
     expect(model.can_start(), "WGP-67: a campaign and a faction with a variant enable Start");
     const auto request = model.start_request();
     expect(request && request->campaign == "Set_Beta_Wardens" && request->faction == "Wardens"
@@ -147,7 +147,7 @@ void factions_and_start() {
     model.select_row(99);
     expect(!model.selected_row(), "an out-of-range row selects nothing");
     model.reset();
-    expect(!model.selected_row() && model.selected_faction() == std::size_t{2} && model.difficulty() == ui::CampaignDifficulty::normal,
+    expect(!model.selected_row() && model.selected_faction() == std::size_t{0} && model.difficulty() == ui::CampaignDifficulty::normal,
            "reopening resets the choices");
 }
 
@@ -166,13 +166,14 @@ void side_list_is_the_table() {
         expect(model.factions()[i].name == order[i], "WGP-40a: named rows follow the table order (not the display names), blank rows come last");
     expect(model.factions()[3].title.empty() && model.factions()[4].title.empty(),
            "WGP-40a: a faction without display text is a row with no caption");
-    expect(*model.selected_faction() == 4, "WGP-40: the last playable row is selected on open");
+    expect(*model.selected_faction() == 0, "DEV-52: the first playable row is selected on open");
 
     // DEV-26: choosing a campaign removes sides without an entry in its set.
     model.select_row(0);
     expect(model.factions().size() == 2 && model.factions()[0].name == "Rebel"
-               && model.factions()[1].name == "Empire" && model.selected_faction() == 1,
-           "DEV-26: only campaign variants remain, in table order, with the last selected");
+               && model.factions()[1].name == "Empire" && model.selected_faction() == 0,
+           "DEV-26/52: only campaign variants remain, in table order, the offered side stays selected");
+    model.select_faction(1);
     model.select_faction(3);
     expect(model.selected_faction() == 1, "stale side indices cannot select a removed side");
     model.select_faction(0);
@@ -235,11 +236,14 @@ void campaign_side_filter() {
     model.select_row(4);
     expect(model.factions().size() == 1 && model.factions()[0].name == "Syndicate"
         && model.can_start(), "standalone campaign matches its own identity and selects its only side");
+    model.select_row(3); // Pair offers no Syndicate
+    expect(model.factions().size() == 2 && model.selected_faction() == 0,
+        "DEV-52: a campaign without the chosen side selects the first offered one");
     model.select_row(5);
     expect(model.factions().empty() && !model.selected_faction() && !model.can_start()
         && !model.options_available(), "campaign with no globally playable variant keeps both gates off");
     model.reset();
-    expect(model.factions().size() == 4 && model.selected_faction() == 3 && !model.can_start(),
+    expect(model.factions().size() == 4 && model.selected_faction() == 0 && !model.can_start(),
         "reopening restores the full table and default selection");
 }
 

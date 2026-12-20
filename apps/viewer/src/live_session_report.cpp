@@ -882,13 +882,22 @@ void LiveSessionView::write_report_own_units(std::ostream& output) const {
 }
 
 void LiveSessionView::write_report_object_turrets(std::ostream& output) const {
+    // Land snapshots also contain opponents outside the presented view. A visible
+    // gun can retain a target that has since left sight.
+    const auto shown = [&](const sim::EntityId entity) {
+        if (!options_.land) return true;
+        const auto row = std::lower_bound(visible_.begin(), visible_.end(), entity,
+            [](const VisibleUnit& unit, const sim::EntityId id) { return unit.entity < id; });
+        return row != visible_.end() && row->entity == entity && !snapshot_index_.is_script_hidden(entity);
+    };
+    const auto target = [&](const sim::EntityId id) { return shown(id) ? id : sim::invalid_entity_id; };
     output << ", \"object_turrets\": [";
     bool first_turret = true;
     if (ability_snapshot_) for (const auto& instance : ability_snapshot_->instances()) {
-        if (!instance.object_turret) continue;
+        if (!instance.object_turret || !shown(instance.entity_id)) continue;
         const auto& turret = *instance.object_turret;
         output << (first_turret ? "" : ", ") << "{\"entity\": " << instance.entity_id
-               << ", \"target\": " << turret.target
+               << ", \"target\": " << target(turret.target)
                << ", \"yaw\": " << static_cast<double>(turret.yaw.raw()) / sim::math::Fixed::scale
                << ", \"desired_yaw\": " << static_cast<double>(turret.desired_yaw.raw()) / sim::math::Fixed::scale
                << ", \"ready\": " << (turret.ready ? "true" : "false") << "}";
@@ -899,8 +908,9 @@ void LiveSessionView::write_report_object_turrets(std::ostream& output) const {
     bool first_manual = true;
     if (ability_snapshot_) for (const auto& instance : ability_snapshot_->instances()) {
         for (const auto& turret : instance.manual_weapons) {
+            if (!shown(instance.entity_id)) continue;
             output << (first_manual ? "" : ", ") << "{\"entity\": " << instance.entity_id
-                   << ", \"hardpoint\": " << turret.hardpoint << ", \"target\": " << turret.target
+                   << ", \"hardpoint\": " << turret.hardpoint << ", \"target\": " << target(turret.target)
                    << ", \"yaw\": " << static_cast<double>(turret.yaw.raw()) / sim::math::Fixed::scale
                    << ", \"pitch\": " << static_cast<double>(turret.pitch.raw()) / sim::math::Fixed::scale << "}";
             first_manual = false;
@@ -911,8 +921,9 @@ void LiveSessionView::write_report_object_turrets(std::ostream& output) const {
     bool first_hardpoint = true;
     if (ability_snapshot_) for (const auto& instance : ability_snapshot_->instances()) {
         for (const auto& turret : instance.hardpoint_turrets) {
+            if (!shown(instance.entity_id)) continue;
             output << (first_hardpoint ? "" : ", ") << "{\"entity\": " << instance.entity_id
-                   << ", \"hardpoint\": " << turret.hardpoint << ", \"last_fired_target\": " << turret.target
+                   << ", \"hardpoint\": " << turret.hardpoint << ", \"last_fired_target\": " << target(turret.target)
                    << ", \"yaw\": " << static_cast<double>(turret.yaw.raw()) / sim::math::Fixed::scale
                    << ", \"pitch\": " << static_cast<double>(turret.pitch.raw()) / sim::math::Fixed::scale << "}";
             first_hardpoint = false;

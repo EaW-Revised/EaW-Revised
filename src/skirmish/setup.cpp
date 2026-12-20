@@ -1,4 +1,5 @@
 #include "eawr/skirmish/setup.hpp"
+#include "eawr/skirmish/land_start.hpp"
 #include "eawr/skirmish/setup_facts.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "skirmish_internal.hpp"
@@ -376,7 +377,17 @@ core::Result<void> SetupMapCache::load(std::shared_ptr<const vfs::Vfs> filesyste
     catalog_ = std::move(catalog);
     generation_ = catalog_->generation();
     query_ = query;
+    resolver_ = land_setup_resolver(filesystem_, catalog_, facts_);
     return core::Result<void>::success();
+}
+
+const SetupMap* SetupMapCache::resolve(const std::string_view path) {
+    for (auto& map : maps_) {
+        if (map.path != path) continue;
+        if (resolver_) resolver_->resolve(map);
+        return &map;
+    }
+    return nullptr;
 }
 
 std::uint32_t setup_row_count(const SetupMap& map, const bool local_controls) noexcept {

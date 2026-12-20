@@ -6,7 +6,7 @@
 #include <mutex>
 #include <optional>
 #include <string_view>
-#include <stop_token>
+#include "eawr/core/stop_thread.hpp"
 #include <thread>
 
 namespace eawr::net::relay {
@@ -28,7 +28,7 @@ private:
     std::deque<Job> jobs_;
     std::deque<Completed> completed_;
     std::size_t outstanding_{};
-    std::jthread worker_;
-    void run(std::stop_token);
+    core::jthread worker_;
+    void run(core::stop_token);
 };
 } // namespace eawr::net::relay

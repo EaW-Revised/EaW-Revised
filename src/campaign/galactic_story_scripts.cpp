@@ -36,6 +36,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <span>
 #include <mutex>
 #include <set>
 #include <tuple>
@@ -60,6 +61,8 @@ constexpr std::string_view verb_story_event = "galactic.story_event";           
 constexpr std::string_view verb_story_flag_clear = "galactic.story_flag_clear";  // player, planet, name (decimal text)
 
 constexpr std::string_view player_module = "EAWR/Story/Players.lua";
+// Marks an unusable filter: the original logs it and answers nil (RGC-112), unlike a failure while scanning the world.
+constexpr std::string_view object_filter_error = "galactic-object-filter";
 // WST-90: validate in Lua before crossing the host value boundary. Non-string graphs and functions never need conversion.
 constexpr std::string_view player_source = R"LUA(
 local lookup = EAWR_Story_Player.Lookup
@@ -128,6 +131,43 @@ std::string lower(std::string_view text) {
     std::string out(text);
     for (char& character : out) if (character >= 'A' && character <= 'Z') character = static_cast<char>(character + ('a' - 'A'));
     return out;
+}
+
+// UB1: the original builds each candidate file name from a LUA_PATH directory and the require name verbatim and opens it through its
+// file layer, so a literal require that climbs with ".." (a Library script requiring "../../CustomFactionName") reaches the loose file
+// it names. The session manifest is a fixed set of files; this adds exactly the files that a literal require of a pinned module names
+// after the parent steps are folded and that the mounted layers hold, never a directory and never a name built at run time.
+void admit_parent_requires(const vfs::Vfs& files, script::ScriptModules& modules, std::span<const std::string_view> directories) {
+    for (bool added = true; added;) {
+        added = false;
+        std::set<std::string> wanted;
+        for (const auto& [path, script] : modules) {
+            const script::SearchableScript searchable(script);
+            const std::string_view text = searchable.text();
+            for (auto at = text.find("require"); at != std::string_view::npos; at = text.find("require", at + 7)) {
+                auto i = at + 7;
+                const auto skip_blank = [&] { while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) ++i; };
+                skip_blank();
+                if (i < text.size() && text[i] == '(') { ++i; skip_blank(); }
+                if (i >= text.size() || (text[i] != '"' && text[i] != '\'')) continue;
+                const char quote = text[i++];
+                const auto end = text.find(quote, i);
+                if (end == std::string_view::npos) continue;
+                const auto name = text.substr(i, end - i);
+                if (name.find("..") == std::string::npos || name.find('\n') != std::string::npos) continue;
+                for (const auto directory : directories)
+                    if (auto folded = auth::ModuleManifest::fold_parent_steps(std::string(directory) + std::string(name) + ".lua"))
+                        wanted.insert(lower(*folded));
+            }
+        }
+        for (const auto& path : wanted) {
+            if (modules.contains(path)) continue;
+            auto script = script::read_script(files, path);
+            if (!script) continue; // not mounted: the original finds no file either
+            modules.emplace(path, std::move(script).value());
+            added = true;
+        }
+    }
 }
 
 std::string trimmed(std::string_view text) {
@@ -574,10 +614,15 @@ core::Result<GalacticObjectFilter> parse_galactic_object_filter(
                 if (found != catalog.names.end()) { filter.type = found->second; continue; }
             }
         }
-        return Result::failure(problem("Find_All_Objects_Of_Type: invalid filter " + std::to_string(index + 1)));
+        auto error = problem("FindAllObjectsOfType -- unknown filter parameter " + std::to_string(index + 1) + ".");
+        error.code = object_filter_error;
+        return Result::failure(std::move(error));
     }
-    if (!filter.player && !filter.type && unrestricted(filter.categories) && unrestricted(filter.properties))
-        return Result::failure(problem("Find_All_Objects_Of_Type requires a filter"));
+    if (!filter.player && !filter.type && unrestricted(filter.categories) && unrestricted(filter.properties)) {
+        auto error = problem("FindAllObjectsOfType -- Expected a filter parameter.");
+        error.code = object_filter_error;
+        return Result::failure(std::move(error));
+    }
     return Result::success(std::move(filter));
 }
 
@@ -653,6 +698,17 @@ struct GalacticActorIndex {
     std::shared_ptr<const sim::galactic::GalacticSnapshot> snapshot;
     std::map<sim::galactic::TypeId, std::vector<std::uint32_t>> by_type;
     std::map<sim::galactic::PlayerId, std::vector<std::uint32_t>> by_owner;
+    // What the batch itself created, as its find-all sees it (without what it removed), for the batch's current write
+    // generation: a script that asks again between writes does not gather it again (IB5). Rebuilt at the next write.
+    struct Created {
+        std::uint64_t generation{};
+        bool built{};
+        std::map<sim::EntityId, const sim::galactic::CensusObject*> all;
+        std::map<sim::galactic::TypeId, std::vector<const sim::galactic::CensusObject*>> by_type;
+        std::map<sim::galactic::PlayerId, std::vector<const sim::galactic::CensusObject*>> by_owner;
+        std::function<bool(sim::EntityId)> removed;
+    };
+    mutable Created created;
 };
 
 namespace {
@@ -692,26 +748,51 @@ core::Result<auth::ValueList> batch_find_all(const GalacticWorldBatch& batch, co
     if (filter.value().type) narrow(index.by_type, *filter.value().type);
     if (filter.value().player) narrow(index.by_owner, *filter.value().player);
 
-    const auto removed = shadow.script_removed_reader();
-    std::map<sim::EntityId, const sim::galactic::CensusObject*> created;
-    if (!shadow.actor_changes().empty()) {
-        const auto births = shadow.created_objects();
-        for (const auto& change : shadow.actor_changes())
-            if (const auto born = births.find(change.actor); born != births.end() && !removed(change.actor))
-                created.insert_or_assign(born->first, born->second);
+    auto& created = index.created;
+    if (!created.built || created.generation != shadow.write_generation()) {
+        created = {};
+        created.removed = shadow.script_removed_reader();
+        if (!shadow.actor_changes().empty()) {
+            const auto births = shadow.created_objects();
+            for (const auto& change : shadow.actor_changes())
+                if (const auto born = births.find(change.actor); born != births.end() && !created.removed(change.actor))
+                    created.all.insert_or_assign(born->first, born->second);
+        }
+        for (const auto& [id, row] : created.all) {
+            created.by_type[row->original_type].push_back(row);
+            created.by_owner[row->owner].push_back(row);
+        }
+        created.generation = shadow.write_generation();
+        created.built = true;
+    }
+    const auto& removed = created.removed;
+    // The batch's own rows the filter can name, as the world's: the smaller of the type's and the owner's.
+    static const std::vector<const sim::galactic::CensusObject*> no_births;
+    std::vector<const sim::galactic::CensusObject*> every_birth;
+    const std::vector<const sim::galactic::CensusObject*>* births = nullptr;
+    const auto pick = [&](const auto& buckets, const auto key) {
+        const auto found = buckets.find(key);
+        const auto* rows = found == buckets.end() ? &no_births : &found->second;
+        if (!births || rows->size() < births->size()) births = rows;
+    };
+    if (filter.value().type) pick(created.by_type, *filter.value().type);
+    if (filter.value().player) pick(created.by_owner, *filter.value().player);
+    if (!births) {
+        for (const auto& [id, row] : created.all) every_birth.push_back(row);
+        births = &every_birth;
     }
     const auto rows = bucket ? bucket->size() : records.size();
     std::vector<sim::galactic::CensusObject> actors; // ascending identity, as the view takes them
-    actors.reserve((bucket ? rows : 0) + created.size());
-    auto birth = created.begin();
+    actors.reserve(births->size() + (bucket ? 0 : rows));
+    auto birth = births->begin();
     for (std::size_t at = 0; at < rows; ++at) {
         const auto& actor = records[bucket ? (*bucket)[at] : at];
-        for (; birth != created.end() && birth->first < actor.id; ++birth) actors.push_back(*birth->second);
-        if (birth != created.end() && birth->first == actor.id) continue; // the batch's own row answers
+        for (; birth != births->end() && (*birth)->id < actor.id; ++birth) actors.push_back(**birth);
+        if (created.all.contains(actor.id)) continue; // the batch's own row answers
         if (!removed(actor.id)) actors.push_back(actor);
     }
-    for (; birth != created.end(); ++birth) actors.push_back(*birth->second);
-    batch.note_query_work((1 + rows + shadow.actor_changes().size()) * auth::host_record_visit_units);
+    for (; birth != births->end(); ++birth) actors.push_back(**birth);
+    batch.note_query_work((1 + rows + births->size()) * auth::host_record_visit_units);
     // A short list is not worth a phase of the pool; the answer is the same either way.
     const sim::InlineExecutor inline_executor;
     return query_galactic_object_view("galactic.object_find_all", args, actors, catalog,
@@ -774,16 +855,20 @@ void add_galactic_despawn_rule(GalacticWorldImmediateRules& rules) {
         if (!type || type->kind != script::foc::handle_type) return Values::failure(problem("Find_First_Object requires an object type"));
         const auto& shadow = batch.shadow();
         std::uint64_t visited = 0;
+        // The batch's rows, gathered once: a step that spawned thousands must not be searched for every actor visited (IB4).
+        const auto removed = shadow.script_removed_reader();
+        const auto actor = shadow.actor_reader();
+        const auto births = shadow.actor_changes().empty()
+            ? std::map<sim::EntityId, const sim::galactic::CensusObject*>{} : shadow.created_objects();
         const auto matches = [&](sim::EntityId id) {
             ++visited;
-            if (shadow.script_removed(id)) return false;
-            const auto* row = shadow.actor(id);
-            if (!row) row = shadow.created_object(id);
+            if (removed(id)) return false;
+            const auto* row = actor(id);
+            if (!row)
+                if (const auto born = births.find(id); born != births.end()) row = born->second;
             return row && !row->dead && !row->delete_pending && row->current_type == type->id;
         };
         sim::EntityId newest{};
-        const auto births = shadow.actor_changes().empty()
-            ? std::map<sim::EntityId, const sim::galactic::CensusObject*>{} : shadow.created_objects();
         for (const auto& change : shadow.actor_changes())
             if (change.actor > newest && births.contains(change.actor) && matches(change.actor)) newest = change.actor;
         if (!newest) {
@@ -1251,6 +1336,7 @@ core::Result<std::shared_ptr<const GalacticObjectScripts>> GalacticObjectScripts
         if (!script) return Result::failure(script.error());
         out->modules_.emplace(path, std::move(script).value());
     }
+    admit_parent_requires(files, out->modules_, std::array<std::string_view, 2>{library_prefix_directory, "Data/Scripts/GameObject/"});
     std::set<sim::galactic::TypeId> seen_types;
     for (const auto& [type, authored] : scripts) {
         auto name = trimmed(authored);
@@ -1564,15 +1650,22 @@ static core::Result<void> register_player_stances(auth::ScriptScheduler& schedul
 }
 
 // GOL-21: object.Attach_Particle_Effect(type or type name[, bone name]) on the galactic hosts, with the original's argument
-// rules: a bad call is reported and answers nothing. The galaxy map draws no script particle yet, so a good call is reported
-// too; the original creates a particle object on the receiver and answers its wrapper.
-static core::Result<void> register_particle_attach(auth::ScriptScheduler& scheduler, const GalacticStoryPlayers& players) {
+// rules: a bad call is reported and answers nothing. The original creates a particle object on the receiver and answers its
+// wrapper; we create none and answer nothing. On the story host (`draws`) a good call is published for the galaxy map to
+// draw; the object host's presentation is not published, so there a good call is reported.
+static core::Result<void> register_particle_attach(auth::ScriptScheduler& scheduler, const GalacticStoryPlayers& players,
+    const bool draws) {
     using Values = core::Result<auth::ValueList>;
     std::set<std::string> types;
+    std::map<std::uint64_t, std::string> names;
     for (const auto* table : {&players.types, &players.unplaced_types})
-        for (const auto& [name, id] : *table) types.insert(upper_text(name));
+        for (const auto& [name, id] : *table) {
+            types.insert(upper_text(name));
+            names.emplace(id, upper_text(name));
+        }
     return scheduler.register_method(script::foc::handle_game_object, "Attach_Particle_Effect",
-            [types = std::move(types)](auth::BindingContext& context, const auth::ValueList& args) -> Values {
+            [types = std::move(types), names = std::move(names), draws](auth::BindingContext& context,
+                const auth::ValueList& args) -> Values {
         const auto refuse = [&](const std::string& what) {
             context.report(auth::codes::script_error, "Attach_Particle_Effect: " + what);
             return Values::success({});
@@ -1583,8 +1676,18 @@ static core::Result<void> register_particle_attach(auth::ScriptScheduler& schedu
         if (!name && !(type && type->kind == script::foc::handle_type)) return refuse("parameter 1 is not a type or a type name");
         if (name && !types.contains(upper_text(*name))) return refuse("unknown game object type " + *name);
         if (args.size() == 3 && !std::get_if<std::string>(&args[2].data)) return refuse("parameter 2 is not a bone name");
-        context.report(auth::codes::unsupported_api,
-            "Attach_Particle_Effect: the galaxy map does not draw script particles; the script continues");
+        if (!draws) {
+            context.report(auth::codes::unsupported_api,
+                "Attach_Particle_Effect: an object script's particle is not drawn on the galaxy map; the script continues");
+            return Values::success({});
+        }
+        const auto* receiver = std::get_if<auth::Handle>(&args[0].data);
+        std::string particle = name ? upper_text(*name) : std::string{};
+        if (type)
+            if (const auto found = names.find(type->id); found != names.end()) particle = found->second;
+        if (receiver && !particle.empty())
+            context.issue_presentation(std::string(verb_particle_attach),
+                {auth::Value::text(std::to_string(receiver->id)), auth::Value::text(particle)});
         return Values::success({});
     });
 }
@@ -1721,7 +1824,7 @@ core::Result<void> register_galactic_object_bindings(auth::ScriptScheduler& sche
     if (auto added = register_player_name(scheduler, players); !added) return added;
     if (auto added = register_player_stances(scheduler, {}); !added) return added;
     if (auto added = register_type_reach(scheduler, players); !added) return added;
-    if (auto added = register_particle_attach(scheduler, players); !added) return added;
+    if (auto added = register_particle_attach(scheduler, players, false); !added) return added;
     if (auto added = register_type_tech_level(scheduler, players); !added) return added;
     // Game_Message: one text key, shown to the local player as urgent advisor text. The advisor/text presentation consumer is
     // not hosted (the same seam as Enable_Advisor_Hints), so the call validates its argument, reports and continues.
@@ -1791,7 +1894,12 @@ core::Result<void> register_galactic_object_bindings(auth::ScriptScheduler& sche
     }); !added) return added;
     if (auto added = scheduler.register_binding("Find_All_Objects_Of_Type", [](auth::BindingContext& context,
             const auth::ValueList& args) -> Values {
-        return context.query_immediate("galactic.object_find_all", args);
+        auto result = context.query_immediate("galactic.object_find_all", args);
+        if (!result && result.error().code == object_filter_error) {
+            context.report(auth::codes::script_warning, result.error().message);
+            return Values::success({}); // RS-01: log the filter and answer nil.
+        }
+        return result;
     }); !added) return added;
     // `TestValid` is the data's own Lua function (the stock base library defines it over the wrapper's `Is_Valid`
     // method), so it is no native binding: a protected native of that name would make every such library fail to load.
@@ -2144,6 +2252,7 @@ core::Result<std::shared_ptr<const GalacticStoryScripts>> GalacticStoryScripts::
         if (!script) return Result::failure(script.error());
         out->modules_.emplace(path, std::move(script).value());
     }
+    admit_parent_requires(files, out->modules_, std::array<std::string_view, 2>{library_prefix_directory, story_directory});
     const auto names_symbol = [](const std::string_view text, std::string_view symbol) {
         const auto word = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
         for (auto at = text.find(symbol); at != std::string_view::npos; at = text.find(symbol, at + 1)) {
@@ -2959,7 +3068,7 @@ static core::Result<auth::ScriptScheduler> build_story_scheduler(const GalacticS
         }); !added) return Result::failure(added.error());
     if (auto added = register_story_world_reads(scheduler.value(), players, reader); !added) return Result::failure(added.error());
     if (auto added = register_player_stances(scheduler.value(), reader); !added) return Result::failure(added.error());
-    if (auto added = register_particle_attach(scheduler.value(), players); !added) return Result::failure(added.error());
+    if (auto added = register_particle_attach(scheduler.value(), players, true); !added) return Result::failure(added.error());
     // GOL-11: Find_All_Objects_Of_Type for the story scripts. The same filter and original-type identity match as the object
     // scripts' query (parse_galactic_object_filter / matches_galactic_object_filter), over the completed world's actors in
     // newest first (RGC-113), like Find_First_Object; births the same story step staged show after the step publishes.
@@ -2968,7 +3077,10 @@ static core::Result<auth::ScriptScheduler> build_story_scheduler(const GalacticS
                 [catalog = players.object_query_catalog, reader](auth::BindingContext& context, const auth::ValueList& arguments) -> core::Result<auth::ValueList> {
             using Values = core::Result<auth::ValueList>;
             auto filter = parse_galactic_object_filter(arguments, *catalog);
-            if (!filter) return Values::failure(filter.error());
+            if (!filter) {
+                context.report(auth::codes::script_warning, filter.error().message);
+                return Values::success({}); // RS-01
+            }
             auto staged = context.query_immediate("galactic.object_find_all", arguments); // SSU-06: with this step's spawns
             if (staged || staged.error().code != auth::codes::missing_api) return staged;
             const auto snapshot = reader ? reader() : nullptr;

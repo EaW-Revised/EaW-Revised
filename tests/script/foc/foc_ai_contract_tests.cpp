@@ -1623,6 +1623,46 @@ void player_ai_admission_contract() {
 }
 
 
+// WGS-136: a side a story plot may switch to an AI player runs nothing until the switch, then plays.
+void switch_control_admission_contract() {
+    tactical::TacticalSetup setup;
+    setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+    std::shared_ptr<auth::ScriptEngine> engine;
+    foc::AiSetup ai_setup;
+    ai_setup.players = {{1, "SYNTHETIC", false, true, ""}, {2, "SYNTHETIC", false, true, ""}};
+    ai_setup.switch_players = {2};
+    ai_setup.freestore_module = "AdmissionProbe.lua";
+    ai_setup.wrap_engine = [&engine](auth::ScriptedTacticalSession&, std::shared_ptr<auth::ScriptEngine> inner) {
+        engine = inner;
+        return eawr::core::Result<std::shared_ptr<auth::ScriptEngine>>::success(std::move(inner));
+    };
+    const std::map<std::string, std::string> modules{
+        {"AdmissionProbe.lua", "function Base_Definitions() ServiceRate=0; UnitServiceRate=0; pumps=0 end\n"
+            "function main() while true do pumps=pumps+1; coroutine.yield(true) end end"},
+        {"data/scripts/library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"}};
+    auto world = tactical::TacticalSession::create(setup);
+    auto session = foc::create_session(std::move(world).value(), ai_setup, modules);
+    expect(session.has_value() && engine, "WGS-136: the switch fixture creates");
+    if (!session || !engine) return;
+    const eawr::sim::InlineExecutor executor;
+    for (unsigned frame = 1; frame <= 8; ++frame) {
+        if (frame == 4) {
+            expect(!engine->admit_battle_ai(2, "OTHER") && !engine->admit_battle_ai(9, ""),
+                "WGS-136: a switch to a type or side that was not prepared is refused");
+            expect(engine->admit_battle_ai(2, ""), "WGS-136: the prepared switch is taken");
+        }
+        expect(session.value().step(executor).has_value(), "WGS-136: the switch fixture steps");
+        auto saved = session.value().save_scripts();
+        auto inspector = foc::prepare_session(ai_setup, modules);
+        expect(saved && inspector && inspector.value().scripts.load(saved.value().scheduler), "WGS-136: freestore state inspects");
+        if (!saved || !inspector) return;
+        auto count = inspector.value().scripts.read_global(foc::freestore_instance(2), "pumps");
+        const unsigned expected = frame < 4 ? 0 : frame - 3;
+        expect(count && count.value() && std::get<Real>(count.value()->data) == ai::real(expected),
+            "WGS-136: the side's free store runs only from the switch on; frame=" + std::to_string(frame));
+    }
+}
+
 void scoring_startup_contract() {
     using Scoring = eawr::platform::BattleScoring;
     {
@@ -2479,6 +2519,7 @@ int main(int argc, char** argv) {
         else if (mode == "--spending-pad-states") spending_pad_states();
         else if (mode == "--spending-wallet") spending_wallet_reservations();
         else if (mode == "--spending-pad-refunds") spending_pad_refunds();
+        else if (mode == "--pad-built-structure") pad_built_structure_joins_no_taskforce();
         else if (mode == "--reachable-target") { reachable_target_contract(); find_target_reach_contract(); retail_soft_error_contract(); }
         else if (mode == "--installed-galactic-freestore") installed_galactic_freestore();
         else if (mode == "--installed-tsw-plan") installed_stock_fire_death_star();
@@ -2491,6 +2532,7 @@ int main(int argc, char** argv) {
     }
     mode_world_contract();
     player_ai_admission_contract();
+    switch_control_admission_contract();
     scoring_startup_contract();
     tactical_player_streams();
     player_runtime_ownership();
@@ -2519,6 +2561,7 @@ int main(int argc, char** argv) {
     freestore_unit_service();
     time_till_dead_bindings();
     hull_read_bindings();
+    hardpoint_mesh_lowest_type();
     type_range_and_hero_bindings();
     battle_object_bindings();
     layering_object_bindings();
@@ -2548,6 +2591,7 @@ int main(int argc, char** argv) {
     shared_view_formation_join();
     shared_input_prepasses();
     threat_preparation();
+    threat_unscoped_cache_equality();
     threat_flat_storage();
     plan_definition_paths();
     mounted_ai_discovery();
@@ -2560,6 +2604,7 @@ int main(int argc, char** argv) {
     taskforce_definitions();
     named_team_authored_order();
     category_team_table_order();
+    region_targets_camera_box();
     required_category_unions();
     scheduler_reads();
     optional_taskforce_startup();
@@ -2568,10 +2613,12 @@ int main(int argc, char** argv) {
     hazard_plan_events();
     squadron_ability_context();
     squadron_lost_order_context();
+    squadron_escort_underway_context();
     squadron_target_in_range();
     buzz_droids_lua_point();
     buzz_droids_lua_point(true);
     barrage_lua_point();
+    spread_out_script_is_space_only();
     corrupt_systems_stand_in();
     corrupt_systems_cluster_coordinates();
     point_defence_stand_in();
@@ -2611,6 +2658,7 @@ int main(int argc, char** argv) {
     production_lifecycle();
     spending_pad_states();
     spending_pad_refunds();
+    pad_built_structure_joins_no_taskforce();
     spending_wallet_reservations();
     allied_resource_upgrade_selection();
     completed_purchases_are_available();

@@ -47,6 +47,36 @@ std::optional<math::Fixed> time_to_death(const DurabilityProfile& profile, const
     return result;
 }
 
+void remember_attacker(DurabilityState& state, const EntityId attacker, const math::Fixed lost) {
+    if (attacker == invalid_entity_id || lost.raw() <= 0) return;
+    const auto at = std::lower_bound(state.attackers.begin(), state.attackers.end(), attacker,
+        [](const AttackerDamage& entry, const EntityId id) { return entry.attacker < id; });
+    if (at == state.attackers.end() || at->attacker != attacker) {
+        state.attackers.insert(at, AttackerDamage{attacker, lost});
+        return;
+    }
+    math::Fixed sum;
+    at->amount = math::try_add(at->amount, lost, sum) ? sum
+        : math::Fixed::from_raw(std::numeric_limits<std::int64_t>::max());
+}
+
+bool damaged_by(const DurabilityState& state, const EntityId attacker) noexcept {
+    const auto at = std::lower_bound(state.attackers.begin(), state.attackers.end(), attacker,
+        [](const AttackerDamage& entry, const EntityId id) { return entry.attacker < id; });
+    return at != state.attackers.end() && at->attacker == attacker;
+}
+
+void decay_attackers(const DurabilityProfile& profile, const math::Fixed share, DurabilityState& state) noexcept {
+    if (state.attackers.empty()) return;
+    math::Fixed step;
+    if (!math::try_multiply(math::Fixed::from_raw(profile.max_hull.raw() + profile.max_shields.raw()), share, step))
+        step = math::Fixed::from_raw(std::numeric_limits<std::int64_t>::max());
+    std::erase_if(state.attackers, [step](AttackerDamage& entry) {
+        entry.amount = math::Fixed::from_raw(entry.amount.raw() - step.raw());
+        return entry.amount.raw() <= 0;
+    });
+}
+
 core::Result<std::uint32_t> heal_health(const DurabilityProfile& profile, DurabilityState& state,
     const math::Fixed percent, const math::Fixed amount) {
     std::uint32_t picked = hull_target;

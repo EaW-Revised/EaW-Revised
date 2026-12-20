@@ -31,6 +31,7 @@
 
 namespace eawr::presentation::shader_material::routing { struct Surface; }
 
+#include <unordered_set>
 #include <godot_cpp/classes/global_constants.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/image.hpp>
@@ -201,6 +202,7 @@ public:
         RID shader{};         // the fog variant while attached; owned unless `shared_shader` is set
         std::shared_ptr<const CachedShader> shared_shader{}; // set when the variant lives in the shader cache
         RID material{};       // the material registered with the fog backend
+        std::optional<assets::Vec3f> land_prop_rgb{}; // retained across detach and residency changes
     };
     struct ExternalFogConsumer final {
         RID material;
@@ -448,7 +450,8 @@ public:
 
     void reset_fog_stream(const std::uint64_t stream);
 
-    [[nodiscard]] core::Result<void> declare_fog_consumer(const sim::AssetId asset_id);
+    [[nodiscard]] core::Result<void> declare_fog_consumer(sim::AssetId asset_id,
+        std::optional<assets::Vec3f> land_prop_rgb);
 
     [[nodiscard]] core::Result<GodotRenderer::ExternalFogHandle> register_external_fog_material(
         const RID& material, const RID& shader);
@@ -532,6 +535,7 @@ public:
                                                          const std::array<float, 3>& value);
     [[nodiscard]] core::Result<void> set_material_priority(sim::AssetId asset_id, std::int32_t priority);
     void set_light_scale(sim::EntityId entity_id, const std::array<float, 3>& rgb);
+    void set_tread_offset(sim::EntityId entity_id, const std::array<float, 2>& offset);
     void apply_light_scale(RenderingServer& rendering, sim::EntityId entity_id, const Instance& instance) const;
     void set_unit_colorization(sim::EntityId entity_id, const std::array<float, 3>& rgb);
     void clear_unit_colorization(sim::EntityId entity_id);
@@ -634,7 +638,7 @@ private:
     [[nodiscard]] static std::optional<std::string> fog_uniform_problem(
         RenderingServer& rendering, const RID& shader);
 
-    [[nodiscard]] static std::optional<std::string> derived_fog_source(const Resource& resource);
+    [[nodiscard]] static std::optional<std::string> derived_fog_source(const Resource& resource, bool land_prop = false);
 
     [[nodiscard]] static std::optional<GodotRenderer::FogConsumerKind> fog_consumer_kind(
         RenderingServer& rendering, const Resource& resource, const bool derive_legacy,
@@ -717,6 +721,10 @@ private:
         std::span<const std::uint8_t> changes = {}, SkinPoseWork* work = nullptr,
         SkinWriteCensus* census = nullptr, std::size_t path = 1);
 
+    // Billboard instances set_camera re-aims: walking every instance each frame cost ~1.5 ms in an 8-player
+    // battle. Candidates are noted when an instance gets its asset and dropped lazily once gone or not billboarded;
+    // an upload that gives a resource billboard bones makes the next set_camera rebuild the set from all instances.
+    void note_billboard_candidate(sim::EntityId entity, sim::AssetId asset);
     void refresh_billboards(RenderingServer& rendering, const sim::EntityId entity,
                             const Instance& instance, const Resource& resource);
 
@@ -802,6 +810,8 @@ private:
     RID viewport_;
     RID camera_;
     Transform3D view_transform_;
+    std::unordered_set<sim::EntityId> billboard_candidates_;
+    bool billboard_candidates_stale_ = true;
     RID environment_;
     stored_output::Compositor stored_compositor_;
     // Declared before resources so it also outlives their digest futures.
@@ -890,6 +900,7 @@ private:
     BillboardPoseScratch<Transform3D> billboard_pose_;
     // Per-entity light scale RGB (set_light_scale); absent means (1, 1, 1).
     std::unordered_map<sim::EntityId, std::array<float, 3>> light_scales_;
+    std::unordered_map<sim::EntityId, std::array<float, 2>> tread_offsets_;
     // Allocated once per coloured piece, retained while capture progress changes.
     std::unordered_map<sim::EntityId, std::array<float, 3>> colorizations_;
     // #9390: capture hologram colour and fill (set_unit_hologram); absent means the authored values.

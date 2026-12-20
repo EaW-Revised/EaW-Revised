@@ -30,10 +30,48 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
     // multiplayer tactical game); an absent style is invalid and never automatic. A campaign scene keeps its
     // own Space_Automatic admission.
     const auto battlefield_style = child_text("Activation_Style");
+    // LC-108: an unknown, repeated or nested field cannot silently turn a
+    // paid handler into a subset of its authored effect. WHE-16 permits an
+    // omitted category (zero), and either selector may be empty.
+    const auto complete_handler = [&](const auto& supported) {
+        return std::all_of(node.children.begin(), node.children.end(), [&](const auto& field) {
+            if (!field.children.empty() || std::count_if(node.children.begin(), node.children.end(),
+                [&](const auto& other) { return iequals(field.name, other.name); }) != 1) return false;
+            if (iequals(field.name, "Activation_Style")) return true;
+            if (iequals(field.name, "Initially_Enabled")) return boolean(trim(field.raw_text)).value_or(false);
+            if (iequals(field.name, "Stacking_Category")) {
+                const auto category = number(trim(field.raw_text));
+                return category && category->raw() >= 0 && category->raw() % Fixed::scale == 0
+                    && category->trunc_to_integer() <= std::numeric_limits<std::uint32_t>::max();
+            }
+            return supported(field);
+        });
+    };
+    // WBR-02: these switches belong to the battlefield handler only.
+    const bool land_capture = !input_.campaign_scene && input_.domain == sim::tactical::BattleDomain::land
+        && iequals(unit.xml_type, "UpgradeObject") && iequals(node.name, "Battlefield_Modifier_Ability")
+        && iequals(battlefield_style, "Ground_Automatic")
+        && complete_handler([](const auto& field) {
+            if (iequals(field.name, "Apply_To_All_Allies") || iequals(field.name, "Reverse_Application_Logic"))
+                return boolean(trim(field.raw_text)).has_value();
+            return iequals(field.name, "Capture_Point_Time_Multiplier") && number(field.raw_text).has_value();
+        });
+    // LR5-10: the held deployment card. Land arrivals have no elevated vulnerability to
+    // disable, so the switch is admitted beside the unload multiplier and needs no state.
+    const bool land_deploy = !input_.campaign_scene && input_.domain == sim::tactical::BattleDomain::land
+        && iequals(unit.xml_type, "UpgradeObject") && iequals(node.name, "Battlefield_Modifier_Ability")
+        && iequals(battlefield_style, "Ground_Automatic")
+        && std::any_of(node.children.begin(), node.children.end(),
+            [](const auto& field) { return iequals(field.name, "Reinforcement_Deploy_Time_Multiplier"); })
+        && complete_handler([](const auto& field) {
+            if (iequals(field.name, "Apply_To_All_Allies") || iequals(field.name, "Disable_Reinforcement_Vulnerability"))
+                return boolean(trim(field.raw_text)).has_value();
+            return iequals(field.name, "Reinforcement_Deploy_Time_Multiplier") && number(field.raw_text).has_value();
+        });
     const bool admitted = input_.campaign_scene
         ? (iequals(node.name, "Enhance_Defense_Ability") || iequals(node.name, "Battlefield_Modifier_Ability"))
             && iequals(battlefield_style, automatic_activation_name(input_.domain))
-        : space_reveal && !battlefield_style.empty()
+        : (space_reveal || land_capture || land_deploy) && !battlefield_style.empty()
             && sim::tactical::automatic_ability_style(battlefield_style, input_.domain, true);
     if (admitted) {
         BattlefieldBonus bonus; bonus.name = name;
@@ -63,10 +101,11 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
                 bonus.stealth_delta = delta_of("Stealth_Duration_Multiplier");
                 bonus.capture_delta = delta_of("Capture_Point_Time_Multiplier");
                 bonus.special_weapons = boolean(child_text("Enable_Special_Weapons")).value_or(false);
+                if (land_deploy) bonus.deploy_delta = delta_of("Reinforcement_Deploy_Time_Multiplier");
             }
         }
         if (bonus.defence != Fixed{} || bonus.reveal_delta != Fixed{} || bonus.stealth_delta != Fixed{}
-            || bonus.capture_delta != Fixed{} || bonus.special_weapons)
+            || bonus.capture_delta != Fixed{} || bonus.deploy_delta != Fixed{} || bonus.special_weapons)
             unit.production.battlefield_bonuses.push_back(std::move(bonus));
     }
     if (iequals(node.name, "Battlefield_Modifier_Ability") && iequals(child_text("Activation_Style"), automatic_activation_name(input_.domain))) {
@@ -114,13 +153,35 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
         constexpr std::string_view tags[]{"Health_Bonus_Percentage", "Damage_Bonus_Percentage",
             "Energy_Pool_Bonus_Percentage", "Shield_Bonus_Percentage", "Defense_Bonus_Percentage",
             "Movement_Speed_Bonus_Percentage", "Fire_Range_Bonus_Percentage"};
-        // WAB-11: recharge has no CombatBonuses slot. Leave the node in inactive_abilities
-        // without a matching decoded bonus, even when it also authors a supported stat.
+        // WAB-11: a land upgrade changes the duration at the next recharge start.
         const bool research = input_.domain == sim::tactical::BattleDomain::land
             && (iequals(unit.xml_type, "UpgradeObject") || has_behavior(object, "DUMMY_UPGRADE"));
         if (research) {
-            const auto recharge = child_text("Ability_Recharge_Bonus_Percentage");
-            if (!recharge.empty() && number(recharge) != Fixed{}) return;
+            constexpr std::string_view recharge_tag = "Ability_Recharge_Bonus_Percentage";
+            const auto recharge = child_text(recharge_tag);
+            if (!input_.campaign_scene) {
+                // AbilityFields returns only the first value and conflates absent and empty.
+                // A leading zero must never hide a second recharge effect.
+                bool seen = false;
+                for (const auto& field : node.children) {
+                    if (!iequals(field.name, recharge_tag)) continue;
+                    if (seen || recharge.empty() || !field.children.empty()) return;
+                    seen = true;
+                }
+            }
+            if (!recharge.empty()) {
+                const auto value = number(recharge);
+                if (!value || (input_.campaign_scene && *value != Fixed{})) return;
+                bonus.ability_recharge = *value;
+            }
+            // LC-108: ordinary stat handlers retain their metadata tolerance.
+            if (bonus.ability_recharge != Fixed{} && !complete_handler([&](const auto& field) {
+                if (iequals(field.name, "Applicable_Unit_Types") || iequals(field.name, "Applicable_Unit_Categories"))
+                    return true;
+                if (iequals(field.name, recharge_tag)) return true;
+                for (const auto tag : tags) if (iequals(field.name, tag)) return number(field.raw_text).has_value();
+                return false;
+            })) return;
         }
         for (std::size_t index = 0; index < bonus.percentages.size(); ++index) {
             bonus.percentages[index] = real(unit.id, tags[index], child_text(tags[index])).value_or(Fixed{});
@@ -128,6 +189,11 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
         unit.production.combat_bonuses.push_back(std::move(bonus));
     } else if (iequals(node.name, "Enable_Ability")) {
         // WRB-05: the upgrade object's switch for a nested ability of its holder's units.
+        if (input_.domain == sim::tactical::BattleDomain::land && !input_.campaign_scene) {
+            // Leave conditional or otherwise unsupported switches inactive.
+            if (!child_text.only_unique_fields({"Ability_Name", "Applicable_Unit_Types", "Applicable_Unit_Categories",
+                    "Affects_All_Allies"}) || !boolean(child_text("Affects_All_Allies")).has_value()) return;
+        }
         AbilityEnable enable;
         enable.ability_name = child_text("Ability_Name");
         enable.types = tokens(child_text("Applicable_Unit_Types"));

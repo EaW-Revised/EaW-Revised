@@ -1629,12 +1629,15 @@ end
     expect(owners(run, "Both") == "C" && owners(run, "NoMatch").empty(),
         "player and type combine; a property nothing carries answers an empty table");
 
-    // A name that is no type, category or property is a fault of the asking thread, named; it is never an empty answer.
-    auto bad = run_scripted(root, "find_all_bad", "function main() Find_All_Objects_Of_Type(\"No_Such_Name\") end\n", false, 4242, executor, players,
+    // RS-01: an unrecognized filter warns and answers nil, so the calling thread continues.
+    auto bad = run_scripted(root, "find_all_bad", "function main() if Find_All_Objects_Of_Type(\"No_Such_Name\") ~= nil or Find_All_Objects_Of_Type() ~= nil then error('expected nil') end Continued = true end\n", false, 4242, executor, players,
         [&] { return published; });
-    bool refused = false;
-    for (const auto& diagnostic : bad.first.diagnostics) refused = refused || diagnostic.message.find("Find_All_Objects_Of_Type: invalid filter 1") != std::string::npos;
-    expect(refused, "an unknown filter name is a named script fault");
+    bool refused = false, missing = false;
+    for (const auto& diagnostic : bad.first.diagnostics) {
+        refused = refused || diagnostic.message.find("FindAllObjectsOfType -- unknown filter parameter 1.") != std::string::npos;
+        missing = missing || diagnostic.message.find("FindAllObjectsOfType -- Expected a filter parameter.") != std::string::npos;
+    }
+    expect(refused && missing && flag_global(bad, "Continued"), "invalid filters warn, answer nil, and the script continues");
 
     // No vocabulary: the call keeps its named unbound fault, as before.
     cpn::GalacticStoryPlayers bare = players; bare.object_query_catalog.reset();
@@ -3104,6 +3107,14 @@ end
         expect(text_of(run, "PlanetTypeName") == "PROBE_PLANET" && flag_global(run, "PlanetTypeIsLookup") && text_of(run, "ShipTypeName") == "PROBE_SHIP",
             "Get_Type answers a planet's original type and a unit's, the wrapper Find_Object_Type returns, and its Get_Name the stored upper-case type name (WGA-312, RGC-30)");
         expect(flag_global(run, "ParticleAttached"), "the story host binds Attach_Particle_Effect on a planet (GOL-21)");
+        std::size_t particles = 0;
+        for (const auto& command : run.first.presentation) {
+            if (command.verb != cpn::verb_particle_attach) continue;
+            const auto* object = command.arguments.size() == 2 ? std::get_if<std::string>(&command.arguments[0].data) : nullptr;
+            const auto* type = command.arguments.size() == 2 ? std::get_if<std::string>(&command.arguments[1].data) : nullptr;
+            if (object && *object == std::to_string(ids.front()) && type && *type == "PROBE_SHIP") ++particles;
+        }
+        expect(particles == 1, "and publishes that planet and the particle type for the galaxy map, as presentation only (GOL-21)");
         expect(flag_global(run, "PlanetFrigate"), "planet Is_Category uses its authored type mask");
         expect(flag_global(run, "ShipCorvette") && flag_global(run, "ShipUnion") && flag_global(run, "ShipNotFrigate")
                 && flag_global(run, "UnknownCategoryFails"),

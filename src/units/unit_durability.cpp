@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -283,6 +284,7 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
     damage.asteroid_rate = scalar("Asteroid_Field_Damage_Rate").value_or(Fixed{});
     damage.ion_storm_disable_seconds = scalar("Ion_Storm_Shield_Disable_Time").value_or(Fixed{});
     if (tables.domain == tactical::BattleDomain::space) {
+        damage.attacker_decay = scalar("AI_SpaceThreatDecayStep").value_or(Fixed::from_raw(Fixed::scale)); // WTA-30
         for (const auto& unit : tables.units) {
             if (unit.under_construction && type_selection.keeps(unit))
                 damage.under_construction_types.push_back(assets::object_type_crc(unit.id));
@@ -407,7 +409,12 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
         profile.armor_type = types.armor(unit.armor_type);
         profile.shield_armor_type = types.armor(unit.shield_armor_type);
         bool zero_health_hardpoint = false;
-        for (const auto& hardpoint : unit.hardpoints) {
+        // Mixed hosts need a full index-aligned span, including non-destroyable weapons
+        // and holes. Ordinary land mounts alone still allocate no part state.
+        const bool has_parts = tables.domain != tactical::BattleDomain::land
+            || std::any_of(unit.hardpoints.begin(), unit.hardpoints.end(), [](const auto& part) { return part.destroyable; });
+        const auto parts = has_parts ? std::span<const Hardpoint>{unit.hardpoints} : std::span<const Hardpoint>{};
+        for (const auto& hardpoint : parts) {
             tactical::HardpointProfile entry;
             entry.role = role(hardpoint.type);
             entry.destroyable = hardpoint.destroyable;

@@ -61,6 +61,7 @@ inline constexpr std::size_t turn_right_half = 23;
 inline constexpr std::size_t turn_right_quarter = 24;
 inline constexpr std::size_t walk_move = 66;
 inline constexpr std::size_t crouch_move = 67;
+inline constexpr std::size_t crouch_idle = 71;
 inline constexpr std::size_t attack = 5;
 inline constexpr std::size_t attack_idle = 6;
 inline constexpr std::size_t die = 7;
@@ -74,7 +75,8 @@ static_assert(clip_type_names[clip_types::turn_left] == "TURNL" && clip_type_nam
     && clip_type_names[clip_types::move_end_last] == "MOVE_ENDFOUR" && clip_type_names[clip_types::turn_left_half] == "TURNL_HALF"
     && clip_type_names[clip_types::turn_left_quarter] == "TURNL_QUARTER" && clip_type_names[clip_types::turn_right_half] == "TURNR_HALF"
     && clip_type_names[clip_types::turn_right_quarter] == "TURNR_QUARTER" && clip_type_names[clip_types::walk_move] == "WALKMOVE"
-    && clip_type_names[clip_types::crouch_move] == "CROUCHMOVE", "the land clip type constants name the table's types");
+    && clip_type_names[clip_types::crouch_move] == "CROUCHMOVE" && clip_type_names[clip_types::crouch_idle] == "CROUCHIDLE",
+    "the land clip type constants name the table's types");
 
 // The logical ALA paths of `model_path`'s clips of `type`: the model's
 // directory and stem (or `anim_override`'s stem, the *_Model_Anim_Override_Name

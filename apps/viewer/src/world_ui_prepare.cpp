@@ -1,4 +1,5 @@
 #include "world_ui_view.hpp"
+#include "land_hardpoint_ui.hpp"
 #include "menu_timeline.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "family_textures.hpp"
@@ -194,6 +195,56 @@ void WorldUiView::refresh_owner_roster(const LiveSessionView& live) {
     }
 }
 
+// WU-02b (ShadowBlobMaterials.xml, BlobStencilMasked.fx): a land ring is two passes. The first marks the stencil over the
+// material's cut-out disc (inside the ring art), the second draws the ring where no selected unit's disc is, so the rings
+// of neighbouring squads merge into one outline. The mark sorts after the occlusion silhouettes (-3, -2), so it cannot
+// disturb their value.
+Ref<ShaderMaterial> WorldUiView::land_ring_material(const vfs::Vfs& filesystem, const std::string& material,
+                                                    std::string* texture_name) {
+    const auto load = [&](const std::string_view texture_tag, std::string* name) -> Ref<ImageTexture> {
+        const auto texture = ui::selection_blob_texture(filesystem, material, texture_tag);
+        if (!texture) return {};
+        std::string stem = *texture;
+        const auto dot = stem.find_last_of('.');
+        if (dot != std::string::npos) stem.resize(dot);
+        auto art = standalone(filesystem, stem);
+        if (art.is_valid()) {
+            land_ring_art_.push_back(art);
+            if (name) *name = *texture;
+        }
+        return art;
+    };
+    const auto pass = [&](const char* code, const int priority) {
+        Ref<Shader> shader;
+        shader.instantiate();
+        shader->set_code(code);
+        land_ring_shaders_.push_back(shader);
+        Ref<ShaderMaterial> result;
+        result.instantiate();
+        result->set_shader(shader);
+        result->set_render_priority(priority);
+        return result;
+    };
+    const auto ring = load("Texture_Name_2", texture_name);
+    if (ring.is_null()) return {};
+    auto draw = pass("shader_type spatial; render_mode unshaded, depth_draw_never, cull_disabled, fog_disabled, blend_mix; "
+                     "stencil_mode read, compare_not_equal, 32; "
+                     "uniform sampler2D ring : source_color, repeat_disable, filter_linear_mipmap; "
+                     "uniform vec4 tint : source_color; "
+                     "void fragment() { vec4 art = texture(ring, UV); ALBEDO = art.rgb * tint.rgb; ALPHA = art.a * tint.a; }", 0);
+    draw->set_shader_parameter("ring", ring);
+    draw->set_shader_parameter("tint", colour(ring_tint_));
+    const auto cutout = load("Texture_Name", nullptr);
+    if (cutout.is_null()) return draw;
+    auto mask = pass("shader_type spatial; render_mode unshaded, depth_draw_never, cull_disabled, fog_disabled, blend_mix; "
+                     "stencil_mode write, compare_always, 32; "
+                     "uniform sampler2D cutout : repeat_disable, filter_linear; "
+                     "void fragment() { if (texture(cutout, UV).a < 0.5) { discard; } ALBEDO = vec3(0.0); ALPHA = 0.0; }", -1);
+    mask->set_shader_parameter("cutout", cutout);
+    mask->set_next_pass(draw);
+    return mask;
+}
+
 void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catalog, const LiveSessionView& live,
                           const std::shared_ptr<GodotShaderCache>& shaders, const EnqueueLoadStep* enqueue) {
     // What the parts share. With `enqueue` each part is a load step (the unit types in slices of a few milliseconds);
@@ -226,6 +277,24 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
     highlights_->prepare(filesystem, catalog, shaders);
     settings_ = ui::world_ui_settings(filesystem);
     unresolved_.insert(unresolved_.end(), settings_.diagnostics.begin(), settings_.diagnostics.end());
+    // LC-02: even a vehicle with no team has a command wrapper. Only an
+    // actual team uses the team offset and the container's bracket settings.
+    land_team_bars_.clear();
+    if (live.land_terrain() && live.tables()) {
+        for (const auto& company : live.tables()->land_companies) {
+            if (company.members.empty() || !company.members.front().create_team) continue;
+            auto& style = land_team_bars_[battle::type_id(company.id)];
+            if (company.team_type.empty()) continue;
+            if (const auto team = catalog.resolve(company.team_type, data::Category::game_object)) {
+                if (const auto size = number(tag(team.value(), "GUI_Bracket_Size")); size && *size >= 0 && *size <= 2)
+                    style.size = ui::bar_size({}, static_cast<int>(*size));
+                style.hide_health_bar = yes(tag(team.value(), "GUI_Hide_Health_Bar"));
+                style.bounds_scale = number(tag(team.value(), "GUI_Bounds_Scale")).value_or(1.0F);
+                if (const auto box = number(tag(team.value(), "Select_Box_Scale")))
+                    style.circle_side = ui::selection_circle_side(*box, number(tag(team.value(), "Scale_Factor")).value_or(1.0F));
+            }
+        }
+    }
     // WU-51/52: resolve text and fonts once; the reticle pass only selects a cached name.
     auto& text_database = run->text_database;
     if (auto loaded = data::ui::load_language_text_database(filesystem, "ENGLISH")) {
@@ -365,30 +434,24 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
     }
     // #7191: the land ring's own art (the material's ring texture), drawn draped on the ground. A
     // faction that names no land material, or art that does not resolve, uses the space ring.
-    land_ring_.unref();
-    land_ring_material_.unref();
+    land_ring_art_.clear();
+    land_ring_shaders_.clear();
     land_ring_source_ = land_material;
     land_ring_texture_.clear();
-    const auto land_texture = ui::selection_blob_texture(filesystem, land_material);
-    if (land_texture) {
-        std::string stem = *land_texture;
-        const auto dot = stem.find_last_of('.');
-        if (dot != std::string::npos) stem.resize(dot);
-        land_ring_ = standalone(filesystem, stem);
-        if (land_ring_.is_valid()) {
-            land_ring_texture_ = *land_texture;
-            land_ring_material_.instantiate();
-            land_ring_material_->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
-            land_ring_material_->set_transparency(BaseMaterial3D::TRANSPARENCY_ALPHA);
-            land_ring_material_->set_cull_mode(BaseMaterial3D::CULL_DISABLED);
-            land_ring_material_->set_texture(BaseMaterial3D::TEXTURE_ALBEDO, land_ring_);
-            land_ring_material_->set_albedo(colour(ring_tint_));
-            land_ring_material_->set_flag(BaseMaterial3D::FLAG_DISABLE_FOG, true);
-        }
-    }
-    if (!land_ring_.is_valid()) {
+    land_ring_material_ = land_ring_material(filesystem, land_material, &land_ring_texture_);
+    if (land_ring_material_.is_null()) {
         unresolved_.push_back("land selection material " + (land_material.empty() ? std::string("missing") : land_material)
             + " or its texture did not resolve; space ring used");
+    }
+    // WU-02c: the faction's land material for garrison units.
+    land_garrison_material_.unref();
+    if (auto object = catalog.resolve(faction, data::Category::faction)) {
+        const auto named = tag(object.value(), "Land_Mode_Garrison_Selection_Blob_Material_Name");
+        if (!named.empty()) {
+            land_garrison_material_ = land_ring_material(filesystem, named, nullptr);
+            if (land_garrison_material_.is_null())
+                unresolved_.push_back("land garrison selection material " + named + " did not resolve; ordinary ring used");
+        }
     }
 
     // The target-area overlay uses the local faction's named material and its own scale and tint.
@@ -494,8 +557,8 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
     const auto types = [this, run, &filesystem, &catalog, &live](const double budget_ms) -> bool {
         const auto started = std::chrono::steady_clock::now();
         const units::UnitTables* tables = live.tables();
-        const sim::tactical::CombatTable* combat = live.combat();
-        const sim::tactical::DurabilityTable* durability = live.durability();
+        const sim::tactical::CombatTable* combat = live.effects_combat();
+        const sim::tactical::DurabilityTable* durability = live.world_durability();
         if (tables == nullptr) return true;
         auto& blob_textures = run->blob_textures;
         for (; run->next_type < tables->units.size(); ++run->next_type) {
@@ -537,7 +600,13 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
         }
         for (std::size_t slot = 0; slot < std::min(type.abilities.size(), ui_type.abilities.size()); ++slot) {
             ui_type.abilities[slot] = ui::ability_index(type.abilities[slot].type);
-            ui_type.ability_regions[slot] = atlas_region(std::string(ui::ability_icon(ui_type.abilities[slot])));
+            // WU-44: the unit's authored Alternate_Icon_Name, as on its button and card.
+            run->cache_art(ui::ability_card_looks(type.id, ui_type.abilities[slot], &catalog, nullptr).icon);
+            auto& icon = ui_type.ability_icons[slot];
+            icon = ui::resolved_ability_icon(type.id, ui_type.abilities[slot], &catalog,
+                [this](const std::string_view name) { return atlas_region(std::string(name)).has_value(); });
+            ui_type.ability_regions[slot] = atlas_region(icon);
+            ui_type.ability_textures[slot] = art_texture(icon);
         }
         std::string ship_class;
         std::optional<int> bracket;
@@ -557,12 +626,7 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
             unresolved_.push_back("type " + type.id + ": " + core::format_diagnostic(object.error()));
         }
         ui_type.bar = ui::bar_size(ship_class, bracket);
-        const sim::tactical::CombatProfile* profile = nullptr;
-        if (combat != nullptr) {
-            for (const auto& candidate : combat->profiles) {
-                if (candidate.type_id == id) profile = &candidate;
-            }
-        }
+        const auto* profile = combat ? combat->find(id) : nullptr;
         const sim::tactical::DurabilityProfile* health = durability != nullptr ? durability->find(id) : nullptr;
         for (std::size_t index = 0; index < type.hardpoints.size(); ++index) {
             const units::Hardpoint& source = type.hardpoints[index];
@@ -580,7 +644,12 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
                 hardpoint.art = art->second;
             }
             hardpoint.targetable = source.targetable;
-            if (profile != nullptr) {
+            if (tables->domain == sim::tactical::BattleDomain::land) {
+                if (source.attachment.position) {
+                    hardpoint.land_bone = land_reticle_bone(profile, health, index, source.attachment.owner_bone_index);
+                    hardpoint.land_bind = *source.attachment.position;
+                }
+            } else if (profile != nullptr) {
                 for (const auto& point : profile->hardpoints) {
                     if (point.hardpoint != index) continue;
                     hardpoint.local = {to_float(point.position.x), to_float(point.position.y), to_float(point.position.z)};

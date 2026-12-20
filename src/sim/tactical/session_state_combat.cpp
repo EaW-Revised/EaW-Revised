@@ -182,6 +182,23 @@ void TacticalSession::Impl::append_canonical_damage_tracking_state(std::vector<s
         }
 }
 
+void TacticalSession::Impl::append_canonical_attacker_damage_state(std::vector<std::uint8_t>& bytes, const std::span<const LiveUnit> units, const CanonicalCounts* counts) const {
+        const auto remembers = [](const LiveUnit& unit) { return unit.durability && !unit.durability->attackers.empty(); };
+        if (const auto remembering = (counts ? counts->remembering : static_cast<std::uint64_t>(std::count_if(units.begin(), units.end(), remembers))); remembering != 0) {
+            bytes.insert(bytes.end(), attacker_damage_tag.begin(), attacker_damage_tag.end());
+            sim::detail::append_u64(bytes, remembering);
+            for (const auto& unit : units) {
+                if (!remembers(unit)) continue;
+                sim::detail::append_u64(bytes, unit.state.entity_id);
+                sim::detail::append_u64(bytes, unit.durability->attackers.size());
+                for (const auto& entry : unit.durability->attackers) {
+                    sim::detail::append_u64(bytes, entry.attacker);
+                    sim::detail::append_i64(bytes, entry.amount.raw());
+                }
+            }
+        }
+}
+
 void TacticalSession::Impl::append_canonical_command_bonuses_state(std::vector<std::uint8_t>& bytes) const {
         if (!command_ledger.sources.empty()) {
             // Coordinator-reserved HBON; station-only sessions keep their exact encoding.

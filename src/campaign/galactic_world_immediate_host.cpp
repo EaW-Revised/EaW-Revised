@@ -1,4 +1,5 @@
 #include "eawr/campaign/galactic_world_immediate_host.hpp"
+#include "eawr/core/gc_profile.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
 #include "eawr/script/numeric/q24_boundary.hpp"
 #include "../script/foc/galactic_ai_economic_replay.hpp"
@@ -40,8 +41,11 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
     std::map<std::pair<gc::PlayerId, gc::PlayerId>, bool> stances;
     mutable std::uint64_t scanned{};
     mutable std::shared_ptr<const GalacticActorIndex> index; // derived from the published world; a clone shares it
+    // The shadow as captured and every admitted action since, in order: what a refused creation is taken back to.
+    gc::GalacticSession::NativeActionShadow captured;
+    std::vector<std::pair<std::string, auth::ValueList>> admitted;
     WorldBatch(std::shared_ptr<const Shared> owner, gc::GalacticSession::NativeActionShadow shadow)
-        : shared(std::move(owner)), batch(std::move(shadow)) {}
+        : shared(std::move(owner)), batch(shadow), captured(std::move(shadow)) {}
 
     gc::GalacticSession::NativeActionShadow& shadow() noexcept override { return batch; }
     const gc::GalacticSession::NativeActionShadow& shadow() const noexcept override { return batch; }
@@ -84,8 +88,9 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
         const auto& placement = shared->rules.placement;
         const auto first_birth = batch.actor_changes().size();
         // The creation writes into this batch before the refusals below can look at it; a refused spawn gives the batch back
-        // as it was (the shadow is copy-on-write, so the copy costs nothing until the creation writes).
-        const auto before_creation = batch;
+        // as it was, by replaying the admitted actions (restore_admitted). No copy is kept from before each creation: that
+        // made every creation copy the whole batch, a cost growing with the creations before it (#10829).
+        std::optional<gc_profile::Scope> part(std::in_place, gc_profile::Phase::spawn_create);
         auto made = batch.create_force({request.player, request.target, request.type, {}}, [&](const auto& view, auto frontier) {
             auto placed = placement(request, view, frontier);
             if (placed) placed.value().announce_construction = true; // RGC-91
@@ -94,18 +99,20 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
         if (!made) return Values::failure(made.error());
         // The AI reads these births' facts when the batch publishes; a type it cannot represent would fail that handler after
         // the world began to change, so the spawn is refused here, on this private copy, as an error of the script.
+        part.emplace(gc_profile::Phase::spawn_probe);
         if (shared->rules.birth_probe) {
             const auto base = shared->world->snapshot();
             if (auto probed = shared->rules.birth_probe(*base, batch, batch.actor_changes().subspan(first_birth), executor); !probed) {
-                batch = before_creation;
+                if (auto restored = restore_admitted(); !restored) return Values::failure(restored.error());
                 return refused<auth::ValueList>("Spawn_Unit: the AI cannot take this creation: " + probed.error().message);
             }
         }
+        part.reset();
         auto payload = ga::economic_replay::magic(request, made.value(), true);
         // One journal entry carries at most this many bytes; a creation that returns more objects is refused here, on the
         // batch's private copy, instead of failing after the world began to change at publication.
         if (payload.size() > gc::galactic_replay_max_payload) {
-            batch = before_creation;
+            if (auto restored = restore_admitted(); !restored) return Values::failure(restored.error());
             return refused<auth::ValueList>("Spawn_Unit creates more objects than one journal entry can carry");
         }
         batch.stage_script_journal(gc::NativeEffectKind::magic, payload);
@@ -204,6 +211,18 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
         // the caller), checked here so that publication cannot be the place a limit is first met.
         if (journal_full())
             return refused<auth::ValueList>("the galactic command journal is full");
+        auto result = act(action, args);
+        if (result) admitted.emplace_back(action, args);
+        return result;
+    }
+    core::Result<void> restore_admitted() {
+        batch = captured;
+        effects.clear(); credits.clear(); publish_writes.clear(); publish_journal = 0; stances.clear(); index.reset();
+        for (const auto& [action, args] : admitted)
+            if (auto again = act(action, args); !again) return core::Result<void>::failure(again.error());
+        return core::Result<void>::success();
+    }
+    Values act(std::string_view action, const auth::ValueList& args) {
         if (action == "galactic.story_prevent_ai_usage") return prevent(args);
         if (action == "galactic.prefer_ground") return prefer_ground(args);
         if (action == "galactic.spawn_unit") return spawn(args);
@@ -265,7 +284,18 @@ struct WorldHost final : auth::ImmediateEffectHost {
         // (a commit that disagrees with its own admission, a handler without its owner): not reachable from script data.
         // Such a failure may leave the world half published, so it is reported with the session-abort code, which the
         // scheduler keeps terminal. Only the refusal above fails a script instance.
+        const gc_profile::Scope publish_scope(gc_profile::Phase::native_publish);
+        // Each step below republishes the snapshot, and a batch of hundreds of creations then built it hundreds of times, the
+        // cost growing with the objects (the first galactic step of a mod start). Inside a snapshot batch a write only marks it
+        // stale: it is built once on the next read, so every reader sees what an immediate build would have shown.
+        struct SnapshotBatch {
+            gc::GalacticSession& session; bool open{true};
+            explicit SnapshotBatch(gc::GalacticSession& value) noexcept : session(value) { session.begin_snapshot_batch(); }
+            void finish() { if (open) { open = false; session.end_snapshot_batch(); } }
+            ~SnapshotBatch() { if (open) { try { session.end_snapshot_batch(); } catch (...) {} } }
+        } snapshot_batch(world);
         auto result = publish_steps(world, batch);
+        snapshot_batch.finish();
         if (!result) {
             auto error = result.error();
             error.code = std::string(auth::codes::session_abort);

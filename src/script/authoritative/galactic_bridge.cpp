@@ -316,6 +316,9 @@ struct ScriptedGalacticSession::Impl {
         if (auto clock = scripts.set_galactic_frame(frame); !clock)
             return core::Result<ServiceReport>::failure(clock.error());
         ServiceOptions options;
+        // Diagnostic scopes of the story service only; the AI's service has its own.
+        std::optional<gc_profile::Scope> part;
+        if (is_story) part.emplace(gc_profile::Phase::story_prepare);
         if (engine) {
             auto prepared = engine->before_service(executor, world, tick, scripts);
             if (!prepared) return core::Result<ServiceReport>::failure(prepared.error());
@@ -366,17 +369,22 @@ struct ScriptedGalacticSession::Impl {
             // still reach throttled and suspended attached plots (WST-16).
             options.host_paced = [](std::uint64_t) { return true; };
         }
+        if (is_story) part.emplace(gc_profile::Phase::story_run);
         auto report = scripts.service(executor, options);
         if (!report) return report;
+        if (is_story) part.emplace(gc_profile::Phase::story_take);
         if (engine) {
             if (auto taken = engine->after_service(report.value()); !taken)
                 return core::Result<ServiceReport>::failure(taken.error());
         }
+        if (is_story) part.emplace(gc_profile::Phase::story_globals);
         if (is_story && global_value_committer) global_value_committer(report.value());
+        if (is_story) part.emplace(gc_profile::Phase::story_commit);
         if (is_story && story_command_committer) {
             if (auto committed = story_command_committer(report.value()); !committed)
                 return core::Result<ServiceReport>::failure(committed.error());
         }
+        part.reset();
         if (is_story) {
             for (const auto id : scripts.instances()) {
                 if (story_resident.contains(id)) continue;

@@ -48,8 +48,8 @@ bool TcpLanMatch::lobby_select(net::LobbySelection selection)  {
         } else if (local != lobby_->snapshot().seats.end() && selection.slot != local->selection.slot) {
             auto options = decode_lan_lobby_game(lobby_->snapshot()); if (!options) return false;
             if (lan_seat_kind(options.value(), selection.slot) != LanSeatKind::open) return false;
-            const auto map = std::find_if(lobby_maps_.begin(), lobby_maps_.end(), [&](const auto& value) { return value.path == *options.value().map; });
-            if (map == lobby_maps_.end()) return false;
+            const auto* map = lobby_map(*options.value().map);
+            if (!map) return false;
             skirmish::SetupSelection defaults; defaults.map = *options.value().map; defaults.slots = *options.value().slots;
             if (!append_lan_ai_row(defaults, *map, selection.slot, skirmish::multiplayer_colour_count, true)) return false;
             const auto row = std::find_if(defaults.slots.begin(), defaults.slots.end(), [&](const auto& value) { return value.slot == selection.slot; });
@@ -414,8 +414,8 @@ core::Result<void> TcpLanMatch::validate_lobby(const net::LobbySnapshot& state, 
         if (net::lobby_game_mode(state.game) == net::LobbyGameMode::galactic) return validate_galactic_lobby(state, starting);
         auto options = decode_lan_lobby_game(state);
         if (!options) return core::Result<void>::failure(options.error());
-        const auto map = std::find_if(lobby_maps_.begin(), lobby_maps_.end(), [&](const auto& value) { return value.path == state.game.map; });
-        if (map == lobby_maps_.end() || !map->unavailable.empty()) return lobby_fail<void>(net::LobbyReason::invalid_choice, "The selected map is unavailable. Install the same map on both computers.");
+        const auto* map = lobby_map(state.game.map);
+        if (!map || !map->unavailable.empty()) return lobby_fail<void>(net::LobbyReason::invalid_choice, "The selected map is unavailable. Install the same map on both computers.");
         // WSS-17/18 gate Ready/Start, not intermediate edits or staging snapshots.
         if (auto slots = skirmish::validate_setup_slots(*options.value().slots, map->metadata, false, starting); !slots)
             return lobby_fail<void>(net::LobbyReason::invalid_choice, slots.error().message);
@@ -1171,9 +1171,9 @@ void TcpLanMatch::pump_lobby(const skirmish::FixtureOptions& selected) {
                     closing_peers_.insert(peer); removed_peers_.insert(peer); continue;
                 }
                 const auto slot = options.value().open_slots.front();
-                const auto map = std::find_if(lobby_maps_.begin(), lobby_maps_.end(), [&](const auto& value) { return value.path == *options.value().map; });
+                const auto* map = lobby_map(*options.value().map);
                 skirmish::SetupSelection defaults; defaults.map = *options.value().map; defaults.slots = *options.value().slots;
-                auto added = map == lobby_maps_.end() ? lobby_fail<void>(net::LobbyReason::invalid_choice, "TEXT_MAP_NOT_AVAILABLE_TO_PLAY")
+                auto added = !map ? lobby_fail<void>(net::LobbyReason::invalid_choice, "TEXT_MAP_NOT_AVAILABLE_TO_PLAY")
                     : append_lan_ai_row(defaults, *map, slot, skirmish::multiplayer_colour_count, true);
                 if (!added) { (void)lobby_feedback(std::move(added)); continue; }
                 const auto row = std::find_if(defaults.slots.begin(), defaults.slots.end(), [&](const auto& value) { return value.slot == slot; });

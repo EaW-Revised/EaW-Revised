@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include "eawr/core/stop_thread.hpp"
 
 namespace eawr::net::relay {
 namespace {
@@ -49,7 +50,7 @@ struct Lookup {
     bool done{};
     std::vector<socket::Address> addresses;
 };
-std::vector<socket::Address> resolve_bounded(const std::string& host, std::uint16_t port, Clock::time_point deadline, std::stop_token stop) {
+std::vector<socket::Address> resolve_bounded(const std::string& host, std::uint16_t port, Clock::time_point deadline, core::stop_token stop) {
     if (socket::numeric_ip(host, false) || socket::numeric_ip(host, true)) return socket::resolve(host, port);
     auto lookup = std::make_shared<Lookup>();
     std::thread([lookup, host, port] {
@@ -124,7 +125,7 @@ Parse parse(const std::string& raw, bool eof, HttpsResponse& out) {
     return eof ? Parse::complete : Parse::more;
 }
 }
-socket::Handle connect_service(const std::string& host, std::uint16_t port, Clock::time_point deadline, std::stop_token stop) {
+socket::Handle connect_service(const std::string& host, std::uint16_t port, Clock::time_point deadline, core::stop_token stop) {
     auto addresses = resolve_bounded(host, port, deadline, stop);
     std::stable_sort(addresses.begin(), addresses.end(), [](const auto& a, const auto& b) {
         return socket::numeric_ip(socket::numeric_host(a), false) && !socket::numeric_ip(socket::numeric_host(b), false);
@@ -144,7 +145,7 @@ socket::Handle connect_service(const std::string& host, std::uint16_t port, Cloc
     }
     return socket::invalid;
 }
-core::Result<HttpsResponse> https_request(const HttpsRequest& request, std::stop_token stop) {
+core::Result<HttpsResponse> https_request(const HttpsRequest& request, core::stop_token stop) {
     using Out = core::Result<HttpsResponse>;
     if (!request_valid(request)) return Out::failure(failure("Invalid outbound HTTPS request"));
     const auto deadline = Clock::now() + request.timeout;
@@ -221,7 +222,7 @@ bool ipv4_entry(const std::string& uri, std::string& address, std::uint16_t& por
     address = uri.substr(5, colon - 5); port = static_cast<std::uint16_t>(parsed);
     return socket::numeric_ip(address, false);
 }
-std::optional<int> probe_ms(const RttProbe& probe, const std::string& uri, std::chrono::milliseconds cap, std::stop_token stop) {
+std::optional<int> probe_ms(const RttProbe& probe, const std::string& uri, std::chrono::milliseconds cap, core::stop_token stop) {
     std::string address; std::uint16_t port{};
     if (!ipv4_entry(uri, address, port)) return std::nullopt;
     const auto rtt = probe(address, port, cap, stop);
@@ -230,7 +231,7 @@ std::optional<int> probe_ms(const RttProbe& probe, const std::string& uri, std::
 }
 } // namespace
 TurnStrings numeric_turn_credentials(const TurnStrings& listed, GnsTurnProvider provider, const TurnHostResolver& resolver,
-        std::chrono::milliseconds budget, std::stop_token stop, const RttProbe& probe, TurnOrder* order) {
+        std::chrono::milliseconds budget, core::stop_token stop, const RttProbe& probe, TurnOrder* order) {
     const auto deadline = Clock::now() + budget;
     const auto entries = gns_detail::turn_entries(listed.uri, listed.username, listed.password);
     if (entries.empty()) return listed;
@@ -301,7 +302,7 @@ void log_turn_order(const TurnOrder& order, const TurnLog& log) {
     log("turn", std::string("relay order: ") + (order.own_first ? "own first" : "cloudflare first")
         + " (own " + rtt(order.own_ms) + ", cloudflare " + rtt(order.cloudflare_ms) + ")");
 }
-std::string numeric_turn_uris(std::string_view list, const TurnHostResolver& custom, std::chrono::milliseconds budget, std::stop_token stop) {
+std::string numeric_turn_uris(std::string_view list, const TurnHostResolver& custom, std::chrono::milliseconds budget, core::stop_token stop) {
     const auto deadline = Clock::now() + budget;
     const TurnHostResolver system = [&](const std::string& host, std::uint16_t port) {
         std::vector<std::string> result;

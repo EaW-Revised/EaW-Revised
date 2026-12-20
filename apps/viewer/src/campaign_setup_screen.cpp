@@ -321,7 +321,7 @@ void CampaignSetupScreen::rebuild_model_rows() {
 
 void CampaignSetupScreen::open() {
     if (!model_) return;
-    // WGP-40/66: nothing selected, normal difficulty, the last faction.
+    // WGP-40/66: nothing selected, normal difficulty; the first faction (DEV-52).
     model_->reset();
     pending_.reset();
     preview_set_.clear();
@@ -508,6 +508,11 @@ std::optional<model::CampaignStartRequest> CampaignSetupScreen::take_start() {
     auto request = std::move(pending_);
     pending_.reset();
     return request;
+}
+
+std::optional<model::CampaignStartRequest> CampaignSetupScreen::selected_request() const {
+    if (!model_ || !visible() || !model_->can_start()) return std::nullopt;
+    return model_->start_request();
 }
 
 std::string CampaignSetupScreen::summary() const {

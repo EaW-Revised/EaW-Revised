@@ -662,10 +662,12 @@ int main() {
     const std::optional<int> shooter_type{19};
     bool land_muzzle_lookup_ = true;
     bool bone_available = true;
+    bool expect_skipped = true;
     int lookups = 0;
     const auto posed_land_launch = [&](const Projectile& shot, int type, const Snapshot& snapshot, bool skipped) {
         ++lookups;
-        assert(&shot == &fired && type == 19 && &snapshot == &birth && skipped);
+        assert(&shot == &fired && type == 19 && &snapshot == &birth && skipped == expect_skipped);
+        if (!skipped) return std::optional<V>(-8);
         return bone_available ? std::optional<V>(2) : std::nullopt;
     };
     const auto draw = [&](const Projectile* before, const Projectile& projectile, const Snapshot& previous,
@@ -682,6 +684,16 @@ __DRAW__
     bone_available = false;
     visibility->second = {};
     assert(draw(&fired, step, birth, next, 0.25) == 15 && lookups == 4);
+    // A latest-only preview sees a different clip and facing. At birth the
+    // actual muzzle must replace it, then stay fixed until the rejoin.
+    bone_available = true;
+    const Snapshot prefire{20};
+    expect_skipped = false;
+    assert(draw(nullptr, fired, prefire, birth, 0.5) == -8 && lookups == 5);
+    expect_skipped = true;
+    assert(draw(&fired, step, birth, next, 0.0) == 2 && lookups == 6);
+    assert(draw(&fired, step, birth, next, 0.5) == 16 && lookups == 6);
+    assert(draw(&fired, step, birth, next, 1.0) == 30 && lookups == 6);
 }
 '''
         self.run_fixture(harness.replace('__DRAW__', source[start:end]))

@@ -3,10 +3,12 @@
 #include "eawr/core/tick_profile.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/platform/live_session.hpp"
+#include "eawr/platform/tactical_feed.hpp"
 #include "eawr/presentation/console/battle.hpp"
 #include "eawr/presentation/live/land_ground.hpp"
 #include "eawr/presentation/ui/battle_results.hpp"
 #include "eawr/presentation/ui/command_sink.hpp"
+#include "eawr/presentation/ui/pads.hpp"
 #include "eawr/skirmish/land_fog.hpp"
 #include "eawr/skirmish/land_terrain.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -78,6 +80,17 @@ Bytes checkpoint_bytes(const TacticalSession& session);
 PlayerCommand end_battle(std::uint64_t tick, std::uint64_t sequence, PlayerId winner) {
     return {{tick, 1, sequence}, {}, BattleCheatPayload{BattleCheatKind::end_battle, winner, 0},
         {}, CommandOrigin::ordinary, true};
+}
+
+std::optional<session_detail::LandDominationHold> saved_hold(const TacticalSession& game) {
+    const auto bytes = take(game.save_land_checkpoint_state());
+    checkpoint_detail::Reader in(bytes);
+    std::uint16_t id{}, version{};
+    std::array<std::uint8_t, 32> terrain{};
+    std::uint32_t clear_bit{};
+    std::optional<session_detail::LandDominationHold> hold;
+    in(id, version, terrain, clear_bit, hold);
+    return hold;
 }
 
 void victory_contracts() {
@@ -171,6 +184,86 @@ void victory_contracts() {
         "last enemy component ends battle while an allied component remains");
     const auto now = base.completed_tick();
     if (now == 0) throw std::runtime_error("missing destruction tick");
+    // LC-71: repeat the same attack with a capturable target. Removal
+    // either leaves a point held only by our ally, or empties the set.
+    for (const bool keep_ally : {false, true}) {
+        auto battle = input;
+        auto points = rules;
+        battle.players.push_back({4, 4, 4, 0});
+        points.economy.pads.neutral = 4;
+        points.economy.pads.capture = {{22, whole(10), {}, {1, 2, 3}, true}};
+        points.victory.condition = VictoryCondition::control_point_domination;
+        points.victory.starbase_types = {22};
+        points.land.domination_services = 60;
+        if (keep_ally) {
+            battle.units.back().type_id = 22;
+            auto occupation = target_occupation;
+            occupation.object = 3;
+            points.land.occupations.push_back(occupation);
+        }
+        auto game = take(TacticalSession::create(battle, points));
+        must(game.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+        for (int frame = 0; frame < 180 && game.unit_state(2); ++frame) take(game.step(executor));
+        expect(!game.unit_state(2), "LC-71 the enemy point was removed");
+        expect(!game.outcome() && !saved_hold(game), "LC-71 removal alone cannot arm even if an allied point remains");
+        if (keep_ally) continue;
+
+        // Now let the first squad capture the sole point before an enemy destroys it.
+        battle.units[1].owner = 4;
+        battle.units[2].owner = 2;
+        // Land attack orders do not chase. Stand 120 from the point (outside 105,
+        // inside 150) and 210 from the captor so the squads cannot trade fire.
+        battle.units[2].position = {whole(310), whole(100), {}};
+        points.economy.pads.capture.front().radius = whole(105);
+        auto active = take(TacticalSession::create(battle, points));
+        for (int i = 0; i < 3; ++i) take(active.step(executor));
+        const auto neutral = active.unit_state(2);
+        expect(neutral && neutral->owner == 4 && !saved_hold(active), "LC-71 no hold before neutral capture");
+        const auto capture = take(active.step(executor));
+        expect(std::ranges::count(capture.snapshot->events(), Event{3, EventKind::pad_captured, 1, 4, 2}) == 1,
+            "LC-71 player 1 captures point 2 from neutral on tick 3");
+        const auto captured = active.unit_state(2);
+        expect(captured && captured->owner == 1, "LC-71 the captor owns the sole point");
+        expect(saved_hold(active) == session_detail::LandDominationHold{1, 59}, "LC-71 the sole point arms");
+        expect(!active.outcome(), "LC-71 capture starts a hold without deciding victory");
+
+        must(active.submit({{4, 2, 1}, {3}, AttackPayload{2}}));
+        bool fired = false, hit = false;
+        constexpr std::uint64_t expiry = 3 + 59;
+        for (std::uint64_t frame = 4; frame < expiry; ++frame) {
+            const auto step = take(active.step(executor));
+            if (frame == 4) {
+                const auto shooter = active.unit_state(5); // Squad 3's single armed member.
+                expect(shooter && shooter->owner == 2 && shooter->type_id == 12
+                    && shooter->order.kind == OrderKind::attack && shooter->order.target == 2,
+                    "LC-71 player 2's member receives the attack on the captured point");
+            }
+            for (const auto& event : step.snapshot->combat_events()) {
+                if (event.shooter != 5 || event.target != 2) continue;
+                if (event.kind == CombatEventKind::weapon_fired) fired = true;
+                if (event.kind == CombatEventKind::projectile_hit) {
+                    expect(fired && !hit, "LC-71 a single impact follows enemy fire");
+                    expect(std::ranges::count(step.snapshot->events(), Event{frame, EventKind::unit_destroyed, 1, 0, 2}) == 1,
+                        "LC-71 the hit destroys player 1's point on the impact tick");
+                    hit = true;
+                }
+            }
+            const auto point = active.unit_state(2);
+            expect(hit ? !point : point && point->owner == 1, "LC-71 the point leaves play only on impact");
+            expect(!active.outcome(), "LC-71 no victory before expiry");
+            expect(saved_hold(active) == session_detail::LandDominationHold{1, static_cast<std::int64_t>(expiry - frame)},
+                "LC-71 the original hold counts down to one even after removal");
+        }
+        expect(fired, "LC-71 the enemy fired at the captured point");
+        expect(hit, "LC-71 the enemy shot hit before expiry");
+        expect(!active.unit_state(2), "LC-71 the sole point was destroyed before expiry");
+        const auto expired = take(active.step(executor));
+        expect(!active.unit_state(2), "LC-71 the roster stays empty at expiry");
+        expect(!active.outcome(), "LC-71 an empty roster defeats expiry");
+        expect(!saved_hold(active), "LC-71 failed expiry clears the hold");
+        expect(std::ranges::none_of(expired.snapshot->events(), [](const Event& e) { return e.kind == EventKind::victory; }),
+            "LC-71 failed expiry publishes no victory");
+    }
     expect(base.outcome() && base.outcome()->end_tick > now, "the natural victory countdown is still running");
     must(base.submit(end_battle(now, 2, 2)));
     take(base.step(executor));
@@ -650,6 +743,16 @@ void contracts() {
     const auto* section = parsed.find(checkpoint::SectionId::land_state);
     expect(section && section->version == checkpoint::land_state_section_version && !section->required,
         "land services use the optional allocated section");
+    for (const bool embedded : {false, true}) {
+        auto prior = parsed;
+        for (auto& row : prior.sections) if (row.id == static_cast<std::uint16_t>(checkpoint::SectionId::land_state)) {
+            if (embedded) row.bytes.at(2) = 24;
+            else row.version = 24;
+        }
+        expect(!checkpoint::load_tactical_checkpoint(take(checkpoint::write_checkpoint(prior)),
+            checkpoint::tactical_identities(initial.content_identity), factory(tables), serial),
+            "LC-71 both the outer and embedded versions refuse land v24");
+    }
 
     auto missing = parsed;
     std::erase_if(missing.sections, [](const auto& s) { return s.id == static_cast<std::uint16_t>(checkpoint::SectionId::land_state); });
@@ -871,7 +974,8 @@ std::map<sim::EntityId, LandSearch::Checkpoint> archived_land_searches(const Tac
     std::map<sim::EntityId, session_detail::LandGarrisonEntry> garrison_entries; // version 16: the garrison records follow the walking formations
     std::map<sim::EntityId, std::uint64_t> force_disable_stamps; // version 18: the Force disabling stamps follow the garrison records
     std::map<sim::EntityId, session_detail::LandAbilityMotion> ability_motion; // version 19: the ability motion records follow the stamps (version 20: each ends with the projectile index)
-    in(id, version, terrain, clear_bit, occupancy, movement, requests, combat, dynamic_children, formations, landings, landed,
+    std::optional<session_detail::LandDominationHold> domination;
+    in(id, version, terrain, clear_bit, domination, occupancy, movement, requests, combat, dynamic_children, formations, landings, landed,
         next_landing, walking_formations, garrison_entries, force_disable_stamps, ability_motion);
     std::map<sim::EntityId, LandSearch::Checkpoint> searches;
     const auto count = in.count();
@@ -2250,6 +2354,373 @@ void land_script_reward(EconomyCase input) {
     expect(!encode_command_body(reward, restricted), "space grants still need controllers for engine provenance");
 }
 
+// LC-52, WPR-33. Point 6 sells research after capture. Point 5 is
+// independent, outside the seller's radius and in reach of one physical member.
+void capture_research(EconomyCase input) {
+    auto& economy = input.content.economy;
+    economy.income.clear();
+    auto& target = input.setup.units[4];
+    auto& seller = input.setup.units[5];
+    seller.owner = 3;
+    target.owner = 2;
+    input.content.land.reinforcement.multiplayer = true;
+    input.setup.players.push_back({4, 1, 4, player_flag_commandable});
+    economy.players.push_back({4, whole(1000), 0});
+    input.setup.units[0].owner = 4;
+    input.setup.units[0].position = {whole(370), whole(190), {}};
+    input.setup.units[1].position = {whole(370), whole(310), {}};
+    economy.pads.capture.front().transition_seconds = whole(1);
+    economy.pads.capture.front().affiliation.push_back(4);
+    economy.pads.capture.push_back({station_type, whole(100), Fixed::from_ratio(1, 2).value(), {1, 2}, true, false, false});
+    auto& options = economy.menus.back().options;
+    options.front().build_frames = options.front().ai_build_frames = 3;
+    options.front().requirements.current_allies = 1;
+    CommandBonusProfile capture;
+    capture.type = upgrade_type; capture.battlefield = true; capture.all_allies = true;
+    capture.bonus.stacking_category = 3;
+    capture.capture_delta = Fixed::from_ratio(-1, 2).value();
+    economy.command_bonuses.push_back(capture);
+    auto speed = options.front();
+    speed.type = 51;
+    options.push_back(speed);
+    UpgradeProfile mobility; mobility.type = speed.type;
+    UpgradeBonus bonus; bonus.applicable = {12}; bonus.stacking_category = 3;
+    bonus.percentages[5] = Fixed::from_ratio(1, 4).value();
+    mobility.bonuses.push_back(bonus);
+    economy.upgrades.push_back(mobility);
+    auto equivalent = options.front();
+    equivalent.type = 52;
+    options.push_back(equivalent);
+    UpgradeProfile alias; alias.type = equivalent.type;
+    economy.upgrades.push_back(alias);
+    capture.type = equivalent.type;
+    economy.command_bonuses.push_back(capture);
+
+    const sim::InlineExecutor serial;
+    const auto restore = [&](TacticalSession& session, const sim::PartitionExecutor& executor) {
+        const auto bytes = checkpoint_bytes(session);
+        auto loaded = take(checkpoint::load_tactical_checkpoint(bytes, checkpoint::tactical_identities(input.setup.content_identity),
+            factory(input.content), executor));
+        expect(!loaded.work.resimulated_ticks && checkpoint_bytes(loaded.session) == bytes,
+            "capture progress, holder and player ledger restore directly");
+        session = std::move(loaded.session);
+    };
+    const auto run = [&](const sim::PartitionExecutor& executor, bool resume, bool share) {
+        economy.command_bonuses.front().all_allies = share;
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        expect(!session.build_option(1, 6, upgrade_type) && !session.build_allowed(1, 6, upgrade_type),
+            "a neutral capture point has no seller for the buyer");
+        must(session.submit({{0, 1, 1}, {6}, BuyPayload{upgrade_type}}));
+        must(session.submit({{16, 1, 2}, {6}, BuyPayload{upgrade_type}}));
+        must(session.submit({{17, 1, 3}, {6}, BuyPayload{upgrade_type}}));
+        must(session.submit({{20, 1, 4}, {6}, BuyPayload{upgrade_type}}));
+        must(session.submit({{21, 1, 5}, {6}, BuyPayload{speed.type}}));
+        if (share) must(session.submit({{22, 1, 6}, {6}, BuyPayload{equivalent.type}}));
+        const auto finish = share ? 48U : 64U;
+        for (unsigned frame = 1; frame <= finish; ++frame) {
+            const auto tick = take(session.step(executor));
+            const auto& account = session.ledgers().front();
+            const bool rejected = frame == 1 || frame == 18 || frame == 21 || (share && frame == 23);
+            expect(count_events(tick, EventKind::order_rejected) == (rejected ? 1U : 0U),
+                "neutral seller and pending or held duplicates reject before debit");
+            expect(session.unit_state(6)->owner == (frame < 16 ? 3U : 1U)
+                && account.credits == whole(frame < 17 ? 1000 : frame < 22 ? 800 : 600),
+                "the captured point charges the owner once per project");
+            if (frame == 16) {
+                const auto* offer = session.build_option(1, 6, upgrade_type);
+                expect(offer && offer->price == whole(200) && session.build_allowed(1, 6, upgrade_type)
+                    && !session.build_allowed(4, 6, upgrade_type) && !take(session.pad_build_allowed(1, 6)),
+                    "the captured station offers research only to its owner and never opens a pad palette");
+            }
+            if (frame == 17) expect(account.queues[1].size() == 1 && account.queues[1].front().station == 6
+                && !session.build_allowed(1, 6, upgrade_type) && (!share || !session.build_allowed(1, 6, equivalent.type)),
+                "the paid order uses the captured producer's upgrade queue");
+            if (frame == 20) expect(account.completed.size() == 1 && account.completed.front().station == 6
+                && !session.build_allowed(1, 6, upgrade_type) && session.build_allowed(1, 6, speed.type)
+                && (!share || !session.build_allowed(1, 6, equivalent.type)),
+                "the captured producer holds the completed object");
+            if (frame >= 25) expect(account.completed.size() == 2
+                && session.land_movement()->members().front().speed_limit() == whole(100),
+                "a separate movement upgrade in the same category still gives its full speed gain");
+            expect(session.unit_state(5)->owner == (frame < 32 ? 2U : frame < finish ? 3U : 4U),
+                "only a qualifying ally's claim shortens after eight neutralization services");
+            if (resume && (frame == 17 || frame == 20 || frame == 40)) restore(session, executor);
+        }
+        expect(session.pads().at(5).progress == Fixed{}, "completed claim resets the progress bar");
+        return session.canonical_state_bytes();
+    };
+    run(serial, false, false);
+    const auto reference = run(serial, false, true);
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter parallel(workers);
+        test_support::ReverseOrderExecutor reverse(workers);
+        expect(run(parallel, true, true) == reference && run(reverse, true, true) == reference,
+            "capture and mobility agree after restore across worker counts and partition orders");
+    }
+
+    seller.owner = 1;
+    {
+        auto test = input;
+        auto& menus = test.content.economy.menus;
+        menus.back().options.push_back(menus.front().options.front());
+        menus.front().options.push_back(menus.back().options.front());
+        test.setup.units[4].owner = 1;
+        auto session = take(TacticalSession::create(test.setup, test.content));
+        expect(!session.build_option(1, 5, upgrade_type) && !session.build_allowed(1, 5, upgrade_type),
+            "a non-child upgrade on a real pad cannot reach the research or cooldown verdict");
+        expect(session.build_allowed(1, 5, site_type) && !session.build_option(1, 6, site_type)
+            && !session.build_allowed(1, 6, site_type), "only a build pad can offer the construction child");
+        must(session.submit({{0, 1, 1}, {6}, PadBuildPayload{site_type}}));
+        must(session.submit({{0, 1, 2}, {6}, BuyPayload{site_type}}));
+        must(session.submit({{0, 1, 3}, {5}, BuyPayload{site_type}}));
+        must(session.submit({{0, 1, 4}, {5}, BuyPayload{upgrade_type}}));
+        const auto tick = take(session.step(serial));
+        expect(count_events(tick, EventKind::order_rejected) == 4 && session.construction().empty()
+            && session.ledgers().front().credits == whole(1000), "neither route can bypass the construction gate");
+    }
+    const auto feed_reservation = [&](const EconomyCase& test, bool useful) {
+        presentation::ui::CommandScheduler scheduler(1);
+        scheduler.present_snapshot(0);
+        platform::LiveSession::Options settings;
+        settings.workers = 1;
+        settings.pacing = platform::LiveSession::Pacing::driven;
+        settings.command_source = [&](std::uint64_t tick) { return scheduler.take(tick); };
+        const auto buys = [&](std::uint64_t tick) { return scheduler.pending_buys(tick); };
+        platform::StandaloneTacticalFeed feed(take(platform::LiveSession::start(test.setup, test.content, settings)));
+        expect(feed.land_research_view(1, 6, upgrade_type, buys).second && feed.land_research_view(1, 6, equivalent.type, buys).second,
+            "both cards are useful before the order");
+        presentation::ui::TacticalIntent buy;
+        buy.verb = presentation::ui::TacticalVerb::buy;
+        buy.units = {6};
+        buy.type = upgrade_type;
+        must(scheduler.issue(buy));
+        const auto [pending, projected] = feed.land_research_view(1, 6, equivalent.type, buys);
+        expect(projected == useful && pending.snapshot && pending.snapshot->completed_tick() == 0
+            && !pending.snapshot->economy().empty() && pending.snapshot->economy().front().credits == whole(1000),
+            "the local reservation projects only remaining capture gains without charging");
+        feed.advance_to(1);
+        if (!feed.wait_for(1, std::chrono::seconds(30))) throw std::runtime_error("capture purchase tick");
+        const auto [view, allowed] = feed.land_research_view(1, 6, equivalent.type, buys);
+        feed.stop();
+        expect(!feed.failure() && feed.rejected_orders().empty() && allowed == useful && view.snapshot
+            && scheduler.pending_buys(1).empty() && view.snapshot->completed_tick() == 1 && view.counts.queued_player == 0
+            && !view.snapshot->economy().empty() && view.snapshot->economy().front().credits == whole(800),
+            "the paid queue gives the same verdict after handoff even with zero copies of the other card");
+    };
+    feed_reservation(input, false);
+    const auto refused = [&](const EconomyCase& test, RejectReason reason = RejectReason::cannot_produce) {
+        auto session = take(TacticalSession::create(test.setup, test.content));
+        expect(!session.build_allowed(1, 6, upgrade_type), "an invalid purchase is disabled before submission");
+        must(session.submit({{0, 1, 1}, {6}, BuyPayload{upgrade_type}}));
+        const auto tick = take(session.step(serial));
+        const auto& account = session.ledgers().front();
+        const auto events = tick.snapshot->events();
+        expect(std::any_of(events.begin(), events.end(), [&](const Event& event) {
+            return event.kind == EventKind::order_rejected && event.sequence == 1 && event.reason == reason;
+        }) && account.credits == test.content.economy.players.front().credits
+            && account.queues[0].empty() && account.queues[1].empty(), "an invalid order cannot charge either queue");
+    };
+    // The seller itself also supplies a live battlefield modifier. A
+    // negative purchase cannot improve any occupied signed-max category.
+    const auto overlap = [&](int eighths, bool shares, unsigned category, bool buy) {
+        auto test = input;
+        CommandBonusProfile live;
+        live.type = station_type; live.battlefield = true; live.enabled_players = {1};
+        live.all_allies = shares; live.bonus.stacking_category = category;
+        live.capture_delta = take(Fixed::from_ratio(eighths, 8));
+        auto& rows = test.content.economy.command_bonuses;
+        rows.insert(rows.begin(), live);
+        if (!buy) { refused(test); return; }
+        auto session = take(TacticalSession::create(test.setup, test.content));
+        expect(session.build_allowed(1, 6, upgrade_type), "a useful capture improvement remains enabled");
+        must(session.submit({{0, 1, 1}, {6}, BuyPayload{upgrade_type}}));
+        const auto tick = take(session.step(serial));
+        const auto& account = session.ledgers().front();
+        expect(!count_events(tick, EventKind::order_rejected) && account.credits == whole(800)
+            && account.queues[1].size() == 1, "an uncovered ally or separate category still justifies payment");
+    };
+    overlap(-4, true, 3, false);
+    overlap(-2, true, 3, false);
+    overlap(-6, true, 3, false);
+    overlap(-4, false, 3, true);
+    overlap(-2, true, 4, true);
+
+    // A queued card in another category can leave no whole service to save.
+    // Submit both orders together so debit must read the staged reservation.
+    for (const bool useful : {false, true}) {
+        auto test = input;
+        auto& rules = test.content.economy;
+        rules.command_bonuses.back().bonus.stacking_category = 4;
+        if (!useful) rules.pads.capture.front().transition_seconds = take(Fixed::from_ratio(1, 5));
+        feed_reservation(test, useful);
+        auto session = take(TacticalSession::create(test.setup, test.content));
+        expect(session.build_allowed(1, 6, equivalent.type), "the second category helps in isolation");
+        must(session.submit({{0, 1, 1}, {6}, BuyPayload{upgrade_type}}));
+        must(session.submit({{0, 1, 2}, {6}, BuyPayload{equivalent.type}}));
+        const auto tick = take(session.step(serial));
+        const auto& account = session.ledgers().front();
+        expect(count_events(tick, EventKind::order_rejected) == (useful ? 0U : 1U)
+            && account.queues[1].size() == (useful ? 2U : 1U) && account.queues[1].front().type == upgrade_type
+            && account.credits == whole(useful ? 600 : 800) && !session.build_allowed(1, 6, equivalent.type),
+            "a second category charges only for a further reduction");
+    }
+
+    auto blocked = input;
+    // A caller can supply decoded rules directly. Check debit independently of the XML filter.
+    auto extra = blocked.content.economy.command_bonuses.front();
+    extra.slot = 1;
+    auto& rows = blocked.content.economy.command_bonuses;
+    rows.insert(rows.begin() + 1, extra);
+    refused(blocked);
+    blocked = input;
+    blocked.content.economy.command_bonuses.front().reveal_delta = Fixed::from_ratio(1, 2).value();
+    refused(blocked);
+    blocked = input;
+    blocked.content.economy.upgrades.front().bonuses.push_back(bonus);
+    refused(blocked);
+    blocked = input;
+    blocked.content.economy.upgrades.front().increments_tech = true;
+    refused(blocked);
+    blocked = input;
+    blocked.content.economy.command_bonuses.front().capture_delta = {};
+    refused(blocked);
+    blocked = input;
+    blocked.content.economy.command_bonuses.clear();
+    refused(blocked);
+    blocked = input;
+    blocked.content.economy.menus.back().options.front().available = false;
+    refused(blocked);
+    blocked = input;
+    blocked.content.economy.menus.back().options.front().kind = BuildKind::unit;
+    refused(blocked);
+    blocked = input;
+    blocked.content.economy.players.front().credits = whole(199);
+    refused(blocked, RejectReason::insufficient_credits);
+    blocked = input;
+    blocked.content.economy.max_queue = 0;
+    refused(blocked, RejectReason::queue_full);
+    blocked = input;
+    blocked.content.economy.menus.back().options.front().requirements.prerequisites = {speed.type};
+    refused(blocked);
+    blocked = input;
+    blocked.content.economy.menus.back().faction = 2;
+    refused(blocked);
+    blocked = input;
+    blocked.content.economy.menus.back().options.front().queue = BuildQueue::units;
+    refused(blocked);
+    blocked = input;
+    blocked.content.economy.pads.capture.back().build_pad = true;
+    refused(blocked);
+    blocked = input;
+    blocked.content.economy.pads.capture.back().affiliation = {2};
+    refused(blocked);
+    blocked = input;
+    blocked.setup.units[5].owner = 4;
+    blocked.setup.players.back().faction_id = 1; // Same menu and team, different owner.
+    refused(blocked);
+    blocked = input;
+    blocked.setup.units[4].owner = 4;
+    refused(blocked);
+    blocked = input;
+    blocked.content.economy.pads.capture.front().affiliation = {2};
+    refused(blocked);
+    blocked = input;
+    blocked.content.economy.pads.capture.front().captures = false;
+    refused(blocked);
+    blocked = input;
+    blocked.content.economy.pads.capture.front().transition_seconds = Fixed::from_ratio(1, 10).value();
+    refused(blocked);
+
+    // Check both the committed query and the staged buy with a stale seller, a
+    // dead body or an SCP-01 target which the capture service would skip.
+    enum class Unavailable { disabled, dead_target, dead_seller, missing };
+    for (const auto reason : {Unavailable::disabled, Unavailable::dead_target, Unavailable::dead_seller, Unavailable::missing}) {
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        auto& world = checkpoint_detail::Access::state_for_testing(session);
+        const sim::EntityId station = reason == Unavailable::missing ? 999 : 6;
+        if (reason == Unavailable::disabled) {
+            auto& view = world.registry.get_or_emplace<session_detail::ScriptView>(world.handles.at(5));
+            view.value.capture_disable_count = 1;
+        } else if (reason != Unavailable::missing) {
+            const auto body = world.handles.at(reason == Unavailable::dead_target ? 5 : 6);
+            world.registry.get<session_detail::Health>(body).value.hull = {};
+        }
+        if (reason == Unavailable::dead_seller || reason == Unavailable::missing)
+            expect(!session.build_option(1, station, upgrade_type), "a missing or dead seller has no offer");
+        expect(!session.build_allowed(1, station, upgrade_type), "an unavailable seller or target disables the card");
+        must(session.submit({{0, 1, 1}, {station}, BuyPayload{upgrade_type}}));
+        const auto tick = take(session.step(serial));
+        const auto& account = session.ledgers().front();
+        expect(count_events(tick, EventKind::order_rejected) == 1 && account.credits == whole(1000)
+            && account.queues[1].empty() && account.completed.empty(),
+            "a stale seller or a target the capture service cannot use never costs credits");
+    }
+
+    // FD-42. The first service coincides with completion, the fourth with
+    // producer loss. Each sees the previously committed player ledger.
+    target.owner = 3;
+    economy.pads.capture.front().transition_seconds = whole(32);
+    input.setup.units[1].owner = 2;
+    constexpr auto normal = (Fixed::scale + 239) / 240;
+    constexpr auto fast = (Fixed::scale + 119) / 120;
+    for (const bool alternate : {false, true}) {
+        if (alternate) {
+            auto replacement = seller;
+            replacement.entity_id = 7; replacement.position = {whole(600), whole(600), {}};
+            input.setup.units.push_back(replacement);
+            LandOccupation occupation; occupation.object = 7;
+            input.content.land.occupations.push_back(occupation);
+        }
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        must(session.submit({{0, 1, 1}, {6}, BuyPayload{upgrade_type}}));
+        sim::EntityId object{};
+        for (unsigned frame = 1; frame <= 32; ++frame) {
+            take(session.step(serial));
+            const auto ledgers_rows = session.ledgers(); // named: clang -Wdangling-gsl
+            const auto& held = ledgers_rows.front().completed;
+            if (frame == 4 && !held.empty()) object = held.front().object;
+            if (frame >= 16) expect(object && (alternate
+                ? held.size() == 1 && held.front().station == 7 && held.front().object == object : held.empty()),
+                "neutralization transfers only to another owned producer, otherwise prunes the effect");
+            if (frame % 4 == 0) {
+                const auto services = frame / 4;
+                const auto sped = alternate ? services - 1 : std::min(3U, services - 1);
+                expect(session.pads().at(5).progress.raw() == (services - sped) * normal + sped * fast,
+                    "capture progress retains prior steps through completion and producer loss");
+            }
+            if (frame == 8 || frame == 16) restore(session, serial);
+        }
+        expect(session.unit_state(6)->owner == 2, "the hostile owner receives the building without the paid effect");
+        const auto& point = economy.pads.capture.back();
+        auto state = session.pads().at(6);
+        expect(!session.build_option(1, 6, upgrade_type) && !session.build_option(2, 6, upgrade_type),
+            "neither the previous owner nor the new owner has a purchase route");
+        for (const auto& viewer : input.setup.players) {
+            if (!viewer.commandable()) continue;
+            const auto* menu = economy.producer_menu(station_type, 2, viewer.faction_id);
+            expect(!menu && presentation::ui::placed_research_model(economy, point, state),
+                "the captured seller keeps its model even when the new owner has no menu");
+        }
+        state.under_construction = 7;
+        expect(!presentation::ui::placed_research_model(economy, point, state), "construction hides the fallback");
+        state.under_construction = 0;
+        state.constructed = 7;
+        expect(!presentation::ui::placed_research_model(economy, point, state), "occupancy hides the fallback");
+        state.constructed = 0;
+        auto other = point;
+        other.build_pad = true;
+        expect(!presentation::ui::placed_research_model(economy, other, state), "real pads keep their own gates");
+        other.build_pad = false;
+        other.captures = false;
+        expect(!presentation::ui::placed_research_model(economy, other, state),
+            "a non-capturable object cannot use the fallback");
+        other.captures = true;
+        other.type = turret_type;
+        expect(!presentation::ui::placed_research_model(economy, other, state),
+            "an unrelated capturable object gains no model from the seller fallback");
+    }
+}
+
 void economy_contracts() {
     auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
     const auto input = economy_case(field.terrain, 15, 9, 15);
@@ -2259,6 +2730,7 @@ void economy_contracts() {
     land_console_contracts(input);
     land_console_tech(input);
     land_switch_orders(input);
+    capture_research(input);
     auto prebuilt = input;
     prebuilt.content.land.pad_bodies.push_back({pad_type, whole(10), whole(10), units::LandCollisionGroup::build_pad});
     prebuilt.content.land.initial_pad_children.emplace_back(5, 6);
@@ -2527,6 +2999,233 @@ SeenResult seen_enemy_members(const std::shared_ptr<const LandTerrain>& terrain,
     return result;
 }
 
+void domination_contracts() {
+    auto field = make_field(std::vector<std::string>(48, std::string(48, '.')));
+    auto initial = setup();
+    initial.players.push_back({3, 1, 3, player_flag_commandable});
+    initial.players.push_back({4, 1, 4, 0}); // Neutral even with a matching team number.
+    initial.units.resize(2);
+    initial.units[0].position = {whole(100), whole(100), {}};
+    initial.units[1].position = {whole(500), whole(100), {}};
+    initial.units[1].owner = 2;
+    auto rules = content(field.terrain, 1);
+    rules.land.point_objects = {20, 21};
+    rules.economy.pads.neutral = 4;
+    rules.economy.pads.capture = {{20, whole(50), {}, {1, 2, 3}, true}, {21, whole(50), {}, {1, 2, 3}, true}};
+    rules.economy.pads.influence = {{20, false}, {21, false}};
+    rules.victory.condition = VictoryCondition::control_point_domination;
+    rules.victory.starbase_types = {20};
+    rules.victory.contenders = rules.victory.controlled_players = rules.victory.installed_players = {1, 2, 3};
+    rules.victory.countdown_frames = 9;
+    UnitState point;
+    point.type_id = 20; point.entity_id = 5; point.owner = 4; point.position = initial.units[0].position;
+    initial.units.push_back(point);
+    point.entity_id = 6; point.owner = 3; point.position = initial.units[1].position;
+    initial.units.push_back(point);
+    point.type_id = 21; point.entity_id = 7; point.owner = 4;
+    initial.units.push_back(point); // Capturable, irrelevant.
+    using session_detail::LandDominationHold;
+    using session_detail::domination_control;
+    using session_detail::domination_transfer;
+    using session_detail::service_domination;
+    rules.land.domination_services = 4;
+    sim::InlineExecutor serial;
+    test_support::ReverseOrderExecutor reverse(4);
+
+    // Exercise handoffs ordinary capture would split into two notifications or suppress between allies.
+    const std::array<SnapshotPlayer, 4> players{{{1, 1}, {2, 2}, {3, 1}, {4, 1, true}}};
+    std::array<StarbaseEntry, 2> points{{{5, 1}, {6, 2}}};
+    std::optional<LandDominationHold> clock;
+    const auto transfer = [&](PlayerId player, std::int64_t services) {
+        domination_transfer(clock, rules.victory, players, points, {6, player}, services);
+        points.back().owner = player;
+    };
+    for (const auto duration : {4, 60}) {
+        const int before_loss = duration == 4 ? 1 : 20;
+        const int gap = duration == 4 ? 1 : 8;
+        transfer(3, duration);
+        expect(clock == LandDominationHold{3, duration}, "LC-71 a stale switching owner cannot veto the recipient");
+        for (int i = 0; i < before_loss; ++i) expect(!service_domination(clock, true), "no early expiry");
+        transfer(2, duration);
+        expect(!clock, "LC-71 split control clears the whole hold");
+        for (int i = 0; i < gap; ++i) expect(!service_domination(clock, true), "no credit during a split");
+        transfer(3, duration);
+        for (int i = 1; i < duration; ++i) {
+            expect(!service_domination(clock, true) && clock == LandDominationHold{3, duration - i},
+                "LC-71 recapture earns no prior credit, including at the discarded deadline");
+            if (i == duration / 2) {
+                auto fork = clock;
+                domination_transfer(fork, rules.victory, players, points, {6, 1}, duration);
+                expect(fork == LandDominationHold{1, duration}, "LC-71 a delivered allied handoff restarts for the new player");
+                domination_transfer(fork, rules.victory, players, points, {6, 4}, duration);
+                expect(!fork, "LC-71 a nonplayable recipient clears the hold");
+                fork = clock;
+                domination_transfer(fork, rules.victory, players, std::span(points).last(1), {6, 2}, duration);
+                expect(fork == LandDominationHold{2, duration}, "LC-71 a sole point can change sides directly");
+            }
+        }
+        expect(service_domination(clock, true) == 3 && !clock && domination_control(rules.victory, players, points, 3),
+            "LC-71 only the stored recipient reaches the final test");
+        points.back().owner = 2;
+    }
+    transfer(3, 0);
+    expect(clock == LandDominationHold{3, 0} && !service_domination(clock, false)
+        && clock == LandDominationHold{3, -1}, "LC-71 zero arms, and a closed expiry gate retains the hold");
+    expect(service_domination(clock, true) == 3 && !clock && !domination_control(rules.victory, players, {}, 3),
+        "LC-71 an empty expiry roster cannot win and the elapsed hold clears");
+    points.back().owner = 4;
+    expect(!domination_control(rules.victory, players, points, 3), "LC-71 expiry includes the switching point");
+
+    const auto undecided = [&](const TacticalSetup& input, const TacticalContent& tables) {
+        auto game = take(TacticalSession::create(input, tables));
+        for (int frame = 0; frame < 8; ++frame) {
+            const auto step = take(game.step(serial));
+            expect(!game.outcome() && !count_events(step, EventKind::victory) && !saved_hold(game),
+                "LC-71 no spurious victory or residual hold");
+            if (frame == 3) expect(count_events(step, EventKind::pad_captured) == 3 && game.unit_state(7)->owner == 2,
+                "LC-71 ordered capture service remains active");
+            if (frame == 7) expect(game.unit_state(5)->owner == 2 || game.unit_state(6)->owner == 2,
+                "LC-71 the enemy completes its capture after neutralization");
+        }
+    };
+    undecided(initial, rules); // Allied control, then a loss within the same capture service.
+    auto reversed = initial;
+    std::swap(reversed.units[2].owner, reversed.units[3].owner);
+    std::swap(reversed.units[2].position, reversed.units[3].position);
+    undecided(reversed, rules);
+    auto other = rules;
+    other.victory.starbase_types.clear();
+    undecided(initial, other);
+    other = rules;
+    other.victory.condition = VictoryCondition::none;
+    undecided(initial, other);
+    auto held = initial;
+    held.units[2].owner = 1;
+    held.units[1].owner = 3;
+    auto passive = take(TacticalSession::create(held, rules));
+    for (int i = 0; i < 8; ++i) take(passive.step(serial));
+    expect(!passive.outcome() && !saved_hold(passive), "LC-71 passive allied ownership never synthesizes a transfer");
+
+    // A takes P on frame 3. Allied B takes Q on frame 7. A is installed first. An unrelated pad
+    // changes on frame 11, while the longer hold is still running.
+    auto split = initial;
+    split.units[1].owner = 3;
+    split.units[3].owner = 4;
+    split.units[3].type_id = 21;
+    split.units[4].type_id = 22;
+    auto delayed = rules;
+    delayed.land.point_objects.push_back(22);
+    delayed.victory.starbase_types = {20, 21};
+    delayed.economy.pads.capture.back().transition_seconds = Fixed::from_ratio(1, 4).value();
+    delayed.economy.pads.capture.push_back({22, whole(50), Fixed::from_ratio(3, 8).value(), {1, 2, 3}, true});
+    delayed.economy.pads.influence.push_back({22, false});
+    for (const auto duration : {0, 4, 60}) {
+        delayed.land.domination_services = duration;
+        delayed.victory.installed_players = duration == 4 ? std::vector<PlayerId>{3} : rules.victory.installed_players;
+        delayed.victory.countdown_frames = duration == 60 ? victory_countdown_frames : 9U;
+        const auto decision = 7U + static_cast<std::uint64_t>(std::max(1, duration) - 1);
+        const BattleOutcome expected{VictoryCondition::control_point_domination, 3, 1, decision, 5,
+            decision + delayed.victory.countdown_frames};
+        auto game = take(TacticalSession::create(split, delayed));
+        auto peer = take(TacticalSession::create(split, delayed));
+        for (std::uint64_t frame = 0; frame <= expected.end_tick; ++frame) {
+            const auto step = take(game.step(serial));
+            const auto other_step = take(peer.step(reverse));
+            const auto events = step.snapshot->events();
+            expect(step.state_sha256 == other_step.state_sha256 && game.outcome() == peer.outcome()
+                && std::ranges::equal(events, other_step.snapshot->events()), "LC-71 restored reverse traversal agrees every tick");
+            expect(count_events(step, EventKind::victory) == (frame == decision ? 1U : 0U),
+                "LC-71 exactly one event on expiry");
+            if (frame < decision) expect(!game.outcome(), "LC-71 no outcome during the hold");
+            else expect(game.outcome() == expected, "LC-71 recipient wins once with the full separate delay");
+            if (frame == decision) expect(!events.empty() && events.back() == Event{decision, EventKind::victory, 3, 0, 5},
+                "LC-71 expiry announces the recipient after the capture");
+            if (frame == 3) expect(game.unit_state(5)->owner == 1 && game.unit_state(6)->owner == 4,
+                "LC-71 partial control does not arm");
+            if (frame == 11) expect(game.unit_state(7)->owner == 3, "LC-71 an unrelated capture leaves the clock alone");
+            if (frame < 7 || frame == decision) expect(!saved_hold(game), "LC-71 passive or expired clock is absent");
+            else if (frame < decision) {
+                const LandDominationHold active{3, static_cast<std::int64_t>(decision - frame)};
+                expect(saved_hold(game) == active && saved_hold(peer) == active, "LC-71 one service per tick");
+            }
+            if (frame == 3 || frame == 8 || frame == 22 || frame + 1 == decision || frame == decision) {
+                const auto bytes = checkpoint_bytes(game);
+                auto loaded = take(checkpoint::load_tactical_checkpoint(bytes, checkpoint::tactical_identities(split.content_identity),
+                    factory(delayed), reverse));
+                expect(loaded.work.resimulated_ticks == 0 && checkpoint_bytes(loaded.session) == bytes
+                    && loaded.session.state_sha256() == game.state_sha256(), "LC-71 direct load preserves the exact clock and hash");
+                if (duration == 4 && frame == 8) {
+                    // Version 25 places the hold after id, version, terrain digest and Clear bit.
+                    auto section = take(peer.save_land_checkpoint_state());
+                    constexpr std::size_t recipient = 2 + 2 + 32 + 4 + 1;
+                    section.at(recipient) = 4;
+                    expect(!peer.load_land_checkpoint_state(section) && peer.state_sha256() == game.state_sha256(),
+                        "LC-71 a nonplayable holder is refused without mutation");
+                    section.at(recipient) = 3;
+                    section.at(recipient + sizeof(PlayerId)) = 1;
+                    must(peer.load_land_checkpoint_state(section));
+                    expect(peer.state_sha256() != game.state_sha256(), "LC-71 the remaining service count changes the hash");
+                }
+                peer = std::move(loaded.session);
+            }
+        }
+    }
+    delayed.land.domination_services = 4;
+    delayed.victory.installed_players = {1};
+    auto uninstalled = take(TacticalSession::create(split, delayed));
+    for (int frame = 0; frame <= 10; ++frame) {
+        take(uninstalled.step(serial));
+        if (frame == 7) expect(saved_hold(uninstalled) == LandDominationHold{3, 3},
+            "LC-71 any installed player enables arming for a playable recipient");
+    }
+    expect(!uninstalled.outcome() && !saved_hold(uninstalled), "LC-71 failed expiry never falls back to another ally");
+
+    // Let a non-sticky point lapse by walking away, then retake it. Count the restart
+    // from the actual capture notification so movement timing is independent of the test.
+    split.units.pop_back();
+    split.units[2].owner = 1;
+    delayed.victory.installed_players = {1, 3};
+    delayed.victory.countdown_frames = victory_countdown_frames;
+    delayed.land.domination_services = 60;
+    auto& objective = delayed.economy.pads.capture[1];
+    objective.transition_seconds = {};
+    objective.ownership_sticks = false;
+    objective.radius = whole(30);
+    auto interrupted = take(TacticalSession::create(split, delayed));
+    const auto move = [&](TacticalSession& session, std::uint64_t sequence, std::int64_t x) {
+        must(session.submit({{session.completed_tick(), 3, sequence}, {2}, MovePayload{{whole(x), whole(100), {}}}}));
+    };
+    for (int i = 0; i < 4; ++i) take(interrupted.step(serial));
+    expect(saved_hold(interrupted) == LandDominationHold{3, 59}, "LC-71 a real capture begins a full hold");
+    move(interrupted, 1, 700);
+    for (int i = 0; i < 59 && interrupted.unit_state(6)->owner == 3; ++i) take(interrupted.step(serial));
+    expect(interrupted.unit_state(6)->owner == 4 && !interrupted.outcome() && !saved_hold(interrupted),
+        "LC-71 a neutral handoff cancels before the original expiry");
+    move(interrupted, 2, 500);
+    for (int i = 0; i < 300 && interrupted.unit_state(6)->owner != 3; ++i) take(interrupted.step(serial));
+    const auto recapture = interrupted.completed_tick() - 1;
+    expect(saved_hold(interrupted) == LandDominationHold{3, 59}, "LC-71 recapture restarts from full");
+    for (int i = 1; i < 16; ++i) take(interrupted.step(serial));
+    expect(saved_hold(interrupted) == LandDominationHold{3, 44}, "LC-71 the second hold is saved after 16 services");
+    auto resumed = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(interrupted),
+        checkpoint::tactical_identities(split.content_identity), factory(delayed), reverse));
+    const BattleOutcome retained{VictoryCondition::control_point_domination, 3, 1, recapture + 59, 5,
+        recapture + 59 + victory_countdown_frames};
+    for (int service = 17; service <= 60; ++service) {
+        const auto step = take(interrupted.step(serial));
+        const auto copy = take(resumed.session.step(reverse));
+        expect(step.state_sha256 == copy.state_sha256 && std::ranges::equal(step.snapshot->events(), copy.snapshot->events())
+            && interrupted.outcome() == resumed.session.outcome() && count_events(step, EventKind::victory) == (service == 60 ? 1U : 0U),
+            "LC-71 interrupted continuation agrees across restore");
+        if (service < 60) expect(!interrupted.outcome(), "LC-71 no result at the old deadline");
+    }
+    expect(interrupted.outcome() == retained, "LC-71 only the new deadline registers");
+    move(interrupted, 3, 700);
+    for (int i = 0; i < 120 && interrupted.unit_state(6)->owner == 3; ++i) take(interrupted.step(serial));
+    expect(interrupted.unit_state(6)->owner == 4 && interrupted.outcome() == retained,
+        "LC-71 losing the point after expiry cannot displace the registered result");
+}
+
 void secondary_capture_contract() {
     auto field = make_field(std::vector<std::string>(48, std::string(48, '.')));
     auto initial = setup();
@@ -2640,6 +3339,7 @@ int main(int argc, char** argv) {
         width_repair_checkpoint();
         land_quit_contracts();
         end_battle_contracts();
+        domination_contracts();
         contracts(); live_contracts(); fog_contracts(); secondary_capture_contract(); corner_formation_contracts(); pad_occupancy_contracts(); pad_approach_contracts(); reorder_contracts(); maze_reorder_contracts(); victory_contracts(); economy_contracts(); stress(false); stress(); return checks.finish();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
 }

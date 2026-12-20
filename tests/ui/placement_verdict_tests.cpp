@@ -14,6 +14,28 @@ using namespace eawr;
 namespace ui = presentation::ui;
 using test::ui::expect;
 
+void wheel_facing_during_placement() {
+    using sim::math::Fixed;
+    constexpr auto owner = Fixed::from_raw(350 * Fixed::scale + Fixed::scale / 2);
+    constexpr auto up = Fixed::from_raw(15 * Fixed::scale);
+    constexpr auto down = Fixed::from_raw(-up.raw());
+    std::optional<Fixed> facing;
+    std::optional<std::uint64_t> checked = 7;
+    for (const auto step : {up, down}) {
+        expect(!ui::rotate_placement(true, facing.value_or(owner), step, facing, checked),
+            "LC-42: neither wheel direction turns the company");
+        expect(!facing && facing.value_or(owner) == owner && checked == 7,
+            "land keeps the owner's fractional yaw, no command override and the checked verdict");
+    }
+    expect(ui::rotate_placement(false, facing.value_or(owner), up, facing, checked)
+            && facing == Fixed::from_raw(5 * Fixed::scale + Fixed::scale / 2) && !checked,
+        "WR-X01: space wraps past a turn and asks for a fresh verdict");
+    checked = 8;
+    expect(ui::rotate_placement(false, facing.value_or(owner), down, facing, checked)
+            && facing == owner && !checked,
+        "WR-X01: reversing from the chosen yaw retains an explicit override at the original angle");
+}
+
 // What the viewer holds for one preview: the held unit and point, the last real verdict, the tick it answered.
 struct Preview {
     ui::PlacementVerdict verdict;
@@ -198,6 +220,7 @@ void hud_pointer_during_and_after_the_drag() {
 } // namespace
 
 int main() {
+    wheel_facing_during_placement();
     busy_frames_keep_the_last_verdict(); real_invalid_answer_is_denied(); no_verdict_yet_is_not_allowed();
     off_plane_pointer_drops_the_verdict();
     cancelled_or_replaced_company_is_absent_before_composition();

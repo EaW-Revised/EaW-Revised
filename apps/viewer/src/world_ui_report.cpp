@@ -142,7 +142,14 @@ void WorldUiView::write_report(std::ostream& output) const {
            << ", \"area_preview_side\": ";
     if (area_preview_side_drawn_) output << *area_preview_side_drawn_;
     else output << "null";
-    output << ", \"hardpoint_tooltip\": ";
+    // Current drawn hit rectangles only. Flash-only markers are not targets.
+    output << ", \"reticle_hits\": [";
+    for (std::size_t i = 0; i < reticle_rects_.size(); ++i) {
+        const auto& hit = reticle_rects_[i];
+        output << (i ? ", " : "") << "{\"entity\": " << hit.entity << ", \"hardpoint\": " << hit.hardpoint
+               << ", \"rect\": [" << hit.min_x << ", " << hit.min_y << ", " << hit.max_x << ", " << hit.max_y << "]}";
+    }
+    output << "], \"hardpoint_tooltip\": ";
     if (tooltip_hit_) {
         output << "{\"entity\": " << tooltip_hit_->entity << ", \"hardpoint\": " << tooltip_hit_->hardpoint
                << ", \"text\": " << eawr::viewer::camera_input::json_string_literal(tooltip_text_)
@@ -259,7 +266,7 @@ void WorldUiView::write_report(std::ostream& output) const {
         const auto& row = ability_rows_[index];
         output << (index ? ", " : "") << "{\"entity\": " << row.entity << ", \"squadron\": "
                << (row.squadron ? "true" : "false") << ", \"ability\": \"" << ui::ability_name(row.ability)
-               << "\", \"icon\": \"" << ui::ability_icon(row.ability) << "\", \"centre\": [" << row.x << ", " << row.y
+               << "\", \"icon\": \"" << row.icon << "\", \"centre\": [" << row.x << ", " << row.y
                << "], \"size\": [" << row.width << ", " << row.height << "]}";
     }
     output << "], \"control_groups\": [";

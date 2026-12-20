@@ -1,4 +1,5 @@
 #include "eawr/core/load_profile.hpp"
+#include "eawr/core/object_type_crc.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "asset_internal.hpp"
 #include "eawr/assets/map.hpp"
@@ -19,13 +20,7 @@ std::string describe_source_vec3(const SourceVec3& value) {
 }
 
 std::uint32_t object_type_crc(const std::string_view logical_name) noexcept {
-    std::uint32_t crc = 0xffffffffU;
-    for (const unsigned char raw : logical_name) {
-        const std::uint8_t byte = raw >= 'a' && raw <= 'z' ? static_cast<std::uint8_t>(raw - ('a' - 'A')) : raw;
-        crc ^= byte;
-        for (unsigned bit = 0; bit < 8; ++bit) crc = (crc >> 1U) ^ ((crc & 1U) ? 0xedb88320U : 0U);
-    }
-    return ~crc;
+    return core::object_type_crc(logical_name);
 }
 
 ObjectTypeCatalog object_type_catalog(const data::Catalog& catalog) {
@@ -40,9 +35,9 @@ ObjectTypeCatalog object_type_catalog(const data::Catalog& catalog) {
         // The model chain is read from the resolved effective object so an
         // inherited model is found.  A failed resolution leaves every tag
         // absent rather than substituting the definition's own partial view.
-        if (auto effective = catalog.resolve(definition.id, data::Category::game_object)) {
+        if (const auto effective = catalog.resolve_shared(definition.id, data::Category::game_object)) {
             const auto declared = [&](const std::string_view tag) -> std::optional<std::string> {
-                const auto* value = effective.value().value(tag);
+                const auto* value = effective.value()->value(tag);
                 if (value == nullptr || value->value.raw_text.empty()) return std::nullopt;
                 return value->value.raw_text;
             };

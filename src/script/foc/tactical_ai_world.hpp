@@ -84,6 +84,37 @@ inline std::shared_ptr<const std::vector<ViewUnit>> build_hint_rows(const AiSetu
     return std::make_shared<const std::vector<ViewUnit>>(std::move(rows));
 }
 
+// #10843: the original creates the Spawn_Effect of an invulnerability or heal delivery as an object attached to each
+// recipient, so a script finds it (Find_First_Object) and searches from it. Rows like the hint rows, at the recipient's
+// position and owner, derived from the published deliveries; a newer delivery has the higher id.
+inline void add_status_rows(WorldView& view, const std::span<const tactical::AbilitySpawnState> spawns,
+    const std::map<tactical::TypeId, tactical::TypeId>& types) {
+    std::vector<ViewUnit> rows;
+    for (const auto& spawn : spawns) {
+        const auto type = types.find(spawn.type);
+        if (type == types.end()) continue;
+        for (const auto& recipient : spawn.recipients) {
+            if ((recipient.expires & tactical::status_particle_entry) == 0) continue;
+            const ViewUnit* host = view.find(recipient.target);
+            if (host == nullptr) continue;
+            constexpr sim::EntityId low = (sim::EntityId{1} << 20U) - 1U;
+            ViewUnit row;
+            row.id = status_object_namespace | ((spawn.id & low) << 20U) | (recipient.target & low);
+            row.type = type->second;
+            row.owner = host->owner;
+            row.position = host->position;
+            row.rotation = host->rotation;
+            row.visible_to = ~std::uint64_t{};
+            row.ai_excluded = true;
+            rows.push_back(std::move(row));
+        }
+    }
+    if (rows.empty()) return;
+    if (view.hint_rows) rows.insert(rows.end(), view.hint_rows->begin(), view.hint_rows->end());
+    std::sort(rows.begin(), rows.end(), [](const ViewUnit& left, const ViewUnit& right) { return left.id < right.id; });
+    view.hint_rows = std::make_shared<const std::vector<ViewUnit>>(std::move(rows));
+}
+
 // One spare per tactical host. Evaluator memos and other readers may retain a publication
 // across multiple barriers. Only its last owner's release can recycle the two large arrays.
 // Every publication has a fresh identity and fresh metadata, even on a failed preparation.
@@ -135,7 +166,8 @@ inline void size_view_rows(WorldView& view, std::size_t physical, std::size_t hi
 
 inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSession& world, const tactical::TacticalSnapshot& snapshot,
     const sim::PartitionExecutor* executor = nullptr,
-    std::shared_ptr<const std::vector<ViewUnit>> hint_rows = nullptr, const TacticalViewBuffers* buffers = nullptr) {
+    std::shared_ptr<const std::vector<ViewUnit>> hint_rows = nullptr, const TacticalViewBuffers* buffers = nullptr,
+    const std::map<tactical::TypeId, tactical::TypeId>* status_types = nullptr) {
     auto view = buffers ? buffers->acquire() : std::make_shared<WorldView>();
     view->hint_rows = std::move(hint_rows);
     view->tick = world.completed_tick();
@@ -149,7 +181,8 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
     const auto squadrons = world.squadrons();
     using Member = std::pair<sim::EntityId, std::size_t>;
     std::array<std::vector<Member>, sim::tick_partition_count> member_rows;
-    std::vector<std::optional<std::pair<sim::EntityId, bool>>> formations(squadrons.size());
+    struct FormationView { sim::EntityId target{}; bool moving{}; bool escort_underway{}; };
+    std::vector<std::optional<FormationView>> formations(squadrons.size());
     // The current publication supplies identities even if the requested snapshot
     // omits an instance. Read each exact live state in its own worker output row.
     const auto completed = world.snapshot();
@@ -166,8 +199,12 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
             const auto range = sim::partition_range(partition, squadrons.size());
             for (auto index = range.begin; index < range.end; ++index) {
                 const auto& squadron = squadrons[index];
-                if (const auto state = world.squadron_state(squadron.container))
-                    formations[index] = std::pair{state->target, state->mode == tactical::SquadronMode::move};
+                if (const auto state = world.squadron_state(squadron.container)) {
+                    std::optional<tactical::UnitState> leader;
+                    for (const auto member : squadron.members) if ((leader = world.unit_state(member))) break;
+                    formations[index] = FormationView{state->target, state->mode == tactical::SquadronMode::move,
+                        tactical::escort_underway(*state, leader ? &leader->position : nullptr)};
+                }
                 for (const auto member : squadron.members) members.emplace_back(member, index);
             }
             // The original emplace retained the first container for a repeated member.
@@ -258,8 +295,9 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
         if (formation_owner != squadrons.end() && formation_owner->container == (entry.craft ? entry.squadron : entry.id)) {
             const auto& formation = formations[static_cast<std::size_t>(formation_owner - squadrons.begin())];
             if (formation) {
-                entry.formation_target = formation->first;
-                entry.formation_moving = formation->second;
+                entry.formation_target = formation->target;
+                entry.formation_moving = formation->moving;
+                entry.escort_underway = formation->escort_underway;
             }
         }
         if (!unit.contained.empty()) carried[index] = unit.contained;
@@ -306,6 +344,7 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
     view->physical_references.reserve(view->script_references.size());
     for (const auto& [reference, physical] : view->script_references) view->physical_references.emplace_back(physical, reference);
     std::sort(view->physical_references.begin(), view->physical_references.end());
+    if (status_types && !status_types->empty()) add_status_rows(*view, snapshot.ability_spawns(), *status_types);
     return view;
 }
 
@@ -333,6 +372,7 @@ inline std::shared_ptr<const WorldView> build_turn_view(const sim::PartitionExec
                 entry.moving = row.moving;
                 entry.formation_target = row.formation_target;
                 entry.formation_moving = row.formation_moving;
+                entry.escort_underway = row.escort_underway;
                 entry.container = row.container;
                 entry.members = row.members;
                 entry.craft = row.squadron_parent != 0 && row.squadron_parent != row.state.entity_id; // WHE-SQ-02
@@ -487,7 +527,7 @@ inline std::vector<Target> TacticalWorld::targets(const Engine& engine, const Pl
         result.push_back(std::move(target));
     }
     if (!host_.setup.bounds) return result;
-    const AiBounds& bounds = *host_.setup.bounds;
+    const AiBounds& bounds = host_.setup.cell_bounds ? *host_.setup.cell_bounds : *host_.setup.bounds;
     const Real size = engine.data().constants.region_size;
     const std::int64_t columns = ceiling(to_single((bounds.right - bounds.left) / size));
     const std::int64_t rows = ceiling(to_single((bounds.top - bounds.bottom) / size));

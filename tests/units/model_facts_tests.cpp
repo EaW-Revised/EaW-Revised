@@ -222,13 +222,24 @@ void projection_keeps_only_what_tables_read() {
     const auto kept = assets::simulation_projection(full);
     expect(kept.bones.size() == full.bones.size() && !kept.bones.empty() && !kept.bones.front().visible,
         "the projection keeps every bone and reference-pose visibility");
-    expect(kept.meshes.size() == 3 && kept.meshes[0].name == "hull_collision" && kept.meshes[1].name == "skinned_collision",
-        "the projection keeps collision geometry and named box metadata in model order");
-    expect(kept.meshes.size() == 3 && !kept.meshes[2].collidable && kept.meshes[2].name == "cOlLiSiOnBoX"
-        && kept.meshes[2].bone == 1 && kept.meshes[2].bounds_min.x == -3 && kept.meshes[2].bounds_max.z == 1
-        && kept.meshes[2].submeshes.empty(), "noncollidable named boxes retain placement/bounds without render geometry");
-    expect(kept.meshes.size() == 3 && kept.meshes[1].submeshes.at(0).vertices.size() == 4
-        && kept.meshes[1].submeshes[0].skin_bones.size() == 2 && kept.meshes[1].submeshes[0].shader.empty(),
+    const auto find = [&](const std::string_view name) -> const assets::Mesh* {
+        for (const auto& item : kept.meshes) if (item.name == name) return &item;
+        return nullptr;
+    };
+    const auto* hull = find("hull_collision");
+    const auto* skinned = find("skinned_collision");
+    const auto* box = find("cOlLiSiOnBoX");
+    const auto* render_only = find("heavy_render_only");
+    expect(kept.meshes.size() == full.meshes.size() && hull && skinned && box && render_only,
+        "the projection keeps every mesh in model order (an attached model's box takes all its meshes in, DG-41)");
+    expect(hull && skinned && hull < skinned, "collision meshes keep their model order");
+    expect(box && !box->collidable && box->bone == 1 && box->bounds_min.x == -3 && box->bounds_max.z == 1 && box->submeshes.empty(),
+        "noncollidable named boxes retain placement/bounds without render geometry");
+    expect(render_only && !render_only->collidable && render_only->bone == 0 && render_only->bounds_min.y == -2
+        && render_only->bounds_max.x == 3 && render_only->submeshes.empty(),
+        "a noncollidable render mesh keeps its bounds and bone, not its geometry");
+    expect(skinned && skinned->submeshes.at(0).vertices.size() == 4
+        && skinned->submeshes[0].skin_bones.size() == 2 && skinned->submeshes[0].shader.empty(),
         "collision submeshes keep geometry and the skin palette, not materials");
 }
 

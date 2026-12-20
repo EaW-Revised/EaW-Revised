@@ -148,9 +148,12 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
     }
     if (replay.setup.campaign) {
         const auto& binding = *replay.setup.campaign;
-        // 7 = base, + 1 with the reserve order, + 2 with the retreat heading (WR-90), + 4 with difficulty scales (WGT-128).
+        // 7 = base, + 1 with the reserve order, + 2 with the retreat heading (WR-90), + 4 with difficulty scales (WGT-128),
+        // + 8 with ability locks (WST-41), + 16 with the retreat blocks (WST-43), + 32 with the defender a neutral healer
+        // serves (WSH-01).
         sim::detail::append_u32(campaign, 7U + (binding.reserve_order.empty() ? 0U : 1U) + (binding.retreat_heading ? 2U : 0U)
-            + (binding.difficulty.empty() ? 0U : 4U) + (binding.ability_locks.empty() ? 0U : 8U));
+            + (binding.difficulty.empty() ? 0U : 4U) + (binding.ability_locks.empty() ? 0U : 8U)
+            + (binding.retreat_blocked.empty() ? 0U : 16U) + (binding.defender ? 32U : 0U));
         // The location flags: 1 corrupted (WGCH-204), 2 the planet was destroyed before the battle (WSW-07).
         sim::detail::append_u32(campaign, (binding.corrupted ? 1U : 0U) | (binding.planet_destroyed ? 2U : 0U));
         sim::detail::append_i64(campaign, binding.corruption_price_multiplier.raw());
@@ -213,6 +216,11 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
                 campaign.insert(campaign.end(), lock.ability.begin(), lock.ability.end());
             }
         }
+        if (!binding.retreat_blocked.empty()) {
+            sim::detail::append_u32(campaign, static_cast<std::uint32_t>(binding.retreat_blocked.size()));
+            for (const auto player : binding.retreat_blocked) sim::detail::append_u32(campaign, player);
+        }
+        if (binding.defender) sim::detail::append_u32(campaign, *binding.defender);
         if (binding.market_abilities) {
             sim::detail::append_u32(market_purchases, 1);
             sim::detail::append_u32(market_purchases, static_cast<std::uint32_t>(binding.market_abilities->items.size()));

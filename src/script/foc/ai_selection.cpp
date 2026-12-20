@@ -210,7 +210,7 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
     native_record_changed(player.player, 2, goal.id); native_record_changed(player.player, 3, goal.id);
     core::tick_profile::Scope scope("serial.goal.unit-selection");
     mark_native_state_changed();
-    if (player.galactic) return select_galactic_units(player, goal, potential);
+    if (player.galactic) return select_galactic_units(player, goal, potential, initial);
     const PlanDef& plan = plans_[potential.plan];
     potential.units.clear();
     potential.freestore.clear();

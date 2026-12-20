@@ -793,6 +793,18 @@ QualifiedFreestore QualifiedFreestore::clone(Changed changed, bool track_operati
     }
     return out;
 }
+QualifiedFreestore QualifiedFreestore::subset(std::span<const sim::EntityId> ids) const {
+    if (phase_abandoned_) throw std::logic_error("unsettled freestore phase");
+    QualifiedFreestore out;
+    for (const auto id : ids) {
+        if (const auto at = facts_.find(id); at != facts_.end() && out.facts_.insert(*at).second) out.update_fact_record(id);
+        if (lost_.contains(id) && out.lost_.insert(id).second) {
+            core::RecordDigest::Bytes key; core::RecordDigest::append(key, id); out.records_.set(0, 3, id, key);
+        }
+    }
+    for (const auto& row : stores_) { out.stores_.emplace(row.first, std::make_shared<Store>()); out.update_store_record(row.first); }
+    return out;
+}
 void QualifiedFreestore::replace(const QualifiedFreestore& other) {
     if (phase_) {
         // Private clones remember only touched fact/store/lost keys,

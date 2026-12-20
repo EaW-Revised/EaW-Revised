@@ -27,6 +27,7 @@
 #include <cctype>
 #include <filesystem>
 #include <future>
+#include <utility>
 #include <system_error>
 #include <cmath>
 #include <cstdlib>
@@ -37,6 +38,59 @@
 #include "eawr/units/simulation_model.hpp"
 
 namespace eawr::presentation::godot_backend {
+
+void MapMode::State::prepare_battle_audio(Node3D& host, const EnqueueLoadStep& queue, const assets::Map* land_map) {
+    const State& state = *this;
+    // #84: sound by default in the interactive view, muted in a capture run.
+    // MAT-18: a demo battle starts no 3D sound event, queues no speech, announcement or
+    // GUI event and starts no tactical music, and mutes no bus; the menu's music and UI
+    // sounds, which are the front end's, are not touched.
+    const bool audible = state.audio_argument.empty() ? state.options.interactive : state.audio_argument == "on";
+    // #2927: the saved volumes, when a player's view has them; FoC's 0.75 otherwise.
+    BattleAudio::Options audio_options{.muted = !audible && !state.options.attract.has_value(),
+                                       .attract_silent = state.options.attract.has_value()};
+    audio_options.land = state.live_options.land;
+    if (audio_options.land && land_map) {
+        audio_options.land_environment = state.environment_record_name;
+        // R-WX-03. Copy only the selected record's scenario before the async scan.
+        if (state.environment_record < land_map->environments.size()) {
+            for (const auto& field : land_map->environments[state.environment_record].fields) {
+                if (field.id != 0x29 || field.bytes.empty() || field.bytes.back() != std::byte{}) continue;
+                if (std::find(field.bytes.begin(), field.bytes.end(), std::byte{}) != field.bytes.end() - 1) continue;
+                audio_options.land_scenario.assign(reinterpret_cast<const char*>(field.bytes.data()), field.bytes.size() - 1);
+            }
+        }
+        for (const auto& placement : land_map->placements) {
+            if (!placement.position || placement.type_resolution != assets::TypeResolution::unique
+                || placement.type_candidates.size() != 1) continue;
+            const auto& point = *placement.position;
+            audio_options.land_markers[placement.type_candidates.front().logical_name].push_back({point.x, point.y, point.z});
+        }
+    }
+    audio_options.preload = state.live_options.audio_preload;
+    audio_options.corruption_mission = state.options.corruption_mission;
+    if (const auto* saved = ActiveSettings::get()) {
+        const presentation::ui::SessionValues values = presentation::ui::session_values(*saved);
+        audio_options.levels.master = values.master_gain;
+        audio_options.levels.sfx = values.sfx_gain;
+        audio_options.levels.speech = values.speech_gain;
+        audio_options.levels.music = values.music_gain;
+        audio_options.voices_3d = presentation::ui::battle_audio_voice_pool(saved->gameplay.battle_audio_voices);
+    }
+    battle_audio = std::make_unique<BattleAudio>(host, filesystem, *catalog, audio_options);
+    // Land keeps the actual weapon rows in land_content_. The presentation accessor
+    // selects the same combat table used to bind the battle's effects.
+    const auto& combat = *live_session->effects_combat();
+    if (queue && audio_options.preload) {
+        // The worker scan queues its sample batches before the next loading step.
+        battle_audio->prepare_async(*live_session->tables(), combat, live_session->local_faction(),
+            live_session->audio_preload_types(), queue, live_session->tsw_setup(),
+            [this](const std::string& error) { return fail_ready(error); });
+    } else {
+        battle_audio->prepare(*live_session->tables(), combat, live_session->local_faction(),
+            live_session->audio_preload_types(), queue ? &queue : nullptr, live_session->tsw_setup());
+    }
+}
 
 
 bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& map, std::optional<eawr::viewer::MapCameraSource>& space_camera_source, std::vector<std::uint32_t>& session_records, const EnqueueLoadStep* queue) {
@@ -49,6 +103,38 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
     };
     // Steps outlive this call: a nested queue is a copy of the caller's, never its address.
     const EnqueueLoadStep queue_copy = queue ? *queue : EnqueueLoadStep{};
+    // The battle effects' data job, from its launch (battle effects section) to its join (battle effects join section).
+    const auto effects_job = std::make_shared<std::shared_ptr<std::future<void>>>();
+    // Queues the join of the battle effects' data job (a poll step of its own): finish_prepare, the projectile slots, and the
+    // compose's copy of the placed ships.
+    const auto join_battle_effects = [](State& state_ref, const EnqueueLoadStep& enqueue_ref,
+                                        std::shared_ptr<std::future<void>>& job) {
+        if (!job) return;
+        State* const state_ptr = &state_ref;
+        struct JoinEffects final {
+            State* state;
+            EnqueueLoadStep enqueue;
+            std::shared_ptr<std::future<void>> future;
+            bool operator()() const {
+                if (future->wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                    enqueue(*this);
+                    wait_load_worker();
+                    return true;
+                }
+                try { future->get(); }
+                catch (const std::exception& error) {
+                    return state->fail_ready(std::string("battle effects preparation failed: ") + error.what());
+                }
+                state->battle_effects->finish_prepare();
+                state->live_session->attach_projectile_models(*state->battle_effects);
+                // The compose's copy of the placed ships, taken in the battle input section before the projectile slots
+                // were added: taken again, so it is the very list the join-first order gave (slots appended at the end).
+                state->space_place_at = state->live_session->placed_ships();
+                return true;
+            }
+        };
+        enqueue_ref(JoinEffects{state_ptr, enqueue_ref, std::exchange(job, nullptr)});
+    };
     auto* camera_slot = &space_camera_source;
     if (!section([&state, &host, &map, camera_slot]() -> bool {
         static_cast<void>(host); static_cast<void>(map); static_cast<void>(camera_slot);
@@ -166,7 +252,7 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
     state.load_report(presentation::ui::load_stage_effects, 1, 5);
         return true;
     })) return false;
-    if (!section([&state, &host, &map, camera_slot, queue_copy]() -> bool {
+    if (!section([&state, &host, &map, camera_slot, queue_copy, effects_job]() -> bool {
         static_cast<void>(host); static_cast<void>(map); static_cast<void>(camera_slot);
         MenuTimeline::detail("live section battle effects");
     // #456: so do the model projectiles' slots.
@@ -178,33 +264,17 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
     if (queue_copy) {
         // The data-only stage owns no Godot resources. Nothing else accesses the
         // effects until it is joined; the job keeps its inputs alive on teardown.
-        struct PollEffects final {
-            State* state;
-            EnqueueLoadStep enqueue;
-            std::shared_ptr<std::future<void>> future;
-            bool operator()() const {
-                if (future->wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-                    enqueue(*this);
-                    wait_load_worker();
-                    return true;
-                }
-                try { future->get(); }
-                catch (const std::exception& error) {
-                    return state->fail_ready(std::string("battle effects preparation failed: ") + error.what());
-                }
-                state->battle_effects->finish_prepare();
-                state->live_session->attach_projectile_models(*state->battle_effects);
-                state->load_report(presentation::ui::load_stage_effects, 2, 5);
-                return true;
-            }
-        };
         try {
             auto* effects = state.battle_effects.get();
             const auto* tables = state.live_session->tables();
             const auto* combat = state.live_session->combat();
-            auto future = std::make_shared<std::future<void>>(std::async(std::launch::async,
+            *effects_job = std::make_shared<std::future<void>>(std::async(std::launch::async,
                 [effects, tables, combat] { effects->prepare_data(*tables, *combat); }));
-            queue_copy(PollEffects{&state, queue_copy, std::move(future)});
+            // The join is queued after the battle input, fog and audio sections (below), which run on this thread
+            // meanwhile. None of them reads or writes what prepare_data writes (the effects' own tables, looks and
+            // decoded textures); the emitters only read the particle detail set above. The join stays before the
+            // population compose: attach_projectile_models adds the projectile slots to the placed ships.
+            state.load_report(presentation::ui::load_stage_effects, 2, 5);
         } catch (const std::exception& error) {
             return state.fail_ready(std::string("battle effects worker failed: ") + error.what());
         }
@@ -263,40 +333,14 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
     if (!section([&state, &host, &map, camera_slot, queue_copy]() -> bool {
         static_cast<void>(host); static_cast<void>(map); static_cast<void>(camera_slot);
         MenuTimeline::detail("live section battle audio");
-    // #84: sound by default in the interactive view, muted in a capture run.
-    // MAT-18: a demo battle starts no 3D sound event, queues no speech, announcement or
-    // GUI event and starts no tactical music, and mutes no bus; the menu's music and UI
-    // sounds, which are the front end's, are not touched.
-    const bool audible = state.audio_argument.empty() ? state.options.interactive
-                                                      : state.audio_argument == "on";
-    // #2927: the saved volumes, when a player's view has them; FoC's 0.75 otherwise.
-    BattleAudio::Options audio_options{.muted = !audible && !state.options.attract.has_value(),
-                                       .attract_silent = state.options.attract.has_value()};
-    audio_options.preload = state.live_options.audio_preload;
-    audio_options.corruption_mission = state.options.corruption_mission;
-    if (const auto* saved = ActiveSettings::get()) {
-        const presentation::ui::SessionValues values = presentation::ui::session_values(*saved);
-        audio_options.levels.master = values.master_gain;
-        audio_options.levels.sfx = values.sfx_gain;
-        audio_options.levels.speech = values.speech_gain;
-        audio_options.levels.music = values.music_gain;
-        audio_options.voices_3d = presentation::ui::battle_audio_voice_pool(saved->gameplay.battle_audio_voices);
-    }
-    state.battle_audio = std::make_unique<BattleAudio>(host, state.filesystem, *state.catalog,
-                                                       audio_options);
-    // Attract: the sample loading is steps of its own (one batch of files each), queued here; the stage report waits
-    // for the last of them so the stage still ends when the audio is ready.
-    // The scan of cues and registries runs on a worker (the preload's sample batches are queued after it joins).
-    if (queue_copy && state.live_options.audio_preload)
-        state.battle_audio->prepare_async(*state.live_session->tables(), *state.live_session->combat(),
-                                          state.live_session->local_faction(), state.live_session->audio_preload_types(), queue_copy,
-                                          state.live_session->tsw_setup(),
-                                          [&state](const std::string& failure) { return state.fail_ready(failure); });
-    else
-    state.battle_audio->prepare(*state.live_session->tables(), *state.live_session->combat(),
-                                state.live_session->local_faction(), state.live_session->audio_preload_types(), queue_copy ? &queue_copy : nullptr,
-                                state.live_session->tsw_setup());
+    state.prepare_battle_audio(host, queue_copy);
     if (!queue_copy) state.load_report(presentation::ui::load_stage_effects, 5, 5);
+        return true;
+    })) return false;
+    if (!section([&state, &host, &map, camera_slot, queue_copy, effects_job, join_battle_effects]() -> bool {
+        static_cast<void>(host); static_cast<void>(map); static_cast<void>(camera_slot);
+        MenuTimeline::detail("live section battle effects join");
+        join_battle_effects(state, queue_copy, *effects_job);
         return true;
     })) return false;
     if (queue) (*queue)([&state]() -> bool {
@@ -1223,10 +1267,7 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
             },
         });
         if (enqueue) {
-            if (live && !state.options.attract && !state.menu_handler) {
-                state.menu_host = &host;
-                enqueue([this, enqueue] { return queue_game_menu_prewarm(enqueue); });
-            }
+            if (live && !state.options.attract && !state.menu_handler) plan_game_menu_prewarm(host);
             enqueue([this, &host, &map, live, enqueue] {
                 if (live) load_report(presentation::ui::load_stage_interface, 0, 1);
                 if (!build_hud(host, map.context_name, &enqueue)) return fail_ready(failure);
@@ -1295,10 +1336,10 @@ bool MapMode::State::finish_ready_space(const bool ready) {
     }
 
 bool MapMode::State::ready_land_population(const assets::Map& map, std::vector<sim::RenderInstance>& instances,
-    sim::AssetId& next_asset, sim::EntityId& next_entity) {
+    sim::AssetId& next_asset, sim::EntityId& next_entity, const std::optional<assets::Vec3f> land_fog_rgb) {
     State& state = *this;
     if (state.populate) {
-        if (!state.compose_placements(map, instances, next_asset, next_entity)) {
+        if (!state.compose_placements(map, instances, next_asset, next_entity, land_fog_rgb)) {
             return state.fail_ready(state.failure);
         }
     }

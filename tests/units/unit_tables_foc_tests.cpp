@@ -518,15 +518,16 @@ void foc_fleet(const bool formation_only, const bool fire_bones_only) {
                "fleet type has categories and is an opportunity target: " + item.id);
     }
     // #9554 loads two additional optional space pathing constants from stock GameConstants.
-    expect(tables.constants.scalars.size() == 59, "combat, hazard, multiplayer tech, craft idle and pathing scalars");
+    expect(tables.constants.scalars.size() == 60, "combat, hazard, multiplayer tech, craft idle, pathing and threat decay scalars");
     for (const auto& [tag, expected] : {
             std::pair{std::string_view{"Under_Construction_Damage_Multiplier"}, Fixed::from_raw(raw(2))},
             std::pair{std::string_view{"Asteroid_Field_Damage"}, Fixed::from_raw(raw(20))},
-            std::pair{std::string_view{"Asteroid_Field_Damage_Rate"}, Fixed::from_decimal("0.20").value()}}) {
+            std::pair{std::string_view{"Asteroid_Field_Damage_Rate"}, Fixed::from_decimal("0.20").value()},
+            std::pair{std::string_view{"AI_SpaceThreatDecayStep"}, Fixed::from_decimal("0.05").value()}}) {
         const auto constant = std::find_if(tables.constants.scalars.begin(), tables.constants.scalars.end(),
             [&](const auto& value) { return value.tag == tag; });
         expect(constant != tables.constants.scalars.end() && constant->value == expected,
-            "WCC-41, WHZ-11/12: stock construction and asteroid damage scalars are retained");
+            "WCC-41, WHZ-11/12, WTA-30: stock construction, asteroid damage and threat decay scalars are retained");
     }
     // #70: the five roster ships move; Max_Speed, OverrideAcceleration/Deceleration and
     // Max_Rate_Of_Turn x 1.2 (docs/behaviour/space-movement.md MV-01).

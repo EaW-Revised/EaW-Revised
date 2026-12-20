@@ -421,6 +421,7 @@ bool GalacticSession::Impl::raid_qualified(FleetId id, PlanetId destination) con
 void GalacticSession::Impl::execute_movement(const GameCommand& command, std::uint64_t tick,
     std::vector<GalacticEvent>& events, bool pending_local_conflict, std::optional<PlayerId> returning_player, bool single_hop_raid) {
     session_detail::execute_native_movement(*this, command, tick, events, pending_local_conflict, returning_player, single_hop_raid);
+    reconcile_income_source_order();
     // WGUI-122: only the accepted departure assigns its final enroute identity
     // with notify=true. Shadow admissions have no external feedback side effects;
     // their eventual ordered native commit enters this same owner.
@@ -437,6 +438,7 @@ core::Result<void> GalacticSession::apply_retreat_return(PlayerId player, Planet
     if (auto departed = impl.retreat_departure(player, source, destination, surface, orbital_fleets, confirmed_destroyed, events); !departed)
         return departed;
     impl.invalidate_observer_projection();
+    impl.reconcile_income_source_order();
     impl.snapshot = impl.make_snapshot(std::move(events));
     return impl.deliver_actor_changes();
 }
@@ -773,6 +775,7 @@ core::Result<void> GalacticSession::Impl::service_movement(std::span<const sessi
                     }
                     dirty[static_cast<std::size_t>(StateSection::fleets)] = true;
                     invalidate_observer_projection();
+                    reconcile_income_source_order();
                     dirty[static_cast<std::size_t>(StateSection::fleet_control)] = true;
                     continue;
                 }
@@ -796,6 +799,7 @@ core::Result<void> GalacticSession::Impl::service_movement(std::span<const sessi
                 notify(id, transit, GalacticEventKind::movement_conflict, destination);
                 dirty[static_cast<std::size_t>(StateSection::fleets)] = true;
                 invalidate_observer_projection();
+                reconcile_income_source_order();
                 dirty[static_cast<std::size_t>(StateSection::fleet_control)] = true; continue;
             }
             if (!final) { ++t.hop; hop_inputs(), install_hop(f.motion, inputs, f.owner, positions, route_rows); continue; }
@@ -844,6 +848,7 @@ core::Result<void> GalacticSession::Impl::service_movement(std::span<const sessi
                 execute_landing({{tick, completed.producer, completed.sequence}, LandFleet{id, destination}}, tick, events, false);
             }
             invalidate_observer_projection(); // after the final slot/member/merge mutation
+            reconcile_income_source_order();
             dirty[static_cast<std::size_t>(StateSection::fleet_control)] = true;
         }
     } catch (const InvalidMovement& error) { return core::Result<void>::failure(error.diagnostic); }

@@ -7,6 +7,7 @@
 #include "eawr/sim/math/trig.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace eawr::sim::tactical::session_detail {
 namespace {
@@ -112,16 +113,27 @@ const LandMovingMember* find_member(const LandSession& land, const EntityId obje
 }
 
 bool host_stationary(const LandSession& land, const LandGarrisonEntry& entry, const Pose& pose) {
-    const auto* member = find_member(land, entry.host);
-    if (!member) return true;
-    // LC-41: the movement body is stopped at the landing spot throughout flight and descent.
-    const auto motion = land.ability_motion.find(entry.host);
-    if (motion != land.ability_motion.end() && motion->second.jump_phase >= 2) return false;
-    if (member->state == LandWalkState::stopped || member->state == LandWalkState::deployed) return true;
-    // G-07: Walk_Transition can wait for stop animation gates after braking ends. Check the last
-    // resident pose too, since the host can still turn at zero speed.
-    return member->profile.walk_transition && member->state == LandWalkState::stopping && member->speed == Fixed{}
-        && pose.position == entry.host_position && pose.turns == entry.host_facing;
+    const auto stationary = [&](const LandMovingMember& member) {
+        // LC-41: the movement body is stopped at the landing spot throughout flight and descent.
+        const auto motion = land.ability_motion.find(member.object);
+        if (motion != land.ability_motion.end() && motion->second.jump_phase >= 2) return false;
+        if (member.state == LandWalkState::stopped || member.state == LandWalkState::deployed) return true;
+        // G-07: Walk_Transition can wait for stop animation gates after braking ends.
+        return member.profile.walk_transition && member.state == LandWalkState::stopping && member.speed == Fixed{}
+            && pose.position == entry.host_position && pose.turns == entry.host_facing;
+    };
+    if (const auto* member = find_member(land, entry.host)) return stationary(*member);
+    if (land.static_roots.contains(entry.host)) return true;
+    // A company can declare the host on the team itself. Its pose is published by the
+    // squad, but the locomotor and jump states belong to the bodies in that squad.
+    const auto squads = land.movement.squads();
+    bool found = false;
+    for (const auto& member : land.movement.members()) {
+        if (member.squad >= squads.size() || squads[member.squad].object != entry.host) continue;
+        if (!stationary(member)) return false;
+        found = true;
+    }
+    return found;
 }
 
 bool walk_finished(const LandSession& land, const LandMovingSquad& squad) {
@@ -177,9 +189,13 @@ void stop_squad(LandSession& land, std::vector<LiveUnit>& live, const EntityId s
 // G-04: a transport host stops moving before anything enters or leaves it.
 void stop_host(LandSession& land, std::vector<LiveUnit>& live, const EntityId host, const std::uint64_t tick) {
     const auto* member = find_member(land, host);
-    if (member == nullptr) return;
+    if (!member) {
+        if (!land.static_roots.contains(host)) stop_squad(land, live, host, tick);
+        return;
+    }
     const auto squads = land.movement.squads();
-    if (member->squad >= squads.size()) return;
+    // A stationary builder already stopped. Keep its transition's original stop tick.
+    if (member->squad >= squads.size() || land.movement.builder_locked(member->squad)) return;
     stop_squad(land, live, squads[member->squad].object, tick);
 }
 
@@ -202,6 +218,19 @@ const LiveUnit* land_live_unit(const std::vector<LiveUnit>& live, const EntityId
     const auto found = std::lower_bound(live.begin(), live.end(), id,
         [](const LiveUnit& row, const EntityId key) { return row.state.entity_id < key; });
     return found != live.end() && found->state.entity_id == id ? &*found : nullptr;
+}
+
+void land_garrison_owner_changed(LandSession& land, std::vector<LiveUnit>& live, const EntityId object,
+    const PlayerId owner, const std::uint64_t tick) {
+    // LC-97: admission and restore require the same owner. Only a walk or fade can still be cancelled.
+    std::erase_if(land.garrison_entries, [&](const auto& row) {
+        const auto& entry = row.second;
+        if (resident(entry) || (entry.host != object && entry.entrant != object)) return false;
+        const auto* other = land_live_unit(live, entry.host == object ? entry.entrant : entry.host);
+        if (!other || other->state.owner == owner) return false;
+        stop_squad(land, live, entry.entrant, tick);
+        return true;
+    });
 }
 
 bool land_garrison_keeps_weapons(const LandSession& land, const LandGarrisonEntry& entry) noexcept {
@@ -272,6 +301,35 @@ void land_garrison_restore_occupants(LandSession& land, std::vector<LiveUnit>& r
     roster.erase(roster.begin() + static_cast<std::ptrdiff_t>(write), roster.end());
 }
 
+namespace {
+// Shared by the completed-world selection query and execution. Capacity remains a later
+// service check (G-03/04), so approaching squads never reserve slots.
+const units::LandGarrisonData* boarding_candidate(const LandSession& land, const EntityId id, const TypeId type,
+    const EntityId host, const units::LandGarrisonData& host_data, const LandMovingMember* host_member,
+    const Pose& pose, const bool check_jump) {
+    const auto* data = land_garrison_data(land, type);
+    if (!data || !data->entrant || id == host || land.garrison_entries.contains(id)
+        || !units::land_garrison_compatible(host_data, *data)) return nullptr;
+    const auto squads = land.movement.squads();
+    const auto squad = std::find_if(squads.begin(), squads.end(),
+        [id](const LandMovingSquad& row) { return row.object == id; });
+    if (squad == squads.end() || squad->maximum_speed <= Fixed{}) return nullptr;
+    // A squad cannot enter a vehicle it is itself part of.
+    const auto index = static_cast<std::size_t>(squad - squads.begin());
+    if ((host_member && host_member->squad == index) || (check_jump && land_squad_jumping(land, index))) return nullptr;
+    const auto request = land.requests.find(id);
+    if (request == land.requests.end()) return nullptr;
+    // G-02: a hovering host must stand on ground its entrants can leave onto.
+    if (host_data.hovering) {
+        LandPlacementQuery query;
+        query.mask = request->second.mask; query.from = pose.position; query.desired = pose.position;
+        query.radius = request->second.radius;
+        if (land_find_open_position(land.occupancy, query).status != LandPlacementStatus::exact) return nullptr;
+    }
+    return data;
+}
+} // namespace
+
 std::vector<EntityId> admit_land_garrison(LandSession& land, std::vector<LiveUnit>& live, const PlayerId issuer,
     const PlayerCommand& command, const LandGarrisonPayload& payload, const std::uint64_t tick, bool& refused_spawn) {
     std::vector<EntityId> accepted;
@@ -284,31 +342,17 @@ std::vector<EntityId> admit_land_garrison(LandSession& land, std::vector<LiveUni
     const auto host_type = host->state.type_id;
     for (const auto id : command.units) {
         const auto* unit = land_live_unit(live, id);
+        if (!unit || unit->state.owner != issuer) continue;
         // The hidden-occupant checkpoint omits script references. Keep console creations
         // on the map and leave their current orders alone, even in a mixed selection.
-        if (unit && unit->state.owner == issuer && unit->script_view && is_land_console_spawn(unit->script_view->identity)) {
+        if (unit->script_view && is_land_console_spawn(unit->script_view->identity)) {
             refused_spawn = true;
             continue;
         }
-        const auto* data = unit != nullptr ? land_garrison_data(land, unit->state.type_id) : nullptr;
-        const auto squads = land.movement.squads();
-        const auto squad = std::find_if(squads.begin(), squads.end(),
-            [id](const LandMovingSquad& row) { return row.object == id; });
-        if (data == nullptr || !data->entrant || unit->state.owner != issuer || id == payload.host
-            || squad == squads.end() || squad->maximum_speed <= Fixed{} || land.garrison_entries.contains(id)
-            || std::find(accepted.begin(), accepted.end(), id) != accepted.end()
-            || !units::land_garrison_compatible(*host_data, *data)) continue;
-        // A squad cannot enter a vehicle it is itself part of.
-        if (host_member != nullptr && host_member->squad == static_cast<std::size_t>(squad - squads.begin())) continue;
-        const auto request = land.requests.find(id);
-        if (request == land.requests.end()) continue;
-        // G-02: a hovering host must stand on ground its entrants can leave onto.
-        if (host_data->hovering) {
-            LandPlacementQuery query;
-            query.mask = request->second.mask; query.from = host_pose->position; query.desired = host_pose->position;
-            query.radius = request->second.radius;
-            if (land_find_open_position(land.occupancy, query).status != LandPlacementStatus::exact) continue;
-        }
+        // session_land has already filtered jumping squads and reported the refusal.
+        const auto* data = boarding_candidate(land, id, unit->state.type_id, payload.host, *host_data,
+            host_member, *host_pose, false);
+        if (!data) continue;
         LandGarrisonEntry entry;
         entry.entrant = id; entry.host = payload.host; entry.host_type = host_type; entry.bone = payload.bone;
         entry.value = data->value; entry.destroy_with_host = host_data->hovering;
@@ -462,8 +506,13 @@ bool enter_host(LandSession& land, std::vector<LiveUnit>& live, LandGarrisonEntr
         const auto* hidden = std::find_if(entry.hidden.data(), entry.hidden.data() + entry.hidden.size(),
             [&member](const LiveUnit& row) { return row.state.entity_id == member.object; });
         rider.type_id = hidden->state.type_id;
-        rider.named_hero = member.source.named_hero; rider.generic_hero = member.source.generic_hero;
-        static_cast<void>(contain_object(host->state, rider, structure));
+        if (member.source.unique_ground_unit.empty()) {
+            rider.named_hero = member.source.named_hero; rider.generic_hero = member.source.generic_hero;
+        }
+        // LC-43a: copy the vehicle's passenger after containment so a structure preserves
+        // only the vehicle's combat state. The hidden unit keeps the original for exit.
+        if (contain_object(host->state, rider, structure))
+            host->state.contained.back().members = hidden->state.contained;
         purged.push_back(member.object);
     }
     purged.push_back(entry.entrant);
@@ -493,7 +542,7 @@ bool leave_host(LandSession& land, std::vector<LiveUnit>& live, LandGarrisonEntr
         Vec2 position;
         Fixed facing;
         if (const auto* member = find_member(land, unit.state.entity_id)) {
-            position = member->position; facing = member->facing;
+            position = member->position; facing = member->hull_facing();
         } else {
             const auto root = std::find_if(squads.begin(), squads.end(),
                 [&unit](const LandMovingSquad& row) { return row.object == unit.state.entity_id; });
@@ -519,6 +568,43 @@ bool leave_host(LandSession& land, std::vector<LiveUnit>& live, LandGarrisonEntr
 } // namespace eawr::sim::tactical::session_detail
 
 namespace eawr::sim::tactical {
+
+std::vector<EntityId> TacticalSession::land_garrison_units(const PlayerId player, const EntityId host,
+    const OrderKind order, const std::span<const EntityId> selected) const {
+    using namespace session_detail;
+    if (!impl_->land || selected.empty() || host == invalid_entity_id) return {};
+    const auto& land = *impl_->land;
+    const auto state = unit_state(host);
+    if (!state || state->owner != player) return {};
+    const auto* data = land_garrison_data(land, state->type_id);
+    if (!data || !data->host) return {};
+    const auto* member = find_member(land, host);
+    const auto squads = land.movement.squads();
+    if (member && member->squad >= squads.size()) return {};
+    const auto root = member ? squads[member->squad].object : host;
+    if (order == OrderKind::land_unload) {
+        if (selected.size() != 1 || selected.front() != root) return {};
+        // A moving host is eligible. The actual command stops it and G-07 waits for a legal exit.
+        for (const auto& pair : land.garrison_entries)
+            if (pair.second.host == host && pair.second.phase == LandGarrisonPhase::inside) return {host};
+        return {};
+    }
+    if (order != OrderKind::land_garrison) return {};
+    const auto pose = state_pose(*state);
+    if (!pose) return {};
+    const auto& registry = std::as_const(impl_->registry);
+    std::vector<EntityId> accepted;
+    for (const auto id : selected) {
+        const auto found = impl_->handles.find(id);
+        if (found == impl_->handles.end()) continue;
+        const auto& identity = registry.get<Identity>(found->second);
+        const auto* view = registry.try_get<ScriptView>(found->second);
+        if (identity.owner != player || (view && is_land_console_spawn(view->value.identity))) continue;
+        if (!boarding_candidate(land, id, identity.type_id, host, *data, member, *pose, true)) continue;
+        accepted.push_back(id);
+    }
+    return accepted;
+}
 
 // The named garrison service seam (frame order FS-47..FS-49, FC-79): one poll per entrant every logical frame (interval 1,
 // first deadline 0), after the movement and occupancy commit and before combat. Stock order is per entrant (locomotion, team
@@ -695,6 +781,15 @@ core::Result<void> session_detail::Tick::land_garrison_deaths(std::vector<LiveUn
                 const bool root = unit.state.entity_id == entry.entrant;
                 // The ledger sweep already retained these hidden members before the sale release.
                 if (removals && !root) impl_->shares.erase(unit.state.entity_id);
+                // The destruction journal skipped the entire vehicle tree while release was possible.
+                if (!entry.destroy_with_host) {
+                    const auto lose_rider = [&](auto&& self, const CarriedObject& rider) -> void {
+                        for (const auto& member : rider.members) self(self, member);
+                        pending_losses_.push_back({unit.state.owner, rider.type_id, PlayerId{}, 1, tick});
+                        impacts_->events->push_back(Event{tick, EventKind::unit_destroyed, unit.state.owner, 0, rider.entity_id});
+                    };
+                    for (const auto& rider : unit.state.contained) lose_rider(lose_rider, rider);
+                }
                 if (!entry.destroy_with_host && !root)
                     pending_losses_.push_back({unit.state.owner, unit.state.type_id, PlayerId{}, 1, tick});
                 if (root || !entry.destroy_with_host)

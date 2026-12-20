@@ -2,6 +2,7 @@
 #include "eawr/diagnostics/gc_memory.hpp"
 
 #include "eawr/campaign/conflict_entry.hpp"
+#include "eawr/campaign/preparation_ahead.hpp"
 #include "eawr/campaign/setup_plan.hpp"
 #include "eawr/campaign/game_session.hpp"
 #include "eawr/platform/campaign_battle_view.hpp"
@@ -264,7 +265,7 @@ private:
     std::shared_ptr<const Impl> impl_;
     friend core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(
         const vfs::Vfs&, const data::Catalog&, const data::galactic::GalacticData&,
-        const units::GalacticTypeTable&, const CampaignSetupPlan&, std::string_view);
+        const units::GalacticTypeTable&, const CampaignSetupPlan&, std::string_view, const PreparationAhead*);
 };
 // CGS-22: only an absent variant base (EAWR-XML-0008) lets stock preparation skip a named object type; every other
 // resolve failure still refuses the campaign start.
@@ -306,7 +307,8 @@ struct StockNameSkips {
     std::string_view name, data::Category, std::string_view tag, StockNameSkips& skips);
 [[nodiscard]] core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(
     const vfs::Vfs&, const data::Catalog&, const data::galactic::GalacticData&,
-    const units::GalacticTypeTable&, const CampaignSetupPlan&, std::string_view difficulty = {});
+    const units::GalacticTypeTable&, const CampaignSetupPlan&, std::string_view difficulty = {},
+    const PreparationAhead* ahead = nullptr);
 // What a battle's AI preparation refuses for the modules the entry could not read (`refusals`, by logical path). An absent file
 // is no refusal when it is an object root nothing else requires or a freestore an authored AI player names: the script is left
 // unloaded and reported, and the battle is fought (owner rule 2026-12-08: never stricter than retail). Any other read error, and

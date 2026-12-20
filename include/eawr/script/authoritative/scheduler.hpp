@@ -263,6 +263,9 @@ public:
     // SHA-256 over the sorted (path, program_digest) list.
     [[nodiscard]] std::string digest() const;
     [[nodiscard]] static std::optional<std::string> normalise(std::string_view logical_path);
+    // A logical name that climbs with ".." folded the way the operating system folds the same name in the original (UB1): the
+    // parent step removes the segment before it, and a climb above the first segment is refused (no escape from the mounted layers).
+    [[nodiscard]] static std::optional<std::string> fold_parent_steps(std::string_view logical_path);
     // Whether any module's text (SearchableScript, without comments) holds `symbol` as a whole word.
     [[nodiscard]] bool names_symbol(std::string_view symbol) const;
 

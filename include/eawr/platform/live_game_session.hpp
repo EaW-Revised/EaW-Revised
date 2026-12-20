@@ -12,6 +12,7 @@
 #include "eawr/sim/galactic/story_goals.hpp"
 #include "eawr/sim/state_hash.hpp"
 #include "eawr/campaign/campaign_switch.hpp"
+#include "eawr/campaign/particle_attach.hpp"
 #include "eawr/campaign/conflict.hpp"
 #include "eawr/campaign/invasion_offer.hpp"
 #include "eawr/campaign/conflict_policy.hpp"
@@ -37,7 +38,7 @@
 #include <utility>
 #include <vector>
 
-namespace eawr::campaign { class CampaignRoot; }
+namespace eawr::campaign { class CampaignRoot; struct PreparationAhead; }
 namespace eawr::vfs { class Vfs; }
 
 // ADR-019: presentation consumes values and immutable snapshots, never the owning session.
@@ -169,7 +170,9 @@ public:
         const units::GalacticTypeTable&, std::string_view campaign,
         campaign::CampaignSetupOptions, std::string_view difficulty, bool install_native_ai = false,
         std::array<std::uint64_t, 6> ai_service_periods = {300, 1, 3, 3, 300, 1}, bool observe_native_ai = false,
-        CampaignPrepareObserver* observer = nullptr);
+        CampaignPrepareObserver* observer = nullptr,
+        // Set for a preparation ahead of Start: it keeps its own model store and can be cancelled (space_entry.hpp).
+        const campaign::PreparationAhead* ahead = nullptr);
     // Initialize an already agreed multiplayer plan, including native AI, before its tick-zero hash.
     [[nodiscard]] static core::Result<std::unique_ptr<PreparedLiveCampaign>> from_plan(
         std::shared_ptr<const vfs::Vfs>, const data::Catalog&, const data::galactic::GalacticData&,
@@ -185,6 +188,8 @@ public:
     ~PreparedLiveCampaign();
     [[nodiscard]] const campaign::CampaignSetupPlan& plan() const noexcept;
     [[nodiscard]] const sim::galactic::GalacticSetup& layout() const noexcept;
+    // The prepared session's state digest, for comparing two preparations of one campaign.
+    [[nodiscard]] std::string state_sha256() const;
     [[nodiscard]] std::shared_ptr<const sim::galactic::GalacticSnapshot> snapshot() const;
     [[nodiscard]] std::shared_ptr<const sim::galactic::GalacticSnapshot> snapshot(sim::galactic::SeatId) const;
     // Apply the handoff's queued tech to every player before the live thread starts; discard this owner on failure.
@@ -214,7 +219,7 @@ private:
         std::array<std::uint64_t, 6> ai_service_periods, bool observe_native_ai,
         std::span<const std::uint8_t> exact_checkpoint, std::array<std::uint8_t, 32> checkpoint_mod_list,
         CampaignPrepareObserver* observer, checkpoint::RecoveredCheckpoint* recovered,
-        std::shared_ptr<const CampaignServiceConfiguration>* services_only);
+        std::shared_ptr<const CampaignServiceConfiguration>* services_only, const campaign::PreparationAhead* ahead);
     explicit PreparedLiveCampaign(std::unique_ptr<Impl>) noexcept;
     std::unique_ptr<Impl> impl_;
 };
@@ -488,6 +493,11 @@ private:
     std::uint64_t steps_{};
 };
 
+struct LiveParticleAttaches {
+    std::uint64_t through{};
+    std::vector<std::pair<std::uint64_t, campaign::GameParticleAttach>> rows; // cursor, attachment
+};
+
 class LiveGameSession final {
 public:
     enum class Pacing { real_time, driven };
@@ -613,6 +623,9 @@ public:
     [[nodiscard]] LiveGalacticEvents galactic_events_after(std::uint64_t cursor, sim::galactic::SeatId) const;
     // WST-58: the seat's holocron goal requests after `cursor` (0 for all retained).
     [[nodiscard]] LiveStoryPresentations story_presentation_after(std::uint64_t cursor, sim::galactic::SeatId) const;
+    // GOL-21: the script particle attachments after `cursor` (the newest retained ones), in a bounded feed of their own so
+    // that a script which attaches to every planet cannot push story requests out of theirs.
+    [[nodiscard]] LiveParticleAttaches particle_attaches_after(std::uint64_t cursor) const;
     // #5857: true when a STORY_CLICK_GUI event of the loaded plots lists the component (case-insensitive). The HUD
     // raises a GuiClick only for such a component, so a campaign whose plots name no control sends no click command.
     [[nodiscard]] bool story_listens_for_click(std::string_view component) const;

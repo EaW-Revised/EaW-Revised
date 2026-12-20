@@ -76,6 +76,12 @@ core::Result<void> session_detail::Tick::pad_lifecycle() {
         auto* parent = pad_survivor(parent_id);
         if (parent == nullptr) return false;
         const auto* profile = impl_->economy.pads.point(parent->state.type_id);
+        if (profile == nullptr && impl_->land && impl_->land->seller(parent->state.type_id)) {
+            // Noncapturing carrier. A lost child cannot strip the member's owner.
+            impl_->pad_stage.touch(parent_id);
+            state = PadState{parent->state.owner};
+            return false;
+        }
         if (profile == nullptr) return false;
         impl_->pad_stage.touch(parent_id);
         state.under_construction = invalid_entity_id;
@@ -117,6 +123,8 @@ core::Result<void> session_detail::Tick::pad_lifecycle() {
         const auto id = iterator->first;
         const auto state = iterator->second;
         auto* child = pad_survivor(id);
+        // An orphaned UC keeps its paid state and hull but never becomes due.
+        if (child && impl_->land && state.parent == invalid_entity_id) { ++iterator; continue; }
         auto* parent = pad_survivor(state.parent);
         const auto pad = pads.find(state.parent);
         if (child == nullptr || parent == nullptr || pad == pads.end()) {
@@ -133,6 +141,13 @@ core::Result<void> session_detail::Tick::pad_lifecycle() {
         impl_->construction_stage.touch(id);
         impl_->pad_stage.touch(state.parent);
         const auto* profile = impl_->economy.pads.child(child->state.type_id);
+        if (impl_->land) {
+            if (const auto* seller = impl_->land->seller(parent->state.type_id)) {
+                const auto* buyer = impl_->player_of(state.builder);
+                const auto* offer = buyer ? seller->find(buyer->faction_id, child->state.type_id) : nullptr;
+                profile = offer ? &offer->product : nullptr;
+            }
+        }
         const auto* final_health = profile != nullptr ? impl_->base_profile(state.builder, profile->constructed) : nullptr;
         if (profile != nullptr && final_health != nullptr && next_id != invalid_entity_id
             && pad->second.under_construction == id) {
@@ -202,7 +217,13 @@ core::Result<void> session_detail::Tick::pad_lifecycle() {
                     continue;
                 }
             }
-            ++iterator;
+            // The mobile map is sparse: no empty static point, capture or
+            // lingering site once a sale, loss or failed replacement unlinks it.
+            if (impl_->land && !iterator->second.under_construction && !iterator->second.constructed
+                && impl_->land->seller(pad_survivor(iterator->first)->state.type_id)) {
+                impl_->pad_stage.touch(iterator->first);
+                iterator = pads.erase(iterator);
+            } else ++iterator;
         }
     }
     // WHZ-52/WBP-29/49: only actual deaths schedule; UC replacement and detach do not.
@@ -680,6 +701,13 @@ core::Result<void> session_detail::Tick::economy() {
                     }
                 }
                 if (upgrade->increments_tech) increase_tech(ledger.player, true);
+            },
+            // PU-15: a human's entries are billed as they build; an AI's reservation already paid (WAS-26).
+            [&](const QueueEntry& entry) -> std::optional<math::Fixed> {
+                if (player->ai || !impl_->economy.pay_as_you_go) return std::nullopt;
+                const auto* station = survivor(entry.station);
+                const auto* option = station != nullptr ? impl_->build_option(*station, ledger.player, entry.type) : nullptr;
+                return option != nullptr ? std::optional{option->price} : std::nullopt;
             });
         if (!produced) return produced;
     }

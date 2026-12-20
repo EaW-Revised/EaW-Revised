@@ -285,7 +285,7 @@ private:
 namespace live_session { struct SlotIdentity final { std::size_t ship{}; bool held{}; }; }
 
 struct LiveSessionView {
-    struct { std::uint32_t purchase_slots = 10, warm_launches = 64, arrival_slot_budget = 8; bool land = false; } options_;
+    struct { std::uint32_t purchase_slots = 10, warm_launches = 64, arrival_slot_budget = 8; bool land = false; std::string fixture = "skirmish"; } options_;
     bool trace_frames_ = false;
     enum class Phase { loading, ready, running } phase_ = Phase::loading;
     bool warm_recipe_read_ = false;
@@ -1222,6 +1222,7 @@ struct PopulationStorage {
     std::map<int, int> model_mesh_names_;
     std::vector<int> live_mesh_names_, live_script_hidden_meshes_;
     std::vector<std::optional<int>> land_clips_, land_idle_, land_clip_bindings_;
+    std::map<std::size_t, int> land_treads_;
     std::vector<std::vector<int>> hull_surface_assets_, contact_bones_, hardpoint_states_;
     std::vector<std::map<std::uint32_t, int>> hardpoint_turret_bindings_;
     std::vector<std::map<std::uint32_t, int>> parent_hardpoint_turret_bindings_;
@@ -1259,7 +1260,9 @@ bool storage_contract() {
     if (!storage.land_clips_.empty() || !storage.land_idle_.empty()) return false;
     storage.land_clips_ = {7, 9, 3, 5};
     storage.land_idle_ = {1, 2, 3, 4};
+    storage.land_treads_ = {{1, 9}, {3, 5}};
     storage.grow(); // Roll back an append past the last land slot.
+    if (storage.land_treads_.size() != 1 || storage.land_treads_.at(1) != 9) return false;
     if (storage.land_clips_ != std::vector<std::optional<int>>({7, 9, 3})
         || storage.land_idle_ != std::vector<std::optional<int>>({1, 2, 3})) return false;
     storage.bind_players_.players = {5};
@@ -1267,7 +1270,7 @@ bool storage_contract() {
     if (storage.bind_players_.players.size() != 1) return false; // An append keeps the shared bind-pose Players.
     storage.composed_ = false;
     storage.grow();
-    return storage.land_clips_.empty() && storage.land_idle_.empty() && storage.bind_players_.players.empty()
+    return storage.land_treads_.empty() && storage.land_clips_.empty() && storage.land_idle_.empty() && storage.bind_players_.players.empty()
         && storage.live_shown_ == std::vector<bool>({true, true, true})
         && storage.live_defend_ == std::vector<bool>({false, false, false})
         && !storage.live_clips_[0] && storage.hardpoint_states_.empty();

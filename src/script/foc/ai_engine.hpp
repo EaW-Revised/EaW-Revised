@@ -16,6 +16,8 @@
 #include "galactic_ai_selector_runtime.hpp"
 #include "eawr/script/foc/galactic_ai.hpp"
 
+#include <shared_mutex>
+#include <algorithm>
 #include <cstdint>
 #include <array>
 #include <functional>
@@ -259,6 +261,30 @@ private:
     const WorldView* preparation_view_{};
     mutable std::map<TotalKey, Real> total_queries_;
     mutable std::map<ForceKey, Real> force_queries_;
+    // Queries outside a preparation (script service) repeat the same key many times on one completed view: in an 8-player
+    // TR battle 57 of 58 total-force and 17 of 28 area-force calls per tick. Memoized per view and grid state; the query
+    // player's AI and neutral flags are part of the key (fogged_for, the neutral filter). Cleared with clear_queries, which
+    // every grid change runs (partition, service, load). Parallel Lua readers share it under the lock; a copy starts empty.
+    struct UnscopedQueries {
+        // Bound to the host's current completed view, held (pinned) here: while pinned its address cannot be reused by a
+        // new view and the galactic reader cannot recycle its buffer (it reuses only an unshared one). A query on any
+        // other view is not cached. A new host view (object scripts in the same tick, a new tick) starts a fresh cache.
+        mutable std::shared_mutex lock;
+        std::shared_ptr<const WorldView> pinned;
+        std::uint64_t tick{};
+        std::map<std::pair<TotalKey, std::uint8_t>, Real> totals;
+        std::map<std::pair<ForceKey, std::uint8_t>, Real> forces;
+        UnscopedQueries() = default;
+        UnscopedQueries(const UnscopedQueries&) {}
+        UnscopedQueries& operator=(const UnscopedQueries&) { clear(); return *this; }
+        void clear() noexcept {
+            std::unique_lock guard(lock);
+            pinned.reset(); totals.clear(); forces.clear();
+        }
+        template<class Map, class Key> std::optional<Real> find(const Map& map, const WorldView& at, const Host& host, const Key& key) const;
+        template<class Map, class Key> void store(Map& map, const WorldView& at, const Host& host, const Key& key, Real value);
+    };
+    mutable UnscopedQueries unscoped_;
     // Topology contains no completed-view pointers and changes only with grid membership/zones.
     bool slots_dirty_{true};
     std::vector<ContributionSlot> slots_;
@@ -1356,7 +1382,7 @@ private:
     [[nodiscard]] bool plan_goal(PlayerAi& player, Goal& goal);
     // `initial`: the selection a goal's proposal makes (PL-21: it also offers units other goals hold).
     [[nodiscard]] bool select_units(PlayerAi& player, const Goal& goal, PotentialPlan& potential, bool initial = false);
-    [[nodiscard]] bool select_galactic_units(PlayerAi&, const Goal&, PotentialPlan&);
+    [[nodiscard]] bool select_galactic_units(PlayerAi&, const Goal&, PotentialPlan&, bool initial);
     [[nodiscard]] std::shared_ptr<const GalacticSelectionInput> galactic_selection(const PlayerAi&, const Goal&, const PlanDef&) const;
     // The free-store rows of that input, without building the rest of it (the reader is absent: the whole input).
     [[nodiscard]] std::vector<GalacticSelectionObject> galactic_freestore(const PlayerAi&, const Goal&, const PlanDef&) const;
@@ -1516,6 +1542,7 @@ private:
     std::map<sim::EntityId, PadReservation> pad_reservations_;
     AiData data_;
     std::vector<PlanDef> plans_;
+    std::vector<std::size_t> plan_walk_; // PL-01: the order the plan draw walks plans_
     mutable std::string native_configuration_; // immutable closure, computed once
     ThreatGrid grid_;
     std::vector<PlayerAi> players_;
@@ -1573,27 +1600,35 @@ private:
     [[nodiscard]] Plan* mutable_plan_of_instance(std::uint64_t);
     [[nodiscard]] AttackPositioning* positioning(sim::EntityId);
     template<class T> auto ordered_runtime(std::map<std::uint64_t, T> PlayerAi::* member) {
-        std::map<std::uint64_t, T*> result;
+        // Every player's rows in id order. A sorted vector, not a map: this runs several times per tick over every block.
+        std::vector<std::pair<std::uint64_t, T*>> result;
         auto* turn = staged();
         for (const auto& selected : players_) {
             auto* owner = player_ai(selected.player); if (!owner) continue;
             for (auto& [id, row] : owner->*member) {
                 if (turn && selected.player != turn->owner) ++turn->reads.row_scans;
-                if (!result.emplace(id, &row).second) throw std::logic_error("duplicate AI runtime identity");
+                result.emplace_back(id, &row);
             }
         }
+        std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        if (std::adjacent_find(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.first == b.first; }) != result.end())
+            throw std::logic_error("duplicate AI runtime identity");
         return result;
     }
     template<class T> auto ordered_runtime(std::map<std::uint64_t, T> PlayerAi::* member) const {
-        std::map<std::uint64_t, const T*> result;
+        // Every player's rows in id order. A sorted vector, not a map: this runs several times per tick over every block.
+        std::vector<std::pair<std::uint64_t, const T*>> result;
         auto* turn = staged();
         for (const auto& selected : players_) {
             const auto* owner = player_ai(selected.player); if (!owner) continue;
             for (const auto& [id, row] : owner->*member) {
                 if (turn && selected.player != turn->owner) ++turn->reads.row_scans;
-                if (!result.emplace(id, &row).second) throw std::logic_error("duplicate AI runtime identity");
+                result.emplace_back(id, &row);
             }
         }
+        std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        if (std::adjacent_find(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.first == b.first; }) != result.end())
+            throw std::logic_error("duplicate AI runtime identity");
         return result;
     }
 

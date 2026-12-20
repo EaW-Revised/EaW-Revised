@@ -170,6 +170,25 @@ int main() {
     check(source_moves > 40 && income_moves > 20, "the walk moves the resolved sources and the totals (" + std::to_string(source_moves) + ", " + std::to_string(income_moves) + ")");
     check(shared_rounds > 40, "unedited rounds ran");
 
+    // WGEP-170: a planet ability change invalidates the resolved source even if its landed roster is unchanged.
+    {
+        auto sample = make_world(); sample.flatten();
+        const auto before = sd::project_native_income_basis(sample.state(), nullptr, nullptr, executor);
+        sample.control.planets[2].income_ability_terminated = true;
+        const std::vector<std::uint64_t> planet{3};
+        sd::NativeIncomeDelta delta; delta.landed = &planet;
+        const auto retired = sd::project_native_income_basis(sample.state(), before, &delta, executor);
+        const auto whole = sd::project_native_income_basis(sample.state(), nullptr, nullptr, executor);
+        check(*retired->sources == *whole->sources && retired->income == whole->income && retired != before,
+            "termination updates the incremental planet source");
+        sample.control.planets[2].income_ability_terminated = false;
+        const auto restored = sd::project_native_income_basis(sample.state(), retired, &delta, executor);
+        check(*restored->sources == *before->sources && restored->income == before->income,
+            "reactivation restores the incremental planet source");
+        check(sd::project_native_income_basis(sample.state(), restored, &delta, executor) == restored,
+            "an unchanged control row retains the income basis");
+    }
+
     // Negative control: an edit the view forgets to report leaves the incremental basis behind the whole projection.
     {
         world.actors.clear(); world.fleets.clear(); world.detached.clear();

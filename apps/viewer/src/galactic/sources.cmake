@@ -37,6 +37,7 @@ set(EAWR_VIEWER_GALACTIC_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/galactic_handoff.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/galactic_retreat.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/scene_content.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/solo_preparation.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/planet_effect_defaults.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/galactic_layers.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/route_lines.cpp"

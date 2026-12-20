@@ -205,6 +205,7 @@ std::optional<Run> run(const Content& content, std::size_t workers, std::uint64_
         if (unit.state.owner == 2 && unit.state.type_id == skirmish::type_id("Crusader_Gunship")) crusaders.insert(unit.state.entity_id);
     }
     auto stock_ai_units = observe_stock ? ai_units : std::set<eawr::sim::EntityId>{};
+    std::set<eawr::sim::EntityId> pad_sites; // construction objects; a finished one is replaced, not destroyed
     // Match live dispatch: small named phases stay inline; larger phases still use the pool (ADR-009).
     const eawr::platform::ThreadWorkerAdapter executor(workers,
         eawr::platform::ThreadWorkerAdapter::Dispatch::by_cost);
@@ -397,7 +398,12 @@ std::optional<Run> run(const Content& content, std::size_t workers, std::uint64_
         }
         for (const auto& event : result.world.snapshot->events()) {
             if (observe_stock && event.player == 2) {
-                if (event.kind == tactical::EventKind::pad_construction_started) ++out.pad_constructions_started;
+                if (event.kind == tactical::EventKind::pad_construction_started) {
+                    ++out.pad_constructions_started;
+                    pad_sites.insert(event.unit);
+                }
+                if (event.kind == tactical::EventKind::unit_destroyed && pad_sites.erase(event.unit) != 0)
+                    ++out.pad_constructions_destroyed;
                 if (event.kind == tactical::EventKind::pad_construction_completed) ++out.pad_constructions_completed;
                 if (event.kind == tactical::EventKind::order_rejected) out.ai_rejections.push_back(event);
             }

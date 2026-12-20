@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -78,18 +79,40 @@ struct PoolNotifications {
     }
 };
 
+// LC-48: the projected ledger includes pending clicks and finalized shares.
+// A land transport holds the whole charge between those two states.
+struct PoolPopulation {
+    std::uint32_t displayed{};
+    std::uint32_t for_slots{};
+};
+
+[[nodiscard]] inline PoolPopulation land_pool_population(const sim::tactical::EconomyView& economy,
+    const std::uint64_t in_flight, const std::optional<std::int64_t> curve, const sim::math::Fixed allow_fraction) {
+    const auto used = economy.population + static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        in_flight, std::numeric_limits<std::uint32_t>::max() - economy.population));
+    // A lower start ceiling or different rounding can understate actual room.
+    // Preserve the existing pick gate in that case, even while showing the flight.
+    const bool comparable = curve && *curve <= economy.population_cap && allow_fraction.raw() == 0;
+    return {used, comparable ? used : economy.population};
+}
+
 struct PoolLayoutCache {
     std::optional<std::uint64_t> version;
+    std::uint64_t pending_key{};
     std::uint32_t population{};
     std::uint32_t cap{};
     std::uint64_t rebuilds{};
     std::vector<sim::tactical::ReserveView> reserves;
-    [[nodiscard]] bool refresh(const sim::tactical::EconomyView& economy) {
-        if (version && *version == economy.pool_version && population == economy.population && cap == economy.population_cap
+    [[nodiscard]] bool refresh(const sim::tactical::EconomyView& economy, const std::uint64_t pending = 0,
+        const std::optional<std::uint32_t> slot_population = {}) {
+        const auto used = slot_population.value_or(economy.population);
+        if (version && *version == economy.pool_version && pending_key == pending
+            && population == used && cap == economy.population_cap
             && reserves == economy.reserves)
             return false;
         version = economy.pool_version;
-        population = economy.population;
+        pending_key = pending;
+        population = used;
         cap = economy.population_cap;
         reserves = economy.reserves;
         ++rebuilds;
@@ -194,14 +217,15 @@ void update_pad_buttons(std::vector<BuildButton>& buttons, const sim::tactical::
 
 // PU-60, PU-61, WPR-60..63: visible options in authored order, in `slots` card slots. An option the
 // session never builds (PU-20) shows disabled. `credits` and `queue_sizes` are the local player's.
+// Under pay-as-you-go no option is unaffordable (PU-15).
 [[nodiscard]] std::vector<BuildButton> layout_build_buttons(const sim::tactical::StationMenu& menu,
     sim::math::Fixed credits, const std::array<std::size_t, sim::tactical::build_queue_count>& queue_sizes,
-    std::size_t max_queue, std::size_t slots, const BuildOptionStateOf& state_of = {});
+    std::size_t max_queue, std::size_t slots, const BuildOptionStateOf& state_of = {}, bool pay_as_you_go = false);
 
 // Update existing storage across snapshots without copying unchanged owning reasons.
 void update_build_buttons(std::vector<BuildButton>& buttons, const sim::tactical::StationMenu& menu,
     sim::math::Fixed credits, const std::array<std::size_t, sim::tactical::build_queue_count>& queue_sizes,
-    std::size_t max_queue, std::size_t slots, const BuildOptionStateOf& state_of = {});
+    std::size_t max_queue, std::size_t slots, const BuildOptionStateOf& state_of = {}, bool pay_as_you_go = false);
 
 inline constexpr std::size_t queue_slot_count = 5; // per queue: tqueue00..04, tqueue05..09
 

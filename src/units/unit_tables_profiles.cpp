@@ -12,13 +12,39 @@
 
 namespace eawr::units::unit_tables_detail {
 
-void Loader::load_hardpoint(const std::string& id, UnitType& unit, const Frames* owner) {
+bool Loader::land_mount_ready(const Hardpoint& mount, const Weapon& weapon) {
+    // Validate frames against this host. A missing named muzzle must not silently become a hull-origin shot.
+    const auto missing = [](const BonePoint& bone) { return !bone.bone.empty() && !bone.position; };
+    if (missing(mount.fire_a) || missing(mount.fire_b) || missing(mount.attachment)) return false;
+    if (mount.manual_is_turret && (!mount.attachment.axes || !mount.manual_turret.axes || missing(mount.manual_barrel)
+        || !mount.manual_rotate_speed || !mount.manual_yaw_extent || !mount.manual_pitch_extent)) return false;
+    if (!weapon.pulse_count || *weapon.pulse_count == 0 || !weapon.range || *weapon.range <= Fixed{}
+        || weapon.min_range.value_or(Fixed{}) < Fixed{} || weapon.min_range.value_or(Fixed{}) > *weapon.range
+        || !weapon.min_recharge_seconds || !weapon.max_recharge_seconds
+        || *weapon.min_recharge_seconds < Fixed{} || *weapon.max_recharge_seconds < *weapon.min_recharge_seconds
+        || weapon.pulse_delay_seconds.value_or(Fixed{}) < Fixed{}
+        || !weapon.cone_width_degrees || *weapon.cone_width_degrees < Fixed{}
+        || !weapon.cone_height_degrees || *weapon.cone_height_degrees < Fixed{} || weapon.projectile.empty()) return false;
+    // The game-object namespace also holds units and effects. The projectile loader requires both damage flags,
+    // but their decoded bool values alone cannot distinguish absent from an explicit No.
+    auto shot = resolve(*input_.catalog, weapon.projectile, data::Category::game_object, mount.id, "Fire_Projectile_Type", report_);
+    if (!shot) return false;
+    if (!iequals(shot->effective.type_name, "Projectile")
+        || !flag(*shot, "Projectile_Does_Shield_Damage", true).has_value()
+        || !flag(*shot, "Projectile_Does_Hitpoint_Damage", true).has_value()) {
+        report_.missing(mount.id, "Fire_Projectile_Type", weapon.projectile, "expected a projectile with damage flags");
+        return false;
+    }
+    return true;
+}
+
+void Loader::load_hardpoint(const std::string& id, UnitType& unit, const Frames* owner, Object* land_host) {
     core::load_profile::Scope unit_hardpoint_scope(core::load_profile::Phase::unit_hardpoint);
         auto object = resolve(*input_.catalog, id, data::Category::hardpoint, unit.id, "hardpoint", report_);
         Hardpoint hardpoint;
         hardpoint.id = id;
         if (!object) {
-            unit.hardpoints.push_back(std::move(hardpoint));
+            if (!land_host) unit.hardpoints.push_back(std::move(hardpoint));
             return;
         }
         record_layers(*object);
@@ -35,8 +61,35 @@ void Loader::load_hardpoint(const std::string& id, UnitType& unit, const Frames*
                 report_.missing(owner_id, "Type", hardpoint.type_name, "unknown hardpoint type");
             }
         }
-        hardpoint.targetable = flag(*object, "Is_Targetable", true).value_or(false);
-        hardpoint.destroyable = flag(*object, "Is_Destroyable", true).value_or(false);
+        // An attachment can take damage even if it supplies no automatic weapon.
+        const auto automatic_land_mount = [&]() {
+            // Only ordinary automatic guns. A shield, ability attachment or manual slot has no land fire service.
+            if (!is_weapon(hardpoint.type) || hardpoint.type == HardpointType::weapon_special
+                || !object->text("Special_Ability_Name").empty()) return false;
+            if (object->single("Requires_Manual_Target_Assignment")
+                && flag(*object, "Requires_Manual_Target_Assignment", false) != false) return false;
+            // Do not turn complementary deployed and mobile guns into simultaneous weapons. A mount and
+            // body with the same deployment policy still switch together through the existing attack mode.
+            const auto deployed = flag(*object, "Fire_When_Deployed", false);
+            const auto mobile = flag(*object, "Fire_When_Undeployed", false);
+            if ((!deployed && object->single("Fire_When_Deployed")) || (!mobile && object->single("Fire_When_Undeployed"))) return false;
+            if ((deployed == false || mobile == false)
+                && (!unit.weapon || (deployed == false && mobile == false)
+                    || deployed != flag(*land_host, "Fire_Weapon_When_Deployed", false)
+                    || mobile != flag(*land_host, "Fire_Weapon_When_Undeployed", false))) {
+                report_.note(unit.id, "HardPoints", owner_id, "mount requires independent deployment gating");
+                return false;
+            }
+            return true;
+        };
+        const bool load_weapon = !land_host || automatic_land_mount();
+        hardpoint.targetable = flag(*object, "Is_Targetable", !land_host).value_or(false);
+        hardpoint.destroyable = (!land_host || unit.hull)
+            && flag(*object, "Is_Destroyable", !land_host).value_or(false);
+        if (land_host && !hardpoint.destroyable) {
+            if (!load_weapon) return;
+            hardpoint.targetable = false;
+        }
         if (hardpoint.destroyable) {
             const auto* health = object->single("Health");
             hardpoint.health = health ? number(health->raw_text) : std::optional<Fixed>{Fixed{}};
@@ -63,20 +116,33 @@ void Loader::load_hardpoint(const std::string& id, UnitType& unit, const Frames*
                     !keeps_number ? "HD-06: malformed hardpoint Health uses zero; the slot starts destroyed and cannot fire"
                         : "HD-06 / AU-82: trailing text after the hardpoint Health number is ignored; the leading number is used");
             }
-        } else {
+        } else if (!land_host) {
             hardpoint.health = object->fixed("Health", report_, hardpoint.targetable);
         }
-        hardpoint.repair_amount_per_frame = object->fixed("Repair_Amount_Per_Frame", report_, false);
-        hardpoint.repair_cost_per_frame = object->fixed("Repair_Cost_Per_Frame", report_, false);
+        if (!land_host || hardpoint.destroyable) {
+            hardpoint.repair_amount_per_frame = object->fixed("Repair_Amount_Per_Frame", report_, false);
+            hardpoint.repair_cost_per_frame = object->fixed("Repair_Cost_Per_Frame", report_, false);
+        }
         hardpoint.model_to_attach = object->text("Model_To_Attach");
-        hardpoint.collision_mesh = object->text("Collision_Mesh");
-        hardpoint.special_ability_name = object->text("Special_Ability_Name");
-        hardpoint.requires_manual_target = flag(*object, "Requires_Manual_Target_Assignment", false).value_or(false);
-        hardpoint.manual_is_turret = flag(*object, "Is_Turret", false).value_or(false);
-        hardpoint.allows_special_weapon_use = flag(*object, "Allows_Special_Weapon_Use", false).value_or(false);
-        hardpoint.fighter_bay_flyout_distance = object->fixed("Fighter_Bay_Flyout_Distance", report_, false);
+        if (!land_host || hardpoint.destroyable) {
+            hardpoint.collision_mesh = object->text("Collision_Mesh");
+            hardpoint.special_ability_name = object->text("Special_Ability_Name");
+        }
+        if (!land_host) {
+            hardpoint.requires_manual_target = flag(*object, "Requires_Manual_Target_Assignment", false).value_or(false);
+        }
+        const auto turret = flag(*object, "Is_Turret", false);
+        hardpoint.manual_is_turret = load_weapon && turret.value_or(false);
+        if (!land_host) {
+            hardpoint.allows_special_weapon_use = flag(*object, "Allows_Special_Weapon_Use", false).value_or(false);
+            hardpoint.fighter_bay_flyout_distance = object->fixed("Fighter_Bay_Flyout_Distance", report_, false);
+        }
 
         hardpoint.attachment = point(object->text("Attachment_Bone"), owner, owner_id, "Attachment_Bone");
+        if (!load_weapon || (land_host && !turret && object->single("Is_Turret"))) {
+            if (hardpoint.destroyable) unit.hardpoints.push_back(std::move(hardpoint));
+            return;
+        }
         if (hardpoint.type == HardpointType::fighter_bay && owner != nullptr && hardpoint.attachment.position) {
             if (const auto index = bone_index(*owner->model, hardpoint.attachment.bone)) {
                 const auto& frame = owner->frames[*index];
@@ -126,12 +192,14 @@ void Loader::load_hardpoint(const std::string& id, UnitType& unit, const Frames*
             if (weapon.projectile.empty()) {
                 report_.missing(owner_id, "Fire_Projectile_Type", {}, "weapon hardpoint names no projectile");
             }
-            want_projectile(weapon.projectile);
-            weapon.charged_projectile = object->text("Blast_Ability_Fire_Projectile_Type");
-            if (!weapon.charged_projectile.empty()) want_projectile(weapon.charged_projectile);
+            if (!land_host) {
+                want_projectile(weapon.projectile);
+                weapon.charged_projectile = object->text("Blast_Ability_Fire_Projectile_Type");
+                if (!weapon.charged_projectile.empty()) want_projectile(weapon.charged_projectile);
+            }
             weapon.min_recharge_seconds = object->fixed("Fire_Min_Recharge_Seconds", report_, true);
             weapon.max_recharge_seconds = object->fixed("Fire_Max_Recharge_Seconds", report_, true);
-            weapon.pulse_count = count(*object, "Fire_Pulse_Count", true);
+            weapon.pulse_count = count(*object, "Fire_Pulse_Count", true, land_host != nullptr);
             weapon.pulse_delay_seconds = object->fixed("Fire_Pulse_Delay_Seconds", report_, false);
             weapon.appearance_delay_frames = count(*object, "Projectile_Appearance_Delay_Frames", false);
             weapon.full_salvo_delay_multiplier = object->fixed("Full_Salvo_Weapon_Delay_Multiplier", report_, false);
@@ -164,12 +232,24 @@ void Loader::load_hardpoint(const std::string& id, UnitType& unit, const Frames*
             weapon.opportunity_fire_when_targeting =
                 flag(*object, "Allow_Opportunity_Fire_When_Targeting", false).value_or(true);
             weapon.opportunity_fire_when_idle = flag(*object, "Allow_Opportunity_Fire_When_Idle", false).value_or(true);
-            weapon.fire_in_rocket_mode = flag(*object, "Fire_When_In_Rocket_Attack_Mode", false).value_or(true);
-            weapon.fire_in_normal_mode = flag(*object, "Fire_When_In_Normal_Attack_Mode", false).value_or(true);
+            const auto rocket = flag(*object, "Fire_When_In_Rocket_Attack_Mode", false);
+            const auto normal = flag(*object, "Fire_When_In_Normal_Attack_Mode", false);
+            weapon.fire_in_rocket_mode = rocket.value_or(true);
+            weapon.fire_in_normal_mode = normal.value_or(true);
             weapon.fire_in_defend_mode = flag(*object, "Fire_When_In_Defend_Mode", false).value_or(true);
             weapon.fire_in_turbo_mode = flag(*object, "Fire_When_In_Turbo_Mode", false).value_or(true);
             weapon.fire_in_power_to_weapons_mode =
                 flag(*object, "Fire_When_In_Power_To_Weapons_Mode", false).value_or(true);
+            if (land_host) {
+                if ((!rocket && object->single("Fire_When_In_Rocket_Attack_Mode"))
+                    || (!normal && object->single("Fire_When_In_Normal_Attack_Mode"))
+                    || !land_mount_ready(hardpoint, weapon)) {
+                    report_.missing(unit.id, "HardPoints", owner_id, "invalid land weapon mount or projectile class");
+                    if (hardpoint.destroyable) unit.hardpoints.push_back(std::move(hardpoint));
+                    return;
+                }
+                want_projectile(weapon.projectile);
+            }
             hardpoint.weapon = std::move(weapon);
         }
         object->note_duplicates(report_);
@@ -233,7 +313,7 @@ void Loader::load_abilities(Object& object, UnitType& unit) {
     // each faction, and what a type costs, takes and counts in a skirmish.
 void Loader::load_production(Object& object, UnitType& unit) {
     core::load_profile::Scope unit_production_scope(core::load_profile::Phase::unit_production);
-        if (input_.campaign_scene) {
+        if (input_.campaign_scene || input_.domain == sim::tactical::BattleDomain::land) {
             unit.bounty_sp = object.fixed("Override_Bounty_SP", report_, false);
             unit.bounty_mp = object.fixed("Override_Bounty_MP", report_, false);
         }
@@ -320,6 +400,24 @@ void Loader::load_planetary_weapon(Object& object, UnitType& unit) {
             .value_or(Fixed::from_raw(180 * Fixed::scale));
     }
     unit.weapon = std::move(weapon);
+}
+
+void Loader::read_object_turret(Object& object, UnitType& unit, const Frames* model) {
+    auto& turret = unit.object_turret.emplace(UnitType::ObjectTurret{});
+    turret.turret = point(object.text("Turret_Bone_Name"), model, unit.id, "Turret_Bone_Name");
+    turret.barrel = point(object.text("Barrel_Bone_Name"), model, unit.id, "Barrel_Bone_Name");
+    turret.speed = object.fixed("Turret_Rotate_Speed", report_, true);
+    // FC-61, EFSB-06: the stock-unauthored delay defaults to two seconds.
+    turret.rest_delay = object.fixed("Turret_Rotate_To_Rest_Delay_Sec", report_, false)
+        .value_or(sim::tactical::default_object_turret_rest_delay);
+    // WSW-45: type defaults apply when these extents are unauthored.
+    turret.yaw_extent = object.fixed("Turret_Rotate_Extent_Degrees", report_, false)
+        .value_or(Fixed::from_raw(360 * Fixed::scale));
+    turret.pitch_extent = object.fixed("Turret_Elevate_Extent_Degrees", report_, false)
+        .value_or(Fixed::from_raw(180 * Fixed::scale));
+    turret.xy_only = flag(object, "Turret_XY_Only", false).value_or(false);
+    const auto authored = object.text("Turret_Rest_Angle");
+    if (!authored.empty()) turret.rest = retail_vec3(report_, unit.id, "Turret_Rest_Angle", authored);
 }
 
 void Loader::read_object_weapon(Object& object, UnitType& unit, const Frames* model, const bool object_damage) {
@@ -464,23 +562,7 @@ void Loader::load_body(Object& object, UnitType& unit) {
             load_spawner(object, unit);
             return;
         }
-        if (has_behavior(object, "TURRET")) {
-            auto& turret = unit.object_turret.emplace(UnitType::ObjectTurret{});
-            turret.turret = point(object.text("Turret_Bone_Name"), model, unit.id, "Turret_Bone_Name");
-            turret.barrel = point(object.text("Barrel_Bone_Name"), model, unit.id, "Barrel_Bone_Name");
-            turret.speed = object.fixed("Turret_Rotate_Speed", report_, true);
-            // FC-61, EFSB-06: the stock-unauthored delay defaults to two seconds.
-            turret.rest_delay = object.fixed("Turret_Rotate_To_Rest_Delay_Sec", report_, false)
-                .value_or(sim::tactical::default_object_turret_rest_delay);
-            // WSW-45: type defaults apply when these extents are unauthored.
-            turret.yaw_extent = object.fixed("Turret_Rotate_Extent_Degrees", report_, false)
-                .value_or(Fixed::from_raw(360 * Fixed::scale));
-            turret.pitch_extent = object.fixed("Turret_Elevate_Extent_Degrees", report_, false)
-                .value_or(Fixed::from_raw(180 * Fixed::scale));
-            turret.xy_only = flag(object, "Turret_XY_Only", false).value_or(false);
-            const auto authored = object.text("Turret_Rest_Angle");
-            if (!authored.empty()) turret.rest = retail_vec3(report_, unit.id, "Turret_Rest_Angle", authored);
-        }
+        if (has_behavior(object, "TURRET")) read_object_turret(object, unit, model);
         unit.scale_factor = object.fixed("Scale_Factor", report_, false);
         unit.hull = object.fixed("Tactical_Health", report_, true);
         unit.shield_points = object.fixed("Shield_Points", report_, station || mobile);
@@ -615,6 +697,7 @@ void Loader::load_body(Object& object, UnitType& unit) {
         unit.gui_row = count(object, "GUI_Row", false).value_or(0);
         if (model != nullptr) {
             model->append_collision(sim::math::identity_matrix(), no_index, unit.collision_meshes);
+            std::optional<CollisionBounds> attached_box;
             for (std::uint32_t index = 0; index < unit.hardpoints.size(); ++index) {
                 const auto& hardpoint = unit.hardpoints[index];
                 if (hardpoint.model_to_attach.empty() || !hardpoint.attachment.position) continue;
@@ -622,26 +705,17 @@ void Loader::load_body(Object& object, UnitType& unit) {
                 const auto* attached = bone ? frames(model_path(hardpoint.model_to_attach), unit.id) : nullptr;
                 if (attached == nullptr) continue;
                 attached->append_collision(model->frames[*bone], index, unit.collision_meshes);
+                add_attached_bounds(*attached->model, attached->frames, model->frames[*bone], attached_box);
             }
-            // DG-41 (#10068): an owner whose own model authors no collision shape at all (a mod's
-            // skeleton-only satellite grid) still collides through its hardpoints' attached meshes,
-            // so its box is their union. Every combat consumer of the box (the projectile query,
-            // blast, targeting) keys on it; without it the whole type was passed through.
-            if (!unit.collision && !unit.model_collision_box) {
-                std::optional<CollisionBounds> derived;
-                for (const auto& mesh : unit.collision_meshes) {
-                    for (const auto& vertex : mesh.triangles.vertices()) {
-                        if (!derived) {
-                            derived = CollisionBounds{vertex, vertex};
-                            continue;
-                        }
-                        derived->min = {std::min(derived->min.x, vertex.x), std::min(derived->min.y, vertex.y),
-                            std::min(derived->min.z, vertex.z)};
-                        derived->max = {std::max(derived->max.x, vertex.x), std::max(derived->max.y, vertex.y),
-                            std::max(derived->max.z, vertex.z)};
-                    }
+            // #10434: the original's model box takes the attached models in, so what reads the box sees them
+            // (SSU-13's ring step; DG-41, an owner that authors no collision shape of its own), and so do the
+            // footprint's hard extents, read from the same box (AV-05).
+            if (attached_box) {
+                include_bounds(unit.collision, *attached_box);
+                if (const auto extents = collision_half_extents(*model->model, model->frames, attached_box)) {
+                    unit.footprint.collision_x = extents->first;
+                    unit.footprint.collision_y = extents->second;
                 }
-                unit.collision = derived;
             }
         }
         if (model != nullptr) {

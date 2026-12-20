@@ -3,9 +3,11 @@
 // (tests/presentation/renderer/test_input_routing.py).
 
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/presentation/ui/ability_buttons.hpp"
 #include "eawr/presentation/ui/command_sink.hpp"
 #include "eawr/presentation/audio/gift_notifications.hpp"
 #include "eawr/presentation/ui/input_routing.hpp"
+#include "eawr/presentation/ui/land_garrison_click.hpp"
 #include "eawr/presentation/ui/special_weapon.hpp"
 #include "eawr/sim/tactical/session.hpp"
 #include "ui_test_support.hpp"
@@ -228,6 +230,38 @@ void command_sink_contracts() {
             "targeted ability world click preserves target and hardpoint through the command sink");
         beam.target = sim::invalid_entity_id;
         expect(!ui::command_payload(beam), "targeted ability activation refuses a missing world target");
+    }
+    {
+        // #10843, WLAB-28: the button asks for a target, the pointer aims at a friendly unit, and the clicked unit
+        // travels through the sink into the command; without it the simulation refuses the command.
+        const auto index = ui::ability_index("TARGETED_INVULNERABILITY");
+        expect(ui::ability_targeted(index) && ui::ability_targets_friendly(index)
+                && !ui::ability_targets_friendly(ui::ability_index("ION_CANNON_SHOT")),
+            "the invulnerability button takes a friendly target first");
+        ui::AbilityButton button;
+        button.ability = index;
+        button.units = {4};
+        ui::ReadyAbilities ready;
+        ui::CardUnit card;
+        card.id = 4;
+        card.members = {4};
+        card.ability = index;
+        const std::vector<ui::CardUnit> cards{card};
+        ready.set_units(cards);
+        const auto request = ui::ability_click(button, false, ready);
+        expect(request && request->targeted && request->units == std::vector<sim::EntityId>{4},
+            "the ready invulnerability button raises a targeted request");
+        auto click = intent(ui::TacticalVerb::ability, {4}, {}, 12, 0, ui::CommandOrigin::world_click);
+        click.unit_ability = tactical::ability_kind(ui::ability_name(index));
+        ui::CommandScheduler sink(local_player);
+        expect(static_cast<bool>(sink.issue(click)), "the aimed invulnerability click is issued");
+        const auto issued = sink.take(0);
+        const auto* sent = issued.size() == 1 ? std::get_if<tactical::AbilityPayload>(&issued[0].payload) : nullptr;
+        expect(sent && sent->ability == tactical::AbilityKind::targeted_invulnerability
+                && sent->action == tactical::AbilityAction::activate && sent->target == 12,
+            "the clicked unit is the invulnerability command's target");
+        click.target = sim::invalid_entity_id;
+        expect(!sink.issue(click), "an unaimed invulnerability activation is refused at the sink");
     }
     // #531 (space-orders OR-20): an attack intent that names a hardpoint becomes an attack on it.
     auto on_hardpoint = intent(ui::TacticalVerb::attack, {4}, {}, 12, 0, ui::CommandOrigin::world_click);
@@ -514,6 +548,91 @@ void input_routing_contracts() {
 
 } // namespace
 
+void land_garrison_click_contracts() {
+    tactical::TacticalInstance local{};
+    local.entity_id = 9;
+    local.owner = local_player;
+    const std::array<sim::EntityId, 2> seen{7, 9};
+    expect(ui::land_garrison_controlled(local, local_player, true, seen)
+        && !ui::land_garrison_controlled(local, local_player, false, seen)
+        && !ui::land_garrison_controlled(local, local_player, true, {})
+        && !ui::land_garrison_controlled(local, 2, true, seen), "only visible, owned and controlled bodies can host");
+    local.script_hidden = true;
+    expect(!ui::land_garrison_controlled(local, local_player, true, seen), "hidden hosts are unavailable");
+    local.script_hidden = false;
+    local.script_unselectable = true;
+    expect(!ui::land_garrison_controlled(local, local_player, true, seen), "scripts can remove a host from selection");
+    tactical::LandSessionContent content;
+    units::LandGarrisonData hold;
+    hold.host = true;
+    hold.slots = 2;
+    content.garrisons = {{10, hold}, {20, hold}, {30, hold}};
+    ui::BattleUnit first;
+    first.entity = 7; first.type = 10; first.part = 8; first.part_type = 20; first.own = true;
+    first.box.low = {-1, -1, -1}; first.box.high = {1, 1, 1};
+    auto second = first;
+    second.part = 9;
+    second.box.model_to_world[3] = 4;
+    const std::array bodies{first, second};
+    const auto picked = ui::pick_index({{4, 0, 5}, {0, 0, -1}}, bodies);
+    expect(picked && *picked == 1, "LC-97: the release ray hits the second of two carriers on one root");
+    if (!picked) return;
+    const auto& hit = bodies[*picked];
+    const std::vector<sim::EntityId> entrants{3, 7, 1}, selected{7};
+    const auto click = [&](const ui::BattleUnit& body, const std::vector<sim::EntityId>& selection,
+                           const ui::RightRelease gesture = ui::RightRelease::click,
+                           const ui::OrderMode mode = ui::OrderMode::none, const ui::Modifiers modifiers = {}) {
+        return ui::land_garrison_click(body, gesture, mode, modifiers, selection, content);
+    };
+    ui::CommandScheduler sink(local_player);
+    sink.present_snapshot(0);
+    const auto board = click(hit, entrants);
+    const auto unload = click(hit, selected);
+    expect(board && sink.issue(*board) && unload && sink.issue(*unload),
+        "LC-97/98: ordinary world gestures schedule board and release");
+    expect(board && !sink.issue(*board) && unload && !sink.issue(*unload),
+        "a repeated click before the next tick cannot enqueue the same operation twice");
+    const auto orders = sink.take(0);
+    const auto* entry = orders.size() == 2 ? std::get_if<tactical::LandGarrisonPayload>(&orders[0].payload) : nullptr;
+    const auto* release = orders.size() == 2 ? std::get_if<tactical::LandUnloadPayload>(&orders[1].payload) : nullptr;
+    expect(entry && entry->host == 9 && entry->bone == 0 && orders[0].units == std::vector<sim::EntityId>{1, 3},
+        "LC-97: board with sorted entrant roots, excluding the host team");
+    expect(release && release->all && release->occupant == sim::invalid_entity_id && orders[1].units == std::vector<sim::EntityId>{9},
+        "LC-98: select the root and release only the clicked member's occupants");
+    sink.present_snapshot(1);
+    expect(sink.reservations().empty(), "garrison requests retire on the completed frame");
+
+    ui::BattleUnit bunker;
+    bunker.entity = 12; bunker.type = 30; bunker.own = true;
+    const auto into = click(bunker, selected);
+    const auto out = click(bunker, {12});
+    expect(into && into->target == 12 && out && out->verb == ui::TacticalVerb::land_unload
+        && out->units == std::vector<sim::EntityId>{12}, "a structure is its own host and selection root");
+    auto plain = hit;
+    plain.part_type = 40;
+    expect(!click(plain, selected), "a sibling cannot use the role inherited from another member");
+    auto& company = content.companies.emplace_back();
+    company.type = 10; company.company.team_garrison.host = true;
+    const auto team = click(plain, selected);
+    expect(team && team->units == selected, "an authored team host uses the team itself");
+    expect(!click(hit, {}) && !click(hit, selected, ui::RightRelease::compass)
+        && !click(hit, selected, ui::RightRelease::click, ui::OrderMode::move)
+        && !click(hit, selected, ui::RightRelease::click, ui::OrderMode::none, {false, true, true}),
+        "empty selection, drags, explicit modes and modified orders keep their ordinary routes");
+    for (auto flag : {&ui::BattleUnit::controlled, &ui::BattleUnit::own, &ui::BattleUnit::mouse_sensitive,
+                      &ui::BattleUnit::selectable, &ui::BattleUnit::selection_denied, &ui::BattleUnit::hostile,
+                      &ui::BattleUnit::neutral, &ui::BattleUnit::decoration}) {
+        auto denied = hit;
+        denied.*flag = !(hit.*flag);
+        expect(!click(denied, selected), "an ineligible hit never produces a garrison action");
+    }
+    expect(!sink.issue(intent(ui::TacticalVerb::land_unload, {8, 9}))
+        && !sink.issue(intent(ui::TacticalVerb::land_unload, {8}, {}, 3))
+        && !sink.issue(intent(ui::TacticalVerb::land_garrison, {1}))
+        && !sink.issue(intent(ui::TacticalVerb::land_garrison, {1}, {}, 1))
+        && sink.take(1).empty(), "invalid garrison intents leave the scheduler empty");
+}
+
 void paused_reservation_contracts() {
     ui::CommandScheduler scheduler(local_player);
     scheduler.present_snapshot(4);
@@ -580,6 +699,9 @@ void paused_reservation_contracts() {
     ui::TacticalIntent buy; buy.verb = ui::TacticalVerb::buy; buy.units = {1}; buy.type = 11;
     ui::TacticalIntent drop; drop.verb = ui::TacticalVerb::reinforce; drop.type = 11;
     const std::vector<ui::PendingCommand> rows{{5, 0, buy}, {5, 1, drop}};
+    const auto billed_later = ui::pending_economy(ledger, rows, option_of, std::nullopt, true);
+    expect(billed_later.credits == ledger.credits && billed_later.queues[0].size() == 1
+        && billed_later.queues[0][0].paid == sim::math::Fixed{}, "PU-15: a pay-as-you-go buy previews no debit");
     const auto projected = ui::pending_economy(ledger, rows, option_of);
     expect(projected.credits.raw() == 500 * sim::math::Fixed::scale && projected.queues[0].size() == 1,
         "pending buy consumes money and queue capacity");
@@ -1046,6 +1168,7 @@ int main() {
         expect(!gb::map_pointer_feed_allowed(feed, true, false, true), "external blocker stops pointer sample");
         expect(!gb::galactic_pointer_feed_allowed(true, true, true, false), "minimized galaxy does not scroll");
     }
+    land_garrison_click_contracts();
     paused_reservation_contracts();
     command_scheduler_cross_thread();
     input_routing_contracts();

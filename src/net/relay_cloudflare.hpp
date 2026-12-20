@@ -7,7 +7,7 @@
 #include <deque>
 #include <mutex>
 #include <optional>
-#include <stop_token>
+#include "eawr/core/stop_thread.hpp"
 #include <string>
 #include <string_view>
 #include <thread>
@@ -47,8 +47,8 @@ core::Result<GnsTurnCredentials> cloudflare_credentials(const HttpsResponse& res
 GnsTurnCredentials with_fallback(const CloudflareTurnConfig& config, GnsTurnCredentials primary);
 
 // Blocking calls for the worker thread.
-core::Result<GnsTurnCredentials> cloudflare_generate(const CloudflareTurnConfig& config, std::chrono::seconds ttl, std::stop_token stop);
-core::Result<void> cloudflare_revoke(const CloudflareTurnConfig& config, const std::string& username, std::stop_token stop);
+core::Result<GnsTurnCredentials> cloudflare_generate(const CloudflareTurnConfig& config, std::chrono::seconds ttl, core::stop_token stop);
+core::Result<void> cloudflare_revoke(const CloudflareTurnConfig& config, const std::string& username, core::stop_token stop);
 
 // One bounded worker thread, like PasswordHashWorker: the relay owner thread hands
 // over copied jobs and later takes finished ones; no TLS, session or budget state
@@ -70,7 +70,7 @@ private:
     std::deque<Job> jobs_;
     std::deque<Completed> completed_;
     std::size_t outstanding_{};
-    std::jthread worker_;
-    void run(std::stop_token);
+    core::jthread worker_;
+    void run(core::stop_token);
 };
 } // namespace eawr::net::relay

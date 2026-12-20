@@ -39,6 +39,8 @@ struct LandLocomotionProfile {
     // simulation); zero is no clip: the gate is open at once. The member's `transition_frame` counts the frames waited.
     bool start_clock{};
     std::uint32_t start_clip_ticks{};
+    // WLPA-102: positive reference angle in turns enables independent hull yaw.
+    math::Fixed secondary_angle{}, secondary_min{}, secondary_max{}, secondary_in_place{};
     friend bool operator==(const LandLocomotionProfile&, const LandLocomotionProfile&) = default;
 };
 
@@ -106,6 +108,10 @@ struct LandMovingMember {
     math::Fixed straggler_best_lag{math::Fixed::from_raw(-1)};
     // LC-14: derived from the live unit's completed research. The archive keeps the base and the bonus separately.
     std::optional<math::Fixed> research_maximum{};
+    math::Fixed secondary_facing{};
+    [[nodiscard]] math::Fixed hull_facing() const noexcept {
+        return profile.secondary_angle > math::Fixed{} ? secondary_facing : facing;
+    }
     [[nodiscard]] math::Fixed speed_limit() const noexcept { return research_maximum.value_or(profile.maximum_speed); }
     // Reconstruct limits before checking saved velocities. Only one member needs to bind the parent.
     [[nodiscard]] bool bind_speed_bonus(math::Fixed bonus, LandMovingSquad* parent, math::Fixed team_bonus) noexcept;
@@ -267,6 +273,11 @@ public:
     [[nodiscard]] bool restore_squad(DetachedSquad detached, math::Vec2 position);
     [[nodiscard]] bool set_gates(EntityId member, LandMotionGates gates);
     [[nodiscard]] bool set_walk_state(EntityId member, LandWalkState state);
+    // WLAB-17: only the independent member's command wrapper is held. Publication
+    // services disjoint member indices after the ordered movement commit.
+    [[nodiscard]] bool builder_locked(std::size_t squad) const noexcept;
+    void begin_builder_transition(std::size_t squad, bool deploying);
+    void advance_builder(std::size_t member, bool first_visit, std::uint64_t almost, std::uint64_t held);
     [[nodiscard]] bool set_animation_progress(EntityId member, math::Fixed transition_frame, math::Fixed deployment_frame);
     [[nodiscard]] bool configure_contacts(LandContactSettings settings);
     // LR1-09: invoke once in the late service, after ordinary motion. Does not move objects.
@@ -355,6 +366,7 @@ private:
         LandWalkState state{};
         math::Fixed transition_frame{};
         LandMemberMotionInput motion_input{};
+        math::Fixed secondary_facing{};
         math::Fixed assigned_speed{};
         bool terrain_blocked{};
         math::Vec2 terrain_target{};

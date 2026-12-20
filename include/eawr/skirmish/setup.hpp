@@ -37,6 +37,16 @@ struct SetupMap final {
     // #3776 L3: land_setup_maps lists land maps; setup_maps lists space maps.
     sim::tactical::BattleDomain domain{sim::tactical::BattleDomain::space};
     std::vector<std::string> legacy_factions{}; // WSS-19: complete authored faction order.
+    // #10946: listed from the map's header alone (a land map of setup_domain_maps). Teams, `unavailable` and the start
+    // positions are not read yet: a SetupMapResolver fills them before the map is shown selected or played.
+    bool pending{};
+};
+
+// Decodes one pending entry in place; an entry that is not pending is left as it is. Caller thread only.
+class SetupMapResolver {
+public:
+    virtual ~SetupMapResolver() = default;
+    virtual void resolve(SetupMap&) = 0;
 };
 
 // WSS-03/04: ordinary space staging leaves owner/terrain/game type unrestricted.
@@ -156,6 +166,10 @@ public:
     [[nodiscard]] auto end() const { return maps_.end(); }
     // The last load's land-list diagnostic (empty when none); see setup_domain_maps.
     [[nodiscard]] const std::string& land_failure() const noexcept { return land_failure_; }
+    // #10946: the listed map at `path`, decoded if it was still pending; null when the list has no such path.
+    const SetupMap* resolve(std::string_view path);
+    // The resolver resolve() uses, for a screen that keeps its own copy of the list (empty before a load()).
+    [[nodiscard]] const std::shared_ptr<SetupMapResolver>& resolver() const noexcept { return resolver_; }
     // The persistent facts store the next load() uses (nullptr: none). It is not part of what a list is keyed by: a list
     // built with and without a store is the same list.
     void set_facts_store(std::shared_ptr<SetupMapFactsStore> facts) { facts_ = std::move(facts); }
@@ -167,6 +181,7 @@ private:
     SetupMapQuery query_;
     std::vector<SetupMap> maps_;
     std::string land_failure_;
+    std::shared_ptr<SetupMapResolver> resolver_;
 };
 
 // Local controls have one fixed human host and AI nonhost rows (WSS-14/16–19).

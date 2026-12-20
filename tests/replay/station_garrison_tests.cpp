@@ -120,7 +120,8 @@ void test_destroyed_station() {
         expect(std::none_of(events.begin(), events.end(), [](const auto& event) { return event.kind == t::EventKind::station_replaced; }),
             "dead station never replaced");
         expect(account(*doomed, 1).queues[0].empty() && account(*doomed, 1).completed.empty(), "dead station drops levelup queue");
-        expect(account(*doomed, 1).credits == whole(ai ? 6000 : 5990), "destruction refunds AI only");
+        // PU-18: the station dies in tick 3, so the AI gets the share built by tick 2 (2 of 4 frames) back; a human nothing.
+        expect(account(*doomed, 1).credits == whole(ai ? 5995 : 5990), "destruction refunds the built share to an AI only");
     }
 }
 void test_replacement_projectiles() {

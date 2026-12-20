@@ -17,6 +17,7 @@
 #include "eawr/presentation/audio/ability_history.hpp"
 #include "eawr/presentation/audio/projectile_history.hpp"
 #include "eawr/presentation/audio/sfx.hpp"
+#include "eawr/presentation/audio/land_ambient.hpp"
 #include "eawr/presentation/audio/announcements.hpp"
 #include "eawr/presentation/audio/health_warning.hpp"
 #include "eawr/presentation/renderer.hpp"
@@ -75,6 +76,10 @@ public:
         bool attract_silent{};
         // WGP-206: the battle carries a corruption mission, so the win/lose HUD cue is the faction's corruption pair.
         bool corruption_mission{};
+        bool land{};
+        std::string land_environment{};
+        std::string land_scenario{};
+        std::map<std::string, std::vector<audio::Vec3>> land_markers{};
         audio::MixLevels levels{};
         audio::Admission admission{};
         // Hidden diagnostic opt-out for same-binary loading comparisons.
@@ -201,6 +206,22 @@ private:
                               const bool held_for_begin);
     void update_listener(const LiveSessionView& live, const FixedCamera& camera);
     void remember_visible_units(const LiveSessionView& live, const LiveSessionView::BattleFrame& battle);
+    void present_land_ambient(const LiveSessionView& live, double delta);
+    audio::LandBed land_bed_;
+    audio::LandSurround land_surround_;
+    std::optional<audio::EventQueue::Handle> weather_handle_;
+    bool weather_paused_{};
+    bool land_bed_started_{};
+    struct LandAmbientLoop final {
+        const audio::SfxEvent* event{};
+        audio::Vec3 point{};
+        std::optional<audio::EventQueue::Handle> handle;
+        std::uint64_t seen{};
+    };
+    std::vector<LandAmbientLoop> marker_loops_;
+    std::map<sim::EntityId, LandAmbientLoop> land_ambient_loops_;
+    std::optional<std::uint64_t> land_ambient_tick_;
+    void present_land_music(const LiveSessionView& live, const LiveSessionView::BattleFrame& battle, sim::tactical::PlayerId local);
     void present_reached_audio(const LiveSessionView& live, const LiveSessionView::BattleFrame& battle, const sim::tactical::PlayerId local);
     void present_combat_audio(const LiveSessionView& live, const LiveSessionView::BattleFrame& battle, const sim::tactical::PlayerId local, const std::vector<BattleEffects::TerminalSound>& terminal_sounds);
     void expand_initial_audio_types(const units::UnitTables& tables, std::set<sim::tactical::TypeId>& first_types);
@@ -215,6 +236,7 @@ private:
     void prepare_unit_cues(const units::UnitTables& tables, const sim::tactical::CombatTable& combat, const std::set<sim::tactical::TypeId>& first_types, const std::map<sim::tactical::TypeId, const audio::SfxEvent*>& spotted, const audio::SfxEvent* generic_spotted, Event& event, bool& binding_unit, bool& first_type);
     // The sound events of one unit type (BA-13 to BA-17, BA-20 to BA-22).
     struct TypeSounds final {
+        std::map<std::uint32_t, sim::tactical::TypeId> land_projectiles; // slot -> terminal receipt type
         std::string name;
         std::map<std::uint32_t, const audio::SfxEvent*> fire;          // by weapon slot key
         std::map<std::uint32_t, const audio::SfxEvent*> detonate;      // Projectile_SFXEvent_Detonate
@@ -236,6 +258,7 @@ private:
         const audio::SfxEvent* asteroid_damage{};
         audio::HealthWarningCues health_warning;
         const audio::SfxEvent* ambient_moving{};
+        const audio::SfxEvent* land_loop{};
         const audio::SfxEvent* engine_idle{};
         const audio::SfxEvent* engine_moving{};
         const audio::SfxEvent* turret_loop{}; // SFXEvent_Turret_Rotating_Loop (BA-89)
@@ -448,9 +471,17 @@ private:
     std::optional<audio::EventQueue::Handle> cinematic_focus_handle_;
     std::map<sim::tactical::TypeId, const audio::SfxEvent*> gain_control_, lose_control_;
     void engine_loops(const sim::tactical::TacticalSnapshot& snapshot, std::span<const sim::EntityId> visible);
+    void present_land_sfx(const LiveSessionView& live, const std::vector<BattleEffects::TerminalSound>& terminals);
+    std::optional<std::uint64_t> land_sfx_through_;
+    struct LandLoops final {
+        const audio::SfxEvent* engine{};
+        std::uint64_t tick{};
+    };
+    std::map<sim::EntityId, LandLoops> land_loops_;
     void stop_engine_loop(sim::EntityId source, const audio::SfxEvent* event);
     // BA-89: an object turret's attached loop runs while its desired angle differs from its current angle.
-    void turret_loops(const sim::tactical::TacticalSnapshot& snapshot, std::span<const sim::EntityId> visible);
+    void turret_loops(const sim::tactical::TacticalSnapshot& snapshot, std::span<const sim::EntityId> visible,
+                      const LiveSessionView* land = nullptr);
     struct TurretLoopState final {
         bool rotating{};
         std::uint64_t seen{};
@@ -569,6 +600,9 @@ private:
     std::map<sim::tactical::TypeId, const audio::SfxEvent*> beacon_sounds_;
     std::map<sim::tactical::PlayerId, std::uint64_t> beacon_heard_;
     Options options_;
+    bool previous_master_mute_{};
+    bool listener_current_{};
+    std::string music_environment_;
     audio::SfxRegistry registry_;
     audio::Space3D space_;
     audio::ProjectAudioRules project_audio_;  // PA-01: project-side deviations (project-audio.xml)
@@ -754,6 +788,7 @@ private:
         bool localized{};
     };
     std::vector<StartRow> start_rows_;
+    std::vector<StartRow> land_sfx_rows_;
     double presented_tick_{};
     std::uint64_t fired_through_{};
     std::size_t economy_cues_delivered_{};

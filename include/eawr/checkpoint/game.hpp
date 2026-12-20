@@ -49,7 +49,9 @@ namespace eawr::checkpoint {
 // v73: the AI perception component (version 6) stores ground-conflict stamps and each player's last defence and attack frames (WGA-517/518).
 // v75: the story state stores the named-ability locks its plots set (WST-41 NEW_POWER_FOR_ALL).
 // v78: the story state stores the tactical plots of the battle that runs (WST-35 STORY_SPACE_TACTICAL).
-inline constexpr std::uint16_t galaxy_section_version = 78;
+// v79: the story state stores the players whose retreat a galactic plot disabled (WST-43 DISABLE_RETREAT).
+// v80: the income state stores the order its modifiers were registered in (WGEP-176).
+inline constexpr std::uint16_t galaxy_section_version = 80;
 inline constexpr std::uint16_t mod_list_section_version = 1;
 
 // Transport starts a fresh epoch at completed_tick. Both cursors denote the first

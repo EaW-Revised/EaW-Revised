@@ -109,6 +109,7 @@ BattleAudio::BattleAudio(godot::Node3D& host, std::shared_ptr<const vfs::Vfs> fi
     options_.muted = options_.muted || audio_output_muted();
     // The demo battle shares the front end's output and mutes no bus: all its events are refused at
     // the source (MAT-18). A battle muted by --eawr-audio off or a capture run mutes Master.
+    if (options_.land) previous_master_mute_ = server->is_bus_mute(0);
     if (!options_.attract_silent) server->set_bus_mute(0, options_.muted);
 }
 
@@ -166,6 +167,11 @@ void BattleAudio::release() {
     speech_player_->stop();
     speech_player_->queue_free();
     listener_viewport_->queue_free();
+    if (options_.land && !options_.attract_silent) {
+        if (auto* server = godot::AudioServer::get_singleton())
+            server->set_bus_mute(0, previous_master_mute_ || audio_output_muted());
+        audio_buses::set_voice_gain_db(0.0);
+    }
     players_3d_.clear();
     players_2d_.clear();
 }

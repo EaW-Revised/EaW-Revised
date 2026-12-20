@@ -7,10 +7,12 @@
 #include "eawr/core/load_profile.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/text.hpp"
+#include "eawr/data/xml.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
 #include "eawr/sim/match_identity.hpp"
 #include "eawr/sim/tactical/session.hpp"
+#include "eawr/sim/tactical/land_abilities.hpp"
 #include "eawr/sim/math/trig.hpp"
 #include "eawr/sim/math/trig.hpp"
 #include "eawr/scene/scene.hpp"
@@ -18,10 +20,13 @@
 #include "../support/check.hpp"
 #include "../support/env.hpp"
 #include "../support/reverse_partition_executor.hpp"
+#include "../support/temp_dir.hpp"
 #include "setup_facts_memory.hpp"
+#include "setup_map_golden.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -264,6 +269,82 @@ void authored_open_ground_rear(const skirmish::LandStart& built) {
     expect(false, "installed authored companies supply a nonzero rear-extent regression witness");
 }
 
+// #10946: the menu lists a mod's land maps from their headers. A decode (and the whole read it needs) happens for the one
+// map that is then chosen, never for the list. Counts work, not time.
+void lazy_land_list_contract() {
+    namespace lp = eawr::core::load_profile;
+    constexpr std::size_t map_count = 64;
+    constexpr std::uint32_t body_bytes = 256U * 1024U;
+    const auto directory = std::filesystem::temp_directory_path()
+        / ("eawr-land-list-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(directory / "art/maps");
+    for (std::size_t index = 0; index < map_count; ++index) {
+        std::string file_bytes, root;
+        const auto integer = [](std::string& out, const std::uint32_t value) {
+            for (unsigned i = 0; i < 4; ++i) out.push_back(static_cast<char>((value >> (8U * i)) & 255U));
+        };
+        const auto field = [&](const char id, const std::uint32_t value) { root.push_back(id); root.push_back(4); integer(root, value); };
+        field(0, 0x0201); field(1, 1); field(2, 4); field(3, 1);
+        root.push_back(11); root.push_back(1); root.push_back(0);
+        const std::string name = "M" + std::to_string(index);
+        root.push_back(8); root.push_back(static_cast<char>(2 * (name.size() + 1)));
+        for (const char c : name) { root.push_back(c); root.push_back(0); }
+        root.push_back(0); root.push_back(0);
+        integer(file_bytes, 0); integer(file_bytes, static_cast<std::uint32_t>(root.size())); file_bytes += root;
+        integer(file_bytes, 99); integer(file_bytes, body_bytes); file_bytes.append(body_bytes, '\0');
+        std::ofstream file(directory / "art/maps" / ("_mp_land_many_" + std::to_string(index) + ".ted"), std::ios::binary);
+        file.write(file_bytes.data(), static_cast<std::streamsize>(file_bytes.size()));
+    }
+    const vfs::MountSpec mount{.layer_id = "synthetic-land-list", .data_root = directory, .loose_logical_prefix = "data", .active_archives = {}};
+    auto filesystem = std::make_shared<const vfs::Vfs>(take(vfs::Vfs::mount(std::span(&mount, 1))));
+    const auto catalog = std::make_shared<const data::Catalog>();
+    const auto store = std::make_shared<setup_facts_test::MemoryFacts>();
+    const auto counted = [](const lp::Recording& recording, const lp::Counter counter) {
+        return recording.counters[static_cast<std::size_t>(counter)];
+    };
+
+    lp::Recording listing;
+    lp::active = &listing;
+    auto listed = take(skirmish::land_setup_map_headers(*filesystem, *catalog, {}, 1, store.get())); // one worker: the recorder is per thread
+    lp::active = nullptr;
+    expect(listed.size() == map_count, "every land map of the fixture is listed");
+    expect(std::all_of(listed.begin(), listed.end(), [](const auto& map) {
+        return map.pending && map.domain == BattleDomain::land && map.teams.empty() && map.unavailable.empty()
+            && map.metadata.capacity == 4U && map.name.starts_with("M");
+    }), "a listed land map carries its header's name and metadata and is pending");
+    expect(counted(listing, lp::Counter::map_decodes) == 0, "listing the land maps decodes no map");
+    expect(counted(listing, lp::Counter::map_list_read_bytes) <= map_count * 64U * 1024U,
+        "listing reads at most a header prefix of each map");
+    const auto domain = take(skirmish::setup_domain_maps(*filesystem, *catalog, {}, true));
+    expect(domain.size() == map_count && std::all_of(domain.begin(), domain.end(), [](const auto& map) { return map.pending; }),
+        "the setup list carries the land maps as pending entries");
+    expect(store->puts["land-entry"] == 0, "no land entry is built for the list");
+
+    const auto resolve = skirmish::land_setup_resolver(filesystem, catalog, store);
+    lp::Recording selecting;
+    lp::active = &selecting;
+    auto chosen = listed.front();
+    resolve->resolve(chosen);
+    const auto first_read = counted(selecting, lp::Counter::map_decodes);
+    auto again = listed.front();
+    resolve->resolve(again);
+    lp::active = nullptr;
+    expect(!chosen.pending && chosen.name == listed.front().name, "choosing a map reads it");
+    // The fixture has no XML, so the read ends in the map's own reason; the entry says so instead of staying pending.
+    expect(!chosen.unavailable.empty() && chosen.unavailable == again.unavailable && !again.pending,
+        "a map that cannot start says why, the same way the second time");
+    // One map's read opens that map's file more than once (entry, land inputs, shared start inputs); the other 63 stay unread.
+    expect(first_read >= 1 && first_read <= 4, "choosing decodes only the chosen map");
+    expect(counted(selecting, lp::Counter::map_decodes) == first_read, "choosing it again decodes nothing");
+    expect(store->puts["land-entry"] == 1, "only the chosen map's entry is stored");
+    const auto relisted = take(skirmish::land_setup_map_headers(*filesystem, *catalog, {}, 1, store.get()));
+    expect(relisted.size() == map_count && std::count_if(relisted.begin(), relisted.end(), [](const auto& map) { return map.pending; })
+            == static_cast<std::ptrdiff_t>(map_count - 1),
+        "the next list serves the stored entry and keeps the others pending");
+    std::error_code ignored;
+    std::filesystem::remove_all(directory, ignored);
+}
+
 // #3776 L3: a setup selection over a land map yields land options; a space map keeps its rows as chosen.
 void setup_domain_contract() {
     skirmish::SetupMap map;
@@ -500,15 +581,136 @@ void income_research(const skirmish::Fixture& fixture, skirmish::LandStartInputs
     run(serial, false, true);
 }
 
+// Exercise the start's actual production, recipient and ability tables. The
+// three projects share category 3 but reduce different ledgers (WBR-02, WHE-55).
+void research_deadlines(const skirmish::Fixture& fixture, skirmish::LandStartInputs inputs,
+    const skirmish::LandStartBindings& bindings, TypeId team, TypeId member) {
+    using skirmish::type_id;
+    inputs.common.match_defaults.credits = whole(1000);
+    auto& rows = inputs.pad_tables.units;
+    const auto lab = std::find_if(rows.begin(), rows.end(), [](const auto& row) { return row.id == "Lab"; });
+    lab->production.buildable.front().types.insert(lab->production.buildable.front().types.end(),
+        {"Quick", "Mixed_Clocks"});
+    auto mixed = *std::find_if(rows.begin(), rows.end(), [](const auto& row) { return row.id == "Recharge_I"; });
+    mixed.id = "Mixed_Clocks";
+    mixed.inactive_abilities.push_back("Battlefield_Modifier_Ability Quick");
+    units::BattlefieldBonus effect;
+    effect.category = 3; effect.all_allies = true; effect.capture_delta = take(Fixed::from_ratio(-1, 2));
+    mixed.production.battlefield_bonuses.push_back(effect);
+    rows.push_back(mixed);
+    mixed.id = "Quick";
+    mixed.inactive_abilities.erase(mixed.inactive_abilities.begin());
+    mixed.production.combat_bonuses.clear();
+    mixed.special_abilities.clear();
+    rows.push_back(mixed);
+
+    skirmish::MapPlacement seller;
+    seller.record = 20; seller.type = "Team_00_Lab_Marker"; seller.marker = true;
+    seller.marker_for = {{"Lab", "Mod_Dawn"}};
+    seller.position = {whole(300), whole(300), {}}; seller.orientation_degrees.emplace();
+    inputs.common.placements.push_back(seller);
+    skirmish::MapPlacement target;
+    target.record = 21; target.type = "Survey"; target.owner_index = 2;
+    target.position = {whole(150), whole(570), {}}; target.orientation_degrees.emplace();
+    inputs.common.placements.push_back(target);
+    for (const auto* name : {"Lab", "Survey"}) {
+        units::LandStaticObject point;
+        point.id = name; point.capture_point = point.reinforcement_point = point.ownership_sticks = true;
+        point.affiliation = "Mod_Dawn"; point.capture_radius = whole(200); point.capture_seconds = whole(10);
+        inputs.static_tables.land_static_objects.push_back(point);
+    }
+    const auto built = take(skirmish::build_land_start(fixture, inputs, bindings));
+    const auto& economy = built.content.economy;
+    const auto* menu = economy.menu(type_id("Lab"), skirmish::faction_id("Mod_Dawn"));
+    for (const auto* name : {"Quick", "Recharge_I", "Recharge_II", "Mixed_Clocks"}) {
+        const auto* option = menu ? menu->find(type_id(name)) : nullptr;
+        const bool admitted = type_id(name) != type_id("Mixed_Clocks");
+        expect(option && option->available == admitted && option->disabled_reason.empty() == admitted
+            && (economy.upgrade(option->type) != nullptr) == admitted, name);
+    }
+    auto session = take(TacticalSession::create(built.start.setup, built.content));
+    const auto find = [&](TypeId type) {
+        for (const auto& unit : built.start.setup.units) if (unit.type_id == type) return unit.entity_id;
+        throw std::runtime_error("missing research fixture root");
+    };
+    const auto station = find(type_id("Lab")), point = find(type_id("Survey")), squad = find(team);
+    const auto soldier = session.land_movement()->members().front().object;
+    expect(session.unit_state(squad)->owner == 1 && session.unit_state(soldier)->owner == 1
+        && session.unit_state(soldier)->type_id == member, "bound team and physical member have separate live identities");
+    const sim::InlineExecutor serial;
+    const auto until = [&](std::uint64_t completed) {
+        while (session.completed_tick() < completed) take(session.step(serial));
+    };
+    std::uint64_t sequence = 0;
+    const auto order = [&](sim::EntityId actor, auto payload) {
+        const auto submitted = session.submit({{session.completed_tick(), 1, ++sequence}, {actor}, payload});
+        if (!submitted) throw std::runtime_error(submitted.error().message);
+    };
+    const auto switches = [&](AbilityAction action) {
+        order(squad, AbilityPayload{AbilityKind::sprint, action});
+        order(squad, AbilityPayload{AbilityKind::spread_out, action});
+    };
+    const auto slot = [&](sim::EntityId actor) { return session.ability_state(actor).value().slots.at(0); };
+    order(station, BuyPayload{type_id("Mixed_Clocks")});
+    until(1);
+    expect(session.ledgers().front().credits == whole(1000) && session.ledgers().front().queues[1].empty(),
+        "a mixed capture and recharge card cannot charge or reserve the queue");
+    order(station, BuyPayload{type_id("Quick")});
+    until(32);
+    order(station, BuyPayload{type_id("Recharge_I")});
+    until(63);
+    switches(AbilityAction::activate);
+    until(64);
+    expect(slot(soldier).expires_tick == 93 && slot(squad).expires_tick == 93, "both switches have real expirations");
+    order(station, BuyPayload{type_id("Recharge_II")});
+    until(95);
+    expect(session.ledgers().front().credits == whole(700) && session.ledgers().front().completed.size() == 2,
+        "both effects charge once per tier and the widening tier replaces I");
+    expect(slot(soldier).ready_tick == 115 && slot(squad).ready_tick == 153,
+        "tier I reaches the member only at expiry and II cannot shorten an outstanding deadline");
+    until(152);
+    order(squad, AbilityPayload{AbilityKind::spread_out, AbilityAction::activate});
+    until(153);
+    expect(!slot(squad).active, "the team cannot activate one tick before its deadline");
+    switches(AbilityAction::activate);
+    until(167);
+    expect(slot(squad).started_tick == 153 && slot(soldier).started_tick == 153
+        && session.unit_state(point)->owner == economy.pads.neutral, "the deadline itself admits both switches");
+    until(168);
+    // Eight base services through frame 32, then 34 double steps. Recharge
+    // shares the category number but never competes for the capture rate.
+    expect(session.unit_state(point)->owner == 1, "the independent capture effect persists through both purchases");
+    switches(AbilityAction::deactivate);
+    until(169);
+    expect(slot(soldier).ready_tick == 179 && slot(squad).ready_tick == 194,
+        "half of the reduced 22 and 51 frames rounds to 11 and 26 on early switch-off");
+    until(194);
+    switches(AbilityAction::activate);
+    until(195);
+    expect(slot(soldier).expires_tick == 224 && slot(squad).expires_tick == 224,
+        "both switches restart with the widening tier already held");
+    until(225);
+    expect(slot(soldier).ready_tick == 246 && slot(squad).ready_tick == 275,
+        "natural expiry applies the held reduction to both member and team deadlines");
+}
+
 // A team name need not exist in the unit table. Its root and physical
 // members have independent trackers, even when every member has the same type.
 void research_bindings(const skirmish::Fixture& fixture, skirmish::LandStartInputs inputs, units::UnitTables tables) {
     auto& company = tables.land_companies.front();
     company.team_type = "Aurora_Team";
+    company.team_categories = {"Command"};
+    units::Ability spread;
+    spread.type = "SPREAD_OUT"; spread.expiration_seconds = whole(1); spread.recharge_seconds = whole(2);
+    company.team_abilities = {spread};
     const auto member = company.members.front().type;
     const auto body = skirmish::type_id(member);
     const auto root = skirmish::type_id(company.id);
-    units::UnitType soldier; soldier.id = member;
+    units::UnitType soldier; soldier.id = member; soldier.category_mask = {"Foot"};
+    auto sprint = spread;
+    sprint.type = "SPRINT"; sprint.recharge_seconds = take(Fixed::from_decimal("0.864"));
+    soldier.abilities = {sprint};
+    soldier.influences_capture = soldier.living_projectile_collision = true;
     tables.units.push_back(soldier);
     inputs.common.tables = &tables;
     auto& pads = inputs.pad_tables;
@@ -539,6 +741,20 @@ void research_bindings(const skirmish::Fixture& fixture, skirmish::LandStartInpu
     add("Redundant", {company.team_type, member});
     pads.units.back().production.removes_previous = "Both";
     pads.units.back().production.prerequisites = {"Both"};
+    for (const bool second : {false, true}) {
+        add(second ? "Recharge_II" : "Recharge_I", {});
+        auto& costs = pads.units.back().production;
+        auto& bonus = costs.combat_bonuses.front();
+        bonus.percentages = {};
+        bonus.ability_recharge = take(Fixed::from_decimal("-0.15"));
+        bonus.stacking_category = 3;
+        costs.current_allies = 1;
+        bonus.categories = {"foot"};
+        if (second) {
+            bonus.categories.push_back("Command");
+            costs.removes_previous = "Recharge_I"; costs.prerequisites = {"Recharge_I"};
+        }
+    }
     pads.units.push_back(lab);
     auto bound = explicit_bindings(tables);
     DamageRules damage;
@@ -556,6 +772,53 @@ void research_bindings(const skirmish::Fixture& fixture, skirmish::LandStartInpu
             && upgrade && upgrade->bonuses.size() == 1 && upgrade->bonuses.front().applicable == ids, name);
     };
     const auto moving = take(skirmish::build_land_start(fixture, inputs, bound));
+    {   // #10877/LR13-12: the binding derives clearance and its water base from the loaded value.
+        // Match start ignores only those two fields; any other difference still refuses the company.
+        auto lifted = bound;
+        auto& carried = lifted.land.companies.front().company;
+        expect(!carried.locomotion.empty() && !carried.members.empty(), "the start company has a member locomotion row");
+        if (!carried.locomotion.empty() && !carried.members.empty()) {
+            carried.locomotion.front().clearance = whole(31);
+            carried.locomotion.front().clearance_from_water = true;
+            expect(static_cast<bool>(skirmish::build_land_start(fixture, inputs, lifted)),
+                "a derived walk clearance over water still matches its loaded company at match start");
+            carried.members.front().locomotor = "Changed_Locomotor";
+            expect(!skirmish::build_land_start(fixture, inputs, lifted),
+                "any other company difference is still refused at match start");
+        }
+    }
+    check(moving, "Recharge_I", {});
+    check(moving, "Recharge_II", {});
+    auto timed = bound;
+    timed.abilities = take(units::land_ability_table(tables));
+    const auto* effective = timed.abilities.find(body);
+    expect(effective && effective->abilities.size() == 1 && effective->abilities.front().recharge_frames == 25
+        && land_recharge_frames(effective->abilities.front(), take(Fixed::from_decimal("-0.15"))) == 22,
+        "land table retains authored fractional frames for WAB-11");
+    check(take(skirmish::build_land_start(fixture, inputs, timed)), "Recharge_I", {}); // no registered effects
+    timed.land.ability_effects = make_land_ability_effects();
+    const auto enabled = take(skirmish::build_land_start(fixture, inputs, timed));
+    check(enabled, "Recharge_I", {body});
+    check(enabled, "Recharge_II", {body, root});
+    research_deadlines(fixture, inputs, timed, root, body);
+    expect(enabled.start.setup.content_identity != moving.start.setup.content_identity,
+        "usable recharge recipients change effective identity");
+    auto enemy_only = inputs;
+    enemy_only.factions.front().forces.clear();
+    const auto refused = [&](const skirmish::LandStart& start, const char* name) {
+        const auto* seller = start.content.economy.menu(skirmish::type_id(lab.id), skirmish::faction_id("Mod_Dawn"));
+        const auto* option = seller ? seller->find(skirmish::type_id(name)) : nullptr;
+        expect(option && !option->available && !option->disabled_reason.empty(), name);
+    };
+    refused(take(skirmish::build_land_start(fixture, enemy_only, timed)), "Recharge_I");
+    for (auto& profile : timed.abilities.profiles) if (profile.type_id == root)
+        profile.abilities.front().kind = AbilityKind::sprint; // delegated, never switches on the root
+    const auto redundant_tier = take(skirmish::build_land_start(fixture, inputs, timed));
+    check(redundant_tier, "Recharge_I", {body});
+    refused(redundant_tier, "Recharge_II");
+    for (auto& profile : timed.abilities.profiles) if (profile.type_id == body)
+        profile.abilities.front().expiration_frames = 0; // indefinite modal never recharges
+    check(take(skirmish::build_land_start(fixture, inputs, timed)), "Recharge_I", {});
     check(moving, "Team_Only", {root});
     check(moving, "Member_Only", {body});
     check(moving, "Both", {root, body});
@@ -576,6 +839,35 @@ void research_bindings(const skirmish::Fixture& fixture, skirmish::LandStartInpu
     weapon.shot = shot; gun.weapons.push_back(weapon); armed.combat.profiles.push_back(gun);
     armed.combat.footprints.push_back({body, whole(2), whole(2), whole(2)});
     check(take(skirmish::build_land_start(fixture, inputs, armed)), "Mixed", {body});
+    {
+        auto deployable = armed;
+        UnitAbilityProfile actor;
+        actor.type_id = body;
+        auto& slot = actor.abilities.emplace_back();
+        slot.kind = AbilityKind::deploy;
+        slot.team = ability_kind_flags(slot.kind).team;
+        deployable.abilities.profiles.push_back(actor);
+        const auto unmounted = take(skirmish::build_land_start(fixture, inputs, deployable));
+        const auto& closed = unmounted.content.land.fire_deployments.at(body);
+        expect(!closed.clocks && !closed.body.mobile && !closed.body.deployed && closed.mounts.empty(),
+            "LC-31: an armed squad without assets or explicit permissions stays closed");
+        auto& policy = deployable.land.fire_deployments[body];
+        policy.body = {true, false};
+        policy.clocks = LandFireDeployment::Clocks{{10, whole(15), 6, 8}, {1, whole(15), 0, 0}, whole(2)};
+        const auto short_exit = take(skirmish::build_land_start(fixture, inputs, deployable));
+        policy.clocks->undeploy = policy.clocks->deploy;
+        deployable.abilities.profiles.front().abilities.front().expiration_frames = 10;
+        const auto timed = take(skirmish::build_land_start(fixture, inputs, deployable));
+        for (const auto* start : {&short_exit, &timed}) {
+            const auto& fire = start->content.land.fire_deployments.at(body);
+            expect(!fire.clocks && fire.body.mobile && !fire.body.deployed,
+                "LC-31: unsupported clocks leave the mobile permissions in the start");
+        }
+        policy.clocks.reset();
+        expect(take(skirmish::build_land_start(fixture, inputs, deployable)).start.setup.content_identity
+                == timed.start.setup.content_identity,
+            "LC-31: a discarded phase clock does not affect the start digest");
+    }
     for (auto& row : armed.land.companies.front().members) row.locomotion.maximum_speed = {};
     check(take(skirmish::build_land_start(fixture, inputs, armed)), "Mixed", {});
     auto stopped = bound;
@@ -595,6 +887,138 @@ void research_bindings(const skirmish::Fixture& fixture, skirmish::LandStartInpu
     const auto independent = take(skirmish::build_land_start(fixture, inputs, generic));
     check(independent, "Team_Only", {});
     check(independent, "Both", {body});
+}
+
+void domination_start(const skirmish::Fixture& fixture, skirmish::LandStartInputs inputs) {
+    // A mod's control marker inherits both the land behaviour and the flag.
+    const auto root = std::filesystem::temp_directory_path() /
+        ("eawr-domination-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(root / "XML");
+    struct Cleanup { std::filesystem::path path; ~Cleanup() { testing::remove_temp_directory(path); } } cleanup{root};
+    std::ofstream(root / "XML/GameObjectFiles.xml") << "<Game_Object_Files><File>points.xml</File></Game_Object_Files>";
+    std::ofstream(root / "XML/points.xml") << R"xml(<Objects>
+      <Marker Name="Signal">
+        <LandBehavior>CAPTURE_POINT</LandBehavior>
+        <Control_Point_Domination_Condition_Relevant>Yes</Control_Point_Domination_Condition_Relevant>
+        <Capture_Point_Radius>100</Capture_Point_Radius>
+        <Capture_Point_Transition_Time_Seconds>0</Capture_Point_Transition_Time_Seconds>
+        <Affiliation>Mod_Dawn, Mod_Dusk</Affiliation>
+      </Marker>
+      <Marker Name="Hill"><Variant_Of_Existing_Type>Signal</Variant_Of_Existing_Type></Marker>
+      <Marker Name="Off"><Variant_Of_Existing_Type>Signal</Variant_Of_Existing_Type>
+        <Control_Point_Domination_Condition_Relevant>No</Control_Point_Domination_Condition_Relevant>
+      </Marker>
+      <Marker Name="Ordinary"><Behavior>CAPTURE_POINT</Behavior></Marker>
+      <Marker Name="Sign"><Control_Point_Domination_Condition_Relevant>Yes</Control_Point_Domination_Condition_Relevant></Marker>
+    </Objects>)xml";
+    const std::array mounts{vfs::MountSpec{"synthetic", root, "data", {}}};
+    const auto filesystem = take(vfs::Vfs::mount(mounts));
+    const auto loaded = take(data::load_catalog(filesystem, data::Profile::foc));
+    const std::array<std::string, 4> names{"Hill", "Off", "Ordinary", "Sign"};
+    inputs.static_tables = units::load_land_static_tables(loaded.catalog, names);
+    auto& rows = inputs.static_tables.land_static_objects;
+    if (rows.size() != names.size()) throw std::runtime_error("missing LC-71 static types");
+    expect(rows[0].capture_point && rows[0].domination_relevant && rows[1].capture_point && !rows[1].domination_relevant
+        && rows[2].capture_point && !rows[2].domination_relevant && !rows[3].capture_point,
+        "LC-71 resolves variant overrides and requires both CAPTURE_POINT and explicit relevance");
+    auto tables = *inputs.common.tables;
+    units::UnitType member;
+    member.id = tables.land_companies.front().members.front().type;
+    member.influences_capture = member.living_projectile_collision = true;
+    tables.units.push_back(member);
+    inputs.common.tables = &tables;
+    inputs.common.match_defaults.free_starting_units = true;
+    // Reuse the synthetic TED placements and lobby constants for loader coverage. Discovery reads
+    // only the map kind and placements, so the map needs no terrain or playable company bindings.
+    const auto discover = [&](std::string_view seconds) {
+        const auto directory = root / "discovery";
+        setup_map_golden::write_team_corpus(directory);
+        {
+            std::fstream ted(directory / "art/maps/team_contract.ted", std::ios::binary | std::ios::in | std::ios::out);
+            ted.seekp(8 + 6 + 2); // root chunk header, version mini, kind mini header
+            ted.put(static_cast<char>(assets::MapKind::land));
+        }
+        std::ofstream(directory / "xml/markers.xml") << R"xml(<Objects>
+            <Marker Name="Team_00_Space_Station"><Is_Marker>yes</Is_Marker><LandBehavior>CAPTURE_POINT</LandBehavior>
+              <Control_Point_Domination_Condition_Relevant>yes</Control_Point_Domination_Condition_Relevant></Marker>
+            <Marker Name="Team_01_Space_Station"><Is_Marker>yes</Is_Marker><LandBehavior>CAPTURE_POINT</LandBehavior></Marker>
+        </Objects>)xml";
+        const auto path = directory / "xml/gameconstants.xml";
+        std::ostringstream constants;
+        constants << std::ifstream(path).rdbuf();
+        const auto text = constants.str();
+        std::ofstream(path) << text.substr(0, text.rfind("</GameConstants>"))
+            << "<MP_Default_Land_Tactical_Win_Condition>SKIRMISH_CONTROL_POINT_DOMINATION</MP_Default_Land_Tactical_Win_Condition>"
+            << "<Control_Point_Domination_Victory_Time_In_Secs>9</Control_Point_Domination_Victory_Time_In_Secs>"
+            << "<Control_Point_Domination_Victory_Time_In_Secs>" << seconds << "</Control_Point_Domination_Victory_Time_In_Secs>"
+            << "<Control_Point_Domination_Victory_Time_In_Secs>TBD</Control_Point_Domination_Victory_Time_In_Secs></GameConstants>";
+        const std::array layers{vfs::MountSpec{"discovery", directory, "data", {}}};
+        const auto fs = take(vfs::Vfs::mount(layers));
+        const auto catalog = take(data::load_catalog(fs, data::Profile::foc));
+        skirmish::Fixture map;
+        map.map = "data/art/maps/team_contract.ted";
+        const auto read = take(skirmish::read_land_start_inputs(map, fs, catalog.catalog, tables));
+        const auto& discovered = read.static_tables.land_static_objects;
+        expect(read.common.land_victory_condition == VictoryCondition::control_point_domination
+            && discovered.size() == 1 && core::iequals(discovered.front().id, "Team_00_Space_Station")
+            && discovered.front().domination_relevant && !discovered.front().reinforcement_point,
+            "LC-71 the authored mode discovers only the relevant non-reinforcement control marker");
+        inputs.common.land_victory_condition = read.common.land_victory_condition;
+        inputs.domination_seconds = read.domination_seconds;
+    };
+    discover("0.125");
+    skirmish::MapPlacement marker;
+    marker.marker = true; marker.element = "Marker"; marker.owner_index = 2;
+    marker.position = {whole(150), whole(570), {}}; marker.orientation_degrees.emplace();
+    marker.record = 20;
+    for (const auto& name : names) {
+        marker.type = name;
+        inputs.common.placements.push_back(marker);
+        ++marker.record;
+    }
+    const auto bindings = explicit_bindings(tables);
+    const auto built = take(skirmish::build_land_start(fixture, inputs, bindings));
+    const auto hill = skirmish::type_id("Hill");
+    expect(built.content.victory.condition == VictoryCondition::control_point_domination
+        && built.content.victory.starbase_types == std::vector<TypeId>{hill}
+        && built.content.land.point_objects == std::vector<TypeId>{hill}
+        && built.content.economy.pads.point(hill) && built.content.economy.pads.point(hill)->captures,
+        "LC-71 the data-selected start admits the control marker through ordinary capture and victory");
+    auto game = take(TacticalSession::create(built.start.setup, built.content));
+    sim::InlineExecutor executor;
+    for (int i = 0; i < 6; ++i) take(game.step(executor));
+    expect(built.content.land.domination_services == 4 && !game.outcome(), "LC-71 3.75 rounds to four services");
+    take(game.step(executor));
+    expect(game.outcome() && game.outcome()->winner == 1 && game.outcome()->decided_tick == 6
+        && game.outcome()->end_tick == 6 + victory_countdown_frames,
+        "LC-71 only expiry starts the shared countdown");
+    discover("0.14");
+    const auto changed = take(skirmish::build_land_start(fixture, inputs, bindings));
+    expect(changed.content.land.domination_services == 4 && changed.start.setup.content_identity != built.start.setup.content_identity
+        && changed.start.identity.sha256 != built.start.identity.sha256, "LC-71 4.2 rounds down but authored times remain distinct");
+    discover("2");
+    expect(take(skirmish::build_land_start(fixture, inputs, bindings)).content.land.domination_services == 60,
+        "LC-71 two seconds bind sixty services");
+    discover("0");
+    expect(take(skirmish::build_land_start(fixture, inputs, bindings)).content.land.domination_services == 0,
+        "LC-71 zero remains zero");
+    inputs.domination_seconds = Fixed::from_ratio(3, 4).value();
+    expect(take(skirmish::build_land_start(fixture, inputs, bindings)).content.land.domination_services == 22,
+        "LC-71 the project resolves exactly half a service to even");
+    inputs.domination_seconds.reset();
+    expect(!skirmish::build_land_start(fixture, inputs, bindings), "LC-71 never invent a missing domination time");
+    auto override_fixture = fixture;
+    override_fixture.victory_condition = VictoryCondition::enemy_hq_destroyed;
+    const auto hq = take(skirmish::build_land_start(override_fixture, inputs, bindings));
+    expect(hq.content.land.point_objects.empty() && hq.content.victory.starbase_types.empty(),
+        "a HQ override leaves the control marker inactive");
+    const auto digest = units::content_identity(inputs.static_tables);
+    inputs.domination_seconds = Fixed::from_ratio(1, 8).value();
+    rows.front().domination_relevant = false;
+    const auto off = take(skirmish::build_land_start(fixture, inputs, bindings));
+    expect(off.content.victory.starbase_types.empty() && units::content_identity(inputs.static_tables) != digest
+        && off.start.setup.content_identity != built.start.setup.content_identity && off.start.identity.sha256 != built.start.identity.sha256,
+        "LC-71 relevance participates in static, checkpoint and match agreement");
 }
 
 void scripted_placements(const skirmish::Fixture& fixture, skirmish::LandStartInputs inputs,
@@ -642,6 +1066,144 @@ void scripted_placements(const skirmish::Fixture& fixture, skirmish::LandStartIn
     expect(menus.size() == 1 && menus.front().options.size() == 1 && menus.front().options.front().kind == BuildKind::unit
             && menus.front().options.front().type == skirmish::type_id(body.id) && !menus.front().options.front().available,
         "a script-only binding cannot enable an otherwise priced direct body on a production menu");
+}
+
+void builder_products(const skirmish::Fixture& fixture, skirmish::LandStartInputs inputs,
+    skirmish::LandStartBindings bindings) {
+    using skirmish::type_id;
+    const auto member = type_id("Mod_Mobile");
+    const auto dawn = skirmish::faction_id("Mod_Dawn");
+    const auto dusk = skirmish::faction_id("Mod_Dusk");
+    UnitAbilityProfile actor;
+    actor.type_id = member;
+    actor.abilities.emplace_back().kind = AbilityKind::deploy;
+    actor.abilities.front().team = ability_kind_flags(AbilityKind::deploy).team;
+    bindings.abilities.profiles.push_back(actor);
+    auto& seller = bindings.deployed_sellers[member];
+    seller.type = member;
+    seller.rate = whole(2);
+    seller.deploy = seller.undeploy = {10, whole(15), 6, 8};
+    seller.blocking_radius = whole(3);
+    seller.visible_when_empty = true;
+    seller.child_persists = false;
+    DamageRules damage;
+    damage.shield_recharge_frames = 30; damage.damage_types = damage.armor_types = 1;
+    damage.armor_mods = {whole(1)}; bindings.durability.damage = damage;
+    auto& profiles = bindings.durability.profiles;
+    const auto body = [&](TypeId type) {
+        DurabilityProfile health;
+        health.type_id = type;
+        health.max_hull = whole(100);
+        health.allow_diminishing_firepower = false;
+        profiles.push_back(health);
+    };
+    for (int i = 0; i < 9; ++i) {
+        skirmish::LandDeployedSeller::Offer offer;
+        offer.faction = dawn;
+        offer.unfinished = type_id("Frame_" + std::to_string(i));
+        offer.replacement = type_id("Tower_" + std::to_string(i));
+        offer.credits = whole(40 + i);
+        offer.seconds = whole(5 + i);
+        offer.valid_terms = true;
+        offer.requirements.lifetime_player = 3;
+        offer.requirements.prerequisites = {type_id("Unlock")};
+        if (i != 1) offer.sale = PadSaleProfile{offer.replacement, Fixed::from_ratio(1, 4).value()};
+        seller.offers.push_back(offer);
+        body(offer.unfinished);
+        body(offer.replacement);
+    }
+    std::sort(profiles.begin(), profiles.end(), [](const auto& a, const auto& b) { return a.type_id < b.type_id; });
+    units::UnitType pad, site, final, mover;
+    pad.id = "Shared_Pad"; pad.build_pad = true; pad.capture_radius = whole(10); pad.capture_seconds = whole(2);
+    site.id = "Frame_0"; site.under_construction = true; site.constructed_type = "Tower_0";
+    site.production.build_cost_multiplayer = whole(40); site.production.build_time_seconds = whole(5);
+    pad.production.buildable = {{"Mod_Dawn", {site.id}}};
+    final.id = site.constructed_type;
+    mover.id = "Mod_Mobile"; mover.production.buildable = pad.production.buildable;
+    inputs.pad_tables.domain = BattleDomain::land;
+    inputs.pad_tables.units = {pad, site, final, mover};
+    const auto build = [&] { return take(skirmish::build_land_start(fixture, inputs, bindings)); };
+    const auto built = build();
+    const auto& rules = built.content.economy;
+    const auto* fixed = rules.menu(type_id(pad.id), dawn);
+    const auto* ordinary = rules.menu(member, dawn);
+    const auto frame = type_id(site.id);
+    expect(!rules.pads.point(member) && !rules.pad_sale(type_id(final.id))
+        && fixed && fixed->find(frame) && fixed->find(frame)->available
+        && fixed->find(frame)->kind == BuildKind::structure && rules.pads.child(frame)
+        && rules.pads.child(frame)->child_persists, "WBP-06: shared fixed menu survives the mobile member's offers");
+    const auto* card = ordinary ? ordinary->find(frame) : nullptr;
+    expect(card && !ordinary->station_producer && ordinary->options.size() == 9 && card->available
+        && card->kind == BuildKind::structure && card->disabled_reason.empty()
+        && card->price == seller.offers.front().credits && card->build_frames
+            == static_cast<std::uint32_t>(seller.offers.front().seconds->trunc_to_integer()) * 30U,
+        "WLAB-17: the member lists what it builds as pad cards, never as a station purchase");
+    const auto& store = built.content.land.builder_sellers.at(member);
+    expect(store.offers.size() == 9 && !store.find(dusk, frame) && !store.find(dawn, type_id(final.id)),
+        "only the explicit faction and unfinished type select an offer");
+    for (std::size_t i = 0; i < seller.offers.size(); ++i) {
+        const auto& source = seller.offers[i];
+        const auto* row = store.find(dawn, source.unfinished);
+        expect(row && row == &store.offers.at(i) && row->product.constructed == source.replacement
+            && row->product.price == source.credits && row->product.seconds == source.seconds->trunc_to_integer()
+            && !row->product.child_persists && row->requirements == source.requirements && row->sale == source.sale,
+            "WBP-11/15: each distinct mobile product retains its own terms in authored order");
+    }
+    const auto saved = seller;
+    seller.offers.push_back(saved.offers.front());
+    expect(build().start.setup.content_identity == built.start.setup.content_identity,
+        "an exact repeat in the same faction adds no effective input");
+    seller.offers.back().faction = dusk;
+    seller.offers[1].replacement = saved.offers[0].replacement;
+    const auto distinct = build();
+    const auto& extra = distinct.content.land.builder_sellers.at(member);
+    expect(distinct.content.economy.menu(member, dusk) && distinct.content.economy.menu(member, dusk)->find(frame),
+        "a faction with no decoded company menu still gets its build card");
+    expect(extra.offers.size() == 10 && extra.find(dusk, frame) && extra.find(dawn, frame)
+        && extra.find(dawn, saved.offers[1].unfinished), "factions and distinct frames sharing a result remain separate");
+    seller = saved;
+    const auto changed = [&](auto change) {
+        change(seller);
+        const auto other = build();
+        expect(other.start.setup.content_identity != built.start.setup.content_identity
+            && other.start.identity.sha256 != built.start.identity.sha256, "effective mobile terms change both content and match identity");
+        seller = saved;
+    };
+    changed([](auto& s) { s.blocking_radius = whole(4); });
+    changed([](auto& s) { s.child_persists.reset(); });
+    changed([](auto& s) { s.visible_when_empty = false; });
+    changed([](auto& s) { s.offers[2].credits = whole(0); });
+    changed([](auto& s) { s.offers[2].seconds = whole(8); });
+    changed([](auto& s) { s.offers[2].requirements.current_allies = 0; });
+    changed([](auto& s) { s.offers[2].requirements.prerequisites.clear(); });
+    changed([](auto& s) { s.offers[2].sale->percentage = whole(1); });
+    changed([](auto& s) { std::swap(s.offers[0], s.offers[1]); });
+    seller.offers[0].credits = whole(1); // conflicts with shared profile
+    seller.offers[1].replacement = type_id("Missing");
+    seller.offers[2].credits.reset();
+    seller.offers[3].seconds.reset();
+    seller.offers[4].credits = whole(-1);
+    seller.offers[5].seconds = Fixed{};
+    seller.offers[6].faction = 0;
+    seller.offers[7].valid_terms = false;
+    seller.offers[8].credits = whole(std::int64_t{1} << 33);
+    expect(build().content.land.builder_sellers.empty(), "out-of-range prices cannot bypass shared pad validation");
+    seller.offers[8].credits = Fixed{};
+    const auto filtered = build();
+    const auto& left = filtered.content.land.builder_sellers.at(member);
+    expect(left.offers.size() == 1 && left.find(dawn, saved.offers[8].unfinished)
+        && left.offers.front().product.price == Fixed{}, "unresolved or malformed choices fail closed and explicit zero survives");
+    seller = saved;
+    seller.blocking_radius.reset();
+    const auto missing = build();
+    expect(missing.content.land.builder_sellers.empty() && missing.content.land.builders.contains(member),
+        "missing blocking radius leaves the phase available without a purchase profile");
+    seller = saved;
+    bindings.abilities.profiles.front().abilities.front().expiration_frames = 10;
+    const auto timed = build();
+    const auto* retained = timed.content.abilities.find(member);
+    expect(retained && retained->abilities.front().expiration_frames == 10 && timed.content.land.builders.empty()
+        && timed.content.land.builder_sellers.empty(), "WLAB-17: timed DEPLOY retains its ordinary modal switch without builder interception");
 }
 
 void pad_prevention(const skirmish::Fixture& fixture, skirmish::LandStartInputs inputs,
@@ -765,6 +1327,112 @@ void pad_prevention(const skirmish::Fixture& fixture, skirmish::LandStartInputs 
         "LC-45: the same token admits a landing outside the radius");
 }
 
+void capture_bindings(const skirmish::Fixture& fixture, skirmish::LandStartInputs inputs) {
+    const auto bindings = explicit_bindings(*inputs.common.tables);
+    auto& pads = inputs.pad_tables;
+    pads.domain = BattleDomain::land;
+    units::UnitType seller; seller.id = "Survey_Post";
+    seller.production.buildable = {{"Mod_Dawn", {"Quick"}}};
+    units::UnitType card; card.id = "Quick";
+    card.production.upgrade_object = true;
+    card.production.production_queue = "Tactical_Upgrades";
+    card.production.build_cost_multiplayer = whole(100);
+    card.production.build_time_seconds = whole(1);
+    card.production.current_allies = 1;
+    card.inactive_abilities = {"Battlefield_Modifier_Ability Quick"};
+    units::BattlefieldBonus effect;
+    effect.all_allies = true; effect.category = 17; effect.capture_delta = Fixed::from_ratio(-1, 2).value();
+    card.production.battlefield_bonuses.push_back(effect);
+    pads.units = {card};
+    inputs.static_tables.units = {seller};
+    const auto place = [&](const std::string& id, std::uint32_t record) {
+        skirmish::MapPlacement placement;
+        placement.type = id; placement.record = record; placement.owner_index = 2;
+        placement.position = {whole(record == 20 ? 200 : 600), whole(300), {}};
+        placement.orientation_degrees.emplace();
+        inputs.common.placements.push_back(placement);
+        units::LandStaticObject point;
+        point.id = id; point.reinforcement_point = true; point.capture_point = true;
+        point.capture_radius = whole(100); point.capture_seconds = whole(2);
+        point.affiliation = "Mod_Dawn, Mod_Dusk";
+        inputs.static_tables.land_static_objects.push_back(point);
+    };
+    const auto check = [&](bool available) {
+        const auto built = take(skirmish::build_land_start(fixture, inputs, bindings));
+        const auto& rules = built.content.economy;
+        const auto* menu = rules.menu(skirmish::type_id(seller.id), skirmish::faction_id("Mod_Dawn"));
+        const auto* option = menu ? menu->find(skirmish::type_id(card.id)) : nullptr;
+        expect(option && option->available == available && option->disabled_reason.empty() == available
+            && rules.capture_upgrade(option->type), "a placed seller needs another admitted, matching timed point");
+        if (!available && option) {
+            PlayerEconomy ledger; ledger.player = 1; ledger.credits = whole(500);
+            EconomyPlayer player; player.player = 1;
+            expect(queue_build(ledger, player, rules, *option, 1, 0) == RejectReason::cannot_produce
+                && ledger.credits == whole(500) && ledger.queues[1].empty(), "no target means no charge or queue entry");
+        }
+        return built.start.setup.content_identity;
+    };
+    place(seller.id, 20);
+    auto& physical = inputs.static_tables.land_static_objects.front();
+    physical.fog.reveal = true; physical.fog.range = whole(140);
+    physical.living_projectile_collision = true; physical.influences_capture = false;
+    check(false);
+    place("Remote_Point", 21);
+    auto& target = inputs.static_tables.land_static_objects.back();
+    const auto before = check(true);
+    {
+        auto mixed = inputs;
+        auto plate = card;
+        plate.id = "Vehicle_Block";
+        plate.production.battlefield_bonuses.clear();
+        plate.production.ability_enables.push_back({"plate", {"Receiver"}, {}, true});
+        plate.inactive_abilities = {"Enable_Ability Switch"};
+        mixed.pad_tables.units.push_back(plate);
+        mixed.pad_tables.rebuild_unit_name_index();
+        mixed.static_tables.units.front().production.buildable.front().types.push_back(plate.id);
+        const auto built = take(skirmish::build_land_start(fixture, mixed, bindings));
+        const auto& rules = built.content.economy;
+        const auto* menu = rules.menu(skirmish::type_id(seller.id), skirmish::faction_id("Mod_Dawn"));
+        expect(menu && menu->options.size() == 1 && menu->options.front().type == skirmish::type_id(card.id)
+            && menu->options.front().available && !rules.upgrade(skirmish::type_id(plate.id)),
+            "a placed capture menu retains its useful claim and cannot introduce a vehicle switch");
+    }
+    {
+        auto plain = inputs;
+        plain.static_tables.units.clear();
+        plain.pad_tables.units.clear();
+        const auto reference = take(skirmish::build_land_start(fixture, plain, bindings));
+        const auto offered = take(skirmish::build_land_start(fixture, inputs, bindings));
+        const auto& base = reference.content;
+        const auto& content = offered.content;
+        const auto id = skirmish::type_id(seller.id);
+        const auto* influence = content.economy.pads.candidate(id);
+        const auto* original = base.economy.pads.candidate(id);
+        expect(reference.start.setup.units == offered.start.setup.units
+            && content.land.point_objects == base.land.point_objects && content.land.occupations == base.land.occupations
+            && content.combat == base.combat && content.durability == base.durability
+            && !content.sensors.empty() && content.sensors == base.sensors
+            && content.economy.pads.capture == base.economy.pads.capture
+            && original && influence && *influence == *original && influence->collidable && !influence->influences,
+            "adding a research menu preserves placed roots, physical profiles and the producer's static capture flags");
+    }
+    pads.units.back().production.battlefield_bonuses.front().category++;
+    expect(check(true) != before, "the capture stacking category participates in land agreement");
+    target.reinforcement_point = false;
+    check(false); // census-only
+    target.reinforcement_point = true;
+    target.capture_seconds = Fixed{};
+    check(false);
+    target.capture_seconds = Fixed::from_ratio(1, 10).value();
+    check(false); // already completes in one service
+    target.capture_seconds = whole(2);
+    target.capture_radius = Fixed{};
+    check(false);
+    target.capture_radius = whole(100);
+    target.affiliation = "Mod_Dusk";
+    check(false);
+}
+
 void contracts() {
     {
         eawr::presentation::godot_backend::live_session::FixtureFleetOrigins origins;
@@ -832,8 +1500,10 @@ void contracts() {
         row.company_cap = take(sim::galactic::parse_income_curve("0,12, 1,12, 8,5")); inputs.factions.push_back(row);
     }
     research_bindings(fixture, inputs, tables);
+    capture_bindings(fixture, inputs);
     auto bindings = explicit_bindings(tables);
     pad_prevention(fixture, inputs, bindings);
+    builder_products(fixture, inputs, bindings);
     const auto authored_inputs = adapter_inputs(tables);
     {
         auto legacy = inputs;
@@ -854,6 +1524,7 @@ void contracts() {
             "legacy land teammates may keep different factions when a later row supplies the opponent");
     }
     scripted_placements(fixture, inputs, authored_inputs);
+    domination_start(fixture, inputs);
     // Menu start (no bindings file) uses this default: Clear is bit 1, the build is deterministic, all 8 seats have capacity.
     expect(!authored_inputs.unverified_passability_bits.empty() && authored_inputs.unverified_passability_bits.front().name == "Clear"
         && authored_inputs.unverified_passability_bits.front().bits == 1, "default land content gates start with the Clear bit");
@@ -1674,6 +2345,22 @@ void domain_lists(const vfs::Vfs& filesystem, const data::Catalog& catalog, cons
     const auto land = take(skirmish::land_setup_maps(filesystem, catalog, query));
     expect(!land.empty() && on.size() == space.size() + land.size(), "flag on: the land maps follow the space maps");
     {
+        // #10946: the setup list's land entries are pending; reading one gives the eager list's entry.
+        const auto resolve = skirmish::land_setup_resolver(
+            std::shared_ptr<const vfs::Vfs>(std::shared_ptr<const vfs::Vfs>(), &filesystem),
+            std::shared_ptr<const data::Catalog>(std::shared_ptr<const data::Catalog>(), &catalog), nullptr);
+        for (std::size_t index = 0; index < land.size(); ++index) {
+            auto map = on[space.size() + index];
+            expect(map.pending && map.path == land[index].path && map.name == land[index].name
+                    && map.context_name == land[index].context_name,
+                "a setup list land entry is pending and named from its header");
+            resolve->resolve(map);
+            expect(!map.pending && land_row(map) == land_row(land[index])
+                    && map.metadata.start_positions.has_value() == land[index].metadata.start_positions.has_value(),
+                "a chosen land map's entry is the whole list's entry");
+        }
+    }
+    {
         // The frozen pre-change list: every land entry (teams, factions, spawn capacity, unavailable, names, context) of the
         // stock land maps is the one main d009bb47d listed, and no map is missing or added.
         std::map<std::string, std::string> frozen;
@@ -1956,8 +2643,13 @@ void stock_mine_research(const EconomyRules& economy, const units::UnitTables& p
         "Skirmish_Ground_Mining_Facility_U", "UL_Extort_Cash_L1_Upgrade", "UL_Extort_Cash_L2_Upgrade", true);
     const auto* palace = economy.menu(skirmish::type_id("U_Ground_Palace"), skirmish::faction_id("Underworld"));
     const auto* salvage = palace ? palace->find(skirmish::type_id("UL_Bounty_Upgrade")) : nullptr;
-    expect(salvage && !salvage->available && !salvage->disabled_reason.empty(),
-        "Salvage remains disabled without a land kill-time payout");
+    const auto* bounty = salvage ? economy.upgrade(salvage->type) : nullptr;
+    expect(salvage && salvage->available && bounty && bounty->bounties.size() == 1,
+        "WGCH-164: stock Underworld salvage sells its land payout");
+    const auto trooper = skirmish::type_id("Squad_Rebel_Trooper");
+    expect(std::any_of(economy.bounty_values.begin(), economy.bounty_values.end(),
+            [&](const auto& row) { return row.first == trooper && row.second > Fixed{}; }),
+        "a company member has a victim value, not only placed structures");
 }
 
 // LE-LOADER (installed data): the map's build pads, their menus and their prices come from the data; a pad without CAPTURE_POINT
@@ -2411,6 +3103,50 @@ void stock_pads(const skirmish::LandStart& built, const skirmish::LandStartInput
     }
 }
 
+// LC-D03/04, WLEN-36. Check the mounted tables themselves, including the unselected vehicle
+// profile. Two different profiles author high ground, with no assertion about stacking.
+void stock_surface_settings(const units::UnitTables& tables) {
+    for (const auto* path : {"data/xml/enum/surfacefxtriggertype.xml", "data/xml/surfacefx.xml"})
+        expect(std::any_of(tables.inputs.begin(), tables.inputs.end(), [&](const auto& file) {
+            return file.logical_path == path && !file.source_id.empty() && !file.sha256.empty();
+        }), "LC-16: installed profile inputs have mounted source records");
+    const auto* troop = tables.land_surface_selector("Squad_Stormtrooper");
+    const auto* infantry = tables.land_surface_profile("Infantry_Terrain_Modifier");
+    const auto* vehicle = tables.land_surface_profile("Vehicle_Terrain_Modifier");
+    const auto* high = tables.land_surface_profile("High_Ground");
+    expect(troop && infantry && std::any_of(troop->names.begin(), troop->names.end(),
+        [&](const auto& name) { return tables.land_surface_profile(name) == infantry; }),
+        "LC-16: the physical squad member resolves its effective infantry profile");
+    expect(infantry && infantry->trigger == 31U && vehicle && vehicle->trigger == 32U && high && high->trigger == 28U,
+        "WLEN-36: installed SurfaceFX trigger enum resolves independently of material numbers");
+    if (!infantry || !vehicle || !high) return;
+    const auto* good = infantry->row(12).settings;
+    const auto* vehicle_good = vehicle->row(12).settings;
+    expect(good && good->defense_mod.value == Fixed::from_raw(Fixed::scale / 2)
+        && good->damage_mod.value == whole(1)
+        && (!vehicle_good || (!vehicle_good->defense_mod.value && !vehicle_good->damage_mod.value)),
+        "LC-17: infantry good ground values do not leak to vehicles");
+    const auto quarter = Fixed::from_raw(Fixed::scale / 4);
+    for (const auto* profile : {infantry, vehicle, high}) {
+        const auto* row = profile->row(13).settings;
+        expect(row && row->fow_reveal_range_mod.value == quarter && row->fire_range_mod.value == quarter,
+            "LC-18: installed high ground authors both ranges");
+    }
+    for (const auto* profile : {infantry, vehicle}) {
+        for (const auto surface : {4, 14}) {
+            const auto* row = profile->row(surface).settings;
+            expect(row && row->speed_mod.value == Fixed::from_raw(-Fixed::scale / 2),
+                "LC-19: installed water and slow ground speed");
+        }
+        expect(!profile->row(6).settings, "WLEN-35: mud has no verified speed consumer");
+        for (const auto surface : {8, 15}) {
+            const auto* row = profile->row(surface).settings;
+            expect(row && row->terrain_damage.value == whole(10) && row->terrain_damage_delay_seconds.value == whole(1),
+                "LC-20: installed lava and damage ground have amount and delay in seconds");
+        }
+    }
+}
+
 // #9314: inspect the original Team 00 marker before any tick or order. The matched
 // movement comparison relocates the start and cannot detect this admission failure.
 void endor_start(const vfs::Vfs& filesystem, const data::Catalog& catalog, scene::VfsAssetCache& cache,
@@ -2445,6 +3181,7 @@ void endor_start(const vfs::Vfs& filesystem, const data::Catalog& catalog, scene
     const auto built = take(skirmish::build_land_start(fixture, inputs, take(skirmish::authored_land_content_inputs(tables))));
     stock_mine_research(built.content.economy, inputs.pad_tables);
     if (name == "Imperial_Stormtrooper_Squad") {
+        stock_surface_settings(tables);
         // Use the outpost's existing construction chains, with synthetic radii and no prebuilt children.
         using skirmish::type_id;
         const char* plain = "Skirmish_Ground_Mining_Facility_E";
@@ -2549,6 +3286,55 @@ void endor_start(const vfs::Vfs& filesystem, const data::Catalog& catalog, scene
     }
 }
 
+// LC-43/79/80: isolate whole-company admission with installed movement masks, geometry and member order.
+void stock_company_fit(units::LoadInput load) {
+    load.types = {"Rebel_Artillery_Brigade", "Imperial_Light_Scout_Squad", "Lancet_Air_Wing",
+        "Empire_MDU_Company", "Rebel_MDU_Company", "Underworld_MDU_Company", "MZ8_Pulse_Cannon_Tank_Company",
+        "Rebel_Speeder_Wing", "Rebel_Infantry_Squad", "Imperial_Stormtrooper_Squad"};
+    const auto tables = take(units::load_unit_tables(load));
+    auto bindings = take(skirmish::build_land_bindings(tables, load.types, adapter_inputs(tables)));
+    const auto& artillery = bindings.land.companies.front();
+    const auto& bodies = artillery.members;
+    using skirmish::type_id;
+    testing::require(bodies.size() == 4 && !artillery.company.members.front().create_team
+        && bodies[0].type == type_id("MPTL") && bodies[1].type == bodies[0].type
+        && bodies[2].type == type_id("MPTL_Spotter") && bodies[3].type == bodies[2].type,
+        "the mounted artillery company has two launchers followed by two spotters in a linear layout");
+    const auto margin = [&](std::size_t i) {
+        const auto& a = bodies[i - 1];
+        const auto& b = bodies[i];
+        return a.hard_y.raw() + b.hard_y.raw() + land_formation_spacing_scale / 2
+            * (a.formation_spacing.value().raw() + b.formation_spacing.value().raw())
+            - a.locomotion.radius.raw() - b.locomotion.radius.raw();
+    };
+    expect(margin(1) < 0 && margin(2) < 0 && margin(3) > 0,
+        "the mounted radii exceed the first two slot steps only");
+
+    LandTerrainInput field;
+    field.width = field.height = 128; field.spacing = whole(20);
+    field.heights.resize(128 * 128); field.surfaces.resize(128 * 128);
+    field.passability.assign(128 * 128, bindings.land.clear_bit);
+    field.movement_masks = std::move(bindings.movement_masks);
+    TacticalContent content;
+    content.domain = BattleDomain::land;
+    content.land_terrain = std::make_shared<const LandTerrain>(take(LandTerrain::build(std::move(field))));
+    content.land = std::move(bindings.land);
+    auto& rules = content.land.reinforcement;
+    rules.enabled = true; rules.use_points = false; rules.base_capacity = 50; rules.caps = {{1, 50}, {2, 50}};
+    content.economy.players = {{1, whole(1000), 0}, {2, whole(1000), 0}};
+    content.economy.players.back().reinforcement_yaw = whole(45);
+    TacticalSetup setup;
+    setup.domain = BattleDomain::land; setup.seed = 17; setup.content_identity[0] = 7;
+    setup.players = {{1, 1, 1, player_flag_commandable}, {2, 2, 2, player_flag_commandable}};
+    auto session = take(TacticalSession::create(setup, content));
+    for (const auto& company : content.land.companies) {
+        const sim::math::Vec3 site{whole(1200), whole(1200), {}};
+        for (const auto player : {1U, 2U})
+            if (!take(session.reinforcement_point(player, company.type, site)))
+                throw std::runtime_error("clear-ground drop refused for " + company.company.id + " player " + std::to_string(player));
+    }
+}
+
 void stock_vehicle_start(const vfs::Vfs& filesystem, const data::Catalog& catalog, scene::VfsAssetCache& cache) {
     skirmish::Fixture fixture;
     fixture.map = "data/art/maps/_mp_land_naboo.ted";
@@ -2622,6 +3408,7 @@ void stock_vehicle_start(const vfs::Vfs& filesystem, const data::Catalog& catalo
                 return squad.object == unit.state.entity_id && !squad.has_formation && squad.maximum_speed > Fixed{};
             }), "each free vehicle company creates an independent mobile root");
     }
+    stock_company_fit(load);
 }
 
 int installed(const std::filesystem::path& fixtures, std::string_view scenario = {}) {
@@ -2819,6 +3606,70 @@ int installed(const std::filesystem::path& fixtures, std::string_view scenario =
         const auto bindings = take(skirmish::build_land_bindings(bound_tables, selected_types, explicit_gates, offered_types));
         expect(authored.start.setup.content_identity == take(skirmish::build_land_start(fixture, inputs, bindings)).start.setup.content_identity,
             "stock L3 authored overload equals the explicit binding path");
+        if (players == 2) {
+            skirmish::LandDeployedSellers sellers;
+            const auto mounted = take(skirmish::build_land_start(fixture, inputs, gates, load, sellers));
+            const auto& builders = mounted.content.land.builders;
+            const auto& fire = mounted.content.land.fire_deployments;
+            const auto check_fire = [&](const char* name, bool mobile_body, std::size_t mounts) {
+                const auto type = skirmish::type_id(name);
+                const auto found = fire.find(type);
+                const auto* combat = mounted.content.combat.find(type);
+                expect(found != fire.end() && !builders.contains(type) && combat
+                    && std::any_of(combat->weapons.begin(), combat->weapons.end(),
+                        [](const auto& weapon) { return weapon.hardpoint == object_weapon; }),
+                    "LC-31: each independent artillery holder has its own body weapon and deployment policy");
+                if (found == fire.end()) return;
+                const auto& policy = found->second;
+                expect(policy.clocks && policy.clocks->deploy.held_ticks && policy.clocks->undeploy.held_ticks
+                    && policy.body.mobile == mobile_body && policy.body.deployed != mobile_body
+                    && policy.mounts.size() == mounts
+                    && std::all_of(policy.mounts.begin(), policy.mounts.end(), [&](const auto& gate) {
+                        return gate.mobile != mobile_body && gate.deployed == mobile_body;
+                    }), "LC-31: mounted clips and complementary XML hardpoint permissions survive binding");
+            };
+            check_fire("MPTL", false, 0);
+            check_fire("MAL_Rocket_Vehicle", false, 0);
+            check_fire("SPMAT_Walker", false, 4);
+            check_fire("Dark_Trooper_PhaseIII", true, 6);
+            const auto spotter = skirmish::type_id("MPTL_Spotter");
+            expect(!fire.contains(spotter) && !builders.contains(spotter),
+                "LC-31: the nondeploying spotter does not inherit the company switch");
+            expect(authored.content.land.builders.empty()
+                && mounted.start.setup.content_identity != authored.start.setup.content_identity,
+                "WLAB-17: mounted deployment data participates in the land start identity");
+            for (const auto* faction : {"Rebel", "Empire", "Underworld"}) {
+                const auto type = skirmish::type_id(std::string(faction) + "_Mobile_Defense_Unit");
+                const auto* abilities = mounted.content.abilities.find(type);
+                expect(sellers.contains(type) && builders.contains(type) && !fire.contains(type) && abilities && ability_slot(*abilities, AbilityKind::deploy)
+                    && builders.at(type).attachment == sellers.at(type).attachment
+                    && builders.at(type).deploy.held_ticks == sellers.at(type).deploy.held_ticks
+                    && builders.at(type).undeploy.almost_finished_ticks == sellers.at(type).undeploy.almost_finished_ticks,
+                    "WLAB-17: the offered mobile company binds both clocks, its switch and held socket");
+                const auto& stores = mounted.content.land.builder_sellers;
+                const auto& economy = mounted.content.economy;
+                expect(stores.contains(type) && stores.at(type).offers.size() == 3
+                    && stores.at(type).blocking_radius == whole(10) && stores.at(type).visible_when_empty == true
+                    && stores.at(type).child_persists == false && !economy.pads.point(type),
+                    "WBP-06: all three choices are bound on each mobile member outside fixed pad rules");
+                if (!stores.contains(type) || !sellers.contains(type)) continue;
+                const auto& store = stores.at(type);
+                for (const auto& source : sellers.at(type).offers) {
+                    const auto* choice = store.find(skirmish::faction_id(faction), source.unfinished);
+                    const auto* menu = economy.menu(type, source.faction);
+                    const auto* option = menu ? menu->find(source.unfinished) : nullptr;
+                    const auto* product = economy.pads.child(source.unfinished);
+                    expect(choice && choice->product.constructed == source.replacement && choice->product.price == source.credits
+                        && source.seconds && choice->product.seconds == source.seconds->trunc_to_integer() && !choice->product.child_persists
+                        && choice->sale && choice->sale->type == source.replacement && choice->requirements == source.requirements
+                        && mounted.content.durability.find(source.unfinished) && mounted.content.durability.find(source.replacement)
+                        && product && product->constructed == source.replacement && option && option->available
+                        && option->kind == sim::tactical::BuildKind::structure && option->price == source.credits
+                        && option->disabled_reason.empty() && !menu->station_producer,
+                        "WBP-10/18: each product has lifecycle data and is listed as a pad card, never an ordinary buy");
+                }
+            }
+        }
         // #9426: the stock factions' beacon (Multiplayer_Beacon_Type, Beacon_Lifetime_In_Secs) reaches the land start for every seat, with
         // the lifetime in logical frames from the beacon object's own tag.
         {
@@ -3028,6 +3879,6 @@ int main(int argc, char** argv) {
         if (argc == 2 && (std::string_view(argv[1]) == "--endor" || std::string_view(argv[1]) == "--vehicles-only"))
             return installed({}, argv[1]);
         if (argc >= 2 && std::string_view(argv[1]) == "--installed") return installed(argc >= 3 ? std::filesystem::path(argv[2]) : std::filesystem::path());
-        contracts(); return checks.finish();
+        contracts(); lazy_land_list_contract(); return checks.finish();
     } catch (const std::exception& e) { std::cerr << "FAIL: " << e.what() << '\n'; return 1; }
 }

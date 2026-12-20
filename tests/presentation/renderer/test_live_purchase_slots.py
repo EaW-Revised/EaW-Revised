@@ -625,6 +625,40 @@ int main() {
 
 
 class PurchaseSlots(unittest.TestCase):
+    def test_land_reinforcement_keeps_live_motion_off_its_turret_wreck(self):
+        harness = fixture.HARNESS.split('\nnamespace {\nLiveSessionView session', 1)[0]
+        harness = harness.replace('''prepare_death_clone(const vfs::Vfs&, const data::Catalog&, std::size_t, sim::EntityId) {
+        return std::nullopt;
+    }''', '''prepare_death_clone(const vfs::Vfs&, const data::Catalog&, std::size_t source, sim::EntityId) {
+        auto wreck = placed_ships_.at(source);
+        wreck.death_clone = true;
+        wreck.clip = "member_die.ala";
+        placed_ships_.push_back(wreck);
+        return DeathClone{placed_ships_.size() - 1};
+    }''')
+        harness += r'''
+int main() {
+    LiveSessionView view;
+    view.options_.land = true;
+    view.tables_.emplace(); view.start_.emplace(); view.setup_.emplace();
+    view.tables_->units = {{"Turret_Member"}};
+    const auto type = skirmish::type_id("Turret_Member");
+    view.land_member_types_.insert(type);
+    SpacePopulation population; GodotRenderer renderer;
+    const vfs::Vfs filesystem; const data::Catalog catalog;
+    view.arrival_slots_.population = &population; view.arrival_slots_.renderer = &renderer;
+    view.arrival_slots_.filesystem = &filesystem; view.arrival_slots_.catalog = &catalog;
+    const auto member = view.ship_of(703, type, 1);
+    if (!member || !population.composed.at(*member).land_motion) return 1;
+    const auto wreck = view.death_clones_.at(703).ship;
+    if (wreck == *member || population.composed.at(wreck).land_motion
+        || population.composed.at(wreck).clip != "member_die.ala") return 2;
+    return 0;
+}
+'''
+        with patch.object(fixture, 'HARNESS', harness):
+            fixture.LiveLaunchSlotRoster().test_campaign_reserves_all_get_a_launch_slot()
+
     def test_hangar_copy_after_projectile_growth_takes_its_own_slot(self):
         with patch.object(fixture, 'HARNESS', hangar_copy_harness(fixture.HARNESS)):
             fixture.LiveLaunchSlotRoster().test_campaign_reserves_all_get_a_launch_slot()

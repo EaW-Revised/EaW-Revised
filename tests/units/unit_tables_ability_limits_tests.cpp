@@ -1057,6 +1057,61 @@ void healing_linear_light_parameters() {
     }
 }
 
+// BHR-10: a placed marker whose type authors an automatic ability loads as a live row with its handler; a marker without one,
+// or with a manual style, stays out of the unit tables (a script view row).
+void marker_ability_source() {
+    TempTree tree;
+    auto xml = units_xml("3600", "Unit_Select_Test");
+    const auto at = xml.find("<Squadron Name=\"Test_Squadron\">");
+    expect(at != std::string::npos, "BHR-10: the fixture places a squadron after the frigate");
+    if (at == std::string::npos) return;
+    const auto marker = [](const std::string_view name, const std::string_view style) {
+        std::string text = "<Marker Name=\"" + std::string(name) + "\"><Is_Marker>Yes</Is_Marker><Behavior>MARKER</Behavior>"
+            "<Affiliation>Neutral</Affiliation>";
+        if (!style.empty())
+            text += "<Abilities SubObjectList=\"Yes\"><Force_Healing_Ability Name=\"Bay_Repair\"><Activation_Style>" + std::string(style)
+                + "</Activation_Style><Heal_Range>500.0</Heal_Range><Heal_Amount>25.0</Heal_Amount>"
+                "<Heal_Interval_In_Secs>1.0</Heal_Interval_In_Secs><Single_Target_Heal>Yes</Single_Target_Heal>"
+                "<Applicable_Unit_Categories>Frigate</Applicable_Unit_Categories></Force_Healing_Ability></Abilities>";
+        return text + "</Marker>\n";
+    };
+    xml.insert(at, marker("Test_Heal_Bay", "Space_Automatic") + marker("Test_Plain_Marker", "")
+        + marker("Test_Manual_Bay", "User_Input") + "<Marker Name=\"Test_Heal_Bay_Variant\"><Variant_Of_Existing_Type>Test_Heal_Bay"
+        "</Variant_Of_Existing_Type></Marker>\n");
+    write_fixture(tree.root, xml);
+    const std::vector<eawr::vfs::MountSpec> mounts{{"layer0", tree.root, "data", {}}};
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(mounted), "BHR-10: fixture mounts"); if (!mounted) return;
+    auto catalog = eawr::data::load_catalog(mounted.value(), eawr::data::Profile::foc);
+    expect(static_cast<bool>(catalog), "BHR-10: catalog loads"); if (!catalog) return;
+    const auto authors = [&](const std::string_view name, const t::BattleDomain domain) {
+        const auto object = catalog.value().catalog.resolve(name, eawr::data::Category::game_object);
+        return object && eawr::units::authors_automatic_ability(object.value(), domain);
+    };
+    expect(authors("Test_Heal_Bay", t::BattleDomain::space) && authors("Test_Heal_Bay_Variant", t::BattleDomain::space),
+        "BHR-10: a marker type (or its variant) with a Space_Automatic heal serves it");
+    expect(!authors("Test_Plain_Marker", t::BattleDomain::space) && !authors("Test_Manual_Bay", t::BattleDomain::space)
+        && !authors("Test_Heal_Bay", t::BattleDomain::land), "BHR-10: no ability, a manual style or another domain serves nothing");
+    const auto assets = models(-40.0F);
+    eawr::units::LoadInput input;
+    input.catalog = &catalog.value().catalog;
+    input.filesystem = &mounted.value();
+    input.model = [&](const std::string_view path) -> const eawr::assets::Model* {
+        const auto found = assets.find(std::string(path));
+        return found == assets.end() ? nullptr : &found->second;
+    };
+    input.types = {"Test_Frigate"};
+    input.obstacles = {"Test_Heal_Bay", "Test_Plain_Marker", "Test_Manual_Bay"};
+    const auto tables = eawr::units::load_unit_tables(input);
+    expect(static_cast<bool>(tables), "BHR-10: tables load"); if (!tables) return;
+    const auto* bay = tables.value().find("Test_Heal_Bay");
+    expect(bay != nullptr && std::any_of(bay->special_abilities.begin(), bay->special_abilities.end(), [](const auto& h) {
+        return h.kind == t::SpecialAbilityKind::force_healing && h.heal_range.raw() == 500 * eawr::units::Fixed::scale;
+    }), "BHR-10: the healing marker loads as a row with its automatic handler");
+    expect(tables.value().find("Test_Plain_Marker") == nullptr && tables.value().find("Test_Manual_Bay") == nullptr,
+        "BHR-10: other markers stay out of the unit rows");
+}
+
 // WSH-10: XML perturbations must reach health, not merely survive parsing.
 void healing_automatic_modes() {
     using eawr::units::Fixed;
@@ -1922,6 +1977,7 @@ void ability_limits() {
     unresolved_retreat_explosion_is_dropped();
     oversized_projectile_damage_saturates();
     sub_frame_expiration_is_one_frame();
+    marker_ability_source();
 }
 
 } // namespace unit_tables_test_support

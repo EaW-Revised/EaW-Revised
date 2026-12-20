@@ -131,7 +131,8 @@ void Loader::load_unit_abilities(Object& object, UnitType& unit) {
                     ability.projectile_override = value;
                     if (!land) want_projectile(value);
                 } else if ((ability.type == "HARMONIC_BOMB" || ability.type == "WEAKEN_ENEMY" || ability.type == "SELF_DESTRUCT"
-                    || ability.type == "FOW_REVEAL_PING")
+                    || ability.type == "FOW_REVEAL_PING"
+                    || (!land && (ability.type == "TARGETED_INVULNERABILITY" || ability.type == "AREA_EFFECT_HEAL"))) // #10843
                     && iequals(child.name, "Spawned_Object_Type")) {
                     data::tag_trace::used(child);
                     ability.spawned_object = value;
@@ -214,7 +215,9 @@ void Loader::load_unit_abilities(Object& object, UnitType& unit) {
 
 void Loader::load_bounty_ability(UnitType& unit, const AbilityFields& child_text) {
     const auto& node = child_text.node;
-    if (input_.campaign_scene && iequals(node.name, "Bounty_On_Faction_Ability")) {
+    // Campaign sources, and the held land skirmish research (the Underworld palace card).
+    if ((input_.campaign_scene || (input_.domain == sim::tactical::BattleDomain::land && iequals(unit.xml_type, "UpgradeObject")))
+        && iequals(node.name, "Bounty_On_Faction_Ability")) {
         Production::Bounty bounty;
         bounty.percentage = std::max(Fixed{}, real(unit.id, "Bounty_Percentage_Amount", child_text("Bounty_Percentage_Amount")).value_or(Fixed{}));
         if (const auto category = read_integer(child_text("Stacking_Category"), report_, unit.id, "Stacking_Category"))
@@ -383,6 +386,49 @@ bool Loader::load_special_ability(UnitType& unit, const std::string& name, const
             unit.special_abilities.push_back(std::move(special));
     }
     return true;
+}
+
+// The ordinary accessor takes the first match. A paid effect must also
+// reject contradictory duplicates and nested or unimplemented conditions.
+bool AbilityFields::only_unique_fields(std::initializer_list<std::string_view> names) const {
+    return std::all_of(node.children.begin(), node.children.end(), [&](const auto& field) {
+        return field.children.empty()
+            && std::any_of(names.begin(), names.end(), [&](auto name) { return iequals(name, field.name); })
+            && std::count_if(node.children.begin(), node.children.end(),
+                [&](const auto& other) { return iequals(field.name, other.name); }) == 1;
+    });
+}
+
+// GroundVehicle passives use the separate land body reader below.
+// WRB-01..06. Take_Damage runs at impact on the physical vehicle.
+void Loader::load_land_reflectors(Object& object, UnitType& unit) {
+    for (const auto* abilities : object.ability_lists("Abilities")) for (const auto& node : abilities->children) {
+        if (!iequals(node.name, "Redirect_Blaster_Ability")) continue;
+        const AbilityFields read{node};
+        if (!read.only_unique_fields({"Activation_Style", "Initially_Enabled", "Redirect_Chance", "Block_Chance",
+                "Turn_To_Face_Unblockable_Shots", "Applicable_Unit_Categories", "Applicable_Unit_Types",
+                "Reaction_Arc_In_Degrees", "Max_Projectile_Redirection_Angle_In_Degrees", "SFXEvent_Activate"})) continue;
+        if (!iequals(read("Activation_Style"), "Take_Damage") || boolean(read("Initially_Enabled")) != false
+            || number(read("Redirect_Chance")) != Fixed{} || boolean(read("Turn_To_Face_Unblockable_Shots")) != false
+            || !read("Applicable_Unit_Types").empty()) continue;
+        sim::tactical::SpecialAbilityProfile handler;
+        for (const auto& attribute : node.attributes) if (iequals(attribute.name, "Name")) {
+            data::tag_trace::used_attribute(node, attribute.name);
+            handler.name = trim(attribute.value);
+        }
+        if (handler.name.empty()) continue;
+        handler.kind = sim::tactical::SpecialAbilityKind::redirect_blaster;
+        handler.initially_enabled = false;
+        const auto categories = mask(read("Applicable_Unit_Categories"));
+        handler.filter.applicable_categories = enum_bits(tables_.categories, categories, unit.id, "Applicable_Unit_Categories", report_);
+        if (std::any_of(categories.begin(), categories.end(),
+                [&](const auto& name) { return !enum_value(tables_.categories, name); })) continue;
+        const auto angle = number(read("Max_Projectile_Redirection_Angle_In_Degrees"));
+        load_special_redirect(unit, handler, read);
+        if (handler.filter.applicable_categories && handler.block_chance > Fixed{} && handler.reaction_arc > Fixed{}
+            && angle == handler.max_redirect_angle)
+            unit.special_abilities.push_back(std::move(handler));
+    }
 }
 
 void Loader::load_land_income_abilities(Object& object, UnitType& unit) {

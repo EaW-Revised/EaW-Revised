@@ -27,7 +27,7 @@ class UnitCombat final {
 public:
     UnitCombat(const CombatWorld& world, const CombatUnit& unit);
 
-    core::Result<CombatStep> run();
+    core::Result<CombatStep> run(BattleDomain domain = BattleDomain::space);
     core::Result<CombatStep> fire_planetary(const CombatUnit& target);
     core::Result<bool> admit_manual(const CombatUnit& target, std::uint32_t hardpoint,
         std::optional<math::Fixed> soft_radius = std::nullopt);
@@ -44,7 +44,7 @@ public:
     std::uint64_t hardpoint_turret_steps{}; // HPT-08: deterministic diagnostic; never authoritative state.
     bool point_object_turret(const WeaponProfile& weapon, WeaponState::TurretState& state,
         const CombatUnit& target);
-    void point_object_turret_target();
+    void point_object_turret_target(BattleDomain domain = BattleDomain::space);
     void advance_object_turret(const ManualTurretProfile& profile, WeaponState::TurretState& state);
     void idle_object_turret(const WeaponProfile& weapon, WeaponState::TurretState& state);
     math::Vec3 object_turret_muzzle(const WeaponProfile& weapon, const WeaponState::TurretState& state,
@@ -58,6 +58,7 @@ public:
     // object's priority lookup, better() and sticky(). An ordered attack never reaches that decision, so
     // the leader's last-frame direct flag must not protect the held target (better() reads it).
     void land_release_direct() noexcept { state_.direct = false; }
+    [[nodiscard]] bool land_can_engage(const CombatUnit& target);
 
     // --- shared helpers ---------------------------------------------------------------------
 
@@ -272,7 +273,7 @@ public:
     [[nodiscard]] bool in_attack_range(const CombatUnit& target);
     [[nodiscard]] bool in_immobile_reach(const CombatUnit& target);
 
-    [[nodiscard]] Suitability ship_suitable(const CombatUnit& target);
+    [[nodiscard]] Suitability ship_suitable(const CombatUnit& target, BattleDomain domain = BattleDomain::space);
 
     [[nodiscard]] bool damaged(const CombatUnit& target);
 
@@ -284,11 +285,11 @@ public:
         const CombatUnit* current, const std::optional<math::Fixed> current_priority);
 
     // Scan_For_New_Target_In_Attack_Range (T-02, T-03).
-    [[nodiscard]] std::pair<const CombatUnit*, std::optional<math::Fixed>> scan();
+    [[nodiscard]] std::pair<const CombatUnit*, std::optional<math::Fixed>> scan(BattleDomain domain = BattleDomain::space);
 
     // T-01: the drop runs for every unit. Without an attack distance FoC's scan finds nothing,
     // so the remake skips it (its next-scan frame is then never read).
-    void ship_target();
+    void ship_target(BattleDomain domain = BattleDomain::space);
     // WSQ-41/OR-12: lock a formation's attack target the unit can fire at; false when the range arithmetic fails.
     [[nodiscard]] bool adopt_attack_target(EntityId target, std::uint32_t hardpoint);
 

@@ -292,12 +292,13 @@ func capture(name):
     # queued draw completes; otherwise BASE/HEAD can read different old buffers.
     RenderingServer.force_sync()
     root.get_texture().get_image().save_png(output + "/" + name + ".png")
-    var row = {"phase": name, "frame": frame, "requests": {},
+    var row = {"phase": name, "frame": frame, "requests": {}, "bypassed": {},
         "size": [root.size.x, root.size.y], "msaa_3d": root.msaa_3d, "screen_space_aa": root.screen_space_aa}
     var scenes = root.find_child("GalacticScenes", true, false)
     for viewport in scenes.get_parent().get_children():
         if viewport is SubViewport and viewport.has_meta("eawr_gc_refresh_requests"):
             row.requests[str(viewport.name)] = int(viewport.get_meta("eawr_gc_refresh_requests"))
+            row.bypassed[str(viewport.name)] = bool(viewport.get_meta("eawr_gc_bypassed", false))
     trace.append(row)
 func _process(_delta):
     # In separate-thread mode post-draw signals are deferred and may be batched.
@@ -382,6 +383,8 @@ func _close():
         self.assertEqual(by_phase["hidden"], by_phase["resized"], "covered layers must retain their last result")
         for phase, previous in (("profile", "cold"), ("resized", "profile"), ("resumed", "hidden"), ("camera", "resumed")):
             for layer in by_phase[phase]:
+                if records[phase]["bypassed"][layer] or records[previous]["bypassed"][layer]:
+                    continue # #10790: an empty layer is left out of the chain, so it draws nothing to count
                 self.assertGreater(by_phase[phase][layer], by_phase[previous][layer], (phase, layer))
 
     @unittest.skipUnless(os.environ.get("EAWR_JOB_BASE_ZIP") and os.environ.get("EAWR_JOB_GC_IDLE_RADAR_BASELINE") == "1",

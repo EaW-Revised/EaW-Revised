@@ -21,11 +21,11 @@ namespace {
 namespace detail {
 using namespace combat_detail;
 
-core::Result<CombatStep> step_combat(const CombatWorld& world, const CombatUnit& unit) {
+core::Result<CombatStep> step_combat(const CombatWorld& world, const CombatUnit& unit, const BattleDomain domain) {
     if (unit.profile == nullptr || unit.combat == nullptr) {
         return core::Result<CombatStep>::success(CombatStep{});
     }
-    return UnitCombat(world, unit).run();
+    return UnitCombat(world, unit).run(domain);
 }
 
 core::Result<bool> manual_target_admissible(const CombatWorld& world, const CombatUnit& unit,
@@ -50,13 +50,13 @@ namespace combat_detail {
 UnitCombat::UnitCombat(const CombatWorld& world, const CombatUnit& unit)
         : world_(world), unit_(unit), profile_(*unit.profile), state_(*unit.combat), charged_blast_(unit.charged_blast) {}
 
-core::Result<CombatStep> UnitCombat::run() {
+core::Result<CombatStep> UnitCombat::run(const BattleDomain domain) {
         if (state_.weapons.size() != profile_.weapons.size()) {
             return core::Result<CombatStep>::failure(detail::diagnostic(diagnostic_codes::worker_failure,
                 "combat state does not match the type's weapons"));
         }
-        ship_target();
-        point_object_turret_target();
+        ship_target(domain);
+        point_object_turret_target(domain);
         // OR-23: an ordered hardpoint lasts while the order's target stands and so does it; then
         // the unit goes back to picking the target's nearest hardpoint (OR-24). WSQ-65: a squadron
         // craft's held hardpoint lasts the same way.
@@ -82,7 +82,8 @@ core::Result<CombatStep> UnitCombat::run() {
         for (std::uint32_t slot = 0; slot < profile_.weapons.size(); ++slot) {
             service_weapon(slot);
             // HPT-02 / FS-12: weapon work reads the old pose; turret work commits the next one.
-            if (!profile_.weapons[slot].requires_manual_target) hardpoint_turret(slot);
+            if (!profile_.weapons[slot].requires_manual_target && unit_.deployment_allows(profile_.weapons[slot]))
+                hardpoint_turret(slot);
         }
         // FS-33/FC-61: the later turret turn adjusts only when object tracking is off.
         for (std::uint32_t slot = 0; slot < profile_.weapons.size(); ++slot) {
@@ -115,7 +116,7 @@ const WeaponBonePose* UnitCombat::posed_bones(const std::uint32_t slot) const no
 bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, CombatRandom& random,
     const bool burst_begun, const CombatUnit* planetary_target) {
         const auto& mode_weapon = profile_.weapons[slot];
-        if (!mode_weapon.fires_in_mode(unit_.rocket_attack)) return false;
+        if (!unit_.deployment_allows(mode_weapon) || !mode_weapon.fires_in_mode(unit_.rocket_attack)) return false;
         if (!unit_.mode_allows(mode_weapon)) return false; // WAB-81 (#7940): entry 0, then entry 1
         if (!unit_.weapons_enabled) return false; // WR-44/46: covers direct/manual/burst fire too
         // WAD-34, FD-54: these gates read the budget after each earlier successful attempt.
@@ -447,6 +448,11 @@ void UnitCombat::service_weapon(const std::uint32_t slot) {
         if (weapon.requires_manual_target && state.manual && weapon.manual_turret && !hardpoint_destroyed_on(unit_, weapon.hardpoint)) {
             manual_turret(weapon, *state.manual);
         }
+        // FS-12 / FC-10: a closed mount gets neither a refire visit nor an opportunity scan.
+        if (weapon.hardpoint != object_weapon && !unit_.deployment_allows(weapon)) {
+            state.opportunity.target = invalid_entity_id;
+            return;
+        }
         if (!weapon_up(weapon)) return;
         if (state.countdown != 0) {
             --state.countdown;
@@ -488,7 +494,7 @@ void UnitCombat::service_weapon(const std::uint32_t slot) {
         const bool burst_begun = weapon.hardpoint == object_weapon && state.pulses_left != weapon.pulse_count;
         if (burst_begun) spend_pulse(weapon, state, random);
         // FT-07: an idle squadron craft holds fire; its countdowns keep running.
-        if (unit_.squadron_idle) return;
+        if (unit_.squadron_idle || !unit_.deployment_allows(weapon)) return;
         if (weapon.hardpoint == object_weapon) {
             // The unit's own weapon fires at its ship-level target. EN-05: a shot that costs
             // energy waits, with its countdown at zero and its burst unspent, until the pool holds

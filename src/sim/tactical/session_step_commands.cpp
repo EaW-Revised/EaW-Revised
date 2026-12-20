@@ -171,7 +171,7 @@ void session_detail::Tick::register_jammer(const EntityId source, const bool act
 }
 
 void session_detail::Tick::spawn_instant_ability(LiveUnit& source, const AbilityKind kind,
-    const SpawnedAbilityProfile& spawn, const math::Vec3& position) {
+    const SpawnedAbilityProfile& spawn, const math::Vec3& position, const EntityId original_target) {
     const auto count = kind == AbilityKind::cluster_bomb ? spawn.ring_count : 1U;
     for (std::uint32_t bomb = 0; bomb < count; ++bomb) {
         Projectile projectile;
@@ -215,7 +215,9 @@ void session_detail::Tick::spawn_instant_ability(LiveUnit& source, const Ability
         projectile.source_damage_factor = math::Fixed::from_raw(math::Fixed::scale + source.upgrade_bonuses[1].raw());
         impl_->ability_spawns.push_back({projectile.id, spawn.type, kind, source.state.owner, source.state.entity_id,
             position, source.state.rotation, kind == AbilityKind::fow_reveal_ping ? 0
-                : tick + std::max<std::uint32_t>(1, spawn.countdown_frames), false, {}});
+                : tick + std::max<std::uint32_t>(1, spawn.countdown_frames), false,
+            original_target == invalid_entity_id ? std::vector<WeakenRecipient>{}
+                : std::vector<WeakenRecipient>{{original_target, 0}}});
         impacts_.value().projectiles.value().push_back(projectile);
     }
 }
@@ -237,7 +239,8 @@ core::Result<void> session_detail::Tick::abilities_tracking() {
     });
     // WCC-82: the damage-rate window closes for every tracked unit (only those ever hold damage).
     const bool rate_closes = rate_window_closes(tick) && std::any_of(moving.begin(), moving.end(), [](const LiveUnit& unit) {
-        return unit.durability && (unit.durability->window_damage.raw() != 0 || unit.durability->damage_rate.raw() != 0);
+        return unit.durability && (unit.durability->window_damage.raw() != 0 || unit.durability->damage_rate.raw() != 0
+            || !unit.durability->attackers.empty());
     });
     if (!impl_->abilities.profiles.empty() || timed_effect || rate_closes) {
         std::vector<std::uint8_t> speed_changed(moving.size());
@@ -267,7 +270,18 @@ core::Result<void> session_detail::Tick::abilities_tracking() {
             const auto range = partition_range(partition, moving.size());
             for (auto index = range.begin; index < range.end; ++index) {
                 bool speed = moving[index].engines_recovered;
-                if (rate_closes && moving[index].durability) close_rate_window(*moving[index].durability);
+                if (rate_closes && moving[index].durability) {
+                    auto& health = *moving[index].durability;
+                    close_rate_window(health);
+                    // WTA-30: an attacker that left the battle is forgotten, the others fade.
+                    if (!health.attackers.empty()) {
+                        std::erase_if(health.attackers, [&](const AttackerDamage& entry) {
+                            return live_unit(moving, entry.attacker) == nullptr;
+                        });
+                        if (const auto* profile = impl_->health_profile(moving[index]); profile && impl_->durability.damage)
+                            decay_attackers(*profile, impl_->durability.damage->attacker_decay.value_or(math::Fixed{}), health);
+                    }
+                }
                 if (moving[index].abilities) {
                     const auto& profile = *impl_->abilities.find(moving[index].state.type_id);
                     const auto jammer = ability_slot(profile, AbilityKind::sensor_jamming);

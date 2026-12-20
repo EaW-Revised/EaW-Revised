@@ -406,7 +406,7 @@ scale does not depend on live depletion or the size of the final chunk.
   `(y - min_y) / size`, an odd row moves x back half a cell and x is clamped to `min_x`, the column is the
   truncated `(x - min_x) / size`, and a cell's point is `min + index x size + size / 2` (foc-battle-world-ui WU-27).
 - **FM-24** (debug build; walk 1 WSQ-09, WSQ-11, WSQ-14; exclusive squadron idle cells) A squadron that reverts to idle (its
-  move ends, FO-02, or its fight ends without a new target, FD-09) holds an idle cell's point
+  move ends, FO-02, or its ordered attack ends without a new target, FD-09, it is back from a diversion, FT-08) holds an idle cell's point
   instead of the point it was given. It keeps a cell it already holds; otherwise it takes the
   cell under the point when that is free, else searches rings around that cell, row by row from
   the low corner, and takes the free cell whose point is nearest the given point (squared, in the
@@ -541,8 +541,23 @@ publishes each squadron's cell in the snapshot; the world UI draws the icons fro
   again (FD-06). A chased craft that dies ends the chase, and the chaser's timer runs on.
 - **FD-09** (debug build: the directed-combat dispatcher, the new-target step, the end of combat)
   When the target dies, the squadron attacks the first enemy squadron joined in its recorded
-  cell; with none, combat ends: the squadron leaves its cell and, idle, holds where its leader
-  will be next frame at its layer height. A target lost from sight ends combat as well.
+  cell; with none, combat ends and the squadron leaves its cell. A target that changes sides or is
+  lost from sight ends combat as well. What follows depends on who chose the target (debug build: the
+  formation's order list and its lost-target step):
+  - The squadron took it itself (its scan, its answer to a hit): the target was a diversion stacked
+    over the squadron's order, and only the diversion goes. An idle squadron (never ordered, stopped, or
+    with its move done) flies back to the point it held, as FT-08 says; an escort or a guard goes on
+    with its unit, an attack-move with its route. On the way an idle squadron takes the next target
+    within its range of that point, and the point stays the same.
+  - An attack order named it, from the player, the AI's task forces or a script: the target was the
+    order itself, nothing lies under it, and the squadron, idle, holds where its leader will be next
+    frame at its layer height.
+  FT-08 has the recorded way back of two idle squadrons. No recording shows the IG-2000 (no chase range) with a target
+  that flees. A retail log of Underworld's Kessel
+  without orders agrees with it: after its opening fights the IG-2000 (reach 900) holds its fire for 6,800
+  frames, 2,800 of them with a Victory destroyer standing 917 units from its starting post and about
+  340 from where the Acclamator it had fought died, and fires on that ship once it is nearer the post. S-16's bombers return to
+  their carrier (FM-21).
 - **FD-10** (debug build: the collision-avoidance step and its callers; research E457-07,
   model collision dispatch and primitives E6234-FD01) A craft
   steers around ships and static objects (units with a space layer; asteroid fields, ion storms and
@@ -601,15 +616,79 @@ publishes each squadron's cell in the snapshot; the world UI draws the icons fro
   relaxes the unforced queries, space-visibility V-09). A fogged target does not stop the squadron
   while it still flies the approach its attack planned (FA-07): FoC keeps flying the path and
   attacks once it sees the target. Only a squadron with no approach left, or one whose target is
-  fogged when the approach ends, drops the target and idles where its leader flies (FoC: the
+  fogged when the approach ends, drops the target. After an ordered attack it idles where its leader flies (FoC: the
   leader turns the team's direct attack off and every craft reverts to idle at the leader's
   position plus its velocity, FD-09). Under an attack order the squadron then goes on to where the
-  target was last seen (FO-03). The remake ends the approach at the FA-01 reach, where FoC
+  target was last seen (FO-03); a target it took itself it leaves for its own destination (FT-08).
+  The remake ends the approach at the FA-01 reach, where FoC
   ends it at its planned path's end (G-F8).
   Recording S-99 (dogfight craft dispersion): an idle X-wing squadron takes a TIE squadron that flies past it on a
-  move and follows it about 4150 units across the map without turning back; so does the remake. The
-  debug build's formation leash (the chase ranges, `Autonomous_Move_Extension_Vs_Attacker`) caps
-  only an attack that diverts a squadron from a destination it was given, not an idle squadron's own.
+  move and follows it about 4150 units across the map without turning back; so does the remake. FT-08
+  says why the chase range does not end that chase.
+- **FT-08** (debug build; walk 4 WMV-15 to WMV-17) A squadron leaves its destination (the point it
+  holds, the unit it escorts or guards, its attack-move) for a target it took itself only within its
+  chase range: `Guard_Chase_Range`, `Attack_Move_Response_Range` or `Idle_Chase_Range`, plus
+  `Autonomous_Move_Extension_Vs_Attacker` against a target that damaged one of its craft or the unit
+  it escorts (WTA-30). Every use of the test counts every live craft's record: a craft's own target
+  scan and its offer of a find to the formation extend against an attacker of any craft of its squadron
+  (debug build: a team counts as damaged by an attacker when any member is; probes bz1216, AI skirmish seeds 66
+  and 68, where this extends 52 and 82 scans more and leaves the traces as they were), and the once-a-second test of a formation of several squadrons (FT-09)
+  counts the craft of all of them (debug build). The range is measured in the plane from that destination, at an attack-move
+  from a point that goes on along the route at the squadron's speed; at exactly the range it is over.
+  A target beyond it must be attackable from the edge of the range. The test runs on FC-71's clock,
+  once a second. On the way to the target it waits until the target has moved half the weapon reach;
+  past the range the squadron then gives the target up. Once the fight has begun a team holding a
+  point stays on its target (S-99), a lone craft stays while the target is in its weapon reach, and
+  an escort always returns. The same goes for a target that dies, changes
+  sides or is lost from sight (FD-09).
+  When it turns back (debug build: the formation's lost-target step): called back out of a fight with
+  its target in sight, at once. Called back on its way to the target, or with the target gone or out of
+  sight, it waits until each of its craft has come to its next target scan, at least two frames, and
+  until the path it was on is flown to its end. At that end, or where the fight ended, it claims the idle cell
+  where its leader was (FM-24) and circles there, its container on the cell's point (FM-26); it gives the
+  cell up when the wait ends. Its craft shoot at the old target while that is in reach, they go on scanning, and a
+  find the squadron may divert for ends the wait. The squadron then flies back to the point as a move (FO-02) and claims an idle
+  cell there (FM-24); an escort or an attack-move goes on with its order. On the way back its craft
+  scan and fire, unlike on an ordered move (FO-01), and the squadron may divert again once it is
+  within its range of the point; the point stays the same.
+  Retail shows the wait: the craft of two TIE squadrons slow within about ten frames from 3 to 10
+  units a frame to at most 2 and keep within 95 units of the plane, and their containers stand on cell points.
+  Retail shows the way back (bench run of 12-13, Medium): two idle TIE squadrons that destroyed the Y-wings
+  they fought, 450 and 590 units from their points, waited about 35 frames, flew back and held a place 44
+  and 117 units from where they had started for the remaining 1,500 frames.
+- **FT-09** (debug build: the space movement coordinator's per-frame merge, the formation's range check;
+  bench runs of 12-13) Squadrons that left one unit for one target fly as one formation once they are
+  side by side, and the once-a-second test (FT-08) measures that formation:
+  - *Joining.* Every frame, two diverted formations with equal orders (the same unit escorted or
+    guarded in the same way, the same target and target hardpoint) become one when their leaders' speeds
+    suit (FO-07's test) and, on each axis, the centres of the leaders' world boxes are at most twice
+    the summed half sizes apart. The one made first takes the other in and keeps its clock. The order of
+    service, the hardpoint and speed conditions and the factor two are the debug build's; retail shows
+    five joins, each when the craft's spans came within about 35 units of touching on that measure, and the older
+    formation's clock on both squadrons afterwards.
+  - *The middle.* The distance is that of the mean of the squadrons' centres, the range and its extension
+    are those of the squadron nearest to that mean, and damage done to any craft of the formation
+    counts for the extension. Retail, a standing Acclamator's TIE fighters and bombers against a Nebulon-B
+    955 and 1100 units away: 141 of 141 tests agree with "called back at 1000 or more from the
+    carrier, measured from the middle". A bomber squadron 1223 units out stayed with a middle at 887, and
+    one at 1441 was called back with the fighters at 820, middle 1130.
+  - *The call-back* is the whole formation's (retail: all four shared call-backs fell in one frame for both squadrons). All turn at once
+    only if every craft of every squadron still has its target in sight and no path is left; otherwise
+    all wait (FT-08), and they turn back once the last of them is ready. So too when the shared
+    target dies (retail: both squadrons waited for the same 43 frames and turned in the same one),
+    changes sides or is lost from sight (debug build).
+  - *Leaving.* A squadron that takes another target by itself leaves with a formation and a clock of
+    its own, and may join again (retail). One that dies leaves the rest measured without it, a new order
+    ends its part in it, and after the way back begins each is on its own (debug build).
+  - *Who joins* (debug build): any squadron or single fighter that escorts or guards a unit, launched
+    or ordered there by a player, whoever owns it. Squadrons with no unit hold points of their own, so their orders
+    are never equal and each is measured alone; so is one whose carrier is gone. Player, AI and script
+    attack orders have no range test at all, and an attack-move's group flies as FO-07 says.
+  Project: only the range test, the middle and the call-back follow the formation. In the debug build a
+  joined formation also flies one path at one speed, waiting or undiverted escorts join as well, and
+  an ordered group on an attack-move diverts as a whole. The list order of two formations that never
+  shared a coordinator is their launch order there and the age of the diversion here, which can shift
+  a first shared test by under a second.
 - **FT-02a (negative leash)** `Guard_Chase_Range`, `Idle_Chase_Range`, `Attack_Move_Response_Range` and
   `Autonomous_Move_Extension_Vs_Attacker` are read as unchecked decimals (the loader strictness inventory, SKI rows), and
   mods author -1.0 in them (Alliance Rebellion, 53 solo craft types such as Wedge_XWing_Rogue). The squadron table accepts
@@ -694,7 +773,8 @@ publishes each squadron's cell in the snapshot; the world UI draws the icons fro
   turn radius along the current segment and every craft easing to its layer (WSQ-10, WSQ-17).
   The fighter locomotor's own move entry does nothing; the team moves its members. The
   move drops the squadron's target and its escort. While it moves the squadron does not scan for
-  targets (project: FoC's team is on a directed move; unverified against a recording).
+  targets (project: FoC's team is on a directed move; unverified against a recording). The way back
+  from a diversion is not such a move (FT-08).
 - **FO-02** (debug build: the fighter locomotor's move service) The move ends when the leader passes the half plane at the
   path's end: the line through the destination square to the move. Every craft then reverts to
   idle, holding the destination at its `Layer_Z_Adjust` height (FM-20). The remake's path is the
@@ -971,7 +1051,7 @@ fixture's exact starting slots.
   height (FD-12).
 - **C-23** (squadron dogfight pairing and chase, FD-06, FD-08) Every chase timer runs 300 frames, a chase ends when its timer runs
   out, and a craft whose chase ran out chases again.
-- **C-24** (squadron dogfight pairing and chase, FD-09) A fight ends when the target squadron dies and no other enemy is joined in
+- **C-24** (squadron dogfight pairing and chase, FD-09) An ordered attack ends when the target squadron dies and no other enemy is joined in
   the cell: the squadron leaves its cell and holds the idle cell where its leader was (FM-24).
 - **C-25** (squadron dogfight pairing and chase, FD-10, FD-11) A craft flying at a frigate's centre steers once it is within the
   frigate's radius plus its speed and passes further off the centre than through a frigate without

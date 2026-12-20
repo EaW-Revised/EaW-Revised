@@ -16,6 +16,12 @@ std::string trimmed(const std::string_view value) {
     return core::trim(value, core::xml_whitespace);
 }
 
+// BLD-03: a dialog text gadget splits its string at the two characters backslash and n (BLD-18).
+std::string with_line_breaks(std::string value) {
+    for (std::size_t at = 0; (at = value.find("\\n", at)) != std::string::npos; ++at) value.replace(at, 2, "\n");
+    return value;
+}
+
 core::Diagnostic warning(const std::string_view code, std::string message) {
     core::Diagnostic out;
     out.code = std::string(code);
@@ -142,10 +148,10 @@ LoadingScreenContent loading_screen_content(const LoadingScreenInput& input) {
         out.tactical = lookup(tag("Describe_Tactical"));
         out.advantage = lookup(tag("Describe_Advantage"));
     }
-    out.weather = lookup(tag("Describe_Weather"));
-    out.terrain = lookup(tag("Describe_Terrain"));
-    out.population = lookup(tag("Describe_Population"));
-    out.wildlife = lookup(tag("Describe_Wildlife"));
+    out.weather = with_line_breaks(lookup(tag("Describe_Weather")));
+    out.terrain = with_line_breaks(lookup(tag("Describe_Terrain")));
+    out.population = with_line_breaks(lookup(tag("Describe_Population")));
+    out.wildlife = with_line_breaks(lookup(tag("Describe_Wildlife")));
     // BLD-04: the pictures are the planet's own.
     out.native_icon = tag("Native_Icon_Name");
     if (const std::string weather_icon = tag("Encyclopedia_Weather_Icon"); !weather_icon.empty()) {

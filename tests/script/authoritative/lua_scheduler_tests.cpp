@@ -1,7 +1,12 @@
 #include "lua_sandbox_support.hpp"
+#include "eawr/core/script_profile.hpp"
 #include "../../support/reverse_partition_executor.hpp"
 
 #include <atomic>
+#include <cctype>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <functional>
 #include <map>
 #include <new>
@@ -653,13 +658,16 @@ void object_turn_contracts() {
             && global_number(session, 2, "Count") == 1, "story barrier advances the same tick without pumping scoring twice");
     }
     {
-        // SSU-05: a handle is a physical object ID or a direct-creation reference; nothing between is accepted.
+        // SSU-05: a handle is a physical object ID, a direct-creation reference or (MAT-23) a map object that is no unit
+        // (from bit 62); nothing between is accepted.
         const std::uint64_t creation = std::uint64_t{1} << 63;
         Session session = make_object_session({3});
-        for (const std::uint64_t bad : {creation, std::uint64_t{1} << 37, (std::uint64_t{1} << 62) | 5U}) {
+        for (const std::uint64_t bad : {creation, std::uint64_t{1} << 37, (std::uint64_t{1} << 61) | 5U}) {
             const auto refused = session.scheduler->reconcile_objects({{auth::Handle{1, bad}, 1, bad, "Obj.lua"}});
             expect(!refused, "SSU-05: an object handle outside the physical IDs and the creation namespace is refused");
         }
+        expect(session.scheduler->reconcile_objects({{auth::Handle{1, (std::uint64_t{1} << 62) | 5U}, 1,
+            std::uint64_t{1} << 40, "Obj.lua"}}).has_value(), "MAT-23: a map object's handle is accepted");
         Session created = make_object_session({creation | 5U});
         const auto saved = created.scheduler->save();
         Session restored = make_object_session({creation | 5U});
@@ -1319,7 +1327,47 @@ void serial_continuation_contracts() {
     }
 }
 
+// #10939: the per-script profile tallies an instance's service turns, its host API calls and the sandbox built-ins by script.
+void script_profile_contracts() {
+    namespace sp = eawr::core::script_profile;
+    const auto path = std::filesystem::temp_directory_path() / "eawr-script-profile-test.json";
+    std::error_code ignored_first;
+    std::filesystem::remove(path, ignored_first);
+    sp::set_report_path(path.string());
+    {
+        auto session = make_session({{"Profiled.lua", R"(
+local t = {a = 1, b = 2, c = 3}
+function Run() local n = 0; for k, v in pairs(t) do n = n + v end; Probe_Value(n); Probe_Value(n) end
+)"}});
+        expect(session.scheduler->register_binding("Probe_Value", [](auth::BindingContext&, const auth::ValueList& words) {
+            return eawr::core::Result<auth::ValueList>::success({words.empty() ? auth::Value{} : words.front()});
+        }).has_value(), "profile fixture binding");
+        expect(session.scheduler->create_instance(1, "Profiled.lua").has_value(), "profile fixture instance");
+        auth::ScriptEvent event; event.key = {1, 16, 1, 0}; event.target = 1;
+        event.kind = auth::ScriptEvent::Kind::call; event.name = "Run";
+        expect(session.scheduler->submit_event(event).has_value(), "profile fixture event");
+        const eawr::sim::InlineExecutor executor;
+        expect(session.scheduler->service(executor).has_value(), "profile fixture service");
+    }
+    expect(sp::write_report(), "the profile report is written");
+    sp::set_report_path({});
+    std::string json;
+    {
+        std::ifstream in(path, std::ios::binary); // closed before the files are removed (an open file cannot be deleted on Windows)
+        json.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    for (char& c : json) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); // module names are normalised to upper case
+    expect(json.find("\"script\": \"profiled.lua\"") != std::string::npos, "the report names the script");
+    expect(json.find("\"call\": \"probe_value\", \"calls\": 2") != std::string::npos, "the report counts the host API calls of the script");
+    expect(json.find("\"call\": \"pairs\", \"calls\": 1") != std::string::npos, "the report counts the pairs built-in");
+    expect(json.find("\"loads\": 1") != std::string::npos && json.find("\"turns\": ") != std::string::npos, "the report counts the load and the service turns");
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(path.string() + ".txt", ignored);
+}
+
 void run_scheduler() {
+    script_profile_contracts();
     serial_continuation_contracts();
     // The same Lua invocation with and without a presentation sink preserves authoritative state.
     for (const bool galactic : {false, true}) {

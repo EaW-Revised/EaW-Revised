@@ -193,6 +193,7 @@ struct SpacePopulation::ComposeBatch final {
         std::optional<std::uint32_t> model_mesh{};
     };
     std::vector<Piece> pieces;
+    std::map<std::size_t, animation::land_treads::Drive> treads;
     // A drawn surface the renderer refused: no piece, but its geometry still counts for its live unit's pick volume.
     struct UnuploadedBounds final {
         std::size_t live{};
@@ -251,6 +252,7 @@ void SpacePopulation::prepare_compose_slots(bool appending) {
         bind_players_.clear();
         live_decisions_.clear(); hull_surface_assets_.clear(); live_models_.clear(); live_shown_.clear();
         model_mesh_names_.clear(); live_mesh_names_.clear(); live_script_hidden_meshes_.clear();
+        land_treads_.clear();
         live_defend_.clear(); live_stealth_.clear(); live_blast_charging_.clear(); live_blast_charged_.clear();
         live_clips_.clear(); land_clips_.clear(); land_idle_.clear(); land_clip_bindings_.clear(); turret_bindings_.clear(); live_alternate_clips_.clear(); live_retired_.clear();
         hardpoint_turret_bindings_.clear();
@@ -275,6 +277,7 @@ void SpacePopulation::prepare_compose_slots(bool appending) {
     // removed rows so reusing their indices cannot revive old animations.
     if (land_clips_.size() > options_.placed_ships.size()) land_clips_.resize(options_.placed_ships.size());
     if (land_idle_.size() > options_.placed_ships.size()) land_idle_.resize(options_.placed_ships.size());
+    land_treads_.erase(land_treads_.lower_bound(options_.placed_ships.size()), land_treads_.end());
     contact_bones_.resize(options_.placed_ships.size());
     turret_bindings_.resize(options_.placed_ships.size());
     hardpoint_turret_bindings_.resize(options_.placed_ships.size());
@@ -307,6 +310,8 @@ bool SpacePopulation::classify_arrival(ComposeContext& context, const std::size_
         == scene::SpaceRecordOwner::environment) return true;
     // A land transport uses a live model slot without a simulation entity.
     const bool live = ship.live_entity != 0 || (ship.launch_slot && domain() == sim::tactical::BattleDomain::land);
+    // A land frame without fog can submit the initial composition before pose_live.
+    if (ship.breakoff && domain() == sim::tactical::BattleDomain::land) live_shown_[ship_index] = false;
     const std::string live_name = "live unit " + std::to_string(ship.live_entity) + " (" + ship.object_id + ")";
     const data::Definition* definition = catalog.find(ship.object_id, data::Category::game_object);
     auto effective = catalog.resolve(ship.object_id, data::Category::game_object);
@@ -464,7 +469,7 @@ std::optional<std::size_t> SpacePopulation::bind_composed_idle(ComposeContext& c
 // #81: a live ship's own clip (a death clone's DIE clip), bound like an
 // idle clip but posed by pose_live_clips() on the live session's clock.
 std::optional<std::size_t> SpacePopulation::bind_composed_clip(ComposeContext& context,
-    const scene::Placement& placement, const assets::Model& model, const std::string& path) {
+    const scene::Placement& placement, const assets::Model& model, const std::string& path, const bool deployment) {
     const auto& filesystem = context.filesystem;
     const std::string key = placement.object_id + " " + path;
     std::optional<std::size_t> clip;
@@ -474,7 +479,8 @@ std::optional<std::size_t> SpacePopulation::bind_composed_clip(ComposeContext& c
     else if (auto player = animation::Player::create(model, &decoded.value()); !player) {
         status = "clip_binding_failed: " + core::format_diagnostic(player.error());
     } else if (const float rate = player.value().frames_per_second();
-               !(rate >= 1.0F) || std::floor(rate) != rate) {
+               !deployment && (!(rate >= 1.0F) || std::floor(rate) != rate)) {
+        // Deployment samples an explicit position from the mounted clock, including fractional FPS.
         status = "clip_rate_unsupported";
     } else {
         clip = clips_.size();
@@ -717,6 +723,21 @@ void SpacePopulation::compose_hull_pieces(ComposeContext& context, ComposeBatch&
             pieces.push_back({upload, placement.transform->matrix, std::nullopt, gate, live_ship,
                               sim::math::identity_matrix()});
             pieces.back().model_mesh = surface.mesh_index;
+            if (live_ship && !gate && !surface.effect_missing && !texture_path.empty()
+                && domain() == sim::tactical::BattleDomain::land && options_.placed_ships[*live_ship].land_motion
+                && !options_.placed_ships[*live_ship].death_clone && animation::land_treads::tread_mesh(surface.mesh_name)
+                && !renderer.translated_asset(upload->renderer_asset)) {
+                const auto& mesh = model->meshes.at(surface.mesh_index);
+                const auto& bones = contact_bones_[*live_ship];
+                const auto definition = resolve(placement.object_id, data::Category::game_object);
+                if (definition && mesh.bone >= 0 && static_cast<std::size_t>(mesh.bone) < bones.size()
+                    && (animation::land_treads::enabled(definition->single_text("LandBehavior"))
+                        || animation::land_treads::enabled(definition->single_text("Behavior")))) {
+                    if (const auto drive = animation::land_treads::bind(mesh.submeshes.at(surface.submesh_index),
+                            bones[static_cast<std::size_t>(mesh.bone)].model_asset, definition->single_text("Tread_Scroll_Rate")))
+                        batch.treads.emplace(pieces.size() - 1, *drive);
+                }
+            }
             if (render_categories::ablation != "off") {
                 const auto& mesh = model->meshes.at(surface.mesh_index);
                 pieces.back().diagnostic_part = render_categories::hull_part(mesh, mesh.submeshes.at(surface.submesh_index),
@@ -981,18 +1002,19 @@ void SpacePopulation::compose_piece_animation(ComposeContext& context, ComposeBa
             const auto exists = [&](const std::string& path) { return static_cast<bool>(context.filesystem.stat(path)); };
             // WLAN-03..05, 10, 11: every clip type the land presenter can select, as named in clip_types.
             namespace clips = animation::clip_types;
-            constexpr std::array<std::size_t, 20> types{clips::move, clips::turn_left, clips::turn_right, clips::turn_left_begin,
+            constexpr std::array<std::size_t, 23> types{clips::move, clips::turn_left, clips::turn_right, clips::turn_left_begin,
                 clips::turn_left_end, clips::turn_right_begin, clips::turn_right_end, clips::move_start, clips::move_end_first,
                 clips::move_end_first + 1, clips::move_end_first + 2, clips::move_end_last, clips::turn_left_half,
                 clips::turn_left_quarter, clips::turn_right_half, clips::turn_right_quarter, clips::walk_move, clips::crouch_move,
-                clips::attack, clips::attack_idle};
+                clips::crouch_idle, clips::attack, clips::attack_idle, clips::deploy, clips::undeploy};
             for (const auto type : types) {
                 const auto paths = animation::model_clip_paths(placement.model_path, type, exists, override_name);
                 if (paths.empty()) continue;
                 const auto key = std::make_pair(placement.model_path, paths.front());
                 auto found = land_clip_bindings_.find(key);
                 if (found == land_clip_bindings_.end()) {
-                    const auto bound = bind_composed_clip(context, placement, *model, paths.front());
+                    const auto bound = bind_composed_clip(context, placement, *model, paths.front(),
+                        type == clips::deploy || type == clips::undeploy);
                     if (!bound) continue;
                     found = land_clip_bindings_.emplace(key, *bound).first;
                 }
@@ -1000,6 +1022,14 @@ void SpacePopulation::compose_piece_animation(ComposeContext& context, ComposeBa
                 const auto existing = std::find_if(land.begin(), land.end(), [](const auto& item) { return item.has_value(); });
                 if (existing != land.end() && !clips_[**existing]->blend_compatible(*clips_[found->second])) continue;
                 land[type] = found->second;
+            }
+            // With no IDLE asset a missing opposite clip or release must still clear
+            // the last deployment palette. Sample the model's own bind pose as idle.
+            if (!clip && (land[clips::deploy] || land[clips::undeploy])) {
+                if (auto rest = bind_players_.bind(placement.model_path, *model)) {
+                    land[clips::idle] = clips_.size();
+                    clips_.push_back(std::move(rest));
+                }
             }
             for (std::size_t index = first_piece; index < pieces.size(); ++index)
                 if (pieces[index].upload->pose) pieces[index].live_clip = true;
@@ -1396,6 +1426,8 @@ bool SpacePopulation::commit_composed_pieces(ComposeContext& context, ComposeBat
         const Piece& piece = pieces[piece_index];
         const sim::EntityId entity = next_entity++;
         const auto* owner = piece.live ? &options_.placed_ships[*piece.live] : nullptr;
+        if (const auto drive = batch.treads.find(piece_index); drive != batch.treads.end())
+            land_treads_[*piece.live].push_back({entity, *piece.model_mesh, drive->second, {}});
         if (render_categories::ablation != "off" && piece.live && owner && !owner->death_clone
             && !owner->breakoff && !owner->projectile_slot)
         {
@@ -1423,7 +1455,8 @@ bool SpacePopulation::commit_composed_pieces(ComposeContext& context, ComposeBat
             : render_categories::Role::hull);
         pieces_.push_back({{entity, piece.upload->renderer_asset, source_to_render(piece.source)}, piece.gate,
                            piece.live, piece.local, piece.shield, piece.alternate, piece.cloak, piece.cloak_hidden,
-                           piece.blast_charged, piece.colour, piece.colorizable, piece.model_mesh});
+                           piece.blast_charged, piece.colour, piece.colorizable, piece.model_mesh,
+                           piece.upload->pose.has_value()});
         if (piece.live && !piece.shield && !piece.cloak && !piece.gate
             && (!piece.alternate || *piece.alternate == 0))
             hull_surface_assets_[*piece.live].push_back(piece.upload->renderer_asset);

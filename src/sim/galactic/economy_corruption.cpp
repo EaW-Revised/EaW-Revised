@@ -45,15 +45,24 @@ core::Result<Fixed> technology_purchase_multiplier(std::span<const TechnologyPri
 
 core::Result<void> GalacticSession::Impl::refresh_planet_technology_price(PlanetId planet, bool ownership, bool remove) {
     if (!income) return core::Result<void>::success();
-    const auto& inputs = income->inputs;
+    const auto& inputs = *setup.income;
     const auto* source = find(inputs.sources, planet, [](const auto& row) { return row.id; });
     if (!source || !source->planet_source || source->planet != planet) return core::Result<void>::success();
+    const auto* location = find(inputs.planets, planet, [](const auto& row) { return row.planet; });
+    const auto* economic = economy_corruption ? find(economy_corruption->planets, planet, [](const auto& row) { return row.planet; }) : nullptr;
+    auto* surface = control ? find(control->planets, planet, [](const auto& row) { return row.planet; }) : nullptr;
+    // WGEP-170: a qualified callback re-registers a no-flag ruins source; idle service cannot.
+    if (!remove && surface && surface->income_ability_terminated && !surface->destroyed && location
+        && !location->destroyed && economic && !economic->destroyed && source->enabled
+        && (ownership || (!location->intimidation && economic->corruption != corruption_fixture::Type::intimidation))) {
+        surface->income_ability_terminated = false;
+        dirty[static_cast<std::size_t>(StateSection::control)] = true;
+        invalidate_income_inputs();
+        reconcile_income_source_order();
+    }
     const auto* type = find(inputs.types, source->type, [](const auto& row) { return row.type; });
     if (!type || !type->technology_price_reduction) return core::Result<void>::success();
     if (!economy_corruption) return fail<void>("planet technology ability requires a player ledger");
-    const auto* location = find(inputs.planets, planet, [](const auto& row) { return row.planet; });
-    const auto* economic = find(economy_corruption->planets, planet, [](const auto& row) { return row.planet; });
-    const auto* surface = control ? find(control->planets, planet, [](const auto& row) { return row.planet; }) : nullptr;
     const auto owner = registry.get<session_detail::PlanetData>(planets.at(planet)).owner;
     const bool destroyed = !location || location->destroyed || !economic || economic->destroyed || (surface && surface->destroyed);
     // WGEP-167/169: ownership delivery calls registration directly, without the

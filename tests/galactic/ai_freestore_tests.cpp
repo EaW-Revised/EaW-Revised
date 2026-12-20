@@ -217,6 +217,22 @@ void lost_identity_readmitted() {
     done(phase->rollback());
     expect(phased.encode() == lost_bytes && !phased.facts(21), "rolling back a readmission restores the lost identity");
 }
+// #10829: the Spawn_Unit birth probe runs on a subset store: the named actors' facts and lost marks and an empty pool per
+// initialized player, so a birth is admitted or refused as on the whole store, without copying it.
+void birth_probe_subset() {
+    ga::QualifiedFreestore owner;
+    done(owner.update(actor(20))); done(owner.update(actor(21))); done(owner.update(actor(22)));
+    done(owner.initialize(1, std::array<eawr::sim::EntityId, 3>{20, 21, 22}));
+    owner.lost(22);
+    const auto whole = owner.encode();
+    auto part = owner.subset(std::array<eawr::sim::EntityId, 3>{20, 22, 30});
+    expect(part.inventory().size() == 1 && part.facts(20) && !part.facts(21), "the subset holds only the named actors");
+    expect(part.was_lost(22) && !part.was_lost(21) && part.initialized(1) && !part.initialized(2),
+        "the subset keeps the named lost marks and the same managers");
+    done(part.update(actor(30)));
+    expect(take(part.offer(1, 30)), "a born actor is offered to its owner's pool");
+    expect(owner.encode() == whole, "the dry run leaves the store as it was");
+}
 void landing_gates_and_preference() {
     auto unit = actor(); unit.object.transport = unit.unit_ai = true;
     unit.parent = 10; unit.parent_is_planet = unit.object.directly_parented_to_planet = false;
@@ -1604,7 +1620,7 @@ int case_galactic_ai_freestore_tests(int argc, char** argv) {
         return 1;
     }
     try { if (argc == 2 && std::string_view(argv[1]) == "--installed") installed();
-        else { gates(); lost_identity_readmitted(); stale_actor_reconciled(); landing_gates_and_preference(); overlay_contracts(); std::vector<std::uint8_t> return_baseline; std::string baseline, movement_baseline, direct_baseline, landing_baseline, callbacks_baseline;
+        else { gates(); lost_identity_readmitted(); birth_probe_subset(); stale_actor_reconciled(); landing_gates_and_preference(); overlay_contracts(); std::vector<std::uint8_t> return_baseline; std::string baseline, movement_baseline, direct_baseline, landing_baseline, callbacks_baseline;
             for (const auto workers : {1U, 2U, 4U, 8U}) { eawr::platform::ThreadWorkerAdapter executor(workers); phase_rollback(executor); player_publications(executor); retained(executor, return_baseline); automatic_landing(executor, landing_baseline); movement(executor, movement_baseline); direct_movement(executor, direct_baseline); fresh_conversion(executor); continuation(executor, baseline); lua(executor); selector(executor); const auto callbacks = object_callbacks(executor); if (callbacks_baseline.empty()) callbacks_baseline = callbacks; else expect(callbacks_baseline == callbacks, "object callback answers are equal on 1/2/4/8 workers"); }
         }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

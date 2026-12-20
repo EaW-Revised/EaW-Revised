@@ -983,14 +983,14 @@ std::optional<std::size_t> LiveSessionView::grow_land_transport(const units::Lan
     return ship;
 }
 
-// #10721: the breakoff props follow the unit into its slot; debris_ is null on land and before attach_debris.
+// The breakoff props follow the unit into its slot, including landed members.
 void LiveSessionView::bind_debris(const sim::EntityId entity, const std::size_t ship) {
-    if (!debris_ || !tables_ || !content_ || !arrival_slots_.population || !arrival_slots_.renderer
+    if (!debris_ || !tables_ || !effects_combat() || !arrival_slots_.population || !arrival_slots_.renderer
         || !arrival_slots_.filesystem) return;
     adopt_composed_slots(arrival_slots_.population->placed_units());
     const PlayUploads play_uploads(arrival_slots_.renderer, phase_ == Phase::running);
-    debris_->bind(entity, ship, *tables_, content_->combat, placed_ships_, *arrival_slots_.population,
-                  *arrival_slots_.renderer, *arrival_slots_.filesystem);
+    debris_->bind(entity, ship, *tables_, *effects_combat(), placed_ships_, *arrival_slots_.population,
+                  *arrival_slots_.renderer, *arrival_slots_.filesystem, battle_frame_.reached);
 }
 
 std::optional<std::size_t> LiveSessionView::grow_launch_slot(const sim::EntityId entity,
@@ -1014,13 +1014,16 @@ std::optional<std::size_t> LiveSessionView::grow_launch_slot(const sim::EntityId
     // and the arrival budget do not decide a debug creation. The demand is this entity's alone. #10181: during play a type
     // with no model to copy is composed over frames first (plan_console_warm), so this call is then the pump's.
     const bool debug_spawn = !options_.land && entity != 0 && console_spawned_.contains(entity);
+    // MAT-23: the demo attract's marker scripts spawn their fleets. No purchase or launch plan names them, and no player
+    // is waiting on the frame: they get their models when they appear.
+    const bool scripted_demo = options_.fixture == "attract";
     // A launched craft must be drawn in the frame it launches: planned launches are exempt from the per-frame
     // arrival budget (their count is bounded by the plan's simultaneous maximum; warm_launches sets how many are
     // composed at load). Only purchases and reinforcement pools wait for the budget.
     if (!arrival_slots_.population || !arrival_slots_.renderer || !arrival_slots_.filesystem || !arrival_slots_.catalog
-        || (!launch && !structure && !survivor && !debug_spawn && !arrival_slots_.remaining) || arrival_slots_.failed.contains({owner, type}) || !tables_ || !start_)
+        || (!launch && !structure && !survivor && !debug_spawn && !scripted_demo && !arrival_slots_.remaining) || arrival_slots_.failed.contains({owner, type}) || !tables_ || !start_)
         return std::nullopt;
-    if (!(setup_ && setup_->campaign) && !structure && !survivor && !debug_spawn
+    if (!(setup_ && setup_->campaign) && !structure && !survivor && !debug_spawn && !scripted_demo
         && !launch && (!arrival_slots_.purchases.contains({owner, type}) || !arrivals_.contains(entity))) return std::nullopt;
     const units::UnitType* named = nullptr;
     if (const auto indexed = presentation_types_.find(type); indexed != presentation_types_.end()) named = indexed->second;
@@ -1051,7 +1054,7 @@ std::optional<std::size_t> LiveSessionView::grow_launch_slot(const sim::EntityId
     FrameTimer growth_timer(trace_frames_ ? &arrival_slots_.growth_ms : nullptr, true);
     std::optional<core::load_profile::DetailScope> slot_phase; // detail only: which part of this step the time goes to
     slot_phase.emplace(core::load_profile::Phase::slot_prologue);
-    if (!launch && !structure && !survivor && !debug_spawn) --arrival_slots_.remaining; // deterministic work budget, independent of elapsed frame time
+    if (!launch && !structure && !survivor && !debug_spawn && !scripted_demo) --arrival_slots_.remaining; // deterministic work budget, independent of elapsed frame time
     // Before adding a hull and its death clone.
     adopt_composed_slots(arrival_slots_.population->placed_units());
     // #10181: a model of this owner and type that already stands in a slot (alive or dying; a free one was bound before
@@ -1105,7 +1108,8 @@ std::optional<std::size_t> LiveSessionView::grow_launch_slot(const sim::EntityId
             return std::any_of(model->abilities.begin(), model->abilities.end(),
                 [&](const auto& row) { return row.type == ability; });
         };
-        ship.land_motion = landed_member; // #7251: the clips a land member plays (move, turn, attack) are composed with its slot
+        // Only the living member plays move/turn/attack. A clone in the same append owns its death clip.
+        ship.land_motion = landed_member && !ship.death_clone;
         ship.defend_shell = has("DEFEND");
         ship.stealth_shell = has("STEALTH");
         if (!ship.clip.empty() || !has("SPOILER_LOCK")) continue;

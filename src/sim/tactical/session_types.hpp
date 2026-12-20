@@ -318,11 +318,23 @@ struct SquadronFrame {
     std::span<const EntityId> live_roster{}; // WSQ-51: surviving members fill slots without holes
 };
 
+// FT-09: what the once-a-second test reads of a formation of several squadrons.
+struct SquadronFlightView {
+    math::Vec3 centre{};            // the mean of its squadrons' centres
+    const LiveUnit* leader{};       // the first craft of the squadron nearest to it, with that squadron's type
+    TypeId type{};
+    std::vector<EntityId> craft;
+    bool waits{};                   // FT-08: called back, some craft is not in a fight with its target in sight
+};
+
 // A squadron as the squadron phase stages it (#271).
 struct SquadronOutcome {
     std::optional<SquadronAttackPath> attack_path;
     std::optional<bool> attack_approach{};
     std::optional<std::uint32_t> attack_hardpoint{}; // order-tick implicit destination selection
+    bool diversion_ended{}; // WMV-17: the target left the chase range; committed in container order
+    bool return_waits{};    // FT-08: not from a fight with the target in sight
+    SquadronFlightView* flight{}; // FT-09: none for a squadron on its own
     bool container_live{};
     std::vector<EntityId> members; // live craft, ascending
     math::Vec3 centre{};

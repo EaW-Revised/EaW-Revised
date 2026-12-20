@@ -211,6 +211,7 @@ public:
         // through the viewport (GUI first, then the world, UI-I1) and reports
         // where each one went.
         bool probe{};
+        bool land_radar{};
     };
 
     explicit TacticalHud(Options options);
@@ -350,6 +351,8 @@ public:
     void set_minimap_handlers(std::function<void(double, double, bool)> look, std::function<void(double, double, bool)> move);
     // MM-07: a faction's colour from Factions.xml, for owners without a lobby colour.
     [[nodiscard]] std::optional<data::ui::Rgba8> faction_colour(std::string_view faction, bool no_colorization = false) const;
+    // MM-23: the radar's passability colours for a map's environment number.
+    [[nodiscard]] presentation::ui::MinimapPassabilityColours minimap_passability(std::int32_t environment) const;
     // MM-06: a type's minimap looks from its XML (cached).
     [[nodiscard]] const presentation::ui::MinimapTypeLooks& minimap_looks(std::string_view type);
     // A minimap point (x, y from -1 to 1) in viewport pixels while the minimap is shown.
@@ -391,7 +394,7 @@ public:
     // the script asks for itself (Letter_Box_In).
     void set_story_cinematic(bool on);
     void advance_script_fade(double delta);
-    void set_order_mode(std::string_view active);
+    void set_order_mode(std::string_view active, bool enabled);
     void set_order_shortcut(std::string_view order, std::string_view caption);
     void set_special_weapon_handler(std::function<void()> handler);
     void set_special_weapon(const presentation::ui::SpecialWeaponButton& view);

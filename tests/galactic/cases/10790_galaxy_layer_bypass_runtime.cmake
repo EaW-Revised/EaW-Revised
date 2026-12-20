@@ -1,0 +1,3 @@
+eawr_add_python_contract(python_presentation_renderer_galaxy_layer_bypass_runtime
+    tests.presentation.renderer.test_viewer_galaxy_layer_bypass_runtime)
+set_tests_properties(python_presentation_renderer_galaxy_layer_bypass_runtime PROPERTIES LABELS gpu)

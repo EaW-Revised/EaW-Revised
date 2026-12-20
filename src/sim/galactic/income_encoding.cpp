@@ -70,6 +70,10 @@ void encode_income_state(std::vector<std::uint8_t>& bytes, const IncomeState& st
         put_u64(bytes, row.planet); put_u64(bytes, row.source);
         put_u64(bytes, row.first_frame); put_u64(bytes, row.first_expired_frame);
     }
+    put_u32(bytes, static_cast<std::uint32_t>(state.modifier_order.size()));
+    for (const auto& row : state.modifier_order) {
+        put_u64(bytes, row.planet); put_u64(bytes, row.source); put_u8(bytes, row.kind);
+    }
     // WGEP-10: a sparse tail; a campaign with no withdrawn source keeps its bytes.
     if (!state.withdrawn.empty()) {
         put_u32(bytes, static_cast<std::uint32_t>(state.withdrawn.size()));

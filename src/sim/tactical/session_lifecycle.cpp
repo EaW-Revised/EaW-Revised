@@ -66,7 +66,7 @@ namespace session_detail {
 TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const SensorProfile> sensor_table, const DurabilityTable& table,
     const MotionTable& motion_table, const std::optional<FogRules>& fog_rules, const CombatTable& combat_table,
     const VictoryRules& victory_rules, const AbilityTable& ability_table, const EconomyRules& economy_rules,
-    const MapBox& box)
+    const MapBox& box, const LandSessionContent* land_content)
     : SessionStoreRules(source, sensor_table, table, motion_table, combat_table, victory_rules,
           ability_table, economy_rules, box),
       SessionStoreSquadronRoster(source), SessionStoreCommands(source) {
@@ -89,9 +89,20 @@ TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const S
             if (initialization_error) break;
             owner_profiles.push_back(std::move(scaled));
         }
-        for (const auto& profile : combat.profiles) for (const auto& weapon : profile.weapons)
-            if (weapon.requires_manual_target || weapon.manual_turret_required) manual_admission_profiles.emplace(
+        for (const auto& profile : combat.profiles) for (const auto& weapon : profile.weapons) {
+            if (!weapon.requires_manual_target && !weapon.manual_turret_required) continue;
+            // Land's automatic turret slots identify mounts on the hull, with no damageable parts.
+            const auto* health = durability.find(profile.type_id);
+            const bool hull_mount = source.domain == BattleDomain::land && !weapon.requires_manual_target
+                && health && health->hardpoints.empty();
+            if (weapon.hardpoint == object_weapon || (health && !hull_mount && weapon.hardpoint >= health->hardpoints.size())) {
+                initialization_error = detail::diagnostic(diagnostic_codes::invalid_setup,
+                    "manual weapon or turret has no matching hardpoint");
+                return;
+            }
+            manual_admission_profiles.emplace(
                 std::pair{profile.type_id, weapon.hardpoint}, std::make_shared<const WeaponProfile>(weapon));
+        }
         // WPR-55: content-indexed counters and bonus profiles; storage is reused by every phase.
         std::vector<TypeId> types;
         // SAE-02: perceptions also count starting structures and completed pad children.
@@ -111,6 +122,15 @@ TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const S
         for (const auto& child : economy.pads.construction) {
             types.push_back(child.type);
             types.push_back(child.constructed);
+        }
+        // Mobile-only offers need the same ownership slots, without a station menu.
+        if (land_content) for (const auto& entry : land_content->builder_sellers) {
+            for (const auto& offer : entry.second.offers) {
+                types.push_back(offer.product.type);
+                types.push_back(offer.product.constructed);
+                const auto& required = offer.requirements.prerequisites;
+                types.insert(types.end(), required.begin(), required.end());
+            }
         }
         for (const auto& menu : economy.menus) {
             types.push_back(menu.station);
@@ -239,6 +259,7 @@ TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const S
             for (const auto& lock : source.campaign->ability_locks)
                 if (const auto* handlers = abilities.find(lock.type))
                     static_cast<void>(set_named_ability_lock(named_ability_locks, lock.player, *handlers, lock.ability, lock.locked));
+        if (source.campaign) story_world.retreat_blocked = source.campaign->retreat_blocked; // WST-43
         auto radar = publish_named_abilities(live, named_ability_locks, radar_roster, InlineExecutor{});
         if (!radar) initialization_error = radar.error();
         else snapshot_players = std::move(radar).value();
@@ -648,7 +669,7 @@ core::Result<TacticalSession> TacticalSession::create(const TacticalSetup& setup
             return core::Result<TacticalSession>::failure(valid.error());
         // Land owns locomotion; the same authored combat and durability rows bind its members.
         auto impl = std::make_unique<Impl>(resolved, content.sensors, owned_durability.value(), MotionTable{},
-            content.fog, content.combat, content.victory, content.abilities, owned_economy.value(), content.map_box);
+            content.fog, content.combat, content.victory, content.abilities, owned_economy.value(), content.map_box, &content.land);
         if (impl->initialization_error) return core::Result<TacticalSession>::failure(*impl->initialization_error);
         if (auto initialized = impl->initialize_land(content); !initialized)
             return core::Result<TacticalSession>::failure(initialized.error());

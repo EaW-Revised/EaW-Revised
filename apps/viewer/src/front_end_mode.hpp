@@ -65,6 +65,8 @@ public:
         // Starts the campaign the staging screen chose (MNU-34). An empty answer accepts it; anything
         // else is the reason it was refused, shown over the screen. Null refuses every start.
         std::function<std::string(const presentation::ui::CampaignStartRequest&)> campaign_launcher;
+        // Every frame of the campaign staging screen: what Start would request now (nothing: none, or the screen was left).
+        std::function<void(const std::optional<presentation::ui::CampaignStartRequest>&)> campaign_previewed;
     };
     [[nodiscard]] static Options from_command_line(const std::filesystem::path& capture_path,
                                                    const std::filesystem::path& game_root,

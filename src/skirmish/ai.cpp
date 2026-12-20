@@ -103,6 +103,9 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         script::foc::AiHintObject object;
         object.type = type_id(placement.type);
         object.hint = placement.hint;
+        // MAT-23: the demo attract's markers run their object scripts (they spawn and drive a mod's menu battle). A
+        // placement that became a unit runs its script through the unit's type.
+        if (start.setup.attract_pool) object.lua_script = placement.lua_script;
         const auto placed = std::find_if(start.units.begin(), start.units.end(), [&](const battle::StartUnit& unit) {
             return (unit.role == battle::UnitRole::map_object || unit.role == battle::UnitRole::placed)
                 && unit.record == placement.record && unit.type == placement.type;
@@ -130,6 +133,7 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         script::foc::AiHintObject object;
         object.type = type_id(placement.type);
         object.entity = script::foc::map_object_namespace | (static_cast<sim::EntityId>(setup.map_objects.size()) + 1U);
+        if (start.setup.attract_pool) object.lua_script = placement.lua_script; // MAT-23
         object.position = *placement.position; // LZ-05: where the map stores it, its height included
         if (placement.orientation_degrees)
             if (const auto rotation = hint_yaw_rotation(placement.orientation_degrees->z)) object.rotation = *rotation;
@@ -152,6 +156,13 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
     for (const auto& unit : tables.units)
         if (static_layer(unit.movement.space_layer))
             if (const auto kinds = field_kinds(unit.footprint)) setup.space_field_kinds[type_id(unit.id)] = kinds;
+    for (const auto& unit : tables.units)
+        for (const auto& ability : unit.abilities) {
+            if (ability.spawned_object.empty() || ability.spawned_projectile_index >= tables.projectiles.size()) continue;
+            const auto& projectile = tables.projectiles[ability.spawned_projectile_index];
+            const auto& effect = projectile.heal.on_detonation ? projectile.heal.status_effect : projectile.invulnerability.status_effect;
+            if (!effect.empty()) setup.status_particle_types[type_id(projectile.id)] = type_id(effect);
+        }
     setup.perception.campaign_game = false; // SAE-01
     for (const auto& category : tables.categories) setup.content.categories.emplace(upper(category.name), category.value);
     for (const auto& property : tables.properties) setup.content.properties.emplace(upper(property.name), property.value);
@@ -380,6 +391,21 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         const numeric_value half(2);
         setup.bounds = script::foc::AiBounds{-(width / half), height / half, width / half, -(height / half)};
     }
+    // GS-10a: the region targets cover the map's camera box; without one, the map box less 400 on each side in x and y.
+    const auto corners = [](const std::array<std::uint32_t, 4>& bits) {
+        return script::foc::AiBounds{lua_float(bits[0]), lua_float(bits[3]), lua_float(bits[2]), lua_float(bits[1])};
+    };
+    if (setup.bounds) {
+        if (inputs.map_bounds.camera_box) {
+            setup.cell_bounds = corners(*inputs.map_bounds.camera_box);
+        } else {
+            const auto map = inputs.map_bounds.map_box ? corners(*inputs.map_bounds.map_box) : *setup.bounds;
+            const numeric_value margin(400);
+            using script::foc::ai::to_single;
+            setup.cell_bounds = script::foc::AiBounds{to_single(map.left + margin), to_single(map.top - margin),
+                to_single(map.right - margin), to_single(map.bottom + margin)};
+        }
+    }
     return setup;
 }
 
@@ -402,6 +428,7 @@ script::foc::AiSetup land_ai_setup(const LandStart& land, const LandStartInputs&
             setup.bounds = script::foc::AiBounds{lua(bounds->min_x), lua(bounds->max_y), lua(bounds->max_x), lua(bounds->min_y)};
         }
     }
+    setup.cell_bounds.reset();
     return setup;
 }
 

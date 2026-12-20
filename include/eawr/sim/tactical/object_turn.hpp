@@ -36,6 +36,7 @@ struct ObjectTurnRow {
     std::optional<math::Fixed> time_till_dead;
     EntityId attack_target{}, formation_target{};
     bool moving{}, formation_moving{}, container{}, arriving{};
+    bool escort_underway{}; // FH-23b: an escort or guard not yet holding its idle cell at the unit
     std::vector<EntityId> members;
     std::optional<std::array<math::Vec3, 2>> proximity_bounds;
     friend bool operator==(const ObjectTurnRow&, const ObjectTurnRow&) = default;
@@ -81,7 +82,8 @@ inline constexpr auto object_turn_credit_debit = static_cast<AbilityAction>(6);
         return use.ability == AbilityKind::none && use.target <= std::numeric_limits<PlayerId>::max() && use.position
             && use.position->x.raw() > 0 && use.position->y.raw() == 0 && use.position->z.raw() == 0;
     return use.ability != AbilityKind::none
-        && static_cast<std::uint8_t>(use.ability) <= static_cast<std::uint8_t>(AbilityKind::lucky_shot)
+        && (static_cast<std::uint8_t>(use.ability) <= static_cast<std::uint8_t>(AbilityKind::lucky_shot)
+            || use.ability == AbilityKind::spread_out) // AB-72
         && static_cast<std::uint8_t>(use.action) >= static_cast<std::uint8_t>(AbilityAction::activate)
         && static_cast<std::uint8_t>(use.action) <= static_cast<std::uint8_t>(AbilityAction::autofire_off);
 }

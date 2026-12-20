@@ -191,7 +191,8 @@ carries its AI combat power: its projectile's `AI_Combat_Power` over the sum of 
 hardpoints' projectiles', times the type's `AI_Combat_Power` (zero without them), which weighs
 the directions a ship turns toward ([space weapon fire A-06](behaviour/space-weapon-fire.md#attack-orders)). Each type carries the box of its model's
 collidable meshes (each mesh's bounds placed by its bone's bind frame, then scaled and turned like
-the points); a model without collidable meshes gives none.
+the points) and of each hardpoint's attached model
+([space damage](behaviour/space-damage.md) DG-41); a type with neither gives none.
 
 ## Content errors (legacy EAWR-4589)
 
@@ -353,8 +354,8 @@ avoidance rules and one footprint per ship, station and pinned map object with a
   positive; otherwise, per axis, the positive custom value or the model's collision half
   extent, times `Scale_Factor`. The collision box is the union of the model's collidable
   meshes' bounds (the ALO mesh flag), each moved into the bind pose by its bone's frame (the
-  centre transformed, each half extent the absolute row sums of the frame); a model without a
-  collidable mesh has the box Â±1.
+  centre transformed, each half extent the absolute row sums of the frame), and of each
+  hardpoint's attached model (all its meshes, at its bone); with neither, the box is Â±1.
 - The soft radius is `Custom_Soft_Footprint_Radius`, else `Space_Obstacle_Radius`, else the
   larger collision half extent, times `Scale_Factor`.
 - A type with `SPACE_OBSTACLE` in `Behavior` or `SpaceBehavior` is an obstacle: tracked from
@@ -535,7 +536,7 @@ out and named in the binding notes. The land step reads the tables: Attack order
 projectiles, damage and death run from them (docs/behaviour/land-combat-slice.md), so this is a behaviour
 change; the `land-content` identity domain is version 3, the adapter fingerprint `land-content-adapter-v10` (the
 formation constants, stopped-pair overlap coefficient, container collision class and jiggle distance, and start clip
-clock bind into it). The company record `land-companies-v6` adds landing transport data to the existing formation grouping.
+clock bind into it). The company record `land-companies-v7` adds WLPA-102 hover turn inputs to the existing landing transport and formation data.
 Land checkpoint section 18 version 24 interprets the transport group cursor using the next authored
 member's `Create_Team` and the company's optional `Max_Squad_Size` at each unload call (LR5-11).
 It retains the transport phase, timing, pending objects and cumulative work at the start of each

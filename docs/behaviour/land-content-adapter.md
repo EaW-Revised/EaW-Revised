@@ -33,6 +33,52 @@ object and tag named. There are no unit-name exceptions. The land-only table rec
 and memberships. The adapter identity also includes resolved physical profiles,
 raw-bit gates, collision ordering actually used, contact settings and occupations.
 
+### Ordinary member clearance (legacy EAWR-10877)
+
+The effective land or shared behaviour list selects the first locomotor. On a
+multiple-locomotor type it must also match the declared primary to supply
+ordinary clearance. A jump's secondary offset and a landing transport's pose
+have separate consumers. The loader preserves an explicit zero in land content
+identity. Absent and nonpositive values leave the member on the terrain.
+
+- LR6-15. An ordinary `FLYING_LOCOMOTOR` member uses positive `Hover_Offset`
+  above the current terrain sample, with active water as a floor on the result.
+  This implements one component of the [flight height calculation](../research/land/R6-air-over-land.md).
+  Prediction, obstacle avoidance, pitch limits and no-path recovery remain open.
+- LR13-13. A raised `WALK_LOCOMOTOR` member uses positive `Hover_Height`.
+  [LR13-12/13](../research/land/R13-land-locomotion-animation.md) put the water
+  floor **before** the addition, only when the movement class admits Water.
+- LR13-12. Positive scaled `Overall_Length` and `Overall_Width` independently enable pitch and roll.
+  Opposite samples follow the heading and lateral axes. The physical root gains one fifth
+  of the absolute longitudinal rise before hover clearance. No temporal filter or angle
+  cap was observed in the ground query. Blocked arms use the project segment test
+  and a fixed-point search for the last admitted reach, an approximation at cell edges.
+  The viewer consumes the resulting physical transform. No per-foot solver is implied.
+- LR8-08. [Transport preparation](../research/land/R8-garrison-edge-cases.md)
+  requests downward hover for loading and unloading. The project keeps a
+  `GARRISON_HOVER` host and boarding members grounded from admission through
+  the transfer commit. A carried squad alone allows raised hover. The exact
+  rise and descent transitions remain open.
+
+Creation and each partitioned movement publication set the physical member's
+world Z before combat and presentation. Command wrappers, path slots and
+reinforcement admission remain on the ground. Heights are world units and
+do not use model scale or the land speed multiplier.
+
+An elevated member can animate while its world position stays fixed. The
+stock HTT and Lancet use walking hover. Their first idle clips translate and
+rotate a hull bone. Both declare `IDLE`, so [idle playback](../asset-formats.md#idle-clip-playback)
+restarts the finished clip even with `Loop_Idle_Anim_00` off. The viewer keeps
+this clock when a missing movement clip falls back to idle.
+
+The stock Snowspeeder has no corresponding idle clip. Ordinary flight needs
+a separate movement state. Under LR6-14 and LR6-18, the stopped handler does
+no movement work, while exhausting the last path enters no-path flight at
+the stored speed. Which state a new arrival or an explicit Stop enters is
+unverified. `Min_Speed` applies to a qualified formation override. It does
+not establish initial speed. Explicit circling (LR6-20) and strike path-end
+removal (LR6-11) have separate admission rules.
+
 Session creation measures WLPA-30's ideal rear extent from member slots in the
 formation's local forward axis (`max(0, -slot.x)`). Slots remain fixed after
 creation, so turning rotates the same ideal box; checkpoint state carries the

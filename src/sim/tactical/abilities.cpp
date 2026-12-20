@@ -30,7 +30,7 @@ struct KindName {
     std::string_view name;
 };
 
-constexpr std::array<KindName, 32> kind_names{{
+constexpr std::array<KindName, 35> kind_names{{
     {AbilityKind::defend, "DEFEND"},
     {AbilityKind::turbo, "TURBO"},
     {AbilityKind::power_to_weapons, "POWER_TO_WEAPONS"},
@@ -63,6 +63,10 @@ constexpr std::array<KindName, 32> kind_names{{
     {AbilityKind::super_laser, "SUPER_LASER"},
     {AbilityKind::deploy_squad, "DEPLOY_SQUAD"},
     {AbilityKind::lucky_shot, "LUCKY_SHOT"},
+    {AbilityKind::targeted_invulnerability, "TARGETED_INVULNERABILITY"}, // #10843: spawned-object kinds, space too
+    {AbilityKind::area_effect_heal, "AREA_EFFECT_HEAL"},
+    // #10844: SPREAD_OUT on a space unit; the land session keeps its own vocabulary (land_ability_kind).
+    {AbilityKind::spread_out, "SPREAD_OUT"},
 }};
 
 [[nodiscard]] bool iequals(const std::string_view left, const std::string_view right) noexcept {
@@ -545,14 +549,15 @@ core::Result<void> validate_ability_profile(const UnitAbilityProfile& profile) {
             return invalid("wingman replenishment requires an authored team" + type);
         const bool spawns = ability.kind == AbilityKind::harmonic_bomb || ability.kind == AbilityKind::weaken_enemy
             || ability.kind == AbilityKind::cluster_bomb || ability.kind == AbilityKind::fow_reveal_ping
-            || ability.kind == AbilityKind::self_destruct;
+            || ability.kind == AbilityKind::self_destruct || space_spawned_object_kind(ability.kind);
         if (ability.unresolved_spawn && (!spawns || ability.spawned))
             return invalid("inconsistent unresolved spawned reference" + type);
         if (ability.spawned_object_type != 0 && ((ability.kind != AbilityKind::fow_reveal_ping
                 && ability.kind != AbilityKind::self_destruct) || ability.spawned || ability.unresolved_spawn))
             return invalid("inconsistent spawned game object (WFP-02, WSD-14)" + type);
         if ((ability.kind == AbilityKind::harmonic_bomb || ability.kind == AbilityKind::weaken_enemy
-            || ability.kind == AbilityKind::cluster_bomb || ability.kind == AbilityKind::fow_reveal_ping)
+            || ability.kind == AbilityKind::cluster_bomb || ability.kind == AbilityKind::fow_reveal_ping
+            || space_spawned_object_kind(ability.kind))
             && !ability.unresolved_spawn && ability.spawned_object_type == 0) {
             if (!ability.spawned || ability.spawned->type == 0 || ability.spawned->damage.raw() < 0
                 || ability.spawned->countdown_frames > max_ability_frames || ability.spawned->reach.raw() < 0
@@ -571,6 +576,12 @@ core::Result<void> validate_ability_profile(const UnitAbilityProfile& profile) {
             // WFP-02: this creates the authored object; REVEAL is that object's independent behaviour.
             if (ability.kind == AbilityKind::fow_reveal_ping && spawn.ring_count != 0)
                 return invalid("reveal ping cannot use a cluster ring (WFP-02)" + type);
+            const auto& invulnerability = ability.spawned->invulnerability;
+            const auto& heal = ability.spawned->heal;
+            if ((invulnerability.on_detonation && (invulnerability.radius.raw() < 0
+                    || invulnerability.radius.raw() > 65536 * one_raw || invulnerability.duration_frames > max_ability_frames))
+                || (heal.on_detonation && (heal.radius.raw() < 0 || heal.radius.raw() > 65536 * one_raw)))
+                return invalid("invalid invulnerability or instant-heal projectile data (#10843)" + type);
             const auto& weaken = ability.spawned->weaken;
             if (weaken.on_detonation && (weaken.radius.raw() <= 0 || weaken.radius.raw() > 65536 * one_raw
                 || weaken.duration_frames == 0 || weaken.duration_frames > max_ability_frames || weaken.categories == 0
@@ -862,7 +873,8 @@ AbilitySwitch activate_ability(const AbilityProfile& profile, AbilitySlot& slot,
     return {true, speed_switches(profile)};
 }
 
-AbilitySwitch deactivate_ability(const AbilityProfile& profile, AbilitySlot& slot, const std::uint64_t tick) noexcept {
+AbilitySwitch deactivate_ability(const AbilityProfile& profile, AbilitySlot& slot, const std::uint64_t tick,
+    const std::optional<std::uint32_t> recharge_frames) noexcept {
     if (!slot.active) return {};
     slot.active = false;
     if (profile.recharge_at_activation) { // WLD-06: switching off early changes nothing about the countdown
@@ -873,7 +885,7 @@ AbilitySwitch deactivate_ability(const AbilityProfile& profile, AbilitySlot& slo
     // recharges for the share of its duration that ran, rounded half up (none in its first tick).
     if (slot.expires_tick != 0 && profile.expiration_frames != 0) {
         const auto elapsed = std::min<std::uint64_t>(tick - slot.started_tick, profile.expiration_frames);
-        const auto frames = (2 * elapsed * profile.recharge_frames + profile.expiration_frames)
+        const auto frames = (2 * elapsed * recharge_frames.value_or(profile.recharge_frames) + profile.expiration_frames)
             / (2 * static_cast<std::uint64_t>(profile.expiration_frames));
         slot.ready_tick = tick + frames;
     }

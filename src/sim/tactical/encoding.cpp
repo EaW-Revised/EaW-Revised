@@ -977,10 +977,13 @@ core::Result<void> validate_command_shape(
     if (const auto* ability = std::get_if<AbilityPayload>(&command.payload)) {
         const auto kind = static_cast<std::uint8_t>(ability->ability);
         const auto action = static_cast<std::uint8_t>(ability->action);
-        // A space battle names only the 32 space kinds: the land-only values are as unknown there as they were before the
-        // land vocabulary existed.
+        // A space battle names only the 32 space kinds, the two spawned-object kinds of #10843 (TARGETED_INVULNERABILITY,
+        // AREA_EFFECT_HEAL) and SPREAD_OUT (#10844): the other land-only values are as unknown there as they were before
+        // the land vocabulary existed.
+        const bool space_kind = kind <= static_cast<std::uint8_t>(AbilityKind::lucky_shot)
+            || space_spawned_object_kind(ability->ability) || ability->ability == AbilityKind::spread_out;
         if (kind == 0 || to_string(ability->ability) == "NONE" || action == 0
-            || (!land_domain && kind > static_cast<std::uint8_t>(AbilityKind::lucky_shot))
+            || (!land_domain && !space_kind)
             || action > static_cast<std::uint8_t>(AbilityAction::autofire_off)) {
             return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
                 std::string(context) + ": unknown ability or ability action", logical_path));

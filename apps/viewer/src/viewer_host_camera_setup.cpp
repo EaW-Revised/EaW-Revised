@@ -1,5 +1,6 @@
 #include "viewer_host_internal.hpp"
 #include "root_resize_settle.hpp"
+#include "frame_diag.hpp"
 
 #include "match_chat_overlay.hpp"
 #include "settings_store.hpp"
@@ -195,6 +196,7 @@ void ViewerHost::on_map_viewport_size_changed() {
 }
 
 void ViewerHost::on_skirmish_start() {
+    cancel_solo_preparation();
     if (skirmish_setup_) skirmish_setup_->request_start();
 }
 
@@ -360,6 +362,8 @@ void ViewerHost::_notification(const int what) {
             exit_watchdog_exit_code() = 2;
             get_tree()->quit(2);
         }
+        // --eawr-frame-diag-csv: the recorded frames of the whole run (front end, galaxy and battles), once, at the end.
+        FrameDiag::instance().write_files();
         // #8382: the game keeps its own window place (monitor and position) for the next start.
         if (window_memory_settings_) save_window_memory(*window_memory_settings_);
         break;
@@ -391,7 +395,14 @@ void ViewerHost::_notification(const int what) {
     case NOTIFICATION_WM_WINDOW_FOCUS_OUT:
         if (auto* input = Input::get_singleton()) input->set_mouse_mode(Input::MOUSE_MODE_VISIBLE);
         world_capture_.clear(); break;
-    case NOTIFICATION_WM_MOUSE_EXIT: world_capture_.clear(); break;
+    case NOTIFICATION_WM_MOUSE_EXIT: {
+        const bool selecting = galactic_mode_ ? galactic_mode_->pointer_left() : map_mode_ && map_mode_->pointer_left();
+        const bool keep_left = selecting && world_capture_.holds(MOUSE_BUTTON_LEFT);
+        world_capture_.clear();
+        // Keep routing the selection's motion and release before the HUD, including after re-entry.
+        if (keep_left) world_capture_.pressed(MOUSE_BUTTON_LEFT);
+        break;
+    }
     default: break;
     }
     if (what == NOTIFICATION_APPLICATION_FOCUS_IN || what == NOTIFICATION_WM_WINDOW_FOCUS_IN) {
@@ -404,7 +415,6 @@ void ViewerHost::_notification(const int what) {
         case NOTIFICATION_WM_WINDOW_FOCUS_OUT: galactic_mode_->cancel_input(); break;
         case NOTIFICATION_APPLICATION_FOCUS_IN:
         case NOTIFICATION_WM_WINDOW_FOCUS_IN: galactic_mode_->focus(true); break;
-        case NOTIFICATION_WM_MOUSE_EXIT: galactic_mode_->pointer_left(); break;
         default: break;
         }
         return;
@@ -415,7 +425,6 @@ void ViewerHost::_notification(const int what) {
         case NOTIFICATION_WM_WINDOW_FOCUS_OUT: map_mode_->focus(false); break;
         case NOTIFICATION_APPLICATION_FOCUS_IN:
         case NOTIFICATION_WM_WINDOW_FOCUS_IN: map_mode_->focus(true); break;
-        case NOTIFICATION_WM_MOUSE_EXIT: map_mode_->pointer_left(); break;
         default: break;
         }
         return;

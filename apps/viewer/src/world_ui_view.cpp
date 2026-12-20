@@ -101,6 +101,8 @@ void WorldUiView::draw(const Frame& frame, const RID canvas_item) {
         ability_rows_.clear();
         group_rows_.clear();
         reticle_rects_.clear();
+        tracked_reticles_ = 0;
+        tooltip_hit_.reset();
         return;
     }
     if (frame.units == nullptr || frame.selection == nullptr || frame.live == nullptr || !frame.project) return;

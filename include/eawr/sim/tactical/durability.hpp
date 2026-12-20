@@ -67,6 +67,9 @@ struct DamageRules {
     // no_type_index (no table entry) leaves the multiplier at 1.
     std::uint32_t default_damage_type{no_type_index};
     math::Fixed ion_storm_disable_seconds{}; // WHZ-31, Ion_Storm_Shield_Disable_Time
+    // WTA-30: the share of maximum hull plus maximum shield each remembered attacker loses per
+    // service, AI_SpaceThreatDecayStep. Empty (land tables): no unit remembers its attackers.
+    std::optional<math::Fixed> attacker_decay{};
     // WCC-41: immutable type membership, shared by every damage delivery route.
     math::Fixed under_construction_multiplier{math::Fixed::from_raw(math::Fixed::scale)};
     std::vector<TypeId> under_construction_types; // sorted, unique TACTICAL_UNDER_CONSTRUCTION types
@@ -193,6 +196,13 @@ void normalize_durability(DurabilityTable& owned, core::LoadNoteBuffer& notes);
 // (one rounding per product). Unsupported maxima saturate to the representable range.
 [[nodiscard]] core::Result<DurabilityProfile> scale_profile(const DurabilityProfile& profile, const DifficultyScale& factors);
 
+// WTA-30: the hull and shield one attacker (a craft's squadron for a craft) took, less the decay.
+struct AttackerDamage {
+    EntityId attacker{};
+    math::Fixed amount{};
+    friend constexpr bool operator==(const AttackerDamage&, const AttackerDamage&) noexcept = default;
+};
+
 // A durable unit's health: its hull and each hardpoint's health by index (zero for a hardpoint
 // that is not destroyable). Hashed state.
 struct DurabilityState {
@@ -217,8 +227,15 @@ struct DurabilityState {
     // rate window last closed, and the last window's rate per second. Hashed in the DTRK block.
     math::Fixed window_damage{};
     math::Fixed damage_rate{};
+    std::vector<AttackerDamage> attackers; // WTA-30, ascending attacker, every amount above zero; hashed in the DATK block
     friend bool operator==(const DurabilityState&, const DurabilityState&) = default;
 };
+
+// WTA-30: adds one hit's loss to `attacker`'s entry.
+void remember_attacker(DurabilityState& state, EntityId attacker, math::Fixed lost);
+[[nodiscard]] bool damaged_by(const DurabilityState& state, EntityId attacker) noexcept;
+// One service (WCC-82's 30 frames): every entry loses its share of the unit's maximum health and leaves at zero.
+void decay_attackers(const DurabilityProfile& profile, math::Fixed share, DurabilityState& state) noexcept;
 
 // Every unit starts at full hull, hardpoint health, shield and energy (HD-01, DG-13, EN-01).
 [[nodiscard]] DurabilityState full_durability(const DurabilityProfile& profile);

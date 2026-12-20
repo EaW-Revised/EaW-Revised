@@ -169,6 +169,15 @@ void run_sandbox() {
     expect_create_error("local x = io.open", "", "io is absent");
     expect_create_error("require('Missing')", auth::codes::module_rejected, "unlisted module");
     expect_create_error("require('../Main')", auth::codes::module_rejected, "path escape");
+    for (const char* script : {"require('./../Main')", "require('.//../Main')", "require('Sub/./../../Main')"}) {
+        expect_create_error(script, auth::codes::module_rejected, script);
+    }
+    // A ".." name that folds onto the requiring module is refused, not loaded again without end.
+    for (const char* script : {"require('Sub/../Main')", "pcall(function() end); local function f() require('Sub/./../Main') end f()"}) {
+        expect_create_error(script, auth::codes::module_rejected, script);
+    }
+    Session nested = make_session({{"Main.lua", "require('Library/Inner')"}, {"Library/Inner.lua", "require('Sub/../Inner')"}});
+    expect(contains(run_script(nested), auth::codes::module_rejected), "a required module folding onto itself");
     expect_create_error("local t = getmetatable(GetEvent); t.__index = nil", "", "binding metatable is guarded");
     expect_create_error("collectgarbage('count')", "bad argument", "collectgarbage options other than a number");
     expect_create_error("local x = {}; x[x] = 1; table.sort({3, 1, 2}, function(a, b) x[1] = 2; return a < b end)",

@@ -383,6 +383,7 @@ public:
     // when its instance is (re)created; (1, 1, 1) ends it. Surfaces whose
     // shader has no such uniform are unchanged.
     void set_light_scale(sim::EntityId entity_id, const std::array<float, 3>& rgb);
+    void set_tread_offset(sim::EntityId entity_id, const std::array<float, 2>& offset);
     // WBP-50: stored RGB ownership colour, consumed only inside each shader's
     // colourise mask. Shared materials and noncolourising surfaces stay intact.
     // Holds across absence/recreation; unchanged values send no renderer update.
@@ -763,7 +764,10 @@ public:
     // While fog is enabled the consumer attaches at once; if its fog variant
     // fails, the declaration fails with that EAWR-RENDER-0007 diagnostic and
     // the asset stays undeclared on its default material.
-    [[nodiscard]] core::Result<void> declare_fog_consumer(sim::AssetId asset_id);
+    // LC-87: only static land scenery passes a tint. This selects the
+    // surface filter on the legacy material, never an instance to draw.
+    [[nodiscard]] core::Result<void> declare_fog_consumer(sim::AssetId asset_id,
+        std::optional<assets::Vec3f> land_prop_rgb = std::nullopt);
     // The caller owns both RIDs and must unregister before freeing either.
     // Declarations survive disable/enable for as long as those RIDs remain live.
     // A registration that cannot attach to enabled fog fails and is not kept.

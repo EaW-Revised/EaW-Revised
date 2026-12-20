@@ -665,6 +665,7 @@ bool LiveSessionView::start(std::string& failure) {
 
 bool LiveSessionView::begin_start(std::string& failure, const bool offload) {
     core::load_profile::Scope load_scope(core::load_profile::Phase::session);
+    standalone_land_session_ = nullptr;
     start_loading_ = false;
     if (!setup_ || !content_) {
         failure = "the live session was not prepared";
@@ -950,6 +951,8 @@ bool LiveSessionView::finish_start(std::string& failure) {
     }
     if (land_content_) {
         bind_land_roster(*live.value());
+        if (!options_.lan && !replay_ && !view_only() && !observer_multiplayer())
+            standalone_land_session_ = live.value().get();
         // HCB-12 (#9426): the faction beacon models of a land battle follow the roster, like the space ones follow the units.
         prepare_beacon_models(arrival_slots_.catalog);
     }

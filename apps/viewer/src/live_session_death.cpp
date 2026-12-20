@@ -171,6 +171,7 @@ std::optional<LiveSessionView::DeathClone> LiveSessionView::prepare_death_clone(
     bool removed = false;
     DeathClone death{.ship = placed_ships_.size(), .type = *clone_type, .clip = {}};
     death.own_type = *clone_type == unit_type;
+    death.infantry_copy = infantry && death.own_type;
     if (!clone) {
         status = "clone type not in the catalog";
     } else {

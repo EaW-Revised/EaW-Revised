@@ -4,6 +4,7 @@
 #include "../script/foc/mode_time.hpp"
 #include "../script/foc/story_plot_bindings.hpp"
 #include "eawr/battle/start.hpp"
+#include "eawr/campaign/story_rewards_live.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
 #include "eawr/script/numeric/q24_boundary.hpp"
 #include "eawr/sim/world.hpp"
@@ -61,9 +62,13 @@ struct StoryBattleRuntime::State {
     bool escape_pending{};  // WST-122: the player's Escape, delivered to the script at the next story service
     // This tick's battle commands and presentation, made before the service and appended after it.
     std::vector<auth::ScriptCommand> commands;
+    std::vector<std::pair<tt::PlayerId, std::string>> switching; // WGS-136: SWITCH_CONTROL rewards not handed to the AI yet
+    std::vector<std::pair<tt::PlayerId, std::string>> switched;  // and the ones it took (saved)
     std::vector<std::string> notes;
     std::set<std::string> noted;
     std::map<tt::PlayerId, std::string> faction_of; // the first faction name of each player, for STORY_VICTORY
+    std::shared_ptr<const std::vector<std::pair<std::string, tt::TypeId>>> types;
+    const tt::TacticalSession* battle{}; // the battle being served; set only while the plot's rewards run
 
     void note(std::string text) { if (noted.insert(text).second) notes.push_back(std::move(text)); }
     std::optional<tt::PlayerId> player_of(std::string_view faction) const {
@@ -80,6 +85,24 @@ struct StoryBattleRuntime::State {
     }
     void world(tt::StoryCommand action, tt::PlayerId player, bool flag) {
         command(foc::verb_story_world, {number(spec.owner), number(static_cast<std::int64_t>(action)), number(player), number(flag ? 1 : 0)});
+    }
+    // WST-40 CHANGE_OWNER in a battle: the objects of the named type change owner through the order a script's Change_Owner
+    // sends (TL-12: a squadron moves whole), in ascending identity order.
+    void change_owner(const st::Triggered& record) {
+        const auto name = st::upper(token(record, 0));
+        const auto player = player_of(token(record, 1));
+        if (name.empty() || !player) { note("CHANGE_OWNER needs a type and a faction of this battle: " + name + " " + token(record, 1)); return; }
+        if (!battle || !types) { note("CHANGE_OWNER: the battle's types are not known"); return; }
+        const auto type = std::lower_bound(types->begin(), types->end(), name,
+            [](const auto& entry, const std::string& value) { return entry.first < value; });
+        if (type == types->end() || type->first != name) { note("CHANGE_OWNER names no type of this battle: " + name); return; }
+        std::vector<sim::EntityId> matches;
+        for (const auto& unit : battle->units()) if (unit.type_id == type->second) matches.push_back(unit.entity_id);
+        std::sort(matches.begin(), matches.end());
+        matches.resize(change_owner_count(token(record, 2), matches.size()));
+        for (const auto id : matches)
+            command(foc::verb_change_owner, {number(spec.owner), auth::Value{auth::Handle{foc::handle_game_object, id}},
+                auth::Value{auth::Handle{foc::handle_player, *player}}});
     }
     void ability_lock(std::string unit, std::string ability, tt::PlayerId player, bool locked) {
         command(foc::verb_story_world, {number(spec.owner), number(static_cast<std::int64_t>(tt::StoryCommand::ability_lock)),
@@ -128,6 +151,12 @@ core::Result<void> apply_rewards(RuntimeState& state, const unsigned depth) {
             const auto flag = integer(token(record, 0));
             if (!flag) continue;
             state.world(*flag == 0 ? tt::StoryCommand::victory_wait : tt::StoryCommand::victory_release, 0, false);
+        } else if (type == "SWITCH_CONTROL") { // WGS-136
+            const auto player = state.player_of(token(record, 0));
+            if (!player || token(record, 1).empty()) { state.note("SWITCH_CONTROL needs a faction of this battle and an AI player type"); continue; }
+            state.switching.emplace_back(*player, token(record, 1));
+        } else if (type == "CHANGE_OWNER") {
+            state.change_owner(record);
         } else if (type == "DISABLE_RETREAT") {
             const auto player = state.player_of(token(record, 0));
             const auto flag = integer(token(record, 1));
@@ -195,7 +224,8 @@ public:
             Writer out;
             const auto& story = state_->engine->state();
             out(std::string(save_tag), inner.value(), story, story.edits, story.ai_flags, story.counters, story.speech,
-                story.ability_locks, state_->victory_noticed);
+                story.ability_locks, story.retreat_blocked, state_->victory_noticed);
+            if (!state_->switched.empty()) out(state_->switched);
             return Result::success(std::move(out.bytes));
         } catch (const std::exception& error) { return Result::failure(problem(error.what())); }
     }
@@ -204,18 +234,23 @@ public:
         std::optional<std::vector<std::uint8_t>> inner;
         st::State story;
         bool noticed{};
+        std::vector<std::pair<tt::PlayerId, std::string>> switched;
         try {
             using namespace sim::galactic::checkpoint_detail;
             Reader in(bytes);
             std::string tag;
             in(tag);
             if (tag != save_tag) return core::Result<void>::failure(problem("the saved battle is not a story battle of this build"));
-            in(inner, story, story.edits, story.ai_flags, story.counters, story.speech, story.ability_locks, noticed);
+            in(inner, story, story.edits, story.ai_flags, story.counters, story.speech, story.ability_locks, story.retreat_blocked, noticed);
+            if (in.remaining()) in(switched);
             if (in.remaining()) return core::Result<void>::failure(problem("trailing bytes in the saved story battle"));
         } catch (const std::exception& error) { return core::Result<void>::failure(problem(error.what())); }
         if (inner) if (auto restored = inner_->restore_native(*inner, world, scripts); !restored) return restored;
         if (auto restored = state_->engine->restore(std::move(story)); !restored) return restored;
         state_->victory_noticed = noticed;
+        for (const auto& [player, type] : switched)
+            if (!inner_->admit_battle_ai(player, type)) return core::Result<void>::failure(problem("the saved AI control switch cannot be applied"));
+        state_->switched = std::move(switched);
         return core::Result<void>::success();
     }
 
@@ -229,6 +264,11 @@ public:
         auto options = inner_->before_service(executor, world, tick, scripts);
         if (!options) return options;
         if (auto served = serve(world, tick, scripts); !served) return Result::failure(served.error());
+        for (auto& [player, type] : std::exchange(state_->switching, {})) {
+            if (inner_->admit_battle_ai(player, type)) state_->switched.emplace_back(player, std::move(type));
+            // "Human", a runtime-filled type, and a side that already runs another AI player are not built.
+            else state_->note("SWITCH_CONTROL to " + type + " is not applied in this battle: no AI player of that type was prepared");
+        }
         // L-29: the story script's threads run only on its pumps (serve); its calls still arrive every tick (WST-16).
         options.value().host_paced = [paced = std::move(options.value().host_paced)](std::uint64_t instance) {
             return instance == foc::story_battle_instance || (paced && paced(instance));
@@ -375,7 +415,10 @@ private:
         if (!time) return core::Result<void>::failure(time.error());
         if (auto served = engine.service(time.value(), false); !served) return served;
         if (auto served = engine.service_destroyed(Forces(world)); !served) return served;
-        if (auto applied = apply_rewards(state); !applied) return applied;
+        state.battle = &world;
+        const auto rewarded = apply_rewards(state);
+        state.battle = nullptr;
+        if (!rewarded) return rewarded;
         return deliver(engine.take_script_calls());
     }
 
@@ -427,6 +470,19 @@ core::Result<std::shared_ptr<StoryBattleRuntime>> StoryBattleRuntime::create(Spe
 std::shared_ptr<const foc::StoryPlotLink> StoryBattleRuntime::link() const { return state_->link; }
 const st::Engine& StoryBattleRuntime::engine() const { return *state_->engine; }
 const std::string& StoryBattleRuntime::plot() const { return state_->spec.plot; }
+std::vector<std::pair<std::string, std::string>> StoryBattleRuntime::control_switches() const {
+    std::vector<std::pair<std::string, std::string>> out;
+    for (const auto& subplot : state_->spec.subplots)
+        for (const auto& event : subplot.events) {
+            if (event.reward_type != "SWITCH_CONTROL") continue;
+            const auto slot = [&](std::size_t at) {
+                return event.reward_params[at].empty() ? std::string{} : std::string(trimmed(event.reward_params[at].front()));
+            };
+            if (const auto faction = slot(0), type = slot(1); !faction.empty() && !type.empty()) out.emplace_back(faction, type);
+        }
+    return out;
+}
+void StoryBattleRuntime::set_types(std::shared_ptr<const std::vector<std::pair<std::string, tt::TypeId>>> types) { state_->types = std::move(types); }
 std::vector<std::string> StoryBattleRuntime::take_notes() { return std::exchange(state_->notes, {}); }
 
 core::Result<void> StoryBattleRuntime::speech_finished(const std::uint64_t line) {

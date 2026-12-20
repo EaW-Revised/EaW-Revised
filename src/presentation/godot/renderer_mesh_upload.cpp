@@ -400,6 +400,7 @@ bool GodotRenderer::Impl::apply_texture_drop(RenderingServer& rendering, const s
         has_billboard = has_billboard || mode == 1 || mode == 2 || mode == 3 || mode == 6 || mode == 7;
     }
     if (has_billboard) {
+        billboard_candidates_stale_ = true;
         billboard_pose_.prepare(source.bones.size());
         auto player = animation::Player::create(source.original);
         if (!player) return false;

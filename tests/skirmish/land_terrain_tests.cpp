@@ -122,6 +122,7 @@ void contracts() {
     map.water_records[0].fields[1] = field(0x15, std::bit_cast<std::uint32_t>(1.0F));
     wet = skirmish::load_land_terrain(map);
     expect(wet && wet.value().surface_at({}, {}) == 4, "submerged terrain uses water surface");
+    expect(wet && wet.value().vertex_surface_at({}, {}) == 12, "water leaves the underlying good-ground vertex intact");
     for (const auto mode : {2U, 3U}) {
         map.water_records[0].fields[0] = field(0x16, mode);
         wet = skirmish::load_land_terrain(map);
@@ -145,6 +146,47 @@ void contracts() {
     const auto nearest = skirmish::load_land_terrain(map);
     expect(nearest && nearest.value().surface_at(whole(9), {}) == 12
         && nearest.value().surface_at(whole(11), {}) == 99, "surface selects nearest vertex instead of bilinear material");
+    map.terrain->materials[1].fields[0] = field(0x14, 13);
+    const auto high = skirmish::load_land_terrain(map);
+    expect(high && nearest && high.value().identity() != nearest.value().identity(),
+        "changing just the surface of a referenced material changes terrain identity");
+    if (!high) return;
+    const auto& grid = high.value();
+    expect(grid.vertex_surface_at(whole(11), {}) == 13 && grid.vertex_surface_at(whole(9), {}) == 12,
+        "high and good ground resolve by vertex in reverse order");
+    expect(grid.vertex_surface_at(whole(40), whole(40)) == 12 && !grid.vertex_surface_at({}, whole(-1))
+        && !grid.vertex_surface_at(whole(41), {}), "vertex queries include the last sample and reject positions outside the grid");
+    map.terrain->materials[0].fields[0] = field(0x14, 0);
+    const auto bare = skirmish::load_land_terrain(map);
+    expect(bare && bare.value().vertex_surface_at(whole(9), {}) == 0 && bare.value().vertex_surface_at(whole(11), {}) == 13,
+        "default ground and adjacent high ground retain their own values");
+
+    // LC-21: permuted descriptors, with ordinary grass at the origin and a plane above it.
+    map = fixture();
+    auto& source = *map.terrain;
+    source.materials.clear();
+    for (const auto surface : {11U, 1U, 10U, 9U, 99U, 12U, 13U, 6U}) {
+        assets::TerrainMaterial material;
+        material.fields.push_back(field(0x14, surface));
+        source.materials.push_back(material);
+    }
+    const std::uint8_t slots[] = {1, 3, 4, 2, 1, 5, 6, 7, 0};
+    for (std::size_t i = 0; i < source.samples.size(); ++i) source.samples[i].material_slot = slots[i];
+    map.water_records.push_back({"1/257/0", 0, {field(0x16, 1), field(0x15, std::bit_cast<std::uint32_t>(300.0F))}});
+    const auto covered = skirmish::load_land_terrain(map);
+    expect(bool(covered), "LC-21: submerged cover grid loads");
+    if (!covered) return;
+    const auto& ground = covered.value();
+    const auto below = Fixed::from_raw(whole(10).raw() - 1);
+    expect(!ground.provides_cover_at(below, below) && ground.provides_cover_at(whole(10), below)
+        && ground.provides_cover_at(below, whole(10)) && !ground.provides_cover_at(whole(10), whole(10)),
+        "LC-21: closest vertex rounds each axis up at the tie");
+    expect(ground.surface_at(whole(40), whole(40)) == 4 && ground.provides_cover_at(whole(41), whole(41))
+        && ground.provides_cover_at(whole(-1), whole(20)) && ground.provides_cover_at(whole(20), whole(-1)),
+        "LC-21: edge clamp keeps all three cover materials beneath water");
+    expect(!ground.provides_cover_at(whole(41), {}) && !ground.provides_cover_at(whole(40), whole(20))
+        && !ground.provides_cover_at({}, whole(40)) && !ground.provides_cover_at(whole(20), whole(40)),
+        "LC-21: unknown, good ground, high ground and mud give no material cover");
 }
 // ---- LandTerrain::segment_intersection (LR2-15/16, LR2-C8) ----
 double real(const Fixed value) { return static_cast<double>(value.raw()) / static_cast<double>(Fixed::scale); }

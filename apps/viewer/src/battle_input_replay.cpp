@@ -13,7 +13,9 @@
 #include <godot_cpp/classes/input_event_mouse_motion.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
+#include <godot_cpp/classes/scene_tree.hpp>
 #include <godot_cpp/classes/viewport.hpp>
+#include <godot_cpp/classes/window.hpp>
 #include <godot_cpp/classes/world2d.hpp>
 
 #include <algorithm>
@@ -75,14 +77,34 @@ void BattleInput::replay(const LiveSessionView::ScriptedInput& scripted, LiveSes
     };
     const std::string name = "scripted " + scripted.kind
         + (scripted.frame ? " at frame " + std::to_string(*scripted.frame) : " at tick " + std::to_string(scripted.tick));
+    if (scripted.kind == "window") {
+        if (!host_ || !host_->get_tree()) return;
+        // Exercise the same notification path as a native window crossing.
+        host_->get_tree()->get_root()->propagate_notification(scripted.key == "exit"
+            ? Node::NOTIFICATION_WM_MOUSE_EXIT : Node::NOTIFICATION_WM_MOUSE_ENTER);
+        ++scripted_fired_;
+        return;
+    }
     if (scripted.kind == "wheel") {
+        std::array<float, 2> at{viewport_[0] * 0.5F, viewport_[1] * 0.5F};
+        if (scripted.key.ends_with("@cursor")) {
+            if (!pointer_ || !frame_ || camera_sample_pending_) {
+                note(name + ": cursor or camera sample unavailable");
+                return;
+            }
+            // Freeze the observed viewport pixel for both edges. Never approach the target again.
+            at = *pointer_;
+            scripted_points_.push_back({scripted.kind, scripted.tick, at, {}});
+            camera_samples_.push_back({name + " before", *frame_});
+            camera_sample_pending_ = name;
+        }
         for (const bool pressed : {true, false}) {
             Ref<InputEventMouseButton> event;
             event.instantiate();
-            event->set_button_index(scripted.key == "in" ? MOUSE_BUTTON_WHEEL_UP : MOUSE_BUTTON_WHEEL_DOWN);
+            event->set_button_index(scripted.key.starts_with("in") ? MOUSE_BUTTON_WHEEL_UP : MOUSE_BUTTON_WHEEL_DOWN);
             event->set_pressed(pressed);
             event->set_factor(1.0F);
-            event->set_position(win(viewport_[0] * 0.5F, viewport_[1] * 0.5F));
+            event->set_position(win(at[0], at[1]));
             event->set_global_position(event->get_position());
             engine->parse_input_event(event);
         }

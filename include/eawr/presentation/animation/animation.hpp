@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -125,6 +126,10 @@ public:
     [[nodiscard]] bool blend_compatible(const Player& other) const noexcept;
     [[nodiscard]] core::Result<void> sample_blend(std::uint64_t position, const Player& other,
         std::uint64_t other_position, std::uint32_t subdivisions, float weight, Pose& output) const;
+    // Blend from a frozen, possibly already blended sample. The caller must first verify
+    // blend_compatible with its source player. Visibility belongs to the incoming clip.
+    [[nodiscard]] core::Result<void> sample_transition(std::uint64_t position, std::uint32_t subdivisions,
+        std::span<const BonePose> previous, float weight, Pose& output) const;
     [[nodiscard]] std::uint32_t playable_frames() const noexcept;
     [[nodiscard]] float frames_per_second() const noexcept;
 

@@ -19,6 +19,8 @@ def function(path, signature):
 
 
 HARNESS = r"""
+#include "eawr/presentation/animation/land_treads.hpp"
+#include "eawr/sim/math/geometry.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -48,6 +50,7 @@ inline void begin_fighter_frame(std::uint64_t) {}
 namespace diagnostic_switches { struct Switches { bool particles{}, turrets{}, skeletons{}, shadows{}; }; inline Switches active{}; }
 struct FrameTimer { explicit FrameTimer(double*, bool = false) {} void finish() {} };
 namespace sim { using EntityId = std::uint64_t; using AssetId = std::uint64_t;
+namespace math = eawr::sim::math;
 struct RenderInstance { EntityId entity_id{}; AssetId asset_id{}; };
 }
 namespace core {
@@ -61,14 +64,27 @@ template<class T> struct Result {
 };
 }
 namespace animation {
+namespace land_treads = eawr::presentation::animation::land_treads;
 using Matrix = std::array<float, 16>;
 struct BonePose { Matrix skin_asset{}, model_asset{}; bool visible = true; };
 struct Pose { std::vector<BonePose> bones; };
 struct ClipPosition { std::uint64_t position{}; std::uint32_t subdivisions = 1;
     friend bool operator==(const ClipPosition&, const ClipPosition&) = default; };
 struct DeathFrame { ClipPosition position; float blend_from{}; bool shown = true; };
+namespace clip_types { constexpr std::size_t idle = 0, attack_idle = 6; }
+enum class DeathStart { removed, play };
+DeathStart death_start(bool bound, bool) { return bound ? DeathStart::play : DeathStart::removed; }
 struct Player {
     bool visible_end{};
+    int skeleton{};
+    std::size_t bone_count() const { return 2; }
+    bool blend_compatible(const Player& other) const { return skeleton == other.skeleton; }
+    core::Result<int> sample_transition(std::uint64_t, std::uint32_t, std::span<const BonePose> previous,
+                                       float weight, Pose& output) const {
+        assert(weight == 1.0F);
+        output.bones.assign(previous.begin(), previous.end());
+        return {0};
+    }
     mutable std::atomic<int> samples{};
     std::uint32_t playable_frames() const { return 3; }
     core::Result<int> sample_position(std::uint64_t position, std::uint32_t subdivisions, Pose& output) const;
@@ -113,6 +129,13 @@ struct Executor : particles::StepExecutor {
     }
 };
 struct GodotRenderer {
+    std::map<sim::EntityId, std::array<float,2>> offsets;
+    unsigned writes{};
+    void set_tread_offset(sim::EntityId entity, std::array<float,2> value) {
+        ++writes;
+        offsets[entity] = value;
+    }
+    std::map<sim::EntityId, float> submitted;
     std::map<sim::AssetId, std::vector<std::uint8_t>> usage;
     std::set<sim::EntityId> instances, palettes;
     std::map<sim::EntityId, std::array<float,3>> colours;
@@ -130,7 +153,8 @@ struct GodotRenderer {
     core::Result<int> set_prepared_skin_pose(sim::EntityId entity, sim::AssetId asset, const PreparedSkinPose& pose) {
         return set_skin_pose(entity, asset, pose.bones);
     }
-    core::Result<int> set_skin_pose(sim::EntityId entity, sim::AssetId, std::span<const animation::BonePose>) {
+    core::Result<int> set_skin_pose(sim::EntityId entity, sim::AssetId, std::span<const animation::BonePose> bones) {
+        submitted[entity] = bones[1].skin_asset[12];
         palettes.insert(entity); uploads.push_back(entity); return {0};
     }
     void forget_instance_pose(sim::EntityId id) { instances.erase(id); palettes.erase(id); colours.erase(id); }
@@ -140,8 +164,10 @@ struct GodotRenderer {
 };
 void prune_effect_clock_assets(std::vector<sim::AssetId>&, const std::vector<int>&) {}
 struct SpacePopulation {
+    struct LivePose { std::optional<int> turret{}; };
     struct LiveClipPose { std::size_t ship{}; animation::ClipPosition position{}; float blend_from{}; bool alternate{};
-        std::optional<std::size_t> land_type{}, outgoing_land_type{}; animation::ClipPosition outgoing_position{}; float land_blend{}; bool effects{}; };
+        std::optional<std::size_t> land_type{}, outgoing_land_type{}; animation::ClipPosition outgoing_position{}; float land_blend{}; bool effects{};
+        std::span<const animation::BonePose> last_stance{}; };
     struct GatedInstance {
         sim::RenderInstance instance; std::optional<std::size_t> live;
         std::optional<std::array<std::uint8_t,3>> colour;
@@ -173,8 +199,17 @@ struct SpacePopulation {
         std::span<const std::size_t> clips(std::size_t ship) const { return clips_[ship]; }
     } piece_index_;
     std::vector<bool> live_retired_, live_death_clone_, live_shown_;
+    struct Track {
+        sim::EntityId piece{};
+        std::uint32_t mesh{};
+        animation::land_treads::Drive drive{};
+        animation::land_treads::Motion motion{};
+    };
+    std::map<std::size_t, std::vector<Track>> land_treads_;
+    struct Ship { sim::EntityId live_entity{}; };
+    void pose_land_treads(GodotRenderer&);
     std::vector<std::set<std::uint32_t>> live_script_hidden_meshes_;
-    std::vector<std::optional<int>> live_transforms_;
+    std::vector<std::optional<sim::math::Mat3x4>> live_transforms_;
     std::vector<std::optional<std::size_t>> live_clips_, live_alternate_clips_;
     std::vector<std::shared_ptr<const animation::Player>> clips_;
     std::vector<std::vector<animation::BonePose>> contact_bones_;
@@ -193,7 +228,14 @@ struct SpacePopulation {
     const animation::Player* live_clip(std::size_t ship, bool = false) const {
         return ship < live_clips_.size() && live_clips_[ship] ? clips_[*live_clips_[ship]].get() : nullptr;
     }
-    const animation::Player* land_clip(std::size_t, std::size_t) const { return nullptr; }
+    using Placement = Ship;
+    struct Options { std::vector<Placement> placed_ships; } options_;
+    std::set<std::size_t> bound;
+    const animation::Player* land_clip(std::size_t ship, std::size_t type) const {
+        return bound.contains(type) ? live_clip(ship) : nullptr;
+    }
+    __STANCE__
+    std::span<const animation::BonePose> land_death_source(sim::EntityId, std::size_t, std::size_t, std::size_t) const noexcept;
     void rebuild_piece_index() {
         piece_index_.pieces_.assign(live_clips_.size(), {}); piece_index_.clips_.assign(live_clips_.size(), {});
         for (std::size_t i = 0; i < pieces_.size(); ++i) piece_index_.pieces_[*pieces_[i].live].push_back(i);
@@ -208,12 +250,75 @@ struct SpacePopulation {
     void restore_live_ship(GodotRenderer&, std::size_t);
 };
 using BattleScene = SpacePopulation;
+struct LiveSessionView {
+    struct DeathClone { std::size_t ship{}; bool remove_upon_death{}, infantry_copy{}; };
+    struct ActiveClone { sim::EntityId unit{}, death_tick{}; BattleScene::LivePose pose{};
+        std::optional<std::uint64_t> hidden_since{}; std::vector<animation::BonePose> last_stance{}; };
+    std::map<sim::EntityId, DeathClone> death_clones_;
+    std::vector<ActiveClone> active_clones_, retiring_clones_;
+    std::vector<std::string> retired_clone_rows_;
+    double presented_tick_{};
+    std::string json(const char* text) { return text; }
+    void retire_clones(BattleScene&, GodotRenderer&) {}
+    std::optional<animation::DeathFrame> clone_death_frame(const DeathClone&, const animation::Player*, std::uint64_t tick) {
+        return animation::DeathFrame{{tick,1}, tick == 0 ? 1.0F : 0.0F};
+    }
+    void compose_frame_wrecks(BattleScene&, GodotRenderer&, std::vector<BattleScene::LivePose>&,
+                              std::vector<BattleScene::LiveClipPose>&);
+};
 __FUNCTIONS__
+void tread_frames() {
+    SpacePopulation p;
+    GodotRenderer r;
+    using F = sim::math::Fixed;
+    sim::math::Mat3x4 transform;
+    transform.rows[0][1] = F::from_raw(-F::scale); // -Y points along world X
+    transform.rows[1][0] = F::from_raw(F::scale);
+    p.options_.placed_ships = {{100}, {101}};
+    p.live_transforms_ = {transform, transform};
+    p.live_retired_ = {false, false};
+    p.live_shown_ = {true, true};
+    p.live_script_hidden_meshes_.resize(2);
+    p.land_treads_[0] = {{8, 1, {1, 0.125}}, {9, 2, {-1, 0.125}}};
+    p.land_treads_[1] = {{18, 1, {1, 0.125}}, {19, 2, {-1, 0.125}}};
+    p.pose_land_treads(r);
+    p.live_transforms_[0]->rows[0][3] = F::from_raw(F::scale);
+    p.pose_land_treads(r);
+    p.pose_land_treads(r);
+    assert(r.writes == 6 && r.offsets.size() == 4);
+    assert(r.offsets.at(8)[0] == 0.125F && r.offsets.at(9)[0] == 0.125F);
+    assert(r.offsets.at(18)[0] == 0 && r.offsets.at(19)[0] == 0);
+    p.live_shown_[0] = false;
+    p.live_transforms_[0]->rows[0][3] = F::from_raw(10 * F::scale);
+    p.pose_land_treads(r);
+    assert(r.writes == 6);
+    p.live_shown_[0] = true;
+    p.pose_land_treads(r);
+    assert(r.offsets.at(8)[0] == 0.125F);
+    p.live_transforms_[0]->rows[0][0] = F::from_raw(-F::scale);
+    p.live_transforms_[0]->rows[1][0] = {};
+    p.live_transforms_[0]->rows[0][1] = {};
+    p.live_transforms_[0]->rows[1][1] = F::from_raw(-F::scale);
+    p.pose_land_treads(r);
+    const double arc = 0.125 * std::acos(-1.0) / 2;
+    assert(std::abs(r.offsets.at(8)[0] - (1.125 - arc)) < 1e-6);
+    assert(std::abs(r.offsets.at(9)[0] - (0.125 + arc)) < 1e-6);
+    p.live_script_hidden_meshes_[0].insert(1);
+    p.live_transforms_[0]->rows[1][3] = F::from_raw(F::scale);
+    p.pose_land_treads(r);
+    assert(std::abs(r.offsets.at(8)[0] - (1.125 - arc)) < 1e-6);
+    assert(std::abs(r.offsets.at(9)[0] - (0.25 + arc)) < 1e-6);
+    p.live_script_hidden_meshes_[0].clear();
+    p.options_.placed_ships[0].live_entity = 102;
+    p.pose_land_treads(r);
+    assert(r.offsets.at(8)[0] == 0 && r.offsets.at(9)[0] == 0);
+}
 int main() {
+    tread_frames();
     for (const unsigned workers : {1,2,4,8}) {
         Executor executor(workers); SpacePopulation population; GodotRenderer renderer;
         population.live_retired_.resize(260, false); population.live_death_clone_.resize(260, true);
-        population.live_shown_.resize(260, true); population.live_transforms_.resize(260, 1);
+        population.live_shown_.resize(260, true); population.live_transforms_.resize(260, sim::math::Mat3x4{});
         population.live_alternate_clips_.resize(260); population.contact_bones_.resize(260);
         for (std::size_t ship = 0; ship < 260; ++ship) {
             auto player = std::make_shared<animation::Player>(); player->visible_end = ship == 1;
@@ -271,6 +376,7 @@ int main() {
         assert(population.held_clip_bones(0,{3,1},0).size() == 2);
         assert(population.held_clip_bones(0,{1,1},0).empty()); // catch-up reads its own sample
         population.animated_instances_.push_back({10,100,0});
+        population.land_treads_[0] = {{10, 0, {1, 0.125}, {1000, {}, 0.875}}};
         population.retire_live_ship(renderer, 0, true);
         assert(population.live_retired_[0] && population.contact_bones_[0].empty());
         assert(population.animated_instances_.empty());
@@ -282,6 +388,8 @@ int main() {
         assert(population.piece_index_.pieces(0).empty() && population.piece_index_.clips(0).empty());
         assert(!population.live_clip_terminal_hidden(0) && renderer.released.empty());
         population.restore_live_ship(renderer, 0);
+        const auto& track = population.land_treads_.at(0).at(0);
+        assert(track.motion.phase == 0 && track.motion.owner == 0 && track.drive.cycles == 0.125);
         assert(!population.live_retired_[0] && population.piece_index_.pieces(0).size() == 1);
         assert(population.animated_instances_.size() == 1 && population.arrival_sample);
         assert(renderer.colours.at(10)[0] == 10.0F / 255.0F);
@@ -290,6 +398,7 @@ int main() {
         assert(retained->samples == 2 && !population.live_clip_terminal_hidden(0));
         // A later retirement really releases a nonreusable upload and player.
         population.retire_live_ship(renderer, 0, false);
+        assert(population.land_treads_.empty());
         assert(renderer.released == std::vector<sim::AssetId>{100} && !population.live_clip(0));
         // Sampling remains necessary for contacts even with no palette consumer.
         SpacePopulation contacts; GodotRenderer unused;
@@ -310,6 +419,58 @@ int main() {
         assert(contacts.pose_live_clips(unused, std::span(&contact_request,1), nullptr));
         assert(contact_player->samples == 2 && unused.uploads == std::vector<sim::EntityId>{42});
         assert(GodotRenderer::preparations == preparations && contacts.prepared_clips_.capacity() == capacity);
+
+        // A visible member is lost while posing. Only that occupant and skeleton can seed the copy.
+        contacts.options_.placed_ships.push_back({51});
+        contacts.bound = {5};
+        assert(!contacts.land_stance(0)); // ATTACK is not a standing fallback
+        contacts.bound.insert(6);
+        assert(contacts.land_stance(0) == 6);
+        contacts.bound.insert(0);
+        assert(contacts.land_stance(0) == 0);
+        contacts.live_clips_.push_back(1);
+        auto copy = std::make_shared<animation::Player>();
+        contacts.clips_.push_back(copy);
+        contacts.live_death_clone_.push_back(true); contacts.live_retired_.push_back(false);
+        contacts.contact_bones_.resize(2);
+        contacts.contact_bones_[0][1].visible = true;
+        contacts.contact_bones_[0][1].skin_asset[12] = 8.0F;
+        contacts.live_shown_[0] = false;
+        assert(contacts.land_death_source(51,0,5,1).empty());
+        contacts.live_shown_[0] = true;
+        assert(contacts.land_death_source(50,0,5,1).empty());
+        copy->skeleton = 1;
+        assert(contacts.land_death_source(51,0,5,1).empty()); // equal bone counts
+        copy->skeleton = 0;
+        const auto source = contacts.land_death_source(51,0,5,1);
+        assert(source.size() == 2);
+        LiveSessionView view;
+        view.death_clones_[51] = {1,false,true};
+        view.active_clones_.push_back({51,1});
+        view.active_clones_.front().last_stance.assign(source.begin(),source.end());
+        contacts.contact_bones_[0].clear(); // old slot no longer provides the pose
+        contacts.live_clip_instances_.push_back({1,43,101});
+        contacts.live_clip_instances_.push_back({1,44,102});
+        contacts.rebuild_piece_index();
+        std::vector<BattleScene::LiveClipPose> clips;
+        std::vector<BattleScene::LivePose> live;
+        view.compose_frame_wrecks(contacts,unused,live,clips);
+        assert(clips.size() == 1 && clips.front().blend_from == 1.0F);
+        assert(contacts.pose_live_clips(unused,clips,&executor));
+        assert(unused.submitted.at(43) == 8.0F && unused.submitted.at(44) == 8.0F);
+        assert(contacts.contact_bones_[1][1].skin_asset[12] == 8.0F);
+        unused.submitted.clear();
+        assert(contacts.pose_live_clips(unused,clips,nullptr));
+        assert(unused.submitted.at(43) == 8.0F && unused.submitted.at(44) == 8.0F);
+        clips.clear(); view.presented_tick_ = 1;
+        view.compose_frame_wrecks(contacts,unused,live,clips);
+        assert(clips.front().last_stance.empty() && view.active_clones_.front().last_stance.empty());
+        clips.clear(); view.presented_tick_ = 0;
+        view.compose_frame_wrecks(contacts,unused,live,clips);
+        assert(clips.front().blend_from == 0.0F); // no stance, sample DIE directly
+        clips.clear(); view.death_clones_[51].infantry_copy = false;
+        view.compose_frame_wrecks(contacts,unused,live,clips);
+        assert(clips.front().blend_from == 1.0F && clips.front().last_stance.empty());
     }
 }
 """
@@ -767,20 +928,27 @@ class TerminalWrecks(unittest.TestCase):
         if toolchain is None:
             self.skipTest('requires C++ compiler')
         path = 'apps/viewer/src/space_populate_animation.cpp'
-        signatures = ('bool SpacePopulation::live_clip_terminal_hidden(',
+        signatures = ('std::span<const animation::BonePose> SpacePopulation::land_death_source(',
+                      'bool SpacePopulation::live_clip_terminal_hidden(',
                       'std::span<const animation::BonePose> SpacePopulation::terminal_clip_bones(',
                       'std::span<const animation::BonePose> SpacePopulation::held_clip_bones(',
                       'void SpacePopulation::prepare_live_clip(',
                       'bool SpacePopulation::pose_live_clips(',
+                      'void SpacePopulation::pose_land_treads(',
                       'void SpacePopulation::retire_live_ship(',
                       'void SpacePopulation::restore_live_ship(')
-        harness = HARNESS.replace('__FUNCTIONS__', '\n'.join(function(path, signature) for signature in signatures))
+        scene = (ROOT / 'apps/viewer/src/battle_scene.hpp').read_text()
+        start = scene.index('std::optional<std::size_t> land_stance(')
+        harness = HARNESS.replace('__STANCE__', scene[start:scene.index('\n    }', start) + 6])
+        functions = [function(path, signature) for signature in signatures]
+        functions.append(function('apps/viewer/src/live_session_frame.cpp', 'void LiveSessionView::compose_frame_wrecks('))
+        harness = harness.replace('__FUNCTIONS__', '\n'.join(functions))
         with tempfile.TemporaryDirectory(prefix='eawr-terminal-wreck-') as temp:
             directory = Path(temp)
             cpp = directory / 'terminal_wreck.cpp'
             exe = directory / ('terminal_wreck.exe' if os.name == 'nt' else 'terminal_wreck')
             cpp.write_text(harness)
-            compile_fixture(toolchain, cpp, exe)
+            compile_fixture(toolchain, cpp, exe, include_dirs=(ROOT / 'include',))
             run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 

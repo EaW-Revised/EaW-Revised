@@ -439,9 +439,10 @@ bool TacticalHud::view_only() const noexcept { return state_->view_only; }
 void TacticalHud::set_order_handler(std::function<void(std::string_view)> handler) {
     state_->order_handler = std::move(handler);
 }
-void TacticalHud::set_order_mode(const std::string_view active) {
+void TacticalHud::set_order_mode(const std::string_view active, const bool enabled) {
     for (const auto& [name, button] : state_->order_buttons) {
-        button->set_order_selected(name == active);
+        if (button->is_disabled() == enabled) button->set_special_disabled(!enabled);
+        button->set_order_selected(enabled && name == active);
     }
 }
 
@@ -790,11 +791,17 @@ void TacticalHud::set_minimap(const MinimapView& view) {
     state.minimap_extents = view.extents;
     const auto looks = [this](const std::string_view type) -> const model::MinimapTypeLooks& { return minimap_looks(type); };
     const auto [width, height] = state.minimap->pixel_size();
-    state.minimap->set_hazards(view.hazards, view.extents, state.minimap_settings);
+    const auto& settings = state.minimap_settings;
+    if (!settings.land) state.minimap->set_hazards(view.hazards, view.extents, settings);
     state.minimap_fog.resize(width, height);
-    const bool advanced = view.cells
-        ? state.minimap_fog.advance(view.extents, *view.cells, state.minimap_settings.fog, view.fog)
-        : state.minimap_fog.advance(view.extents, view.revealers, state.minimap_settings.fog, view.fog);
+    bool advanced;
+    if (settings.land) {
+        advanced = state.minimap_fog.advance_land(view.extents, view.cells.value_or(model::MinimapFogCells{}), settings.fog, view.fog);
+    } else {
+        advanced = view.cells
+            ? state.minimap_fog.advance(view.extents, *view.cells, settings.fog, view.fog)
+            : state.minimap_fog.advance(view.extents, view.revealers, settings.fog, view.fog);
+    }
     if (advanced) {
         state.minimap->set_fog(state.minimap_fog.texels(), state.minimap_fog.width(), state.minimap_fog.height(),
                                state.minimap_fog.passes());

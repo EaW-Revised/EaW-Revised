@@ -244,6 +244,7 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::NativeActionShadow::Dat
     // Generations are derived invalidation keys, excluded from canonical bytes.
     const bool physical_changes = !actor_rows.empty() || !fleet_rows.empty() || !control_rows.empty() || !forces.empty()
         || !production_rows.empty() || production_projection || population_projection;
+    bool income_order_projected = false;
     if (inherited->economy_input_generation() && (physical_changes || !accounts.empty())) {
         auto generation = *inherited->economy_input_generation();
         if (last_generation) {
@@ -293,6 +294,17 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::NativeActionShadow::Dat
             const auto basis_state = make_state(fleets, detached, control, production, actors);
             const bool whole_state = full_income();
             const auto basis = session_detail::project_native_income_basis(basis_state, whole_state ? nullptr : previous, whole_state ? nullptr : &delta, executor);
+            if (income && income_schema && basis->sources) {
+                income_order_projected = true;
+                auto projected = *income;
+                if (income_order_seed) projected.modifier_order = *income_order_seed;
+                const session_detail::IncomeSourceTables tables{income_schema->types, income_schema->planets, *basis->sources,
+                    projected.withdrawn};
+                // This copy belongs only to the staged view; authoritative history changes on live commits.
+                const bool changed = session_detail::reconcile_income_order(projected, tables, inherited->planets());
+                if (changed || projected.modifier_order != income->modifier_order)
+                    changes.income = std::move(projected);
+            }
 #ifdef EAWR_GALACTIC_TEST_HOOKS
             { // the incremental projection must equal the legacy whole-state projection, sources and totals
                 std::vector<EconomicSource> full_sources;
@@ -306,6 +318,24 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::NativeActionShadow::Dat
         }
         last_generation = std::make_shared<const EconomyInputGeneration>(std::move(generation));
         changes.economy_generation = last_generation;
+    }
+    if (physical_changes && !income_order_projected && income_schema && inherited->income()) {
+        auto inputs = *income_schema;
+        std::vector<session_detail::NativeIncomeSourceCandidate> candidates;
+        const auto fleets = changes.fleets ? std::span<const Fleet>(*changes.fleets) : inherited->fleets();
+        const auto actors = changes.actors ? std::span<const CensusObject>(*changes.actors) : inherited->actor_records();
+        const auto* control = changes.control ? &*changes.control : inherited->control();
+        const auto* production = changes.production ? &*changes.production : (inherited->production() ? &*inherited->production() : nullptr);
+        const auto* fleet_control = changes.fleet_control ? &*changes.fleet_control : (inherited->fleet_control() ? &*inherited->fleet_control() : nullptr);
+        const auto detached = fleet_control ? std::span<const DetachedUnit>(fleet_control->detached_units) : std::span<const DetachedUnit>{};
+        session_detail::project_native_income(inputs, *income_schema, control, inherited->planets(), fleets, detached,
+            production, actors, candidates);
+        auto projected = *inherited->income();
+        if (income_order_seed) projected.modifier_order = *income_order_seed;
+        const session_detail::IncomeSourceTables tables{inputs.types, inputs.planets, inputs.sources, projected.withdrawn};
+        const bool changed = session_detail::reconcile_income_order(projected, tables, inherited->planets());
+        if (changed || projected.modifier_order != inherited->income()->modifier_order)
+            changes.income = std::move(projected);
     }
     const gc_profile::CopyScope assemble_scope(gc_profile::Copy::view_assemble, 1, 0); // the view's assembly from the changes
     publication = GalacticSnapshot::native_view(inherited, std::move(changes));
@@ -820,6 +850,28 @@ core::Result<void> GalacticSession::NativeActionShadow::stage_script_planet_owne
             && holds(std::find_if(control->planets.begin(), control->planets.end(), [&](const auto& site) { return site.planet == id; })->landed);
     if (reserve) ++data_->next_id;
     data_->script_departed.insert({id, script_planet_owner_before});
+    const auto seats = data_->base->seats();
+    if (data_->destroys_other_forces && std::none_of(seats.begin(), seats.end(), [&](const Seat& seat) {
+            return seat.kind == SeatKind::human && seat.player == script_planet_owner_before; })) {
+        // The fleets as this batch holds them: the world's, then the planet's local rows, then this batch's fleet orders.
+        std::map<FleetId, Fleet> fleets;
+        for (const auto& fleet : data_->base->fleets()) if (fleet.orbit == id) fleets.insert_or_assign(fleet.id, fleet);
+        const auto local = data_->locations.find(id);
+        if (local != data_->locations.end())
+            for (const auto& fleet : *local->second->orbit) fleets.insert_or_assign(fleet.id, fleet);
+        for (const auto& [fleet_id, fleet] : data_->fleet_rows) {
+            if (fleet) fleets.insert_or_assign(fleet_id, *fleet);
+            else fleets.erase(fleet_id);
+        }
+        for (const auto& [fleet_id, fleet] : fleets) {
+            if (fleet.orbit != id || fleet.motion.transit || fleet.owner == owner) continue;
+            data_->script_destroyed.insert(fleet_id);
+            for (const auto& member : fleet.members) data_->script_destroyed.insert(member.id);
+        }
+        const auto& landed = local != data_->locations.end() ? local->second->presence.landed
+            : std::find_if(control->planets.begin(), control->planets.end(), [&](const auto& site) { return site.planet == id; })->landed;
+        for (const auto& force : landed) if (force.owner != owner) data_->script_destroyed.insert(force.id);
+    }
     if (const auto found = data_->locations.find(id); found != data_->locations.end()) {
         auto location = std::make_shared<Data::Location>(*found->second);
         Data::give_location(*location, owner);
@@ -839,32 +891,36 @@ std::optional<PlayerId> GalacticSession::NativeActionShadow::script_planet_owner
     return found == data_->script_owners.end() ? std::nullopt : std::optional(found->second);
 }
 bool GalacticSession::NativeActionShadow::script_removed(EntityId id) const noexcept {
-    if (data_->script_removed.empty()) return false;
+    if (data_->script_removed.empty() && data_->script_destroyed.empty()) return false;
     std::size_t remaining = data_->base->actor_records().size() + data_->actor_changes.size() + 1;
     while (id && remaining--) {
-        if (data_->script_removed.contains(id)) return true;
+        if (data_->script_removed.contains(id) || data_->script_destroyed.contains(id)) return true;
         const auto* actor = data_->actor(id);
         if (!actor || actor->container == id) return false;
         id = actor->container;
     }
     return false;
 }
-std::function<bool(EntityId)> GalacticSession::NativeActionShadow::script_removed_reader() const {
-    if (data_->script_removed.empty()) return [](EntityId) { return false; };
+std::function<const CensusObject*(EntityId)> GalacticSession::NativeActionShadow::actor_reader() const {
     std::map<EntityId, const CensusObject*> rows; // the first layer that names an identity answers, as Data::actor
     for (const Data* layer = data_.get(); layer; layer = layer->read_parent.get()) {
         for (const auto& [id, row] : layer->actor_rows) rows.try_emplace(id, row ? &*row : nullptr);
         for (const auto& force : layer->forces) for (const auto& row : force->placement.originals) rows.try_emplace(row.id, &row);
     }
-    return [data = data_.get(), rows = std::move(rows)](EntityId id) {
+    return [data = data_.get(), rows = std::move(rows)](EntityId id) -> const CensusObject* {
+        if (const auto found = rows.find(id); found != rows.end()) return found->second;
         const auto base = data->base->actor_records();
-        std::size_t remaining = base.size() + data->actor_changes.size() + 1;
+        const auto at = std::lower_bound(base.begin(), base.end(), id, [](const auto& row, auto key) { return row.id < key; });
+        return at != base.end() && at->id == id ? &*at : nullptr;
+    };
+}
+std::function<bool(EntityId)> GalacticSession::NativeActionShadow::script_removed_reader() const {
+    if (data_->script_removed.empty() && data_->script_destroyed.empty()) return [](EntityId) { return false; };
+    return [data = data_.get(), actor_of = actor_reader()](EntityId id) {
+        std::size_t remaining = data->base->actor_records().size() + data->actor_changes.size() + 1;
         while (id && remaining--) {
-            if (data->script_removed.contains(id)) return true;
-            const CensusObject* actor{};
-            if (const auto found = rows.find(id); found != rows.end()) actor = found->second;
-            else if (const auto at = std::lower_bound(base.begin(), base.end(), id,
-                         [](const auto& row, auto key) { return row.id < key; }); at != base.end() && at->id == id) actor = &*at;
+            if (data->script_removed.contains(id) || data->script_destroyed.contains(id)) return true;
+            const auto* actor = actor_of(id);
             if (!actor || actor->container == id) return false;
             id = actor->container;
         }
@@ -932,10 +988,11 @@ core::Result<GalacticSession::NativeFleetReceipt> GalacticSession::NativeActionS
     if (data_->player || !data_->script_removed.empty() || data_->work.requests >= data_->max_requests
         || encode_payload(payload).size() > galactic_replay_max_payload - 38)
         return invalid<NativeFleetReceipt>("a script fleet order requires a story batch without removals and with request budget");
-    if (const auto* merge = std::get_if<MergeFleets>(&payload); merge && (!fleet(merge->target) || !fleet(merge->source)))
+    if (const auto* merge = std::get_if<MergeFleets>(&payload); merge && (!fleet(merge->target) || !fleet(merge->source)
+            || script_removed(merge->target) || script_removed(merge->source)))
         return invalid<NativeFleetReceipt>("a script fleet merge requires two live fleets");
     if (const auto* move = std::get_if<MoveFleet>(&payload)) {
-        if (!fleet(move->fleet)) return invalid<NativeFleetReceipt>("a script fleet move requires a live fleet");
+        if (!fleet(move->fleet) || script_removed(move->fleet)) return invalid<NativeFleetReceipt>("a script fleet move requires a live fleet");
         // A story batch is a root without a player layer, which is what carries the planet graph and the births' movement
         // contents (a squadron's fighters): its first move takes the world's graph and its births' contents.
         const auto* world = static_cast<const Impl*>(data_->owner);
@@ -983,7 +1040,7 @@ core::Result<GalacticSession::NativeFleetReceipt> GalacticSession::NativeActionS
     if (data_->player || !data_->script_removed.empty() || data_->work.requests >= data_->max_requests)
         return invalid<NativeFleetReceipt>("a script lift requires a story batch without removals and with request budget");
     const auto* actor = data_->actor(id);
-    if (!actor) return invalid<NativeFleetReceipt>("a script lift requires a live object");
+    if (!actor || script_removed(id)) return invalid<NativeFleetReceipt>("a script lift requires a live object");
     const auto planet = actor->planet;
     const NativeActionShadow undo = *this; // copy-on-write: the rows detach on the launch's first write
     bool admission_ran{};
@@ -1166,12 +1223,17 @@ core::Result<GalacticSession::NativeProductionReceipt> GalacticSession::NativeAc
     return Result::success(receipt);
 }
 void GalacticSession::NativeActionShadow::detach() {
+    // Only a view some reader already built seeds the order: building one per detach made each spawn probe re-gather
+    // the whole galaxy (#11054).
+    const auto previous = data_->income_schema ? data_->publication : nullptr;
     if (data_.use_count() != 1) {
         data_ = std::make_shared<Data>(*data_);
         data_->work.copied_fleet_rows += data_->fleet_rows.size();
         data_->work.copied_actor_rows += data_->actor_rows.size();
     }
+    if (previous && previous->income()) data_->income_order_seed = previous->income()->modifier_order;
     data_->publication.reset();
+    data_->generation = Data::next_generation();
 }
 EntityId GalacticSession::NativeActionShadow::next_entity_id() const noexcept { return data_->next_id; }
 std::uint64_t GalacticSession::NativeActionShadow::next_native_invasion_id() const noexcept { return data_->next_invasion; }
@@ -1264,6 +1326,7 @@ std::optional<math::Fixed> GalacticSession::NativeActionShadow::credits(PlayerId
     const auto at = std::lower_bound(rows.begin(), rows.end(), id, [](const auto& row, auto key) { return row.player < key; });
     return at != rows.end() && at->player == id ? std::optional(at->credits) : std::nullopt;
 }
+std::uint64_t GalacticSession::NativeActionShadow::write_generation() const noexcept { return data_->generation; }
 const CensusObject* GalacticSession::NativeActionShadow::created_object(EntityId id) const {
     for (const Data* layer = data_.get(); layer; layer = layer->read_parent.get()) for (const auto& force : layer->forces) {
         const auto& rows = force->placement.originals;
@@ -1406,7 +1469,7 @@ core::Result<std::vector<EntityId>> GalacticSession::NativeActionShadow::create_
             location->production.landed_transports = static_cast<std::int64_t>(location->presence.landed.size());
         }
     }
-    if (!data_->player && !data_->script_removed.empty()) {
+    if (!data_->player && (!data_->script_removed.empty() || !data_->script_destroyed.empty())) {
         // The placement provider must see the same local rows that ordered
         // publication will have after earlier removals in this batch.
         auto orbit = std::make_shared<std::vector<Fleet>>(*location->orbit);
@@ -1426,6 +1489,9 @@ core::Result<std::vector<EntityId>> GalacticSession::NativeActionShadow::create_
         });
         location->orbit = std::move(orbit);
         location->contents = std::move(contents);
+        // A landed force the batch removed no longer counts against the surface's cap (the replay places on a world without it).
+        std::erase_if(location->presence.landed, [&](const auto& force) { return script_removed(force.id); });
+        location->production.landed_transports = static_cast<std::int64_t>(location->presence.landed.size());
         std::erase_if(location->presence.ground_layout, [&](const auto& row) { return script_removed(row.object); });
         const bool ground_removed = std::any_of(location->production.objects.begin(), location->production.objects.end(),
             [&](const auto& object) { return script_removed(object.id) && object.domain == ProductionDomain::ground

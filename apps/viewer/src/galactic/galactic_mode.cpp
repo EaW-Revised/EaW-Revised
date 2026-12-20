@@ -17,6 +17,7 @@
 #include "galactic_mode_internal.hpp"
 #include "save_dialog_model.hpp"
 #include "campaign_seed.hpp"
+#include "solo_preparation.hpp"
 #include <set>
 #include <thread>
 #include "planet_thumbnails.hpp"
@@ -98,6 +99,28 @@ platform::LiveGameFrame GalacticMode::State::battle_dialog_frame() const {
     auto frame = galaxy ? game->frame(sim::SeatId{galaxy->local.seat}) : game->frame();
     return galactic_view::frame_with_auto_summary(std::move(frame), restored_auto_summary);
 }
+static bool fixed_solo_run(const GalacticMode::Options& options) {
+    return !options.capture_path.empty() || !options.space_cycle_proof.empty() || options.synthetic_battle
+        || options.hud_provider != nullptr || !options.queue_type.empty()
+        || eawr::presentation::godot_backend::lab_environment();
+}
+
+SoloRequest GalacticMode::solo_request(const Options& options, std::shared_ptr<const BattleContent> content) {
+    SoloRequest request;
+    request.content = std::move(content);
+    request.campaign = options.campaign;
+    request.difficulty_level = options.difficulty_level;
+    request.economy = options.custom_economy;
+    request.seat = options.seat;
+    request.coop_preview = options.coop_preview;
+    request.debug_spawn_types = !ActiveSettings::get() || ActiveSettings::get()->gameplay.developer_console;
+    request.native_ai = options.native_ai;
+    request.all_ai = options.all_ai_capture;
+    request.fixed_run = fixed_solo_run(options);
+    request.requested_seed = options.capture_seed;
+    return request;
+}
+
 bool GalacticMode::State::build_view() {
     if (filesystem) scene::VfsAssetCache(*filesystem).begin_galactic_preparation();
     enable_galactic_memory_census(*this);
@@ -219,14 +242,19 @@ bool GalacticMode::State::build_view() {
             campaign::CampaignSetupOptions setup_options;
             // A local game binds the campaign's other types to its space battles (the console's spawn) only with the console on.
             setup_options.debug_spawn_types = !ActiveSettings::get() || ActiveSettings::get()->gameplay.developer_console;
+            // Win 9: the preparation the selection screen ran for exactly this request, with the seed it drew.
+            std::optional<SoloPrepared> ahead;
+            if (!options.lan_start && !options.restore_save && !synthetic && options.setup_content
+                && filesystem == options.setup_content->filesystem && catalog == options.setup_content->catalog) {
+                const core::gc_load::Scope taken("gc.build_view.take_ahead");
+                if (options.prepared_campaign)
+                    ahead = options.prepared_campaign->take(solo_request(options, options.setup_content));
+            }
             // #10153 (WGS-03/134): a campaign this PC starts draws its seed here, once. A restore prepares with the saved seed;
             // captures, proofs, fixtures and automation runs keep fixed ones. A network match is built from the host's plan below.
             if (!options.lan_start) {
-                const bool fixed_run = !options.capture_path.empty() || !options.space_cycle_proof.empty()
-                    || options.synthetic_battle || options.hud_provider != nullptr || !options.queue_type.empty()
-                    || eawr::presentation::godot_backend::lab_environment();
-                setup_options.seed = viewer::galactic::local_campaign_seed(
-                    {restore_seed, options.capture_seed, options.all_ai_capture, fixed_run},
+                setup_options.seed = ahead ? ahead->seed : viewer::galactic::local_campaign_seed(
+                    {restore_seed, options.capture_seed, options.all_ai_capture, fixed_solo_run(options)},
                     [] { return net::draw_galactic_session_seed(); });
                 UtilityFunctions::print("EAWR galactic: campaign seed ", static_cast<int64_t>(setup_options.seed));
             }
@@ -258,30 +286,19 @@ bool GalacticMode::State::build_view() {
                 failure = refusal;
                 return false;
             }
-            for (const auto& player : snapshot.players) {
-                setup_options.players.push_back({{player.id, player.id, 0}, player.faction, true});
-                if (restore_campaign && !restore_campaign->player_names.empty()) {
+            auto roster = bind_campaign_roster(setup_options, snapshot, tables.value(), *catalog, options.campaign,
+                options.all_ai_capture);
+            if (restore_campaign && !restore_campaign->player_names.empty()) {
+                for (auto& player : setup_options.players) {
                     const auto named = std::find_if(restore_campaign->player_names.begin(), restore_campaign->player_names.end(),
-                        [&](const auto& value) { return value.first == player.id; });
+                        [&](const auto& value) { return value.first == player.player.player_id; });
                     if (named == restore_campaign->player_names.end()) { failure = "saved player name missing"; return false; }
-                    setup_options.players.back().display_name = named->second;
+                    player.display_name = named->second;
                 }
-                const auto* faction = tables.value().faction(player.faction);
-                if (faction && faction->is_neutral.value_or(false) && neutral_owner == 0) neutral_owner = player.id; // THE neutral: the first
             }
-            for (const auto& seat : snapshot.seats) setup_options.seats.push_back({sim::SeatId{seat.id}, seat.player,
-                seat.human && !options.all_ai_capture ? sim::SeatKind::human : sim::SeatKind::ai, seat.id, seat.active,
-                seat.human && !options.all_ai_capture ? seat.player : 0});
-            const auto referenced_types = campaign::campaign_referenced_types(tables.value(), options.campaign);
-            const auto types = units::galactic_type_table(*catalog, false, referenced_types);
-            std::vector<std::string> type_names;
-            for (const auto& type : types.types) type_names.push_back(type.name);
-            std::sort(type_names.begin(), type_names.end());
-            sim::galactic::TypeId next_type = 0;
-            for (const auto& name : type_names) {
-                setup_options.types.push_back({++next_type, name});
-                production_names.emplace(next_type, name);
-            }
+            if (neutral_owner == 0) neutral_owner = static_cast<decltype(neutral_owner)>(roster.neutral_owner);
+            const auto& types = roster.types;
+            production_names.insert(roster.type_names.begin(), roster.type_names.end());
             // WGUI-72..74: without display traits an enemy group stays a bare count (no icon), so supply one per type
             // from its authored object (hero class, maximum health), as the local cards already know them.
             fleet_display_traits = galactic_view::live_fleet_display_traits(production_names, production_art);
@@ -290,16 +307,26 @@ bool GalacticMode::State::build_view() {
             if (!options.lan_start) {
                 // CGS-26: a fresh solo start runs at the staging level's adjustment of this campaign's AI types (empty level:
                 // Normal, which the preview and direct starts use). A restored save already holds its saved adjustment.
-                if (!options.restore_save)
+                if (ahead) difficulty = ahead->difficulty;
+                else if (!options.restore_save)
                     difficulty = solo_campaign_difficulty(*filesystem, tables.value(), options.campaign,
                         options.difficulty_level);
                 const core::gc_load::Scope prepare("gc.build_view.sp_campaign_prepare");
-                auto created = platform::PreparedLiveCampaign::create(filesystem, *catalog,
-                    tables.value(), types, options.campaign, setup_options, difficulty, options.native_ai || options.all_ai_capture,
-                    {300, 1, 3, 3, 300, 1}, false, asset_ahead.get());
-                if (!created) { failure = core::format_diagnostic(created.error()); return false; }
-                campaign_root = std::move(created).value();
+                if (ahead) {
+                    UtilityFunctions::print("EAWR galactic: campaign prepared ahead");
+                    campaign_root = std::move(ahead->campaign);
+                    if (asset_ahead) asset_ahead->space_entry_joined();
+                } else {
+                    auto created = platform::PreparedLiveCampaign::create(filesystem, *catalog,
+                        tables.value(), types, options.campaign, setup_options, difficulty, options.native_ai || options.all_ai_capture,
+                        {300, 1, 3, 3, 300, 1}, false, asset_ahead.get());
+                    if (!created) { failure = core::format_diagnostic(created.error()); return false; }
+                    campaign_root = std::move(created).value();
+                }
             }
+            // Diagnostic only: an early preparation and Start's own give the same digest for the same seed.
+            if (campaign_root && viewer_profile_arguments().has("--eawr-gc-state-digest"))
+                UtilityFunctions::print("EAWR galactic: start state ", String::utf8(campaign_root->state_sha256().c_str()));
             if (options.handoff_tech) {
                 if (options.lan_start || options.restore_save || !campaign_root) {
                     failure = "A handoff technology override requires a fresh solo campaign."; return false;
@@ -862,7 +889,7 @@ void GalacticMode::State::raise_story_click(const std::string& component) {
     command_presses.raise_from_action(authored_controls, component, effects);
 }
 
-bool GalacticMode::State::refresh_game() {
+bool GalacticMode::State::refresh_game(const bool hud_follows) {
     const auto measured = measure_frame(FramePhase::snapshot);
     if (!game) return true;
     if (const auto error = game->failure()) { failure = core::format_diagnostic(*error); return false; }
@@ -1006,7 +1033,9 @@ bool GalacticMode::State::refresh_game() {
         }
         if (renderer) submit();
     }
-    update_hud();
+    // #10790: an interactive frame ends in apply_camera(), which updates the HUD from this publication with this frame's
+    // camera. Updating it here as well did the whole HUD twice (every planet label twice while the camera moved).
+    if (!hud_follows) update_hud();
     return true;
 }
 
@@ -1064,7 +1093,9 @@ void GalacticMode::State::apply_selection(const galactic_view::SelectionEffects&
     if (effects.position && target != galaxy->planets.end()) seat_flight().position(target->position);
     // WST-38: the original raises STORY_SELECT_PLANET on every selection of a planet, the same one again and an
     // undiscovered one included, before anything else about it.
+    // #10794: in multiplayer a planet only the cheat reveal lets this player select sends nothing into the campaign.
     if (effects.tutorial && target != galaxy->planets.end() && game
+        && (!options.galactic_reveal || !options.lan_match || planet_discovered_in(published_snapshot, target->id))
         && game->story_listens_for_click(sim::galactic::story::select_planet_click))
         submit_gui_click(std::string(sim::galactic::story::select_planet_click) + std::to_string(target->id));
     if (effects.changed) {
@@ -1266,7 +1297,7 @@ void GalacticMode::State::apply_camera() {
     applied_light = light;
 }
 
-std::optional<std::array<float, 12>> GalacticMode::State::zoom_pose(const bool authored) const {
+std::optional<std::array<float, 12>> GalacticMode::State::zoom_pose(const bool authored) {
     const auto model = planet_models.find(options.zoom_probe_planet);
     if (model == planet_models.end() || !model->second) return std::nullopt;
     const bool has_planet_surface = std::any_of(models[*model->second].surfaces.begin(),
@@ -1291,6 +1322,9 @@ std::optional<std::array<float, 12>> GalacticMode::State::zoom_pose(const bool a
         }
         for (const auto& instance : scenes[0].instances) {
             if (instance.asset_id != surface.asset || instance_planets.at(instance.entity_id) != options.zoom_probe_planet) continue;
+            // #10790: the probed surface may be hidden; give it this frame's sample before reading it.
+            if (hidden_pieces.contains(instance.entity_id)
+                && !pose_from_sample(options.zoom_probe_planet, instance.entity_id, instance.asset_id)) return std::nullopt;
             const auto evidence = renderer->bone_evidence(instance.entity_id, surface.bone);
             if (!evidence) return std::nullopt;
             // Compare actual rendered spin relative to each authored first
@@ -1350,6 +1384,9 @@ void GalacticMode::State::submit() {
                 entry->second = visible;
             }
             target.set_instance_visible(instance.entity_id, visible);
+            if (!visible) hidden_pieces.insert(instance.entity_id);
+            else if (hidden_pieces.erase(instance.entity_id) != 0
+                && !pose_from_sample(object, instance.entity_id, instance.asset_id)) return;
             if (visible) ++scenes[index].submitted_instances;
         }
         for (const auto asset : visible_timed_assets) {
@@ -1394,6 +1431,7 @@ GalacticMode::Options GalacticMode::from_command_line() {
         else if (argument == "--eawr-report") options.report_path = ViewerPath{value}.native();
         else if (argument == "--eawr-capture") options.capture_path = ViewerPath{value}.native();
         else if (argument == "--eawr-galactic-zoom-timing") options.zoom_timing = value == "yes";
+        else if (argument == "--eawr-galactic-layer-bypass") options.layer_bypass = value != "no";
         else if (argument == "--eawr-galactic-advanced-map") options.advanced_map = value == "yes";
         else if (argument == "--eawr-galactic-dismiss-story") options.dismiss_story = value == "yes";
         else if (argument == "--eawr-galactic-focus" || argument == "--eawr-galactic-center" || argument == "--eawr-galactic-flight-ms"
@@ -2315,7 +2353,9 @@ std::optional<int> GalacticMode::process(const double delta) {
     if (state.game && !state.options.synthetic_battle && state.process_battle_transition(delta)) return std::nullopt;
     // The diagnostic clock traverses long stock idle clips deterministically.
     // Live and paused presentation keep their ordinary clock semantics.
-    const bool refreshed = state.failure.empty() && state.refresh_game();
+    // Only the ordinary interactive frame reaches apply_camera(); a proof or a zoom probe returns or places the camera itself.
+    const bool hud_follows = state.interactive && state.options.space_cycle_proof.empty() && state.options.zoom_probe_planet == 0;
+    const bool refreshed = state.failure.empty() && state.refresh_game(hud_follows);
     const bool station_changed = refreshed && state.service_station_rotation(delta);
     if (!refreshed || !state.failure.empty()
         || !state.advance_animation(state.options.zoom_probe_planet ? 0.5 : delta)) {
@@ -2620,7 +2660,10 @@ void GalacticMode::input(const Ref<InputEvent>& event) {
         const auto* mouse = Object::cast_to<InputEventMouse>(event.ptr());
         if (state.battle_dialog->view().phase != galactic_view::BattleDialogPhase::choice) { cancel_input(); return; }
         // WGUI-171: blocking the prompt's mouse surface must not release a held camera key.
-        if (mouse && state.battle_dialog->blocks_world(mouse->get_position())) { pointer_left(); return; }
+        if (mouse && state.battle_dialog->blocks_world(mouse->get_position())) {
+            static_cast<void>(pointer_left());
+            return;
+        }
     }
     if (state.hero_menu.blocker && state.hero_menu.blocker->is_visible_in_tree()) { cancel_input(); return; }
     if (state.weapon_menu.blocker && state.weapon_menu.blocker->is_visible_in_tree()) { cancel_input(); return; }
@@ -2915,12 +2958,12 @@ void GalacticMode::focus(const bool focused) {
     else if (state_->tactical) state_->tactical->focus(true);
 }
 
-void GalacticMode::pointer_left() {
+bool GalacticMode::pointer_left() {
     state_->world_pointer.reset();
     if (state_->planet_search) state_->planet_search->pointer_left();
     if (state_->dragged_fleet && state_->host) state_->host->get_viewport()->gui_cancel_drag();
     state_->cancel_fleet_drag();
-    if (state_->tactical) state_->tactical->pointer_left();
+    const bool selecting = state_->tactical && state_->tactical->pointer_left();
     state_->orbiting = false;
     state_->scrolling = false;
     state_->right_click.cancel();
@@ -2928,6 +2971,7 @@ void GalacticMode::pointer_left() {
     state_->map_input.cancel_pointer();
     state_->ground_hud.pressed = 0; state_->ground_hud.double_release = false;
     if (state_->ground_hud.input) state_->ground_hud.input->queue_redraw();
+    return selecting;
 }
 
 void GalacticMode::input_gates(galactic_view::InputGates gates) {
@@ -3087,8 +3131,9 @@ struct GalaxyConsoleLink final : presentation::console::GalaxyLink {
         const auto seats = state_.published_snapshot->seats();
         const auto humans = static_cast<std::size_t>(std::count_if(seats.begin(), seats.end(),
             [](const auto& seat) { return seat.active && seat.kind == sim::SeatKind::human; }));
-        // The draw-only reveal is single-player only (#3931): one seat must not see what the other humans hide.
-        if (galactic_view::reveal_refusal(shown, humans, false, static_cast<bool>(state_.options.lan_match)) != nullptr) return false;
+        // #3931, #10794: with other humans, only where the host allowed cheats. This screen only either way.
+        if (!galactic_view::console_reveal_allowed(shown, humans > 1 || state_.options.lan_match,
+                state_.game && state_.game->debug_permitted())) return false;
         if (state_.options.galactic_reveal != shown) state_.reveal_redraw_pending = true; // #10287
         state_.options.galactic_reveal = shown;
         return true;

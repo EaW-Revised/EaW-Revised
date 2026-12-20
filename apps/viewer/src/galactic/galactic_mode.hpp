@@ -39,6 +39,8 @@ namespace eawr::presentation::godot_backend {
 class GalacticHudFixture;
 struct GalacticLaunch;
 struct BattleContent;
+struct SoloRequest;
+class SoloPreparation;
 
 class GalacticMode final {
 public:
@@ -60,6 +62,8 @@ public:
         // The solo setup screen's already validated immutable mount/catalogue snapshot.
         // Direct starts and restores keep their independent fresh-load path.
         std::shared_ptr<const BattleContent> setup_content;
+        // Win 9: the preparation the selection screen may already be running for the chosen campaign.
+        std::shared_ptr<SoloPreparation> prepared_campaign;
         // The local seat (ADR-020); 0 picks the snapshot's first active human seat.
         std::uint32_t seat{};
         bool seat_invalid{};
@@ -69,6 +73,7 @@ public:
         bool dismiss_story{}; // Capture: close the intro summary dialog before the frame is taken.
         bool advanced_map{}; // Capture: open the advanced planetary map on the focus planet (second zoom-in).
         std::uint32_t zoom_probe_planet{}; // Opt-in GPU continuity qualification.
+        bool layer_bypass{true}; // #10790: a layer with nothing in it is left out of the chain; "no" keeps all four (A/B diagnostic).
         bool zoom_timing{}; // Opt-in per-frame main-thread attribution in the report.
         std::uint32_t flight_milliseconds{};
         bool camera_options_invalid{};
@@ -124,6 +129,8 @@ public:
     // True when the command line asks for this mode (`--eawr-galactic`).
     [[nodiscard]] static bool requested();
     [[nodiscard]] static Options from_command_line();
+    // The fresh solo preparation these options would start with this mounted content.
+    [[nodiscard]] static SoloRequest solo_request(const Options& options, std::shared_ptr<const BattleContent> content);
 
     explicit GalacticMode(Options options);
     ~GalacticMode();
@@ -160,7 +167,7 @@ public:
     void cancel_input();
     void focus(bool focused);
     // Pointer capture ended; keyboard pan can continue while the window is focused.
-    void pointer_left();
+    [[nodiscard]] bool pointer_left();
     // The destination the campaign score published (exit button or Escape); the mode keeps
     // running and only the host decides what it means. Empty until the player chose.
     [[nodiscard]] std::optional<platform::CampaignScoreDestination> score_destination() const;

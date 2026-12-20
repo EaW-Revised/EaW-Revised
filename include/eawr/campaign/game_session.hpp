@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/core/result.hpp"
+#include "eawr/campaign/particle_attach.hpp"
 #include "eawr/campaign/campaign_switch.hpp"
 #include "eawr/campaign/conflict.hpp"
 #include "eawr/campaign/conflict_entry.hpp"
@@ -126,6 +127,8 @@ struct GameTick {
     // WST-58: this step's presentation requests for the holocron goals (goal rows and the summary request, in
     // trigger order). Local rendering input only: never saved, hashed or replayed.
     std::vector<sim::galactic::story::PresentationEvent> story_presentation;
+    // GOL-21: this step's script particle attachments, in call order. Local rendering input only, like the row above.
+    std::vector<GameParticleAttach> particle_attaches;
     // LOAD_CAMPAIGN (WST-95): the campaign switch a plot asked for in this step, as authored; the host acts on it between
     // ticks. Never saved, hashed or replayed: the simulation does not restart itself.
     std::optional<CampaignSwitchRequest> campaign_switch;
@@ -551,8 +554,11 @@ public:
     // that is not loaded). Called when the child is made, fresh or restored.
     struct StoryBattleHooks {
         std::shared_ptr<const script::foc::StoryPlotLink> link;
+        std::vector<std::pair<std::string, std::string>> control_switches; // WGS-136: (faction, AI player type) the plot names
         std::function<core::Result<std::shared_ptr<script::authoritative::ScriptEngine>>(script::authoritative::ScriptedTacticalSession&,
             std::shared_ptr<script::authoritative::ScriptEngine>)> wrap;
+        // The battle's object types by upper-case name (sorted), for the plot rewards that name one (CHANGE_OWNER).
+        std::function<void(std::shared_ptr<const std::vector<std::pair<std::string, sim::tactical::TypeId>>>)> types;
     };
     [[nodiscard]] core::Result<std::optional<StoryBattleHooks>> story_battle_hooks(const ConflictRecord&);
     // The same, bound to the session's heap state (safe to keep in a service the session owns).

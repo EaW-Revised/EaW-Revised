@@ -184,6 +184,7 @@ add_test(NAME tactical_inactive_beams_formation_contracts COMMAND tactical_inact
 add_executable(tactical_fighter_tests fighter_tests.cpp
     fighter_spawner_tests.cpp
     fighter_orders_tests.cpp
+    fighter_chase_tests.cpp
     fighter_scans_tests.cpp
     fighter_scans_targeting_tests.cpp
     fighter_scans_destination_tests.cpp

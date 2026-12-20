@@ -1,5 +1,5 @@
 // The skirmish battle loading screen's model (docs/behaviour/loading-screen.md, rules BLD-01 to
-// BLD-14, cases BLC-01 to BLC-08): what the dialog shows for a map, the weather icon and preview
+// BLD-14, cases BLC-01 to BLC-09): what the dialog shows for a map, the weather icon and preview
 // names, the history wrapping and the load progress. A synthetic Planets file pins the rules; with
 // EAWR_EAW_GAME_ROOT set, the stock Coruscant map's screen is read from the installed game.
 
@@ -112,6 +112,8 @@ void screen_content() {
 <Describe_Tactical>TEXT_TER</Describe_Tactical><Describe_Advantage>TEXT_POP</Describe_Advantage>
 <Native_Icon_Name>load_royal_guard.tga</Native_Icon_Name>
 <Encyclopedia_Weather_Icon>i_pa_weather_sun.tga</Encyclopedia_Weather_Icon></Planet>
+<Planet Name="Lined"><Text_ID>TEXT_NAME</Text_ID><Describe_Population>TEXT_POP_LINES</Describe_Population>
+<Describe_Weather>TEXT_POP_LINES</Describe_Weather></Planet>
 <Planet Name="Bare"><Text_ID>TEXT_NAME</Text_ID></Planet>
 </Planets>)xml");
     for (const auto* registry : {"HardpointDataFiles.xml", "FactionFiles.xml", "CampaignFiles.xml", "SFXEventFiles.xml"})
@@ -126,7 +128,7 @@ void screen_content() {
     if (!catalog) return;
     const auto bytes = text_file({{"TEXT_PREPARE_FOR_SPACE_BATTLE", u"Space Battle at"},
                                   {"TEXT_PREPARE_FOR_LAND_BATTLE", u"Land Battle at"}, {"TEXT_NAME", u"Coruscant"},
-                                  {"TEXT_POP", u"Human"}, {"TEXT_TER", u"Urban"}, {"TEXT_WEA", u"Clear"},
+                                  {"TEXT_POP", u"Human"}, {"TEXT_POP_LINES", u"Demonym: Aargauun\\nImmigrated: Human\\n 4.8 Billion"}, {"TEXT_TER", u"Urban"}, {"TEXT_WEA", u"Clear"},
                                   {"TEXT_WILDLIFE", u"Synthetic wildlife"},
                                   {"TEXT_HIS", u"The center of the universe."}, {"MTKNOWN", u"Mission heading"},
                                   {"MBKNOWN", u"Mission body"}, {"TEXT_UNRELATED_BRIEFING", u"Valid corruption briefing"}});
@@ -155,6 +157,12 @@ void screen_content() {
                && content.overlay_icon == "load_overlay.tga" && content.map_icon == "data/art/textures/_mp_space_coruscant.dds",
            "BLC-05: the pictures are the planet's native and weather icons, the overlay and the map's preview");
     expect(content.diagnostics.empty() && text.diagnostics().empty(), "BLC-05: a complete planet raises nothing");
+    input.context_name = "lined";
+    const auto lined = ui::loading_screen_content(input);
+    expect(lined.population == "Demonym: Aargauun\nImmigrated: Human\n 4.8 Billion" && lined.weather == lined.population
+               && lined.population.find('\\') == std::string::npos,
+           "BLC-09 (BLD-18): the two characters backslash and n in a caption text are a line break, as the dialog's text gadget reads them");
+    input.context_name = "coruscant";
     input.campaign = true;
     const auto campaign = ui::loading_screen_content(input);
     expect(campaign.dialog == "IDD_SPACE_BATTLE_LOAD_DIALOG" && campaign.title == "Space Battle at Coruscant"

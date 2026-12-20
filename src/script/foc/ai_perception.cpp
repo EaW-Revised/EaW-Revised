@@ -143,9 +143,26 @@ Real Engine::station_base_level(tactical::PlayerId id) const {
 
 // ---- Threat grid ----------------------------------------------------------------------------
 
+template<class Map, class Key> std::optional<Real> ThreatGrid::UnscopedQueries::find(const Map& map, const WorldView& at, const Host& host,
+    const Key& key) const {
+    std::shared_lock guard(lock);
+    if (!pinned || pinned.get() != &at || host.view.get() != &at || tick != at.tick) return std::nullopt;
+    const auto found = map.find(key);
+    return found == map.end() ? std::nullopt : std::optional<Real>(found->second);
+}
+
+template<class Map, class Key> void ThreatGrid::UnscopedQueries::store(Map& map, const WorldView& at, const Host& host, const Key& key,
+    const Real value) {
+    if (host.view.get() != &at) return;
+    std::unique_lock guard(lock);
+    if (pinned.get() != &at || tick != at.tick) { pinned = host.view; tick = at.tick; totals.clear(); forces.clear(); }
+    map.emplace(key, value);
+}
+
 void ThreatGrid::clear_queries() noexcept {
     total_queries_.clear();
     force_queries_.clear();
+    unscoped_.clear();
     contributions_ready_ = false;
     for (std::size_t index = 0; index < contributions_.size(); ++index) {
         auto& storage = contribution_storage_[index];
@@ -564,6 +581,10 @@ Real ThreatGrid::force(const Host& host, const WorldView& view, const Rect& rect
             return found->second;
         }
     }
+    const std::uint8_t flags = static_cast<std::uint8_t>((host.ai(player) ? 1 : 0) | (host.neutral(player) ? 2 : 0));
+    if (!preparation) {
+        if (const auto found = unscoped_.find(unscoped_.forces, view, host, std::pair{key, flags})) return *found;
+    }
     const std::int64_t x0 = std::max<std::int64_t>(truncate(single((rect.x - left_) / cell_width_)), 0);
     const std::int64_t x1 = std::min<std::int64_t>(truncate(single((rect.x - left_ + rect.width) / cell_width_)), x_cells_ - 1);
     const std::int64_t y0 = std::max<std::int64_t>(truncate(single((top_ - (rect.y + rect.height)) / cell_height_)), 0);
@@ -607,6 +628,7 @@ Real ThreatGrid::force(const Host& host, const WorldView& view, const Rect& rect
     }
     const Real result = single(total * constants_.area_threat_scale);
     if (preparation) force_queries_.emplace(key, result);
+    else unscoped_.store(unscoped_.forces, view, host, std::pair{key, flags}, result);
     return result;
 }
 
@@ -659,6 +681,10 @@ Real ThreatGrid::total_force(const Host& host, const WorldView& view, std::uint6
             return found->second;
         }
     }
+    const std::uint8_t flags = static_cast<std::uint8_t>((host.ai(player) ? 1 : 0) | (host.neutral(player) ? 2 : 0));
+    if (!preparation) {
+        if (const auto found = unscoped_.find(unscoped_.totals, view, host, std::pair{key, flags})) return *found;
+    }
     core::tick_profile::Scope scope(prepared ? "serial.goal.threat-total" : "serial.goal.threat-cold-total");
     if (prepared) {
         Real total{};
@@ -676,18 +702,27 @@ Real ThreatGrid::total_force(const Host& host, const WorldView& view, std::uint6
         total_queries_.emplace(key, total);
         return total;
     }
+    // PG-06 cold: look every tracked object up once and keep its term under its owner in ascending entity order, then add
+    // the owners' terms in view player order: the same additions in the same order as walking all objects per owner.
+    std::vector<std::pair<tactical::PlayerId, std::vector<Real>>> terms;
+    for (const auto& [object, tracked] : tracked_) {
+        const ViewUnit* unit = view.find(object);
+        if (unit == nullptr) continue;
+        const AiType* company = company_type(host, *unit);
+        if (company == nullptr || (company->category_bits & category) == 0) continue;
+        auto owner = std::find_if(terms.begin(), terms.end(), [&](const auto& row) { return row.first == unit->owner; });
+        if (owner == terms.end()) owner = terms.insert(terms.end(), {unit->owner, {}});
+        owner->second.push_back(single(power_metric(company) * single(real(1) - attenuator * single(real(1) - unit->health))));
+    }
     Real total{};
     for (const detail::ViewPlayer& owner : view.players) {
         if (player != 0 && (host.neutral(player) || host.allied(player, owner.id) != friendly)) continue;
-        for (const auto& [object, tracked] : tracked_) {
-            const ViewUnit* unit = view.find(object);
-            if (unit == nullptr || unit->owner != owner.id) continue;
-            const AiType* company = company_type(host, *unit);
-            if (company == nullptr || (company->category_bits & category) == 0) continue;
-            total = single(total + single(power_metric(company) * single(real(1) - attenuator * single(real(1) - unit->health))));
-        }
+        const auto found = std::find_if(terms.begin(), terms.end(), [&](const auto& row) { return row.first == owner.id; });
+        if (found == terms.end()) continue;
+        for (const Real term : found->second) total = single(total + term);
     }
     if (preparation) total_queries_.emplace(key, total);
+    else unscoped_.store(unscoped_.totals, view, host, std::pair{key, flags}, total);
     return total;
 }
 

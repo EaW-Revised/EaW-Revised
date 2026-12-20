@@ -1670,6 +1670,7 @@ void GalacticSession::Impl::execute_object_sale(const GameCommand& command, std:
     }
     account.credits = balance.value();
     invalidate_income_inputs();
+    reconcile_income_source_order();
     population_stale = true; dirty[8] = true; dirty[1] = true; dirty[0] = true;
     invalidate_observer_projection();
     events.push_back(event);
@@ -2114,6 +2115,7 @@ core::Result<void> GalacticSession::Impl::service_production(const PartitionExec
                     }
                 }
                 invalidate_income_inputs(); // an economic object may have entered the live roster
+                reconcile_income_source_order();
                 if (construct_story_handler && type->kind != ProductionKind::technology) { // WGEP-41: base and ordinary results notify
                     const auto owner = registry.get<session_detail::PlanetData>(planets.at(planet.planet)).owner;
                     story.push_back({ConstructStoryNotice::Kind::built, owner, planet.planet, type->type, finished.build_id, domain == 1, 0});

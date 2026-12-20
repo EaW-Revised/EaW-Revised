@@ -160,9 +160,66 @@ std::optional<RadarEventData> radar_event_data(const data::XmlNode* radar_map, c
     return std::nullopt;
 }
 
+namespace {
+// MM-20. Each entry starts from the `Default` entry and overrides the colours it names.
+void read_passability_colours(MinimapSettings& settings, const data::XmlNode& layout) {
+    constexpr std::array<std::pair<std::string_view, data::ui::Rgba8 MinimapPassabilityColours::*>, 7> names{{
+        {"passability_steep", &MinimapPassabilityColours::steep},
+        {"passability_water", &MinimapPassabilityColours::water},
+        {"passability_obstacle", &MinimapPassabilityColours::obstacle},
+        {"passability_wall", &MinimapPassabilityColours::wall},
+        {"passability_impassable", &MinimapPassabilityColours::impassable},
+        {"passability_infantryonly", &MinimapPassabilityColours::infantry_only},
+        {"passability_clear", &MinimapPassabilityColours::clear}}};
+    const auto attribute = [](const data::XmlNode& node) -> std::string_view {
+        for (const auto& value : node.attributes) if (same_name(value.name, "name")) {
+            data::tag_trace::used_attribute(node, value.name);
+            return trim(value.value);
+        }
+        return {};
+    };
+    const auto apply = [&](const data::XmlNode& entry, MinimapPassabilityColours& out) {
+        for (const auto& child : entry.children) {
+            if (!same_name(child.name, "Color")) continue;
+            const auto name = attribute(child);
+            for (const auto& [wanted, member] : names) {
+                if (!same_name(name, wanted)) continue;
+                if (const auto parsed = colour(child.raw_text)) out.*member = *parsed;
+            }
+        }
+    };
+    MinimapPassabilityColours fallback_colours;
+    for (const auto& entry : layout.children) {
+        if (same_name(entry.name, "Passability_Color_Settings") && same_name(attribute(entry), "Default"))
+            apply(entry, fallback_colours);
+    }
+    for (const auto& entry : layout.children) {
+        if (!same_name(entry.name, "Passability_Color_Settings")) continue;
+        const auto name = attribute(entry);
+        auto colours = fallback_colours;
+        apply(entry, colours);
+        std::erase_if(settings.passability, [&](const auto& row) { return same_name(row.first, name); });
+        settings.passability.emplace_back(std::string(name), colours);
+    }
+}
+} // namespace
+
+MinimapPassabilityColours minimap_passability(const MinimapSettings& settings, const std::int32_t environment) {
+    constexpr std::array<std::string_view, 7> names{"Temperate", "Arctic", "Desert", "Forest", "Swamp", "Volcanic", "Urban"};
+    const auto find = [&](const std::string_view name) -> const MinimapPassabilityColours* {
+        for (const auto& row : settings.passability) if (same_name(row.first, name)) return &row.second;
+        return nullptr;
+    };
+    if (environment >= 0 && environment < static_cast<std::int32_t>(names.size()))
+        if (const auto* found = find(names[static_cast<std::size_t>(environment)])) return *found;
+    const auto* fallback_colours = find("Default");
+    return fallback_colours ? *fallback_colours : MinimapPassabilityColours{};
+}
+
 MinimapSettings minimap_settings(const data::XmlNode* radar_map, const data::XmlNode* game_constants,
-                                 const data::XmlNode* factions) {
+                                 const data::XmlNode* factions, const bool land) {
     MinimapSettings settings;
+    settings.land = land;
     if (factions != nullptr) {
         for (const data::XmlNode& faction : factions->children) {
             if (!same_name(faction.name, "Faction")) continue;
@@ -193,34 +250,50 @@ MinimapSettings minimap_settings(const data::XmlNode* radar_map, const data::Xml
             read_coop_colours(settings, faction, name->value, own_colours);
         }
     }
-    const data::XmlNode* space = radar_map != nullptr ? last_child(*radar_map, "RadarMapSettings") : nullptr;
-    if (radar_map != nullptr && space == nullptr) fallback(settings, radar_map_path, "RadarMapSettings", "is absent");
-    if (space == nullptr) {
+    const data::XmlNode* layout = radar_map != nullptr ? last_child(*radar_map, "RadarMapSettings") : nullptr;
+    if (radar_map != nullptr && layout == nullptr) fallback(settings, radar_map_path, "RadarMapSettings", "is absent");
+    if (land) {
+        // ET-T085. A missing land backdrop means no grid over the relief.
+        settings.backdrop.clear();
+        settings.fog = {0, 0, 0, 128}; // project fallback: half-dark terrain remains legible
+        if (layout) {
+            read_passability_colours(settings, *layout);
+            if (const auto* node = last_child(*layout, "Land_Backdrop_Texture_Name"))
+                settings.backdrop = std::string(trim(node->raw_text));
+            if (const auto* node = last_child(*layout, "Land_FOW_Color")) {
+                if (const auto parsed = colour(node->raw_text)) settings.fog = *parsed;
+                else fallback(settings, radar_map_path, "Land_FOW_Color", "is not a colour");
+            }
+            if (const auto* node = last_child(*layout, "Land_Is_Guide_Rectangle")) {
+                if (const auto parsed = boolean(node->raw_text)) settings.guide_rectangle = *parsed;
+                else fallback(settings, radar_map_path, "Land_Is_Guide_Rectangle", "is not Yes or No");
+            }
+        }
+    } else if (layout == nullptr) {
         for (const auto tag : {"Space_FOW_Color", "Space_Asteroid_Field_Color", "Space_Asteroid_Field_Border_Color"})
             fallback(settings, radar_map_path, tag, "is absent");
-    }
-    if (space != nullptr) {
+    } else {
         const auto read_colour = [&](const std::string_view tag, data::ui::Rgba8& destination) {
-            if (const auto* node = last_child(*space, tag)) {
+            if (const auto* node = last_child(*layout, tag)) {
                 if (const auto parsed = colour(node->raw_text)) destination = *parsed;
                 else fallback(settings, radar_map_path, tag, "is not a colour");
             } else fallback(settings, radar_map_path, tag, "is absent");
         };
         read_colour("Space_Asteroid_Field_Color", settings.field);
         read_colour("Space_Asteroid_Field_Border_Color", settings.field_border);
-        if (const data::XmlNode* node = last_child(*space, "Space_Backdrop_Texture_Name")) {
+        if (const data::XmlNode* node = last_child(*layout, "Space_Backdrop_Texture_Name")) {
             if (!trim(node->raw_text).empty()) settings.backdrop = std::string(trim(node->raw_text));
         }
-        if (const data::XmlNode* node = last_child(*space, "Space_FOW_Color")) {
+        if (const data::XmlNode* node = last_child(*layout, "Space_FOW_Color")) {
             if (const auto parsed = colour(node->raw_text)) settings.fog = *parsed;
             else fallback(settings, radar_map_path, "Space_FOW_Color", "is not a colour");
         } else fallback(settings, radar_map_path, "Space_FOW_Color", "is absent");
-        if (const data::XmlNode* node = last_child(*space, "Space_Is_Guide_Rectangle")) {
+        if (const data::XmlNode* node = last_child(*layout, "Space_Is_Guide_Rectangle")) {
             if (const auto parsed = boolean(node->raw_text)) settings.guide_rectangle = *parsed;
             else fallback(settings, radar_map_path, "Space_Is_Guide_Rectangle", "is not Yes or No");
         }
         // MM-14: the space surface colour fills the background layer; the last entry wins.
-        for (const data::XmlNode& child : space->children) {
+        for (const data::XmlNode& child : layout->children) {
             if (!same_name(child.name, "Color")) continue;
             const auto name = std::find_if(child.attributes.begin(), child.attributes.end(),
                 [](const data::XmlAttribute& attribute) { return same_name(attribute.name, "name"); });
@@ -282,7 +355,7 @@ MinimapSettings minimap_settings(const data::XmlNode* radar_map, const data::Xml
     return settings;
 }
 
-MinimapSettings minimap_settings(const vfs::Vfs& filesystem) {
+MinimapSettings minimap_settings(const vfs::Vfs& filesystem, const bool land) {
     auto radar = data::load_document(filesystem, radar_map_path);
     auto constants = data::load_document(filesystem, constants_path);
     // WNO-40/43: expansion and mod factions share the authored registry, including Hutts.
@@ -308,7 +381,7 @@ MinimapSettings minimap_settings(const vfs::Vfs& filesystem) {
     }
     MinimapSettings settings = minimap_settings(radar ? &radar.value().root : nullptr,
                                                 constants ? &constants.value().root : nullptr,
-                                                &faction_definitions);
+                                                &faction_definitions, land);
     if (!radar) fallback(settings, radar_map_path, radar_map_path, "cannot be read (" + radar.error().message + ")");
     if (!constants) fallback(settings, constants_path, constants_path, "cannot be read (" + constants.error().message + ")");
     for (const auto& [path, why] : missing_factions) fallback(settings, path, "Faction", "cannot be read (" + why + ")");
@@ -391,6 +464,30 @@ MinimapTypeLooks minimap_type_looks(const std::string_view type, const data::Cat
     }
     if (const auto value = text("Radar_Draw_To_Scale")) looks.draw_to_scale = boolean(*value).value_or(looks.draw_to_scale);
     if (const auto value = text("Radar_Icon_Scale_Space")) looks.space_scale = number(*value).value_or(looks.space_scale);
+    if (const auto value = text("Radar_Icon_Scale_Land")) looks.land_scale = number(*value);
+    // MM-21: the behaviour is what makes an object fog at all; initial knowledge is a separate flag.
+    for (const auto tag : {"Behavior", "LandBehavior"}) {
+        if (const auto value = text(tag)) {
+            // Match complete behaviour names. A similarly named mod behaviour
+            // must not make an otherwise fogged unit a live radar contact.
+            auto remaining = *value;
+            while (!remaining.empty()) {
+                const auto end = remaining.find_first_of(", \t\n\r");
+                const auto behaviour = remaining.substr(0, end);
+                looks.hides_when_fogged |= same_name(behaviour, "HIDE_WHEN_FOGGED");
+                looks.reinforcement_point |= same_name(behaviour, "REINFORCEMENT_POINT");
+                looks.base_shield |= same_name(behaviour, "BASE_SHIELD");
+                if (end == std::string_view::npos) break;
+                remaining.remove_prefix(end + 1);
+            }
+        }
+    }
+    if (const auto value = text("Radar_Range_Icon_Name")) looks.range_icon = std::string(*value);
+    const auto off = text("Base_Shield_Always_Off");
+    if (looks.base_shield && !(off && boolean(*off).value_or(false))) {
+        if (const auto value = text("Base_Shield_Radius")) looks.shield_radius = number(*value).value_or(0.0);
+    }
+    if (const auto value = text("Initial_State_Visible_Under_FOW")) looks.initially_known = boolean(*value).value_or(false);
     std::uint8_t kind = 1;
     for (const auto tag : {"Is_Asteroid_Field", "Is_Ion_Storm", "Is_Nebula"}) {
         if (const auto value = text(tag); value && boolean(*value).value_or(false)) {
@@ -516,9 +613,13 @@ std::vector<MinimapBlip> minimap_blips(const std::span<const MinimapUnit> units,
         blip.centre = centre;
         blip.half_size = {type.size[0], type.size[1]};
         // MM-17: fixed icon size wins unless draw-to-scale was explicitly enabled.
-        if (!type.icon.empty() && type.draw_to_scale) {
-            const double x_extent = unit->team ? type.space_scale : unit->world_half_size[0] * type.space_scale;
-            const double y_extent = unit->team ? type.space_scale : unit->world_half_size[1] * type.space_scale;
+        // Land can have a static map model without a live box. Retain the authored
+        // icon size when the land scale or its physical dimensions are unavailable.
+        if (!type.icon.empty() && type.draw_to_scale && (!settings.land || (type.land_scale
+            && (unit->team || (unit->world_half_size[0] > 0 && unit->world_half_size[1] > 0))))) {
+            const double scale = settings.land ? *type.land_scale : type.space_scale;
+            const double x_extent = unit->team ? scale : unit->world_half_size[0] * scale;
+            const double y_extent = unit->team ? scale : unit->world_half_size[1] * scale;
             blip.half_size = {x_extent * 2.0 / (extents.max_x - extents.min_x),
                 y_extent * 2.0 / (extents.max_y - extents.min_y)};
         }
@@ -536,6 +637,18 @@ std::vector<MinimapBlip> minimap_blips(const std::span<const MinimapUnit> units,
         blip.remembered = remembered;
         blip.beacon = unit->beacon;
         blip.beacon_age = unit->beacon_age;
+        // MM-24: the range quad uses world extents, independent of the marker size and yaw.
+        const double radius = type.base_shield ? type.shield_radius : unit->deploy_radius;
+        if (settings.land && !remembered && !type.range_icon.empty() && radius > 0 && std::isfinite(radius)) {
+            MinimapBlip ring;
+            ring.id = unit->id;
+            ring.icon = type.range_icon;
+            ring.centre = centre;
+            ring.half_size = {2 * radius / (extents.max_x - extents.min_x), 2 * radius / (extents.max_y - extents.min_y)};
+            ring.colour = blip.colour;
+            ring.colour.a = 100;
+            blips.push_back(std::move(ring));
+        }
         blips.push_back(std::move(blip));
     };
     for (auto unit = units.rbegin(); unit != units.rend(); ++unit) {
@@ -548,12 +661,32 @@ std::vector<MinimapBlip> minimap_blips(const std::span<const MinimapUnit> units,
             || unit->y < extents.playable_min_y || unit->y > extents.playable_max_y)) continue;
         if (unit->hostile && (!type.visible_to_enemy || unit->in_nebula || radar.jammed || radar.stealthed
             || (!radar.display_enemies && !unit->capture))) continue;
-        if (!type.visible_when_fogged && !radar.replay && (radar.model_hidden || radar.radar_faded)) continue;
+        // MM-21: a land map object without the fog behaviour is never fogged.
+        const bool map_object = settings.land && unit->map_object;
+        const bool never_fogged = map_object && !type.hides_when_fogged;
         // WNO-41: local sight is fog sight here, and a type shown when fogged does not need it.
-        if (!type.visible_when_fogged && !radar.locally_visible && !radar.interdicted) continue;
+        if (!type.visible_when_fogged && !never_fogged && !radar.locally_visible && !radar.interdicted) {
+            // MM-21: a capture point the player knows from the start shows as a grey memory until seen.
+            // Its missing fade is the fog's own doing, so only a hidden model withholds the memory.
+            if (map_object && type.initially_known && (unit->capture || type.reinforcement_point) && !radar.model_hidden
+                && std::none_of(memories.begin(), memories.end(), [&](const auto& row) { return row.id == unit->id; })) {
+                MinimapUnit known = *unit;
+                if (known.capture) known.capture->raw_local_fog = true;
+                known.selected = false;
+                append(&known, true);
+            }
+            continue;
+        }
+        // The viewer fades what it does not see, which says nothing about a never-fogged object.
+        if (!type.visible_when_fogged && !radar.replay && (radar.model_hidden || (radar.radar_faded && !never_fogged)))
+            continue;
         // MM-17: model-free teams and empty-icon points have separate retail routes.
         if (!type.icon.empty() && !unit->team && radar.model_present == false) continue;
-        append(&*unit, false);
+        if (never_fogged && unit->capture) {
+            MinimapUnit live = *unit;
+            live.capture->raw_local_fog = false;
+            append(&live, false);
+        } else append(&*unit, false);
     }
     // WNO-44: separate stored-model pass; live visibility and fogged-radar flags do not apply.
     for (auto memory = memories.rbegin(); memory != memories.rend(); ++memory) {
@@ -815,20 +948,49 @@ void MinimapFog::resize(const std::uint32_t width, const std::uint32_t height) {
     back_.assign(bytes, 0);
     next_row_ = 0;
     full_ = true;
+    land_source_.reset();
 }
 
-bool MinimapFogCells::revealed(const double x, const double y) const noexcept {
-    if ((!values && !rows) || cell <= 0.0) return false;
+std::uint8_t MinimapFogCells::visibility(const double x, const double y) const noexcept {
+    if ((!values && !rows) || cell <= 0.0) return 0;
     const double column = std::floor((x - left) / cell);
     const double row = std::floor((top - y) / cell);
-    if (column < 0.0 || row < 0.0 || column >= wide || row >= tall) return false;
+    if (column < 0.0 || row < 0.0 || column >= wide || row >= tall) return 0;
     if (rows) {
         const auto at = static_cast<std::size_t>(row);
         const auto offset = static_cast<std::size_t>(column);
-        return at < rows->size() && (*rows)[at] && offset < (*rows)[at]->size() && (*(*rows)[at])[offset] != 0;
+        return at < rows->size() && (*rows)[at] && offset < (*rows)[at]->size() ? (*(*rows)[at])[offset] : 0;
     }
     const std::size_t index = static_cast<std::size_t>(row) * wide + static_cast<std::size_t>(column);
-    return index < values->size() && (*values)[index] != 0;
+    return index < values->size() ? (*values)[index] : 0;
+}
+
+bool MinimapFog::advance_land(const MinimapExtents& extents, const MinimapFogCells& cells,
+                              const data::ui::Rgba8 fog, const bool show) {
+    if (!width_ || !height_) return false;
+    // The terrain, observer and palette are fixed for the lifetime of this HUD.
+    // Publication shares unchanged immutable rows even across different ticks.
+    if (!full_ && !show && !land_source_) return false;
+    if (show && cells.rows && land_source_ && land_source_->rows && *cells.rows == *land_source_->rows) return false;
+    if (show) land_source_ = cells;
+    else land_source_.reset();
+    full_ = false;
+    std::fill(front_.begin(), front_.end(), std::uint8_t{0});
+    if (show) for (std::uint32_t row = 0; row < height_; ++row) {
+        const double y = extents.max_y - (row + 0.5) * (extents.max_y - extents.min_y) / height_;
+        if (y < extents.playable_min_y || y > extents.playable_max_y) continue;
+        for (std::uint32_t col = 0; col < width_; ++col) {
+            const double x = extents.min_x + (col + 0.5) * (extents.max_x - extents.min_x) / width_;
+            if (x < extents.playable_min_x || x > extents.playable_max_x) continue;
+            auto* pixel = front_.data() + (static_cast<std::size_t>(row) * width_ + col) * 4U;
+            pixel[0] = fog.r;
+            pixel[1] = fog.g;
+            pixel[2] = fog.b;
+            pixel[3] = static_cast<std::uint8_t>((fog.a * (255 - cells.visibility(x, y)) + 127) / 255);
+        }
+    }
+    ++passes_;
+    return true;
 }
 
 bool MinimapFog::advance(const MinimapExtents& extents, const std::span<const MinimapRevealer> revealers,

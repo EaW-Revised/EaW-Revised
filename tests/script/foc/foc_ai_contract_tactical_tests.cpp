@@ -5,6 +5,7 @@
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/tactical/combat.hpp"
 #include "eawr/sim/tactical/abilities.hpp"
+#include "eawr/sim/tactical/space.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,6 +21,7 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <random>
 #include <vector>
 
 namespace foc_contract {
@@ -1677,6 +1679,7 @@ void threat_preparation() {
     const auto previous = grid.total_force(*world.host, *world.view, all, 0, true, ai::real(1));
     // Use a large contribution so the final single-precision fold cannot hide the change.
     world.view->units[3].health = ai::real(1) / ai::real(7);
+    ++world.view->tick; // a new completed view (the unscoped query cache is bound to the view and its tick)
     const auto current = grid.total_force(*world.host, *world.view, all, 0, true, ai::real(1));
     expect(current.repr != previous.repr, "PG-06: current-view fixture detects stale health");
     {
@@ -1687,6 +1690,109 @@ void threat_preparation() {
     }
 }
 
+
+// PF item 5: queries outside a preparation are memoized per completed view and grid state. Random fixtures over every key kind
+// and owner filter (neutral, allied, unknown owner, exclusions, signed-zero attenuators), with deaths and removals between
+// ticks: every cached answer is bit-equal to a fresh grid's uncached answer, from repeated and from parallel readers.
+void threat_unscoped_cache_equality() {
+    World world;
+    auto& types = world.host->setup.content.types;
+    types.front().combat_power = ai::real(3);
+    types.front().weapons = {{0, ai::real(127), ai::real(431), true, true}, {1, ai::real(251) / ai::real(7), ai::real(719), true, true}};
+    auto large = types.front(); large.type_id = 2; large.name = "LARGE"; large.combat_power = ai::real(16777216); types.push_back(large);
+    auto other = types.front(); other.type_id = 3; other.name = "OTHER"; other.category_bits = 1;
+    other.combat_power = ai::real(73) / ai::real(11); types.push_back(other);
+    world.host->types.clear(); world.host->types_by_name.clear();
+    for (const auto& type : types) world.host->types.emplace(type.type_id, &type);
+    world.host->setup.players.push_back(foc::AiPlayer{3, "NEUTRAL", true, false, ""});
+    world.host->setup.players.push_back(foc::AiPlayer{4, "ALLIED", false, true, ""});
+    world.host->setup.players.front().ai = false;
+    world.host->players.clear();
+    for (const auto& player : world.host->setup.players) world.host->players.emplace(player.player, &player);
+    world.view->players.push_back(foc::detail::ViewPlayer{3, 3, 2});
+    world.view->players.push_back(foc::detail::ViewPlayer{4, 1, 3});
+    std::mt19937_64 random(0x5EEDC0DEULL);
+    const auto pick = [&](std::uint64_t n) { return random() % n; };
+    const std::array<eawr::sim::tactical::PlayerId, 6> owners{0, 1, 2, 3, 4, 9};
+    world.view->units.clear();
+    for (unsigned index = 0; index < 120; ++index) {
+        ai::ViewUnit unit;
+        unit.id = index + 1; unit.type = static_cast<unsigned>(pick(3) + 1); unit.owner = owners[pick(owners.size())];
+        unit.health = ai::real(static_cast<std::int64_t>(pick(9) + 1)) / ai::real(9);
+        unit.visible_to = static_cast<std::uint32_t>(pick(32));
+        unit.position.x = eawr::sim::math::Fixed::from_integer(static_cast<int>(pick(1900)) - 950).value();
+        unit.position.y = eawr::sim::math::Fixed::from_integer(static_cast<int>(pick(1900)) - 950).value();
+        world.view->units.push_back(unit);
+    }
+    ai::ThreatGrid grid;
+    grid.partition(foc::AiBounds{ai::real(-1000), ai::real(1000), ai::real(1000), ai::real(-1000)}, 7, 6, ai::Constants{});
+    const auto all = ~std::uint64_t{};
+    const std::array<Real, 5> attenuators{Real{}, Real::from_repr(0x8000000000000000ULL), ai::real(1), ai::real(1) / ai::real(3), ai::real(5) / ai::real(7)};
+    struct Query { bool area; std::uint64_t category; eawr::sim::tactical::PlayerId player; bool friendly; Real attenuator; ai::Rect rect; eawr::sim::EntityId excluded; };
+    const auto ask = [&](const ai::ThreatGrid& on, const Query& q) {
+        return q.area ? on.force(*world.host, *world.view, q.rect, q.category, q.player, q.friendly, q.attenuator, q.excluded).repr
+                      : on.total_force(*world.host, *world.view, q.category, q.player, q.friendly, q.attenuator).repr;
+    };
+    std::int64_t frame = 0;
+    for (int tick = 0; tick < 5; ++tick) {
+        grid.service(*world.view, *world.host, frame);
+        std::vector<Query> queries;
+        for (int index = 0; index < 80; ++index) {
+            const std::uint64_t categories[3]{all, 1, 2};
+            const auto x = static_cast<int>(pick(2200)) - 1100, y = static_cast<int>(pick(2200)) - 1100;
+            queries.push_back({pick(2) == 0, categories[pick(3)], owners[pick(owners.size())], pick(2) == 0, attenuators[pick(attenuators.size())],
+                {ai::real(x), ai::real(y), ai::real(static_cast<std::int64_t>(pick(1400) + 1)), ai::real(static_cast<std::int64_t>(pick(1400) + 1))},
+                pick(4) == 0 ? static_cast<eawr::sim::EntityId>(pick(130)) : 0});
+        }
+        std::vector<std::uint64_t> expected;
+        for (const auto& q : queries) { const ai::ThreatGrid fresh = grid; expected.push_back(ask(fresh, q)); }
+        std::vector<std::uint64_t> first, again;
+        for (const auto& q : queries) first.push_back(ask(grid, q));
+        for (auto at = queries.rbegin(); at != queries.rend(); ++at) again.insert(again.begin(), ask(grid, *at));
+        expect(first == expected, "item 5: unscoped cached answers equal a fresh grid's uncached answers bit for bit");
+        expect(again == expected, "item 5: repeated unscoped answers (cache hits, reverse order) equal the uncached answers");
+        QueryExecutor executor(4);
+        std::array<std::vector<std::uint64_t>, eawr::sim::tick_partition_count> concurrent;
+        expect(executor.pool.execute(concurrent.size(), [&](const std::size_t partition) {
+            for (const auto& q : queries) concurrent[partition].push_back(ask(grid, q));
+        }).has_value(), "item 5: parallel unscoped readers complete");
+        for (const auto& values : concurrent) expect(values == expected, "item 5: parallel readers through the shared cache answer the uncached bits");
+        // Between ticks: deaths (health), removals and a new completed view.
+        for (int change = 0; change < 6 && !world.view->units.empty(); ++change) {
+            auto& unit = world.view->units[pick(world.view->units.size())];
+            unit.health = ai::real(static_cast<std::int64_t>(pick(9) + 1)) / ai::real(10);
+        }
+        for (int removal = 0; removal < 4 && world.view->units.size() > 1; ++removal)
+            world.view->units.erase(world.view->units.begin() + static_cast<std::ptrdiff_t>(pick(world.view->units.size())));
+        ++world.view->tick;
+        frame += 300;
+        grid.service(*world.view, *world.host, frame);
+        std::vector<std::uint64_t> after, fresh_after;
+        for (const auto& q : queries) { after.push_back(ask(grid, q)); const ai::ThreatGrid fresh = grid; fresh_after.push_back(ask(fresh, q)); }
+        expect(after == fresh_after, "item 5: after deaths and removals no cached answer from the earlier view survives");
+    }
+    // A second completed view in the SAME tick (object scripts after the AI service) with other contents: the host's view
+    // changes, so no answer from the first view may be reused; a query on a view that is not the host's is never cached.
+    std::vector<Query> probe;
+    for (int index = 0; index < 40; ++index)
+        probe.push_back({index % 2 == 0, all, owners[static_cast<std::size_t>(index) % owners.size()], index % 3 == 0, ai::real(1),
+            {ai::real(-1000), ai::real(-1000), ai::real(2000), ai::real(2000)}, 0});
+    std::vector<std::uint64_t> before;
+    for (const auto& q : probe) before.push_back(ask(grid, q));
+    auto second = std::make_shared<ai::WorldView>(*world.view); // same tick
+    for (auto& unit : second->units) unit.health = ai::real(1) / ai::real(3);
+    const auto first_view = world.view;
+    world.view = second;
+    world.host->view = second;
+    std::vector<std::uint64_t> on_second, fresh_second;
+    for (const auto& q : probe) { on_second.push_back(ask(grid, q)); const ai::ThreatGrid fresh = grid; fresh_second.push_back(ask(fresh, q)); }
+    expect(on_second == fresh_second && on_second != before,
+        "item 5: a new host view in the same tick answers from its own contents, not the cached first view");
+    world.view = first_view; // a view that is no longer the host's: answered uncached, equal to a fresh grid
+    std::vector<std::uint64_t> off_host, fresh_off;
+    for (const auto& q : probe) { off_host.push_back(ask(grid, q)); const ai::ThreatGrid fresh = grid; fresh_off.push_back(ask(fresh, q)); }
+    expect(off_host == fresh_off && off_host == before, "item 5: queries on a view that is not the host's are not cached");
+}
 
 void threat_flat_storage() {
     World world;
@@ -2261,6 +2367,7 @@ void squadron_ability_context() {
         expect(modules.add("CONTEXT.LUA",
             "function Check(unit)\n"
             " target = unit.Get_Attack_Target()\n"
+            " has = unit.Has_Attack_Target()\n"
             " busy = unit.Has_Active_Orders()\n"
             " if target then unit.Activate_Ability('SPOILER_LOCK', false)\n"
             " elseif not busy then unit.Activate_Ability('SPOILER_LOCK', true) end\n"
@@ -2291,8 +2398,14 @@ void squadron_ability_context() {
             expect(result.has_value(), "FH-23: world steps");
             if (result) hashes.push_back(result.value().state_sha256);
         };
+        const auto has_target = [&]() {
+            const auto value = scripts.value().read_global(1, "has");
+            const auto* found = value && value.value() ? std::get_if<bool>(&value.value()->data) : nullptr;
+            return found != nullptr && *found;
+        };
         const auto idle = query();
         expect(idle && idle.value().commands.size() == 1, "FH-23: idle freestore requests travel lock");
+        expect(!has_target(), "FH-23a: a squadron without a target answers Has_Attack_Target false");
         step(tactical::AbilityPayload{tactical::AbilityKind::spoiler_lock, tactical::AbilityAction::activate}, 0);
         step(tactical::MovePayload{at(3000)}, 1);
         const auto travel = query();
@@ -2309,6 +2422,8 @@ void squadron_ability_context() {
         const auto target = scripts.value().read_global(1, "target");
         expect(target && target.value() && std::get<auth::Handle>(target.value()->data).id == 20,
             "FH-23: Lua queries still return the commanded formation target");
+        expect(has_target(),
+            "FH-23a: a squadron holding a team target answers Has_Attack_Target true (the escort loop keeps its guard)");
         ai::Engine selection(host, {}, {});
         ai::PlayerAi player;
         player.player = 1;
@@ -2414,6 +2529,90 @@ void squadron_lost_order_context() {
     expect(ordered() && busy() == std::optional<bool>{true}, "FO-03: the squadron is busy on its way to the last seen place");
     for (int tick = 0; tick < 1500 && ordered(); ++tick) expect(world.step(executor).has_value(), "FO-03: the world steps on");
     expect(!ordered() && busy() == std::optional<bool>{false}, "FO-03: the squadron is free once its order has ended");
+}
+
+// FH-23b: a squadron escorting or guarding a unit has active orders until it holds its idle cell at the unit and its
+// leader is inside FM-20's 90-unit circle of the cell's point; on station with no target it is free for the free store.
+void squadron_escort_underway_context() {
+    namespace tactical = eawr::sim::tactical;
+    namespace math = eawr::sim::math;
+    const auto fixed = [](std::int64_t value) { return math::Fixed::from_integer(value).value(); };
+    const auto at = [&](std::int64_t x) { return math::Vec3{fixed(x), {}, {}}; };
+    tactical::TacticalSetup setup;
+    setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+    setup.units = {{10, 100, 1, at(0), math::identity_quat(), {}},
+        {11, 101, 1, at(0), math::identity_quat(), {}}, {30, 103, 1, at(2000), math::identity_quat(), {}}};
+    setup.squadrons = {{10, {11}}};
+    tactical::MotionTable motion;
+    tactical::CraftProfile craft;
+    craft.type_id = 101;
+    craft.max_speed = fixed(5); craft.min_speed = fixed(1); craft.rate_of_turn = fixed(6);
+    craft.lift = fixed(6); craft.thrust = fixed(1); craft.roll_rate = fixed(6);
+    craft.bank_angle = fixed(70); craft.strafe_distance = fixed(200);
+    motion.squadrons.craft = {craft};
+    motion.squadrons.squadrons = {{100, {101}, {at(0)}, fixed(1000), fixed(200), fixed(300), fixed(20)}};
+    tactical::CombatTable combat;
+    tactical::CombatProfile fighter;
+    fighter.type_id = 101; fighter.max_attack_distance = fixed(450);
+    combat.profiles = {fighter};
+    const std::vector<tactical::SensorProfile> eyes{{101, fixed(1)}};
+    auto created = tactical::TacticalSession::create(setup, eyes, {}, motion, std::nullopt, combat);
+    expect(created.has_value(), "FH-23b: escort world starts");
+    if (!created) return;
+    auto world = std::move(created).value();
+    auto host = ai::make_tactical_host();
+    foc::AiType type;
+    type.type_id = 100; type.locomotor = true; type.category_bits = 1;
+    host->setup.content.types = {type};
+    host->setup.content.categories.emplace("FIGHTER", 1);
+    host->types.emplace(100, &host->setup.content.types[0]);
+    auth::ModuleManifest modules;
+    expect(modules.add("CONTEXT.LUA", "function Check(unit)\n busy = unit.Has_Active_Orders()\nend\n").has_value(),
+        "FH-23b: query fixture loads");
+    auth::SessionConfig config;
+    config.tick_duration = {1, 30};
+    auto scripts = auth::ScriptScheduler::create(config, std::move(modules));
+    if (!scripts) { expect(false, "FH-23b: query scheduler starts"); return; }
+    std::vector<eawr::core::Diagnostic> errors;
+    foc::tactical_ai_detail::register_methods(scripts.value(), host, errors);
+    expect(errors.empty() && scripts.value().create_instance(1, "CONTEXT.LUA").has_value(), "FH-23b: object bindings register");
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    const auto busy = [&]() -> std::optional<bool> {
+        host->view = foc::detail::build_view(world, *world.snapshot());
+        auth::ScriptEvent event;
+        event.key = {scripts.value().completed_tick() + 1, auth::first_simulation_producer, 1, 0};
+        event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Check";
+        event.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 10}}};
+        if (!scripts.value().submit_event(std::move(event)) || !scripts.value().service(executor)) return std::nullopt;
+        const auto answer = scripts.value().read_global(1, "busy");
+        if (!answer || !answer.value() || !std::holds_alternative<bool>(answer.value()->data)) return std::nullopt;
+        return std::get<bool>(answer.value()->data);
+    };
+    expect(world.submit({{0, 1, 0}, {10}, tactical::GuardPayload{{}, 30}}).has_value(), "FH-23b: the guard order queues");
+    const auto underway = [&] {
+        const auto state = world.squadron_state(10);
+        return state && state->mode == tactical::SquadronMode::escort && !state->idle_cell;
+    };
+    const auto circling = [&] {
+        const auto state = world.squadron_state(10);
+        const auto leader = world.unit_state(11);
+        return state && leader && state->idle_cell
+            && tactical::strictly_within_range(leader->position, state->anchor, fixed(90), tactical::RangeMetric::planar);
+    };
+    const auto on_station = [&] {
+        const auto state = world.squadron_state(10);
+        return state && state->mode == tactical::SquadronMode::escort && state->target == 0 && circling();
+    };
+    for (int tick = 0; tick < 5; ++tick) expect(world.step(executor).has_value(), "FH-23b: the world steps");
+    expect(underway(), "FH-23b: the squadron is on its way to the guarded ship");
+    expect(busy() == std::optional<bool>{true}, "FH-23b: an escort on its way has active orders");
+    const auto has_cell = [&] { const auto state = world.squadron_state(10); return state && state->idle_cell.has_value(); };
+    for (int tick = 0; tick < 3000 && !has_cell(); ++tick) expect(world.step(executor).has_value(), "FH-23b: the world steps on");
+    expect(has_cell() && !circling(), "FH-23b: the squadron claims its idle cell before its leader reaches the cell's point");
+    expect(busy() == std::optional<bool>{true}, "FH-23b: an escort that holds its cell is busy until its leader reaches the point");
+    for (int tick = 0; tick < 3000 && !on_station(); ++tick) expect(world.step(executor).has_value(), "FH-23b: the world steps on");
+    expect(on_station(), "FH-23b: the squadron's leader circles its idle cell's point at the ship");
+    expect(busy() == std::optional<bool>{false}, "FH-23b: an escort on station without a target is free for the free store");
 }
 
 // WAB-70/76: the stock AI's Activate_Ability("BUZZ_DROIDS", object) reads the container's own team
@@ -2612,6 +2811,71 @@ void barrage_lua_point() {
     const auto units = world.units();
     expect(std::any_of(units.begin(), units.end(), [](const tactical::UnitState& unit) { return unit.barrage_source == 10; }),
         "BARR-06: the world places the ship's barrage target");
+}
+
+// AB-72: the stock AI's Try_Ability(unit, "SPREAD_OUT") (pgevents.lua) reaches the slot in space. In a land battle the
+// name stays unmodelled for scripts: nothing reads ready or active and no command is issued.
+void spread_out_script_is_space_only() {
+    namespace tactical = eawr::sim::tactical;
+    namespace math = eawr::sim::math;
+    const auto fixed = [](std::int64_t value) { return math::Fixed::from_integer(value).value(); };
+    const auto decimal = [](const char* text) { return math::Fixed::from_decimal(text).value(); };
+    tactical::TacticalSetup setup;
+    setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+    setup.units = {{10, 100, 1, math::Vec3{}, math::identity_quat(), {}}};
+    tactical::AbilityProfile spread;
+    spread.kind = tactical::AbilityKind::spread_out;
+    spread.recharge_frames = 30;
+    tactical::UnitAbilityProfile abilities;
+    abilities.type_id = 100;
+    abilities.abilities = {spread};
+    tactical::AbilityTable table;
+    table.profiles = {abilities};
+    const std::vector<tactical::SensorProfile> sensors{{100, fixed(2000)}};
+    const tactical::MotionTable motion{{fixed(15), fixed(300)},
+        {{100, decimal("3.72"), decimal("0.06"), decimal("0.06"), decimal("1.5"), fixed(2), decimal("0.24"), fixed(15)}},
+        std::nullopt, {}, {}};
+    for (const bool land : {false, true}) {
+        auto created = tactical::TacticalSession::create(setup, sensors, {}, motion, std::nullopt, {}, {}, table);
+        expect(created.has_value(), "AB-72: spread-out world starts" + (created ? std::string{} : " (" + created.error().message + ")"));
+        if (!created) return;
+        auto world = std::move(created).value();
+        auto host = ai::make_tactical_host();
+        foc::AiType type;
+        type.type_id = 100; type.locomotor = true; type.category_bits = 1;
+        type.abilities = {"SPREAD_OUT"};
+        host->setup.content.types = {type};
+        host->types.emplace(type.type_id, &host->setup.content.types[0]);
+        auth::ModuleManifest modules;
+        expect(modules.add("SPREAD.LUA",
+            "function Try(unit)\n"
+            " ready = unit.Is_Ability_Ready('SPREAD_OUT')\n"
+            " unit.Activate_Ability('SPREAD_OUT', true)\n"
+            "end\n").has_value(), "AB-72: fixture loads");
+        auth::SessionConfig config;
+        config.tick_duration = {1, 30};
+        auto scripts = auth::ScriptScheduler::create(config, std::move(modules));
+        if (!scripts) { expect(false, "AB-72: scheduler starts"); return; }
+        std::vector<eawr::core::Diagnostic> errors;
+        foc::tactical_ai_detail::register_methods(scripts.value(), host, errors);
+        expect(errors.empty() && scripts.value().create_instance(1, "SPREAD.LUA").has_value(), "AB-72: object bindings register");
+        const eawr::platform::ThreadWorkerAdapter executor(1);
+        expect(world.step(executor).has_value(), "AB-72: world steps once");
+        host->view = foc::detail::build_view(world, *world.snapshot());
+        // The snapshot is a space one; the domain the bindings read is what differs.
+        if (land) host->setup.domain = tactical::BattleDomain::land;
+        auth::ScriptEvent event;
+        event.key = {scripts.value().completed_tick() + 1, auth::first_simulation_producer, 1, 0};
+        event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Try";
+        event.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 10}}};
+        expect(scripts.value().submit_event(std::move(event)).has_value(), "AB-72: call queues");
+        const auto served = scripts.value().service(executor);
+        const auto ready = scripts.value().read_global(1, "ready");
+        expect(ready && ready.value() && std::get<bool>(ready.value()->data) == !land,
+            "AB-72: a script reads SPREAD_OUT ready in space only");
+        expect(served && served.value().commands.size() == (land ? 0U : 1U),
+            "AB-72: a script's Activate_Ability(SPREAD_OUT) issues a command in space only");
+    }
 }
 
 // WSPL-10: the ship a laser order aims at is the shooter's attack target for scripts, from the order until the target is

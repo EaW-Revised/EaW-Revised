@@ -152,6 +152,11 @@ public:
     // WST-42 in a script step: the previous owner's departure at its own place in the step. A previous owner with landed forces
     // uses up one identity whether or not a transport fleet forms, so the step's later creations keep the identities they were given.
     core::Result<void> depart_planet_forces(PlanetId, std::size_t planet_index, PlayerId previous, std::vector<GalacticEvent>& events);
+    // WST-42: what a forced faction change does with the forces at the planet. A human previous owner's forces are sent away;
+    // otherwise every orbiting fleet and landed transport not of `new_owner` is destroyed, third parties included, and their
+    // named heroes are scheduled to return.
+    core::Result<void> remove_planet_forces(PlanetId, std::size_t planet_index, PlayerId previous, PlayerId new_owner,
+        std::vector<GalacticEvent>& events);
     // WST-42 PLANET_FACTION: structures and starbase cleared, the previous owner's forces sent away, political
     // modifiers cleared, then the planet goes to the named faction's player through the shared owner commit.
     core::Result<void> story_planet_faction(PlanetId, PlayerId new_owner, std::uint64_t tick, std::vector<GalacticEvent>& events,
@@ -178,7 +183,8 @@ public:
     // WGCH-57/66/109..112: live hacking over the same host; excluded identities are already leaving.
     struct HackWeapon { EntityId id{}; TypeId type{}; PlayerId owner{}; };
     [[nodiscard]] std::optional<HackWeapon> find_hack_weapon(PlanetId) const;
-    [[nodiscard]] bool plan_orbit_loss(PlanetId, std::span<const EntityId> excluded, std::vector<HeroDefeat>& losses);
+    [[nodiscard]] bool plan_orbit_loss(PlanetId, std::span<const EntityId> excluded, std::vector<HeroDefeat>& losses,
+        std::optional<PlayerId> spared = {});
     [[nodiscard]] core::Result<void> force_planet_owner(PlanetId, PlayerId, std::uint64_t tick, std::vector<GalacticEvent>&,
         math::Fixed control = {});
     void prepare_hack(const GameCommand&, const CensusObject&, const GalacticAbilityProfile&, std::uint64_t, std::vector<GalacticEvent>&);
@@ -217,6 +223,8 @@ public:
     void release_structure_object(PlanetProduction&, const ProductionObject&);
     [[nodiscard]] bool sabotage_admitted(const CensusObject& actor, PlanetId) const;
     void prepare_sabotage(const GameCommand&, const CensusObject&, std::uint64_t, std::vector<GalacticEvent>&);
+    // WGCH-29/30: removal, story notice and history of a sabotaged structure; false when the notice failed.
+    [[nodiscard]] bool remove_sabotaged_structure(std::size_t planet_index, ProductionObject, PlayerId saboteur);
     void execute_sabotage(const GameCommand&, const CensusObject&, const PreparedAbility&, std::uint64_t, std::vector<GalacticEvent>&);
     // WGP-204: the acting owner's faction cue for an ability result, delivered to a local human owner only.
     void voice_ability_result(GalacticFeedbackNotice::Kind, PlayerId owner, PlanetId planet, std::size_t preceding_events);
@@ -257,6 +265,7 @@ public:
     // Derived source gather, rebuilt only by relevant ordered commits. Never serialized.
     std::uint64_t income_input_generation{1};
     mutable std::uint64_t income_gather_generation{}, income_sources_gathered{};
+    std::uint64_t income_order_generation{}; // derived; last roster reconciled by an owning commit
     // The gather generation whose inputs `income->inputs` holds (0: unknown); service_income is its only writer.
     std::uint64_t income_inputs_stored{};
     mutable std::optional<IncomeSetup> gathered_income_inputs;
@@ -265,6 +274,8 @@ public:
     mutable std::vector<IncomeSourceCandidate> income_source_candidates;
     void invalidate_income_inputs() noexcept { ++income_input_generation; }
     [[nodiscard]] const IncomeSetup& live_income_inputs() const;
+    void set_income_modifier_order(PlanetId, PlanetIncomeForecast::Line::Kind, EntityId, bool);
+    void reconcile_income_source_order();
     [[nodiscard]] core::Result<void> service_income(const PartitionExecutor&, std::uint64_t,
         std::vector<GalacticEvent>&, bool sample = true);
     [[nodiscard]] core::Result<std::vector<math::Fixed>> income_bonuses(const PartitionExecutor&) const;
@@ -460,6 +471,8 @@ public:
         std::span<const EntityId> ordered = {});
     ConstructStoryHandler construct_story_handler; // WST-33: completed builds, in a fixed order
     LossStoryHandler loss_story_handler;           // WST-34: battle losses, in ascending object id
+    GalacticSession::ScriptKillHandler script_kill_handler; // WST-40: a hero's death by a script
+    bool script_kill{};
     // WST-34: who the last control battle return removed. It runs before the loss commit of the same return (WGM-57),
     // which no longer finds their records and still has to tell the story (landed forces, carried heroes).
     std::map<EntityId, LossStoryNotice> return_losses;

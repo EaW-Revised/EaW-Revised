@@ -131,6 +131,7 @@ core::Result<void> session_detail::Tick::gather() {
 core::Result<void> session_detail::Tick::prepare_squadron_frames(detail::MapStage<SquadronState>& minds,
     std::map<EntityId, SquadronFrame>& squadron_frames, std::map<EntityId, EntityId>& craft_squadron,
     const SquadronTable& squadron_table, std::vector<LiveUnit>& moving, const math::Fixed& idle_reach) {
+    const auto waiting = waiting_flights(minds);
     for (const auto& squadron : impl_->squadrons) {
         const auto mind = minds.find(squadron.container);
         if (mind == minds.end()) continue;
@@ -165,8 +166,15 @@ core::Result<void> session_detail::Tick::prepare_squadron_frames(detail::MapStag
         }
         // WMV-18: completion does not remove a populated position formation. A space
         // team's attack override inherits completed-base history and initializes as done.
-        if (state.formation && state.formation->attack_override && state.formation->has_reached_done)
-            state.formation->complete = true;
+        if (state.formation && state.formation->attack_override && state.formation->has_reached_done
+            && !state.formation->returning) {
+            // FD-09: a diversion whose target is gone has not arrived; the next find keeps the point.
+            const auto* target = live_unit(moving, state.formation->attack_target);
+            const auto* team = live_unit(moving, squadron.container);
+            state.formation->complete = state.formation->attack_target == invalid_entity_id
+                || (target != nullptr && team != nullptr
+                    && players_hostile(impl_->snapshot_players, team->state.owner, target->state.owner));
+        }
         const math::Fixed layer_z = leader != nullptr ? leader->profile->layer_z : math::Fixed{};
         // FM-28 (debug build): a squadron a group order sent to escort a ship takes the group's order once that ship has
         // stopped (no path, no start waiting) or is gone; an attack whose target is gone becomes a stop where it is.
@@ -184,10 +192,28 @@ core::Result<void> session_detail::Tick::prepare_squadron_frames(detail::MapStag
                 else apply_squadron_order(state, StopPayload{}, from, squadron_table);
             }
         }
+        if (state.formation && state.formation->wait && leader != nullptr) {
+            const auto& flight = state.formation->flight;
+            if (still_waits(state) || (flight && std::any_of(waiting.begin(), waiting.end(),
+                    [&](const SquadronFlight& other) { return other.same(*flight); }))) {
+                auto flown = hold_before_return(squadron.container, state, frame, *leader);
+                if (!flown) return flown;
+                squadron_frames.emplace(squadron.container, frame);
+                continue;
+            }
+            let_go(squadron.container, state);
+            return_from_diversion(state, leader->position, layer_z);
+        }
         // FM-25 (#687, walk 1 WSQ-02, WSQ-49): a squadron on a move or with a target gives its idle
         // cell up.
         if (state.idle_cell && (state.mode == SquadronMode::move || state.target != invalid_entity_id)) {
             state.idle_cell.reset();
+        }
+        // FT-08: a target admitted on the way back is a diversion of the same hold.
+        if (state.formation && state.formation->returning && state.formation->attack_target != invalid_entity_id) {
+            state.formation->returning = false;
+            state.mode = SquadronMode::idle;
+            state.move_origin = {};
         }
         // FO-02 (#424): a move ends once the leader passes the line through the destination
         // square to the move (FoC's path-end half plane); the squadron then holds the destination,
@@ -209,6 +235,7 @@ core::Result<void> session_detail::Tick::prepare_squadron_frames(detail::MapStag
             if (state.formation) {
                 state.formation->complete = true;
                 state.formation->has_reached_done = true;
+                state.formation->returning = false;
             }
         }
         // FL-07: an escort holds its carrier's position at the craft's layer height. FO-05,
@@ -247,6 +274,22 @@ core::Result<void> session_detail::Tick::prepare_squadron_frames(detail::MapStag
                 state.diversion = SquadronDiversion::idle;
             }
         }
+        if (state.formation) {
+            // WMV-17: the diverted attack-move's point goes on along the route while the squadron chases.
+            auto& point = state.formation->route_point;
+            const bool off_route = state.formation->attack_override && state.formation->attack_target != invalid_entity_id
+                && state.diversion == SquadronDiversion::attack_move && state.mode != SquadronMode::idle;
+            if (!off_route) {
+                point.reset();
+            } else if (!point) {
+                const auto* team = live_unit(moving, squadron.container);
+                point = team != nullptr ? team->state.position : leader != nullptr ? leader->position : state.anchor;
+            } else {
+                auto next = step_toward(*point, state.anchor, frame.base_max_speed);
+                if (!next) return core::Result<void>::failure(next.error());
+                point = next.value();
+            }
+        }
         // A guard or attack-move of a live unit (a launched escort has no diversion; a lost unit turned idle above).
         frame.escorting = state.mode == SquadronMode::escort && state.diversion != SquadronDiversion::idle;
         frame.hold = state.anchor;
@@ -254,7 +297,7 @@ core::Result<void> session_detail::Tick::prepare_squadron_frames(detail::MapStag
         // FO-01: a squadron on a move does not scan. FO-05: on an attack-move it scans from its
         // leader all the way. FO-06: on a guard's way it scans once the leader is within
         // `Guard_Chase_Range` of the guarded point.
-        frame.scans = !frame.moving;
+        frame.scans = !frame.moving || (state.formation && state.formation->returning);
         if (frame.moving && state.diversion == SquadronDiversion::attack_move) {
             frame.scans = true;
             frame.scan_from_leader = true;
@@ -277,7 +320,9 @@ core::Result<void> session_detail::Tick::prepare_formation_lanes(std::vector<Liv
         std::map<EntityId, std::vector<EntityId>> formations;
         for (const auto& [container, frame] : squadron_frames) {
             const auto* leader = craft_view(frame.leader);
-            if (frame.moving && frame.state->lane && leader != nullptr && leader->profile != nullptr) {
+            // FT-08: a squadron still on its old path is not on its move's lane.
+            const bool waits = frame.state->formation && frame.state->formation->wait;
+            if (frame.moving && !waits && frame.state->lane && leader != nullptr && leader->profile != nullptr) {
                 formations[frame.state->lane->formation].push_back(container);
             }
         }
@@ -386,6 +431,7 @@ core::Result<void> session_detail::Tick::prepare_dogfight_cells(std::map<EntityI
     for (auto& [container, frame] : squadron_frames) {
         auto& state = minds.at(container);
         const auto* leader = craft_view(frame.leader);
+        const bool waited = state.formation && state.formation->wait;
         // FD-09: a dead target gives way to the first enemy squadron joined in the recorded cell,
         // else combat ends.
         if (state.target != invalid_entity_id && !hostile_units(container, state.target)) {
@@ -399,16 +445,27 @@ core::Result<void> session_detail::Tick::prepare_dogfight_cells(std::map<EntityI
                 }
             }
             const auto previous = state.target;
+            const bool diverted = state.formation && state.formation->attack_override
+                && state.formation->attack_target == previous;
             state.target = next;
             state.target_hardpoint = attack_hull; // #531: the dogfight's own target names no hardpoint
-            state.approach = next != invalid_entity_id;
+            state.approach = next != invalid_entity_id || (waited && state.approach);
             // FT-05, WSQ-47: hand a squadron's new target to its craft, or take the old
             // one back.
             hand_target(container, previous, next);
-            // FD-09: combat ends: the squadron leaves its cell and, holding a point, holds where its
-            // leader will be this frame at its layer height, or, left without a target, the idle cell it
-            // claims there (FM-24, walk 1 WSQ-14).
-            if (next == invalid_entity_id) end_combat(container, state, leader);
+            // FD-09: combat ends: the squadron leaves its cell. From a diversion it goes back to its
+            // destination; from an ordered attack it holds where its leader will be this frame at its layer
+            // height, or, left without a target, the idle cell it claims there (FM-24, walk 1 WSQ-14).
+            if (next == invalid_entity_id) end_combat(container, state, leader, diverted);
+        }
+        if (state.formation && state.formation->attack_override && leader != nullptr
+            && state.formation->attack_target != invalid_entity_id && state.formation->attack_target != state.target
+            && !hostile_units(container, state.formation->attack_target)) {
+            start_return_wait(state, *leader);
+        }
+        if (!waited && state.formation && state.formation->wait && leader != nullptr) {
+            auto flown = hold_before_return(container, state, frame, *leader);
+            if (!flown) return flown;
         }
         // WDF-03: a shared find can be refused by the movement formation.
         const auto attack_target = state.formation ? state.formation->attack_target : invalid_entity_id;
@@ -1082,11 +1139,11 @@ void session_detail::Tick::claim_idle(const EntityId container, SquadronState& s
         for (const auto& [other, mind] : minds) {
             if (other != container && mind.idle_cell) taken.push_back(*mind.idle_cell);
         }
+        auto& hold = state.formation && state.formation->wait ? state.formation->wait->point : state.anchor;
+        hold = desired;
         if (const auto cell = idle_cell_claim(desired, taken, impl_->map_box)) {
             state.idle_cell = cell;
-            state.anchor = idle_cell_point(*cell, desired.z, impl_->map_box);
-        } else {
-            state.anchor = desired;
+            hold = idle_cell_point(*cell, desired.z, impl_->map_box);
         }
 }
 
@@ -1095,6 +1152,7 @@ void session_detail::Tick::divert_target(const EntityId container, const EntityI
     auto& minds = craft_prep_.value().minds.value();
     if (const auto found = minds.find(container); found != minds.end() && found->second.formation) {
         auto& formation = minds.at(container).formation.value();
+        if (target != invalid_entity_id) stop_waiting(minds.at(container));
         if (target != invalid_entity_id && target != formation.attack_target && !direct) {
             // WMV-18: splitting one team copies completion history and resets a completed
             // position base to its current position before adding the autonomous override.
@@ -1103,6 +1161,7 @@ void session_detail::Tick::divert_target(const EntityId container, const EntityI
             }
             formation.attack_override = true;
             formation.complete = false;
+            start_own_formation(minds.at(container));
         } else if (target == invalid_entity_id && formation.attack_override) {
             formation.attack_override = false;
             formation.complete = formation.has_reached_done;
@@ -1138,19 +1197,95 @@ void session_detail::Tick::hand_target(const EntityId container, const EntityId 
         }
 }
 
-void session_detail::Tick::end_combat(const EntityId container, SquadronState& state, const CraftView* leader) {
+void session_detail::Tick::let_go(const EntityId container, SquadronState& state) {
+        if (state.target == invalid_entity_id) return;
+        hand_target(container, state.target, invalid_entity_id, no_hardpoint, false, false);
+        state.target = invalid_entity_id;
+        state.target_hardpoint = attack_hull;
+}
+
+bool session_detail::Tick::still_waits(const SquadronState& state) const {
+        return state.formation && state.formation->wait && (state.approach || tick + 1 <= state.formation->wait->until);
+}
+
+std::vector<SquadronFlight> session_detail::Tick::waiting_flights(const detail::MapStage<SquadronState>& minds) const {
+        std::vector<SquadronFlight> waiting;
+        for (const auto& squadron : impl_->squadrons) {
+            const auto mind = minds.find(squadron.container);
+            if (mind != minds.end() && still_waits(mind->second) && mind->second.formation->flight)
+                waiting.push_back(*mind->second.formation->flight);
+        }
+        return waiting;
+}
+
+void session_detail::Tick::start_return_wait(SquadronState& state, const CraftView& leader) {
+        std::uint64_t scanned = tick + 2;
+        for (const auto member : state.roster) {
+            const auto* craft = live_unit(std::as_const(gather_.value().moving.value()), member);
+            if (craft != nullptr && craft->combat) scanned = std::max(scanned, craft->combat->next_scan_frame);
+        }
+        wait_to_return(state, {scanned + 1, circling_point(leader)});
+}
+
+math::Vec3 session_detail::Tick::circling_point(const CraftView& leader) {
+        return {math::Fixed::from_raw(leader.position.x.raw() + leader.state.velocity.x.raw()),
+            math::Fixed::from_raw(leader.position.y.raw() + leader.state.velocity.y.raw()), leader.profile->layer_z};
+}
+
+core::Result<void> session_detail::Tick::hold_before_return(const EntityId container, SquadronState& state,
+    SquadronFrame& frame, const CraftView& leader) {
+        auto& wait = *state.formation->wait;
+        frame.moving = false;
+        frame.lane.reset();
+        frame.scans = true;
+        if (state.approach) {
+            const auto& table = impl_->motion.squadrons;
+            const auto* centre = live_unit(std::as_const(gather_.value().moving.value()), container);
+            auto flight = squadron_attack_flight(state.attack_path.value_or(SquadronAttackPath{}), frame.leader,
+                centre != nullptr ? centre->state.position : leader.position,
+                leader.profile->max_speed, table.side_error_min, table.side_error_max);
+            if (!flight) return core::Result<void>::failure(flight.error());
+            if (flight.value()) {
+                frame.moving = true;
+                frame.lane = flight.value();
+            } else {
+                state.approach = false;
+                if (state.attack_path) state.attack_path->stack.clear();
+                wait.point = circling_point(leader);
+                let_go(container, state);
+            }
+        }
+        if (!state.approach) claim_idle(container, state, wait.point);
+        frame.hold = {wait.point.x, wait.point.y, leader.profile->layer_z};
+        return core::Result<void>::success();
+}
+
+void session_detail::Tick::end_combat(const EntityId container, SquadronState& state, const CraftView* leader,
+    const bool diverted) {
         state.cell.reset();
         state.joined = false;
+        if (state.formation && state.formation->wait) return;
         // WMV-18: ending combat cannot replace an unfinished lost escort's
         // retained hold with its current position or claim that position as arrived.
         const bool pending_hold = state.escorted != invalid_entity_id
             && state.formation && !state.formation->complete
             && state.formation->base_target == invalid_entity_id && !state.idle_cell;
+        if (diverted && leader != nullptr && !pending_hold) {
+            start_return_wait(state, *leader);
+            return;
+        }
         if (state.mode == SquadronMode::idle && leader != nullptr && !pending_hold) {
-            state.anchor = {math::Fixed::from_raw(leader->position.x.raw() + leader->state.velocity.x.raw()),
-                math::Fixed::from_raw(leader->position.y.raw() + leader->state.velocity.y.raw()), leader->profile->layer_z};
+            state.anchor = circling_point(*leader);
             if (state.target == invalid_entity_id) claim_idle(container, state, state.anchor);
         }
+}
+
+void session_detail::Tick::escort_context(detail::FormationAttackContext& formation, const LiveUnit* escorted) const {
+        if (escorted == nullptr || !escorted->durability || !escorted->motion) return;
+        const auto* health = impl_->health_profile(*escorted);
+        if (health == nullptr || !health->damage_tracking) return;
+        formation.escort = &*escorted->durability;
+        formation.escort_moving = escorted->motion->kind != MotionKind::none;
 }
 
 const LiveUnit* session_detail::Tick::live_unit(const std::vector<LiveUnit>& units, const EntityId id) {

@@ -237,6 +237,89 @@ math::Vec3 ordered_aim_point(const CombatTable* table, const CombatProfile* atta
 
 namespace combat_detail {
 
+// LC-27/29/31-33: one active gun must pass all the tests. Preview the aligned pose
+// without consuming a turn, a muzzle, a pulse or any of the scan's random stream.
+bool UnitCombat::land_can_engage(const CombatUnit& target) {
+    if (!target.profile || (profile_.attack_category_restrictions & categories(target)) != 0
+        || !in_attack_range(target)) return false;
+    // A leader with no gun can still supply its squad's armed members with a target.
+    if (profile_.weapons.empty()) return !unit_.deployment;
+    if (!unit_.weapons_enabled) return false;
+    for (std::uint32_t slot = 0; slot < profile_.weapons.size(); ++slot) {
+        const auto& weapon = profile_.weapons[slot];
+        if (weapon.requires_manual_target || !weapon_up(weapon) || !unit_.deployment_allows(weapon)
+            || !weapon.fires_in_mode(unit_.rocket_attack) || !unit_.mode_allows(weapon)
+            || restricted(weapon, target) || (weapon.special && !weapon.shot)) continue;
+
+        const bool body = weapon.hardpoint == object_weapon;
+        const auto reach = take(math::add(fire_reach(weapon), target_soft_radius(world_.motion, target)));
+        if (body) {
+            WeaponState::TurretState pose;
+            if (weapon.object_turret_required) {
+                if (strictly_within_range(unit_.position, target.position, profile_.min_attack_distance, RangeMetric::planar)
+                    || !point_object_turret(weapon, pose, target)) continue;
+                pose.yaw = pose.desired_yaw;
+                pose.pitch = pose.desired_pitch;
+            }
+            const auto middle = unit_.fires_from_garrison ? unit_.position : world_point(unit_, local_midpoint(weapon));
+            auto origin = middle;
+            if (!unit_.fires_from_garrison && !weapon.muzzles.empty()) {
+                const auto next = slot < state_.weapons.size() ? state_.weapons[slot].next_muzzle : 0U;
+                const auto muzzle = weapon.muzzles[next % weapon.muzzles.size()];
+                origin = world_point(unit_, object_turret_muzzle(weapon, pose, muzzle));
+            }
+            const auto accepts = [&](const math::Vec3& point) {
+                return within_range(middle, point, reach, RangeMetric::planar) && pointable(weapon, origin, point);
+            };
+            // WWP-50: use the same selected part as the shot. Without a part, any
+            // reachable bone suffices. Actual selection, lead and scatter stay in attempt().
+            if (!weapon.fires_forward && !target.profile->hardpoints.empty()) {
+                if (const auto* part = best_hardpoint(world_.table, &profile_, target, unit_.position, unit_.priority_override)) {
+                    if (accepts(world_point(target, part->position))) return true;
+                    continue;
+                }
+            }
+            if (!weapon.fires_forward && !target.profile->target_bones.empty()) {
+                for (const auto& bone : target.profile->target_bones)
+                    if (accepts(world_point(target, bone))) return true;
+            } else {
+                auto point = target.position;
+                point.z = take(math::add(point.z, target.profile->ranged_target_z_adjust));
+                if (accepts(point)) return true;
+            }
+            continue;
+        }
+
+        auto local = local_midpoint(weapon);
+        if (weapon.manual_turret_required) {
+            if (!pointable(weapon, {}, target.position)) continue;
+            ManualWeaponState pose;
+            pose.target = target.id;
+            manual_turret(weapon, pose);
+            pose.yaw = pose.desired_yaw;
+            pose.pitch = pose.desired_pitch;
+            if (!hardpoint_turret_fire(weapon, pose, target)) continue;
+            local = hardpoint_turret_position(weapon, pose, local);
+        }
+        const auto middle = world_point(unit_, local);
+        std::optional<Aim> aim;
+        if (!target.profile->hardpoints.empty()) {
+            auto reference = unit_.position;
+            reference.z = take(math::add(reference.z, profile_.ranged_target_z_adjust));
+            if (const auto* part = nearest_hardpoint(target, reference))
+                aim = Aim{world_point(target, part->position), part->hardpoint};
+        }
+        if (!aim) {
+            CombatRandom preview(world_.seed, world_.frame, unit_.id, slot);
+            aim = choose_aim(weapon, middle, target, preview, RangeMetric::spatial);
+        }
+        if (aim && within_range(middle, aim->point, reach, RangeMetric::planar)
+            && pointable(weapon, middle, aim->point)
+            && !strictly_within_range(middle, aim->point, weapon.min_range, RangeMetric::planar)) return true;
+    }
+    return false;
+}
+
 bool UnitCombat::point_object_turret(const WeaponProfile& weapon, WeaponState::TurretState& state,
     const CombatUnit& target) {
     state.target = target.id;

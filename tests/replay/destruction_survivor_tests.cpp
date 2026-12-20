@@ -290,9 +290,37 @@ void failed_birth_retry() {
     }
 }
 
+// #10773: a live body in a survivor flyout search blocks with the same box a newborn body does, the model's quarter turn
+// first. A box 100 wide (X) and 800 long (Y) in model space lies long along X in the world at facing 0.
+void live_blockers_take_the_model_quarter_turn() {
+    const t::PlacementBox box{n(-50), n(-400), n(50), n(400)};
+    const math::Vec3 position{n(1000), n(300), {}};
+    const auto transform = math::to_matrix(math::identity_quat(), position);
+    expect(static_cast<bool>(transform), "quarter-turn fixture transform builds");
+    if (!transform) return;
+    const auto bounds = t::detail::survivor_blocker_bounds(box, transform.value());
+    expect(static_cast<bool>(bounds), "live blocker box builds");
+    if (!bounds) return;
+    expect(bounds.value().min_x == n(600) && bounds.value().max_x == n(1400)
+            && bounds.value().min_y == n(250) && bounds.value().max_y == n(350),
+        "PL-05 a live body at facing 0 blocks its box turned a quarter, long along X");
+    const auto newborn = t::blocker_bounds(box, position, {});
+    const auto near = [](const Fixed left, const Fixed right) {
+        return (left.raw() > right.raw() ? left.raw() - right.raw() : right.raw() - left.raw()) < Fixed::scale / 1000;
+    };
+    expect(newborn && near(newborn.value().min_x, bounds.value().min_x) && near(newborn.value().max_x, bounds.value().max_x)
+            && near(newborn.value().min_y, bounds.value().min_y) && near(newborn.value().max_y, bounds.value().max_y),
+        "a live body and a newborn body at the same facing block the same box");
+    const t::PlacementBox offset{n(10), n(-100), n(60), n(300)};
+    const auto live = t::detail::survivor_blocker_bounds(offset, transform.value());
+    expect(live && live.value().min_x == n(700) && live.value().max_x == n(1100)
+            && live.value().min_y == n(310) && live.value().max_y == n(360),
+        "the quarter turn keeps the sign: an off-centre box turns counter-clockwise");
+}
+
 int main() {
     probability_and_counts(); body_victory_and_checkpoint(); owners_teams_and_gates();
-    non_flying_company_without_reinforcement_room(); failed_birth_retry();
+    non_flying_company_without_reinforcement_room(); failed_birth_retry(); live_blockers_take_the_model_quarter_turn();
     if (checker.failures != 0) return 1;
     std::cout << "destruction survivor contracts passed\n";
     return 0;

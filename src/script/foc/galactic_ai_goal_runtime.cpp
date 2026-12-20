@@ -84,7 +84,7 @@ core::Result<std::optional<GalacticGoalIdentity>> Engine::allocate_galactic_goal
     part.emplace(gc_profile::Phase::goal_alloc_plans);
     std::vector<std::pair<std::size_t, Real>> candidates;
     Real total{};
-    for (std::size_t index = 0; index < plans_.size(); ++index) {
+    for (const std::size_t index : plan_walk_) {
         const auto& plan = plans_[index];
         const auto enabled = player->galactic_policy.plan_names.find(upper_case(plan.name));
         if (enabled == player->galactic_policy.plan_names.end() || !enabled->second.value
@@ -93,7 +93,7 @@ core::Result<std::optional<GalacticGoalIdentity>> Engine::allocate_galactic_goal
         if (const auto found = player->plan_success.find(index); found != player->plan_success.end() && found->second.second > 0)
             rate = to_single(real(found->second.first) / real(found->second.second));
         const auto weight = to_single(rate + real(1));
-        candidates.emplace_back(index, weight); total = to_single(total + weight);
+        total = to_single(total + weight); candidates.emplace_back(index, total);
     }
     if (candidates.empty()) { player->count_refusal(GalacticRefusal::no_plan, function_index); return core::Result<Answer>::success({}); }
     part.emplace(gc_profile::Phase::goal_alloc_commit);
@@ -103,8 +103,9 @@ core::Result<std::optional<GalacticGoalIdentity>> Engine::allocate_galactic_goal
     if (player->next_goal_id == std::numeric_limits<std::uint64_t>::max()
         || player->next_plan_local >= galactic_id_counter_limit) return refuse<Answer>("galactic goal identity space exhausted");
     const auto draw = stream(*player).uniform(Real{}, total);
-    auto chosen = candidates.back().first; Real sum{};
-    for (const auto& [index, weight] : candidates) { sum = to_single(sum + weight); if (draw < sum) { chosen = index; break; } }
+    std::vector<Real> totals;
+    for (const auto& entry : candidates) totals.push_back(entry.second);
+    const auto chosen = candidates[weighted_choice(totals, draw)].first;
     goal.id = player->next_goal_id++;
     goal.potential.emplace(); goal.potential->id = allocate_plan_id(*player).value(); goal.potential->plan = chosen;
     const auto answer = identity(*player, goal, *this);

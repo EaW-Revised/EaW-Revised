@@ -375,6 +375,12 @@ template <> struct Fields<::eawr::sim::galactic::IncomeSetup> {
     }
 };
 
+template <> struct Fields<::eawr::sim::galactic::IncomeModifierIdentity> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.planet, v.source, v.kind);
+    }
+};
+
 template <> struct Fields<::eawr::sim::galactic::IncomeSetup::OfferBasis> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.planet, v.type, v.price, v.seconds);
@@ -383,7 +389,7 @@ template <> struct Fields<::eawr::sim::galactic::IncomeSetup::OfferBasis> {
 
 template <> struct Fields<::eawr::sim::galactic::IncomeState> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.inputs, v.gambling, v.random_draws, v.blockers, v.withdrawn);
+        a(v.inputs, v.gambling, v.random_draws, v.blockers, v.withdrawn, v.modifier_order);
     }
 };
 
@@ -854,7 +860,7 @@ template <> struct Fields<::eawr::sim::galactic::story::BattlePlot> {
 template <> struct Fields<::eawr::sim::galactic::story::State> {
     template <class A, class T> static void apply(A& a, T& v) {
         // Campaign owner format 8: the Lua edits, TRIGGER_AI flags, event counters and speech queue are ordinary fields.
-        a(v.started, v.now, v.sequence, v.subplots, v.flags, v.edits, v.ai_flags, v.counters, v.speech, v.ability_locks, v.battle_plots);
+        a(v.started, v.now, v.sequence, v.subplots, v.flags, v.edits, v.ai_flags, v.counters, v.speech, v.ability_locks, v.retreat_blocked, v.battle_plots);
     }
 };
 

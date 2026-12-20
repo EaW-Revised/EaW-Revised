@@ -180,7 +180,7 @@ void Engine::begin_galactic_maintenance(PlayerAi& player) {
 // WGA-58..60/66: proposal layout and synchronized choices commit in authored
 // order. Each scoring pass partitions immutable candidate contributions; the
 // ordered selected roster determines the next pass's counts and queue estimate.
-bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, PotentialPlan& potential) {
+bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, PotentialPlan& potential, const bool initial) {
     gc_profile::Scope profile_scope(gc_profile::Phase::selection);
     const auto native_record_write = native_record_scope();
     native_record_changed(player.player, 2, goal.id); native_record_changed(player.player, 3, goal.id);
@@ -336,8 +336,9 @@ bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, Potential
         if (!plan.allow_free_store) continue;
         const auto* unit = host_->view->find(row.object);
         if (!unit || unit->owner != player.player || player.assigned.contains(row.object)) continue;
+        // PL-21: the proposal's first selection still offers a unit another goal holds; a later one does not.
         const auto held = player.reserved.find(row.object);
-        if (held != player.reserved.end() && held->second != goal.id) continue;
+        if (!initial && held != player.reserved.end() && held->second != goal.id) continue;
         // WGA-312: proposals match the retained original pool type.
         free_by_type[row.type].rows.push_back(&row);
     }
@@ -401,7 +402,9 @@ bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, Potential
             }
             if (best) {
                 objects[i] = best->object;
-                stage(gg::SelectionStage::freestore, gg::freestore_preference(best->path_cost, max_path, best->garrison, player.reserved.contains(best->object)));
+                // WGA-60: a unit another goal holds keeps its distance weight in that first selection.
+                stage(gg::SelectionStage::freestore, gg::freestore_preference(best->path_cost, max_path, best->garrison,
+                    !initial && player.reserved.contains(best->object)));
             }
             // WGA-60: no tactical reserve pool. Ordinary production uses C's
             // feasibility resources; activation uses available resources later.

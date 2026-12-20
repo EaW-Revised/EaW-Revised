@@ -116,15 +116,18 @@ struct WaterComposition final {
     std::uint32_t rivers_skipped{};
 };
 
-// Apply the same map-fog sample and RGB attenuation to terrain and water shaders.
-[[nodiscard]] std::string with_map_fog(std::string shader);
+// Live terrain and water share one RGB multiplier at zero sight. The diagnostic
+// grid keeps its exact cell samples and has no colour binding.
+[[nodiscard]] std::optional<assets::Vec3f> land_fog_colour(const vfs::Vfs& filesystem);
+[[nodiscard]] std::string with_map_fog(std::string shader, bool live);
 
 // Approximate water: the map-wide plane and authored terrain tracks, submitted
 // in track then water-decoration order using mini 0x10 for classification.
 [[nodiscard]] core::Result<WaterComposition> compose_water(
     GodotRenderer& renderer, const assets::Map& map, const terrain::Mesh& mesh,
     const TextureLookup& lookup, sim::AssetId& next_asset, sim::EntityId& next_entity,
-    std::vector<sim::RenderInstance>& instances, float flow_time, bool flow_animate, bool fog);
+    std::vector<sim::RenderInstance>& instances, float flow_time, bool flow_animate,
+    bool diagnostic_fog, std::optional<assets::Vec3f> live_fog);
 
 // ---- camera ---------------------------------------------------------------------
 

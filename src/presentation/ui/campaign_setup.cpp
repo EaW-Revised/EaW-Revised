@@ -65,20 +65,22 @@ CampaignSetupModel::CampaignSetupModel(std::vector<CampaignFacts> campaigns, std
         return choice.title.find_first_not_of(" \t\r\n") != std::string::npos;
     });
     all_factions_ = factions_;
-    if (!factions_.empty()) faction_ = factions_.size() - 1;
+    // DEV-52: open on the first offered side (the original opens on the last one, WGP-40).
+    if (!factions_.empty()) faction_ = 0;
 }
 
 void CampaignSetupModel::reset() {
     accepted_.reset(); editing_.reset();
     row_.reset();
     refresh_factions();
-    faction_ = factions_.empty() ? std::nullopt : std::optional<std::size_t>(factions_.size() - 1);
+    faction_ = factions_.empty() ? std::nullopt : std::optional<std::size_t>(0); // DEV-52
     difficulty_ = CampaignDifficulty::normal;
     refresh_options_visible();
 }
 
 void CampaignSetupModel::refresh_factions() {
     // DEV-26: playable means an authored player variant of the selected campaign set.
+    // DEV-52: a still-offered side stays selected across a campaign change, else the first offered one.
     const std::string previous = faction_ ? factions_[*faction_].name : std::string{};
     factions_.clear();
     for (const auto& side : all_factions_) {
@@ -96,7 +98,7 @@ void CampaignSetupModel::refresh_factions() {
     faction_.reset();
     for (std::size_t i = 0; i < factions_.size(); ++i)
         if (same(factions_[i].name, previous)) faction_ = i;
-    if (!faction_ && !factions_.empty()) faction_ = factions_.size() - 1;
+    if (!faction_ && !factions_.empty()) faction_ = 0;
 }
 
 void CampaignSetupModel::refresh_options_visible() noexcept {

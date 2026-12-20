@@ -43,7 +43,8 @@ namespace eawr::sim::tactical {
 
 session_detail::Tick::Tick(TacticalSession& session, Impl* impl, const PartitionExecutor& executor_source, const DebugUse& prior)
     : session_(session), impl_(impl), executor(executor_source), tick(impl->completed_tick),
-      pending_starbases_(impl->starbases), pending_outcome_(impl->outcome),
+      pending_starbases_(impl->starbases), pending_domination_(impl->land ? impl->land->domination : std::nullopt),
+      pending_outcome_(impl->outcome),
       objects_off_(prior.objects_off), cease_fire_(prior.cease_fire),
       pending_retreat_(impl->retreat_state), pending_midbattle_solve_(impl->midbattle_solve),
       pending_rng_(impl->rng_state),

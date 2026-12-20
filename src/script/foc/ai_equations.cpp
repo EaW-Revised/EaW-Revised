@@ -331,6 +331,67 @@ Real AiRandom::uniform(Real low, Real high) noexcept {
     return to_single(low + to_single(fraction * to_single(high - low)));
 }
 
+namespace {
+// The original's hash tables (PL-01, and GS-02 for goal function sets): 8 buckets, eight times as many (twice from 512)
+// before the entries would outnumber them; an entry whose bucket is empty goes to the end of the list, any other joins
+// its bucket, which stays in ascending key order. Entries come in insertion order; the result is the walk order.
+template <class Hash, class Less>
+std::vector<std::size_t> hash_table_order(const std::vector<std::size_t>& inserted, Hash hash, Less less) {
+    std::vector<std::size_t> walk;
+    std::uint64_t buckets = 8;
+    const auto place = [&](std::vector<std::size_t>& list, std::size_t entry) {
+        const auto bucket = hash(entry) & (buckets - 1);
+        const auto in_bucket = [&](std::size_t other) { return (hash(other) & (buckets - 1)) == bucket; };
+        auto at = std::find_if(list.begin(), list.end(), in_bucket);
+        while (at != list.end() && in_bucket(*at) && less(*at, entry)) ++at;
+        list.insert(at, entry);
+    };
+    for (const auto entry : inserted) {
+        if (walk.size() + 1 > buckets) {
+            buckets = buckets < 512 ? buckets * 8 : buckets * 2;
+            std::vector<std::size_t> regrouped;
+            for (const auto kept : walk) place(regrouped, kept);
+            walk = std::move(regrouped);
+        }
+        place(walk, entry);
+    }
+    return walk;
+}
+// A string key's place: FNV-1a (64-bit) of it, then one Park-Miller step over the low 31 bits (GS-02).
+std::uint64_t string_key_hash(std::string_view key) noexcept {
+    std::uint64_t hashed = 0xcbf29ce484222325ULL;
+    for (const char character : key) hashed = (hashed ^ static_cast<unsigned char>(character)) * 0x100000001b3ULL;
+    const auto value = static_cast<std::int64_t>(hashed & 0x7fffffffULL);
+    auto mixed = 16807 * (value % 127773) - 2836 * (value / 127773);
+    if (mixed < 0) mixed += 0x7fffffff;
+    return static_cast<std::uint64_t>(mixed);
+}
+} // namespace
+
+// PL-01: the definitions are kept by upper-case name in the definition manager's table (inserted in load order); the
+// planning system inserts each, in that table's order, into its usable-plan table keyed by the name's CRC-32 (place:
+// the CRC xor 0xDEADBEEF; ascending CRC within a bucket), and the draw walks that table.
+std::vector<std::size_t> plan_walk_order(const std::vector<std::string>& names) {
+    std::vector<std::size_t> loaded(names.size());
+    for (std::size_t index = 0; index < loaded.size(); ++index) loaded[index] = index;
+    std::vector<std::uint64_t> by_name(names.size());
+    std::vector<std::uint32_t> crcs(names.size());
+    for (std::size_t index = 0; index < names.size(); ++index) {
+        by_name[index] = string_key_hash(names[index]);
+        crcs[index] = crc32(names[index]);
+    }
+    const auto managed = hash_table_order(loaded, [&](std::size_t entry) { return by_name[entry]; },
+        [&](std::size_t a, std::size_t b) { return names[a] < names[b]; });
+    return hash_table_order(managed, [&](std::size_t entry) { return static_cast<std::uint64_t>(crcs[entry] ^ 0xdeadbeefU); },
+        [&](std::size_t a, std::size_t b) { return crcs[a] < crcs[b]; });
+}
+
+// PL-01: the first entry whose running total reaches the draw (a draw of zero picks the first; none: the last).
+std::size_t weighted_choice(const std::vector<Real>& cumulative, Real draw) noexcept {
+    for (std::size_t index = 0; index < cumulative.size(); ++index) if (!(cumulative[index] < draw)) return index;
+    return cumulative.empty() ? 0 : cumulative.size() - 1;
+}
+
 core::Result<Equation> parse_equation(std::string name, std::string_view body, const ConverterFunction& converters) {
     Equation equation;
     equation.name = std::move(name);

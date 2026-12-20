@@ -17,6 +17,7 @@
 #include "eawr/sim/tactical/durability.hpp"
 #include "eawr/sim/world.hpp"
 
+#include <unordered_map>
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -184,7 +185,8 @@ struct Host {
     // SAE-02/03: borrowed immutable world during the barrier's script service.
     const tactical::TacticalSession* world{};
     std::shared_ptr<const tactical::TacticalSnapshot> snapshot;
-    std::map<tactical::TypeId, const AiType*> types;
+    // Looked up per object and evaluation (never iterated): a hash table, not an ordered tree (TR has thousands of types).
+    std::unordered_map<tactical::TypeId, const AiType*> types;
     std::map<std::string, const AiType*, std::less<>> types_by_name;
     std::map<tactical::PlayerId, const AiPlayer*> players;
     // Enemy category bit -> friendly weights (FH-30).
@@ -224,6 +226,20 @@ struct Host {
         return !omitted_object_scripts.empty() && omitted_object_scripts.contains(
             "Data/Scripts/GameObject/" + upper(value.lua_script) + ".lua");
     }
+    // Take_Damage(amount, hardpoint): the type with the LOWEST TypeId whose hardpoint list names `wanted` (upper case), and
+    // the mesh of its first such hardpoint. `types` is a hash table, so the order is taken from the ids, never the iteration.
+    [[nodiscard]] std::optional<std::string> hardpoint_mesh(const std::string& wanted) const {
+        const AiType* best{};
+        tactical::TypeId best_id{};
+        std::size_t best_index{};
+        for (const auto& [id, candidate] : types) {
+            if (best != nullptr && id >= best_id) continue;
+            for (std::size_t i = 0; i < candidate->hardpoint_ids.size(); ++i)
+                if (candidate->hardpoint_ids[i] == wanted) { best = candidate; best_id = id; best_index = i; break; }
+        }
+        if (best == nullptr) return std::nullopt;
+        return best->hardpoint_meshes[best_index];
+    }
     [[nodiscard]] const AiType* type(tactical::TypeId id) const {
         const auto found = types.find(id);
         return found == types.end() ? nullptr : found->second;
@@ -247,6 +263,7 @@ struct Host {
         const auto found = players.find(id);
         return found != players.end() && found->second->neutral;
     }
+    std::set<tactical::PlayerId> switch_pending; // AiSetup::switch_players the plot has not switched yet (WGS-136)
     // A seat took the faction over: the AI no longer plays it.
     [[nodiscard]] bool ai_controller_taken(tactical::PlayerId id) const {
         if (snapshot && snapshot->controller_policy()) {
@@ -256,7 +273,7 @@ struct Host {
         return false;
     }
     [[nodiscard]] bool ai_admitted(tactical::PlayerId id) const {
-        if (ai_controller_taken(id)) return false;
+        if (ai_controller_taken(id) || switch_pending.contains(id)) return false;
         const auto start = setup.player_ai_start_ticks.find(id);
         return start == setup.player_ai_start_ticks.end() || start->second == 0
             || (view != nullptr && start->second <= view->tick);
@@ -558,6 +575,14 @@ inline LuaNumber average_contrast(const Host& host, const AiType& self, std::uin
 
 // ---- Unit abilities (#76, docs/behaviour/space-abilities.md AB-44) ------------------------
 
+// The kind a script's ability name reaches. AB-72: SPREAD_OUT is modelled for scripts in space only; in a land battle
+// the calls answer as for any unmodelled ability.
+inline tactical::AbilityKind script_ability_kind(const Host& host, std::string_view name) {
+    const auto kind = tactical::ability_kind(name);
+    return kind == tactical::AbilityKind::spread_out && host.setup.domain == tactical::BattleDomain::land
+        ? tactical::AbilityKind::none : kind;
+}
+
 // One modelled ability of a unit as the Lua ability calls read it. A squadron container stands
 // for its live craft that have it (AB-15): it has the ability when one does, is ready when all
 // are, and is on or on autofire when all are.
@@ -642,7 +667,7 @@ inline bool authored_ability(const Host& host, const ViewUnit& unit, const std::
 // Answers whether a BUZZ_DROIDS activation was issued (WAB-76: the unit call reports it to its script).
 inline bool request_ability(BindingContext& context, const Host& host, const ViewUnit& unit, const std::string& ability,
     const Value* on) {
-    const auto kind = tactical::ability_kind(ability);
+    const auto kind = script_ability_kind(host, ability);
     if (kind == tactical::AbilityKind::none) {
         if (authored_ability(host, unit, ability)) {
             context.report(authoritative::codes::unsupported_api, "Activate_Ability(" + ability + ") ignored: the ability is cut (#76)");

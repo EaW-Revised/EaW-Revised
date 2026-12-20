@@ -234,19 +234,25 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
         };
         // PL-13: a type with member units takes the union of its members' categories and properties in place of its own tags.
         std::set<std::string> mask_stack;
-        std::function<std::uint64_t(const units::GalacticType&, std::string_view, const std::map<std::string, std::uint64_t, std::less<>>&)> type_mask;
-        type_mask = [&](const units::GalacticType& type, std::string_view tag, const std::map<std::string, std::uint64_t, std::less<>>& names) {
+        // `known`: the caller's resolved object of `type`, when it has one (a resolve copies the whole merged definition).
+        std::function<std::uint64_t(const units::GalacticType&, std::string_view, const std::map<std::string, std::uint64_t, std::less<>>&,
+            const data::EffectiveObject*)> type_mask;
+        type_mask = [&](const units::GalacticType& type, std::string_view tag, const std::map<std::string, std::uint64_t, std::less<>>& names,
+                        const data::EffectiveObject* known) {
             const auto name = ai::upper_case(type.name);
             if (!mask_stack.insert(name).second) return std::uint64_t{};
-            auto resolved = catalog.resolve(type.name, data::Category::game_object);
-            if (!resolved && stock_name_skippable(resolved.error())) { mask_stack.erase(name); return std::uint64_t{}; }
-            const auto object = required(std::move(resolved));
-            auto result = field_bits(object, tag, 0, names);
+            std::optional<data::EffectiveObject> own;
+            if (!known) {
+                auto resolved = catalog.resolve(type.name, data::Category::game_object);
+                if (!resolved && stock_name_skippable(resolved.error())) { mask_stack.erase(name); return std::uint64_t{}; }
+                known = &own.emplace(required(std::move(resolved)));
+            }
+            auto result = field_bits(*known, tag, 0, names);
             for (const auto* members : {&type.company_units, &type.squadron_units}) {
                 if (members->empty()) continue;
                 result = 0;
                 for (const auto& member : *members)
-                    if (const auto* found = all_types.find(member)) result |= type_mask(*found, tag, names);
+                    if (const auto* found = all_types.find(member)) result |= type_mask(*found, tag, names, nullptr);
             }
             mask_stack.erase(name);
             return result;
@@ -338,8 +344,8 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
             const auto* tactical_type = vocabulary.find(source.name);
             if (!tactical_type) throw std::runtime_error("selection type lacks tactical behavior flags");
             type.targeting = tactical_type->targeting; type.unit_ai = tactical_type->unit_ai;
-            type.category_bits = type_mask(source, "CategoryMask", out->ai.categories);
-            type.property_bits = type_mask(source, "Property_Flags", out->ai.properties);
+            type.category_bits = type_mask(source, "CategoryMask", out->ai.categories, &object);
+            type.property_bits = type_mask(source, "Property_Flags", out->ai.properties, &object);
             type.combat_power = ai::to_single(script::numeric::from_fixed(source.ai_combat_power.value_or(sim::math::Fixed{})));
             type.tech_level = row.value.tech; type.base_level = static_cast<std::uint32_t>(std::max<std::int64_t>(source.base_level.value_or(0), 0));
             type.star_base = row.starbase; type.craft = row.craft; type.squadron = !source.squadron_units.empty(); type.space_special_weapon = row.special_weapon;

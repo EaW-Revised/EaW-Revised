@@ -1,3 +1,4 @@
+#include "eawr/core/load_profile.hpp"
 #include "asset_internal.hpp"
 #include "map_rules.hpp"
 #include "eawr/assets/map.hpp"
@@ -590,6 +591,7 @@ core::Result<Map> load_map_header(const std::span<const std::byte> bytes, Source
 }
 
 core::Result<Map> load_map(const std::span<const std::byte> bytes, Source source, const ObjectTypeCatalog& catalog) {
+    core::load_profile::count(core::load_profile::Counter::map_decodes);
     if (bytes.size() > detail::max_file_size) return core::Result<Map>::failure(detail::error(source, diagnostic_codes::limit, "TED exceeds 512 MiB safety limit"));
     if (source.stored_size != 0 && source.stored_size != bytes.size()) return core::Result<Map>::failure(detail::error(source, diagnostic_codes::source_mismatch, "provenance size does not match supplied TED bytes"));
     Reader root_reader(bytes);

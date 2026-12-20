@@ -11,7 +11,8 @@
 namespace eawr::presentation::godot_backend {
 
 // The program for a plan: the blend policy's base program, the depth-test flag, heat distortion amount, the map-fog block, and
-// the base-level texture filter when plan.base_level_sampling is set (the galaxy backdrop's kites). Empty on a malformed program.
+// the base-level texture filter when plan.base_level_sampling is set, and wrapping texture coordinates when
+// plan.repeat_sampling is set. Empty on a malformed program.
 [[nodiscard]] std::string particle_program_source(const particles::EmitterRenderPlan& plan, bool fog, float heat_distortion_amount);
 
 // Per backend. The heat amount is constant for the lifetime of the adapter.
@@ -28,7 +29,8 @@ public:
     // Failed builds are not published, so the next attempt gets its own diagnostic.
     template<class Build>
     [[nodiscard]] Entry* get(const particles::EmitterRenderPlan& plan, const bool fog, Build&& build) {
-        const Key key{plan.blend, plan.phase, plan.depth_test, plan.base_level_sampling, fog};
+        const Key key{plan.blend, plan.phase, plan.depth_test, plan.base_level_sampling, plan.repeat_sampling,
+            plan.nearest_mip_sampling, fog};
         if (const auto found = entries_.find(key); found != entries_.end()) return &found->second;
         auto program = build();
         if (program.empty()) return nullptr;
@@ -36,7 +38,7 @@ public:
     }
 
 private:
-    using Key = std::tuple<particles::Blend, particles::DrawPhase, bool, bool, bool>;
+    using Key = std::tuple<particles::Blend, particles::DrawPhase, bool, bool, bool, bool, bool>;
     std::map<Key, Entry> entries_;
 };
 

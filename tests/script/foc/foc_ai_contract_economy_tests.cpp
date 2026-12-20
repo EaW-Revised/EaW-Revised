@@ -1246,6 +1246,70 @@ void spending_pad_refunds() {
 }
 
 
+// WBP-54: a structure an AI plan builds on a pad joins no TaskForce when it is finished, and having no locomotor it is in
+// no free store either, so no plan's TaskForce events reach it.
+void pad_built_structure_joins_no_taskforce() {
+    namespace t = eawr::sim::tactical;
+    const auto q = [](std::int64_t value) { return eawr::sim::math::Fixed::from_integer(value).value(); };
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    t::TacticalSetup start; start.players = {{1, 1, 100, 1}, {3, 3, 300, 0}};
+    start.units = {{1, 20, 1}};
+    t::EconomyRules rules; rules.players = {{1, q(1000), 20, true}};
+    rules.menus = {{20, 100, {{30, t::BuildKind::structure, t::BuildQueue::units, q(300), 30, 30, 0, true}}, 0, false}};
+    rules.pads.capture = {{20, q(100), q(1), {100}, false, true, true}};
+    rules.pads.neutral = 3;
+    rules.pads.construction = {{30, 40, q(300), 1, 1}};
+    rules.pads.influence = {{20, false}, {30, false}, {40, false}};
+    t::DurabilityTable health;
+    for (const auto type : {20U, 30U, 40U}) { t::DurabilityProfile row; row.type_id = type; row.max_hull = q(300); health.profiles.push_back(row); }
+    auto made = t::TacticalSession::create(start, {}, health, {}, {}, {}, {}, {}, rules);
+    expect(static_cast<bool>(made), "WBP-54: pad build fixture starts"); if (!made) return;
+    auto& world = made.value(); auto host = ai::make_tactical_host(); host->world = &world;
+    foc::AiType constructor; constructor.type_id = 30; constructor.name = "UC"; constructor.tactical_cost = q(100);
+    foc::AiType structure; structure.type_id = 40; structure.name = "SATELLITE";
+    host->setup.content.types = {constructor, structure};
+    host->types.emplace(30, &host->setup.content.types[0]); host->types.emplace(40, &host->setup.content.types[1]);
+    const auto refresh = [&] {
+        host->snapshot = world.snapshot(); host->view = foc::detail::build_view(world, *host->snapshot, &executor);
+        host->credit_changes.clear();
+    };
+    expect(world.step(executor).has_value(), "WBP-54: initial barrier completes"); refresh();
+    ai::Engine engine(host, ai::AiData{}, {ai::PlanDef{}}); auto& player = ai::EngineContractAccess::add_player(engine, 1);
+    auth::SessionConfig config; config.tick_duration = {1, 30};
+    auto scripts = auth::ScriptScheduler::create(config, auth::ModuleManifest{});
+    expect(static_cast<bool>(scripts), "WBP-54: callback scheduler starts"); if (!scripts) return;
+    std::uint64_t sequence = 0;
+    ai::EngineContractAccess::bind_scripts(engine, scripts.value(), sequence);
+    const auto deliver = [&] {
+        for (const auto& command : ai::EngineContractAccess::take_orders(engine)) {
+            const auto order = foc::tactical_ai_detail::translate_order(command);
+            expect(static_cast<bool>(order), "WBP-54: pad command translates");
+            if (order) expect(world.submit({{world.completed_tick(), order.value().issuer, sequence++},
+                order.value().units, order.value().payload}).has_value(), "WBP-54: pad command submits");
+        }
+        expect(world.step(executor).has_value(), "WBP-54: pad barrier commits"); refresh();
+    };
+    ai::Goal goal; goal.id = 1; goal.potential = ai::PotentialPlan{};
+    goal.potential->valid = true; goal.potential->cost = ai::real(300);
+    goal.potential->sources = {2}; goal.potential->units = {30}; goal.potential->producers = {1};
+    ai::EngineContractAccess::reserve(engine, player, goal); deliver();
+    ai::EngineContractAccess::purchase(engine, player, goal, 30, 1);
+    ai::EngineContractAccess::service(engine, player, static_cast<std::int64_t>(world.completed_tick()));
+    deliver();
+    expect(world.pads().at(1).under_construction != 0, "WBP-54: the AI's pad construction starts");
+    for (int frame = 0; frame < 120 && world.pads().at(1).constructed == 0; ++frame)
+        expect(world.step(executor).has_value(), "WBP-54: construction advances");
+    refresh();
+    const auto built = world.pads().at(1).constructed;
+    expect(built != 0, "WBP-54: the structure is finished on the pad");
+    ai::EngineContractAccess::service(engine, player, static_cast<std::int64_t>(world.completed_tick()));
+    expect(engine.block(1) != nullptr && engine.block(1)->finished, "WBP-54: the build block finishes with the structure");
+    expect(engine.taskforce(1) != nullptr && engine.taskforce(1)->units.empty(), "WBP-54: the finished structure joins no TaskForce");
+    const auto* unit = host->view->find(built);
+    expect(unit != nullptr && !ai::EngineContractAccess::in_freestore(engine, *unit),
+        "WBP-54: the finished structure has no locomotor and is in no free store");
+}
+
 // SOS-T1: an object script's debit is charged after the tick's commands, so it cannot get an AI reservation, already
 // agreed against the larger balance, refused whole.
 static void object_turn_debit_after_commands() {
@@ -1357,14 +1421,20 @@ void spending_wallet_reservations() {
         wallet(600 + 100 * multiplier);
         expect(world.ledgers()[1].queues[0].size() == 1 && world.ledgers()[1].queues[0].front().paid == q(300),
             "WAS-26: prepaid queue entry keeps its ordinary cancellation price");
+        // PU-17: an AI cancel returns the built share of the price (100 frames, 300 credits: 3 per built frame).
+        const auto& started = world.ledgers()[1].queues[0].front();
+        const auto cancel_tick = world.completed_tick();
+        const auto left = started.complete_frame > cancel_tick - 1 ? started.complete_frame - (cancel_tick - 1) : 0U;
+        const std::int64_t refunded = 3 * static_cast<std::int64_t>(started.frames - std::min<std::uint64_t>(left, started.frames));
+        expect(refunded < 300, "PU-17: the cancelled AI entry is only partly built");
         const t::PlayerCommand cancel{{world.completed_tick(), 2, command_sequence++}, {}, t::CancelPayload{0, 0}};
         replay.commands.push_back(cancel);
         expect(world.submit(cancel).has_value()
             && world.step(executor).has_value(), "WPR-31: started queue cancellation commits"); refresh();
-        wallet(600 + 400 * multiplier);
-        ai::EngineContractAccess::release(engine, player, goal); wallet(600 + 500 * multiplier); deliver();
-        wallet(600 + 500 * multiplier);
-        const auto prior = 600 + 500 * multiplier;
+        wallet(600 + (100 + refunded) * multiplier);
+        ai::EngineContractAccess::release(engine, player, goal); wallet(600 + (200 + refunded) * multiplier); deliver();
+        wallet(600 + (200 + refunded) * multiplier);
+        const auto prior = 600 + (200 + refunded) * multiplier;
         ai::Goal partial; partial.id = 3; partial.potential = ai::PotentialPlan{};
         partial.potential->valid = true; partial.potential->cost = ai::real(600);
         ai::EngineContractAccess::reserve(engine, player, partial); deliver();

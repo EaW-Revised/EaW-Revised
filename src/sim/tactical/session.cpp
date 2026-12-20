@@ -373,7 +373,16 @@ const BuildOption* TacticalSession::build_option(const PlayerId player, const En
     unit.state.entity_id = producer;
     unit.state.type_id = identity.type_id;
     unit.state.owner = identity.owner;
-    if (const auto pad = impl_->pads.find(producer); pad != impl_->pads.end()) {
+    const auto pad = impl_->pads.find(producer);
+    if (impl_->setup.domain == BattleDomain::land && !impl_->setup.campaign) {
+        const auto* point = impl_->economy.pads.point(identity.type_id);
+        if (point && !point->build_pad) {
+            const auto* health = impl_->registry.try_get<Health>(found->second);
+            if (pad == impl_->pads.end() || (health && health->value.hull.raw() <= 0)) return nullptr;
+            return impl_->build_option(unit, player, type);
+        }
+    }
+    if (pad != impl_->pads.end()) {
         const auto* builder = impl_->player_of(player);
         const auto* menu = builder != nullptr ? impl_->economy.menu(identity.type_id, builder->faction_id) : nullptr;
         const auto* option = menu != nullptr ? menu->find(type) : nullptr;
@@ -382,24 +391,32 @@ const BuildOption* TacticalSession::build_option(const PlayerId player, const En
     }
     return impl_->build_option(unit, player, type);
 }
-bool TacticalSession::build_allowed(const PlayerId player, const EntityId producer, const TypeId type) const {
-    const auto* option = build_option(player, producer, type);
-    if (option == nullptr) return false;
-    if (const auto pad = impl_->pads.find(producer); pad != impl_->pads.end()) {
-        return pad->second.under_construction == 0
-            && pad->second.constructed == 0 && impl_->completed_tick >= pad->second.cooldown_until;
-    }
-    return production_allowed(*option, true,
-        [&](const TypeId counted) { return production_counts(player, counted); });
-}
 const std::map<EntityId, PadState>& TacticalSession::pads() const noexcept { return impl_->pads; }
 const std::map<EntityId, ConstructionState>& TacticalSession::construction() const noexcept { return impl_->construction; }
+const LandSessionContent::BuilderSeller* TacticalSession::land_builder_seller(const EntityId member) const {
+    if (!impl_->land) return nullptr;
+    const auto source = unit_state(member);
+    return source && impl_->land->build_site(*source) ? impl_->land->seller(source->type_id) : nullptr;
+}
 bool TacticalSession::pad_sale_allowed(const PlayerId player, const EntityId child, const bool single_step) const {
     const auto found = impl_->handles.find(child);
     if (found == impl_->handles.end() || impl_->economy.player(player) == nullptr) return false;
     const auto& identity = impl_->registry.get<Identity>(found->second);
     const auto parent = std::find_if(impl_->pads.begin(), impl_->pads.end(),
         [child](const auto& entry) { return entry.second.constructed == child; });
+    if (impl_->land && parent != impl_->pads.end()) {
+        const auto* seller = land_builder_seller(parent->first);
+        if (seller) {
+            const auto* buyer = impl_->player_of(player);
+            const auto* offer = buyer ? session_detail::LandSession::result_offer(*seller, buyer->faction_id, identity.type_id) : nullptr;
+            const auto account = impl_->economy.player_at(player, impl_->completed_tick);
+            return buyer && buyer->commandable() && account && !account->ai && pad_sale_permission(player, identity.owner,
+                offer && offer->sale, &parent->second, single_step);
+        }
+    }
+    if (impl_->land && !impl_->land->content.builder_sellers.empty() && parent == impl_->pads.end()
+        && std::binary_search(impl_->land->dynamic_children.begin(),
+            impl_->land->dynamic_children.end(), child)) return false;
     return pad_sale_permission(player, identity.owner, impl_->economy.pad_sale(identity.type_id) != nullptr,
         parent != impl_->pads.end() ? &parent->second : nullptr, single_step);
 }
@@ -409,6 +426,10 @@ core::Result<bool> TacticalSession::pad_build_allowed(const PlayerId player, con
         [](const LiveUnit& unit, const EntityId key) { return unit.state.entity_id < key; });
     const auto state = impl_->pads.find(pad);
     const auto* builder = impl_->player_of(player);
+    if (impl_->land && found != live.end() && found->state.entity_id == pad) {
+        if (const auto* seller = impl_->land->seller(found->state.type_id))
+            return impl_->land_builder_open(player, found->state, *seller, live, InlineExecutor{});
+    }
     if (found == live.end() || found->state.entity_id != pad || state == impl_->pads.end() || builder == nullptr) {
         return core::Result<bool>::success(false);
     }

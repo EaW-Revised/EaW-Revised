@@ -309,6 +309,7 @@ constexpr std::string_view colour_prefix = "MP_Color_";
     const auto& object = effective.value();
     placement.element = object.type_name;
     placement.marker = scene::space_object_tags(object).marker;
+    placement.lua_script = text_of(object, "Lua_Script");
     for (const auto tag : {"Behavior", "SpaceBehavior"}) for (const auto& behavior : detail::tokens(text_of(object, tag))) {
         if (land_map && detail::iequals(tag, "Behavior") && detail::iequals(behavior, "REINFORCEMENT_POINT")) placement.reinforcement_point = true;
         if (detail::iequals(behavior, "DUMMY_SPECIAL_WEAPON_SOURCE")) placement.special_weapon_source = true;
@@ -316,6 +317,8 @@ constexpr std::string_view colour_prefix = "MP_Color_";
         if (detail::iequals(tag, "Behavior") && detail::iequals(behavior, "MARKER")) placement.marker_behavior = true;
         if (detail::iequals(tag, "Behavior") && detail::iequals(behavior, "HINT")) placement.hint_behavior = true;
     }
+    placement.ability_source = !land_map && (placement.marker || placement.marker_behavior)
+        && units::authors_automatic_ability(object, sim::tactical::BattleDomain::space);
     placement.victory_relevant = detail::boolean(text_of(object, "Victory_Relevant")).value_or(false);
     if (placement.tactical_super_weapon_target) placement.death_by_tsw_replacements = detail::tokens(text_of(object, "Death_By_TSW_Replacements"));
     placement.hull = detail::number(text_of(object, "Tactical_Health"));
@@ -442,13 +445,13 @@ void purchase_policy_facts(StartInputs& inputs, const data::Catalog& catalog) {
             // This catalog index does not load each candidate's profile into the M2 scene.
             // Only the resolve is unrecorded; the policy flag reads below remain traced.
             const data::tag_trace::Unrecorded index_resolve;
-            return catalog.resolve(definition.id, data::Category::game_object);
+            return catalog.resolve_shared(definition.id, data::Category::game_object);
         }();
         if (!object) continue;
-        if (own_label) classes = fast_class(object.value().type_name);
+        if (own_label) classes = fast_class(object.value()->type_name);
         if (!hero_type && !upgrade_type) continue;
         const auto enabled = [&](const std::string_view tag) {
-            const auto* field = object.value().value(tag);
+            const auto* field = object.value()->value(tag);
             if (!field) return false;
             data::tag_trace::used(field->value);
             return detail::retail_flag(field->value.raw_text, false);
@@ -581,6 +584,44 @@ std::optional<std::pair<std::uint32_t, std::uint32_t>> declared_extent_bits(
     const auto second = bits(extents->second_byte_offset, extents->second_field_id);
     if (!first || !second) return std::nullopt;
     return std::pair{*first, *second};
+}
+
+MapBoundsBits map_bounds_bits(const assets::Map& map) {
+    const assets::RawChunk* record = nullptr;
+    for (const auto& root : map.chunks) {
+        if (root.id != 1U) continue;
+        for (const auto& child : root.children) {
+            if (child.id == 259U && !child.group) record = &child;
+        }
+    }
+    MapBoundsBits result;
+    if (record == nullptr) return result;
+    const auto corner = [&](const std::uint8_t id) -> std::optional<std::array<std::uint32_t, 3>> {
+        const auto mini = detail::mini_of(record->payload, id);
+        if (!mini || mini->size() != 12U) return std::nullopt;
+        std::array<std::uint32_t, 3> values{};
+        for (std::size_t axis = 0; axis < values.size(); ++axis) {
+            const auto bits = detail::binary32_bits(*mini, axis);
+            if (!bits) return std::nullopt;
+            values[axis] = *bits;
+        }
+        return values;
+    };
+    const auto box = [&](const std::uint8_t low, const std::uint8_t high) -> std::optional<std::array<std::uint32_t, 4>> {
+        const auto minimum = corner(low);
+        const auto maximum = corner(high);
+        if (!minimum || !maximum) return std::nullopt;
+        return std::array<std::uint32_t, 4>{(*minimum)[0], (*minimum)[1], (*maximum)[0], (*maximum)[1]};
+    };
+    result.map_box = box(4, 5);
+    // GS-10a: a camera box of six zeros (either sign) is no camera box.
+    const auto camera_low = corner(7);
+    const auto camera_high = corner(8);
+    const auto zero = [](const std::array<std::uint32_t, 3>& values) {
+        return std::all_of(values.begin(), values.end(), [](const std::uint32_t bits) { return (bits & 0x7FFFFFFFU) == 0U; });
+    };
+    if (camera_low && camera_high && !(zero(*camera_low) && zero(*camera_high))) result.camera_box = box(7, 8);
+    return result;
 }
 
 namespace {
@@ -994,6 +1035,7 @@ core::Result<StartInputs> read_start_inputs(
     auto map = assets::load_map(bytes.value(), assets::source_from(record.value()), object_types);
     if (!map) return Result::failure(map.error());
     inputs.map_extents = declared_extent_bits(octets, map.value());
+    inputs.map_bounds = map_bounds_bits(map.value());
     inputs.new_markers = map.value().lobby.new_markers == true;
 
     if (!reuse) {

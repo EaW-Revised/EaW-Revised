@@ -23,6 +23,7 @@ struct SquadronTargetCommit {
     bool notified{};
     bool admitted{};
     bool lost{}; // WSQ-44: the held team target was dropped; the caller ends the combat
+    bool diverted{}; // FD-09: that target was the formation's diversion
 };
 // FS-42/FD-69: one rank-ordered commit of a previously staged member scan.
 // Roster writes preserve clocks; the returned member state is its weapon input. A member

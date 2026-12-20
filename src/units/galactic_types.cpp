@@ -192,6 +192,10 @@ bool destroy_raises_story_notice(const GalacticType& type) noexcept {
 struct GalacticTypeTable::NameIndex {
     std::unordered_map<std::string, std::size_t, NameHash, NameEqual> first;
     std::size_t count{};
+    // The bad-value issues of each owner, in list order, among the first `issues` rows: resolving a type asks for its own
+    // rows only. Issues are only appended to a table, so rows past `issues` are still scanned.
+    std::unordered_map<std::string, std::vector<std::size_t>, NameHash, NameEqual> bad_values;
+    std::size_t issues{};
 };
 
 void GalacticTypeTable::rebuild_name_index() {
@@ -199,6 +203,9 @@ void GalacticTypeTable::rebuild_name_index() {
     index->count = types.size();
     index->first.reserve(types.size());
     for (std::size_t i = 0; i < types.size(); ++i) index->first.try_emplace(types[i].name, i);
+    index->issues = issues.size();
+    for (std::size_t i = 0; i < issues.size(); ++i)
+        if (issues[i].kind == IssueKind::bad_value) index->bad_values[issues[i].owner].push_back(i);
     names = std::move(index);
 }
 
@@ -223,7 +230,8 @@ core::Result<GalacticType> resolve_initial_galactic_type(const GalacticTypeTable
         return core::Result<GalacticType>::failure(std::move(error));
     };
     if (!original) return fail("missing original galactic type");
-    for (const auto& issue : table.issues) if (issue.kind == IssueKind::bad_value && equal(issue.owner, original->name)
+    const auto unusable = [&](const data::galactic::Issue& issue) {
+        return issue.kind == IssueKind::bad_value && equal(issue.owner, original->name)
         && ((!original->hyperspace_speed && issue.tag == "Hyperspace_Speed")
             || (!original->political_control && issue.tag == "Political_Control")
             || (!original->squadron_capacity && issue.tag == "Squadron_Capacity")
@@ -232,8 +240,18 @@ core::Result<GalacticType> resolve_initial_galactic_type(const GalacticTypeTable
             || (!original->build_time_seconds && issue.tag == "Build_Time_Seconds")
             || (!original->maintenance_cost && issue.tag == "Maintenance_Cost")
             || (!original->build_advances_tech_level && issue.tag == "Build_Advances_Tech_Level")
-            || (!original->ai_combat_power && issue.tag == "AI_Combat_Power")))
-        return fail("invalid authored " + issue.tag + " cannot use an omission default");
+            || (!original->ai_combat_power && issue.tag == "AI_Combat_Power"));
+    };
+    const data::galactic::Issue* refused = nullptr;
+    std::size_t scan_from = 0;
+    if (table.names && table.names->issues <= table.issues.size()) {
+        scan_from = table.names->issues;
+        if (const auto own = table.names->bad_values.find(original->name); own != table.names->bad_values.end())
+            for (const auto row : own->second) if (unusable(table.issues[row])) { refused = &table.issues[row]; break; }
+    }
+    for (std::size_t row = scan_from; !refused && row < table.issues.size(); ++row)
+        if (unusable(table.issues[row])) refused = &table.issues[row];
+    if (refused) return fail("invalid authored " + refused->tag + " cannot use an omission default");
     auto type = *original;
     if (type.squadron_capacity && (*type.squadron_capacity < 0
             || static_cast<std::uint64_t>(*type.squadron_capacity) > std::numeric_limits<std::uint32_t>::max()))
@@ -499,6 +517,7 @@ GalacticTypeTable galactic_type_table(const data::Catalog& catalog, const bool i
         return valid;
     };
     for (std::size_t index = 0; index < table.types.size(); ++index) static_cast<void>(bind(index));
+    table.rebuild_name_index(); // again: the reference and strength passes added issues
     return table;
 }
 

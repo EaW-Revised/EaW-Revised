@@ -98,6 +98,7 @@ struct CombatBonus final {
     bool enabled{true};
     std::vector<sim::tactical::TypeId> excluded_containers;
     bool apply_to_self{}; // WHE-53: source creation notification defaults off.
+    Fixed ability_recharge{}; // WAB-11, separate from the live combat stat array
     bool operator==(const CombatBonus&) const = default;
 };
 
@@ -112,6 +113,7 @@ struct BattlefieldBonus final {
     Fixed stealth_delta{}, capture_delta{};
     bool special_weapons{};
     bool reverse{}; // WBR-04: the effect belongs to the source's removal, not its presence
+    Fixed deploy_delta{}; // LR5-10: Reinforcement_Deploy_Time_Multiplier minus one (held land upgrades)
     bool operator==(const BattlefieldBonus&) const = default;
 };
 

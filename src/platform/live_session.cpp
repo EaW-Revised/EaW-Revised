@@ -564,15 +564,52 @@ public:
         return roster;
     }
 
+    // Keep local admission private to history. The render motion copy must not
+    // expose passenger identities or let a watched player's perspective issue orders.
+    struct HuntGroup {
+        std::vector<sim::EntityId> holders;
+        bool active{}, blocked{};
+    };
+    struct LandSample : LiveLandMotion {
+        std::vector<std::pair<sim::EntityId, sim::EntityId>> deployable; // member, root
+        std::map<sim::EntityId, HuntGroup> hunters;
+    };
+
+    bool land_deploy_allowed(std::uint64_t tick, sim::EntityId root, sim::EntityId member) const {
+        const std::lock_guard lock(mutex_);
+        for (const auto& sample : land_motion_history_) {
+            if (sample.tick < tick) break;
+            if (sample.tick == tick)
+                return std::binary_search(sample.deployable.begin(), sample.deployable.end(), std::pair{member, root});
+        }
+        return false;
+    }
+
+    bool land_hunt_allowed(std::uint64_t tick, sim::EntityId root,
+                           std::span<const sim::EntityId> holders, bool active) const {
+        const std::lock_guard lock(mutex_);
+        for (const auto& sample : land_motion_history_) {
+            if (sample.tick < tick) break;
+            if (sample.tick != tick) continue;
+            const auto group = sample.hunters.find(root);
+            return group != sample.hunters.end() && !group->second.blocked && group->second.active == active
+                && std::ranges::equal(holders, group->second.holders);
+        }
+        return false;
+    }
+
     // Caller holds session_mutex_ or is constructing before the thread starts.
-    std::optional<LiveLandMotion> capture_land_motion() const {
+    std::optional<LandSample> capture_land_motion() const {
         const auto* movement = world().land_movement();
         if (!movement) return {};
-        LiveLandMotion result;
+        LandSample result;
         result.tick = world().completed_tick();
-        if (options_.land_landing_player) {
+        std::vector<sim::EntityId> landing;
+        if (options_.land_landing_player || options_.local_land_player) {
             for (const auto& row : world().land_landings()) {
-                if (row.owner != *options_.land_landing_player) continue;
+                if (row.owner == options_.local_land_player)
+                    landing.insert(landing.end(), row.deployed.begin(), row.deployed.end());
+                if (row.owner != options_.land_landing_player) continue;
                 using Phase = LiveLandLanding::Phase;
                 if (row.phase > static_cast<std::uint8_t>(Phase::departing)) continue;
                 result.landings.push_back({row.owner, row.company, {row.position.x, row.position.y},
@@ -582,6 +619,47 @@ public:
         }
         const auto snapshot = world().snapshot();
         const auto instances = snapshot->instances();
+        const auto deployable = [&](const tactical::LandMovingMember& member, const tactical::LandMovingSquad& squad,
+                                    const tactical::TacticalInstance& body) {
+            if (body.owner != options_.local_land_player || squad.has_formation || squad.generic_team) return false;
+            const auto slot = std::ranges::find(body.abilities, tactical::AbilityKind::deploy, &tactical::AbilityStatus::kind);
+            if (slot == body.abilities.end() || (!slot->active && !slot->ready)
+                || std::ranges::find(landing, member.object) != landing.end()
+                || std::ranges::find(landing, squad.object) != landing.end()) return false;
+            const auto& pads = world().pads();
+            if (const auto site = pads.find(member.object); site != pads.end()
+                && (site->second.under_construction || site->second.constructed)) return false;
+            const auto motion = world().land_ability_motion(member.object);
+            if (!motion || motion->jump_phase || motion->deployed != slot->active) return false;
+            // WLAB-02/17: allow cancellation during entry. Pack-up must finish before re-entry.
+            if (slot->active) return movement->builder_locked(member.squad)
+                && (member.state == tactical::LandWalkState::deploying || member.state == tactical::LandWalkState::deployed);
+            if (member.gates.animation_prevents_movement || member.state >= tactical::LandWalkState::deploying) return false;
+            const auto state = world().ability_state(member.object);
+            return state && !state->special.service_cancelled;
+        };
+        const auto capture_hunt = [&](const tactical::LandMovingMember& member, sim::EntityId root,
+                                      const tactical::TacticalInstance& body) {
+            if (body.owner != options_.local_land_player) return;
+            const auto slot = std::ranges::find(body.abilities, tactical::AbilityKind::hunt, &tactical::AbilityStatus::kind);
+            if (slot == body.abilities.end()) return;
+            // WLAB-03: catch a stale card roster before a partial group switch can clear a target.
+            auto& group = result.hunters[root];
+            if (!group.holders.empty() && group.active != slot->active) group.blocked = true;
+            group.holders.push_back(member.object);
+            group.active = slot->active;
+            if (body.script_hidden || body.script_unselectable || body.arrival_hidden()
+                || std::ranges::find(landing, member.object) != landing.end()
+                || std::ranges::find(landing, root) != landing.end()) group.blocked = true;
+            // WLAB-02: cancellation bypasses the activation gates. Cooldown is in the snapshot.
+            if (slot->active || group.blocked) return;
+            const auto* profile = world().abilities().find(body.type_id);
+            const auto state = world().ability_state(member.object);
+            const auto motion = world().land_ability_motion(member.object);
+            group.blocked = !profile || !state || state->special.service_cancelled
+                || tactical::ability_movement_disabled(*profile, *state)
+                || !motion || motion->jump_phase || member.gates.animation_prevents_movement;
+        };
         result.members.reserve(movement->members().size());
         for (std::size_t member_index = 0; member_index < movement->members().size(); ++member_index) {
             const auto& member = movement->members()[member_index];
@@ -605,11 +683,16 @@ public:
             if (instance != instances.end() && instance->entity_id == member.object) {
                 const auto slot = std::ranges::find(instance->abilities, tactical::AbilityKind::spread_out, &tactical::AbilityStatus::kind);
                 spread_out = slot != instance->abilities.end() && slot->active;
+                // Movement publishes in ascending member order.
+                if (has_squad && deployable(member, movement->squads()[member.squad], *instance))
+                    result.deployable.emplace_back(member.object, movement->squads()[member.squad].object);
+                if (has_squad) capture_hunt(member, movement->squads()[member.squad].object, *instance);
             }
             result.members.push_back({member.object, member.state, member.speed, member.speed_limit(),
                 member.profile.turn_rate, member.facing, member.transition_frame, member.position, target,
                 has_target, turning, spread_out, false, input.heading_error, input.turn_fraction, input.valid, input.turn_fraction_valid,
-                team_speed, has_squad, has_squad ? movement->squads()[member.squad].object : sim::EntityId{}});
+                team_speed, has_squad, has_squad ? movement->squads()[member.squad].object : sim::EntityId{},
+                static_cast<std::uint64_t>(member.deployment_frame.raw() / sim::math::Fixed::scale)});
         }
         return result;
     }
@@ -618,6 +701,27 @@ public:
         const std::lock_guard lock(mutex_);
         if (land_motion_history_.empty()) return {};
         return land_motion_history_.front();
+    }
+
+    std::uint64_t land_reserved_population_at(const std::uint64_t tick, const tactical::PlayerId player,
+        const tactical::LandSessionContent& content) const {
+        const std::lock_guard lock(mutex_);
+        if (options_.land_landing_player != player) return 0;
+        // The rendered transports can lag the ledger and omit missing art.
+        // Read just the private status rows, without copying member motion.
+        for (const auto& frame : land_motion_history_) {
+            if (frame.tick < tick) break;
+            if (frame.tick != tick) continue;
+            std::uint64_t reserved = 0;
+            for (const auto& row : frame.landings) {
+                if (row.owner != player || row.phase == LiveLandLanding::Phase::departing) continue;
+                const auto binding = std::find_if(content.companies.begin(), content.companies.end(),
+                    [&](const auto& entry) { return entry.type == row.company; });
+                if (binding != content.companies.end()) reserved += binding->company.population_value.value_or(0);
+            }
+            return reserved;
+        }
+        return 0;
     }
 
     std::vector<LiveLandMotion> land_motion_after(const std::uint64_t tick) const {
@@ -642,6 +746,12 @@ public:
     }
 
     // Debug overlay (read-only): null when the lock is busy (the caller keeps its last copy) or the world is not land.
+    std::vector<sim::EntityId> land_garrison_units(const tactical::PlayerId player, const sim::EntityId host,
+        const tactical::OrderKind order, const std::span<const sim::EntityId> selected) const {
+        const std::lock_guard lock(session_mutex_);
+        return world().land_garrison_units(player, host, order, selected);
+    }
+
     std::shared_ptr<const tactical::LandOverlayData> land_overlay() const {
         const std::unique_lock lock(session_mutex_, std::try_to_lock);
         if (!lock.owns_lock()) return nullptr;
@@ -748,6 +858,15 @@ public:
         std::unique_lock lock(session_mutex_, std::defer_lock);
         { core::tick_profile::Scope wait("ui.lock.production-view"); lock.lock(); }
         return {world().production_counts(player, type), world().snapshot()};
+    }
+
+    std::pair<LiveSession::ProductionView, bool> land_research_view(const tactical::PlayerId player,
+        const sim::EntityId seller, const tactical::TypeId type, const LiveSession::PendingLandBuys& buys) const {
+        std::unique_lock lock(session_mutex_, std::defer_lock);
+        { core::tick_profile::Scope wait("ui.lock.production-view"); lock.lock(); }
+        const auto pending = buys ? buys(world().completed_tick()) : std::vector<tactical::TypeId>{};
+        return {{world().production_counts(player, type), world().snapshot()},
+            world().build_allowed(player, seller, type, pending)};
     }
 
     std::optional<bool> reinforcement_point(const tactical::PlayerId player, const tactical::TypeId type,
@@ -1195,7 +1314,7 @@ private:
             ? static_cast<const sim::PartitionExecutor&>(measured) : executor;
         std::vector<core::Diagnostic> script_refusals;
         std::shared_ptr<const LiveFog> fog;
-        std::optional<LiveLandMotion> motion_copy;
+        std::optional<LandSample> motion_copy;
         double step_ms = 0.0;
         double fog_ms = 0.0;
         double land_motion_ms = 0.0; // N5: the motion copy of a land session, apart from the fog and step phases
@@ -1716,7 +1835,7 @@ private:
 
     std::unique_lock<std::mutex>* active_driver_lock_{};
     std::vector<tactical::PlayerCommand> driver_input_;
-    std::deque<LiveLandMotion> land_motion_history_;
+    std::deque<LandSample> land_motion_history_;
     std::optional<tactical::TacticalSession> session_;
     std::unique_ptr<script::authoritative::ScriptedTacticalSession> scripted_;
     // Scripted mode: the commands for the next step, submitted by it; the scripts' report.
@@ -2015,9 +2134,24 @@ bool LiveSession::wait_for(const std::uint64_t tick, const std::chrono::millisec
 LiveFrame LiveSession::frame() const { return impl_->frame(); }
 std::shared_ptr<const sim::tactical::LandOverlayData> LiveSession::land_overlay() const { return impl_->land_overlay(); }
 std::vector<std::pair<sim::EntityId, sim::EntityId>> LiveSession::land_roster() const { return impl_->land_roster(); }
+std::vector<sim::EntityId> LiveSession::land_garrison_units(const tactical::PlayerId player, const sim::EntityId host,
+    const tactical::OrderKind order, const std::span<const sim::EntityId> selected) const {
+    return impl_->land_garrison_units(player, host, order, selected);
+}
 std::optional<LiveLandMotion> LiveSession::land_motion() const { return impl_->land_motion(); }
+std::uint64_t LiveSession::land_reserved_population_at(const std::uint64_t tick, const tactical::PlayerId player,
+    const tactical::LandSessionContent& content) const {
+    return impl_->land_reserved_population_at(tick, player, content);
+}
 std::vector<LiveLandMotion> LiveSession::land_motion_after(const std::uint64_t tick) const { return impl_->land_motion_after(tick); }
 std::size_t LiveSession::land_motion_through(const std::uint64_t after, const std::uint64_t through, std::vector<LiveLandMotion>& output) const { return impl_->land_motion_through(after, through, output); }
+bool LiveSession::land_deploy_allowed(std::uint64_t tick, sim::EntityId root, sim::EntityId member) const {
+    return impl_->land_deploy_allowed(tick, root, member);
+}
+bool LiveSession::land_hunt_allowed(std::uint64_t tick, sim::EntityId root,
+                                    std::span<const sim::EntityId> holders, bool active) const {
+    return impl_->land_hunt_allowed(tick, root, holders, active);
+}
 std::optional<bool> LiveSession::reinforcement_point(const tactical::PlayerId player, const tactical::TypeId type,
     const sim::math::Vec3& point, const std::optional<sim::math::Fixed> facing_yaw) const {
     return impl_->reinforcement_point(player, type, point, facing_yaw);
@@ -2030,6 +2164,10 @@ bool LiveSession::reinforcement_point_wait(const tactical::PlayerId player, cons
 
 LiveSession::ProductionView LiveSession::production_view(const tactical::PlayerId player, const tactical::TypeId type) const {
     return impl_->production_view(player, type);
+}
+std::pair<LiveSession::ProductionView, bool> LiveSession::land_research_view(const tactical::PlayerId player,
+    const sim::EntityId seller, const tactical::TypeId type, const LiveSession::PendingLandBuys& buys) const {
+    return impl_->land_research_view(player, seller, type, buys);
 }
 std::shared_ptr<const tactical::TacticalSnapshot> LiveSession::snapshot_at(const std::uint64_t tick) const {
     return impl_->snapshot_at(tick);

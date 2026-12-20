@@ -28,6 +28,7 @@ int main() {
     test_effect_brightness();
     test_corruption_registry_settings();
     test_corruption_actual_reservation_budget();
+    test_script_particle_spawn_slices();
     test_emitter_glow_follows_turning_pose();
     test_present_allocates_nothing();
     test_camera_and_attachment_frames();

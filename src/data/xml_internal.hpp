@@ -31,7 +31,7 @@ struct Catalog::Impl {
     std::vector<std::size_t> member_incomplete; // variants the ten-pass load left incomplete (a note, never a refusal)
     std::vector<MemberRosterNote> member_roster_notes;
     mutable std::mutex cache_mutex;
-    mutable std::unordered_map<std::string, EffectiveObject> resolve_cache;
+    mutable std::unordered_map<std::string, std::shared_ptr<const EffectiveObject>> resolve_cache;
 };
 
 // with_overrides: the definitions it replaced, by index into the shared load's definitions, and
@@ -43,7 +43,7 @@ struct Catalog::Overlay {
     std::vector<std::size_t> member_incomplete;
     std::vector<MemberRosterNote> member_roster_notes;
     mutable std::mutex cache_mutex;
-    mutable std::unordered_map<std::string, EffectiveObject> resolve_cache;
+    mutable std::unordered_map<std::string, std::shared_ptr<const EffectiveObject>> resolve_cache;
 };
 
 extern std::atomic<std::uint64_t> next_generation;

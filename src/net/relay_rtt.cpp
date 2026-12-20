@@ -37,7 +37,7 @@ struct Pending {
 } // namespace
 
 std::optional<std::chrono::microseconds> stun_rtt(const std::string& address, std::uint16_t port, std::chrono::milliseconds cap,
-        std::stop_token stop) {
+        eawr::core::stop_token stop) {
     std::uint32_t target{};
     if (!ipv4(address, target) || port == 0 || cap.count() <= 0) return std::nullopt;
     const auto socket_open = socket::udp_open("0.0.0.0", 0, false);

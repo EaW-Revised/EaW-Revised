@@ -16,6 +16,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <unordered_map>
 #include <functional>
 #include <set>
 #include <utility>
@@ -54,9 +55,78 @@ core::Result<gc::EconomicPlanet> prepare_economic_planet(const units::GalacticEc
     }
     return core::Result<gc::EconomicPlanet>::success({id, *input.mining_colony, destroyed, intimidation});
 }
+namespace {
+bool economic_same(const std::string_view a, const std::string_view b) {
+    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; };
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [&](char x, char y) { return lower(x) == lower(y); });
+}
+template <class Names> bool economic_contains(const Names& names, const std::string_view name) {
+    return std::any_of(names.begin(), names.end(), [&](const auto& value) { return economic_same(value, name); });
+}
+// WGEP-73: All is the authored full category mask. Empty masks have no
+// intersection, and either nonempty side can contain the full mask.
+template <class Left, class Right> bool economic_intersects(const Left& left, const Right& right) {
+    return !left.empty() && !right.empty() && (economic_contains(left, "All") || economic_contains(right, "All")
+        || std::any_of(left.begin(), left.end(), [&](const auto& category) { return economic_contains(right, category); }));
+}
+std::string economic_lower(const std::string_view text) {
+    std::string result(text);
+    for (auto& c : result) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    return result;
+}
+} // namespace
+
+struct EconomicTargetContext::Impl {
+    Impl(const units::GalacticTypeTable& table, const std::span<const EconomicTypeBinding> rows) : types(table), bindings(rows) {}
+    const units::GalacticTypeTable& types;
+    std::span<const EconomicTypeBinding> bindings;
+    // Case-insensitive name -> the FIRST binding of that name (the order of the plain scan it replaces).
+    std::unordered_map<std::string, const EconomicTypeBinding*> by_name;
+    bool indexed{};
+    const units::GalacticEconomicType* cached_for{};
+    // Per reduction ability of cached_for: the target types its categories and exclusions select, whatever the faction.
+    std::vector<std::optional<std::vector<const units::GalacticType*>>> selected;
+
+    const EconomicTypeBinding* binding(const std::string_view name) {
+        if (!indexed) {
+            indexed = true;
+            by_name.reserve(bindings.size());
+            for (const auto& row : bindings) by_name.try_emplace(economic_lower(row.name), &row);
+        }
+        const auto at = by_name.find(economic_lower(name));
+        return at == by_name.end() ? nullptr : at->second;
+    }
+    const std::vector<const units::GalacticType*>& category_targets(const units::GalacticEconomicType& input, const std::size_t index) {
+        if (cached_for != &input || selected.size() != input.reductions.size()) {
+            cached_for = &input;
+            selected.assign(input.reductions.size(), std::nullopt);
+        }
+        auto& entry = selected[index];
+        if (entry) return *entry;
+        const auto& ability = input.reductions[index];
+        auto& found = entry.emplace();
+        for (const auto& type : types.types) {
+            const bool included = economic_intersects(type.category_mask, ability.included_categories);
+            const bool excluded = economic_intersects(type.category_mask, ability.excluded_categories);
+            if (included && !excluded && !economic_contains(ability.excluded_types, type.name)) found.push_back(&type);
+        }
+        return found;
+    }
+};
+EconomicTargetContext::EconomicTargetContext(const units::GalacticTypeTable& types, const std::span<const EconomicTypeBinding> bindings)
+    : impl_(std::make_unique<Impl>(types, bindings)) {}
+EconomicTargetContext::~EconomicTargetContext() = default;
+
 core::Result<gc::EconomicType> prepare_economic_type(const units::GalacticEconomicType& input,
     gc::TypeId id, std::string_view faction, const units::GalacticTypeTable& types,
     std::span<const EconomicTypeBinding> bindings, std::optional<gc::PlayerId> source_owner) {
+    EconomicTargetContext context(types, bindings);
+    return prepare_economic_type(input, id, faction, context, source_owner);
+}
+core::Result<gc::EconomicType> prepare_economic_type(const units::GalacticEconomicType& input,
+    gc::TypeId id, std::string_view faction, EconomicTargetContext& context, std::optional<gc::PlayerId> source_owner) {
+    auto& shared = *context.impl_;
+    const auto& types = shared.types;
     const auto fail = [&](std::string_view reason = {}) {
         core::Diagnostic d; d.code = std::string(gc::diagnostic_codes::invalid_setup);
         d.message = "economic profile " + input.name + " requires authored values and resolved target types";
@@ -64,19 +134,7 @@ core::Result<gc::EconomicType> prepare_economic_type(const units::GalacticEconom
         return core::Result<gc::EconomicType>::failure(std::move(d));
     };
     if (!id) return fail();
-    const auto same = [](std::string_view a, std::string_view b) {
-        const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; };
-        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [&](char x, char y) { return lower(x) == lower(y); });
-    };
-    const auto contains = [&](const auto& names, std::string_view name) {
-        return std::any_of(names.begin(), names.end(), [&](const auto& value) { return same(value, name); });
-    };
-    // WGEP-73: All is the authored full category mask. Empty masks have no
-    // intersection, and either nonempty side can contain the full mask.
-    const auto intersects = [&](const auto& left, const auto& right) {
-        return !left.empty() && !right.empty() && (contains(left, "All") || contains(right, "All")
-            || std::any_of(left.begin(), left.end(), [&](const auto& category) { return contains(right, category); }));
-    };
+    const auto same = economic_same;
     gc::EconomicType result; result.type = id;
     // WGEP-166: validation forces Galactic_Automatic and clamps >= 1 to 1;
     // negative percentages remain authored penalties. Only planetary data owns
@@ -134,7 +192,8 @@ core::Result<gc::EconomicType> prepare_economic_type(const units::GalacticEconom
         if (seconds.raw() < 0) return fail();
         result.credit_halt = gc::CreditHaltAbility{seconds};
     }
-    for (const auto& ability : input.reductions) {
+    for (std::size_t ability_index = 0; ability_index < input.reductions.size(); ++ability_index) {
+        const auto& ability = input.reductions[ability_index];
         // WGEP-93: fresh automatic reduction abilities apply during object
         // initialization; disabled or manual/tactical profiles have no effect.
         if (!ability.initially_enabled) return fail();
@@ -155,12 +214,11 @@ core::Result<gc::EconomicType> prepare_economic_type(const units::GalacticEconom
         if (!ability.reduction) return fail(ability.price ? "invalid Price_Reduction_Percentage" : "invalid Time_Reduction_Percentage");
         if (!ability.galaxy_wide) return fail("invalid Galaxy_Wide");
         std::vector<const units::GalacticType*> affected;
-        for (const auto& type : types.types) {
-            const bool included = intersects(type.category_mask, ability.included_categories);
-            const bool excluded = intersects(type.category_mask, ability.excluded_categories);
-            if (included && !excluded && !contains(ability.excluded_types, type.name)
-                && (same(input.object_class, "Planet") || contains(type.affiliation, faction))) affected.push_back(&type);
-        }
+        // The category part of the selection does not depend on the faction: it is computed once per ability and
+        // shared by every player's call; only the affiliation test is made here.
+        const bool planet_source = same(input.object_class, "Planet");
+        for (const auto* type : shared.category_targets(input, ability_index))
+            if (planet_source || economic_contains(type->affiliation, faction)) affected.push_back(type);
         // Explicit entries bypass category/exclusion/affiliation checks.
         for (const auto& name : ability.included_types) {
             // CGS-21: unresolved explicit references contribute no target; the
@@ -169,8 +227,8 @@ core::Result<gc::EconomicType> prepare_economic_type(const units::GalacticEconom
         }
         for (const auto* type : affected) {
             if (ability.price && (!type->build_cost_credits || type->build_cost_credits->raw() <= 0)) continue;
-            const auto at = std::find_if(bindings.begin(), bindings.end(), [&](const auto& binding) { return same(binding.name, type->name); });
-            if (at == bindings.end() || !at->type) return fail("missing identity for target " + type->name);
+            const auto* at = shared.binding(type->name);
+            if (!at || !at->type) return fail("missing identity for target " + type->name);
             result.reductions.push_back({at->type, static_cast<std::uint32_t>(*ability.category), *ability.reduction, ability.price, *ability.galaxy_wide, source_owner});
         }
     }

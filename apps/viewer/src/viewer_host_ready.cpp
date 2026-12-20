@@ -6,6 +6,7 @@
 #include "audio_output.hpp"
 #include "diagnostic_switch_hooks.hpp"
 #include "font_provision.hpp"
+#include "frame_diag.hpp"
 #include "gpu_memory_trace.hpp"
 #include "menu_timeline.hpp"
 #include "perf_context.hpp"
@@ -18,6 +19,7 @@
 #include "startup_window.hpp"
 #include "tooltip_theme.hpp"
 #include "galactic/gc_setup_memory.hpp"
+#include "galactic/solo_preparation.hpp"
 #include "eawr/presentation/render_categories.hpp"
 #include "eawr/presentation/hull_batching.hpp"
 #include "eawr/presentation/diagnostic_switches.hpp"
@@ -495,6 +497,11 @@ void ViewerHost::_ready() try {
         }
     }
 
+    // The frame side of the diagnostics (--eawr-frame-diag, --eawr-frame-diag-csv) is read once at the host start. Before
+    // this it was read when a map mode became ready, so a front-end run that never reached a map (or ended through the
+    // window) had no csv path and wrote nothing; the file is written when the host leaves the tree (NOTIFICATION_EXIT_TREE).
+    FrameDiag::instance().parse(OS::get_singleton()->get_cmdline_user_args());
+
     if (!configure_preview_render_overrides(arguments)) {
         status_message_ = "diagnostic overrides expect --eawr-diagnostic-vsync 0|1 and "
                           "--eawr-diagnostic-max-fps 0..1000";
@@ -606,6 +613,10 @@ void ViewerHost::begin_front_end_startup() {
     startup_splash_pending_ = true;
 }
 
+void ViewerHost::cancel_solo_preparation() {
+    if (solo_preparation_) solo_preparation_->release();
+}
+
 void ViewerHost::ready_battle_setup() {
     if (!skirmish_setup_) {
         skirmish_setup_ = std::make_unique<SkirmishSetupMode>(SkirmishSetupMode::Options{
@@ -627,7 +638,12 @@ void ViewerHost::ready_battle_setup() {
         auto front_options = FrontEndMode::from_command_line(
             options_->capture_path, options_->game_root, options_->mod_root, options_->profile);
         // The campaign hand-offs: a refused start owns only its own subtree and leaves the menu usable.
+        // Win 9: the campaign the staging screen shows is prepared before Start; one owner for every launcher below.
+        solo_preparation_ = std::make_shared<SoloPreparation>();
+        const auto preparation = solo_preparation_;
         const auto start_galactic = [this](GalacticMode::Options campaign_options) {
+            // Only the campaign screen's Start takes the early preparation (in ready()); a saved game cancels it.
+            if (!campaign_options.prepared_campaign) cancel_solo_preparation();
             register_gc_setup_memory(skirmish_setup_->content());
             campaign_options.game_root = options_->game_root;
             campaign_options.mod_root = options_->mod_root;
@@ -663,8 +679,8 @@ void ViewerHost::ready_battle_setup() {
         // MNU-34: the staging screen's chosen campaign entry (WGP-29: the set's entry of the chosen
         // faction). The faction needs no option of its own: the entry names it. The chosen difficulty level
         // (CGS-26) and the accepted technology options (WGP-190) cross the same campaign-creation boundary.
-        front_options.campaign_launcher = [this, start_galactic](const presentation::ui::CampaignStartRequest& request) {
-            auto campaign_options = GalacticMode::from_command_line();
+        const auto options_for = [this](GalacticMode::Options campaign_options,
+                                         const presentation::ui::CampaignStartRequest& request) {
             campaign_options.campaign = request.campaign;
             campaign_options.difficulty_level = request.difficulty;
             campaign_options.custom_economy = request.economy;
@@ -672,7 +688,20 @@ void ViewerHost::ready_battle_setup() {
             // Load-only diagnostic control: both paths run in the same binary for paired receipts.
             if (!viewer_profile_arguments().has("--eawr-gc-fresh-content"))
                 campaign_options.setup_content = skirmish_setup_->content();
+            return campaign_options;
+        };
+        front_options.campaign_launcher = [start_galactic, options_for, preparation](
+                                              const presentation::ui::CampaignStartRequest& request) {
+            auto campaign_options = options_for(GalacticMode::from_command_line(), request);
+            campaign_options.prepared_campaign = preparation;
             return start_galactic(std::move(campaign_options));
+        };
+        front_options.campaign_previewed = [options_for, preparation, base = GalacticMode::from_command_line()](
+                                               const std::optional<presentation::ui::CampaignStartRequest>& request) {
+            if (!request) { preparation->release(); return; }
+            const auto campaign_options = options_for(base, *request);
+            if (!campaign_options.setup_content) return;
+            preparation->offer(GalacticMode::solo_request(campaign_options, campaign_options.setup_content));
         };
         front_end_ = std::make_unique<FrontEndMode>(std::move(front_options));
         if (!front_end_->ready(*this, *skirmish_setup_)) {

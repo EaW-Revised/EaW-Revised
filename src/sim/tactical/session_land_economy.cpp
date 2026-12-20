@@ -1,4 +1,5 @@
 #include "session_tick.hpp"
+#include "session_components.hpp"
 #include "session_land_combat_internal.hpp" // include-guard: keep
 #include "session_services.hpp"
 #include "staging.hpp"
@@ -78,6 +79,13 @@ core::Result<void> Tick::land_upgrade_bonuses() {
     for (const auto& error : errors) if (error) return core::Result<void>::failure(*error);
     for (auto& entry : impl_->land->garrison_entries) for (auto& occupant : entry.second.hidden)
         if (auto result = update(occupant); !result) return result;
+    // Capture already ran this frame. Publish the new player totals for the next
+    // service, including when the last holder was lost or reassigned.
+    if (!impl_->setup.campaign && impl_->tracks_player_effects()) {
+        auto ledger = impl_->update_command_ledger(live, *staging_->next_id, executor, &accounts);
+        if (!ledger) return core::Result<void>::failure(ledger.error());
+        impl_->command_ledger = std::move(ledger).value();
+    }
     impl_->committed_bonus_profiles.swap(impl_->bonus_profiles);
     return core::Result<void>::success();
 }
@@ -113,11 +121,13 @@ core::Result<void> Tick::land_economy(std::vector<LiveUnit>& live, const std::ve
             return !std::holds_alternative<ScriptCreateObjectPayload>(command.payload);
         })
         || std::any_of(impl_->ledgers.begin(), impl_->ledgers.end(), [&](const PlayerEconomy& account) {
-            // Stable combat and tech sources need no service or ledger copy.
+            // Stable combat, passive block, capture and tech sources need no service or ledger copy.
             for (const auto& held : account.completed) {
                 const auto* upgrade = impl_->economy.upgrade(held.type);
                 const auto* holder = live_unit(live, held.station);
-                if (!upgrade || (upgrade->bonuses.empty() && !upgrade->increments_tech) || !upgrade->income_modifiers.empty()
+                if (!upgrade || (upgrade->bonuses.empty() && upgrade->ability_enables.empty()
+                    && !upgrade->increments_tech && !impl_->economy.capture_upgrade(held.type))
+                    || !upgrade->income_modifiers.empty()
                     || impl_->economy.earner_stream(held.type) || !holder
                     || (!impl_->setup.campaign && !impl_->allied(account.player, holder->state.owner))) return true;
             }
@@ -174,12 +184,38 @@ core::Result<void> Tick::land_economy(std::vector<LiveUnit>& live, const std::ve
         events = std::move(out_events);
     };
 
+    // WBP-27/49: detach before this frame's growth, completion or sale.
+    // Only the sparse linked sites are visited. The prior published identity
+    // survives combat removal even for a newly landed or debug-created member.
+    if (!land.content.builder_sellers.empty()) {
+        auto& sites = impl_->pad_stage.values;
+        for (auto it = sites.begin(); it != sites.end();) {
+            const auto prior = impl_->handles.find(it->first);
+            if (prior == impl_->handles.end() || !land.seller(impl_->registry.get<Identity>(prior->second).type_id)
+                || live_unit(survivors, it->first)) {
+                ++it;
+                continue;
+            }
+            auto& timers = impl_->construction_stage.values;
+            const auto timer = timers.find(it->second.under_construction);
+            if (timer != timers.end() && timer->second.parent == it->first) {
+                impl_->construction_stage.touch(timer->first);
+                timer->second.parent = invalid_entity_id;
+            }
+            impl_->pad_stage.touch(it->first);
+            land.ability_motion.erase(it->first);
+            it = sites.erase(it);
+        }
+    }
+
     LandPadRemovals removals;
     if (!economy_commands.empty()) {
         core::tick_profile::Scope phase("land-economy-commands");
         // WPR-33: a buy with a prerequisite or a build limit reads the ownership census, which is recounted before the
         // frame's buys exactly as in space (the census is derived state and is not archived).
         const bool buying = std::any_of(economy_commands.begin(), economy_commands.end(), [&](const PlayerCommand& command) {
+            if (std::holds_alternative<PadBuildPayload>(command.payload) && !land.content.builder_sellers.empty())
+                return true;
             const auto* buy = std::get_if<BuyPayload>(&command.payload);
             if (buy == nullptr) return false;
             return std::any_of(impl_->economy.menus.begin(), impl_->economy.menus.end(), [&](const StationMenu& menu) {
@@ -299,6 +335,7 @@ core::Result<void> Tick::land_economy(std::vector<LiveUnit>& live, const std::ve
     // completed child inherits the built fraction of its hull. Space does this inside the per-unit systems service;
     // land has no such pass and the construction set is sparse (a few pads), so it is stepped here, before completion.
     for (const auto& [id, building] : impl_->construction_stage.values) {
+        if (building.parent == invalid_entity_id) continue;
         auto* unit = live_unit(survivors, id);
         if (unit == nullptr || !unit->durability || tick <= building.start_frame || unit->durability->hull.raw() <= 0) continue;
         const auto* health = impl_->health_profile(*unit);

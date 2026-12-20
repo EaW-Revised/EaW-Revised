@@ -19,7 +19,7 @@ namespace eawr::units {
 
 // G-01: authored containment inputs, shared by mobile objects, teams and static hosts.
 struct LandGarrisonData final {
-    bool entrant{}, host{}, hovering{};
+    bool entrant{}, host{}, hovering{}, structure{}; // LC-53: only GARRISON_STRUCTURE gives residents capture priority
     std::vector<std::string> categories;
     std::uint32_t value{1}, slots{}, guns{};
     Fixed radius{}, enter_distance{}, exit_distance{};
@@ -86,6 +86,7 @@ struct LandStaticObject final {
     // reinforcement point has no LAND_OBSTACLE geometry). Absent tags stay absent; nothing here names a stock type.
     bool reinforcement_point{};                       // effective REINFORCEMENT_POINT behaviour
     bool capture_point{};                             // effective CAPTURE_POINT behaviour
+    bool domination_relevant{};                       // LC-71: only on a capture point
     bool energy_pool{};                               // effective ENERGY_POOL behaviour: prevention needs a powered base (LC-45)
     bool hide_when_fogged{}, dummy_tooltip{};
     bool immune_to_damage{}, valid_target{true};
@@ -112,7 +113,7 @@ enum class LandObjectKind : std::uint8_t { infantry, vehicle, hero, structure, o
 
 // One entry of an ordered Company_Units list (or the company object itself for the direct branch).
 struct LandCompanyMember final {
-    std::string type;           // effective object id
+    std::string type;           // effective Company_Units identity, also kept on the live member
     LandObjectKind kind{LandObjectKind::other};
     std::string locomotor;      // first authored *_LOCOMOTOR behaviour; the member's locomotor class
     std::string movement_class; // MovementClass as authored
@@ -122,6 +123,10 @@ struct LandCompanyMember final {
     bool stay_in_transport{};
     std::string unique_ground_unit; // the unique ground container type (R8, LC-43); empty = none
     std::optional<Fixed> max_speed;
+    // LC-43, LR5-11..13: movement and equipment belong to the physical object.
+    [[nodiscard]] const std::string& body_type() const noexcept {
+        return unique_ground_unit.empty() ? type : unique_ground_unit;
+    }
     bool operator==(const LandCompanyMember&) const = default;
 };
 
@@ -149,6 +154,8 @@ struct LandLocomotionData final {
     std::optional<Fixed> formation_spacing;
     // WLPA-90/91: Min_Speed_Fraction_For_Turn and Close_Enough_Angle_For_Move_Start (degrees), as authored.
     std::optional<Fixed> min_speed_fraction_for_turn, close_enough_angle;
+    // WLPA-102: only enabled hover locomotors supply these four authored values.
+    std::optional<Fixed> secondary_angle, secondary_min, secondary_max, secondary_in_place;
     LandCollisionGroup collision_class{LandCollisionGroup::none}; // absent tag = None
     LandFormationGrouping formation_grouping{LandFormationGrouping::standard}; // LMF-02
     bool walk_transition{}, has_pre_turn_animation{};
@@ -162,7 +169,21 @@ struct LandLocomotionData final {
     bool start_clip_read{};
     std::uint32_t start_clip_frames{};
     Fixed start_clip_fps{};
+    // Ordinary land member clearance in world units. Secondary jump and landing transport heights are separate.
+    std::optional<Fixed> clearance;
+    // LR13-12: authored sampling spans, converted to world units by the land binding.
+    std::optional<Fixed> overall_length, overall_width;
+    bool clearance_from_water{}; // LR13-12/13: bound walk class admits Water
     bool operator==(const LandLocomotionData&) const = default;
+};
+
+// LC-51, WSU-13: collision and mouse admission are independent of hostile assignment and landing protection.
+// These effective type inputs do not register an instance or guarantee a ray hit.
+struct LandLandingContact final {
+    bool living_projectile_collision{}, hide_when_fogged{}, type_immune_to_damage{};
+    bool selectable{}, selection_denied{}, mouse_sensitive{}, bar_admitted{};
+    std::optional<Fixed> mouse_collide_sphere_radius;
+    bool operator==(const LandLandingContact&) const = default;
 };
 
 // LR5-02/03/05/09/18 (#6219): the transport a company lands in, read from the data. `type` is the Landing_Transport_Variant of
@@ -173,12 +194,13 @@ struct LandLandingData final {
     std::string model;               // its Land_Model_Name path (presentation)
     Fixed hover_offset{};            // Hover_Offset
     bool use_bounds_z{true};         // Use_Transported_Object_Bounds_For_Landing_Z (retail default true)
-    bool valid_target{true};         // Is_Valid_Target; false = damage-immune (LR5-05); true is read only (LR-TRANSPORT-TARGET, legacy #9332)
+    bool valid_target{true};         // Is_Valid_Target (WCC-25). Landing protection is independent of this flag.
     Fixed half_x{}, half_y{};        // the model's collision half extents: the box the landing-overlap gate tests (LR5-07)
     // The model's LAND and TAKEOFF clips (`<model>_land_00.ala`, `<model>_takeoff_00.ala`): playable frames and frame rate.
     // A clip that is absent or unreadable leaves frames 0 (LR5-05 fallback: no landing phase, the deployment starts at once).
     std::uint32_t landing_clip_frames{}, takeoff_clip_frames{};
     Fixed landing_clip_fps{}, takeoff_clip_fps{};
+    LandLandingContact contact{};
     bool operator==(const LandLandingData&) const = default;
 };
 
@@ -212,6 +234,7 @@ struct LandCompany final {
     // WLAB-01, WLAB-03 (#3238): the Unit_Abilities_Data of the company object and of its team container, authored order.
     // The container is the object a SPREAD_OUT or a team ability acts on; a kind both author takes the container's row.
     std::vector<Ability> abilities, team_abilities;
+    std::vector<std::string> team_categories{}; // WLAB-03: the container's own CategoryMask
     bool operator==(const LandCompany&) const = default;
 };
 
@@ -270,7 +293,7 @@ struct LandCompanyPlan final {
     for (std::size_t index = 0; index < company.members.size(); ++index) {
         if (!created.empty() && created[index] == 0) continue;
         const auto& member = company.members[index];
-        plan.members.push_back({static_cast<std::uint32_t>(index), member.type, member.kind, company.id});
+        plan.members.push_back({static_cast<std::uint32_t>(index), member.body_type(), member.kind, company.id});
     }
     if (plan.members.empty()) return plan;
     plan.forms_squads = company.members[plan.members.front().index].create_team;

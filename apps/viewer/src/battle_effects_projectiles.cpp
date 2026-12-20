@@ -525,6 +525,7 @@ BattleEffects::Batch* BattleEffects::batch(const Render render) {
         plan.depth_test = true;
         plan.depth_write = false;
         plan.texture = render == Render::kite ? "p_particle_master.tga" : "W_Laser_Pill.tga";
+        plan.nearest_mip_sampling = render == Render::beam;
         plan.drawable = true;
         target.resource = backend_->create_emitter(plan);
         if (target.resource == 0) {
@@ -679,6 +680,10 @@ bool BattleEffects::draw_flying_projectiles(const sim::tactical::TacticalSnapsho
             centre = add(start, scale(sub(now, start), static_cast<float>(alpha)));
         } else if (visual.land_launch && latest.completed_tick() == visual.launch_tick) {
             centre = *visual.land_launch;
+            // The newer snapshot can show a bolt while the floor tick still
+            // poses the previous clip and facing. Don't freeze that preview
+            // as the origin of the upcoming firing tick's first segment.
+            if (alpha < 1.0 && previous.completed_tick() < visual.launch_tick) visual.land_launch.reset();
         }
         const auto direction = normalized(vec(projectile.step));
         if (!direction) continue;
@@ -1090,6 +1095,10 @@ bool BattleEffects::draw_ability_beams(const sim::tactical::TacticalSnapshot& la
                 plan.blend_selector = 1; plan.program = "Engine/PrimAdditive.fx"; plan.technique = "t1";
                 plan.blend = particles::Blend::additive; plan.phase = particles::DrawPhase::transparent;
                 plan.depth_test = true; plan.depth_write = false; plan.drawable = true; plan.texture = look.texture;
+                // WSPL-15: a mip chain would average the glow away on a line a few pixels wide; the addressing wraps, so
+                // the copies of the segmented line join.
+                plan.base_level_sampling = laser;
+                plan.repeat_sampling = laser;
                 look.batch.resource = backend_->create_emitter(plan);
                 if (look.batch.resource == 0) { failure_ = "hero beam " + look.texture + ": " + backend_->failure_cause(); return false; }
             }

@@ -17,6 +17,7 @@
 #include "eawr/sim/tactical/land_placement.hpp"
 #include "eawr/sim/tactical/session.hpp"
 #include "eawr/scene/scene.hpp"
+#include "land_path_battery_cases.hpp"
 #include "../support/check.hpp"
 #include "../support/env.hpp"
 
@@ -103,6 +104,9 @@ struct MTrack {
     std::uint64_t installed_tick{}, last_move_tick{};
     double moved{};
     LandMoveOrder end_order{LandMoveOrder::idle};
+    double path_length{};
+    std::size_t path_nodes{};
+    std::uint64_t blocked_ticks{};
     bool still_walking{};
     double slot{}, extent{};
     std::string contact;
@@ -116,6 +120,11 @@ struct MOutcome {
     std::uint64_t latency{}, tick_settled{};
     std::string contact;
     bool final_admitted{}, stopped{};
+    double path_length{};
+    std::size_t path_nodes{};
+    std::uint64_t last_motion{}, blocked_ticks{};
+    Vec2 start{}, end{};
+    double nearest_member_to_goal{std::numeric_limits<double>::infinity()};
 };
 
 // Is `point` inside the oriented box of a pad body.
@@ -187,9 +196,21 @@ struct MScenario {
 struct MRun {
     std::vector<MOutcome> outcomes;
     std::vector<MIssue> issues;
+    double nearest_own_member_to_goal{std::numeric_limits<double>::infinity()};
 };
 
-MRun run_scenario(const Prepared& prepared, const sim::PartitionExecutor& executor, const MScenario& scenario, const std::uint64_t cap) {
+double nearest_player_one_member(const TacticalSession& session, Vec2 goal) {
+    const auto& movement = *session.land_movement();
+    double nearest = std::numeric_limits<double>::infinity();
+    for (const auto& member : movement.members()) {
+        const auto root = session.unit_state(movement.squads()[member.squad].object);
+        if (root && root->owner == 1) nearest = std::min(nearest, planar(member.position, goal));
+    }
+    return nearest;
+}
+
+MRun run_scenario(const Prepared& prepared, const sim::PartitionExecutor& executor, const MScenario& scenario,
+    const std::uint64_t cap, const bool finish_on_settle = true) {
     auto session = take(TacticalSession::create(prepared.land.start.setup, prepared.land.content));
     const auto* movement = session.land_movement();
     std::map<EntityId, MTrack> tracks;
@@ -237,7 +258,10 @@ MRun run_scenario(const Prepared& prepared, const sim::PartitionExecutor& execut
                     auto it = tracks.find(id);
                     if (it == tracks.end() || it->second.issue != i || it->second.installed || it->second.refused || it->second.no_route) continue;
                     if (refusal && executed_now) it->second.refused = true;
-                    else if (noroute && !executed_now && issues[i].tick < tick) it->second.no_route = true;
+                    else if (noroute && (issues[i].tick < tick || (executed_now && scenario.name == "battery"))) {
+                        // Each battery session has one order and can fail its search on the issue tick.
+                        it->second.no_route = true;
+                    }
                 }
             }
         }
@@ -250,6 +274,7 @@ MRun run_scenario(const Prepared& prepared, const sim::PartitionExecutor& execut
             track.last = row.position;
             track.final_position = row.position;
             track.end_order = row.order;
+            if (row.terrain_blocked) ++track.blocked_ticks;
             track.slot = std::sqrt(real(row.formation_slot.x) * real(row.formation_slot.x) + real(row.formation_slot.y) * real(row.formation_slot.y));
             track.extent = real(row.formation_length) + real(row.jiggle);
             if (!track.installed && row.order == LandMoveOrder::following && !row.path.nodes.empty()
@@ -258,6 +283,8 @@ MRun run_scenario(const Prepared& prepared, const sim::PartitionExecutor& execut
                 track.installed = true;
                 track.installed_tick = tick;
                 track.placed = row.path.nodes.back();
+                track.path_length = real(row.path.length);
+                track.path_nodes = row.path.nodes.size();
             }
             if (track.installed && row.order == LandMoveOrder::following && !row.path.nodes.empty()
                 && planar(row.path.nodes.back(), track.placed) > 1.0 && tick > track.installed_tick) track.placed = row.path.nodes.back();
@@ -276,10 +303,11 @@ MRun run_scenario(const Prepared& prepared, const sim::PartitionExecutor& execut
             const bool stalled = tick > track.last_move_tick + 600; // following but not moving: stuck for 20 s
             if (!(quiet && ended) && !stalled && !(track.refused || track.no_route)) settled = false;
         }
-        if (settled) { ++tick; break; }
+        if (finish_on_settle && settled) { ++tick; break; }
     }
     MRun out;
     out.issues = issues;
+    if (!finish_on_settle) out.nearest_own_member_to_goal = nearest_player_one_member(session, issues.front().goal);
     // Contacts at the end for squads that did not arrive.
     const auto describe_contacts = [&](const EntityId id) {
         std::string text;
@@ -314,7 +342,13 @@ MRun run_scenario(const Prepared& prepared, const sim::PartitionExecutor& execut
         std::uint32_t final_mask{};
         for (const auto& member : movement->members()) {
             const auto& squads = movement->squads();
-            if (member.squad < squads.size() && squads[member.squad].object == id) { outcome.type = member.source.type; outcome.kind = std::string(units::to_string(member.source.kind)); final_mask = member.mask; break; }
+            if (member.squad >= squads.size() || squads[member.squad].object != id) continue;
+            if (outcome.type.empty()) {
+                outcome.type = member.source.type;
+                outcome.kind = std::string(units::to_string(member.source.kind));
+                final_mask = member.mask;
+            }
+            outcome.nearest_member_to_goal = std::min(outcome.nearest_member_to_goal, planar(member.position, issue.goal));
         }
         const auto* final_grid = session.land_occupancy();
         if (final_grid) {
@@ -326,6 +360,9 @@ MRun run_scenario(const Prepared& prepared, const sim::PartitionExecutor& execut
                     [&](const auto& pad) { return inside_pad(pad, track.final_position); });
         }
         outcome.moved = track.moved;
+        outcome.path_length = track.path_length; outcome.path_nodes = track.path_nodes;
+        outcome.last_motion = track.last_move_tick; outcome.blocked_ticks = track.blocked_ticks;
+        outcome.start = track.start; outcome.end = track.final_position;
         outcome.stopped = track.end_order == LandMoveOrder::reached || track.end_order == LandMoveOrder::idle;
         outcome.tick_settled = tick;
         outcome.d_goal_final = planar(track.final_position, issue.goal);
@@ -449,7 +486,322 @@ void check_vehicle_orders(const Prepared& prepared, std::string_view type, const
     }
 }
 
-int installed(const std::string_view only, const std::string& company = {}) {
+bool matches_point(Vec2 actual, land_path_battery::Point recorded) {
+    // Stock coordinates in the matched order log have six significant digits.
+    return std::abs(real(actual.x) - recorded.x) <= 0.01 && std::abs(real(actual.y) - recorded.y) <= 0.01;
+}
+
+void run_path_battery(Prepared& prepared, const land_path_battery::MapCases& field,
+    const std::string_view company, const bool smoke) {
+    const auto& matrix = land_path_battery::expected_orders;
+    const auto row = std::find_if(matrix.begin(), matrix.end(), [&](const auto& entry) {
+        return entry.map == field.name && entry.company == company;
+    });
+    if (row == matrix.end()) throw std::runtime_error("missing stock battery expectations");
+
+    const auto& roster = prepared.land.start.units;
+    const auto root_unit = std::find_if(roster.begin(), roster.end(), [&](const auto& unit) {
+        return unit.state.owner == 1 && core::iequals(unit.type, company);
+    });
+    if (root_unit == roster.end()) throw std::runtime_error("missing stock company " + std::string(company));
+    // Building clicks use the authored marker even on Endor. Stage only the
+    // session copy at the common measured start so all six subjects are present.
+    const Vec2 spawn{root_unit->state.position.x, root_unit->state.position.y};
+    if (field.name == "endor") {
+        auto& setup = prepared.land.start.setup.units;
+        const auto staged = std::find_if(setup.begin(), setup.end(), [&](const auto& unit) {
+            return unit.entity_id == root_unit->state.entity_id;
+        });
+        if (staged == setup.end()) throw std::runtime_error("missing Endor setup unit");
+        staged->position.x = fixed_of(field.start.x);
+        staged->position.y = fixed_of(field.start.y);
+    }
+
+    auto probe = take(TacticalSession::create(prepared.land.start.setup, prepared.land.content));
+    const auto* movement = probe.land_movement();
+    if (!movement) throw std::runtime_error("path battery requires land movement");
+    EntityId id{};
+    for (const auto& squad : movement->squads()) {
+        const auto root = probe.unit_state(squad.object);
+        if (root && root->owner == 1 && squad.maximum_speed > Fixed{} && (!id || squad.object < id)) id = squad.object;
+    }
+    if (!id) throw std::runtime_error("no mobile squad for " + std::string(company));
+    const sim::InlineExecutor serial;
+    const auto issue = [&](std::string_view category, Vec2 goal, land_path_battery::ExpectedEnd expected) {
+        const auto& volumes = prepared.inputs.map.volumes;
+        if (volumes.size() != 1) throw std::runtime_error("expected one stock land-map volume");
+        const auto& bounds = volumes.front();
+        if (real(goal.x) < bounds.minimum.x || real(goal.x) > bounds.maximum.x
+            || real(goal.y) < bounds.minimum.y || real(goal.y) > bounds.maximum.y)
+            throw std::runtime_error("ordinary path battery click outside the authored map volume");
+        MIssue order;
+        order.ids = {id}; order.goal = goal; order.category = category; order.selection = "single";
+        order.tick = 5;
+        const auto run = run_scenario(prepared, serial, MScenario{"battery", {order}}, 2400);
+        if (run.outcomes.size() != 1) throw std::runtime_error("no path battery outcome");
+        const auto& r = run.outcomes.front();
+        std::cout << "BATTERY," << field.name << ',' << company << ',' << r.type << ',' << category
+            << ',' << real(goal.x) << ',' << real(goal.y) << ',' << real(r.start.x) << ',' << real(r.start.y)
+            << ',' << real(r.end.x) << ',' << real(r.end.y) << ',' << r.d_goal_final << ',' << r.path_length
+            << ',' << r.path_nodes << ',' << r.moved << ',' << r.last_motion << ',' << r.tick_settled
+            << ',' << r.blocked_ticks << ',' << r.stopped << ',' << run.issues.front().goal_class << ',' << r.cause << std::endl;
+        const bool no_route = expected.cause.starts_with("search_found_no_route/");
+        const bool walking = expected.cause.starts_with("still_walking_at_cap/");
+        const bool route_matches = no_route ? r.path_nodes == 0 && !r.stopped
+                                           : r.path_nodes > 0 && r.stopped == !walking;
+        std::ostringstream message;
+        message << field.name << ' ' << company << ' ' << category << " at (" << real(goal.x) << ", " << real(goal.y)
+                << ") expected " << row->member << " from (" << field.start.x << ", " << field.start.y << "), "
+                << expected.cause << " within " << expected.max_distance << ", got " << r.type << " from ("
+                << real(r.start.x) << ", " << real(r.start.y) << "), " << r.cause << " at " << r.d_goal_final
+                << ", nodes " << r.path_nodes << ", stopped " << r.stopped;
+        expect(core::iequals(r.type, row->member) && matches_point(r.start, field.start)
+            && route_matches && r.cause == expected.cause && r.d_goal_final <= expected.max_distance, message.str());
+    };
+    if (smoke) {
+        const bool soldiers = company == land_path_battery::companies.front();
+        issue("owner", soldiers ? Vec2{fixed_of(1285.4515565), fixed_of(3494.47993958)}
+                                : Vec2{fixed_of(1437.5194338), fixed_of(3477.11376953)}, land_path_battery::cell);
+        return;
+    }
+    std::size_t next_order = 0;
+    for (const auto& point : field.clicks)
+        issue(point.kind, {fixed_of(point.x), fixed_of(point.y)}, row->ends.at(next_order++));
+    std::vector<Vec2> buildings;
+    for (const auto& unit : prepared.land.start.units)
+        if (unit.role == skirmish::UnitRole::station && unit.state.owner == 1)
+            buildings.push_back({unit.state.position.x, unit.state.position.y});
+    std::stable_sort(buildings.begin(), buildings.end(), [&](Vec2 a, Vec2 b) { return planar(spawn, a) < planar(spawn, b); });
+    std::size_t tested = 0;
+    for (const auto centre : buildings) {
+        const auto distance = planar(spawn, centre);
+        if (distance < 1.0) continue;
+        const Vec2 goal{fixed_of(real(centre.x) + 100.0 * (real(centre.x) - real(spawn.x)) / distance),
+            fixed_of(real(centre.y) + 100.0 * (real(centre.y) - real(spawn.y)) / distance)};
+        const auto recorded = field.past_buildings.at(tested);
+        std::ostringstream message;
+        message << field.name << ' ' << company << " building " << tested << " expected (" << recorded.x
+                << ", " << recorded.y << "), got (" << real(goal.x) << ", " << real(goal.y) << ')';
+        expect(matches_point(goal, recorded), message.str());
+        issue("past_building", goal, row->ends.at(next_order++));
+        if (++tested == field.past_buildings.size()) break;
+    }
+    expect(tested == field.past_buildings.size() && next_order == row->ends.size(), "path battery exercised both building orders");
+}
+
+void run_capture_point_order(const Prepared& prepared) {
+    auto session = take(TacticalSession::create(prepared.land.start.setup, prepared.land.content));
+    const auto* movement = session.land_movement();
+    if (!movement) throw std::runtime_error("capture fixture has no land movement");
+    MIssue order;
+    order.tick = 11;
+    order.ids = {1670};
+    order.goal = {fixed_of(985.809998), fixed_of(1904.5)};
+    double nearest_start = std::numeric_limits<double>::infinity();
+    std::size_t members = 0;
+    for (const auto& member : movement->members()) {
+        if (movement->squads()[member.squad].object != order.ids.front()) continue;
+        ++members;
+        nearest_start = std::min(nearest_start, planar(member.position, order.goal));
+    }
+    const auto nearest_own_start = nearest_player_one_member(session, order.goal);
+    expect(members == 9 && std::abs(nearest_start - 1609.44) < 0.1,
+        "capture fixture matches the nine-member squad and its starting distance");
+    const sim::InlineExecutor serial;
+    const auto run = run_scenario(prepared, serial, MScenario{"reinforcement_point", {order}}, 4200, false);
+    if (run.outcomes.size() != 1) throw std::runtime_error("missing Naboo capture outcome");
+    const auto& row = run.outcomes.front();
+    expect(row.path_nodes > 0 && row.stopped && row.d_goal_final <= 20.0,
+        "the ordered stormtrooper squad settles within one cell of the reinforcement point");
+    std::cout << "CAPTURE_POINT subject=" << row.squad << " type=" << row.type << " tick=" << order.tick
+        << " nodes=" << row.path_nodes << " route=" << row.path_length << " travel=" << row.moved
+        << " last_motion=" << row.last_motion << " blocked=" << row.blocked_ticks
+        << " root_error=" << row.d_goal_final << " click_to_route_end=" << row.d_goal_placed
+        << " nearest_start=" << nearest_start << " nearest_final=" << row.nearest_member_to_goal
+        << " nearest_own_start=" << nearest_own_start << " nearest_own_final=" << run.nearest_own_member_to_goal
+        << " observed_ticks=" << row.tick_settled << " click_class=" << run.issues.front().goal_class
+        << " cause=" << row.cause << '\n';
+}
+
+// Group orders for side-by-side comparison with the original (each company root is staged at a fixed offset from
+// the map's battery start; one move names every mobile squad). GROUP rows sample every member each 15 ticks.
+struct GroupCompany { std::string_view type; double dx, dy; };
+struct GroupCase { std::string_view map, name; std::vector<GroupCompany> companies; land_path_battery::Point click; };
+const std::vector<GroupCompany>& group_mixed() {
+    static const std::vector<GroupCompany> mixed{{"Imperial_Stormtrooper_Squad", 0, 0}, {"Imperial_Stormtrooper_Squad", 0, 80},
+        {"Imperial_Heavy_Scout_Squad", -90, 0}, {"Imperial_Armor_Group", -90, 90}, {"Imperial_Light_Scout_Squad", 90, 0}};
+    return mixed;
+}
+const std::vector<GroupCompany>& group_infantry() {
+    static const std::vector<GroupCompany> infantry{{"Imperial_Stormtrooper_Squad", 0, 0}, {"Imperial_Stormtrooper_Squad", 0, 70},
+        {"Imperial_Stormtrooper_Squad", 70, 0}, {"Imperial_Stormtrooper_Squad", 70, 70}};
+    return infantry;
+}
+const std::vector<GroupCase>& group_cases() {
+    static const std::vector<GroupCase> cases{
+        {"naboo", "naboo_infantry_long", group_infantry(), {2060, 3700}},
+        {"naboo", "naboo_mixed_long", group_mixed(), {2060, 3700}},
+        {"naboo", "naboo_mixed_choke", group_mixed(), {1080, 3440}},
+        {"naboo", "naboo_mixed_detour", group_mixed(), {920, 2660}},
+        {"tatooine", "tatooine_mixed_long", group_mixed(), {1520, 1080}},
+        {"tatooine", "tatooine_mixed_choke", group_mixed(), {1140, 1660}},
+        {"endor", "endor_mixed_long", group_mixed(), {720, 3640}},
+        {"endor", "endor_mixed_choke", group_mixed(), {960, 3560}},
+        // Matched with the original (19 Dec, GTX rig, debug build): the Empire's four stormtrooper squads stood at these
+        // centres (absolute, offsets from the battery start) when one group order sent them to (2060, 3700).
+        {"naboo", "naboo_retail4_long", {{"Imperial_Stormtrooper_Squad", 985 - 1369.92, 1905 - 3477.11},
+            {"Imperial_Stormtrooper_Squad", 2420 - 1369.92, 2041 - 3477.11}, {"Imperial_Stormtrooper_Squad", 3588 - 1369.92, 1584 - 3477.11},
+            {"Imperial_Stormtrooper_Squad", 1045 - 1369.92, 1767 - 3477.11}}, {2060, 3700}},
+        // Matched with the original: the three vehicle companies spawned at the same points (company types) and ordered together.
+        {"naboo", "naboo_vehicles_long", {{"Imperial_Heavy_Scout_Squad", -90, 0}, {"Imperial_Armor_Group", -90, 90},
+            {"Imperial_Light_Scout_Squad", 90, 0}}, {2060, 3700}},
+        // The stock starting army of both sides, every Empire mobile squad in one order (select all, click).
+        {"naboo", "naboo_army_long", {}, {2060, 3700}},
+        {"naboo", "naboo_army_choke", {}, {1080, 3440}},
+        {"tatooine", "tatooine_army_long", {}, {1520, 1080}},
+        {"endor", "endor_army_long", {}, {720, 3640}},
+    };
+    return cases;
+}
+
+void run_group_trace(Prepared& prepared, const GroupCase& group, const land_path_battery::MapCases& field, const std::uint64_t cap) {
+    // Stage each listed company root, in roster order, at its offset from the common start.
+    std::vector<bool> used(group.companies.size());
+    auto& setup = prepared.land.start.setup.units;
+    for (const auto& unit : prepared.land.start.units) {
+        if (unit.state.owner != 1) continue;
+        for (std::size_t i = 0; i < group.companies.size(); ++i) {
+            if (used[i] || !core::iequals(unit.type, group.companies[i].type)) continue;
+            const auto staged = std::find_if(setup.begin(), setup.end(), [&](const auto& row) { return row.entity_id == unit.state.entity_id; });
+            if (staged == setup.end()) throw std::runtime_error("missing group setup unit");
+            staged->position.x = fixed_of(field.start.x + group.companies[i].dx);
+            staged->position.y = fixed_of(field.start.y + group.companies[i].dy);
+            used[i] = true;
+            break;
+        }
+    }
+    if (std::find(used.begin(), used.end(), false) != used.end()) throw std::runtime_error("group company missing from the roster");
+    auto session = take(TacticalSession::create(prepared.land.start.setup, prepared.land.content));
+    const auto* movement = session.land_movement();
+    if (!movement) throw std::runtime_error("group trace requires land movement");
+    std::vector<EntityId> ids;
+    for (const auto& squad : movement->squads()) {
+        const auto root = session.unit_state(squad.object);
+        if (root && root->owner == 1 && squad.maximum_speed > Fixed{}) ids.push_back(squad.object);
+    }
+    std::sort(ids.begin(), ids.end());
+    if (ids.empty()) throw std::runtime_error("no mobile group squads");
+    const Vec2 click{fixed_of(group.click.x), fixed_of(group.click.y)};
+    const sim::InlineExecutor serial;
+    std::map<EntityId, Vec2> last;
+    std::map<EntityId, std::uint64_t> last_motion;
+    std::map<EntityId, double> moved;
+    std::map<EntityId, Vec2> first;
+    std::uint64_t overlap_samples = 0, worst_overlaps = 0, settled_tick = 0;
+    std::uint64_t sequence = 1;
+    const auto squad_index = [&](const EntityId id) -> std::optional<std::size_t> {
+        const auto all = movement->squads();
+        for (std::size_t i = 0; i < all.size(); ++i) if (all[i].object == id) return i;
+        return std::nullopt;
+    };
+    const auto print_members = [&](const std::uint64_t tick) {
+        const auto all = movement->squads();
+        for (const auto& member : movement->members()) {
+            if (member.squad >= all.size() || !std::binary_search(ids.begin(), ids.end(), all[member.squad].object)) continue;
+            const auto& squad = all[member.squad];
+            std::cout << "GROUP," << group.name << ',' << tick << ',' << squad.object << ',' << member.object << ',' << member.source.type
+                << ',' << std::fixed << std::setprecision(2) << real(member.position.x) << ',' << real(member.position.y) << ','
+                << std::setprecision(4) << real(member.facing) << ',' << std::setprecision(2) << real(member.speed) << ','
+                << order_name(squad.order) << ',' << (member.terrain_blocked ? 1 : 0) << ',' << member.collision_lock << '\n';
+            std::cout.unsetf(std::ios::floatfield);
+        }
+    };
+    for (std::uint64_t tick = 0; tick < cap; ++tick) {
+        if (tick == 5) {
+            PlayerCommand command{{tick, 1, sequence++}, ids, MovePayload{{click.x, click.y, {}}}};
+            must(session.submit(command));
+        }
+        static_cast<void>(take(session.step(serial)));
+        const auto all = movement->squads();
+        bool any_active = tick < 60;
+        for (const auto id : ids) {
+            const auto index = squad_index(id);
+            if (!index) continue;
+            const auto& squad = all[*index];
+            if (!first.count(id)) first[id] = squad.position;
+            const auto previous = last.count(id) ? last[id] : squad.position;
+            const auto step = planar(previous, squad.position);
+            if (step > 0.01) { last_motion[id] = tick; moved[id] += step; }
+            last[id] = squad.position;
+            if (squad.order == LandMoveOrder::following || squad.order == LandMoveOrder::recovering || tick < last_motion[id] + 90) any_active = true;
+        }
+        // Physical overlap between members of the order (body radii), sampled every 15 ticks.
+        if (tick % 15 == 0) {
+            std::uint64_t overlaps = 0;
+            const auto members = movement->members();
+            for (std::size_t a = 0; a < members.size(); ++a) {
+                if (members[a].squad >= all.size() || !std::binary_search(ids.begin(), ids.end(), all[members[a].squad].object)) continue;
+                for (std::size_t b = a + 1; b < members.size(); ++b) {
+                    if (members[b].squad >= all.size() || !std::binary_search(ids.begin(), ids.end(), all[members[b].squad].object)) continue;
+                    const auto reach = real(members[a].profile.radius) + real(members[b].profile.radius);
+                    if (planar(members[a].position, members[b].position) + 0.5 < reach * 0.75) ++overlaps;
+                }
+            }
+            if (overlaps) ++overlap_samples;
+            worst_overlaps = std::max(worst_overlaps, overlaps);
+            if (tick % 15 == 0) print_members(tick);
+            // Squad state: formation, speeds, yield, route progress and the contact rows of its members.
+            for (std::size_t i = 0; i < all.size(); ++i) {
+                const auto& squad = all[i];
+                if (!std::binary_search(ids.begin(), ids.end(), squad.object)) continue;
+                std::string contacts;
+                for (const auto& contact : movement->contacts()) {
+                    bool mine = contact.first == squad.object || contact.second == squad.object;
+                    for (const auto& member : movement->members())
+                        if (member.squad == i && (member.object == contact.first || member.object == contact.second)) mine = true;
+                    if (!mine) continue;
+                    if (!contacts.empty()) contacts += '+';
+                    contacts += contact_kind_name(contact.kind) + "/" + contact_state_name(contact.state) + "/" + std::to_string(contact.first)
+                        + "-" + std::to_string(contact.second) + "/p" + std::to_string(contact.primary) + "/d"
+                        + std::to_string(static_cast<int>(contact.deadlock_remaining)) + "/f" + std::to_string(contact.retry_failed ? 1 : 0)
+                        + "/s" + std::to_string(contact.first_stopped ? 1 : 0) + std::to_string(contact.second_stopped ? 1 : 0);
+                }
+                std::cout << "GSTATE," << group.name << ',' << tick << ',' << squad.object << ',' << squad.formation << ','
+                          << order_name(squad.order) << ',' << real(squad.speed) << ',' << real(squad.assigned_speed) << ','
+                          << real(squad.collision_speed) << ',' << squad.yielding_to << ',' << squad.next_node << '/' << squad.path.nodes.size()
+                          << ',' << squad.temporary_next << '/' << squad.temporary_path.nodes.size() << ',' << static_cast<int>(squad.straggler_wait_remaining)
+                          << ',' << squad.turning << ',' << squad.awaiting_splice << ',' << (contacts.empty() ? "none" : contacts) << '\n';
+            }
+        }
+        if (!any_active) { settled_tick = tick; break; }
+    }
+    if (!settled_tick) settled_tick = cap;
+    print_members(settled_tick);
+    const auto all = movement->squads();
+    double worst = 0, mean = 0;
+    std::size_t count = 0, stuck = 0;
+    for (const auto id : ids) {
+        const auto index = squad_index(id);
+        if (!index) continue;
+        const auto& squad = all[*index];
+        std::string type;
+        for (const auto& member : movement->members()) if (member.squad == *index) { type = member.source.type; break; }
+        const auto distance = planar(squad.position, click);
+        worst = std::max(worst, distance); mean += distance; ++count;
+        const bool following = squad.order == LandMoveOrder::following || squad.order == LandMoveOrder::recovering;
+        if (following && settled_tick >= last_motion[id] + 300) ++stuck;
+        std::cout << "GSQUAD," << group.name << ',' << id << ',' << type << ',' << real(first[id].x) << ',' << real(first[id].y)
+            << ',' << real(squad.position.x) << ',' << real(squad.position.y) << ',' << distance << ',' << moved[id] << ','
+            << last_motion[id] << ',' << order_name(squad.order) << ',' << real(squad.formation_slot.x) << ',' << real(squad.formation_slot.y)
+            << ',' << (squad.path.nodes.empty() ? 0.0 : planar(squad.path.nodes.back(), click)) << '\n';
+    }
+    std::cout << "GSUMMARY," << group.name << ",squads=" << count << ",settled_tick=" << settled_tick << ",mean_to_click="
+              << (count ? mean / static_cast<double>(count) : 0.0) << ",worst_to_click=" << worst << ",stuck=" << stuck
+              << ",overlap_samples=" << overlap_samples << ",worst_overlaps=" << worst_overlaps << std::endl;
+}
+
+int installed(const std::string_view only, const std::string_view battery_map = {},
+    const std::string_view battery_selection = {}) {
     for (std::size_t at = 0; at < only.size();) {
         auto end = only.find(',', at);
         if (end == std::string_view::npos) end = only.size();
@@ -463,24 +815,24 @@ int installed(const std::string_view only, const std::string& company = {}) {
         mounts.push_back(take(vfs::resolve_manifest_mount(folder, std::filesystem::path(*root) / folder / "Data")).mount);
     const auto filesystem = take(vfs::Vfs::mount(mounts));
     const auto loaded = take(data::load_catalog(filesystem, data::Profile::foc));
-    const auto maps = take(skirmish::land_setup_maps(filesystem, loaded.catalog));
+    if (battery_map.empty()) take(skirmish::land_setup_maps(filesystem, loaded.catalog));
     std::vector<std::string> lobby;
     for (const auto& entry : skirmish::setup_factions(loaded.catalog)) lobby.push_back(entry.name);
     expect(lobby.size() >= 2, "the catalog has two playable lobby factions");
     if (lobby.size() < 2) return checks.finish();
     scene::VfsAssetCache cache(filesystem);
 
-    const auto prepare = [&](const std::string& map_path, const std::string& first, const std::string& second, const bool pre_built)
-        -> std::unique_ptr<Prepared> {
+    const auto prepare = [&](const std::string& map_path, const std::string& first, const std::string& second, std::optional<bool> pre_built,
+        const std::string_view company_name = {}, const std::vector<GroupCompany>* group = nullptr) -> std::unique_ptr<Prepared> {
         auto prepared = std::make_unique<Prepared>();
         auto& fixture = prepared->fixture;
-        fixture.map = map_path; fixture.seed = company.empty() ? 5163 : 0;
+        fixture.map = map_path; fixture.seed = battery_map.empty() ? 5163 : 0;
         fixture.slots = {{1, first, 0, true, {}}, {2, second, 1, true, {}}};
         units::UnitTables empty;
         const auto discovered = take(skirmish::read_land_start_inputs(fixture, filesystem, loaded.catalog, empty));
         fixture.map_sha256 = discovered.common.map_sha256;
         fixture.match = discovered.common.match_defaults;
-        fixture.match->pre_built_base = pre_built;
+        if (pre_built) fixture.match->pre_built_base = *pre_built;
         units::LoadInput load;
         load.domain = BattleDomain::land; load.catalog = &loaded.catalog;
         load.filesystem = &filesystem; const auto access = cache.access(); load.model = access.model;
@@ -490,7 +842,8 @@ int installed(const std::string_view only, const std::string& company = {}) {
                 [&](const auto& row) { return row.faction == slot.faction; });
             if (faction != discovered.factions.end()) requested.insert(faction->forces.begin(), faction->forces.end());
         }
-        if (!company.empty()) requested.insert(company);
+        if (!company_name.empty()) requested.emplace(company_name);
+        if (group) for (const auto& entry : *group) requested.emplace(entry.type);
         if (requested.empty()) return nullptr;
         load.types.assign(requested.begin(), requested.end());
         prepared->tables = take(units::load_unit_tables(load));
@@ -499,9 +852,17 @@ int installed(const std::string_view only, const std::string& company = {}) {
         load.types.assign(requested.begin(), requested.end());
         prepared->tables = take(units::load_unit_tables(load));
         prepared->inputs = take(skirmish::read_land_start_inputs(fixture, filesystem, loaded.catalog, prepared->tables));
-        if (!company.empty()) {
+        if (group) {
             for (auto& side : prepared->inputs.factions) {
-                if (side.faction == first) side.forces = {company};
+                if (side.faction == first) {
+                    side.forces.clear();
+                    for (const auto& entry : *group) side.forces.emplace_back(entry.type);
+                }
+                if (side.faction == second) side.forces.clear();
+            }
+        } else if (!company_name.empty()) {
+            for (auto& side : prepared->inputs.factions) {
+                if (side.faction == first) side.forces = {std::string(company_name)};
                 if (side.faction == second) side.forces.clear();
             }
         }
@@ -519,19 +880,56 @@ int installed(const std::string_view only, const std::string& company = {}) {
     const std::string first = lobby_name("empire"), second = lobby_name("rebel");
     expect(!first.empty() && !second.empty(), "the lobby lists the Empire and the Rebels");
     if (first.empty() || second.empty()) return checks.finish();
-    static_cast<void>(maps);
-    if (company == "Imperial_Armor_Group") {
-        const auto naboo = prepare(naboo_path, first, second, true);
+    if (battery_selection == "tank_contacts") {
+        const auto naboo = prepare(naboo_path, first, second, true, "Imperial_Armor_Group");
         if (!naboo) throw std::runtime_error("could not load the stock Naboo tank company");
         check_vehicle_orders(*naboo, "M1_Repulsor_Tank", {{fixed_of(2360), fixed_of(3520)}, {fixed_of(2500), fixed_of(3400)},
                                    {fixed_of(1440), fixed_of(3640)}});
         return checks.finish();
     }
+    if (battery_selection == "reinforcement_point") {
+        const auto prepared = prepare(naboo_path, first, second, std::nullopt);
+        if (!prepared) throw std::runtime_error("cannot start the Naboo capture fixture");
+        run_capture_point_order(*prepared);
+        return checks.finish();
+    }
+    if (battery_selection == "group") {
+        for (const auto& group : group_cases()) {
+            if (group.map != battery_map && battery_map != "all") continue;
+            const auto field = std::find_if(land_path_battery::maps.begin(), land_path_battery::maps.end(),
+                [&](const auto& map) { return map.name == group.map; });
+            const auto file = "data/art/maps/_mp_land_" + std::string(group.map) + ".ted";
+            const auto prepared = group.companies.empty() ? prepare(file, first, second, true)
+                                                          : prepare(file, first, second, true, {}, &group.companies);
+            if (!prepared) throw std::runtime_error("group roster failed for " + std::string(group.name));
+            run_group_trace(*prepared, group, *field, 6000);
+        }
+        return checks.finish();
+    }
+    if (!battery_map.empty() && battery_selection != "scout_corners") {
+        const auto field = std::find_if(land_path_battery::maps.begin(), land_path_battery::maps.end(),
+            [&](const auto& map) { return map.name == battery_map; });
+        if (field == land_path_battery::maps.end()) throw std::runtime_error("unknown path battery map");
+        const auto file = "data/art/maps/_mp_land_" + std::string(field->name) + ".ted";
+        const bool smoke = battery_selection == "smoke";
+        const auto& companies = land_path_battery::companies;
+        if (!smoke && std::find(companies.begin(), companies.end(), battery_selection) == companies.end())
+            throw std::runtime_error("unknown path battery company: " + std::string(battery_selection));
+        for (const auto name : companies) {
+            if (smoke && name != land_path_battery::companies[0] && name != land_path_battery::companies[1]) continue;
+            if (!smoke && name != battery_selection) continue;
+            const auto prepared = prepare(file, first, second, true, name);
+            if (!prepared) throw std::runtime_error("stock path battery roster failed for " + std::string(name));
+            run_path_battery(*prepared, *field, name, smoke);
+        }
+        return checks.finish();
+    }
 
-    if (company == "Imperial_Light_Scout_Squad") {
-        const auto naboo = prepare(naboo_path, first, second, true);
-        const auto tatooine = prepare("data/art/maps/_mp_land_tatooine.ted", first, second, true);
-        const auto endor = prepare("data/art/maps/_mp_land_endor.ted", first, second, true);
+    if (battery_selection == "scout_corners") {
+        const std::string company = "Imperial_Light_Scout_Squad";
+        const auto naboo = prepare(naboo_path, first, second, true, company);
+        const auto tatooine = prepare("data/art/maps/_mp_land_tatooine.ted", first, second, true, company);
+        const auto endor = prepare("data/art/maps/_mp_land_endor.ted", first, second, true, company);
         if (!naboo || !tatooine || !endor) throw std::runtime_error("could not load the stock scout company");
         // Stage the lead squad at the same start as the retail Endor order and the three-map battery.
         auto& setup_units = endor->land.start.setup.units;
@@ -911,8 +1309,10 @@ int installed(const std::string_view only, const std::string& company = {}) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 2 && std::string_view(argv[1]) == "--tank-contacts") return installed({}, "Imperial_Armor_Group");
-        if (argc == 2 && std::string_view(argv[1]) == "--scout-corners") return installed({}, "Imperial_Light_Scout_Squad");
+        if (argc == 2 && std::string_view(argv[1]) == "--tank-contacts") return installed({}, "naboo", "tank_contacts");
+        if (argc == 2 && std::string_view(argv[1]) == "--scout-corners") return installed({}, "naboo", "scout_corners");
+        if (argc == 4 && std::string_view(argv[1]) == "--path-battery")
+            return installed({}, argv[2], argv[3]);
         if (argc >= 3 && std::string_view(argv[1]) == "--installed" && std::string_view(argv[2]) == "--sample") {
             g_sample = true;
             return installed(std::string_view());

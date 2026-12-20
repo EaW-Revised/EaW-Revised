@@ -281,13 +281,19 @@ namespace {
     }
     input.kind = text.substr(first + 1, second - first - 1);
     const std::string target = text.substr(second + 1);
+    if (input.kind == "window") {
+        if (input.shift || input.ctrl || input.alt || (target != "exit" && target != "enter")) return std::nullopt;
+        input.key = target;
+        return input;
+    }
     if (input.kind == "key") {
         if (target.empty()) return std::nullopt;
         input.key = target;
         return input;
     }
     if (input.kind == "wheel") {
-        if ((target != "out" && target != "in") || input.shift || input.ctrl || input.alt) return std::nullopt;
+        if (input.shift || input.ctrl || input.alt) return std::nullopt;
+        if (target != "out" && target != "in" && target != "out@cursor" && target != "in@cursor") return std::nullopt;
         input.key = target;
         return input;
     }
@@ -623,8 +629,9 @@ bool LiveSessionView::parse_argument(const std::string_view name, const std::opt
                     "<tick>:box:@x,y,z/@x,y,z or screen=x,y/screen=x,y, "
                     "<tick>:<click|rclick>:minimap=x,y or <tick>:box:minimap=x,y/minimap=x,y, "
                     "<tick>:key:<name>, each with optional +shift, +ctrl or +alt, "
+                    "<tick>:window:<exit|enter>, "
                     "<tick>:mdrag:<dx>,<dy> or <tick>:mclick:centre, each with optional +ctrl, "
-                    "or <tick>:wheel:<in|out>, or <tick>:<click|rclick|hover|press|release>:hud=<pause|fast_forward|resume|quit|"
+                    "or <tick>:wheel:<in|out>[@cursor], or <tick>:<click|rclick|hover|press|release>:hud=<pause|fast_forward|resume|quit|"
                     "b_reinforcement|r_close|r_RRCC|tqueueNN|attack|attack_move|move|waypoint|stop|guard|gift|gift_to_N|special_weapon|deathstar_switch|sl_switch|retreat|options|menu_options|menu_back|menu_quit|menu_resume|menu_yes|menu_no|menu_save|menu_save_first|"
                     "menu_save_button|menu_load|menu_load_first|menu_load_button>; "
                     "f<frame> in place of <tick> fires on that frame after the warm-up";

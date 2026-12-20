@@ -489,6 +489,38 @@ target_compile_features(land_order_measure_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(land_order_measure_tests)
 # #5163: the short regression sample (group orders move and end near the legal click, single orders within 10% failures).
 eawr_add_game_data_test(NAME land_order_sample_stock COMMAND land_order_measure_tests --installed --sample)
+# The full #5163 measurement: single, group and army orders with the stock Naboo starting forces (batch only).
+eawr_add_game_data_test(NAME land_order_measure_stock COMMAND land_order_measure_tests --installed)
+set_tests_properties(land_order_measure_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data;land;batch-only" TIMEOUT 5400)
+eawr_add_game_data_test(NAME land_path_battery_smoke COMMAND land_order_measure_tests --path-battery naboo smoke)
+set_tests_properties(land_path_battery_smoke PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data;land" TIMEOUT 300)
+eawr_add_game_data_test(NAME land_path_battery_capture_point COMMAND land_order_measure_tests --path-battery naboo reinforcement_point)
+set_tests_properties(land_path_battery_capture_point PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data;land;batch-only" TIMEOUT 1800)
+foreach(map IN ITEMS naboo tatooine endor)
+    # Group orders traced member by member for the side-by-side comparison with the original.
+    eawr_add_game_data_test(NAME land_path_group_${map} COMMAND land_order_measure_tests --path-battery ${map} group)
+    set_tests_properties(land_path_group_${map} PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data;land;batch-only" TIMEOUT 3600)
+    eawr_add_game_data_test(NAME land_path_battery_${map}_imperial_stormtrooper_squad
+        COMMAND land_order_measure_tests --path-battery ${map} Imperial_Stormtrooper_Squad)
+    eawr_add_game_data_test(NAME land_path_battery_${map}_imperial_heavy_scout_squad
+        COMMAND land_order_measure_tests --path-battery ${map} Imperial_Heavy_Scout_Squad)
+    eawr_add_game_data_test(NAME land_path_battery_${map}_imperial_armor_group
+        COMMAND land_order_measure_tests --path-battery ${map} Imperial_Armor_Group)
+    eawr_add_game_data_test(NAME land_path_battery_${map}_imperial_heavy_assault_company
+        COMMAND land_order_measure_tests --path-battery ${map} Imperial_Heavy_Assault_Company)
+    eawr_add_game_data_test(NAME land_path_battery_${map}_darth_team
+        COMMAND land_order_measure_tests --path-battery ${map} Darth_Team)
+    eawr_add_game_data_test(NAME land_path_battery_${map}_imperial_light_scout_squad
+        COMMAND land_order_measure_tests --path-battery ${map} Imperial_Light_Scout_Squad)
+    set_tests_properties(
+        land_path_battery_${map}_imperial_stormtrooper_squad
+        land_path_battery_${map}_imperial_heavy_scout_squad
+        land_path_battery_${map}_imperial_armor_group
+        land_path_battery_${map}_imperial_heavy_assault_company
+        land_path_battery_${map}_darth_team
+        land_path_battery_${map}_imperial_light_scout_squad
+        PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data;land;batch-only" TIMEOUT 3600)
+endforeach()
 set_tests_properties(land_order_sample_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data" TIMEOUT 1800)
 eawr_add_game_data_test(NAME land_m1_contact_orders COMMAND land_order_measure_tests --tank-contacts)
 set_tests_properties(land_m1_contact_orders PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data;land" TIMEOUT 300)

@@ -1,4 +1,4 @@
-# EAWR.exe (Windows) and eawr (Linux): the quiet first-run launcher of the player package (#3962). It finds the
+# EAWR.exe (Windows) and eawr (Linux, macOS): the quiet first-run launcher of the player package (#3962). It finds the
 # player's Forces of Corruption install and starts the bundled Godot runtime (the game, or Revised Launcher with
 # --mods). EAWR.exe stands alone on purpose: no EAWR library, the C++ runtime linked statically and only system DLLs
 # imported, so a clean PC needs no redistributable.
@@ -17,9 +17,10 @@ set(EAWR_LAUNCHER_PORTABLE_SOURCES
 )
 
 if(NOT WIN32)
-    # eawr: the Linux and macOS launcher of the player package (the same flow as EAWR.exe, src/posix_platform.cpp for
-    # the processes, dialogs and Steam folders under the home folder).
-    add_library(eawr_launcher_core STATIC ${EAWR_LAUNCHER_PORTABLE_SOURCES} src/posix_platform.cpp)
+    # eawr: the Linux and macOS launcher of the player package (the same flow as EAWR.exe, src/posix_platform.cpp for the
+    # processes and Steam folders under the home folder, linux_os.cpp or macos_os.cpp for what differs between the two).
+    add_library(eawr_launcher_core STATIC ${EAWR_LAUNCHER_PORTABLE_SOURCES} src/posix_platform.cpp
+        $<IF:$<PLATFORM_ID:Darwin>,src/macos_os.cpp,src/linux_os.cpp>)
     target_include_directories(eawr_launcher_core PUBLIC src "${PROJECT_SOURCE_DIR}/include")
     target_compile_features(eawr_launcher_core PUBLIC cxx_std_20)
     eawr_target_project_warnings(eawr_launcher_core)

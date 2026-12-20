@@ -59,6 +59,7 @@ private:
     bool controller_committed_{};
     void record_damage_change(const LiveUnit& target, math::Fixed before,
         EntityId source = invalid_entity_id, const UnitStage* staged = nullptr);
+    void remember_damage(LiveUnit& unit, math::Fixed hull_before, math::Fixed shields_before, EntityId source) const;
     // POF-03: a delivered hit ends the victim's opportunity-fire mark when it was aimed at the victim, and the shooter's.
     void end_opportunity_marks(LiveUnit& victim, bool aimed, EntityId shooter, UnitStage& staged);
     std::vector<DamageChange> damage_changes_; // ordered commits only, not partition jobs
@@ -109,7 +110,8 @@ private:
     void scan_member_targets_partition(const std::size_t& partition, std::vector<std::size_t>& scan_indices,
         const std::map<EntityId, EntityId>& craft_squadron, std::vector<LiveUnit>& moving,
         const std::map<EntityId, ArrivalState>& arrivals, std::map<EntityId, SquadronFrame>& squadron_frames,
-        detail::MapStage<SquadronState>& minds, auto& scans, const detail::CombatWorld& view);
+        detail::MapStage<SquadronState>& minds, auto& scans, const detail::CombatWorld& view,
+        const std::map<EntityId, std::vector<const DurabilityState*>>& team_records);
     core::Result<void> refresh_target_inputs(std::vector<LiveUnit>& moving,
         const std::map<EntityId, EntityId>& craft_squadron);
     core::Result<void> retry_buzz_targets(std::vector<LiveUnit>& moving, detail::MapStage<SquadronState>& minds,
@@ -260,11 +262,24 @@ private:
         const std::vector<std::optional<CraftStep>>& movement_steps, const detail::CombatWorld& combat_world,
         std::vector<const LiveUnit*>& attack_leaders, detail::MapStage<CraftState>& crafts,
         const std::uint64_t& frame);
+    // WMV-17: what the once-a-second chase test reads of a diverted squadron.
+    core::Result<void> observe_diversion(const SquadronState& state, const LiveUnit& target,
+        const detail::CombatUnit* target_view, const detail::CombatUnit* leader_view, const LiveUnit& leader,
+        const SquadronOutcome& outcome, const auto& find,
+        const detail::MapStage<SquadronState>& minds, const detail::CombatWorld& combat_world,
+        SquadronAttackRefresh& observation) const;
+    // FT-09: the formations of two or more squadrons, set on their outcomes.
+    [[nodiscard]] core::Result<std::vector<SquadronFlightView>> view_squadron_flights(
+        const std::vector<const Squadron*>& squadron_inputs, const detail::MapStage<SquadronState>& minds,
+        const auto& find, std::vector<SquadronOutcome>& outcomes) const;
+    // FT-09: serial, after the squadrons' commit.
+    core::Result<void> join_squadron_flights(detail::MapStage<SquadronState>& minds,
+        const std::vector<Squadron>& squadrons, const auto& find) const;
     bool squadron_refresh_skips(const LiveUnit*& target, const CraftProfile*& craft, const SquadronState& state,
         detail::MapStage<SquadronState>& minds, SquadronOutcome& outcome, const EntityId& target_id,
         const std::uint64_t& frame, const LiveUnit*& leader, const detail::CombatWorld& combat_world,
         std::vector<const LiveUnit*>& attack_leaders, std::size_t& index, const LiveUnit*& container,
-        detail::MapStage<CraftState>& crafts, auto& finish_base);
+        detail::MapStage<CraftState>& crafts, auto& find, auto& finish_base);
     core::Result<void> station_upgrades();
     core::Result<void> economy();
     core::Result<void> hangars();
@@ -282,18 +297,31 @@ private:
     core::Result<TacticalTick> finish();
     void mark(std::string_view section, bool begin) const;
     void register_jammer(EntityId source, bool active);
+    // #10843: original_target is the ally a TARGETED_INVULNERABILITY object carries; it waits as a recipient with no expiry.
     void spawn_instant_ability(LiveUnit& source, AbilityKind kind, const SpawnedAbilityProfile& spawn,
-        const math::Vec3& position);
+        const math::Vec3& position, EntityId original_target = invalid_entity_id);
     const LiveUnit* survivor(const EntityId id);
     static math::Vec3 roster_offset(const SquadronFrame& frame, const EntityId craft);
     static LiveUnit* live_unit(std::vector<LiveUnit>& units, const EntityId id);
     static const LiveUnit* live_unit(const std::vector<LiveUnit>& units, const EntityId id);
+    // WMV-17: the escorted unit's part of the chase rule.
+    void escort_context(detail::FormationAttackContext& formation, const LiveUnit* escorted) const;
     const CraftView* craft_view(const EntityId id);
     void claim_idle(const EntityId container, SquadronState& state, const math::Vec3& desired);
     void hand_target(const EntityId container, const EntityId previous, const EntityId target,
         const std::uint32_t hardpoint = no_hardpoint, const bool direct = false, const bool divert = true);
     void divert_target(EntityId container, EntityId target, bool direct = false);
-    void end_combat(const EntityId container, SquadronState& state, const CraftView* leader);
+    void end_combat(const EntityId container, SquadronState& state, const CraftView* leader, bool diverted);
+    // FT-08: the wait between a lost diversion and the way back, and one frame of it.
+    void start_return_wait(SquadronState& state, const CraftView& leader);
+    [[nodiscard]] core::Result<void> hold_before_return(EntityId container, SquadronState& state,
+        SquadronFrame& frame, const CraftView& leader);
+    // FD-09: where the leader will be next frame, at its layer height.
+    [[nodiscard]] static math::Vec3 circling_point(const CraftView& leader);
+    void let_go(EntityId container, SquadronState& state);
+    [[nodiscard]] bool still_waits(const SquadronState& state) const;
+    // FT-09: the formations with a squadron that waits on: they turn back only once all their squadrons are ready.
+    [[nodiscard]] std::vector<SquadronFlight> waiting_flights(const detail::MapStage<SquadronState>& minds) const;
     // FT-01: the squadron and its craft let go of the target and end its approach.
     void release_squadron_target(EntityId container, SquadronState& state, EntityId target);
     // OR-08, FO-03 (WMV-13): a squadron's attack order while its owner does not see the target.
@@ -344,6 +372,7 @@ private:
     const std::uint64_t tick;
     // Transactional victory state, updated by sparse ordered lifecycle hooks (VT-02).
     std::vector<StarbaseEntry> pending_starbases_;
+    std::optional<LandDominationHold> pending_domination_;
     std::optional<BattleOutcome> pending_outcome_;
     bool objects_off_{}; // console ObjectsDamaged off (read off the executed debug commands at the tick's start)
     bool cease_fire_{};  // console CeaseFire on
@@ -485,6 +514,8 @@ private:
     std::optional<Orders> orders_;
     struct Flights {
         std::vector<std::vector<EntityId>> weaken_recipients;
+        std::vector<std::vector<EntityId>> heal_recipients; // #10843: aligned with flights
+        std::vector<std::vector<EntityId>> invulnerability_recipients; // #10843: radius recipients, original target apart
         std::vector<std::vector<EntityId>> combat_mod_recipients; // aligned with flights; detonating shots only
         std::optional<const DamageRules*> damage_rules;
         std::optional<std::vector<std::optional<detail::ProjectileStep>>> flights;

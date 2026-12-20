@@ -3,7 +3,7 @@
 #include "menu_chat_poll.hpp"
 #include <algorithm>
 #include <stdexcept>
-#include <stop_token>
+#include "eawr/core/stop_thread.hpp"
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -94,7 +94,7 @@ struct OnlineLobbyGameSource::Impl {
     OnlineHostingState hosting{OnlineHostingState::idle};
     std::optional<OnlineHostedRoom> room_handle;
     std::string active_name;
-    std::jthread worker;
+    core::jthread worker;
     Impl(std::unique_ptr<OnlineLobbyService> s, OnlineRoomMetadata t, bool bridge) : service(std::move(s)), tags(std::move(t)), require_bridge(bridge) {}
 
     void error(const core::Diagnostic& value) {
@@ -105,7 +105,7 @@ struct OnlineLobbyGameSource::Impl {
     void success() { std::lock_guard lock(mutex); failure.reset(); }
     void state(OnlineHostingState value) { std::lock_guard lock(mutex); hosting = value; }
     void forget_room() { std::lock_guard lock(mutex); room_handle.reset(); }
-    void run(std::stop_token stop) {
+    void run(core::stop_token stop) {
         std::optional<OnlineRoomPublication> publication;
         OnlineRoomMetadata hosted;
         bool admitted{}, wants_host{}, passworded{};
@@ -348,7 +348,7 @@ struct OnlineLobbyGameSource::Impl {
 OnlineLobbyGameSource::OnlineLobbyGameSource(std::unique_ptr<OnlineLobbyService> service, OnlineRoomMetadata tags, bool require_bridge)
     : impl_(std::make_unique<Impl>(std::move(service), std::move(tags), require_bridge)) {
     if (!impl_->service) throw std::invalid_argument("Online lobby source needs a service");
-    impl_->worker = std::jthread([state = impl_.get()](std::stop_token stop) { state->run(stop); });
+    impl_->worker = core::jthread([state = impl_.get()](core::stop_token stop) { state->run(stop); });
 }
 OnlineLobbyGameSource::~OnlineLobbyGameSource() {
     impl_->worker.request_stop(); impl_->condition.notify_all();

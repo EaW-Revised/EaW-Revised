@@ -147,6 +147,7 @@ void EawrLanLobby::configure_staging() {
     });
     configure_galactic_content();
     match_->configure_factions(scene::faction_order(*content->catalog));
+    match_->configure_map_resolver(resources_->resolve_map);
     match_->configure_lobby(impl_->name, impl_->colour, resources_->maps,
         [content](const skirmish::FixtureOptions& options) -> core::Result<sim::tactical::TacticalSetup> {
             auto fixture = skirmish::fixture_from_options(options, *content->filesystem, *content->catalog);
@@ -416,6 +417,7 @@ void EawrLanLobby::fill_map_list() {
             initial = fitting == impl.listed.end() ? -1 : static_cast<int>(fitting - impl.listed.begin());
         }
         if (initial >= 0) {
+            resources.decode_map(impl.listed[static_cast<std::size_t>(initial)]);
             list->select(initial);
             impl.map_index = static_cast<int>(impl.listed[static_cast<std::size_t>(initial)]);
             skirmish::repair_setup_selection(impl.selection, resources.maps[static_cast<std::size_t>(impl.map_index)], false);

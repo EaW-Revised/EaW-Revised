@@ -27,7 +27,10 @@ public:
 
     // Called once just before a rendered frame. Hidden owners retain pending
     // work; returning to the galaxy refreshes every cached texture before use.
-    [[nodiscard]] std::array<bool, 4> begin_frame(const bool visible) noexcept {
+    // A bypassed layer holds nothing and its successor reads its predecessor's picture directly (#10790): it is
+    // never drawn and its picture is current by construction. Its work stays pending, so it is drawn the frame it
+    // leaves the bypass.
+    [[nodiscard]] std::array<bool, 4> begin_frame(const bool visible, const std::array<bool, 4>& bypassed = {}) noexcept {
         if (!visible) {
             visible_ = false;
             return {};
@@ -36,6 +39,10 @@ public:
         visible_ = true;
         std::array<bool, 4> refresh{true, false, false, false};
         for (std::size_t index = 1; index < dirty_.size(); ++index) {
+            if (bypassed[index]) {
+                valid_[index] = true;
+                continue;
+            }
             refresh[index] = dirty_[index];
             if (refresh[index]) {
                 ++requests_[index];

@@ -3,6 +3,8 @@
 #include "eawr/presentation/particles/render.hpp"
 
 #include <algorithm>
+#include <deque>
+#include <vector>
 
 namespace eawr::viewer::galactic {
 
@@ -19,6 +21,23 @@ namespace eawr::viewer::galactic {
     return core::Result<void>::success();
 }
 
+// GOL-21: a script may attach hundreds of particle objects in one logical frame, and again each time it re-attaches
+// them. Creating or ending them all in one rendered frame hitches, so each service does at most this many of either.
+inline constexpr std::size_t script_particles_per_service = 32;
+
+// Appends the oldest waiting rows to out, at most limit of them. Rows that have already expired are dropped and do not
+// use up the slice: after a HUD reset the retained feed is read again from the start.
+template <class Row, class Expired>
+void take_spawn_slice(std::deque<Row>& waiting, std::vector<Row>& out, std::size_t limit, Expired expired) {
+    while (limit > 0 && !waiting.empty()) {
+        if (!expired(waiting.front())) {
+            out.push_back(std::move(waiting.front()));
+            --limit;
+        }
+        waiting.pop_front();
+    }
+}
+
 // Presentation budget per owner (each occupied layer, and the line owner).
 // Charge reserved CPU slots, rather than the maximum offered to each effect.
 class CorruptionParticleBudget final {
@@ -28,11 +47,12 @@ public:
     [[nodiscard]] core::Result<std::optional<presentation::particles::EffectHandle>> spawn(
         presentation::particles::EffectRegistry& registry,
         const presentation::particles::SystemDefinition& definition, std::uint32_t seed,
-        std::size_t requested = 4096) {
+        std::size_t requested = 4096, std::optional<presentation::particles::MeshBinding> mesh = std::nullopt) {
         using Result = core::Result<std::optional<presentation::particles::EffectHandle>>;
         const auto capacity = std::min(requested, limit_ - used_);
         if (!capacity) { ++refused_; return Result::success(std::nullopt); }
-        auto spawned = registry.spawn(definition, seed, capacity);
+        auto spawned = mesh ? registry.spawn(definition, seed, capacity, std::move(*mesh))
+                            : registry.spawn(definition, seed, capacity);
         if (!spawned) return Result::failure(spawned.error());
         used_ += registry.reserved_particles(spawned.value());
         return Result::success(spawned.value());

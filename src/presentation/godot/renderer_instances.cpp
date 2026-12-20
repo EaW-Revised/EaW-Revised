@@ -125,6 +125,7 @@ GodotRenderer::ProxyResult GodotRenderer::reserve_proxy_instances(
                 return {ProxyOutcome::allocation_failed, bytes, "proxy_instance_allocation"};
             }
             const auto& resource = impl_->resources_.at(proxy.asset);
+            impl_->note_billboard_candidate(proxy.entity, proxy.asset);
             rendering->instance_set_base(instance.rid, resource.mesh);
             rendering->instance_set_scenario(instance.rid, impl_->scenario_);
             rendering->instance_set_visible(instance.rid, false);
@@ -274,6 +275,7 @@ void GodotRenderer::Impl::forget_instance_pose(const sim::EntityId entity_id) {
         note_idle_unposed(pose->second, IdleDisturbance::removed);
     skin_poses_.erase(entity_id);
     light_scales_.erase(entity_id);
+    tread_offsets_.erase(entity_id);
     colorizations_.erase(entity_id);
     clear_occlusion_silhouette(entity_id);
     holograms_.erase(entity_id);
@@ -688,6 +690,18 @@ core::Result<void> GodotRenderer::Impl::bind_skin_pose_body(const sim::EntityId 
                 [](const std::uint8_t changed) { return changed != 0; })) batch_mark(entity_id);
     }
     return core::Result<void>::success();
+}
+
+void GodotRenderer::Impl::set_tread_offset(const sim::EntityId entity_id, const std::array<float, 2>& offset) {
+    const auto [entry, inserted] = tread_offsets_.try_emplace(entity_id, offset);
+    if (!inserted && entry->second == offset) return;
+    entry->second = offset;
+    if (inserted) batch_mark(entity_id);
+    if (const auto instance = instances_.find(entity_id); instance != instances_.end()) {
+        if (auto* rendering = RenderingServer::get_singleton())
+            rendering->instance_geometry_set_shader_parameter(instance->second.rid,
+                StringName("eawr_tread_offset"), Vector2(offset[0], offset[1]));
+    }
 }
 
 void GodotRenderer::Impl::set_light_scale(const sim::EntityId entity_id, const std::array<float, 3>& rgb) {
@@ -1629,6 +1643,7 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
                     .skeleton = {}, .shared_idle_skeleton = {}, .object_transform = {}, .placement = {}, .diagnostic_cast_rid = {}}).first;
             presence_.inserted(instances_, created, buckets);
             instance = instance_lookup_.remember(created);
+            note_billboard_candidate(source.entity_id, source.asset_id);
             instance->second.created_casts = !non_casting_.contains(source.asset_id);
             if (render_categories::enabled) {
                 const auto role = category_roles_.find(source.entity_id);
@@ -1641,6 +1656,9 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
             if (light_scales_.contains(source.entity_id)) {
                 apply_light_scale(*rendering, source.entity_id, instance->second);
             }
+            if (const auto track = tread_offsets_.find(source.entity_id); track != tread_offsets_.end())
+                rendering->instance_geometry_set_shader_parameter(instance->second.rid,
+                    StringName("eawr_tread_offset"), Vector2(track->second[0], track->second[1]));
             if (opacities_.contains(source.entity_id)) {
                 apply_unit_opacity(*rendering, source.entity_id, instance->second);
             }
@@ -1659,6 +1677,7 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
             rendering->instance_set_base(instance->second.rid, resource->mesh);
             instance->second.asset_id = source.asset_id;
             instance->second.rigid_bone = -1;
+            note_billboard_candidate(source.entity_id, source.asset_id);
             instance->second.bone_transform = Transform3D();
             const auto pending = skin_poses_.find(source.entity_id);
             // A replacement no longer has the reservation's projectile recipe.

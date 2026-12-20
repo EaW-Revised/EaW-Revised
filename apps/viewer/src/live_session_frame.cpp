@@ -621,6 +621,7 @@ core::Result<BattleScene::Update> LiveSessionView::frame(BattleScene& population
     arrival_slots_.population = nullptr;
     arrival_slots_.renderer = nullptr;
     if (!population.pose_live(live, pose_workers_)) return fail(population.failure());
+    if (land_content_) population.pose_land_treads(renderer);
     pose_timer.finish();
     FrameTimer opacity_timer(trace_frames_ ? &opacity_ms_ : nullptr);
     std::map<sim::EntityId, std::array<float, 3>> visual_scales;
@@ -796,8 +797,19 @@ void LiveSessionView::collect_frame_events(const std::shared_ptr<const sim::tact
             // UA-13: the copy of an object built on a build pad is destroyed at once.
             if (clone->second.own_type && pad_built_units_.contains(event.unit)) continue;
             ActiveClone active{event.unit, record.tick, pose->second, std::nullopt};
+            if (clone->second.infantry_copy && arrival_slots_.population) {
+                const auto& population = *arrival_slots_.population;
+                const auto member = land_animation_sample(event.unit);
+                const auto type = member ? std::optional{member->type} : population.land_stance(active.pose.ship);
+                if (type) {
+                    const auto stance = population.land_death_source(event.unit, active.pose.ship, *type, clone->second.ship);
+                    active.last_stance.assign(stance.begin(), stance.end());
+                }
+            }
             active.pose.ship = clone->second.ship;
             active.pose.hardpoints.clear();
+            // A land wreck can reuse the member's model and mount indices. Let its own clip pose them.
+            if (options_.land) active.pose.hardpoint_turrets.clear();
             active_clones_.push_back(std::move(active));
         }
     }
@@ -1279,7 +1291,8 @@ void LiveSessionView::bind_frame_units(const std::shared_ptr<const sim::tactical
             if (sensor == visible_now.end() || *sensor != pose.entity) continue;
         }
         const auto ship = ship_of(pose.entity, pose.type, pose.owner);
-        if (!ship) continue;
+        // A static reinforcement crest has no unit pick rules. Keep it out of the default selectable boxes.
+        if (!ship || land_point_records_.contains(*ship)) continue;
         const auto players = latest->players();
         const auto owner = std::lower_bound(players.begin(), players.end(), pose.owner,
             [](const tactical::SnapshotPlayer& player, const tactical::PlayerId id) { return player.player_id < id; });
@@ -1305,7 +1318,6 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
         const auto count = session_->land_motion_through(land_playback_tick_, presented, land_motion_buffer_);
         for (std::size_t index = 0; index < count; ++index) {
             const auto& frame = land_motion_buffer_[index];
-            note_land_shots(frame.tick);
             advance_land_playback(population, frame);
             land_playback_tick_ = frame.tick;
         }
@@ -1331,9 +1343,10 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
             BattleScene::LivePose placed;
             placed.ship = *ship;
             placed.entity = pose.entity;
+            const auto* aim = land_content_ && !pose.spinning ? infantry_aim(pose.entity, land_playback_tick_) : nullptr;
             // #506: a squadron craft's pitch too, so it flies nose first (space-fighters FM-02, FM-05).
             std::array<sim::math::Fixed, 6> values{};
-            const std::array<double, 6> source{pose.position[0], pose.position[1], pose.position[2], pose.yaw_degrees,
+            const std::array<double, 6> source{pose.position[0], pose.position[1], pose.position[2], aim ? *aim->yaw : pose.yaw_degrees,
                                                pose.roll_degrees, pose.pitch_degrees};
             for (std::size_t index = 0; index < values.size(); ++index) {
                 auto fixed = scene::fixed_from_binary32(static_cast<float>(source[index]));
@@ -1344,14 +1357,17 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
             placed.yaw_degrees = values[3];
             placed.roll_degrees = values[4];
             placed.pitch_degrees = values[5];
-            if (const auto land = land_playback_.find(pose.entity); land != land_playback_.end() && land->second.initialized) {
+            if (const auto land = land_playback_.find(pose.entity); land != land_playback_.end() && land->second.initialized
+                && population.land_clip(*ship, land->second.type)) {
                 const auto& playback = land->second;
                 const auto locomotion = [](const std::size_t type) {
-                    // Idle has an independent hold clock. Keep weapon clips on their shot timeline.
+                    // Idle, shots and deployment have independent clocks. In particular
+                    // a held or unaligned deployment must not advance between publications.
                     return type != animation::clip_types::idle && type != animation::clip_types::attack
                         && type != animation::clip_types::attack_idle;
                 };
-                const double fraction = locomotion(playback.type) || (playback.blending && locomotion(playback.outgoing_type))
+                const double fraction = !playback.deployment_clip()
+                    && (locomotion(playback.type) || (playback.blending && locomotion(playback.outgoing_type)))
                     ? animation::land_clip_fraction(presented_tick_, playback.tick, playback.shot_seen) : 0.0;
                 const auto sample = [&](const std::size_t type, const std::uint64_t position, const float rate, const bool loop) {
                     if (fraction == 0.0 || !locomotion(type)) return position;
@@ -1363,6 +1379,12 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
                 request.ship = *ship; request.land_type = playback.type;
                 request.position = {sample(playback.type, playback.position, playback.rate, playback.loop),
                     animation::land_clip_subdivisions};
+                if (playback.deployment_clip()
+                    && (std::floor(presented_tick_) != static_cast<double>(playback.tick) || playback.member_type != pose.type)) {
+                    // History gap or recycled slot. Do not submit a different member's or tick's deployment.
+                    request.land_type = animation::clip_types::idle;
+                    request.position.position = 0;
+                }
                 if (playback.blending) {
                     request.outgoing_land_type = playback.outgoing_type;
                     request.outgoing_position = {sample(playback.outgoing_type, playback.outgoing_position,
@@ -1375,8 +1397,21 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
                     if (const auto combined = sim::math::add(placed.roll_degrees, roll.value()); combined)
                         placed.roll_degrees = combined.value();
                 }
+            } else if (options_.land) {
+                // A newly visible slot can precede its first motion sample. Pose all
+                // its skinned pieces now, without starting the member's clip clock.
+                if (const auto stance = population.land_stance(*ship)) {
+                    BattleScene::LiveClipPose request;
+                    request.ship = *ship;
+                    request.land_type = *stance;
+                    request.position = population.land_idle_position(*ship, land_playback_tick_)
+                        .value_or(animation::ClipPosition{0, animation::land_clip_subdivisions});
+                    clip_poses.push_back(request);
+                }
             }
-            if (const auto* pad = pad_view(pose.entity)) {
+            // WLAB-17: a mobile builder's clips stay its own; only a map pad poses as emptied.
+            const auto* posed = snapshot_index_.instance(pose.entity);
+            if (const auto* pad = posed && mobile_builder(posed->type_id) ? nullptr : pad_view(pose.entity)) {
                 if (const auto emptied = pad_empty_since_.find(pose.entity); emptied != pad_empty_since_.end()
                     && !pad->state.constructed && !pad->state.under_construction) {
                     if (const auto* player = population.live_clip(*ship); player && player->playable_frames() > 0) {
@@ -1573,7 +1608,17 @@ void LiveSessionView::compose_frame_wrecks(BattleScene& population,
             auto placed = active->pose;
             placed.turret.reset(); // A death clone follows its clip, without a live tracking update.
             live.push_back(std::move(placed));
-            if (player != nullptr) clip_poses.push_back({clone.ship, death->position, death->blend_from});
+            if (player != nullptr) {
+                BattleScene::LiveClipPose request{clone.ship, death->position, death->blend_from};
+                if (clone.infantry_copy) {
+                    // UA-P3: without a compatible visible source, start directly on the authored death frame.
+                    if (death->blend_from == 0.0F && !active->last_stance.empty())
+                        std::vector<animation::BonePose>{}.swap(active->last_stance);
+                    if (active->last_stance.empty()) request.blend_from = 0.0F;
+                    else request.last_stance = active->last_stance;
+                }
+                clip_poses.push_back(request);
+            }
         }
         ++active;
     }
@@ -1587,7 +1632,14 @@ void LiveSessionView::compose_frame_projectiles(const std::shared_ptr<const sim:
     // #391: the breakoff props of the hardpoints destroyed so far.
     if (debris_) {
         debris_->pose(battle_frame_.reached, [this](const std::uint64_t tick) { return session_->snapshot_at(tick); },
-                      player_, presented_tick_, live, options_.reveal);
+                      player_, presented_tick_, live, options_.reveal, population,
+                      [&](const sim::EntityId unit, const tactical::PlayerId owner, const sim::math::Vec3& point) {
+                          if (!pad_visible(unit)) return false;
+                          const auto& fog = battle_frame_.fog;
+                          if (options_.reveal) return true;
+                          return fog && fog->player == player_ && fog->tick == latest->completed_tick()
+                              && snapshot_index_.point_visible(owner, point, fog.get());
+                      });
     }
     // #456: the model projectiles in flight, each on its pool's placed ship.
     if (projectile_models_) {
@@ -1729,6 +1781,8 @@ void LiveSessionView::apply_frame_opacity(const std::shared_ptr<const sim::tacti
     auto blend = nebula_blends_.begin();
     for (const live::LiveUnitPose& pose : poses) {
         auto ship = visible_ship_at(visible_, visible_cursor, pose.entity);
+        // Fading ghosts still need model opacity. Their overlay has no fog fade of its own.
+        const bool allow_silhouette = !land_content_ || options_.view_only || ship.has_value();
         if (!ship) ship = composed_ship(pose.entity);
         if (!ship) continue;
         while (blend != nebula_blends_.end() && blend->first < pose.entity) ++blend;
@@ -1795,7 +1849,7 @@ void LiveSessionView::apply_frame_opacity(const std::shared_ptr<const sim::tacti
         if (!silhouette_types_.empty()) {
             // The style depends on the owner only once the type is enabled: one lookup per owner per frame.
             std::optional<ui::OcclusionSilhouetteStyle> style;
-            if (!pose.spinning && silhouette_types_.contains(pose.type)) {
+            if (allow_silhouette && !pose.spinning && silhouette_types_.contains(pose.type)) {
                 auto cached = std::find_if(silhouette_frame_styles_.begin(), silhouette_frame_styles_.end(),
                     [&](const auto& entry) { return entry.first == pose.owner; });
                 if (cached == silhouette_frame_styles_.end()) {
@@ -1804,16 +1858,15 @@ void LiveSessionView::apply_frame_opacity(const std::shared_ptr<const sim::tacti
                 }
                 style = cached->second;
             }
-            const std::uint32_t packed = style ? (static_cast<std::uint32_t>(style->rgb[0]) << 24U)
-                | (static_cast<std::uint32_t>(style->rgb[1]) << 16U) | (static_cast<std::uint32_t>(style->rgb[2]) << 8U)
-                | style->alpha : 0U;
             const auto sent = silhouette_sent_.find(*ship);
-            if (sent == silhouette_sent_.end() ? style.has_value() : sent->second != packed) {
+            const bool changed = sent == silhouette_sent_.end() ? style.has_value()
+                : !style || sent->second.style != *style || (land_content_ && sent->second.entity != pose.entity);
+            if (changed) {
                 for (const sim::EntityId piece : population.live_ship_entities(*ship)) {
                     if (style) renderer.set_occlusion_silhouette(piece, style->rgb, style->alpha);
                     else renderer.clear_occlusion_silhouette(piece);
                 }
-                if (style) silhouette_sent_[*ship] = packed;
+                if (style) silhouette_sent_[*ship] = {pose.entity, *style};
                 else silhouette_sent_.erase(*ship);
             }
         }
@@ -2158,6 +2211,8 @@ bool LiveSessionView::console_facts(presentation::console::BattleFacts& facts, c
     facts.space = setup_->domain == tactical::BattleDomain::space;
     facts.permitted = facts.space ? setup_->debug_permitted
         : !options_.lan && !options_.borrowed_feed && tactical::local_land_console_permitted(*setup_, player_);
+    facts.multiplayer = observer_multiplayer(); // #10794: a campaign battle borrows the campaign's session
+    facts.local_permitted = facts.multiplayer && setup_->debug_permitted;
     if (!console_types_) {
         std::vector<presentation::console::BattleType> types;
         // Land wrappers have no model of their own. Offer the mounted company names whose
@@ -2169,7 +2224,7 @@ bool LiveSessionView::console_facts(presentation::console::BattleFacts& facts, c
                 if (company.id.empty() || battle::type_id(company.id) != binding.type) continue;
                 bool complete = true;
                 for (std::size_t i = 0; i < binding.members.size(); ++i) {
-                    const auto* member = tables_->find(company.members[i].type);
+                    const auto* member = tables_->find(company.members[i].body_type());
                     if (!member || member->model_path.empty() || battle::type_id(member->id) != binding.members[i].type
                         || !land_member_types_.contains(binding.members[i].type)
                         || (member->kind == units::UnitKind::squadron && !member->members.empty())) {

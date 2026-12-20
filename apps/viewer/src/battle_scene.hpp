@@ -6,6 +6,7 @@
 #include "eawr/assets/map.hpp"
 #include "eawr/presentation/animation/animation.hpp"
 #include "eawr/presentation/animation/idle_playback.hpp"
+#include "eawr/presentation/animation/unit_clips.hpp"
 #include "eawr/presentation/live/unit_fade.hpp"
 #include "eawr/presentation/proxy_reservation.hpp"
 #include "eawr/presentation/ui/selection.hpp"
@@ -115,6 +116,8 @@ public:
         float land_blend{};
         // BP-78: an attack clip that also runs the model's proxies on the bones it shows.
         bool effects{};
+        // Borrowed from the active infantry clone until the joined clip pass returns.
+        std::span<const animation::BonePose> last_stance{};
     };
 
     struct LiveShipBox final {
@@ -214,15 +217,27 @@ public:
     [[nodiscard]] virtual const std::vector<sim::RenderInstance>& instances() const noexcept = 0;
     [[nodiscard]] virtual const animation::Player* live_clip(std::size_t ship, bool alternate = false) const noexcept = 0;
     [[nodiscard]] virtual const animation::Player* land_clip(std::size_t, std::size_t) const noexcept { return nullptr; }
+    // Both are standing loops. Never manufacture a shot, stride or death to fill a missing idle.
+    [[nodiscard]] std::optional<std::size_t> land_stance(const std::size_t ship) const noexcept {
+        for (const auto type : {animation::clip_types::idle, animation::clip_types::attack_idle})
+            if (land_clip(ship, type)) return type;
+        return {};
+    }
+    [[nodiscard]] virtual std::span<const animation::BonePose> land_death_source(
+        sim::EntityId, std::size_t, std::size_t, std::size_t) const noexcept { return {}; }
     [[nodiscard]] virtual std::optional<animation::ClipPosition> land_idle_position(std::size_t, std::uint64_t) const noexcept { return {}; }
     [[nodiscard]] virtual bool live_clip_terminal_hidden(std::size_t ship) const noexcept = 0;
     [[nodiscard]] virtual std::span<const sim::EntityId> live_hull_entities(std::size_t ship) const = 0;
     [[nodiscard]] virtual std::optional<LiveShipBox> live_ship_box(std::size_t ship) const = 0;
+    [[nodiscard]] virtual std::optional<sim::math::Vec3> live_hardpoint_anchor(
+        sim::EntityId, std::size_t, std::uint32_t, const sim::math::Vec3&) const { return std::nullopt; }
     [[nodiscard]] virtual bool live_ship_drawn(std::size_t ship) const noexcept = 0;
+    [[nodiscard]] virtual bool live_attachment_bound(std::size_t, std::size_t) const { return false; }
     virtual bool hide_sub_object(sim::EntityId, std::string_view, bool) { return false; }
     [[nodiscard]] virtual std::span<const sim::EntityId> live_ship_entities(std::size_t ship) const = 0;
     [[nodiscard]] virtual std::optional<bool> live_ship_model_present(std::size_t ship) const noexcept = 0;
     [[nodiscard]] virtual bool pose_live(std::span<const LivePose> poses, const particles::StepExecutor* workers = nullptr) = 0;
+    virtual void pose_land_treads(GodotRenderer&) {}
     [[nodiscard]] virtual bool pose_live_clips(GodotRenderer& renderer, std::span<const LiveClipPose> poses,
         const particles::StepExecutor* workers = nullptr) = 0;
     [[nodiscard]] virtual bool pose_live_turrets(GodotRenderer& renderer, std::span<const LivePose> poses,

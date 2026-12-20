@@ -159,6 +159,8 @@
     and reverts every member to idle (WSQ-11: each claims the idle cell nearest that point);
   - a follower does nothing else that frame: it flies on along its velocity. (FD-09 is the
     leader's part.)
+  - after that the formation's own order counts: with the target a diversion, the formation plans
+    the way back to the destination under it (movement walk WMV-15, FD-09).
 - **WSQ-15** (debug build, EWSQ-10) The squadron fights at close range when it records the same
   combat cell as its target, or when its leader is within the strafe reach of the target:
   `Strafe_Distance` plus the target's soft radius, in the plane (to the hardpoint's position when
@@ -614,8 +616,9 @@ Question IDs are retained; these boundaries no longer require a new source read.
 ## Unverified, and what would settle it
 
 - **U-02** Creation/presence settled by WMV-18: a starting team registers a position formation,
-  and completion preserves it. Retail S-99's 4150-unit chase does not establish absence of a
-  formation; the remaining destination-stack and diversion timing differences need measurement.
+  and completion preserves it. Retail S-99's 4150-unit chase is the WMV-15 check on a team whose
+  fight has begun (space-fighters FT-08); the remaining destination-stack and diversion timing
+  differences need measurement.
 - **U-03** Narrowed by FS-20/FC-41/42: ordinary team assignment passes the actual player-direct
   flag into both direct and pursuit state; a held autonomous mismatch notifies the team
   locomotion, and roster notification/pairing is independent of diversion admission.

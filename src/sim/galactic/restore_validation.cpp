@@ -2,10 +2,12 @@
 
 #include "eawr/sim/galactic/economy_corruption.hpp"
 #include "eawr/sim/galactic/observer.hpp"
+#include "eawr/sim/galactic/snapshot.hpp"
 
 #include <algorithm>
 #include <limits>
 #include <set>
+#include <tuple>
 #include <utility>
 
 namespace eawr::sim::galactic::restore_detail {
@@ -129,6 +131,20 @@ Problem income_problem(const GalacticSetup& setup, const IncomeState& state, con
         earliest = std::min(earliest, row.first_expired_frame);
     }
     if (earliest != blocker_next_expiry) return "restored income blocker expiry differs from its rows";
+    std::set<std::tuple<PlanetId, EntityId, std::uint8_t>> identities;
+    if (state.modifier_order.size() > galactic_max_objects * 8U) return "restored income modifier order exceeds the bound";
+    if (!std::is_sorted(state.modifier_order.begin(), state.modifier_order.end(),
+        [](const auto& a, const auto& b) { return a.planet < b.planet; }))
+        return "restored income modifier planets are unordered";
+    for (const auto& entry : state.modifier_order) {
+        using Kind = PlanetIncomeForecast::Line::Kind;
+        const auto kind = static_cast<Kind>(entry.kind);
+        const bool source = kind == Kind::source || kind == Kind::gambling;
+        const bool mechanism = kind == Kind::base || kind == Kind::alignment || kind == Kind::political || kind == Kind::trade;
+        if (!known_planet(setup, entry.planet) || (!source && !mechanism) || (source != (entry.source != 0))
+            || !identities.emplace(entry.planet, entry.source, entry.kind).second)
+            return "restored income modifier order has an invalid or duplicate identity";
+    }
     // WGEP-10: searched by (planet, source).
     if (state.withdrawn.size() > galactic_max_objects
         || !strictly_ascending(state.withdrawn, [](const auto& row) { return std::pair{row.planet, row.source}; }))

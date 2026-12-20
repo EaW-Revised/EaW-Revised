@@ -556,6 +556,28 @@ core::Result<void> Player::sample_blend(const std::uint64_t position, const Play
     return core::Result<void>::success();
 }
 
+core::Result<void> Player::sample_transition(const std::uint64_t position, const std::uint32_t subdivisions,
+    const std::span<const BonePose> previous, const float weight, Pose& output) const {
+    auto sampled = sample_position(position, subdivisions, output);
+    if (!sampled || previous.size() != bones_.size() || !(weight > 0.0F && weight <= 1.0F)) return sampled;
+    for (std::size_t index = 0; index < bones_.size(); ++index) {
+        auto& bone = output.bones[index];
+        const auto& from = previous[index].local_asset;
+        if (weight == 1.0F) bone.local_asset = from;
+        else if (from != bone.local_asset && unsupported_bind(from).empty() && unsupported_bind(bone.local_asset).empty()) {
+            // Keep the incoming local transform on axes that cannot be decomposed.
+            const auto a = decompose(bone.local_asset), b = decompose(from);
+            bone.local_asset = compose({lerp(a.translation, b.translation, weight), lerp(a.scale, b.scale, weight),
+                nlerp(a.rotation, b.rotation, weight)});
+        }
+        const auto parent = bones_[index].parent;
+        bone.model_asset = parent < 0 ? bone.local_asset
+            : multiply(output.bones[static_cast<std::size_t>(parent)].model_asset, bone.local_asset);
+        bone.skin_asset = multiply(bone.model_asset, bones_[index].inverse_bind);
+    }
+    return core::Result<void>::success();
+}
+
 core::Result<Pose> Player::interpolate(const std::size_t first, const std::size_t second, const float fraction, const float sampled,
     const float blend_to_bind) const {
     Pose result;

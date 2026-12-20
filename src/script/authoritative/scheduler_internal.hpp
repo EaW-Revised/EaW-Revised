@@ -29,7 +29,8 @@ using sf::lua_State;
 [[nodiscard]] constexpr bool valid_object_handle(const std::uint64_t id) noexcept {
     constexpr std::uint64_t creation_namespace = std::uint64_t{1} << 63;
     if (id == 0 || id == creation_namespace) return false;
-    return id < (std::uint64_t{1} << 37) || (id & creation_namespace) != 0;
+    // MAT-23: a map object that is no unit (the FoC host's hint and map-object namespaces, from bit 62) runs a script too.
+    return id < (std::uint64_t{1} << 37) || (id & creation_namespace) != 0 || (id >> 62) == 1;
 }
 
 struct ThreadSlot {
@@ -120,6 +121,8 @@ struct Shared;
 
 struct Instance {
     std::uint64_t id{};
+    // #10939 script profile: the interned root module (never saved or hashed; only read with EAWR_SCRIPT_PROFILE on).
+    const ::std::string* profile_script{};
     const Shared* shared{};
     std::unique_ptr<sf::Sandbox> sandbox;
     std::vector<ThreadSlot> slots;
@@ -200,6 +203,7 @@ struct BindingEntry {
     std::string name;   // "Global", "Global.member", or "#kind.Method" for a handle method
     Binding binding;
     bool stub{};        // a stand-in create() added, which a host may replace once (replace_stub_binding)
+    mutable const ::std::string* profile_name{}; // #10939: interned `name`, set on the first profiled call
 };
 
 // Handle methods are bindings named "#<kind>.<Method>"; they install no global.

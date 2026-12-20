@@ -851,6 +851,7 @@ struct StockSpaceEntry::Impl {
     // WGT-124: the AI player type each player's galactic AI player has (its campaign assignment, WGA-02), when that type is
     // authored; a player missing here holds no AI player.
     std::map<gc::PlayerId, std::string> battle_ai_types;
+    std::set<std::string> authored_ai_types; // upper-cased
     script::ScriptModules ai_modules;
     std::map<std::string, core::Diagnostic> ai_module_refusals;
     // WST-45: the object types a story battle's script names (its quoted names that are object types), by upper-cased plot
@@ -1022,8 +1023,11 @@ StockSpaceEntry::StockSpaceEntry(std::shared_ptr<const Impl> impl) : impl_(std::
 
 core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(const vfs::Vfs& filesystem,
     const data::Catalog& catalog, const data::galactic::GalacticData& data,
-    const units::GalacticTypeTable& galactic, const CampaignSetupPlan& plan, const std::string_view difficulty) {
+    const units::GalacticTypeTable& galactic, const CampaignSetupPlan& plan, const std::string_view difficulty,
+    const PreparationAhead* ahead) {
     using Result = core::Result<std::shared_ptr<const StockSpaceEntry>>;
+    const auto stopped = [ahead] { return ahead && ahead->stopped(); };
+    const auto cancelled = [] { return fail<std::shared_ptr<const StockSpaceEntry>>("space entry preparation cancelled"); };
     auto impl = std::make_shared<StockSpaceEntry::Impl>(plan); impl->galactic = galactic;
     auto relations = prepare_initial_campaign_relations(data, plan.player_bindings());
     if (!relations) return Result::failure(relations.error());
@@ -1220,7 +1224,8 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
         return fail<std::shared_ptr<const StockSpaceEntry>>("campaign content preparation limit exceeded");
     std::set<std::string> obstacles;
     const auto object_types = assets::object_type_catalog(catalog);
-    // The placed non-marker objects of one space map, which the unit tables load as obstacles.
+    // The placed objects of one space map the unit tables load as obstacles: no marker, unless it serves an automatic
+    // ability (BHR-10).
     const auto placed_objects = [&](const std::string& path) -> core::Result<std::set<std::string>> {
         using Placed = core::Result<std::set<std::string>>;
         std::optional<core::gc_load::Scope> map_decode(std::in_place, "prep.space_entry.map_decode");
@@ -1238,8 +1243,9 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
                 const auto& object = *placed.value();
                 const auto is_marker = data::retail::boolean(text(object, "Is_Marker")).value_or(false);
                 const auto behavior_names = tokens(text(object, "Behavior"));
-                if (key(object.type_name) == "MARKER" || is_marker
-                    || std::any_of(behavior_names.begin(), behavior_names.end(), [](const auto& name) { return key(name) == "MARKER"; })) continue;
+                if ((key(object.type_name) == "MARKER" || is_marker
+                    || std::any_of(behavior_names.begin(), behavior_names.end(), [](const auto& name) { return key(name) == "MARKER"; }))
+                    && !units::authors_automatic_ability(object, sim::tactical::BattleDomain::space)) continue;
                 names.insert(name);
             }
         return Placed::success(std::move(names));
@@ -1268,7 +1274,9 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
         maps.insert(*at);
         ++at;
     }
-    scene::VfsAssetCache cache(filesystem);
+    if (stopped()) return cancelled();
+    const auto private_store = ahead ? scene::VfsAssetCache::make_private_store() : scene::VfsAssetCache::StoreHandle{};
+    scene::VfsAssetCache cache(filesystem, private_store);
     units::LoadInput load; load.campaign_scene = true; load.catalog = &catalog; load.filesystem = &filesystem;
     const auto scanned = script_lookup_scan(filesystem, load);
     if (scanned) load.scanned_script_names = &*scanned;
@@ -1299,7 +1307,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     // Keep the scope around the table load only: projections and any full pins are gone before map/AI preparation.
     std::optional<units::SharedModelPreparation> preparation_models;
     try {
-        preparation_models.emplace(filesystem, catalog, scene::default_model_cache_budget_bytes);
+        preparation_models.emplace(filesystem, catalog, scene::default_model_cache_budget_bytes, private_store);
     } catch (const std::logic_error& refusal) {
         if (trace_model_paths) core::gc_load::trace.mark("unit_model_lifetime.refused=" + std::string(refusal.what()));
         return fail<std::shared_ptr<const StockSpaceEntry>>("model preparation refused: " + std::string(refusal.what()));
@@ -1321,6 +1329,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     const auto facts_lookup = facts.lookup();
     // Preserve BASE's empty model input digests; projections do not change the prepared input report.
     load.model = [&](const std::string_view path) {
+        if (stopped()) return static_cast<const assets::Model*>(nullptr); // unrecorded: the whole result is dropped
         if (trace_model_paths) requested_model_paths.emplace(path);
         const auto* model = facts_lookup(path);
         if (trace_model_paths && model == nullptr) failed_model_paths.emplace(path);
@@ -1338,6 +1347,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     scene::ModelPrefetchOptions model_options;
     model_options.fixed_readers = 2;
     model_options.window_bytes = 256ULL << 20U;
+    model_options.store = private_store;
     if (trace_model_paths) model_options.decode_hook = [&](const std::string_view path) {
         {
             std::lock_guard lock(reader_model_paths_mutex);
@@ -1355,6 +1365,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     // A model with a facts record is not offered to the readers (they would read and decode it for nothing).
     facts.wire_hints(load,
         [&](const std::string& path) {
+            if (stopped()) return;
             if (trace_model_paths && requested_model_paths.contains(path)) late_model_hints.insert(path);
             preparation_models->hint(model_prefetch, path);
         },
@@ -1372,6 +1383,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
         return units::load_unit_tables(load);
     }();
     model_prefetch.finish();
+    if (stopped()) return cancelled();
     {
         // Records of the models this Start decoded are written now (load time, never during gameplay).
         core::gc_load::Scope facts_flush("prep.space_entry.unit_tables_and_models.facts_flush");
@@ -1466,6 +1478,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
         auto authored = script::foc::ai::load_ai_data_files(impl->ai_xml,
             [](auto, auto) { return std::optional<script::foc::ai::Real>{}; }, paths);
         if (!authored) return Result::failure(authored.error());
+        for (const auto& [name, type] : authored.value().players) impl->authored_ai_types.insert(name);
         for (const auto& binding : plan.player_bindings()) {
             const auto choice = ai_controller_choice(data, *campaign, plan.rules_flavour(), binding.faction);
             if (!choice.missing.empty() || choice.type.empty()) continue;
@@ -1523,6 +1536,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     skirmish::CampaignStartInputsCache start_inputs_cache;
     start_inputs_cache.object_types = &object_types;
     for (const auto& path : maps) {
+        if (stopped()) return cancelled();
         // Hash the immutable mounted closure at the first original identity-read
         // point, preserving refusal order and avoiding work for an empty map set.
         if (!data_identity) {
@@ -2216,6 +2230,17 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
         if (type != impl_->battle_ai_types.end()) { entry.player_type = type->second; continue; }
         entry.ai = false; entry.player_type.clear(); entry.difficulty = tt::AiLevel::normal;
     }
+    // WGS-136: a side with no AI player that the mission plot switches to one has it prepared, dormant until the reward runs.
+    if (story)
+        for (const auto& [faction, type] : story->control_switches) {
+            if (!impl_->authored_ai_types.contains(script::foc::ai::upper_case(type))) continue;
+            for (auto& entry : setup.players) {
+                if (entry.ai || entry.human || entry.faction != script::foc::ai::upper_case(faction)) continue;
+                entry.ai = true; entry.player_type = type;
+                if (!impl_->campaign_difficulty.empty()) entry.difficulty = impl_->campaign_level; // WGT-128
+                setup.switch_players.push_back(entry.player);
+            }
+        }
     setup.journal = std::move(journal);
     setup.xml = impl_->ai_xml;
     setup.evaluate_in_galactic_context = std::move(parent_query);
@@ -2231,6 +2256,7 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
     }
     configure_space_ai(setup, record);
     if (story) { setup.story_plots = story->link; setup.wrap_engine = story->wrap; } // WST-45/55
+    if (story && story->types) story->types(setup.content.catalog_types);
     setup.campaign_can_retreat = [](const tt::TacticalSnapshot& snapshot, tt::PlayerId player) {
         return std::any_of(snapshot.retreat_views().begin(), snapshot.retreat_views().end(), [&](const auto& view) {
             return view.player == player && view.state.phase == tt::RetreatPhase::idle && view.refusal == tt::RetreatRefusal::none;

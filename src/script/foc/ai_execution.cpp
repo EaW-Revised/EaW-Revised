@@ -254,8 +254,8 @@ void Engine::service_execution(PlayerAi& player, const bool direct_pad_only) {
                 const auto* child = pad != host_->ai_world->pads().end() ? host_->view->find(pad->second.constructed) : nullptr;
                 if (pad != host_->ai_world->pads().end() && pad->second.constructed >= task.child_floor
                     && child != nullptr && profile != nullptr && child->type == profile->constructed && child->owner == player.player) {
+                    // WBP-54: the finished structure joins no TaskForce and, having no locomotor, no free store.
                     task.finished = true;
-                    join(pad->second.constructed, false);
                 } else if (task.issued < static_cast<std::uint64_t>(frame_)
                     && !host_->ai_world->constructing_for(pad != host_->ai_world->pads().end() ? pad->second.under_construction : 0, player.player)) {
                     // WBP-18/27/48: rejection, cancellation or death clears the constructor

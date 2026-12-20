@@ -1,5 +1,7 @@
 #pragma once
 
+#include "land_fog_shader.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -144,7 +146,7 @@ void fragment() {
 
 // Clean-room Godot adapter for the accepted opaque RSKIN descriptor family.
 // Godot's mesh BONE/WEIGHT streams and RenderingServer skeleton palette perform
-// vertex deformation; this shader preserves the common colorization contract.
+// vertex deformation. Plain gloss uses base alpha only for specular lighting.
 inline constexpr std::string_view rskin_shader_opaque = R"GODOT(
 shader_type spatial;
 render_mode unshaded, fog_disabled, depth_draw_opaque, depth_test_default, cull_back;
@@ -155,6 +157,7 @@ uniform vec4 Diffuse = vec4(1.0);
 uniform vec4 Specular = vec4(1.0);
 uniform float Shininess = 32.0;
 uniform vec4 Colorization = vec4(0.0, 1.0, 0.0, 1.0);
+uniform bool eawr_plain_gloss = false;
 instance uniform vec4 eawr_unit_colorization = vec4(0.0, 0.0, 0.0, -1.0);
 uniform mat4 eawr_sph_r;
 uniform mat4 eawr_sph_g;
@@ -203,7 +206,7 @@ void fragment() {
     vec3 base_linear_rgb = eawr_srgb_to_linear(base_sample.rgb);
     vec3 colorization = eawr_unit_colorization.a < 0.0 ? Colorization.rgb
         : eawr_srgb_to_linear(eawr_unit_colorization.rgb);
-    vec3 colorized = mix(base_linear_rgb, colorization, base_sample.a);
+    vec3 colorized = eawr_plain_gloss ? base_linear_rgb : mix(base_linear_rgb, colorization, base_sample.a);
     vec3 eawr_linear_rgb = 2.0 * eawr_vertex_diffuse * colorized
         + eawr_vertex_specular * base_sample.a;
     ALBEDO = eawr_linear_to_srgb(eawr_linear_rgb);
@@ -333,7 +336,10 @@ vec3 eawr_fog_to_srgb(vec3 linear_rgb) {
 inline constexpr std::string_view derived_fog_fragment =
     "\n    ALBEDO = eawr_fog_to_srgb(eawr_fog_to_linear(ALBEDO) * eawr_fog_attenuation());";
 
-[[nodiscard]] inline std::optional<std::string> derived_legacy_fog_variant(const std::string_view source) {
+// LC-87 scenery also starts from the unfogged adapter, including both fixed
+// BatchMesh passes. Its tint acts on stored RGB after the adapter's encoding.
+[[nodiscard]] inline std::optional<std::string> derived_legacy_fog_variant(
+    const std::string_view source, const bool land_prop = false) {
     const auto once = [source](const std::string_view token) {
         const std::size_t at = source.find(token);
         return at != std::string_view::npos && source.find(token, at + 1) == std::string_view::npos
@@ -363,12 +369,13 @@ inline constexpr std::string_view derived_fog_fragment =
     // Insertions at offsets of the unmodified source, applied last-first so
     // every earlier offset stays valid.
     std::array<std::pair<std::size_t, std::string>, 3> inserts{{
-        {mode_end + 1, "\n" + std::string(fog_stage1_declarations) + std::string(derived_fog_helpers)},
+        {mode_end + 1, land_prop ? std::string(land_fog_declarations)
+            : "\n" + std::string(fog_stage1_declarations) + std::string(derived_fog_helpers)},
         vertex != std::string_view::npos
             ? std::pair<std::size_t, std::string>{vertex + vertex_open.size(), std::string(fog_stage1_vertex)}
             : std::pair<std::size_t, std::string>{fragment, std::string(vertex_open)
                 + std::string(fog_stage1_vertex) + "}\n\n"},
-        {albedo_end + 1, std::string(derived_fog_fragment)},
+        {albedo_end + 1, land_prop ? "\n    ALBEDO *= eawr_fog_attenuation();" : std::string(derived_fog_fragment)},
     }};
     std::sort(inserts.begin(), inserts.end(),
         [](const auto& left, const auto& right) { return left.first > right.first; });

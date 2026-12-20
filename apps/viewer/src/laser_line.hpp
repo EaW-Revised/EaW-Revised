@@ -18,8 +18,8 @@ struct Tile {
 inline constexpr std::size_t max_tiles = 4096;
 
 // U counts the distance along the line in line widths, so one copy of the texture covers one width of length.
-// Each logical frame moves U on by one `frames`-th of a copy (Num_Anim_Frames; 0: no animation). The emitter's
-// sampler clamps, so the line is cut wherever U reaches a whole number.
+// Each logical frame moves U on by one `frames`-th of a copy (Num_Anim_Frames; 0: no animation). The line is cut
+// wherever U reaches a whole number; the emitter's sampler wraps, so the copies join (WSPL-15).
 [[nodiscard]] inline std::vector<Tile> tiles(const float length, const float width, const std::uint64_t frame,
                                              const std::int32_t frames) {
     std::vector<Tile> result;

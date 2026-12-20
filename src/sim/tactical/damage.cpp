@@ -281,6 +281,9 @@ void normalize_damage(DurabilityTable& table, core::LoadNoteBuffer& notes) {
     const auto asteroid = "damage rules: asteroid damage, probability or armor/default damage type is out of range";
     clamp_value(rules.asteroid_damage, 0, health_limit_raw, "Asteroid_Field_Damage", asteroid);
     clamp_value(rules.asteroid_rate, 0, one_raw, "Asteroid_Field_Damage_Rate", asteroid);
+    if (rules.attacker_decay)
+        clamp_value(*rules.attacker_decay, 0, multiplier_limit_raw, "AI_SpaceThreatDecayStep",
+                    "damage rules: the attacker damage decay must be in [0, " + std::to_string(max_damage_multiplier) + "]");
     for (auto* type : {&rules.asteroid_damage_type, &rules.default_damage_type})
         if (*type != no_type_index && *type >= rules.damage_types) {
             record("EAWR-LOAD-0115", "Damage_Type", std::to_string(*type), "no_type_index", asteroid);
@@ -376,6 +379,9 @@ core::Result<void> validate_damage(const DurabilityTable& table) {
             return invalid(context + ": energy must be in [0, " + std::to_string(max_durability_health) + "]");
         }
     }
+    if (rules.attacker_decay && (rules.attacker_decay->raw() < 0 || rules.attacker_decay->raw() > multiplier_limit_raw)) {
+        return invalid("damage rules: the attacker damage decay must be in [0, " + std::to_string(max_damage_multiplier) + "]");
+    }
     if (rules.asteroid_damage.raw() < 0 || rules.asteroid_damage.raw() > health_limit_raw
         || rules.asteroid_rate.raw() < 0 || rules.asteroid_rate.raw() > one_raw
         || (rules.asteroid_damage_type != no_type_index && rules.asteroid_damage_type >= rules.damage_types)
@@ -458,7 +464,7 @@ bool in_ion_storm(const DamageRules& rules, const DurabilityState& state, const 
 }
 
 core::Result<HitOutcome> apply_hit(const DurabilityProfile& profile, const DamageRules& rules, DurabilityState& state,
-    const Hit& hit, const std::uint64_t frame) {
+    const Hit& hit, const std::uint64_t frame, const Fixed land_cover) {
     if (state.hardpoints.size() != profile.hardpoints.size()
         || (hit.hardpoint != hull_target && hit.hardpoint >= state.hardpoints.size()))
         return core::Result<HitOutcome>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,
@@ -503,6 +509,14 @@ core::Result<HitOutcome> apply_hit(const DurabilityProfile& profile, const Damag
             const auto defense = std::clamp(hit.defense, whole(-4), whole(1));
             amount = std::min(q.mul(amount, q.sub(whole(1), defense)),
                 Fixed::from_raw(max_hit_damage * max_damage_multiplier * Fixed::scale));
+        }
+        // LC-21/22: each land impact share takes its own material factor after defense.
+        // Preserve the post-curve Q24 budget for armor even for very large mod factors.
+        if (land_cover.raw() != one_raw && amount > Fixed{}) {
+            constexpr auto limit = Fixed::from_raw(max_hit_amount_whole * max_damage_multiplier * Fixed::scale);
+            Fixed covered;
+            if (!math::try_multiply(amount, land_cover, covered)) covered = land_cover > Fixed{} ? limit : Fixed{};
+            amount = std::clamp(covered, Fixed{}, limit);
         }
     }
     // DG-06, DG-07: the shield takes the damage first, scaled by the shield armor; what it does

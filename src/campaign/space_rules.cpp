@@ -209,6 +209,26 @@ core::Result<void> apply_space_rules(ConflictEntry& entry, const skirmish::Start
     for (const auto owner : {entry.conflict.invader, entry.conflict.defender})
         if (std::none_of(binding.players.begin(), binding.players.end(), [&](const auto& row) { return row.player == owner; }))
             return fail<void>("both conflict accounts are required");
+    // WSH-01, BHR-10: a neutral-owned automatic healer (a heal-bay marker) serves the conflict's defender, so the defender is
+    // recorded when such a unit starts the battle; other battles keep their setup bytes.
+    const auto neutral_owner = [&](const tactical::PlayerId owner) {
+        const auto declared = std::find_if(setup.players.begin(), setup.players.end(), [&](const auto& p) { return p.player_id == owner; });
+        if (declared == setup.players.end()) return false;
+        const auto faction = std::find_if(content.factions.begin(), content.factions.end(),
+            [&](const auto& f) { return battle::faction_id(f.name) == declared->faction_id; });
+        return faction != content.factions.end() && faction->neutral;
+    };
+    const auto automatic_healer = [&](const tactical::TypeId type) {
+        const auto row = std::find_if(tables.units.begin(), tables.units.end(), [&](const auto& t) { return battle::type_id(t.id) == type; });
+        return row != tables.units.end() && std::any_of(row->special_abilities.begin(), row->special_abilities.end(), [](const auto& h) {
+            return h.kind == tactical::SpecialAbilityKind::force_healing
+                && tactical::automatic_ability_style(h.style, tactical::BattleDomain::space, true);
+        });
+    };
+    if (std::any_of(setup.units.begin(), setup.units.end(), [&](const auto& unit) {
+            return neutral_owner(unit.owner) && automatic_healer(unit.type_id);
+        }))
+        binding.defender = entry.conflict.defender;
     // WGT-118: nonparticipants can own planet modifier objects. These native
     // accounts have no spending or reinforcement capacity, and are not contenders.
     for (const auto& upgrade : binding.upgrades) if (std::none_of(binding.players.begin(), binding.players.end(), [&](const auto& p) { return p.player == upgrade.owner; })) {

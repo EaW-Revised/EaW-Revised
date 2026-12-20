@@ -244,6 +244,13 @@ core::Result<void> GameSession::stage_battle(ConflictRecord record, const tactic
         locks.clear();
         for (const auto& row : impl_->story_engine->state().ability_locks)
             locks.push_back({row.player, battle::type_id(row.type), row.ability, row.locked});
+        // WST-43: only the battle's own players; a faction outside it has no retreat here, and a save could not name it.
+        auto& blocked = record.tactical.campaign->retreat_blocked;
+        blocked = impl_->story_engine->state().retreat_blocked;
+        std::erase_if(blocked, [&](const auto player) {
+            return std::none_of(record.tactical.players.begin(), record.tactical.players.end(),
+                [&](const auto& row) { return row.player_id == player; });
+        });
     }
     if (auto allowed = impl_->tactical_selection(record, true, true); !allowed)
         return core::Result<void>::failure(allowed.error());
@@ -2412,6 +2419,7 @@ core::Result<GameTick> GameSession::finish_step(StepContext& tick_context) {
     out.story_triggers = std::move(impl.story_triggers);
     out.story_presentation = std::move(impl.story_presentation);
     impl.story_presentation.clear();
+    out.particle_attaches = std::exchange(impl.particle_attaches, {});
     out.campaign_switch = std::exchange(impl.campaign_switch_fresh, std::nullopt); // WST-95: published with the tick that recorded it
     for (auto& warning : std::exchange(impl.script_warnings, {})) { // a refused LOAD_CAMPAIGN reward, once per reason
         core::Diagnostic line; line.code = std::string(campaign_switch_warning_code); line.severity = core::Severity::warning;

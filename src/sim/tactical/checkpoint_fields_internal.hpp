@@ -181,9 +181,15 @@ template <> struct Fields<DurabilityProfile> {
     }
 };
 
+template <> struct Fields<AttackerDamage> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.attacker, v.amount);
+    }
+};
+
 template <> struct Fields<DurabilityState> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.hull, v.hardpoints, v.shields, v.depleted_frame, v.last_hit_frame, v.energy, v.next_shield_frame, v.next_energy_frame, v.disabled, v.repairing_players, v.engines_disabled_until, v.ion_storm_contact, v.window_damage, v.damage_rate);
+        a(v.hull, v.hardpoints, v.shields, v.depleted_frame, v.last_hit_frame, v.energy, v.next_shield_frame, v.next_energy_frame, v.disabled, v.repairing_players, v.engines_disabled_until, v.ion_storm_contact, v.window_damage, v.damage_rate, v.attackers);
     }
 };
 
@@ -488,9 +494,21 @@ template <> struct Fields<Squadron> {
     }
 };
 
+template <> struct Fields<SquadronReturnWait> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.until, v.point);
+    }
+};
+
+template <> struct Fields<SquadronFlight> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.since, v.founder, v.place);
+    }
+};
+
 template <> struct Fields<SquadronFormationState> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.base_position, v.base_target, v.complete, v.has_reached_done, v.attack_override, v.attack_target, v.attack_hardpoint);
+        a(v.base_position, v.base_target, v.complete, v.has_reached_done, v.attack_override, v.attack_target, v.attack_hardpoint, v.route_point, v.returning, v.wait, v.flight);
     }
 };
 

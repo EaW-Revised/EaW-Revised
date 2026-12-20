@@ -310,7 +310,7 @@ void session_detail::Tick::scan_member_targets_partition(const std::size_t& part
         std::vector<std::size_t>& scan_indices, const std::map<EntityId, EntityId>& craft_squadron,
         std::vector<LiveUnit>& moving, const std::map<EntityId, ArrivalState>& arrivals,
         std::map<EntityId, SquadronFrame>& squadron_frames, detail::MapStage<SquadronState>& minds, auto& scans,
-        const detail::CombatWorld& view) {
+        const detail::CombatWorld& view, const std::map<EntityId, std::vector<const DurabilityState*>>& team_records) {
     const auto range = partition_range(partition, scan_indices.size());
     for (auto slot = range.begin; slot < range.end; ++slot) {
         const auto index = scan_indices[slot];
@@ -354,6 +354,11 @@ void session_detail::Tick::scan_member_targets_partition(const std::size_t& part
             output.formation.allows_divert = output.formation.unbounded || ((held.has_reached_done || escort)
                 && (held.base_target == invalid_entity_id || escort)
                 && (held.complete || within_range(position, output.anchor, output.divert, RangeMetric::planar)));
+            output.formation.attacker_extension = frame.profile->autonomous_move_extension_vs_attacker;
+            if (const auto records = team_records.find(own->second); records != team_records.end())
+                output.formation.members = records->second;
+            if (escort && !attack_move_base)
+                escort_context(output.formation, live_unit(std::as_const(moving), held.base_target));
         }
         // WSQ-41/47: only the team's own attack order shares as the player's: the order's
         // target (or its team container) must be the target the team holds, so an autonomous
@@ -604,10 +609,15 @@ core::Result<void> session_detail::Tick::targets() {
     std::map<EntityId, std::vector<CombatState*>> member_states;
     std::map<EntityId, std::vector<std::size_t>> member_indices;
     std::vector<std::size_t> scan_indices;
+    // WMV-17: a craft's break-off test counts every live member's damage record, as its team's does.
+    std::map<EntityId, std::vector<const DurabilityState*>> team_records;
     for (const auto& [container, frame] : squadron_frames) {
         auto& states = member_states[container];
+        auto& records = team_records[container];
         for (const auto id : frame.live_roster) {
-            if (auto* member = live_unit(moving, id); member != nullptr && member->combat) {
+            auto* member = live_unit(moving, id);
+            if (member != nullptr && member->durability) records.push_back(&*member->durability);
+            if (member != nullptr && member->combat) {
                 states.push_back(&*member->combat);
                 const auto index = static_cast<std::size_t>(member - moving.data());
                 member_indices[container].push_back(index);
@@ -622,7 +632,8 @@ core::Result<void> session_detail::Tick::targets() {
     std::optional<core::tick_profile::Scope> commit_loop_scope("serial.tactical.targets.squadron_commit");
     while (cursor != 0) {
         const auto scanned = executor.execute_phase("squadron-targets", tick_partition_count, [&](const std::size_t partition) {
-            scan_member_targets_partition(partition, scan_indices, craft_squadron, moving, arrivals, squadron_frames, minds, scans, view);
+            scan_member_targets_partition(partition, scan_indices, craft_squadron, moving, arrivals, squadron_frames, minds, scans, view,
+                team_records);
         });
         if (!scanned) return core::Result<void>::failure(scanned.error());
         // Only ordered notification/tail commits run here; spatial scans and weapon
@@ -662,7 +673,7 @@ core::Result<void> session_detail::Tick::targets() {
                 scan.divert, scan.anchor, scan.formation, same_cell, scan.enabled);
             if (!committed) return core::Result<void>::failure(committed.error());
             if (committed.value().lost)
-                end_combat(container, state, craft_view(squadron_frames.at(container).leader));
+                end_combat(container, state, craft_view(squadron_frames.at(container).leader), committed.value().diverted);
             else if (committed.value().shared && old_team_target != invalid_entity_id) {
                 // WSQ-64: sharing a live target is not idle reversion. Leave the old
                 // combat cell (WSQ-43/49), but keep the held idle destination.
@@ -676,7 +687,8 @@ core::Result<void> session_detail::Tick::targets() {
             // FO-03: the flight to a lost target's last seen place keeps its weapons as the FA-07 approach does.
             const auto* ordered = live_unit(moving, container);
             const bool seeking = ordered != nullptr && seeks_lost_target(ordered->state.order, state);
-            weapon_idle[index] = !seeking && ((state.mode == SquadronMode::move && state.diversion == SquadronDiversion::idle)
+            weapon_idle[index] = !seeking && ((state.mode == SquadronMode::move && state.diversion == SquadronDiversion::idle
+                    && !(state.formation && state.formation->returning))
                 || (destination == invalid_entity_id && member.attack_target == invalid_entity_id));
         }
     }
@@ -730,7 +742,7 @@ void session_detail::Tick::service_squadron_sight(LiveUnit& unit, SquadronState&
         release_squadron_target(container, state, target.id);
         unit.state.order = order_for(MovePayload{at}, tick);
         unit.sighting.reset();
-        end_combat(container, state, leader);
+        end_combat(container, state, leader, false);
         state.formation = SquadronFormationState{state.anchor, invalid_entity_id, true, true, false};
         return;
     }

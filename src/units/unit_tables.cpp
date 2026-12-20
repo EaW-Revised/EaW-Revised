@@ -20,7 +20,10 @@ Loader::Loader(const LoadInput& input, UnitTables& tables, Report& report, const
 void Loader::run(const std::vector<std::string>& types, const std::vector<std::string>& obstacles) {
         obstacle_ids_ = obstacles;
         load_enums(*input_.filesystem, tables_, report_);
-        if (input_.domain == sim::tactical::BattleDomain::land) load_land_movement_classes();
+        if (input_.domain == sim::tactical::BattleDomain::land) {
+            load_land_movement_classes();
+            load_land_surfaces(*input_.filesystem, tables_, report_);
+        }
         for (const auto& id : types) enqueue(id, UnitKind::ship);
         core::load_profile::count(core::load_profile::Counter::queue_initial, queue_.size());
         std::size_t loaded = 0;
@@ -52,7 +55,10 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
             const auto hull = object->fixed("Tactical_Health", report_, false);
             const bool damageable = hull && hull->raw() > 0
                 && flag(*object, "Collidable_By_Projectile_Living", false).value_or(false);
-            if (has_behavior(*object, "CAPTURE_POINT") || damageable) enqueue(id, UnitKind::ship);
+            // BHR-10: a placed marker that authors an automatic ability is a live map object serving it.
+            const bool ability_source = input_.domain == sim::tactical::BattleDomain::space
+                && authors_automatic_ability(object->effective, input_.domain);
+            if (has_behavior(*object, "CAPTURE_POINT") || damageable || ability_source) enqueue(id, UnitKind::ship);
         }
         // Preserve the pinned fleet/craft and capture-point order before expanding production.
         const auto drain = [&] {
@@ -310,6 +316,17 @@ void Loader::link() {
                 if (hardpoint.weapon) {
                     hardpoint.weapon->projectile_index = projectile_index(hardpoint.weapon->projectile);
                     hardpoint.weapon->charged_projectile_index = projectile_index(hardpoint.weapon->charged_projectile);
+                    // A missing shot can still emit weapon_fired. Leave this slot inert without renumbering its peers.
+                    if (input_.domain == sim::tactical::BattleDomain::land) {
+                        const auto index = hardpoint.weapon->projectile_index;
+                        const auto* shot = index == no_index ? nullptr : &tables_.projectiles[index];
+                        if (!shot || !shot->max_speed || *shot->max_speed <= Fixed{}
+                            || !shot->damage || !shot->max_flight_distance || shot->category.empty()) {
+                            report_.missing(hardpoint.id, "Fire_Projectile_Type", hardpoint.weapon->projectile,
+                                "missing or incomplete land mount projectile");
+                            hardpoint.weapon.reset();
+                        }
+                    }
                 }
             }
             if (!unit.targeting_priority_set.empty()) {
@@ -453,8 +470,10 @@ static core::Result<UnitTables> load_tables(const LoadInput& input, const bool p
             }
             const auto& name = placement.type_candidates.front().logical_name;
             auto object = resolve(*input.catalog, name, data::Category::game_object, name, "placed type", report);
-            if (!object || iequals(object->effective.type_name, "Marker") || has_behavior(*object, "MARKER")
-                || boolean(object->text("Is_Marker")).value_or(false)) continue;
+            if (!object) continue;
+            if ((iequals(object->effective.type_name, "Marker") || has_behavior(*object, "MARKER")
+                || boolean(object->text("Is_Marker")).value_or(false))
+                && !authors_automatic_ability(object->effective, sim::tactical::BattleDomain::space)) continue;
             if (seen.insert(lower(name)).second) obstacles.push_back(name);
         }
     }
@@ -518,6 +537,18 @@ static core::Result<UnitTables> load_tables(const LoadInput& input, const bool p
 
 core::Result<UnitTables> load_unit_tables(const LoadInput& input) {
     return load_tables(input, false);
+}
+
+bool authors_automatic_ability(const data::EffectiveObject& object, const sim::tactical::BattleDomain domain) {
+    const auto* list = object.value("Abilities");
+    if (list == nullptr) return false;
+    return std::any_of(list->value.children.begin(), list->value.children.end(), [&](const data::XmlNode& handler) {
+        return std::any_of(handler.children.begin(), handler.children.end(), [&](const data::XmlNode& field) {
+            const auto style = trim(field.raw_text);
+            return iequals(field.name, "Activation_Style") && !style.empty()
+                && sim::tactical::automatic_ability_style(style, domain, true);
+        });
+    });
 }
 
 bool default_map_roots_cover(const data::Catalog& catalog, const std::span<const std::string> names) {
