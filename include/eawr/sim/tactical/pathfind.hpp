@@ -55,6 +55,9 @@ struct CollisionWorld {
     std::uint32_t interval{};
     std::array<const TrackingLayerView*, 4> layers{};
     const std::vector<TrackedLeaf>* statics{};
+    // MV-52: the map's move bounds that the path search (AV-22), the open position search (AV-23), the slot walk (FM-05)
+    // and the approach slots (OR-28) test points against; none in a session built without a map.
+    std::optional<MoveBounds> map_bounds{};
 };
 
 // capital 0, frigate 1, corvette 2, super capital 3; nullopt for none and the static layer.
@@ -204,7 +207,9 @@ public:
         bool started{}, ended{};
     };
     [[nodiscard]] Checkpoint checkpoint() const;
-    [[nodiscard]] static core::Result<SlicedPathSearch> from_checkpoint(const MotionTable& table, const Checkpoint& saved);
+    // `map_bounds` is the session's map content (MV-52), not checkpoint data.
+    [[nodiscard]] static core::Result<SlicedPathSearch> from_checkpoint(const MotionTable& table, const Checkpoint& saved,
+        const std::optional<MoveBounds>& map_bounds = std::nullopt);
     SlicedPathSearch(const MotionTable& table, const MotionProfile& limits, const Footprint& footprint,
         const CollisionWorld& world, EntityId entity, std::uint64_t tick, math::Vec3 position, math::Fixed yaw,
         math::Fixed speed, math::Vec3 target, bool through_hazards = false,

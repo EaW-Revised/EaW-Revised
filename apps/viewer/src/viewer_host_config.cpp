@@ -125,6 +125,10 @@ void ViewerHost::read_host_options(const PackedStringArray& arguments) {
         } else if (argument == "--eawr-texture-census") {
             // Opt-in texture owner census; set before any upload so shared and particle textures are noted.
             GodotRenderer::set_texture_census(true);
+        } else if (argument == "--eawr-texture-stream") {
+            const auto value = index + 1 < arguments.size() ? utf8(arguments[++index]) : std::string{};
+            if (value != "on" && value != "off") options_->profile_error = "--eawr-texture-stream expects on or off";
+            else GodotRenderer::set_texture_stream(value == "on");
         } else if (argument == "--eawr-texture-share") {
             const auto value = index + 1 < arguments.size() ? utf8(arguments[++index]) : std::string{};
             if (value != "on" && value != "off") options_->profile_error = "--eawr-texture-share expects on or off";

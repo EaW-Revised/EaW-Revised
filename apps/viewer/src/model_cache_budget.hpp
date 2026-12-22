@@ -20,6 +20,10 @@ inline constexpr std::uint64_t model_cache_load_budget_ram_divisor = 32;
                       model_cache_load_budget_min_bytes, model_cache_load_budget_max_bytes);
 }
 
+// The budget a battle load applies: `override_bytes` (the option below) or the RAM-scaled default. Reads the installed
+// RAM (map_mode_ready.cpp).
+[[nodiscard]] std::uint64_t battle_model_load_budget(std::optional<std::uint64_t> override_bytes);
+
 // --eawr-model-cache-load-budget <MiB|off>: `off` restores the unbounded load of earlier builds (same-binary A/B
 // control). Returns the byte count to use, or nullopt when the text is neither.
 [[nodiscard]] constexpr std::optional<std::uint64_t> parse_model_cache_load_budget(const std::string_view text) noexcept {

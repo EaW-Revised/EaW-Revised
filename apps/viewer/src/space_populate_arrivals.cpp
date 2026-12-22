@@ -25,6 +25,7 @@
 #include "eawr/sim/math/geometry.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -254,7 +255,7 @@ void SpacePopulation::prepare_compose_slots(bool appending) {
         model_mesh_names_.clear(); live_mesh_names_.clear(); live_script_hidden_meshes_.clear();
         land_treads_.clear();
         live_defend_.clear(); live_stealth_.clear(); live_blast_charging_.clear(); live_blast_charged_.clear();
-        live_clips_.clear(); land_clips_.clear(); land_idle_.clear(); land_clip_bindings_.clear(); turret_bindings_.clear(); live_alternate_clips_.clear(); live_retired_.clear();
+        live_clips_.clear(); capture_clips_.clear(); land_clips_.clear(); land_idle_.clear(); land_clip_bindings_.clear(); land_clip_stems_.clear(); live_clip_bindings_.clear(); turret_bindings_.clear(); live_alternate_clips_.clear(); live_retired_.clear();
         hardpoint_turret_bindings_.clear();
         parent_hardpoint_turret_bindings_.clear();
         live_death_clone_.clear(); live_alternates_.clear(); live_alternate_counts_.clear();
@@ -277,6 +278,7 @@ void SpacePopulation::prepare_compose_slots(bool appending) {
     // removed rows so reusing their indices cannot revive old animations.
     if (land_clips_.size() > options_.placed_ships.size()) land_clips_.resize(options_.placed_ships.size());
     if (land_idle_.size() > options_.placed_ships.size()) land_idle_.resize(options_.placed_ships.size());
+    capture_clips_.erase(capture_clips_.lower_bound(options_.placed_ships.size()), capture_clips_.end());
     land_treads_.erase(land_treads_.lower_bound(options_.placed_ships.size()), land_treads_.end());
     contact_bones_.resize(options_.placed_ships.size());
     turret_bindings_.resize(options_.placed_ships.size());
@@ -387,7 +389,7 @@ bool SpacePopulation::classify_arrival(ComposeContext& context, const std::size_
     // BP-75: backdrop reporting is separate from the unit draw policy. The
     // background-scene pass, depth clear and far plane remain unimplemented.
     backdrop_ships_[ship_index] = scene::space_object_tags(effective.value()).background;
-    auto decision = classify_composed_unit(scene_->placements.back(), effective.value(), resolve, ship.ability_proxy_owner, options_.mesh_detail);
+    auto decision = classify_composed_unit(scene_->placements.back(), effective.value(), resolve, ship.ability_proxy_owner, options_.mesh_detail, *placed_map.kind);
     decision.scene_ordinal = scene_->placements.size() - 1;
     if (decision.role != scene::SpaceRole::drawn) {
         if (live) {
@@ -466,12 +468,74 @@ std::optional<std::size_t> SpacePopulation::bind_composed_idle(ComposeContext& c
     return found->second.clip;
 }
 
+// WBP-55: a type with a Faction_Anim_Subindex table loops its owner's idle variant and, while it changes hands, a
+// transition variant; bind them all so the frame can switch between them.
+bool SpacePopulation::bind_capture_point_clips(ComposeContext& context, const std::size_t ship,
+    const scene::Placement& placement, const assets::Model& model) {
+    const auto object = context.resolve(placement.object_id, data::Category::game_object);
+    if (!object) return false;
+    CapturePointClips set;
+    // A resolved object keeps one occurrence of this tag, so read the rows from its definitions: the most derived
+    // one that authors the table.
+    for (const std::string& id : object->chain) {
+        const data::Definition* layer = context.input.catalog == nullptr
+            ? nullptr : context.input.catalog->find(id, data::Category::game_object);
+        if (layer == nullptr) continue;
+        for (const data::XmlNode& node : layer->root.children) {
+            if (!core::iequals(node.name, "Faction_Anim_Subindex")) continue;
+            std::string_view text = node.raw_text;
+            const auto next = [&]() -> std::string_view {
+                constexpr std::string_view separators = ", \t\r\n";
+                const auto first = text.find_first_not_of(separators);
+                if (first == std::string_view::npos) return {};
+                text.remove_prefix(first);
+                const auto token = text.substr(0, text.find_first_of(separators));
+                text.remove_prefix(token.size());
+                return token;
+            };
+            const auto faction = next();
+            const auto number = next();
+            std::uint32_t index{};
+            const auto parsed = std::from_chars(number.data(), number.data() + number.size(), index);
+            if (!faction.empty() && parsed.ec == std::errc{}) set.factions.emplace_back(faction, index);
+        }
+        if (!set.factions.empty()) break;
+    }
+    if (set.factions.empty()) return false;
+    const auto* override_tag = object->value(domain() == sim::tactical::BattleDomain::land
+        ? "Land_Model_Anim_Override_Name" : "Space_Model_Anim_Override_Name");
+    const std::string override_name = override_tag
+        ? std::string(core::trim_view(override_tag->value.raw_text, core::xml_whitespace)) : std::string{};
+    const auto exists = [&](const std::string& path) { return static_cast<bool>(context.filesystem.stat(path)); };
+    const auto bind = [&](const std::size_t type) {
+        std::vector<std::shared_ptr<const animation::Player>> bank;
+        for (const auto& path : animation::model_clip_paths(placement.model_path, type, exists, override_name)) {
+            const auto bound = bind_composed_clip(context, placement, model, path, false);
+            bank.push_back(bound ? clips_[*bound] : nullptr);
+        }
+        return bank;
+    };
+    set.idle = bind(animation::clip_types::idle);
+    if (std::none_of(set.idle.begin(), set.idle.end(), [](const auto& clip) { return clip != nullptr; })) return false;
+    set.transition = bind(animation::clip_types::transition);
+    capture_clips_.insert_or_assign(ship, std::move(set));
+    return true;
+}
+
 // #81: a live ship's own clip (a death clone's DIE clip), bound like an
 // idle clip but posed by pose_live_clips() on the live session's clock.
 std::optional<std::size_t> SpacePopulation::bind_composed_clip(ComposeContext& context,
     const scene::Placement& placement, const assets::Model& model, const std::string& path, const bool deployment) {
     const auto& filesystem = context.filesystem;
     const std::string key = placement.object_id + " " + path;
+    // A Player is immutable after create() and the same model path with the same clip file always makes the same one, so
+    // every placed ship of a type shares one (#3858: a Player per ship held ~0.5 GB of copied keyframe tracks in a TR battle).
+    // The key is the two paths and the rate rule; failures are not cached, so a later ship retries like before.
+    const auto shared_key = std::make_tuple(placement.model_path, path, deployment);
+    if (const auto shared = live_clip_bindings_.find(shared_key); shared != live_clip_bindings_.end()) {
+        live_clip_status_[key] = shared->second.status;
+        return shared->second.clip;
+    }
     std::optional<std::size_t> clip;
     std::string status = "bound";
     auto decoded = assets::load_animation(filesystem, path);
@@ -487,6 +551,7 @@ std::optional<std::size_t> SpacePopulation::bind_composed_clip(ComposeContext& c
         clips_.push_back(std::make_shared<const animation::Player>(std::move(player.value())));
     }
     live_clip_status_[key] = status;
+    if (clip) live_clip_bindings_.emplace(shared_key, LiveClipBinding{clip, status});
     return clip;
 }
 
@@ -994,6 +1059,13 @@ void SpacePopulation::compose_piece_animation(ComposeContext& context, ComposeBa
             if (land_idle_.size() < ships) land_idle_.resize(ships);
             auto& land = land_clips_[*live_ship];
             land[animation::clip_types::idle] = clip;
+            // The idle clip's sound rows play under its own stem (a walker's motor sits on idle_01).
+            if (clip) {
+                std::string stem = core::to_lower(placement.idle_animation);
+                if (const auto slash = stem.rfind('/'); slash != std::string::npos) stem.erase(0, slash + 1);
+                if (const auto dot = stem.rfind('.'); dot != std::string::npos) stem.erase(dot);
+                land_clip_stems_.try_emplace(*clip, std::move(stem));
+            }
             if (clip) land_idle_[*live_ship] = composed_idle_placement(context, placement, *clip);
             const auto object = resolve(placement.object_id, data::Category::game_object);
             const auto* override_tag = object ? object->value("Land_Model_Anim_Override_Name") : nullptr;
@@ -1022,6 +1094,13 @@ void SpacePopulation::compose_piece_animation(ComposeContext& context, ComposeBa
                 const auto existing = std::find_if(land.begin(), land.end(), [](const auto& item) { return item.has_value(); });
                 if (existing != land.end() && !clips_[**existing]->blend_compatible(*clips_[found->second])) continue;
                 land[type] = found->second;
+                // AnimationSFXMaps.txt keys its rows by the clip file's stem.
+                {
+                    std::string stem = core::to_lower(paths.front());
+                    if (const auto slash = stem.rfind('/'); slash != std::string::npos) stem.erase(0, slash + 1);
+                    if (stem.ends_with(".ala")) stem.resize(stem.size() - 4);
+                    land_clip_stems_.try_emplace(found->second, std::move(stem));
+                }
             }
             // With no IDLE asset a missing opposite clip or release must still clear
             // the last deployment palette. Sample the model's own bind pose as idle.
@@ -1031,6 +1110,10 @@ void SpacePopulation::compose_piece_animation(ComposeContext& context, ComposeBa
                     clips_.push_back(std::move(rest));
                 }
             }
+            for (std::size_t index = first_piece; index < pieces.size(); ++index)
+                if (pieces[index].upload->pose) pieces[index].live_clip = true;
+        } else if (live_ship && placement.capture_point
+            && bind_capture_point_clips(context, *live_ship, placement, *model)) {
             for (std::size_t index = first_piece; index < pieces.size(); ++index)
                 if (pieces[index].upload->pose) pieces[index].live_clip = true;
         } else {
@@ -2122,6 +2205,9 @@ GodotRenderer::ProxyResult SpacePopulation::append_model_proxies(GodotRenderer& 
                 return copied;
             };
             live_clips_[ship] = copy_clip(live_clips_[recipe_ship]);
+            if (const auto recipe = capture_clips_.find(recipe_ship); recipe != capture_clips_.end())
+                capture_clips_.insert_or_assign(ship, recipe->second);
+            else capture_clips_.erase(ship);
             live_alternate_clips_[ship] = copy_clip(live_alternate_clips_[recipe_ship]);
             live_bounds_[ship] = live_bounds_[recipe_ship];
             live_hull_bounds_[ship] = live_hull_bounds_[recipe_ship];
@@ -2403,7 +2489,7 @@ std::uint64_t SpacePopulation::arrival_ahead_begin(const vfs::Vfs& filesystem, c
                 if (ship.construction) placed_unit.surfaces = scene::construction_surfaces(cache.access(), placed_unit.model_path);
                 placed_unit.scene_ordinal = 0;
                 placed_unit.entity_id = 1;
-                const auto decision = classify_composed_unit(placed_unit, effective.value(), resolve, ship.ability_proxy_owner, mesh_detail);
+                const auto decision = classify_composed_unit(placed_unit, effective.value(), resolve, ship.ability_proxy_owner, mesh_detail, *placed_map.kind);
                 if (decision.role != scene::SpaceRole::drawn) continue;
                 plan.drawn = true;
                 // The surfaces the append draws, in its order: drawn surfaces, then the hidden damage decals.

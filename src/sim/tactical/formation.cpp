@@ -104,7 +104,8 @@ struct Mapped {
             failure = hits.error();
             return anchor;
         }
-        bool free = (hits.value() & filter) == 0;
+        // FM-05: a point off the map is not free either (MV-52).
+        bool free = (hits.value() & filter) == 0 && on_map(point.x, point.y, world.map_bounds);
         for (const auto& [other, other_radius] : placed) {
             if (!free) break;
             free = !(length3(calc, minus3(calc, point, other)) < calc.add(r, other_radius));

@@ -2,6 +2,7 @@
 #include "viewer_mounted_mods.hpp"
 
 #include "galactic_lobby_backend.hpp"
+#include "lobby_early_prepare.hpp"
 
 namespace eawr::presentation::godot_backend {
 void EawrLanLobby::fill_host_seats() {
@@ -148,8 +149,14 @@ void EawrLanLobby::configure_staging() {
     configure_galactic_content();
     match_->configure_factions(scene::faction_order(*content->catalog));
     match_->configure_map_resolver(resources_->resolve_map);
+    const auto kept = std::make_shared<LobbyPreparation>();
+    match_->keep_battle_preparation(kept);
     match_->configure_lobby(impl_->name, impl_->colour, resources_->maps,
-        [content](const skirmish::FixtureOptions& options) -> core::Result<sim::tactical::TacticalSetup> {
+        [content, kept, budget = skirmish_early_model_budget()](const skirmish::FixtureOptions& options)
+            -> core::Result<sim::tactical::TacticalSetup> {
+            // The whole of the battle's first load stages, kept for the battle started from this room.
+            if (auto setup = prepare_lobby_battle(*kept, content, options, budget))
+                return core::Result<sim::tactical::TacticalSetup>::success(std::move(*setup));
             auto fixture = skirmish::fixture_from_options(options, *content->filesystem, *content->catalog);
             if (!fixture) return core::Result<sim::tactical::TacticalSetup>::failure(fixture.error());
             // Multiplayer: the model facts store is neither read nor written (every option change prepares again).
@@ -212,6 +219,7 @@ void EawrLanLobby::open_staging(const bool host, const std::string& game, const 
         state.preview->set_position(rect.position);
         state.preview->set_size(rect.size);
         dialog.frame->add_child(state.preview);
+        state.galaxy_rect = rect;
         // #4553: a Galactic Conquest room shows the campaign's description (retail has none on this screen; the owner asked
         // for one). The room's roster refresh places it under the player rows.
         auto* description = memnew(EawrUiLabel);

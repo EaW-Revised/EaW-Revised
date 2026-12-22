@@ -23,6 +23,7 @@
 #include "ui/message_box_view.hpp"
 #include "ui/theme_builder.hpp"
 #include "ui/staging_preview.hpp"
+#include "galaxy_preview.hpp"
 
 #include "eawr/assets/assets.hpp"
 #include "eawr/core/build_identity.hpp"
@@ -398,6 +399,12 @@ struct EawrLanLobby::PageState final {
     EawrLobbyGameList* game_list{};
     TextureRect* preview{};
     StagingPreview start_icons;
+    // WGP-73: a Galactic Conquest room's campaign preview, built over the image slot once the galactic data is in. The data is
+    // held here: the component reads it.
+    std::shared_ptr<const eawr::data::galactic::GalacticData> galaxy_data;
+    std::optional<GalaxyPreview> galaxy;
+    Rect2 galaxy_rect;
+    std::string galaxy_campaign; // what the component was last asked to draw, for the probe
     std::string preview_variation{"EawrUi"};
     std::string preview_role{"Global_Default"}; // the font role the dialog authors for the preview gadget
     std::map<std::string, ColorRect*> accept_icons;

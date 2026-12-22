@@ -49,7 +49,7 @@ namespace session_detail {
 // FO-05, FO-06 (#452): an attack-move or guard of a point flies there as a move, of a unit
 // follows it as an escort; either drops the target and sets the ranges the squadron diverts within.
 void apply_squadron_order(SquadronState& state, const CommandPayload& payload, const math::Vec3& position,
-    const SquadronTable& table) {
+    const SquadronTable& table, const MapBox& box) {
     if (std::holds_alternative<FacePayload>(payload)) return; // FO-03: preserve the current path.
     state.attack_path.reset(); // ordinary replacement orders discard accepted attack geometry
     state.group_order.reset(); // FM-28: a new order replaces the group order an escort held
@@ -62,7 +62,8 @@ void apply_squadron_order(SquadronState& state, const CommandPayload& payload, c
     // FM-25 (#687, walk 1 WSQ-11, WSQ-39): every order but a face gives the idle cell up; a stop
     // holds its point without one until the squadron next reverts to idle.
     if (!std::holds_alternative<FacePayload>(payload)) state.idle_cell.reset();
-    const auto fly_to = [&](const math::Vec3& destination) {
+    const auto fly_to = [&](const math::Vec3& requested) {
+        const auto destination = clamp_move_destination(requested, box);
         state.mode = SquadronMode::move;
         state.move_origin = here;
         state.anchor = {destination.x, destination.y, layer_z};

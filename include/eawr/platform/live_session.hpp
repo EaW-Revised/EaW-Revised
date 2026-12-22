@@ -18,6 +18,7 @@
 #include "eawr/sim/tactical/motion.hpp"
 #include "eawr/sim/tactical/land_movement.hpp"
 #include "eawr/sim/tactical/replay.hpp"
+#include "eawr/sim/tactical/land_garrison_pointer.hpp"
 #include "eawr/sim/tactical/snapshot.hpp"
 #include "eawr/sim/tactical/damage.hpp"
 #include "eawr/sim/tactical/types.hpp"
@@ -146,6 +147,8 @@ struct LiveLandMemberMotion {
     sim::EntityId squad_object{};
     // Integral logical ticks in the current DEPLOY or UNDEPLOY, including a held pose.
     std::uint64_t deployment_ticks{};
+    std::uint8_t stop_variant{};
+    sim::math::Fixed stop_frame{}, stop_step{};
 };
 // LC-51, LR5-05..18. Owner status, never a render instance. Waiting is hidden.
 // The session-wide sequence would disclose other players' arrivals. Leave it and
@@ -533,6 +536,10 @@ public:
     // One completed-world read on a land command click only. Never polled by hover.
     [[nodiscard]] std::vector<sim::EntityId> land_garrison_units(sim::tactical::PlayerId player,
         sim::EntityId host, sim::tactical::OrderKind order, std::span<const sim::EntityId> selected) const;
+    // LR8-20: the answer of TacticalSession::land_garrison_pointer, or nothing while the battle is stepping; a
+    // pointer question never waits for it.
+    [[nodiscard]] std::optional<sim::tactical::LandGarrisonPointer> land_garrison_pointer(sim::tactical::PlayerId player,
+        sim::EntityId host, std::span<const sim::EntityId> selected) const;
     [[nodiscard]] std::optional<LiveLandMotion> land_motion() const;
     // LC-48: whole companies still charged before passenger handoff. Only the
     // configured landing owner and the economy snapshot's exact tick qualify.

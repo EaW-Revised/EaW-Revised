@@ -1745,13 +1745,19 @@ void GalacticMode::State::refresh_transit_visibility(const sim::galactic::Galact
     if (!reveal_type_ranges) {
         reveal_type_ranges.emplace();
         if (audio_catalog) {
-            for (const auto& [id, name] : production_names)
-                if (const auto type = audio_catalog->resolve(name, data::Category::game_object))
-                    if (const auto* field = type.value().value("Hyperspace_Fleet_Reveal_Range")) {
-                        data::tag_trace::used(field->value);
-                        if (const auto range = authored_range(field->value.raw_text); range && *range > 0)
-                            reveal_type_ranges->emplace(id, *range);
-                    }
+            for (const auto& [id, name] : production_names) {
+                const auto add = [&, id = id](const data::XmlNode& tag) {
+                    data::tag_trace::used(tag);
+                    if (const auto range = authored_range(tag.raw_text); range && *range > 0)
+                        reveal_type_ranges->emplace(id, *range);
+                };
+                // The art pass kept the tag of every type it resolved; a name it does not hold is resolved here.
+                if (const auto art = production_art.find(name); art != production_art.end() && art->second.kept_tags) {
+                    if (const auto& tag = art->second.kept_tags->fleet_reveal_range) add(*tag);
+                } else if (const auto type = audio_catalog->resolve(name, data::Category::game_object)) {
+                    if (const auto* field = type.value().value("Hyperspace_Fleet_Reveal_Range")) add(field->value);
+                }
+            }
             for (const auto& planet : metadata.planets)
                 if (const auto type = audio_catalog->resolve(planet.name, data::Category::game_object))
                     if (const auto* field = type.value().value("Hyperspace_Fleet_Reveal_Range")) {

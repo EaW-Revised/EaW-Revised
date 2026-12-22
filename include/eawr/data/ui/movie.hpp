@@ -12,6 +12,7 @@
 #include "eawr/core/result.hpp"
 #include "eawr/vfs/vfs_fwd.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <array>
 #include <span>
@@ -102,6 +103,26 @@ private:
     static constexpr std::array<std::string_view, 3> slots_{"Logo1", "Logo2", "Logo3"};
     std::size_t index_{};
     bool cannot_skip_{};
+};
+
+// FES-16: a decoded startup movie that has shown no first picture after this long is skipped, so a decoder that neither
+// delivers nor fails cannot hold the main menu behind the black movie layer.
+inline constexpr double startup_movie_first_picture_seconds = 3.0;
+// The most one frame counts towards that wait: a single long main-thread stall never skips a movie that works.
+inline constexpr double startup_movie_wait_step_seconds = 0.5;
+class StartupMovieWait {
+public:
+    void reset() noexcept { waited_ = 0.0; }
+    // Once per frame of a decoded movie: `frame_seconds` since the previous frame, `shown` whether a picture of this
+    // movie has been on screen. True when the movie is overdue.
+    [[nodiscard]] bool overdue(const double frame_seconds, const bool shown) noexcept {
+        if (shown) return false;
+        waited_ += std::clamp(frame_seconds, 0.0, startup_movie_wait_step_seconds);
+        return waited_ >= startup_movie_first_picture_seconds;
+    }
+
+private:
+    double waited_{};
 };
 
 // Resolves `name` (ASCII case-insensitive; a later declaration of the same

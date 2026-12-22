@@ -480,4 +480,11 @@ void SpacePopulation::write_report(std::ostream& output, const std::string_view 
                  "environment and its SH irradiance on every hull; the sky adapter stays unshaded and casts no shadow")
            << "},\n";
 }
+void SpacePopulation::prefetch_textures(GodotRenderer& renderer, const std::set<std::string>& objects) const {
+    const std::size_t count = std::min(hull_surface_assets_.size(), options_.placed_ships.size());
+    for (std::size_t ship = 0; ship < count; ++ship) {
+        if (objects.contains(options_.placed_ships[ship].object_id)) renderer.prefetch_textures(hull_surface_assets_[ship]);
+    }
+}
+
 } // namespace eawr::presentation::godot_backend

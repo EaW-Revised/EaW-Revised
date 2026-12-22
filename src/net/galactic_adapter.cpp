@@ -43,6 +43,7 @@ EAWR_GALACTIC_POLICY(ProductionCommand, human_wire);
 EAWR_GALACTIC_POLICY(SellObject, human_wire);
 EAWR_GALACTIC_POLICY(SeatLeave, human_wire); // a seat leaves itself; the session service synthesizes the rest
 EAWR_GALACTIC_POLICY(SeatRejoin, engine_only); // trusted session service only (held-seat rejoin is GCMP-15)
+EAWR_GALACTIC_POLICY(SeatKick, human_wire); // the host alone (checked in authorize)
 EAWR_GALACTIC_POLICY(JoinBattleSide, human_wire);
 EAWR_GALACTIC_POLICY(BattleViewReady, human_wire); // #8449: a human seat reports its own loaded battle view
 EAWR_GALACTIC_POLICY(RecheckOrbit, engine_only); // script-only dispatch (WGM-154)
@@ -285,6 +286,9 @@ core::Result<galactic::GameCommand> GalacticSessionAdapter::authorize(const Seat
     }
     if (galactic_payload_authority(payload) != GalacticPayloadAuthority::human_wire)
         return fail_with<galactic::GameCommand>(session_errors::admission, "engine-only payload cannot cross the human wire");
+    // #11147: only the host removes a player. A batch carries its sender's own seat, so a forged one is refused here too.
+    if (std::holds_alternative<galactic::SeatKick>(payload) && (options_.host_seat.value == 0 || input.key.seat != options_.host_seat))
+        return fail_with<galactic::GameCommand>(session_errors::admission, "only the host removes a player");
     if (!debug_commands_ && (std::holds_alternative<galactic::DebugSetPlanetOwner>(payload)
         || std::holds_alternative<galactic::DebugSetFleetOrbit>(payload)))
         return fail_with<galactic::GameCommand>(session_errors::admission, "debug commands are off in this session");

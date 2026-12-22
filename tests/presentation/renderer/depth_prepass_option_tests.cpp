@@ -1,3 +1,4 @@
+#include "gpu_reset.hpp"
 #include "depth_prepass_option.hpp"
 
 #include <iostream>
@@ -28,6 +29,16 @@ bool rejected(const DepthPrepassOption& option) { return !option.value.has_value
 } // namespace
 
 int main() {
+    using eawr::presentation::godot_backend::lost_gpu_device;
+    expect(lost_gpu_device("drivers/d3d12", "Can't create buffer of size: 8064, error 0x887a0005."), "removed");
+    expect(lost_gpu_device("d3d12", "DXGI_ERROR_DEVICE_REMOVED"), "symbolic removal");
+    expect(lost_gpu_device("vulkan", "VK_ERROR_DEVICE_LOST"), "symbolic loss");
+    expect(lost_gpu_device("vulkan", "Vulkan device was lost. This could be due to a driver issue"), "fatal submit");
+    expect(lost_gpu_device("vulkan", "Couldn't create Vulkan render pass (VkResult error -4)."), "numeric loss");
+    expect(!lost_gpu_device("vulkan", "VkResult error -40"), "different result");
+    expect(!lost_gpu_device("game", "VK_ERROR_DEVICE_LOST"), "unrelated source");
+    expect(!lost_gpu_device("d3d12", "error 0x8007000e"), "out of memory");
+
     expect(!select({}).value.has_value() && clean(select({})), "no arguments leave the project setting in charge");
     expect(!select({"--eawr-report", "x.json"}).value.has_value() && clean(select({"--eawr-report", "x.json"})),
            "unrelated options are ignored");

@@ -525,7 +525,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
                 ? *authored.close_enough_angle : game_angle;
             if (!sim::math::try_divide(close_enough, Fixed::from_raw(360 * Fixed::scale), p.close_enough_angle))
                 return fail(member.type, "Close_Enough_Angle_For_Move_Start", "angle conversion overflows");
-            // LR13-17 (#6115): a Walk_Transition member holds the walk until its MOVESTART clip is almost finished: the clip
+            // LR13-17: a Walk_Transition member stays in starting until its MOVESTART clip is almost finished: the clip
             // has its stored frame count minus 2 frames to play, at its own frame rate times Max_Speed /
             // Movement_Animation_Speed (a ratio of 1 when the animation speed is zero or absent). The wait is whole logical
             // frames, rounded up and one frame short (the almost-finished test reads the rate multiplier in clip frames early, which is one frame of playback). A model
@@ -535,6 +535,19 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
                 if (authored.start_clip_frames > 2) {
                     Fixed playback = Fixed::from_integer(1).value(), clip_rate, clip_seconds;
                     const auto animation_speed = authored.movement_animation_speed.value_or(Fixed{});
+                    // LR13-17/24: the start clip also supplies the physical ramp.
+                    // Use the effective speed per frame and the scaled animation
+                    // reference. Acceleration uses every stored frame, unlike the
+                    // almost-finished clock below.
+                    if (equal(member.locomotor, "WALK_LOCOMOTOR") && animation_speed > Fixed{} && scale > Fixed{} && speed > Fixed{}) {
+                        const auto reference = land_saturated_product(animation_speed, scale);
+                        const auto top = land_saturated_product(speed, *multiplier);
+                        Fixed ratio, increment;
+                        if (reference > Fixed{} && sim::math::try_divide(top, reference, ratio)
+                            && sim::math::try_divide(land_saturated_product(top, ratio),
+                                Fixed::from_integer(authored.start_clip_frames).value(), increment) && increment > Fixed{})
+                            p.acceleration = land_saturated_product(increment, acceleration_factor);
+                    }
                     if (animation_speed > Fixed{} && speed > Fixed{} && !sim::math::try_divide(speed, animation_speed, playback))
                         return fail(member.type, "Movement_Animation_Speed", "animation playback ratio overflows");
                     if (!sim::math::try_multiply(authored.start_clip_fps, playback, clip_rate) || clip_rate <= Fixed{}
@@ -544,6 +557,33 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
                         (clip_seconds.raw() * static_cast<std::int64_t>(logical_frames_per_second) + Fixed::scale - 1) / Fixed::scale, std::int64_t{1} << 20);
                     p.start_clip_ticks = static_cast<std::uint32_t>(std::max<std::int64_t>(frames - 1, 0));
                 }
+            }
+            // LR13-18: a complete movement cycle and at least one end clip enable phase-aware braking.
+            if (p.walk_transition && equal(member.locomotor, "WALK_LOCOMOTOR") && authored.stride_frames[1]
+                && speed > Fixed{} && scale > Fixed{} && authored.movement_animation_speed.value_or(Fixed{}) > Fixed{}) {
+                const auto reference = land_saturated_product(*authored.movement_animation_speed, scale);
+                const auto top = land_saturated_product(speed, *multiplier);
+                Fixed ratio;
+                if (!sim::math::try_divide(top, reference, ratio))
+                    return fail(member.type, "Movement_Animation_Speed", "stride ratio overflows");
+                auto& walker = output.walker;
+                if (authored.stopped_rate_of_turn.value_or(Fixed{}) > Fixed{}) {
+                    Fixed stopped_degrees;
+                    if (!convert(*authored.stopped_rate_of_turn, frame_rate, stopped_degrees)
+                        || !sim::math::try_divide(stopped_degrees, Fixed::from_raw(360 * Fixed::scale), walker.pivot_rate))
+                        return fail(member.type, "Stopped_Rate_Of_Turn", "pivot rate overflows");
+                }
+                for (std::size_t i = 0; i < walker.frames.size() && authored.stride_frames[i]; ++i) {
+                    walker.frames[i] = authored.stride_frames[i];
+                    if (!sim::math::try_divide(land_saturated_product(authored.stride_fps[i], ratio), frame_rate,
+                            walker.steps[i]) || walker.steps[i] <= Fixed{})
+                        return fail(member.type, "Movement_Animation_Speed", "invalid stride clock");
+                }
+                // The first stop variant supplies the path planner's braking horizon before a phase is chosen.
+                Fixed decrement;
+                if (walker.frames[1] && sim::math::try_divide(land_saturated_product(top, ratio),
+                        Fixed::from_integer(walker.frames[1]).value(), decrement) && decrement > Fixed{})
+                    p.deceleration = land_saturated_product(decrement, acceleration_factor);
             }
             // Preserve the exact terrain name used for lookup by the session.
             const auto movement_bits = movement->bits;
@@ -595,6 +635,50 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
         auto abilities = units::land_ability_table(narrowed, inputs.content_errors, &ability_notes);
         if (!abilities) return Result::failure(abilities.error());
         result.abilities = std::move(abilities).value();
+        // WLAB-34: both ends must resolve in this selection. A dangling clone
+        // reference must never manufacture a commandable vehicle.
+        for (const auto& unit : narrowed.units) {
+            const auto body = type_id(unit.id);
+            const auto bind_control = [&](const auto& rule, auto& rows) {
+                if (!rule) return;
+                LandSessionContent::CrowdControl row{{}, rule->categories, rule->minimum, rule->maximum,
+                    rule->chance, rule->length_fraction, rule->end_speed_fraction, rule->travel, rule->duration,
+                    rule->drop, rule->pull, rule->cancel_on_move};
+                for (const auto& target : rule->targets) row.targets.push_back(type_id(target));
+                std::sort(row.targets.begin(), row.targets.end());
+                rows.emplace(body, std::move(row));
+            };
+            bind_control(unit.confusion, result.land.confusion);
+            bind_control(unit.cable, result.land.cables);
+            if (unit.land_bribe) result.land.bribes.emplace(body, *unit.land_bribe);
+            if (unit.conversion_blast) result.land.conversion_blasts.emplace(body,
+                LandSessionContent::ConversionBlast{unit.conversion_blast->radius, unit.conversion_blast->categories});
+            if (unit.tactical_bribe_cost) result.land.bribe_prices.emplace(body, *unit.tactical_bribe_cost);
+            if (!unit.conversion_replacement.empty())
+                result.land.conversion_replacements.emplace(body, type_id(unit.conversion_replacement));
+            if (!unit.vehicle_thief_inside_clone.empty()) {
+                const auto clone = type_id(unit.vehicle_thief_inside_clone);
+                const auto* profile = result.abilities.find(clone);
+                if (body != clone && profile && ability_slot(*profile, AbilityKind::eject_vehicle_thief))
+                    result.land.captured_vehicles.emplace(body, clone);
+            }
+            if (!unit.vehicle_thief) continue;
+            const auto& rule = *unit.vehicle_thief;
+            LandSessionContent::VehicleThief thief{rule.minimum, rule.maximum, rule.chance, {}};
+            for (const auto& target : rule.targets) thief.targets.push_back(type_id(target));
+            std::sort(thief.targets.begin(), thief.targets.end());
+            result.land.vehicle_thieves.emplace(body, std::move(thief));
+        }
+        for (const auto& company : narrowed.land_companies) {
+            const auto root = type_id(company.id);
+            if (company.team_bribe_cost) result.land.bribe_prices.emplace(root, *company.team_bribe_cost);
+            if (!company.hack) continue;
+            const auto& rule = *company.hack;
+            LandSessionContent::Hack hack{type_id(rule.member), rule.frames, rule.minimum, rule.maximum, {}};
+            for (const auto& target : rule.targets) hack.targets.push_back(type_id(target));
+            std::sort(hack.targets.begin(), hack.targets.end());
+            result.land.hacks.emplace(root, std::move(hack));
+        }
         result.land.ability_effects = sim::tactical::make_land_ability_effects(); // #3239: the effects of the kinds G2 carries
         for (const auto& row : ability_notes) result.static_notes.push_back(row.code + ": " + row.message);
     }
@@ -634,7 +718,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
     // permanent swap index when that handler is available (enabled, automatic, an index below the type count; the loader
     // already refused anything above 1).
     {
-        std::map<TypeId, std::optional<std::uint8_t>> rows;
+        std::map<TypeId, sim::tactical::LandSessionContent::WeaponSwap> rows;
         for (const auto& unit : tables.units) {
             const auto key = core::to_lower(unit.id);
             if (unit.projectile_type_count <= 1 || (listed.contains(key) && !chosen.contains(key))) continue;
@@ -642,10 +726,27 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
             if (const auto& swap = unit.permanent_weapon_swap;
                 swap && swap->initially_enabled && swap->automatic && swap->weapon_index < unit.projectile_type_count)
                 permanent = static_cast<std::uint8_t>(swap->weapon_index);
-            rows.emplace(type_id(unit.id), permanent);
+            auto& row = rows.try_emplace(type_id(unit.id)).first->second;
+            row.type = type_id(unit.id);
+            row.permanent = permanent;
+            if (permanent && unit.permanent_weapon_swap->market_purchase_required)
+                row.market_ability = unit.permanent_weapon_swap->name;
         }
-        for (const auto& [type, permanent] : rows) result.land.weapon_swaps.push_back({type, permanent});
+        for (auto& item : rows) result.land.weapon_swaps.push_back(std::move(item.second));
     }
+    for (const auto& unit : tables.units) {
+        if (unit.land_attacks.empty() && !unit.telekinesis_target && !unit.stunnable && !unit.earthquake_target) continue;
+        const auto key = core::to_lower(unit.id);
+        if (listed.contains(key) && !chosen.contains(key)) continue;
+        const auto type = type_id(unit.id);
+        if (unit.telekinesis_target) result.land.telekinesis_targets.push_back(type);
+        if (unit.stunnable) result.land.stunnable_types.push_back(type);
+        if (unit.earthquake_target) result.land.earthquake_targets.push_back(type);
+        if (!unit.land_attacks.empty()) result.land.attacks.emplace(type, unit.land_attacks);
+    }
+    std::sort(result.land.telekinesis_targets.begin(), result.land.telekinesis_targets.end());
+    std::sort(result.land.stunnable_types.begin(), result.land.stunnable_types.end());
+    std::sort(result.land.earthquake_targets.begin(), result.land.earthquake_targets.end());
     // WLAB-08 (#3238): the Force-disabling carriers of the same selection, ascending type, and the window. The constant is in
     // seconds and a value under 0.1 s counts as 0; the stock window of three logical frames is what that leaves. A longer
     // authored time adds its whole logical frames to those three (a reading: the walk gives the stock window only).
@@ -723,9 +824,78 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
     const auto fixed = [&](Fixed value) { number(static_cast<std::uint64_t>(value.raw())); };
     const auto text = [&](const std::string& value) { number(value.size()); bytes.insert(bytes.end(), value.begin(), value.end()); };
     text("land-content-adapter-v10");
+    if (!result.land.vehicle_thieves.empty() || !result.land.captured_vehicles.empty()) {
+        text("vehicle-theft-v1");
+        number(result.land.vehicle_thieves.size());
+        for (const auto& [type, rule] : result.land.vehicle_thieves) {
+            number(type); fixed(rule.minimum); fixed(rule.maximum); fixed(rule.chance);
+            number(rule.targets.size());
+            for (const auto target : rule.targets) number(target);
+        }
+        number(result.land.captured_vehicles.size());
+        for (const auto& [type, clone] : result.land.captured_vehicles) { number(type); number(clone); }
+    }
+    if (!result.land.bribes.empty() || !result.land.hacks.empty() || !result.land.conversion_blasts.empty()) {
+        text("land-conversion-v1");
+        number(result.land.conversion_blasts.size());
+        for (const auto& [type, blast] : result.land.conversion_blasts) { number(type); fixed(blast.radius); number(blast.categories); }
+        number(result.land.hacks.size());
+        for (const auto& [type, hack] : result.land.hacks) {
+            number(type); number(hack.member); number(hack.frames); fixed(hack.minimum); fixed(hack.maximum);
+            number(hack.targets.size());
+            for (const auto target : hack.targets) number(target);
+        }
+        number(result.land.bribes.size());
+        for (const auto& [type, range] : result.land.bribes) { number(type); fixed(range.first); fixed(range.second); }
+        number(result.land.bribe_prices.size());
+        for (const auto& [type, price] : result.land.bribe_prices) { number(type); fixed(price); }
+        number(result.land.conversion_replacements.size());
+        for (const auto& [type, replacement] : result.land.conversion_replacements) { number(type); number(replacement); }
+    }
+    if (!result.land.confusion.empty() || !result.land.cables.empty()) {
+        text("land-crowd-control-v1");
+        for (const auto* rows : {&result.land.confusion, &result.land.cables}) {
+            number(rows->size());
+            for (const auto& [type, rule] : *rows) {
+                number(type); number(rule.categories); fixed(rule.minimum); fixed(rule.maximum);
+                fixed(rule.chance); fixed(rule.length_fraction); fixed(rule.end_speed_fraction);
+                number(rule.travel); number(rule.duration); number(rule.drop); number(rule.pull); number(rule.cancel_on_move);
+                number(rule.targets.size());
+                for (const auto target : rule.targets) number(target);
+            }
+        }
+    }
     number(result.land.force_disablers.size());
     for (const auto& row : result.land.force_disablers) { number(row.type); fixed(row.range); }
     number(result.land.force_disable_frames);
+    if (!result.land.attacks.empty() || !result.land.telekinesis_targets.empty()) {
+        text("land-attacks-v3");
+        number(result.land.earthquake_targets.size());
+        for (const auto type : result.land.earthquake_targets) number(type);
+        number(result.land.stunnable_types.size());
+        for (const auto type : result.land.stunnable_types) number(type);
+        number(result.land.telekinesis_targets.size());
+        for (const auto type : result.land.telekinesis_targets) number(type);
+        number(result.land.attacks.size());
+        for (const auto& [type, attacks] : result.land.attacks) {
+            number(type); number(attacks.size());
+            for (const auto& attack : attacks) {
+                number(static_cast<std::uint8_t>(attack.kind)); text(attack.name);
+                number(attack.filter.applicable_categories); number(attack.filter.excluded_categories);
+                number(attack.filter.applicable_types.size());
+                for (const auto id : attack.filter.applicable_types) number(id);
+                number(attack.filter.excluded_types.size());
+                for (const auto id : attack.filter.excluded_types) number(id);
+                fixed(attack.range.activation_min.value_or(Fixed{})); fixed(attack.range.activation_max.value_or(Fixed{}));
+                fixed(attack.amount); fixed(attack.percentage); fixed(attack.radius); fixed(attack.chance);
+                number(attack.interval); number(attack.travel); number(attack.terminate_on_move);
+                number(attack.duration); number(attack.max_victims); number(attack.heal); number(attack.charge_frames);
+                number(static_cast<std::uint8_t>(attack.style)); number(attack.attach_frame); number(attack.damage_frame);
+                fixed(attack.heal_amount); fixed(attack.arc_width); fixed(attack.arc_min); fixed(attack.arc_max);
+                number(attack.reverse_sweep);
+            }
+        }
+    }
     number(result.static_objects.size());
     for (const auto& row : result.static_objects) {
         number(row.type); fixed(row.width); fixed(row.height); fixed(row.x_offset); fixed(row.y_offset);
@@ -750,6 +920,11 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
             if (member.formation_spacing) fixed(*member.formation_spacing);
             fixed(member.hard_x); fixed(member.hard_y);
             const auto& p = member.locomotion;
+            if (member.walker.frames[1]) {
+                fixed(member.walker.pivot_rate);
+                for (const auto frames : member.walker.frames) number(frames);
+                for (const auto step : member.walker.steps) fixed(step);
+            }
             fixed(p.secondary_angle); fixed(p.secondary_min); fixed(p.secondary_max); fixed(p.secondary_in_place);
             fixed(p.maximum_speed); fixed(p.acceleration); fixed(p.deceleration); fixed(p.turn_rate); fixed(p.radius); fixed(p.min_speed_fraction_for_turn); fixed(p.close_enough_angle); number(p.start_clock); number(p.start_clip_ticks); number(p.walk_transition); number(static_cast<std::uint8_t>(p.collision_class));
         }

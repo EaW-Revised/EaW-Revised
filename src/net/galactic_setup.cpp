@@ -490,6 +490,7 @@ const SaveManifest* GalacticCheckpointTransfer::manifest() const { return impl_-
 std::shared_ptr<const Bytes> GalacticCheckpointTransfer::restored_bytes() const noexcept {
     return impl_->view.restored && !impl_->view.refusal ? impl_->staged : nullptr;
 }
+void GalacticCheckpointTransfer::detach(MessageTransport& transport) { impl_->release_floors(transport); }
 void GalacticCheckpointTransfer::reset() {
     if (impl_->pinned_via && impl_->any_pinned()) impl_->release_floors(*impl_->pinned_via);
     const auto epoch = impl_->high_epoch; const auto recovery_only = impl_->recovery_only;

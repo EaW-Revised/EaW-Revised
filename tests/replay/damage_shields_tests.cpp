@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iostream>
 #include <optional>
 #include <string>
 #include <utility>
@@ -585,6 +586,82 @@ void test_recharge_phase() {
     }
     std::sort(phases.begin(), phases.end());
     expect(std::unique(phases.begin(), phases.end()) - phases.begin() > 1, "DG-13: units recharge on different phases");
+}
+
+// The Overseer's numbers (Remake 4.0: 6000 shield, refresh 1500, 2.0 s interval = 60 frames, exchange rate 1.0,
+// big energy pool) take a burst of 5 hits of 600 on shield-and-hull, then nothing. The shield value per tick is
+// printed as "OVERSEER-REGEN tick shield" when it changes, for the side-by-side with the original's recording.
+// Pins: recharge needs no post-hit delay (the first tick comes inside one interval of the hit), every tick adds
+// exactly Shield_Refresh_Rate, ticks are 60 frames apart.
+void overseer_regen_case(const std::int64_t damage, const char* const label, const bool hit_while_depleted = false) {
+    auto tables = durability();
+    auto& ship = tables.profiles[1];
+    ship.max_shields = units(6000);
+    ship.max_hull = units(12000);
+    ship.shield_refresh = units(1500);
+    ship.powered = true;
+    ship.max_energy = units(99999);
+    ship.energy_refresh = units(9999);
+    tables.damage->shield_recharge_frames = 60;
+    tables.damage->energy_to_shield = units(1);
+    tables.damage->depleted_disable_seconds = units(4);
+    tactical::TacticalReplay replay;
+    replay.setup = setup({unit(1, frigate_type, 1, at(0, 0))});
+    for (std::uint32_t hit = 0; hit < 5; ++hit) {
+        replay.commands.push_back({{hit * 3, 1, hit}, {1}, tactical::DamagePayload{units(damage), tactical::hull_target}});
+    }
+    if (hit_while_depleted) {
+        // Fire that keeps arriving during the 4 s wait, up to just before it ends.
+        for (std::uint32_t hit = 0; hit < 7; ++hit) {
+            replay.commands.push_back({{30 + hit * 15, 1, 5 + hit}, {1},
+                tactical::DamagePayload{units(100), tactical::hull_target}});
+        }
+    }
+    replay.final_tick_count = 420;
+    auto created = tactical::TacticalSession::from_replay(replay, sensors(), tables, {}, std::nullopt, {});
+    expect(static_cast<bool>(created), "overseer regen session is created");
+    if (!created) return;
+    auto value = std::move(created).value();
+    const eawr::sim::InlineExecutor executor;
+    std::vector<std::uint64_t> ticks;
+    std::int64_t previous = value.durability_state(1)->shields.raw();
+    bool exact = true;
+    for (std::uint64_t tick = 0; tick < replay.final_tick_count; ++tick) {
+        auto stepped = value.step(executor);
+        expect(static_cast<bool>(stepped), "overseer regen step succeeds");
+        if (!stepped) break;
+        const auto now = value.durability_state(1)->shields.raw();
+        if (now != previous) {
+            std::cout << label << ' ' << stepped.value().completed_tick << ' ' << static_cast<double>(now) / one << '\n';
+            if (now > previous && now - previous != 1500 * one && now != 6000 * one) exact = false;
+            // Ticks during the burst, before the shield empties, do not count towards the wait.
+            if (now == 0) ticks.clear();
+            // DG-15: the lockout tick up to the 0.25-point cap is not a visible regeneration.
+            if (now - previous > one) ticks.push_back(stepped.value().completed_tick);
+        }
+        previous = now;
+    }
+    if (damage > 1000) {
+        // Full depletion: no regeneration for Depleted_Shield_Disable_Time (4 s, 120 frames) after the emptying hit,
+        // then the first tick within one interval.
+        expect(!ticks.empty() && ticks.front() >= 120 && ticks.front() <= 12 + 120 + 60,
+            "overseer regen: a depleted shield waits 4 s, then the next tick");
+        for (std::size_t k = 1; k < ticks.size(); ++k) {
+            expect(ticks[k] - ticks[k - 1] == 60, "overseer regen: ticks 60 frames apart after depletion");
+        }
+        return;
+    }
+    bool spaced = ticks.size() >= 3;
+    for (std::size_t k = 1; k < ticks.size(); ++k) spaced = spaced && ticks[k] - ticks[k - 1] == 60;
+    expect(!ticks.empty() && ticks.front() <= 12 + 60, "overseer regen: the first tick comes within one interval of the burst, no post-hit delay");
+    expect(spaced && exact, "overseer regen: ticks 60 frames apart, each adding Shield_Refresh_Rate (1500) up to the maximum");
+}
+
+void test_overseer_regen_trace() {
+    overseer_regen_case(600, "OVERSEER-REGEN");
+    overseer_regen_case(1500, "OVERSEER-DEPLETE");
+    // Depleted_Shield_Damage_Increment 0: hits during the wait do not restart it (the pins above still hold).
+    overseer_regen_case(1500, "OVERSEER-DEPLETE-HIT", true);
 }
 
 

@@ -7,6 +7,7 @@
 #include "live_session_options.hpp"
 #include "load_job.hpp"
 #include "live_session_slots.hpp"
+#include "live_tick_reuse.hpp"
 #include "hangar_warm_plan.hpp"
 #include "live_session_economy_view.hpp"
 #include "live_session_lan.hpp"
@@ -26,8 +27,9 @@
 #include "eawr/data/xml_fwd.hpp"
 #include "eawr/platform/live_session.hpp"
 #include "eawr/platform/tactical_feed.hpp"
-#include "eawr/presentation/animation/land_locomotion_clips.hpp"
+#include "eawr/presentation/animation/land_blend.hpp"
 #include "eawr/presentation/animation/unit_clips.hpp"
+#include "eawr/presentation/audio/animation_sfx.hpp"
 #include "eawr/presentation/camera/retreat_flight.hpp"
 #include "eawr/presentation/effects/light_effect.hpp"
 #include "eawr/presentation/live/unit_fade.hpp"
@@ -49,6 +51,7 @@
 #include "eawr/presentation/ui/time_controls.hpp"
 #include "eawr/presentation/ui/minimap.hpp"
 #include "eawr/presentation/ui/occlusion_silhouette.hpp"
+#include "eawr/presentation/ui/pads.hpp"
 #include "eawr/sim/math/geometry.hpp"
 #include "eawr/sim/tactical/replay.hpp"
 #include "eawr/skirmish/start.hpp"
@@ -109,6 +112,13 @@ class BattlePreparation;
 // enemy cannot be selected or ordered.
 class LiveSessionView final {
 public:
+    [[nodiscard]] std::uint32_t land_host_slots(sim::tactical::TypeId type) const {
+        if (!land_content_) return 0;
+        const auto& rows = land_content_->land.garrisons;
+        const auto it = std::lower_bound(rows.begin(), rows.end(), type,
+            [](const auto& row, const auto key) { return row.type < key; });
+        return it != rows.end() && it->type == type && it->data.host ? it->data.slots : 0;
+    }
     [[nodiscard]] std::shared_ptr<const sim::tactical::LandTerrain> land_terrain() const {
         return land_content_ ? land_content_->land_terrain : nullptr;
     }
@@ -132,6 +142,11 @@ public:
     // No intent leaves the ordinary path in charge. An empty unit list consumes a refused host click.
     [[nodiscard]] std::optional<ui::TacticalIntent> land_garrison_click(const ui::BattleUnit& hit, ui::RightRelease gesture,
         ui::OrderMode mode, ui::Modifiers modifiers, std::span<const sim::EntityId> selected);
+    // LR8-20: whether a click on this body would enter or leave a garrison, for the pointer.
+    [[nodiscard]] sim::tactical::LandGarrisonPointer land_garrison_pointer(const ui::BattleUnit& hit,
+        std::span<const sim::EntityId> selected) const;
+    // LR8-18: an ally's community-property body, which the player may enter but does not own.
+    [[nodiscard]] bool land_garrison_allied(const ui::BattleUnit& hit) const;
     [[nodiscard]] bool finished_successfully() const noexcept {
         return finished_ && finish_status_ == "stopped" && simulation_error_.empty() && headless_equal_.value_or(true);
     }
@@ -585,18 +600,20 @@ public:
         bool retained_model{};
     };
     [[nodiscard]] const std::map<sim::EntityId, RadarMemory>& radar_memories() const noexcept { return radar_memories_; }
+    // MM-24: standalone land capture models can lack a unit-table row. Only build
+    // pads inherit the empty-pad display gate after leaving neutral ownership.
+    [[nodiscard]] bool standalone_land_point(sim::tactical::TypeId type) const {
+        if (!land_content_ || !land_capture_models_.contains(type)) return false;
+        const auto* point = economy_.pads.point(type);
+        return point && point->captures && !point->build_pad;
+    }
     [[nodiscard]] presentation::ui::MinimapLiveState radar_state(sim::EntityId entity) const {
         presentation::ui::MinimapLiveState state;
         const auto* instance = snapshot_index_.instance(entity);
         state.alive = instance != nullptr;
         state.limbo = instance && instance->arrival_hidden();
         // MM-12 / TL-14: a model a script hid gets no live blip either.
-        // MM-24: a static capture model can lack a unit-table row. Once captured
-        // it no longer takes the neutral shortcut in pad_visible(). Only a build
-        // pad should then inherit that gate on the land radar.
-        const auto* point = land_content_ && instance && land_capture_models_.contains(instance->type_id)
-            ? economy_.pads.point(instance->type_id) : nullptr;
-        const bool standalone_point = point && point->captures && !point->build_pad;
+        const bool standalone_point = instance && standalone_land_point(instance->type_id);
         state.model_hidden = snapshot_index_.is_script_hidden(entity) || (!standalone_point && !pad_visible(entity));
         state.radar_faded = !options_.reveal && !fade_.opacity(entity).has_value();
         state.replay = options_.fixture == "replay";
@@ -610,10 +627,18 @@ public:
     [[nodiscard]] const sim::tactical::PadView* pad_view(sim::EntityId entity) const noexcept;
     // #7192: whether the entity has a model slot of its own (a structure the map composes statically has none); report only.
     [[nodiscard]] bool has_model_slot(const sim::EntityId entity) const { return land_ship_of(entity).has_value(); }
+    [[nodiscard]] std::optional<std::size_t> model_slot(const sim::EntityId entity) const { return land_ship_of(entity); }
     // #7192: the capture colorization this pad's model was last given (report only), or null.
     [[nodiscard]] const std::array<float, 3>* pad_tint(const sim::EntityId entity) const noexcept {
         const auto found = pad_tints_.find(entity);
         return found == pad_tints_.end() ? nullptr : &found->second;
+    }
+    // WBP-55: the clip a capture point's crest was last given, as "idle:<faction>" or "transition:<faction>" (report only).
+    [[nodiscard]] std::string pad_crest(const sim::EntityId entity) const {
+        const auto found = pad_clips_.find(entity);
+        if (found == pad_clips_.end()) return {};
+        const std::string faction = player_faction(found->second.faction_of);
+        return (found->second.transition ? "transition:" : "idle:") + (faction.empty() ? std::string("Neutral") : faction);
     }
     // K1203: the capture rule the session holds for a type (report only), or null.
     [[nodiscard]] const sim::tactical::CaptureProfile* capture_profile(sim::tactical::TypeId type) const noexcept {
@@ -775,6 +800,40 @@ public:
     [[nodiscard]] const InfantryAim* infantry_aim(sim::EntityId entity, std::uint64_t tick) const noexcept {
         const auto row = land_playback_.find(entity);
         return row != land_playback_.end() && row->second.tick == tick && row->second.aim.yaw ? &row->second.aim : nullptr;
+    }
+    [[nodiscard]] std::size_t land_flybys_after(sim::EntityId entity, std::uint64_t tick) const noexcept {
+        const auto row = land_playback_.find(entity);
+        if (row == land_playback_.end()) return 0;
+        const auto& starts = row->second.flight.starts;
+        return static_cast<std::size_t>(starts.end() - std::upper_bound(starts.begin(), starts.end(), tick));
+    }
+    // The playback each motion tick advanced a member's clip by, for animation-driven sound (AnimationSFXMaps.txt).
+    struct LandClipSpan {
+        std::uint64_t tick{};
+        const std::string* clip{}; // lowercase .ala stem
+        audio::AnimationClipSpan span;
+    };
+    // AnimationSFXMaps.txt rows of a death clip (ground slam, fall): the clone's clip span at the body.
+    struct DeathClipSpan {
+        std::uint64_t sequence{};
+        sim::EntityId unit{}; // the destroyed unit whose clone plays
+        const std::string* clip{}; // lowercase .ala stem
+        audio::AnimationClipSpan span;
+        sim::math::Vec3 position{};
+    };
+    [[nodiscard]] std::span<const DeathClipSpan> death_clip_spans_after(const std::uint64_t sequence) const noexcept {
+        const auto first = std::upper_bound(death_clip_spans_.begin(), death_clip_spans_.end(), sequence,
+            [](std::uint64_t at, const DeathClipSpan& item) { return at < item.sequence; });
+        return {death_clip_spans_.data() + (first - death_clip_spans_.begin()),
+            static_cast<std::size_t>(death_clip_spans_.end() - first)};
+    }
+    [[nodiscard]] std::span<const LandClipSpan> land_clip_spans_after(sim::EntityId entity, std::uint64_t tick) const noexcept {
+        const auto row = land_playback_.find(entity);
+        if (row == land_playback_.end()) return {};
+        const auto& spans = row->second.clip_spans;
+        const auto first = std::upper_bound(spans.begin(), spans.end(), tick,
+            [](std::uint64_t at, const LandClipSpan& item) { return at < item.tick; });
+        return {&*first, static_cast<std::size_t>(spans.end() - first)};
     }
     struct LandAnimationSample { std::size_t type; float rate; std::uint64_t position; };
     [[nodiscard]] std::optional<LandAnimationSample> land_animation_sample(sim::EntityId entity) const noexcept {
@@ -1163,6 +1222,7 @@ private:
         bool advancing{true};
     };
     std::map<sim::EntityId, PadCaptureProgress> pad_capture_progress_;
+    std::map<sim::EntityId, ui::CapturePointClip> pad_clips_; // WBP-55
     std::map<sim::EntityId, std::uint64_t> pad_empty_since_; // WBP-32 presentation epochs
     std::optional<skirmish::SessionContent> content_;
     sim::tactical::VictoryRules victory_; // #77: the start's victory rules
@@ -1175,6 +1235,12 @@ private:
     std::unique_ptr<ui::CommandSink> input_sink_;
     std::string recovery_input_feedback_;
     std::shared_ptr<platform::TacticalFeed> session_;
+    struct GarrisonPointer { // the last answer, kept while the battle steps
+        sim::EntityId body{};
+        std::vector<sim::EntityId> selected;
+        sim::tactical::LandGarrisonPointer answer{};
+    };
+    mutable GarrisonPointer garrison_pointer_;
     // Owned by session_'s standalone feed for the lifetime of this view.
     const platform::LiveSession* standalone_land_session_{};
     std::vector<BattleScene::PlacedUnit> placed_ships_;
@@ -1186,12 +1252,22 @@ private:
         animation::LandClip active{animation::LandClip::idle};
         animation::LandTurnPhase phase{animation::LandTurnPhase::main};
         std::size_t type{}, outgoing_type{};
-        std::uint64_t position{}, outgoing_position{}, blend_ticks{}, blend_start{}, tick{};
+        std::uint64_t position{}, outgoing_position{}, tick{};
+        animation::LandBlend blend;
         float facing{}, roll{}, rate{1}, outgoing_rate{1};
-        bool initialized{}, blending{}, turning{}, loop{true}, outgoing_loop{true};
+        bool initialized{}, turning{}, loop{true}, outgoing_loop{true};
         units::LandLocomotionData data;
-        bool team{}, bike{}, infantry{};
+        bool team{}, bike{}, infantry{}, flyer{};
+        struct Flight {
+            std::uint64_t tick{};
+            std::vector<std::uint64_t> starts;
+            float course{};
+            sim::math::Fixed facing{};
+            sim::math::Vec2 position{};
+            bool sampled{}, path{}, returning{};
+        } flight;
         InfantryAim aim;
+        std::vector<LandClipSpan> clip_spans; // bounded by the motion catch-up window
         std::uint64_t shot_seen{~std::uint64_t{}}; // the last shot tick this member's clip choice has reacted to
     };
     std::map<sim::EntityId, LandPlayback> land_playback_;
@@ -1225,6 +1301,24 @@ private:
     // and with it the slot's death clone (#458), if its type has one.
     using LaunchSlot = live_session::LaunchSlot;
     std::vector<LaunchSlot> launch_slots_;
+    live::LaunchSlotIndex slot_index_;  // synced from launch_slots_ before each lookup
+    live::SlotRelease slot_release_;
+    // #11183 follow-up: what bind and compose look up for a standing unit, once per snapshot (space battles only:
+    // land playback rebinds members between ticks). Positions, angles and clip times are read every frame.
+    struct BoundUnit final {
+        std::size_t ship{};
+        bool shown{}, hostile{}, neutral{};
+    };
+    struct ComposedUnit final {
+        std::size_t ship{};
+        const sim::tactical::PadView* pad{};  // into the memo's snapshot
+        const sim::tactical::ConstructionState* construction{};  // into presented_construction_, rebuilt per snapshot
+        bool drawn{};
+    };
+    live::TickMemo<BoundUnit> bound_memo_;
+    live::TickMemo<ComposedUnit> composed_memo_;
+    // The last frame's unit poses: the next frame's poses take over their buffers.
+    std::vector<BattleScene::LivePose> spent_poses_;
     using PlacementClone = live_session::PlacementClone;
     std::vector<PlacementClone> placement_clones_;
     std::optional<sim::tactical::TypeId> preview_type_;
@@ -1585,6 +1679,10 @@ private:
     [[nodiscard]] std::optional<CampaignWarmType> hangar_of(sim::tactical::PlayerId owner, const std::string& name,
                                                             std::uint32_t tech) const;
     void plan_field_hangar_warm(const sim::tactical::TacticalSnapshot& snapshot);
+    // Texture look-ahead: the object types that queues, pools and hangars will put on the field.
+    void want_textures(sim::tactical::PlayerId owner, const std::string& name, std::uint32_t tech);
+    std::set<std::string> texture_wanted_;
+    std::pair<std::size_t, std::size_t> texture_asked_{}; // wanted types and placed ships at the last request
     void queue_hangar_job(const HangarWarmWant& want, bool urgent = false);
     // #10181: the hull and death clone a recipe of `craft` composes (the read-ahead's input).
     [[nodiscard]] std::vector<BattleScene::PlacedUnit> staged_recipe(const std::string& craft) const;
@@ -1620,7 +1718,7 @@ private:
                                                            std::optional<std::uint64_t> stepped = std::nullopt);
     // A slot whose unit is no longer in the tactical snapshot, and whose death clone (if any) has
     // left, is free for the next unit of its type (space-purchasing PU-G25).
-    void release_dead_slots(const sim::tactical::TacticalSnapshot& latest);
+    void release_dead_slots(const std::shared_ptr<const sim::tactical::TacticalSnapshot>& latest);
     // #424, #518: the squadron selects and orders as one unit, its team container, from the first
     // snapshot that lists it; its roster stays the one it had then.
     void register_squadron(const sim::tactical::Squadron& squadron, std::uint64_t tick);
@@ -1642,8 +1740,9 @@ private:
     std::map<std::size_t, std::uint32_t> land_point_records_;
     std::vector<sim::tactical::LandMovementMask> land_passability_bits_;
     std::map<sim::tactical::TypeId, std::string> land_object_names_; // every static row's name, for the report and the undrawn log
-    // #7251: the type of every member of every land company the tables hold (the selected ones and those a structure's menu sells).
+    // #7251: member types eligible for growing slots, including the local console's companies.
     std::set<sim::tactical::TypeId> land_member_types_;
+    std::vector<sim::tactical::TypeId> land_console_only_; // sorted, no placement previews
     std::vector<std::uint32_t> land_session_records_; // #6992: map records of the structures the session draws
     std::set<std::pair<sim::tactical::PlayerId, sim::tactical::TypeId>> launch_demand_;
     std::set<std::pair<sim::tactical::PlayerId, sim::tactical::TypeId>> survivor_demand_;
@@ -1679,6 +1778,10 @@ private:
     std::vector<DeathClone> launch_clones_;
     // The clones shown now; one leaves (its ship retired) when it is removed or has faded out.
     std::vector<ActiveClone> active_clones_;
+    void record_death_sounds(ActiveClone& active, const std::string& clip, const animation::ClipPosition& position);
+    std::vector<DeathClipSpan> death_clip_spans_; // newest last, bounded
+    std::uint64_t death_clip_sequence_{};
+    std::set<std::string> death_clip_stems_; // node-stable
     // Clones frame() stopped drawing this frame; their ships are retired by retire_clones().
     std::vector<ActiveClone> retiring_clones_;
     // Hidden clones release render state at once, and their source slot returns to the pool. The shadow pool

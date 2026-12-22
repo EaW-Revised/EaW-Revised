@@ -51,6 +51,13 @@ MapMode::StoryHooks battle_story_hooks(GalacticMode::State& state) {
         state.game->submit(platform::LiveGameOrder{sim::SeatId{state.galaxy->local.seat}, sim::galactic::StoryBattleSpeechDone{conflict, line}, {}});
         ++state.submitted_orders;
     };
+    hooks.click = [&state](const std::string& control) {
+        if (!state.game) return;
+        const auto story = state.game->battle_story_speech();
+        if (story && std::binary_search(story->click_listeners.begin(), story->click_listeners.end(),
+                sim::galactic::story::upper(control)))
+            state.submit_gui_click(control);
+    };
     hooks.escape = [&state] {
         if (!state.game) return;
         const auto speech = state.game->battle_story_speech();

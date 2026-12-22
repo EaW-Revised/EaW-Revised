@@ -471,6 +471,17 @@ struct GalacticRowFacts {
 // The line that stands for the factions `order` does not draw (D8, #8071): "+3 AI factions" for rows that stay AI, "+2 more
 // factions" when a planned player's row is among them. Empty when every row that can be seated is drawn.
 [[nodiscard]] std::string galactic_hidden_rows_line(std::span<const GalacticRowFacts> rows, std::span<const std::size_t> order);
+// #11138: where the galactic room's rows go when a slot holds several humans, who are listed one cell each, one below the
+// other. `authored_top` is the y of every row place of the dialog, `box` the height of one row's controls, `humans` the
+// human count of each drawn row place (0 or 1 is one cell). Every human gets a cell: the rows under a stack move down, and
+// when the places are not enough, every row and cell shrinks alike so the last one ends where the dialog's last row does.
+struct GalacticRowStack final {
+    float scale{1.0F};             // of every row's controls (1: as authored)
+    float step{};                  // from one stacked cell to the next
+    std::vector<float> top;        // y of each drawn row place's first cell
+    std::vector<std::size_t> cells; // cells of each drawn row place
+};
+[[nodiscard]] GalacticRowStack galactic_row_stack(std::span<const float> authored_top, float box, std::span<const std::size_t> humans);
 // The campaign row drawn on dialog row `slot` (an index into the rows `order` was made from), or nothing past the drawn rows.
 [[nodiscard]] std::optional<std::size_t> galactic_row_at(std::span<const std::size_t> order, std::size_t slot) noexcept;
 // The player ID of the campaign row drawn on dialog row `slot` (`players` holds each campaign row's ID): what a dialog

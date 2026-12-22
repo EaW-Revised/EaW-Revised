@@ -112,10 +112,12 @@ struct HintWorld {
         expect(scripts->create_instance(1, "HINT.LUA").has_value(), "BHR: a script instance");
         return errors.empty();
     }
+    // A script error ends the instance (L-61); the calls after it go to a fresh one.
+    std::uint64_t instance = 1;
     std::optional<auth::ServiceReport> call(const std::string& name, auth::ValueList arguments) {
         auth::ScriptEvent event;
-        event.key = {scripts->completed_tick() + 1, foc::producer_foc_engine, 1, sequence++};
-        event.target = 1;
+        event.key = {scripts->completed_tick() + 1, foc::producer_foc_engine, instance, sequence++};
+        event.target = instance;
         event.kind = auth::ScriptEvent::Kind::call;
         event.name = name;
         event.arguments = std::move(arguments);
@@ -124,10 +126,13 @@ struct HintWorld {
         auto report = scripts->service(executor);
         expect(report.has_value(), "BHR: call services");
         if (!report) return std::nullopt;
+        const auto& removed = report.value().removed_instances;
+        if (std::find(removed.begin(), removed.end(), instance) != removed.end())
+            expect(scripts->create_instance(++instance, "HINT.LUA").has_value(), "BHR: a fresh script instance");
         return std::move(report.value());
     }
     std::optional<auth::Value> global(const std::string& name) {
-        const auto value = scripts->read_global(1, name);
+        const auto value = scripts->read_global(instance, name);
         return value && value.value() ? std::optional<auth::Value>(*value.value()) : std::nullopt;
     }
 };

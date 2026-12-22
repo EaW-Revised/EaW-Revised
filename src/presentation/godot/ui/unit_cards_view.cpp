@@ -166,6 +166,7 @@ void EawrUnitCards::show_units(const model::CardLayout& layout, const std::span<
         if (previous.slot != card.slot || previous.type != units[card.unit].type
             || previous.count != card.count || previous.stacked != card.stacked
             || previous.health_level != card.health_level || previous.shield != card.shield || previous.energy != card.energy
+            || previous.passenger != card.passenger
             || previous.price || !previous.room || previous.disabled || previous.build_frames
             || !previous.disabled_reason.empty() || previous.pad || previous.cooldown_progress != 1.0) same = false;
     }
@@ -177,6 +178,7 @@ void EawrUnitCards::show_units(const model::CardLayout& layout, const std::span<
         if (card.unit >= units.size()) continue;
         cards.push_back({card.slot, units[card.unit].type, card.count, card.stacked, card.health_level, card.shield, {}});
         cards.back().energy = card.energy;
+        cards.back().passenger = card.passenger;
     }
     show(std::move(cards), layout.borders);
 }
@@ -185,7 +187,7 @@ void EawrUnitCards::show(std::vector<Card> cards, std::vector<model::CardBorder>
     if (!cards.empty() && cards.front().price) ++build_card_batches_;
     const auto same_card = [](const Card& a, const Card& b) {
         return a.slot == b.slot && a.type == b.type && a.count == b.count && a.stacked == b.stacked
-            && a.health_level == b.health_level && a.shield == b.shield && a.energy == b.energy && a.price == b.price && a.room == b.room
+            && a.health_level == b.health_level && a.shield == b.shield && a.energy == b.energy && a.passenger == b.passenger && a.price == b.price && a.room == b.room
             && a.pad == b.pad && a.cooldown_progress == b.cooldown_progress
             && a.build_frames == b.build_frames
             && a.disabled == b.disabled && a.disabled_reason == b.disabled_reason;
@@ -759,6 +761,8 @@ void EawrUnitCards::_draw() {
         if (texture.is_valid()) {
             const Vector2 size = texture->get_size();
             Color tint(look.colour.r / 255.0F, look.colour.g / 255.0F, look.colour.b / 255.0F, look.colour.a / 255.0F);
+            // Naboo boarding capture: embarked units retain a yellow portrait.
+            if (card.passenger) tint.b = 0.0F;
             if (card.pad) tint = Color(1, 1, 1, 1); // WBP-36
             if (card.price && card.disabled) tint = Color(128.0F / 255.0F, 128.0F / 255.0F, 128.0F / 255.0F, 1.0F); // PU-61
             std::optional<PortraitCellRenderer::Progress> progress;

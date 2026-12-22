@@ -136,6 +136,30 @@ void release_uncommitted_recovery(RecoveryRefusal reason, unsigned site = __buil
     auto incident = std::move(recovery_incident_);
     if (incident && incident->result) incident->result->set_value(reason);
 }
+// #11147: a return of this player is under way here: the source's incident, a base about to be taken for it, or a rejoin the
+// new core has not applied yet.
+[[nodiscard]] bool returning(const net::PeerIndex peer) const {
+    return (recovery_incident_ && recovery_incident_->target == peer) || (recovery_rebase_ && recovery_rebase_->target == peer)
+        || session_->recovery_rejoin_pending();
+}
+// #11147: every peer, on the simulation thread and outside mutex_. A removed player stays out: their leave is final, a return
+// not yet committed ends at the same agreed tick everywhere, and their pair is retired.
+void retire_removed() {
+    while (retired_ < view_.removed_by_host.size()) {
+        const auto seat = view_.removed_by_host[retired_++];
+        recovery_quit_seats_.push_back(seat);
+        const auto peer = peer_of(seat);
+        if (!peer || *peer == transport_.self()) continue;
+        if (recovery_rebase_ && recovery_rebase_->target == *peer) recovery_rebase_.reset();
+        if (recovery_incident_ && recovery_incident_->target == *peer && !recovery_incident_->commit_seen
+            && !recovery_incident_->commit_sent && !recovery_incident_->local_published) {
+            if (transport_.self() == recovery_incident_->source)
+                send_recovery_refusal(*peer, recovery_incident_->epoch, RecoveryRefusal::seat_binding);
+            release_uncommitted_recovery(RecoveryRefusal::seat_binding);
+        }
+        if (options_.quarantine_recovery_peer) options_.quarantine_recovery_peer(*peer);
+    }
+}
 void quarantine_live_recovery(RecoveryRefusal reason, unsigned site = __builtin_LINE(), bool tell = true) {
     recovery_notice(reason);
     recovery_trace("recovery-quarantine", reason, transport_.self(), site);
@@ -320,6 +344,9 @@ void receive_live_recovery(net::Received frame) {
         if (control.source >= options_.seats.size() || control.target >= options_.seats.size()) {
             recovery_notice(RecoveryRefusal::seat_binding); return;
         }
+        // #11147: a removed or departed-for-good player is not prepared for any more, whenever the source's frame arrives.
+        if (transport_.self() != control.target && std::find(recovery_quit_seats_.begin(), recovery_quit_seats_.end(),
+                options_.seats[control.target].seat) != recovery_quit_seats_.end()) return;
         // Hot join PR B: the source names the tick of a fresh base. This survivor takes it when it gets there (the recovery gate holds
         // it at that tick); nothing else starts here, the returner's fence opens the incident later.
         if (control.stage == RecoveryStage::rebase) {
@@ -964,7 +991,8 @@ void service_live_recovery(platform::LiveGameStepContext& context, std::uint64_t
     if (preserve) {
         candidate.frontier = incident.package->frontier;
         candidate.owner = std::make_unique<net::GalacticSessionAdapter>(context.game, context.executor,
-            net::GalacticAdapterOptions{options_.clock_policy, true, net::GalacticDeparturePolicy::configured_fallback});
+            net::GalacticAdapterOptions{options_.clock_policy, true, net::GalacticDeparturePolicy::configured_fallback,
+                options_.seats.front().seat});
         auto* adapter = static_cast<net::GalacticSessionAdapter*>(candidate.owner.get());
         if (!adapter->restore_network_state(adapter_->checkpoint_network_state())) { stop_live_recovery(RecoveryRefusal::restore); return; }
     } else candidate = std::move(*incident.candidate);

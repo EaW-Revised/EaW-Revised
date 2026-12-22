@@ -1,10 +1,12 @@
 #include "dogfight_support.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -383,6 +385,42 @@ void test_solo_team_idle() {
         expect(revealed, "V-03: the session publishes the lone craft's team-of-one reveal range");
         if (team) expect(travelled > 100 && farthest < 250, "WSQ-05a: a solo craft with a team circles its point");
         else expect(travelled < 1, "WSQ-05: a team-less solo craft stands still at idle speed 0");
+    }
+}
+
+// WSQ-05, MV-52: a team-less solo craft idles toward SpaceIdleMovementSpeed only on the map; off it, it idles
+// toward a stop.
+void test_teamless_idle_off_map() {
+    constexpr tactical::TypeId hero_type = 210;
+    for (const bool inside : {true, false}) {
+        Session value;
+        value.setup.seed = seed;
+        value.setup.players = players();
+        value.setup.units = {unit(14, hero_type, empire, at(-1500, -300))};
+        value.motion = motion();
+        auto hero = value.motion.squadrons.craft.front();
+        hero.type_id = hero_type;
+        hero.min_speed = units(1);
+        value.motion.squadrons.craft.insert(value.motion.squadrons.craft.begin() + 1, hero);
+        tactical::SquadronProfile solo{hero_type, {hero_type}, {at(0, 0)}, units(1000), units(200), units(300), units(20)};
+        value.motion.squadrons.squadrons.insert(value.motion.squadrons.squadrons.begin(), solo);
+        value.motion.squadrons.space_idle_speed = units(1);
+        value.durability = durability(1000000);
+        value.box.move_bounds = inside ? tactical::MoveBounds{units(-5000), units(-5000), units(5000), units(5000)}
+                                       : tactical::MoveBounds{units(-1000), units(-1000), units(1000), units(1000)};
+        std::optional<math::Vec3> earlier;
+        int frames = 0;
+        double travelled = 0;
+        static_cast<void>(run(value, 1, 900, [&](const tactical::TacticalSession&, const tactical::TacticalTick& tick) {
+            const auto now = position_of(*tick.snapshot, 14);
+            if (!now) return;
+            if (++frames > 600) {
+                if (earlier) travelled += distance(*earlier, *now);
+                earlier = now;
+            }
+        }));
+        if (inside) expect(travelled > 250, "WSQ-05: on the map a team-less craft drifts at SpaceIdleMovementSpeed");
+        else expect(travelled < 1, "WSQ-05, MV-52: off the map a team-less craft idles toward a stop");
     }
 }
 
@@ -781,6 +819,120 @@ void test_group_move() {
     expect(together_closest > 10.0, "C-27 (FO-10): squadrons moved together keep apart in flight, closest "
         + std::to_string(together_closest));
     expect(together_crossings == 0, "C-27 (FO-10): no squadron flies through another's lane");
+}
+
+// WSQ-47 (debug build): a new order sets the team's target to none, and with it every member's: no craft keeps the
+// escort's own find, so the squadron flies the order and takes a target again only by a fresh scan (WSQ-43). The
+// escort's new guard order (as the AI gives it) keeps the target inside the guard reach, the case where a kept target
+// would be handed straight back.
+void test_order_clears_member_targets() {
+    enum class Case { away, past, guard };
+    for (const auto variant : {Case::away, Case::past, Case::guard}) {
+        const std::string label = std::string("WSQ-47 ")
+            + (variant == Case::away ? "move away" : variant == Case::past ? "move past" : "new guard order");
+        std::vector<std::string> reference;
+        for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+            tactical::TacticalSetup setup;
+            setup.seed = seed;
+            setup.players = players();
+            setup.units = {unit(10, trio_type, empire, at(-1500, 300)), unit(11, craft_type, empire, at(-1500, 300)),
+                unit(12, craft_type, empire, at(-1520, 320)), unit(13, craft_type, empire, at(-1520, 280)),
+                unit(30, frigate_type, empire, at(-1600, 0)),
+                unit(40, frigate_type, rebel, at(variant == Case::away ? -800 : -1100, 0))};
+            setup.squadrons = {{10, {11, 12, 13}}};
+            const std::vector<tactical::SensorProfile> sensors{{craft_type, units(8000)}, {trio_type, units(8000)},
+                {frigate_type, units(8000)}};
+            auto created = tactical::TacticalSession::create(setup, sensors, durability(1000000), motion(), std::nullopt, combat());
+            expect(static_cast<bool>(created), label + ": the session builds");
+            if (!created) continue;
+            auto session = std::move(created).value();
+            // The guard reach (1000 around the escorted frigate) finds the rebel frigate. Once it is found, the order:
+            // a move away, out of the craft's own attack reach (500 and the frigate's extent); a move past it, inside
+            // that reach; or the same guard order again.
+            expect(static_cast<bool>(session.submit(tactical::PlayerCommand{{0, empire, 1}, {10}, tactical::GuardPayload{{}, 30}})),
+                label + ": the guard order submits");
+            const tactical::CommandPayload second = variant == Case::away ? tactical::CommandPayload{tactical::MovePayload{at(-5000, 300)}}
+                : variant == Case::past ? tactical::CommandPayload{tactical::MovePayload{at(-700, -400)}}
+                : tactical::CommandPayload{tactical::GuardPayload{{}, 30}};
+            const std::array<EntityId, 3> crafts{11, 12, 13};
+            const auto clocks = [&session, &crafts] {
+                std::array<std::uint64_t, 3> value{};
+                for (std::size_t slot = 0; slot < crafts.size(); ++slot)
+                    if (const auto state = session.combat_state(crafts[slot])) value[slot] = state->next_scan_frame;
+                return value;
+            };
+            const auto holds = [&session, &crafts](const EntityId target) {
+                for (const auto member : crafts)
+                    if (const auto state = session.combat_state(member); state && state->attack_target == target) return true;
+                return false;
+            };
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            std::vector<std::string> hashes;
+            std::optional<std::uint64_t> ordered;
+            bool applied = false, checked = false, cleared_after = false, held_after = false, found_again = false;
+            std::optional<Fixed> leader_at_order;
+            Fixed leader_last{};
+            for (int count = 0; count < 300; ++count) {
+                const auto before = clocks();
+                const auto step = session.step(executor);
+                expect(static_cast<bool>(step), label + ": the step completes");
+                if (!step) break;
+                hashes.push_back(step.value().state_sha256);
+                const auto tick = step.value().completed_tick;
+                const auto state = session.squadron_state(10);
+                const auto leader = position_of(*step.value().snapshot, 11);
+                if (!state || !leader) continue;
+                const bool team_holds = state->target == 40;
+                if (!ordered) {
+                    if (!team_holds || !holds(40)) continue;
+                    ordered = tick + 1;
+                    leader_at_order = leader->x;
+                    expect(static_cast<bool>(session.submit(tactical::PlayerCommand{{*ordered, empire, 2}, {10}, second})),
+                        label + ": the second order submits");
+                    continue;
+                }
+                // Orders apply after the step's targeting and clear the team's target: the step after the first one
+                // without it is the first targeting turn under the order.
+                if (!applied) {
+                    applied = !team_holds;
+                    continue;
+                }
+                leader_last = leader->x;
+                if (!checked) {
+                    // WSQ-43: the team holds it again only by a craft's own scan in this step (its clock runs), and a
+                    // craft only by such a scan or by the team's share of it.
+                    checked = true;
+                    const auto after = clocks();
+                    bool scanned = false;
+                    cleared_after = true;
+                    for (std::size_t slot = 0; slot < crafts.size(); ++slot) {
+                        const bool fresh = after[slot] != before[slot];
+                        scanned = scanned || fresh;
+                        const auto member = session.combat_state(crafts[slot]);
+                        if (member && member->attack_target == 40 && !fresh && !team_holds) cleared_after = false;
+                    }
+                    if (team_holds && !scanned) cleared_after = false;
+                } else {
+                    held_after = held_after || team_holds || holds(40);
+                    found_again = found_again || team_holds;
+                }
+            }
+            if (workers == 1) {
+                expect(ordered.has_value(), label + ": the escort's own scan finds the rebel frigate");
+                expect(checked && cleared_after, label + ": after the order no craft keeps that target, nor the team");
+                if (variant == Case::away) {
+                    expect(!held_after, label + ": out of the craft's reach no craft takes it again");
+                    expect(leader_at_order && as_double(*leader_at_order) - as_double(leader_last) > 600.0,
+                        label + ": the squadron flies the move");
+                } else {
+                    expect(found_again, label + ": a fresh scan finds it again (WSQ-43)");
+                }
+                reference = hashes;
+            } else {
+                expect(hashes == reference, label + ": " + std::to_string(workers) + " workers hash like one");
+            }
+        }
+    }
 }
 
 // Optional cross-build evidence: the same seeded sessions on the original scan

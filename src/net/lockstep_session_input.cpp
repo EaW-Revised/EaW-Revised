@@ -191,6 +191,7 @@ void LockstepSession::adopt_galactic_recovery_input(LockstepSession& replaced) {
     replaced.galactic_recovery_input_bytes_ = 0;
 }
 core::Result<void> LockstepSession::receive(Received received) {
+    if (received.from < heard_ms_.size()) heard_ms_[received.from] = last_now_.value_or(0);
     // #10791: valid in every state of the session, a held or restoring one included: it changes only the waits below.
     if (!received.frame.empty() && received.frame.front() == busy_notice_kind) {
         if (received.from >= seats_.size() || received.from == self_ || received.frame.size() != 9)

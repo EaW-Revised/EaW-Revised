@@ -128,6 +128,18 @@ target_include_directories(net_saved_battle_prepare_tests PRIVATE "${PROJECT_SOU
 target_link_libraries(net_saved_battle_prepare_tests PRIVATE eawr::platform_net eawr::platform eawr::skirmish eawr::scene)
 eawr_target_project_warnings(net_saved_battle_prepare_tests)
 eawr_add_game_data_test(NAME net_saved_battle_prepare_installed_contracts COMMAND net_saved_battle_prepare_tests)
+# A single-player skirmish prepared ahead of Start (own model store, read-ahead) equals the Start path (installed data).
+add_executable(net_skirmish_prepared_ahead_tests skirmish_prepared_ahead_tests.cpp)
+target_include_directories(net_skirmish_prepared_ahead_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/viewer/src")
+target_link_libraries(net_skirmish_prepared_ahead_tests PRIVATE eawr::platform_net eawr::platform eawr::skirmish eawr::scene)
+eawr_target_project_warnings(net_skirmish_prepared_ahead_tests)
+eawr_add_game_data_test(NAME net_skirmish_prepared_ahead_installed_contracts COMMAND net_skirmish_prepared_ahead_tests)
+# A LAN/online start hands the room's kept preparation to the live battle's options.
+add_executable(net_lan_start_inputs_tests lan_start_inputs_tests.cpp)
+target_include_directories(net_lan_start_inputs_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/viewer/src")
+target_link_libraries(net_lan_start_inputs_tests PRIVATE eawr::platform_net eawr::platform eawr::skirmish eawr::ui_model eawr::scene eawr::presentation)
+eawr_target_project_warnings(net_lan_start_inputs_tests)
+add_test(NAME net_lan_start_inputs_contracts COMMAND net_lan_start_inputs_tests)
 add_executable(net_tcp_lockstep_tests tcp_lockstep_tests.cpp)
 target_link_libraries(net_tcp_lockstep_tests PRIVATE eawr::net eawr::platform)
 eawr_target_project_warnings(net_tcp_lockstep_tests)
@@ -270,7 +282,17 @@ add_test(NAME net_gns_wan_bulk_20mbit_base COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/gns_wan_processes.py" "$<TARGET_FILE:net_gns_transport_tests>"
     --loss 0 --ticks 60 --rtt-ms 80 --bytes-per-second 2500000 --queue 64 --bulk-bytes 1000000
     --out "${PROJECT_BINARY_DIR}/gns-wan-bulk-20mbit-base-artifacts")
-set_tests_properties(net_gns_wan_zero_loss net_gns_wan_lockstep net_gns_wan_bulk net_gns_wan_bulk_20mbit net_gns_wan_bulk_20mbit_base net_gns_wan_rate_probe PROPERTIES
+# #11139: a real checkpoint transfer (worker + pacer) over the shaped path. Without link stats / send-rate limits forwarded through the
+# worker the pacer never runs (controlled=no) and GNS sends at its default ~125 KB/s: 4 MB then takes ~64 s, with the pacer about 8 s.
+add_test(NAME net_gns_wan_save_transfer COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gns_wan_processes.py" "$<TARGET_FILE:net_galactic_setup_tests>"
+    --loss 0 --ticks 60 --rtt-ms 80 --bytes-per-second 2500000 --queue 64 --save-bytes 4000000 --max-save-ms 30000
+    --out "${PROJECT_BINARY_DIR}/gns-wan-save-artifacts")
+add_test(NAME net_gns_wan_save_transfer_13mb COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gns_wan_processes.py" "$<TARGET_FILE:net_galactic_setup_tests>"
+    --loss 0 --ticks 60 --rtt-ms 80 --bytes-per-second 2500000 --queue 64 --save-bytes 13000000
+    --out "${PROJECT_BINARY_DIR}/gns-wan-save-13mb-artifacts")
+set_tests_properties(net_gns_wan_zero_loss net_gns_wan_lockstep net_gns_wan_bulk net_gns_wan_bulk_20mbit net_gns_wan_bulk_20mbit_base net_gns_wan_rate_probe net_gns_wan_save_transfer net_gns_wan_save_transfer_13mb PROPERTIES
     SKIP_RETURN_CODE 77 TIMEOUT 200 RUN_SERIAL TRUE LABELS optional-gns)
 add_executable(net_gns_campaign_wan_tests gns_campaign_wan_tests.cpp)
 target_link_libraries(net_gns_campaign_wan_tests PRIVATE eawr::net)
@@ -557,6 +579,8 @@ foreach(eawr_hosted_unavailable_test
     net_gns_wan_bulk_20mbit_base
     net_gns_wan_lockstep
     net_gns_wan_rate_probe
+    net_gns_wan_save_transfer
+    net_gns_wan_save_transfer_13mb
     net_gns_wan_zero_loss
     )
     if(TEST ${eawr_hosted_unavailable_test})

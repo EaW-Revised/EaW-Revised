@@ -34,6 +34,7 @@ struct ObjectTurnRow {
     EntityId squadron_parent{};      // the squadron container of a craft, else zero
     TacticalInstance published;     // the same projection used at a completed barrier
     std::optional<math::Fixed> time_till_dead;
+    bool damage_tracking{};          // the type has DAMAGE_TRACKING (DT-01)
     EntityId attack_target{}, formation_target{};
     bool moving{}, formation_moving{}, container{}, arriving{};
     bool escort_underway{}; // FH-23b: an escort or guard not yet holding its idle cell at the unit

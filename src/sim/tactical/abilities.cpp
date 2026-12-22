@@ -165,7 +165,7 @@ AbilityKind ability_kind(const std::string_view name) noexcept {
 }
 
 SpecialAbilityKind special_ability_kind(const std::string_view name) noexcept {
-    constexpr std::array<std::pair<std::string_view, SpecialAbilityKind>, 20> names{{
+    constexpr std::array<std::pair<std::string_view, SpecialAbilityKind>, 22> names{{
         {"Combat_Bonus_Ability", SpecialAbilityKind::combat_bonus},
         {"Reduce_Production_Price_Ability", SpecialAbilityKind::production_price},
         {"Concentrate_Fire_Attack_Ability", SpecialAbilityKind::concentrate_fire},
@@ -186,6 +186,8 @@ SpecialAbilityKind special_ability_kind(const std::string_view name) noexcept {
         {"Super_Laser_Ability", SpecialAbilityKind::super_laser},
         {"Lucky_Shot_Attack_Ability", SpecialAbilityKind::lucky_shot},
         {"Ion_Cannon_Shot_Attack_Ability", SpecialAbilityKind::ion_cannon_shot},
+        {"Force_Sight_Ability", SpecialAbilityKind::force_sight},
+        {"Repair_Ability", SpecialAbilityKind::repair},
     }};
     for (const auto& [spelling, kind] : names) if (iequals(name, spelling)) return kind;
     return SpecialAbilityKind::none;
@@ -441,11 +443,17 @@ core::Result<void> validate_ability_profile(const UnitAbilityProfile& profile) {
                 && (ids.empty() || ids.front() != 0);
         };
         if (special.name.empty() || special.kind == SpecialAbilityKind::none
-            || static_cast<unsigned>(special.kind) > static_cast<unsigned>(SpecialAbilityKind::absorb_blaster)
+            || static_cast<unsigned>(special.kind) > static_cast<unsigned>(SpecialAbilityKind::repair)
             || static_cast<unsigned>(special.style) > static_cast<unsigned>(SpecialActivationStyle::special_attack)
             || special.service_interval > max_ability_frames
             || !sorted_unique(special.filter.applicable_types) || !sorted_unique(special.filter.excluded_types))
             return invalid("invalid nested handler" + type);
+        if (special.land_channel && (special.land_channel->windup_frames > max_ability_frames
+            || special.land_channel->active_frames > max_ability_frames
+            || special.land_channel->min_range.raw() < 0
+            || special.land_channel->max_range < special.land_channel->min_range
+            || special.land_channel->max_range.raw() > max_combat_distance * one_raw))
+            return invalid("invalid land channel duration or range" + type);
         if (special.kind == SpecialAbilityKind::redirect_blaster
             && (special.redirect_chance.raw() < 0 || special.redirect_chance.raw() > one_raw
                 || special.block_chance.raw() < 0 || special.block_chance.raw() > one_raw
@@ -514,6 +522,13 @@ core::Result<void> validate_ability_profile(const UnitAbilityProfile& profile) {
                 || handler->defence_categories == 0 || handler->defence_beam_frames == 0
                 || handler->defence_look_frames > max_ability_frames || handler->defence_beam_frames > max_ability_frames)
                 return invalid("invalid laser defence handler, radius, duration or categories" + type);
+        } else if (ability.kind == AbilityKind::shield_flare && ability.shield_flare) {
+            const auto& flare = *ability.shield_flare;
+            if (!ability.recharge_at_activation || !ability.expiration_frames || ability.gui_activated_ability_name.empty()
+                || flare.radius.raw() <= 0 || flare.radius.raw() > max_combat_distance * one_raw
+                || flare.max_damage.raw() <= 0 || flare.max_damage.raw() > max_hit_damage * one_raw
+                || flare.charge_seconds.raw() < 0 || flare.charge_seconds.raw() > 3600 * one_raw)
+                return invalid("invalid shield flare" + type);
         } else if (ability.recharge_at_activation && ability.kind != AbilityKind::corrupt_systems
             && ability.kind != AbilityKind::leech_shields && ability.kind != AbilityKind::blast
             && ability.kind != AbilityKind::deploy_squad) {
@@ -668,16 +683,18 @@ core::Result<void> validate_ability_profile(const UnitAbilityProfile& profile) {
         const auto& m = ability.modifiers;
         // WLK-03: only the shot-specific cause-damage input bypasses the ordinary mode cap.
         // AB-22/AB-23: an interval multiplier of 0 is accepted (the interval then floors at one frame); negative is not.
+        // WLAB-37: a zero delay on maximum firepower allows a shot every service.
+        const bool continuous = ability.kind == AbilityKind::maximum_firepower && m.weapon_delay.raw() == 0;
         for (std::size_t kind = 0; kind < ordinary_modifiers.size(); ++kind) {
             const auto factor = modifier_of(m, ordinary_modifiers[kind]);
-            const auto positive = ordinary_modifiers[kind] == AbilityModifier::weapon_delay
+            const auto positive = (!continuous && ordinary_modifiers[kind] == AbilityModifier::weapon_delay)
                 || ordinary_modifiers[kind] == AbilityModifier::scatter_radius;
             if (!wide(factor, positive)) {
                 return invalid(std::string(ordinary_tags[kind]) + " value " + std::to_string(factor.raw() / one_raw)
                     + " is outside the supported range (up to just under " + limit_text + ")" + type);
             }
         }
-        if (!wide(m.weapon_delay, true) || !wide(m.shield_regen, false) || !wide(m.shield_regen_interval, false)
+        if (!wide(m.weapon_delay, !continuous) || !wide(m.shield_regen, false) || !wide(m.shield_regen_interval, false)
             || m.shield_regen_interval.raw() < 0 || !wide(m.energy_regen, false) || !wide(m.energy_regen_interval, false)
             || m.energy_regen_interval.raw() < 0 || m.speed.raw() < 0 || m.speed.raw() > speed_limit_raw
             || !wide(m.scatter_radius, true)

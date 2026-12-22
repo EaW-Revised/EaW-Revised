@@ -258,14 +258,14 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
         std::function<void(const std::string&)> cache_art;
         std::size_t next_type{};
         // The command bar atlas's stored file, read on a worker while the earlier steps run (a staged load only).
-        std::future<core::Result<assets::EncodedMegaTextureAtlas>> atlas_read;
+        std::future<core::Result<UiTextures::StoredAtlas>> atlas_read;
     };
     static constexpr const char* command_bar_atlas_path = "Data/Art/Textures/MT_CommandBar.mtd";
     const auto run = std::make_shared<Run>();
     if (enqueue != nullptr) {
         try {
             run->atlas_read = std::async(std::launch::async, [&filesystem] {
-                return assets::read_mega_texture_atlas(filesystem, command_bar_atlas_path);
+                return UiTextures::read_atlas(filesystem, command_bar_atlas_path);
             });
         } catch (const std::exception&) {
             run->atlas_read = {}; // no worker: the atlas step reads it itself
@@ -391,6 +391,13 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
             if (identity_bar_.scale <= 0.0F || identity_bar_.max_level < 0 || identity_bar_.overlay.empty())
                 unresolved_.push_back("st_health_bar missing/invalid art, Scale or Max_Bar_Level; bar disabled");
         } else unresolved_.push_back("st_health_bar missing; bar disabled");
+        if (const auto* component = components.value().catalog.find("garrison_slot_icon")) {
+            const auto empty = component->list(Field::icon_texture_name);
+            const auto filled = component->list(Field::icon_alternate_texture_name);
+            if (!empty.empty()) slot_empty_ = empty.front();
+            if (!filled.empty()) slot_filled_ = filled.front();
+            slot_scale_ = component->number(Field::scale).value_or(1.0F);
+        }
         if (const auto* component = components.value().catalog.find("st_garrison_icon")) {
             const auto icons = component->list(Field::icon_texture_name);
             if (!icons.empty()) garrison_icon_ = icons.front();
@@ -529,7 +536,7 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
         if (auto texture = standalone(filesystem, stem); texture.is_valid()) component_textures_[lower(name)] = texture;
     };
     const auto& cache_art = run->cache_art;
-    for (const auto* name : {&identity_blank_, &identity_hover_, &identity_selected_, &garrison_icon_})
+    for (const auto* name : {&identity_blank_, &identity_hover_, &identity_selected_, &garrison_icon_, &slot_empty_, &slot_filled_})
         cache_art(*name);
     for (const auto& name : identity_bar_.back) cache_art(name);
     for (const auto& name : identity_bar_.overlay) cache_art(name);

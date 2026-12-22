@@ -77,6 +77,7 @@ bool parse_event(const data::XmlNode& node, story::EventDef& event, std::vector<
         if (const auto n = numbered(tag, "Event_Param"); n >= 1 && n <= story::token_slots_event) { append_tokens(text, event.params[n - 1]); continue; }
         if (const auto n = numbered(tag, "Reward_Param"); n >= 1 && n <= story::token_slots_reward) { append_tokens(text, event.reward_params[n - 1]); continue; }
         if (same(tag, "Reward_Param_List")) { append_tokens(text, event.reward_list); continue; }
+        if (same(tag, "Reward_Position")) { append_tokens(text, event.reward_position); continue; }
         if (same(tag, "Prereq")) { // one group: the names inside are an AND (WST-06)
             std::vector<std::string> names;
             append_tokens(text, names);
@@ -99,7 +100,7 @@ bool parse_event(const data::XmlNode& node, story::EventDef& event, std::vector<
         else if (same(tag, "Story_Incoming")) incoming = trimmed(text);
         else if (same(tag, "Story_Dialog_Popup")) event.popup = data::retail::boolean(text).value_or(true);
         else if (same(tag, "Story_Dialog_SFX")) event.sound = data::retail::boolean(text).value_or(true);
-        // Reward_Position, Event_Filter and the speech-done timeout belong to later parts (WST-05).
+        // Event_Filter and the speech-done timeout belong to later parts (WST-05).
     }
     event.authored_tag_present = !event.tag.empty(); // WST-58: before the incoming override
     if (!incoming.empty()) event.tag = incoming; // WST-70: a nonempty Story_Incoming overrides Story_Tag

@@ -33,10 +33,9 @@ core::Result<SquadronTargetCommit> commit_squadron_target(const CombatWorld& wor
     if (!scanning) {
         // Held, not found: the tail below retains or clears the member's own target.
     } else if (selected != invalid_entity_id) {
-        // WSQ-43/47: a find is shared when it is not the team's held target, or when the member
-        // had none; a member that already held it (an earlier tick's find, or a player's attack
-        // adopted before the order) shares it to a team that does not.
-        result.shared = selected != team.target || previous == invalid_entity_id;
+        // WSQ-43/47: only a member that held no target gives its find to the team; a better find of a
+        // member holding one changes its own target and notifies (WSQ-45/46).
+        result.shared = previous == invalid_entity_id;
         member.attack_target = selected;
         if (result.shared) {
             team.target = selected;

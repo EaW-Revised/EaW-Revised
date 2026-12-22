@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <new>
 #include <optional>
 #include <set>
@@ -531,6 +532,155 @@ void test_skin_palette_changes() {
 
 } // namespace
 
+// #3858: palettes shared by content. Randomized poses: what an entity retains through the intern is byte-for-byte what its
+// own store_skin_pose would have written, equal poses share one object, and a changed pose touches only its own entity.
+void test_skin_pose_intern() {
+    using namespace eawr::presentation;
+    const auto identity = [](const idle::Matrix& matrix) { return matrix; };
+    std::uint64_t state = 0x9e3779b97f4a7c15ULL;
+    const auto next = [&state]() { state ^= state << 13; state ^= state >> 7; state ^= state << 17; return state; };
+    const auto value = [&]() { return static_cast<float>(static_cast<std::int64_t>(next() % 2001) - 1000) / 8.0F; };
+    const auto random_pose = [&](const std::size_t count) {
+        std::vector<idle::BonePose> bones(count);
+        for (auto& bone : bones) {
+            for (auto& v : bone.skin_asset) v = value();
+            for (auto& v : bone.model_asset) v = value();
+            for (auto& v : bone.local_asset) v = value();
+            bone.visible = next() % 5 != 0;
+        }
+        return bones;
+    };
+    const auto per_entity = [&](const std::vector<idle::BonePose>& bones) {
+        SkinPosePalette<idle::Matrix> own;
+        store_skin_pose(bones, own.palette, own.model_transforms, identity);
+        return own;
+    };
+    const auto equal = [](const SkinPosePalette<idle::Matrix>& a, const SkinPosePalette<idle::Matrix>& b) {
+        return a.palette == b.palette && a.model_transforms == b.model_transforms;
+    };
+    SkinPoseIntern<idle::Matrix> intern;
+    std::vector<std::vector<idle::BonePose>> poses;
+    for (std::size_t index = 0; index < 40; ++index) poses.push_back(random_pose(1 + next() % 70));
+    bool same_output = true, shares = true;
+    std::vector<std::shared_ptr<const SkinPosePalette<idle::Matrix>>> entities;
+    for (std::size_t entity = 0; entity < 4000; ++entity) {
+        const auto& bones = poses[next() % poses.size()];
+        auto palette = intern.acquire(bones, identity);
+        same_output = same_output && palette && equal(*palette, per_entity(bones));
+        entities.push_back(std::move(palette));
+    }
+    for (std::size_t a = 0; a < entities.size(); ++a)
+        for (std::size_t b = a + 1; b < std::min(a + 8, entities.size()); ++b)
+            shares = shares && ((entities[a] == entities[b]) == equal(*entities[a], *entities[b]));
+    expect(same_output, "an interned palette equals the private per-entity palette for 4000 random poses");
+    expect(shares && intern.live() <= poses.size(), "equal poses share one palette; distinct poses do not");
+
+    // Only the entity whose pose changed gets a new palette; the others keep the shared one untouched.
+    auto changed_bones = poses[0];
+    changed_bones[0].skin_asset[12] += 1.0F;
+    const auto before = per_entity(poses[0]);
+    const auto first = intern.acquire(poses[0], identity);
+    const auto second = intern.acquire(poses[0], identity);
+    const auto moved = intern.acquire(changed_bones, identity);
+    expect(first == second && moved != first && equal(*first, before) && equal(*moved, per_entity(changed_bones))
+        && !equal(*moved, *first), "a pose change after sharing updates only that entity");
+    // -0 and +0 compare equal but are different bytes: they must not share.
+    auto negative = poses[0];
+    negative[0].skin_asset[0] = 0.0F;
+    auto positive = negative;
+    negative[0].skin_asset[0] = -0.0F;
+    expect(intern.acquire(negative, identity) != intern.acquire(positive, identity), "signed zeros do not share");
+    // A hasher that collides everywhere still never returns the wrong palette.
+    SkinPoseIntern<idle::Matrix> colliding(+[](std::span<const SkinPoseIntern<idle::Matrix>::KeyBone>) { return std::uint64_t{7}; });
+    bool collision_safe = true;
+    for (std::size_t index = 0; index < 200; ++index) {
+        const auto& bones = poses[index % poses.size()];
+        const auto palette = colliding.acquire(bones, identity);
+        collision_safe = collision_safe && palette && equal(*palette, per_entity(bones));
+    }
+    expect(collision_safe, "a colliding hash still compares the full key");
+    // Nothing is kept alive by the table; dead entries are swept.
+    entities.clear();
+    const auto probe = intern.acquire(poses[1], identity);
+    for (std::size_t index = 0; index < 5000; ++index) static_cast<void>(intern.acquire(random_pose(2), identity));
+    expect(probe && intern.entries() < 4200, "palettes nobody retains leave the table");
+    // A non-finite matrix is refused and retains nothing.
+    auto bad = poses[2];
+    bad[0].skin_asset[3] = std::numeric_limits<float>::quiet_NaN();
+    expect(!intern.acquire(bad, identity), "a non-finite pose is refused");
+}
+
+// #3858: the renderer's unbatched retention, driven by random pose sets over many entities. After every step each entity
+// must hold exactly what private per-entity buffers would hold: a change never reaches another entity, and none goes stale.
+void test_skin_pose_retention_sequence() {
+    using namespace eawr::presentation;
+    struct Pending final {
+        unsigned asset_id{};
+        std::vector<idle::Matrix> palette;
+        std::vector<idle::Matrix> model_transforms;
+        std::shared_ptr<const SkinPosePalette<idle::Matrix>> prepared;
+        [[nodiscard]] const std::vector<idle::Matrix>& active_palette() const { return prepared ? prepared->palette : palette; }
+        [[nodiscard]] const std::vector<idle::Matrix>& active_models() const {
+            return prepared ? prepared->model_transforms : model_transforms;
+        }
+    };
+    const auto identity = [](const idle::Matrix& matrix) { return matrix; };
+    std::uint64_t state = 0x243f6a8885a308d3ULL;
+    const auto next = [&state]() { state ^= state << 13; state ^= state >> 7; state ^= state << 17; return state; };
+    // A few skeleton sizes and poses, so entities often start equal and later move apart and back together.
+    std::vector<std::vector<idle::BonePose>> poses;
+    for (std::size_t index = 0; index < 12; ++index) {
+        std::vector<idle::BonePose> bones(3 + index % 3);
+        for (auto& bone : bones) {
+            bone.skin_asset = bone.model_asset = idle::Player::identity_matrix();
+            bone.skin_asset[12] = static_cast<float>(next() % 4);
+            bone.model_asset[13] = static_cast<float>(next() % 4);
+            bone.visible = next() % 6 != 0;
+        }
+        poses.push_back(std::move(bones));
+    }
+    std::unordered_map<unsigned, Pending> retained;
+    std::unordered_map<unsigned, SkinPosePalette<idle::Matrix>> reference;
+    std::unordered_map<unsigned, unsigned> assets;
+    SkinPoseIntern<idle::Matrix> intern;
+    std::vector<std::uint8_t> changes;
+    bool accepted = true, equal = true, shared = false;
+    for (std::size_t step = 0; step < 6000; ++step) {
+        const auto entity = static_cast<unsigned>(next() % 64);
+        if (next() % 40 == 0) { // the entity retires; its id can come back
+            retained.erase(entity);
+            reference.erase(entity);
+            continue;
+        }
+        const auto pose = next() % poses.size();
+        auto bones = poses[pose];
+        if (next() % 3 == 0) bones[next() % bones.size()].skin_asset[14] += static_cast<float>(1 + next() % 3); // turning
+        const auto asset = static_cast<unsigned>(bones.size());
+        std::shared_ptr<const SkinPosePalette<idle::Matrix>> prepared;
+        accepted = accepted && retain_skin_pose(retained, intern, entity, asset, bones, identity, prepared, &changes);
+        if (prepared) { // what the renderer's bind does with a shared first pose
+            auto& pending = retained[entity];
+            pending.asset_id = asset;
+            pending.prepared = std::move(prepared);
+        }
+        auto& own = reference[entity];
+        store_skin_pose(bones, own.palette, own.model_transforms, identity);
+        for (const auto& [id, expected] : reference) {
+            const auto held = retained.find(id);
+            equal = equal && held != retained.end() && held->second.active_palette() == expected.palette
+                && held->second.active_models() == expected.model_transforms;
+        }
+        for (const auto& [id, held] : retained) shared = shared || (held.prepared && held.prepared.use_count() > 1);
+    }
+    expect(accepted && equal, "shared first poses and later private poses equal per-entity buffers after every step");
+    expect(shared, "the sequence did share palettes between entities");
+    auto bad = poses[0];
+    bad[0].model_asset[0] = std::numeric_limits<float>::infinity();
+    std::shared_ptr<const SkinPosePalette<idle::Matrix>> prepared;
+    expect(!retain_skin_pose(retained, intern, 1000U, 1U, bad, identity, prepared, &changes) && !prepared
+        && !retained.contains(1000U), "a non-finite first pose retains nothing");
+}
+
 int main() {
     test_rate_mod_parse();
     test_start_frame();
@@ -542,6 +692,8 @@ int main() {
     test_environment_idle_budget();
     test_skin_palette_changes();
     test_shared_skin_batch();
+    test_skin_pose_intern();
+    test_skin_pose_retention_sequence();
     if (failures != 0) return EXIT_FAILURE;
     std::cout << "idle playback contracts passed\n";
     return EXIT_SUCCESS;

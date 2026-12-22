@@ -226,6 +226,10 @@ struct EngineContractAccess {
     // The plan script's Release_Forces(1.0), as after_service takes it.
     static void release_forces(Engine& engine, std::int64_t frame, std::uint64_t taskforce);
     static void threat(Engine& engine, sim::EntityId victim, sim::EntityId attacker, std::int64_t amount);
+    // WTA-31/DT-01: one damage-tracking pass over the world's combat events at `frame`.
+    static void track_damage(Engine& engine, const World& world, std::int64_t frame);
+    static std::optional<std::pair<sim::EntityId, bool>> last_hit(const Engine& engine, sim::EntityId victim);
+    static std::optional<Real> threat_of(const Engine& engine, sim::EntityId victim, sim::EntityId attacker);
 };
 }
 
@@ -340,7 +344,8 @@ public:
     eawr::sim::EntityId next_entity_id() const noexcept override { return 701; }
     std::optional<ai::ReinforcementResult> reinforcement_search_result(tactical::PlayerId, std::uint64_t) const override { return std::nullopt; }
     std::span<const tactical::Event> events() const noexcept override { return {}; }
-    std::span<const tactical::CombatEvent> combat_events() const noexcept override { return {}; }
+    std::vector<tactical::CombatEvent> fixture_combat_events;
+    std::span<const tactical::CombatEvent> combat_events() const noexcept override { return fixture_combat_events; }
 };
 void equations();
 void random_and_hash();
@@ -389,6 +394,7 @@ void running_escort_contrast();
 void activation_failure_holds();
 void station_barrier_expiry();
 void shared_station_perception();
+void station_level_single_walk_random();
 void campaign_defender_fallback();
 void campaign_retreat_inputs();
 void normalised_force_parameters();
@@ -457,6 +463,7 @@ void attack_move_block_members();
 void find_target_reach_contract();
 void reachable_target_contract();
 void retail_soft_error_contract();
+void script_error_thread_contract();
 void installed_galactic_freestore();
 void attack_positioning();
 void order_locks();
@@ -467,6 +474,7 @@ void taskforce_targeting_priorities();
 void target_choice();
 void threat_decay_constant();
 void proximity_contracts();
+void proximity_carried_contracts();
 void reveal_all_contracts();
 void local_reveal_contracts();
 void letter_box_contracts();
@@ -478,6 +486,8 @@ void faction_controller_inventory();
 void slave_i_contracts();
 void sundered_contracts();
 void missile_shield_contracts();
+void sourced_damage_tracking();
+void projectile_threat_checkpoint();
 void native_object_script_ownership();
 void object_turn_cadence_pins();
 void order_block_ends();

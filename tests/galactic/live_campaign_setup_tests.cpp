@@ -3,6 +3,7 @@
 #include "../support/env.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "galactic_support.hpp"
+#include "eawr/campaign/start_owners.hpp"
 #include "eawr/campaign/live_setup.hpp"
 #include "eawr/core/degradation_ledger.hpp"
 #include "eawr/campaign/debug_console_live.hpp"
@@ -29,6 +30,7 @@
 #include "eawr/data/ui/shell_anchors.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cstddef>
@@ -1534,6 +1536,168 @@ void installed_coop_native_ai_restore(const std::string& name, std::uint64_t tic
             << " ticks=" << target << (restored ? " restored" : " REFUSED") << '\n';
     }
 }
+std::string lower(std::string_view text) {
+    std::string result(text);
+    for (char& c : result) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return result;
+}
+
+// The start owners follow the setup's own placement and control order where one planet holds records of two sides.
+void start_owner_order() {
+    const auto root = std::filesystem::temp_directory_path()
+        / ("eawr-start-owners-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto write = [&](const char* path, const std::string& value) {
+        std::filesystem::create_directories((root / path).parent_path());
+        std::ofstream output(root / path);
+        output << value;
+        expect(output.good(), "start owner fixture is written");
+    };
+    write("Data/XML/GameObjectFiles.xml", "<Game_Object_Files><File>Objects.xml</File></Game_Object_Files>");
+    const std::vector<std::string> planets{"Structure", "Companies", "Orbit", "Nothing", "Unknown", "Carried", "Bases"};
+    std::string objects = "<Objects>";
+    std::string locations;
+    for (const auto& name : planets) {
+        const bool inaccessible = name == "Orbit" || name == "Nothing" || name == "Carried";
+        objects += "<Planet Name=\"" + name + "\"><Behavior>PLANET</Behavior><Planet_Surface_Accessible>"
+            + (inaccessible ? "No" : "Yes") + "</Planet_Surface_Accessible></Planet>";
+        locations += (locations.empty() ? "" : ",") + name;
+    }
+    objects += R"XML(
+      <Container Name="Galactic_Fleet"><Behavior>FLEET</Behavior></Container>
+      <Squadron Name="Galactic_Squadron"><Behavior>SQUADRON</Behavior></Squadron>
+      <SpaceUnit Name="Ship"><Behavior>DUMMY_STARSHIP</Behavior></SpaceUnit>
+      <SpaceUnit Name="Hidden_Ship"><Behavior>DUMMY_STARSHIP</Behavior>
+        <Abilities><Galactic_Stealth_Ability Name="Hide"/></Abilities></SpaceUnit>
+      <SpecialStructure Name="Mine"><Behavior>DUMMY_GROUND_STRUCTURE</Behavior></SpecialStructure>
+      <StarBase Name="Station"><Behavior>DUMMY_STAR_BASE</Behavior><Base_Level>2</Base_Level></StarBase>
+      <TransportUnit Name="Carrier"><Behavior>TRANSPORT</Behavior></TransportUnit>
+      <GroundInfantry Name="Trooper"><Behavior>LAND_UNIT</Behavior></GroundInfantry>
+      <GroundCompany Name="Company"><Behavior>DUMMY_GROUND_COMPANY</Behavior>
+        <Company_Transport_Unit>Carrier</Company_Transport_Unit><Company_Units>Trooper</Company_Units></GroundCompany>
+    </Objects>)XML";
+    write("Data/XML/Objects.xml", objects);
+    write("Data/XML/FactionFiles.xml", "<Faction_Files><File>Factions.xml</File></Faction_Files>");
+    write("Data/XML/Factions.xml", R"XML(<Factions><Faction Name="A"><Is_Playable>Yes</Is_Playable></Faction>
+      <Faction Name="B"><Is_Playable>Yes</Is_Playable></Faction>
+      <Faction Name="Neutral"><Is_Neutral>Yes</Is_Neutral></Faction></Factions>)XML");
+    const std::vector<std::array<const char*, 3>> forces{
+        {"A", "Structure", "Mine"}, {"B", "Structure", "Company"},
+        {"A", "Companies", "Company"}, {"B", "Companies", "Company"},
+        {"B", "Orbit", "Hidden_Ship"}, {"A", "Orbit", "Ship"}, {"B", "Orbit", "Ship"},
+        {"B", "Nothing", "Trooper"}, {"A", "Nothing", "Ship"},
+        {"A", "Unknown", "Station"}, {"Nobody", "Unknown", "Station"},
+        {"A", "Carried", "Company"},
+        {"A", "Bases", "Station"}, {"B", "Bases", "Station"}};
+    std::string campaign = "<Campaigns><Campaign Name=\"Order\"><Locations>" + locations + "</Locations>";
+    for (const auto& [faction, planet, type] : forces)
+        campaign += std::string("<Starting_Forces>") + faction + ", " + planet + ", " + type + "</Starting_Forces>";
+    write("Data/XML/CampaignFiles.xml", "<Campaign_Files><File>Campaigns.xml</File></Campaign_Files>");
+    write("Data/XML/Campaigns.xml", campaign + "</Campaign></Campaigns>");
+    write("Data/XML/HardPointDataFiles.xml", "<Hard_Point_Files/>");
+    write("Data/XML/SFXEventFiles.xml", "<SFXEvent_Files/>");
+    write("Data/XML/AbilityFiles.xml", "<AbilityFiles/>");
+    write("Data/XML/TradeRouteFiles.xml", "<Trade_Route_Files/>");
+    write("Data/XML/GameConstants.xml",
+        "<GameConstants><Max_Ground_Forces_On_Planet>3</Max_Ground_Forces_On_Planet></GameConstants>");
+    {
+        eawr::vfs::MountSpec mount;
+        mount.layer_id = "start-owners";
+        mount.data_root = root / "Data";
+        const auto files = eawr::vfs::Vfs::mount(std::vector{mount}).value();
+        const auto catalog = eawr::data::load_catalog(files, eawr::data::Profile::foc).value();
+        const auto data = eawr::data::galactic::load_galactic_data(files, catalog.catalog).value();
+        const auto* source = data.campaign("Order");
+        if (source == nullptr) throw std::runtime_error("start owner fixture has no campaign");
+        const auto owners = cp::campaign_start_owners(data, catalog.catalog, *source);
+        const std::vector<std::string> expected{"A", "A", "A", "A", "A", "A", "B"};
+        expect(owners.size() == planets.size(), "one start owner per fixture planet");
+        for (std::size_t i = 0; i < owners.size() && i < expected.size(); ++i)
+            expect(owners[i] == expected[i], planets[i] + ": start owner '" + owners[i] + "', expected '" + expected[i] + "'");
+    }
+    eawr::testing::remove_temp_directory(root);
+}
+
+// The galaxy preview's start owners (campaign_start_owners, read from the campaign data alone) against the owners the
+// campaign's real setup places, for every listed campaign of the installed game.
+void installed_start_owners() {
+    const auto root = game_root();
+    if (!root) { eawr::testing::skip_installed("SKIPPED: campaign start owners require EAWR_EAW_GAME_ROOT\n", 0, std::cout); return; }
+    std::vector<eawr::vfs::MountSpec> mounts;
+    for (const auto& [id, folder] : {std::pair{"expansion", "corruption"}, std::pair{"base", "GameData"}})
+        mounts.push_back(eawr::vfs::resolve_manifest_mount(id, std::filesystem::path(*root) / folder / "Data").value().mount);
+    const auto filesystem = eawr::vfs::Vfs::mount(mounts).value();
+    const auto catalog = eawr::data::load_catalog(filesystem, eawr::data::Profile::foc).value();
+    const auto data = eawr::data::galactic::load_galactic_data(filesystem, catalog.catalog).value();
+    const auto types = eawr::units::galactic_type_table(catalog.catalog);
+    std::vector<std::string> originals;
+    for (const auto& type : types.types) originals.push_back(type.name);
+    std::sort(originals.begin(), originals.end());
+    std::size_t compared = 0, planets = 0, held = 0;
+    std::chrono::milliseconds slowest{}; // the preview's cost on opening a campaign
+    for (const auto& source : data.campaigns) {
+        if (!source.is_listed.value_or(true) || source.tutorial.value_or(false)) continue;
+        cp::CampaignSetupOptions options; options.seed = 42;
+        for (const auto& faction : data.factions) {
+            const auto id = static_cast<gc::PlayerId>(options.players.size() + 1);
+            options.players.push_back({{id, id, 0}, faction.name, true});
+            const bool local = faction.name == source.starting_active_player;
+            const bool multiplayer = source.is_multiplayer.value_or(false);
+            if (local && !multiplayer) options.solo_reference_human = id;
+            if (!faction.is_neutral.value_or(false)) options.seats.push_back({gc::SeatId{id}, id,
+                local ? gc::SeatKind::human : gc::SeatKind::ai, id - 1, true, local ? id : 0});
+        }
+        for (const auto& original : originals) options.types.push_back({options.types.size() + 1, original});
+        if (source.is_multiplayer.value_or(false)) {
+            options.mode = cp::CampaignSetupMode::multiplayer;
+            options.solo_reference_human.reset();
+            unsigned humans{};
+            for (auto& seat : options.seats) {
+                const auto* faction = data.faction(options.players[seat.player - 1].faction);
+                const bool human = faction && faction->is_playable.value_or(false) && humans < 2;
+                if (human) ++humans;
+                seat.kind = human ? gc::SeatKind::human : gc::SeatKind::ai;
+                seat.human_side_id = human ? seat.player : 0;
+            }
+            options.custom = cp::CampaignCustomOptions{12000, 1, 5, false};
+        }
+        auto plan = cp::plan_live_campaign_setup(filesystem, data, types, source.name, options, "Normal_Default");
+        if (!plan) throw std::runtime_error(source.name + ": " + eawr::core::format_diagnostic(plan.error()));
+        auto services = cp::prepare_live_campaign_services(filesystem, catalog.catalog, data, types, plan.value(), "Normal_Default");
+        if (!services) throw std::runtime_error(source.name + ": " + eawr::core::format_diagnostic(services.error()));
+        auto created = cp::CampaignRoot::create(plan.value(), services.value());
+        if (!created) throw std::runtime_error(source.name + ": " + eawr::core::format_diagnostic(created.error()));
+        const auto& setup = created.value().game()->galaxy().setup();
+        const auto before = std::chrono::steady_clock::now();
+        const auto expected = cp::campaign_start_owners(data, catalog.catalog, source);
+        slowest = std::max(slowest, std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - before));
+        expect(expected.size() == source.planets.size(), "one start owner per campaign planet");
+        std::map<std::string, std::string> placed;
+        for (const auto& location : plan.value().locations()) {
+            if (!location.planet) continue;
+            for (const auto& planet : setup.planets) {
+                if (planet.id != location.planet->id) continue;
+                const auto& player = options.players[planet.owner - 1];
+                const auto* faction = data.faction(player.faction);
+                placed[lower(location.original_type)] =
+                    faction && !faction->is_neutral.value_or(false) ? lower(faction->name) : std::string{};
+            }
+        }
+        for (std::size_t i = 0; i < source.planets.size(); ++i) {
+            const auto at = placed.find(lower(source.planets[i]));
+            if (at == placed.end()) { expect(!data.planet(source.planets[i]), source.name + " " + source.planets[i]
+                + ": planet is not in the setup"); continue; }
+            expect(at->second == lower(expected[i]), source.name + " " + source.planets[i] + ": preview owner '"
+                + expected[i] + "', placed owner '" + at->second + "'");
+            ++planets;
+            if (!at->second.empty()) ++held;
+        }
+        ++compared;
+    }
+    expect(compared > 0 && held > 0, "installed campaigns place held planets");
+    std::cout << "start owners: " << compared << " campaigns, " << planets << " planets, " << held << " held, slowest preview owners "
+        << slowest.count() << " ms\n";
+}
+
 void installed_origin_starbases() {
     const auto root = game_root();
     if (!root) { eawr::testing::skip_installed("SKIPPED: Origin starbases require EAWR_EAW_GAME_ROOT\n", 0, std::cout); return; }
@@ -3419,6 +3583,8 @@ int main(int argc, const char* const argv[]) {
         else if (argc == 2 && std::string_view(argv[1]) == "--unresolved-location") { unresolved_location(); omitted_route_control(); }
         else if (argc == 2 && std::string_view(argv[1]) == "--retail-production-numbers") installed_retail_production_numbers();
         else if (argc == 2 && std::string_view(argv[1]) == "--origin-starbases") installed_origin_starbases();
+        else if (argc == 2 && std::string_view(argv[1]) == "--start-owners") installed_start_owners();
+        else if (argc == 2 && std::string_view(argv[1]) == "--start-owner-order") start_owner_order();
         else if (argc == 2 && std::string_view(argv[1]) == "--native-ai-restore-matrix") {
             // Where does the restore start to refuse, and does the single-player shape refuse too?
             installed_coop_native_ai_restore("Sandbox_Equal_Footing_Underworld", 300, true);

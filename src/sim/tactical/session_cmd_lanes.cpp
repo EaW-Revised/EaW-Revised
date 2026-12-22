@@ -115,6 +115,7 @@ core::Result<void> session_detail::Tick::PlanLanes::world_for(const std::size_t 
     collisions.interval = tracking->interval;
     collisions.layers[layer] = &*tracking->views[layer];
     collisions.statics = &*tracking->statics;
+    collisions.map_bounds = phase.impl_->map_box.move_bounds; // MV-52
     return core::Result<void>::success();
 }
 
@@ -134,13 +135,14 @@ core::Result<void> session_detail::Tick::PlanLanes::start_sliced(const PlanJob& 
     CollisionWorld world;
     if (auto built = world_for(job.layer, world); !built) return built;
     const auto landing = frame + table.avoidance->search_delay;
-    auto sliced = phase.impl_->start_sliced(live, job.destination, job.max_speed, frame, landing, world);
+    const auto destination = clamp_move_destination(job.destination, phase.impl_->map_box); // MV-51
+    auto sliced = phase.impl_->start_sliced(live, destination, job.max_speed, frame, landing, world);
     if (!sliced) return core::Result<void>::failure(sliced.error());
     // The wait's maximum speed is hashed only: a unit's own caps nothing it would not cap itself.
     auto max_speed = job.max_speed;
     if (!max_speed) max_speed = sliced.value().inputs.limits.max_speed;
     phase.impl_->searches.insert_or_assign(job.unit, std::move(sliced).value());
-    live.formation = FormationWait{landing, job.destination, *max_speed, job.order, job.rank, true};
+    live.formation = FormationWait{landing, destination, *max_speed, job.order, job.rank, true};
     return submit(job.unit, live, job.layer, landing);
 }
 
@@ -160,10 +162,12 @@ core::Result<void> session_detail::Tick::PlanLanes::land(const PlanJob& job) {
     if (inputs.value() == found->second.inputs && SpacePathService::ended(found->second.search)) {
         auto plan = SpacePathService::result(found->second.search);
         if (!plan) return core::Result<void>::failure(plan.error());
+        // MV-51: the search planned to the clamped point, which the unit keeps as its target.
+        const auto destination = clamp_move_destination(job.destination, phase.impl_->map_box);
         if (SpacePathService::exhausted(found->second.search)) {
-            Impl::retain_path_failure(live, job.destination, frame, inputs.value().limits.max_speed);
+            Impl::retain_path_failure(live, destination, frame, inputs.value().limits.max_speed);
         } else {
-            if (auto taken = phase.impl_->take_plan(live, std::move(plan).value(), job.destination, frame); !taken)
+            if (auto taken = phase.impl_->take_plan(live, std::move(plan).value(), destination, frame); !taken)
                 return taken;
         }
     } else {
@@ -362,7 +366,8 @@ core::Result<void> session_detail::Tick::PlanLanes::plan_group(const PlayerComma
     auto& staged = phase.tracked_.value().staged.value();
     const auto& table = phase.impl_->motion;
     core::tick_profile::Scope group_scope("serial.commands.group");
-    const auto destination = *point_move(command.payload);
+    // MV-51: the group's slots spread around the clamped point; each slot is clamped again when it plans.
+    const auto destination = clamp_move_destination(*point_move(command.payload), phase.impl_->map_box);
     const auto layer_of = [&](const LiveUnit& live) {
         return *dynamic_layer_index(tracked_footprint(table, live.state.type_id)->layer);
     };
@@ -957,7 +962,7 @@ core::Result<void> session_detail::Tick::PlanLanes::finish() {
             const CommandPayload payload = AttackMovePayload{move.destination};
             replace_order(live, payload, phase.tick);
             if (minds.find(move.unit) != minds.end()) {
-                apply_squadron_order(minds.at(move.unit), payload, live.state.position, squadron_table);
+                apply_squadron_order(minds.at(move.unit), payload, live.state.position, squadron_table, phase.impl_->map_box);
                 if (auto spread = spread_squadrons({move.unit}); !spread) return spread;
             } else {
                 const auto* footprint = table.avoidance ? tracked_footprint(table, live.state.type_id) : nullptr;

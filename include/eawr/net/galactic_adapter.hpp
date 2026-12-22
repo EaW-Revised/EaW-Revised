@@ -42,6 +42,8 @@ struct GalacticAdapterOptions {
     // A caller can explicitly restrict an adapter to galaxy-only commands.
     bool child_battle_commands{true};
     GalacticDeparturePolicy departure_policy{GalacticDeparturePolicy::configured_fallback};
+    // #11147: the seat of the room's host (transport peer 0), the only one whose SeatKick is admitted. Unset: nobody's.
+    sim::SeatId host_seat{};
 };
 
 class GalacticSessionAdapter final : public SessionAdapter {

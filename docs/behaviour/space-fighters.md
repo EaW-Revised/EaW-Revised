@@ -486,9 +486,24 @@ attachment is destroyed. No replacement clock is inferred from the command key.
   in distinct formation slots, and passes 16 to 51 units from the corvette's centre; before the target collection order and fighter approach work
   the remake's craft dived straight at it, pairs of them merged into one position, and the
   followers passed 120 to 160 units off its sides after a loop at the reach.
-- **FA-06** (research E75-21) Against a single craft outside a squadron the leader chases the
-  target and the others form up. A squadron fighting a squadron dogfights instead (FD-01 to
-  FD-12, squadron dogfight pairing and chase).
+- **FA-06** (debug build: the fighter's directed-combat service and its attack run; walk WSQ-18; retail bench capture
+  fb1216, Kuat M12) Only a target that is a team is fought as a squadron. Within the reach (or in a shared cell) the
+  debug build tests the attack target for team behaviour: with it the squadron dogfights (FD-01 to FD-12, squadron
+  dogfight pairing and chase); without it, it gives up its combat cell and makes attack runs. A craft without a team
+  (WSQ-05: a type with the fighter locomotor that is no squadron and authors no `Create_Team`, such as FoC's Millennium
+  Falcon, an escort with `Number_per_Squadron` 1) is therefore attacked like a ship with FA-01 to FA-04's runs, by a
+  squadron or by a solo fighter (WHE-SQ-02), also when the two share a combat cell, and acquiring it pairs no craft to
+  chase it (WSQ-20); a solo fighter is not paired either. A craft whose type authors
+  `Create_Team` is a team of one (WSQ-05a) and is still dogfought. This replaces the remake's earlier chase of any lone
+  craft target (research E75-21), and with it three earlier pins: a solo fighter attacking a solo craft no longer joins a
+  cell or chases; the strafe reach of a lone fighter target shows as the end of the approach (FC-74), not a cell; and a
+  solo fighter attacking a squadron that turns on it (FD-04) no longer chases. In the debug build a craft without a team
+  gets no acquisition pairing (WSQ-20), and its in-cell pairing (FD-06) starts only once its target squadron records a
+  cell; a squadron that turns on it makes runs and records none. A solo fighter that joins a squadron's existing
+  dogfight cell still pairs and chases (WHE-SQ-02). Retail M12 (five games, minutes 4 to 7 after the
+  Rebel fleet arrives): the TIE craft that fire at the Falcon stand at a median 419 to 529 units from it, on runs. A
+  squadron's team container still counts as a craft target here (project, unverified) (legacy EAWR-424): outside a dogfight its
+  leader chases it and the others form up.
 
 <a id="dogfights-457"></a>
 
@@ -499,7 +514,7 @@ half a cell, from the space map box's low corner, WDF-05, WU-27). The sim owns t
 publishes each squadron's cell in the snapshot; the world UI draws the icons from it.
 
 - **FD-01** (debug build: the fighter's directed-combat service) A squadron whose target is a
-  squadron (a craft target stands for its squadron, FO-04) dogfights while its leader is within
+  squadron (a craft target stands for its squadron, FO-04; a craft without a team is none, FA-06) dogfights while its leader is within
   the FA-01 reach of the target (strafe distance plus the target's radius, in the plane) or while
   it records the same cell as its target. Otherwise it leaves its cell and flies FA-01 to FA-07.
 - **FD-02** (debug build: the fighter-vs-fighter service) While the target squadron records no
@@ -731,7 +746,8 @@ publishes each squadron's cell in the snapshot; the world UI draws the icons fro
 - **FT-04** (recording S-16, S-28) The squadron engages a target about 1200 units from its carrier
   at once: the escort's chase range (1000) plus the craft's attack distance (500) covers it.
 - **FT-05** (WSQ-43/47) A member's find is shared with all members, promoting an enemy craft to
-  its team container. Sharing uses the team's actual player-direct flag. WSQ-41 reads the base
+  its team container. Only a member that held no target shares; a squadron without a target
+  (after an order, the end of its combat or of its move) leaves no member holding one. Sharing uses the team's actual player-direct flag. WSQ-41 reads the base
   formation destination, not an autonomous override above an idle/escort base; such an override
   remains autonomous for the member. A new formation target starts the approach. An autonomous mismatch also
   notifies the roster for acquisition pairing (WSQ-46/20), before the ordinary cell follow test.
@@ -796,15 +812,16 @@ publishes each squadron's cell in the snapshot; the world UI draws the icons fro
     their path). Without a hardpoint the remake ends the approach when sight is lost and flies to the place.
   - *The end of a flight.* Once the leader has reached the place the squadron idles where its leader
     flies and claims the idle cell there (FD-09, FM-24); its container stands on that cell's point (FM-26).
-  - *The test.* If the point is within 40 units of the place in the plane, the order becomes a move to where
-    the container stands, the target is dropped and the squadron claims the cell under its leader anew.
+  - *The test.* If the point is less than 40 units from the place in the plane (exactly 40 is not enough), the
+    order becomes a move to where the container stands, the target is dropped and the squadron claims the cell
+    under its leader anew.
     Otherwise the order stands and the squadron flies to the place again, as often as it takes. Cell
     points lie 120 units apart, so for most places the order never ends while the target stays hidden.
 
   In retail the three squadrons flew on to the last seen place while the target moved about 3,900 units
   away, stood on a cell point for two frames and set out again every 38 to 41 frames (median), 158 to 233
   times, until the recording stopped about three minutes later with all three orders standing. The end
-  within 40 units is read from the debug build and not seen in retail. Not confirmed: whether the
+  under 40 units (strict) is read from the debug build and not seen in retail. Not confirmed: whether the
   craft shoot at others in passing; the remake lets them, as on the approach (FA-07). This holds for attack
   orders from the player, the AI and scripts; a target a squadron took itself is no order (FD-09).
 - **FO-04** (debug build: the attack order, the team-member choice, the team's nearest member

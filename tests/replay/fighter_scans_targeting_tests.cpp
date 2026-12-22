@@ -165,6 +165,48 @@ void test_team_target_loss() {
 
 // WSQ-43/49: sharing from a member with no target leaves the team's combat
 // cell even when the normalized find is already the team's target.
+// WSQ-43/45/47 (debug build): only a craft that held no target gives its find to the team. A craft holding one
+// that finds a better target takes it alone; the team and the other members keep theirs.
+void test_held_member_find() {
+    auto guns = combat();
+    tactical::detail::CombatWorld world;
+    world.table = &guns;
+    tactical::detail::CombatUnit leader;
+    leader.id = 1;
+    leader.position = at(0, 0);
+    leader.profile = guns.find(craft_type);
+    tactical::detail::CombatUnit held;
+    held.id = 20;
+    held.position = at(400, 0);
+    auto better = held;
+    better.id = 30;
+    better.position = at(300, 100);
+    world.units = {leader, held, better};
+    const tactical::detail::FormationAttackContext context{true, true, false, &world.units.front()};
+    for (const bool holding : {true, false}) {
+        tactical::SquadronState team;
+        team.container = 10;
+        team.target = 20;
+        std::array<tactical::CombatState, 3> members;
+        for (auto& member : members) member.attack_target = 20;
+        if (!holding) members[1].attack_target = eawr::sim::invalid_entity_id;
+        std::vector<tactical::CombatState*> roster{&members[0], &members[1], &members[2]};
+        auto scanned = members[1];
+        scanned.attack_target = 30;
+        auto committed = tactical::detail::commit_squadron_target(world, world.units.front(), scanned,
+            members[1], roster, team, at(0, 0), units(200), at(0, 0), context, false, true);
+        expect(static_cast<bool>(committed), "WSQ-43: the find commits");
+        if (!committed) continue;
+        if (holding) {
+            expect(!committed.value().shared && team.target == 20 && members[0].attack_target == 20
+                && members[2].attack_target == 20, "WSQ-45/47: a better find of a craft holding a target stays its own");
+        } else {
+            expect(committed.value().shared && team.target == 30 && members[0].attack_target == 30
+                && members[2].attack_target == 30, "WSQ-43/47: the find of a craft holding none becomes the team's");
+        }
+    }
+}
+
 void test_same_target_share_cell() {
     namespace checkpoint = tactical::checkpoint_detail;
     for (const bool targetless : {false, true}) {

@@ -155,6 +155,38 @@ back. A participant that voted and gets no decision still leaves locally at the
 bounded cutover deadline rather than advancing an old epoch. No private partial
 game is published on a refusal.
 
+## Disconnect dialog
+
+The dialog of a waiting match (`LanDisconnectModel`, project rule DEV-55) reads `GalacticLanView::disconnect`, presentation data
+that reaches no simulation, hash, save or wire of the campaign. It opens once no tick has completed for more than 3000 ms and a
+waited player is known (retail, WGUI-154), greys its buttons for 3000 ms after opening (WGUI-156), draws one bar per remote player
+from the time since that player was last heard over 15 s (WGUI-155) and closes when ticks run again. A player with no link (or
+silent for 30 s) is named as dropped. The player who lost their own connection sees the Rejoin screen instead. Its words are
+`TEXT_EAWR_NET_*` keys of the project text table, and it lies under the Escape menu.
+
+"Keep the seat open" (`GalacticLanMatch::keep_seats_open()`, any player, online rooms of three or more with a majority left) is
+offered only for a player that neither this seat nor any seat it hears reaches. The choice travels in the link reports
+(`MeshIncident::release`). Each receiver applies the same check itself: for a seat that it, or a seat it hears, still reaches (one
+broken pair, a half-way return) the choice lapses and the seat keeps its place. For a seat nobody reaches it counts the pair as
+lost, ignores that seat's reports, and the pair-loss agreement runs at once: its departure may be proposed before the repair window
+ends, as long as no surviving seat reaches it, and is confirmed as soon as every other seat has pledged, so all survivors remove it
+at one agreed tick. Without a choice the same agreement removes it when the 60 s window ends. A choice that would leave no majority
+is ignored.
+
+### Host removal (Kick)
+
+`GalacticLanMatch::remove_player(seat)` is the host's Kick on the dialog and "Remove <name>" on a free seat's row (online rooms of
+three or more; `GalacticLanView::may_remove`). For a seated player it first asks the pair-loss agreement to give the seat up
+(`MeshIncident::eject`): the host's link reports name the seat, only the host's reports are believed, and every seat that hears
+them counts its own pair to it as lost, whatever it still hears. The agreement then removes it at one tick as above, so a removal
+takes a seat that others reach but never splits the match; it is not offered when the others would be no majority. A seat that
+reads its own name leaves with `EAWR-NET-1788`. After the seat has departed (or at once for a free one) the host submits the
+session command `SeatKick` (opcode 70): it changes no state, only the host's seat may send it, and every peer learns of the
+removal at the same tick. The host also sends the relay's `room_kick`, which denies that identity for the room's lifetime (and
+again if that player shows up in the room), and every peer retires its pair to the removed seat. A removed player whose link was
+already gone hears it from the relay: the reattachment is refused with 1776, the match ends as "You were removed from this game"
+and no Rejoin is offered. The seat stays free. A LAN match and a match of two have no removal.
+
 ## Rejoin entry and progress
 
 A player whose connection was lost in a match of three or more seats keeps the match object listening (the lost connection ends
@@ -191,39 +223,57 @@ this, the mesh repaired once per epoch within its grace, so a Rejoin press 30 s 
 met a used-up epoch and found nothing to dial.
 
 `GalacticLanMatch` begins an attempt for: every new drop of a link (a link that was open and is not), every Rejoin press, and every
-`repair_cycle_ms` (30 s) while a link stays down, for `repair_hold_ms` (330 s, a little longer than the relay's 300 s hold of a lost
-seat). An attempt that failed for the network (the PC is still offline, EAWR-NET-1519) is tried again after 5 s, then 10 s,
-20 s and every 30 s, inside the same hold, and the Rejoin entry says the match is still trying (`rejoin.retrying`). Attempts do
+`repair_cycle_ms` (30 s) while a link stays down, for `repair_hold_ms` (330 s). An attempt that failed for the network (the PC is still offline, EAWR-NET-1519) is tried again every 5 s for the first 60 s
+of the loss, then with a pause that doubles up to 30 s,
+inside the same hold, and the Rejoin entry says the match is still trying (`rejoin.retrying`). Attempts do
 not report a pair lost twice. On a LAN nothing changes: a TCP link re-dials on every repair call.
 
-The relay holds a lost seat for 300 s (`hold_timeout`) and then clears the seat's capability. A later reattachment is refused with
-EAWR-NET-1773 (the room itself gone: 1772); `GnsTransport::repair_refusal()` reports the number, the match stops asking and the view
-says `rejoin.unavailable = "seat_released"`: "the room no longer holds your seat". A room outlives its host being away: any attached
-member's lease renewal extends the lease for everyone, and a room with nobody attached or held ends (relay room test
-`room_outlives_an_away_host`). The host's own seat is held and ended like any other.
+The others do not wait for the room (legacy EAWR-11147). In a galactic room (`online_room_mesh`, `MeshIncidentOptions::drop_after`) a
+seat that still reaches a majority of the active seats, itself included, counts its pair to a missing seat as failed, whatever the
+repair attempts and the room say, once neither it nor any seat it reaches has had that one for 55 s. Each missing seat has its own
+time. The majority removes it at the window's deadline (60 s after the loss was seen, `galactic_lan_drop_wait`; a silent link is
+seen after about 15 s) and plays on under the ordinary departure rules. A player whose failed reattachments stop inside the window is
+tried again every 5 s until it ends, so a network that is back by about 50 s after the loss keeps the seat. A seat that any of them still reaches (a
+player partly back, one broken pair) is never given up this way; nor does a seat without a majority give one up (the one that
+dropped, the survivor of a double drop, either half of an even split). Those go on waiting as below. Skirmish rooms do not set
+the limit.
 
-While the room keeps the seat the match waits for the player, and when the room releases it the others remove the seat and play
-on; the match does not end because of how fast the relay noticed the loss or in which order its timers ran. A pair-loss window that
-ends without a decision (EAWR-NET-1780 otherwise) is followed by another one while a return is still possible: some seat reports a
-lost, not yet failed pair to a seat the room has not released (`GnsTransport::seat_kept`: held for its return, or attached again),
-or every reported pair is open again and only the restoration is not agreed yet. That is decided once, when the window ends, so a
-player who comes back while the others wait for the next window gets it. For the same reason a restoration is confirmed only
-with every seat's pledge in a room match: one that came back just long enough for the restoration to be proposed and then dropped
-again is not removed by the confirmation, and the window is followed by another one. A seat that pledged and then missed the
-confirmation is still in that incident while the others count a later one; on a report with a higher incident number and the
-same active set (so nobody was removed in between) it takes that number and starts over in it. When the room reports the seat `left`
-(`GnsTransport::seat_released`), its closed pair counts as failed, no further repair attempt is made for it, and the window in
-which a seat first saw the release is followed by one more, in which the majority removes the seat. A seat that was cut off while the others removed it never saw the confirmation: the survivors keep it and send it again once a second to each removed seat whose pair is open, so the returner leaves as removed (1778) and is offered the Rejoin instead of ending later with 1780 (legacy EAWR-10288). A split whose pairs have failed
+The relay keeps a lost seat of a started room with no time limit while any member is attached; `hold_timeout` (300 s) only bounds
+how long a room with nobody attached waits for its held seats before they are left and the room ends. A relay without this change
+still releases the seat after 300 s: a later reattachment is refused with EAWR-NET-1773 (the room itself gone: 1772);
+`GnsTransport::repair_refusal()` reports the number, the match stops asking and the view says
+`rejoin.unavailable = "seat_released"`: "the room no longer holds your seat". A room outlives its host being away: any attached
+member's lease renewal extends the lease for everyone (relay room test `room_outlives_an_away_host`). Repair attempts stop after
+`repair_hold_ms`; when the room then shows a missing player attached again (their Rejoin press reattaches them), the others start a
+new stretch of attempts, because a pair that was given up ignores dials.
+
+While the room keeps the seat, a side that cannot give it up waits for the player, and when the room releases it the others remove
+the seat and play on; the match does not end because of how fast the relay noticed the loss or in which order its timers ran. A
+pair-loss window that ends without a decision (EAWR-NET-1780 otherwise) is followed by another one while a return is still
+possible: some seat reports a lost, not yet failed pair to a seat the room has not released (`GnsTransport::seat_kept`: held for
+its return, or attached again), or every reported pair is open again and only the restoration is not agreed yet. That is decided
+once, when the window ends, so a player who comes back while the others wait for the next window gets it. For the same reason a
+restoration is confirmed only with every seat's pledge in a room match: one that came back just long enough for the restoration to
+be proposed and then dropped again is not removed by the confirmation, and the window is followed by another one. A seat that
+pledged and then missed the confirmation is still in that incident while the others count a later one; on a report with a higher
+incident number and the same active set (so nobody was removed in between) it takes that number and starts over in it. When the
+room reports the seat `left` (`GnsTransport::seat_released`), its closed pair counts as failed, no further repair attempt is made
+for it, and the window in which a seat first saw the release is followed by one more, in which the majority removes the seat. A
+seat that was cut off while the others removed it never saw the confirmation: the survivors keep it and send it again once a second
+to each removed seat whose pair is open, so the returner leaves as removed (1778) and is offered the Rejoin instead of ending
+later with 1780 (legacy EAWR-10288). A split whose pairs have failed
 still ends at the agreed deadline, and no window is added after nine minutes. The returner, which reaches nobody, waits the same way
 while the room does not refuse it (1773 or 1772; an attempt that failed because its network is still down is tried again), for at most `return_hold` (330 s) since the incident began. A real run (private relay, three
 viewers, the dropped one cut off for seven seconds) showed why the wait is needed: with repair attempts that report no failure, no
 pair counted as lost, nobody could decide, and every viewer ended at about 100 s, long before the relay's hold of 300 s. The Rejoin
 entry is offered, and its press starts a repair attempt at once instead of at the next 30 s cycle, while the match still waits for
-the player (`rejoin.offered` with the view in any phase; the entry reads "The match is waiting for you"); the links coming back
-resume the match where it stopped, without a base transfer.
+the player (`rejoin.offered` with the view in any phase; the entry reads "Rejoin to reconnect now"). Links that come back before
+the others have removed the seat (60 s after the loss was seen, or sooner when a player chose to keep the seat open) resume the match where it stopped, without a base transfer;
+later the player returns through the Rejoin with a fresh base.
 
 Tests: `relay_repair_attempt_contracts` and `relay_rejoin_press_and_expired_hold_contracts` (galactic live driver, in-memory
-transport), `repair_attempt_twice` and `repair_hold_expired` (GNS mesh processes), `room_outlives_an_away_host` (relay room),
+transport), `repair_attempt_twice` and `repair_hold_expired` (GNS mesh processes), `room_outlives_an_away_host` and `lock_and_battle` (relay room), `dropped_seat_is_given_up_after_the_repair_time` (mesh incident),
+`dropped_player_does_not_freeze_the_others` (galactic live driver),
 `waits_while_the_room_holds_the_seat`, `return_after_a_window_expired`, `room_release_removes_the_seat`, `restoration_the_returner_never_agreed` and `removed_while_cut_off_learns_when_the_pairs_return` (mesh incident), the
 waiting entry in `rejoin_screen` (galactic LAN HUD).
 

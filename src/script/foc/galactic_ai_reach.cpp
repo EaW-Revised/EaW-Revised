@@ -133,6 +133,16 @@ std::optional<bool> GalacticWorld::goal_reachable(tactical::PlayerId owner,
     }
     return {}; // named production-site producer dependency, never an execution-cost substitute
 }
+std::optional<std::vector<galactic::PlanetId>> GalacticWorld::goal_sites(tactical::PlayerId owner,
+    galactic::PlanetId target, std::string_view policy) const {
+    if (!planet(target) || !player(owner)) return std::vector<galactic::PlanetId>{};
+    const auto canonical = goal_reach_policy(upper_case(trimmed(policy)));
+    if (!canonical) return std::vector<galactic::PlanetId>{};
+    const auto* found = bound().goal_reach_index_->find(owner, target, *canonical);
+    if (!found) return {};
+    const auto& sites = bound().connectivity_->goal_reach[found->row].production_sites;
+    return std::vector<galactic::PlanetId>(sites.begin(), sites.end());
+}
 std::optional<bool> GalacticWorld::goal_target_staged(tactical::PlayerId owner, galactic::PlanetId target,
     std::string_view policy) const {
     if (!planet(target) || !player(owner)) return {};

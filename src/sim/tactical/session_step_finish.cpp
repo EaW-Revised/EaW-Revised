@@ -292,6 +292,17 @@ void session_detail::Tick::story_command(const ScriptStoryPayload& command) {
         else if (!command.flag && present) blocked.erase(at);
         return;
     }
+    case StoryCommand::reinforcements: {
+        auto& blocked = story.reinforcement_blocked;
+        const auto at = std::lower_bound(blocked.begin(), blocked.end(), command.player);
+        const bool present = at != blocked.end() && *at == command.player;
+        if (command.flag && !present) blocked.insert(at, command.player);
+        else if (!command.flag && present) blocked.erase(at);
+        return;
+    }
+    case StoryCommand::fog:
+        story.fog_off = command.flag; // the fog grids take the switch with this tick's fog service
+        return;
     }
 }
 
@@ -605,6 +616,28 @@ core::Result<void> session_detail::Tick::finalize_defences() {
     return core::Result<void>::success();
 }
 
+core::Result<void> TacticalSession::Impl::append_ability_revealers(std::vector<FogRevealer>& revealers,
+    const PartitionExecutor& executor) const {
+    if (ability_spawns.empty()) return core::Result<void>::success();
+    std::array<std::vector<FogRevealer>, tick_partition_count> projectile_revealers;
+    const auto gathered = executor.execute_phase("projectile-reveal-sources", tick_partition_count, [&](const std::size_t partition) {
+        const auto range = partition_range(partition, ability_spawns.size());
+        for (auto index = range.begin; index < range.end; ++index) {
+            const auto& spawn = ability_spawns[index];
+            if (spawn.detonated || spawn.kind != AbilityKind::fow_reveal_ping) continue;
+            const auto* profile = spawn_profile(spawn.type);
+            if (!profile || !profile->reveal_range) continue;
+            // WFP-01: distinct source identity, owner team only, through the ordinary fog service.
+            projectile_revealers[partition].push_back({spawn.id | (std::uint64_t{1} << 63), spawn.owner,
+                spawn.position, *profile->reveal_range, profile->dense_reveal_multiplier});
+        }
+    });
+    if (!gathered) return gathered;
+    for (const auto& part : projectile_revealers) revealers.insert(revealers.end(), part.begin(), part.end());
+    std::sort(revealers.begin(), revealers.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    return core::Result<void>::success();
+}
+
 core::Result<void> session_detail::Tick::finalize_fog(const std::vector<UnitState>& positions,
     const SensorField& sensing, const std::vector<Impl::HeldReveal>& held_reveals,
     const std::vector<CombatEvent>& combat_events, const detail::CombatWorld& view) {
@@ -615,6 +648,7 @@ core::Result<void> session_detail::Tick::finalize_fog(const std::vector<UnitStat
     auto& fog = finalized_.value().fog.emplace();
     if (impl_->fog) fog.emplace(*impl_->fog);
     if (fog) {
+        fog->set_switched_off(story_world_.fog_off); // WST-42: the grids keep marking underneath
         for (const auto& change : pending_reveals_) {
             if (auto revealed = fog->apply_reveal(change, executor); !revealed) return revealed;
         }
@@ -639,24 +673,7 @@ core::Result<void> session_detail::Tick::finalize_fog(const std::vector<UnitStat
             flashes.push_back(FogFlash{target->owner, {x.value(), y.value(), shooter->position.z}, profile->flash_radius});
         }
         auto revealers = Impl::revealers(sensing, positions, held_reveals);
-        if (!impl_->ability_spawns.empty()) {
-            std::array<std::vector<FogRevealer>, tick_partition_count> projectile_revealers;
-            const auto gathered = executor.execute_phase("projectile-reveal-sources", tick_partition_count, [&](const std::size_t partition) {
-                const auto range = partition_range(partition, impl_->ability_spawns.size());
-                for (auto index = range.begin; index < range.end; ++index) {
-                    const auto& spawn = impl_->ability_spawns[index];
-                    if (spawn.detonated || spawn.kind != AbilityKind::fow_reveal_ping) continue;
-                    const auto* profile = impl_->spawn_profile(spawn.type);
-                    if (!profile || !profile->reveal_range) continue;
-                    // WFP-01: distinct source identity, owner team only, through the ordinary fog service.
-                    projectile_revealers[partition].push_back({spawn.id | (std::uint64_t{1} << 63), spawn.owner,
-                        spawn.position, *profile->reveal_range, profile->dense_reveal_multiplier});
-                }
-            });
-            if (!gathered) return gathered;
-            for (const auto& part : projectile_revealers) revealers.insert(revealers.end(), part.begin(), part.end());
-            std::sort(revealers.begin(), revealers.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
-        }
+        if (auto appended = impl_->append_ability_revealers(revealers, executor); !appended) return appended;
         std::array<PlayerId,max_players> forced{}; std::size_t forced_count{};
         if (impl_->tracks_player_reveal() && (impl_->fog_modifiers_dirty || bonuses_->command_ledger)) {
             const auto current=impl_->fog_multipliers(bonuses_->command_ledger ? *bonuses_->command_ledger : impl_->command_ledger);
@@ -1052,7 +1069,7 @@ core::Result<TacticalTick> session_detail::Tick::finish() {
         std::move(instances), std::move(events), std::move(combat_events), impl_->projectiles, impl_->outcome,
         std::move(spinning), std::move(squadron_targets), impl_->squadrons,
         impl_->economy_views(impl_->ledgers, impl_->shares), impl_->pad_views(), impl_->quits, impl_->losses, impl_->productions,
-        impl_->manual_clock_views(), impl_->economy_cues, impl_->ability_spawns, session_.retreat_views(), impl_->garrison_timer_views(), impl_->beacons, impl_->setup.controllers, std::move(tsw_rows), std::move(systems_->predicted_paths), impl_->scan_debug_use());
+        impl_->manual_clock_views(), impl_->economy_cues, impl_->ability_spawns, session_.retreat_views(), impl_->garrison_timer_views(), impl_->beacons, impl_->setup.controllers, std::move(tsw_rows), std::move(systems_->predicted_paths), impl_->scan_debug_use(), impl_->land_passenger_views());
     snapshot_scope.reset();
     std::vector<std::pair<EntityId, PlayerId>> deaths;
     if (impl_->setup.first_free_entity_id) {

@@ -5,6 +5,8 @@
 #include "eawr/sim/galactic/income.hpp"
 #include "eawr/sim/tactical/economy.hpp"
 
+#include <set>
+
 namespace eawr::skirmish {
 
 struct LandFactionStart {
@@ -164,5 +166,16 @@ void add_offered_collision_classes(LandContentInputs& gates, const LandStartInpu
 // Compile clocks, held attachment and eligible offers into land content. Also return the raw seller inputs.
 [[nodiscard]] core::Result<LandStart> build_land_start(
     const Fixture&, const LandStartInputs&, const LandContentInputs&, const units::LoadInput&, LandDeployedSellers&);
+
+// #10887: for the local console host. Bind mounted companies beyond the selected
+// forces and pad menus as optional content. Call merge_land_console_types on the
+// presentation tables after the pads. Neither function grants permission or adds offers.
+[[nodiscard]] core::Result<LandStart> build_land_console_start(const Fixture&, const LandStartInputs&,
+    const LandContentInputs&, units::LoadInput load, units::UnitTables& extra, LandDeployedSellers&);
+void merge_land_console_types(units::UnitTables& tables, const units::UnitTables& extra);
+// The companies of a console extension that can be offered. Transport-only flags are cleared first, as the original
+// places every listed member; a member without a land model still drops its company.
+void admit_land_console_companies(units::UnitTables& mounted, const std::set<sim::tactical::TypeId>& known,
+    const units::UnitTables& paid, const units::UnitTables& pads, const std::vector<std::string>& placement_bodies);
 
 } // namespace eawr::skirmish

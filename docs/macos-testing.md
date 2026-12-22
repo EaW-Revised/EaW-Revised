@@ -292,6 +292,8 @@ The hosted job requires every skipped test to print a reason ("skipped: ..."). T
 - `net_gns_wan_bulk_20mbit_base`
 - `net_gns_wan_lockstep`
 - `net_gns_wan_rate_probe`
+- `net_gns_wan_save_transfer`
+- `net_gns_wan_save_transfer_13mb`
 - `net_gns_wan_zero_loss`
 - `ui_gc_shell_textures_mod_1129810972`
 - `ui_gc_shell_textures_mod_1145741406`

@@ -226,6 +226,105 @@ end
 }
 
 
+void proximity_carried_contracts() {
+    namespace m = eawr::sim::math;
+    const auto fixed = [](int value) { return m::Fixed::from_integer(value).value(); };
+    auto host = std::make_shared<foc::detail::Host>();
+    auto view = std::make_shared<foc::detail::WorldView>();
+    view->players = {{1, 1, 0}, {2, 2, 1}};
+    const auto row = [&](int id, int owner, int type, int x) {
+        foc::detail::ViewUnit unit;
+        unit.id = static_cast<sim::EntityId>(id); unit.owner = static_cast<tactical::PlayerId>(owner);
+        unit.type = static_cast<tactical::TypeId>(type); unit.position = {fixed(x), {}, {}};
+        return unit;
+    };
+    // 20 carries 30 then 40 (40's company member 45), held far away; 60 carries 50 (held at the origin) then 55 (held
+    // where 60 is); 70's type has no Collidable_By_Projectile_Living, so neither it nor its rider 75 comes through it.
+    for (const auto& unit : {row(10, 2, 100, 0), row(20, 1, 200, 0), row(60, 1, 200, 1000), row(70, 1, 400, 0)})
+        view->units.push_back(unit);
+    for (const auto& [id, carrier, company, order, x] : {
+            std::array<int, 5>{30, 20, 0, 0, 5000}, {40, 20, 0, 1, 5000}, {45, 20, 40, 0, 5000},
+            {50, 60, 0, 0, 0}, {55, 60, 0, 1, 1000}, {75, 70, 0, 0, 5000}}) {
+        auto passenger = row(id, 1, 300, x);
+        passenger.carrier = static_cast<sim::EntityId>(carrier);
+        passenger.company = static_cast<sim::EntityId>(company);
+        passenger.carried_order = static_cast<std::uint32_t>(order);
+        view->passengers.push_back(passenger);
+    }
+    host->view = view;
+    foc::AiType carrier; carrier.type_id = 200; carrier.name = "CARRIER";
+    foc::AiType rider; rider.type_id = 300; rider.name = "RIDER";
+    foc::AiType unlisted; unlisted.type_id = 400; unlisted.name = "UNLISTED"; unlisted.proximity_candidate = false;
+    host->types.emplace(200, &carrier); host->types.emplace(300, &rider); host->types.emplace(400, &unlisted);
+    const std::string module = R"lua(
+function Setup(origin, list)
+    Object = origin
+    names = list
+end
+function Label(object)
+    for index, known in ipairs(names) do if known == object then return tostring(index) end end
+    return '?'
+end
+function Register(origin, range, filter)
+    seen = ''
+    local handler = function(self, nearby) seen = seen .. Label(nearby) end
+    if filter then origin.Event_Object_In_Range(handler, range, filter) else origin.Event_Object_In_Range(handler, range) end
+    origin.Service_Wrapper()
+    origin.Cancel_Event_Object_In_Range(handler)
+end
+function First()
+    seen = ''
+    local handler
+    handler = function(self, nearby)
+        seen = seen .. Label(nearby)
+        self.Cancel_Event_Object_In_Range(handler)
+    end
+    Object.Event_Object_In_Range(handler, 50)
+    Object.Service_Wrapper()
+end
+)lua";
+    auth::ModuleManifest manifest;
+    expect(manifest.add("PROXC.LUA", module).has_value(), "L-32b: module loads");
+    auth::SessionConfig config; config.tick_duration = {1, 30};
+    auto scripts = auth::ScriptScheduler::create(config, std::move(manifest));
+    if (!scripts) return;
+    std::vector<eawr::core::Diagnostic> errors;
+    foc::tactical_ai_detail::register_globals(scripts.value(), host, errors);
+    foc::tactical_ai_detail::register_methods(scripts.value(), host, errors);
+    expect(errors.empty(), "L-32b: engine methods register");
+    const auto started = scripts.value().create_instance(1, "PROXC.LUA");
+    expect(started.has_value(), "L-32b: instance starts" + (started ? std::string() : ": " + started.error().message));
+    std::uint64_t sequence = 0;
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    const auto object = [](int id) { return foc::detail::handle(foc::handle_game_object, static_cast<std::uint64_t>(id)); };
+    const auto run = [&](std::string name, auth::ValueList arguments, std::optional<std::string> expected, const std::string& label) {
+        auth::ScriptEvent event;
+        event.key = {scripts.value().completed_tick() + 1, auth::first_simulation_producer, 1, sequence++};
+        event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = std::move(name);
+        event.arguments = std::move(arguments);
+        expect(scripts.value().submit_event(std::move(event)).has_value(), "L-32b: call queues");
+        const auto report = scripts.value().service(executor);
+        expect(report && report.value().diagnostics.empty(), "L-32b: no diagnostic: " + label);
+        if (!expected) return;
+        const auto value = scripts.value().read_global(1, "seen");
+        const auto* text = value && value.value() ? std::get_if<std::string>(&value.value()->data) : nullptr;
+        expect(text != nullptr && *text == *expected,
+            "L-32b: " + label + " (expected '" + *expected + "', got " + (text != nullptr ? "'" + *text + "'" : std::string("nil")) + ")");
+    };
+    // Labels: 1=20, 2=30, 3=40, 4=45, 5=50, 6=55, 7=60, 8=70, 9=75.
+    run("Setup", {object(10), auth::Value{auth::ValueList{object(20), object(30), object(40), object(45), object(50), object(55),
+        object(60), object(70), object(75)}}}, std::nullopt, "setup");
+    run("Register", {object(10), auth::Value::number(ai::Real(50))}, "3215", "carried objects first, last taken in first; a held rider on its own");
+    run("Register", {object(10), auth::Value::number(ai::Real(50)), foc::detail::handle(foc::handle_type, 300)}, "325",
+        "the type filter alone decides for a carried object");
+    run("Register", {object(10), auth::Value::number(ai::Real(50)), foc::detail::handle(foc::handle_type, 200)}, "1",
+        "a carrier that passes the type filter without its riders");
+    run("Register", {object(10), auth::Value::number(ai::Real(50)), foc::detail::handle(foc::handle_player, 2)}, "",
+        "the carrier's player filter excludes its riders");
+    run("Register", {object(55), auth::Value::number(ai::Real(50))}, "657", "a rider's own registration delivers it through its carrier");
+    run("First", {}, "3", "a cancel during a rider's delivery ends the pass before the carrier");
+}
+
 void reveal_all_contracts() {
     namespace t = eawr::sim::tactical;
     namespace m = eawr::sim::math;
@@ -1683,6 +1782,188 @@ end
             else if (hash) expect(hash.value() == reference[static_cast<std::size_t>(tick - 1)], "SOS-11: 1/2/4/8 equality");
         }
         expect(uses[0] > 0 && uses[1] > 0, "SOS-11: AI and armed human shields rise");
+    }
+}
+
+
+// WTA-31/DT-01: a hit, by a projectile or any other sourced route, is a hit for Unit_Damaged (a craft as its
+// squadron, deliberate when aimed), and adds the hull and shield it took to the threat only from a tracked
+// source, above zero and on a DAMAGE_TRACKING victim.
+void sourced_damage_tracking() {
+    auto host = std::make_shared<foc::detail::Host>();
+    auto view = std::make_shared<foc::detail::WorldView>(); host->view = view;
+    view->units.reserve(16);
+    const auto add = [&](sim::EntityId id, tactical::PlayerId owner, sim::EntityId target) -> foc::detail::ViewUnit& {
+        foc::detail::ViewUnit unit; unit.id = id; unit.owner = owner; unit.attack_target = target;
+        unit.damage_tracking = true;
+        view->units.push_back(unit);
+        return view->units.back();
+    };
+    add(10, 2, 0); add(11, 2, 0); add(12, 2, 0); add(13, 2, 0); add(14, 2, 0); add(15, 2, 0);
+    add(16, 2, 0).damage_tracking = false;
+    add(20, 1, 10);
+    auto& craft = add(21, 1, 0); craft.craft = true; craft.squadron = 30;
+    add(22, 0, 0);
+    auto& squadron = add(30, 1, 12); squadron.container = true; squadron.members = {21};
+    ai::Engine engine(host, {}, {}); host->engine = &engine;
+    const auto sourced = [](sim::EntityId source, sim::EntityId victim, int lost, bool tracked) {
+        tactical::CombatEvent event;
+        event.tick = 31; event.kind = tactical::CombatEventKind::sourced_damage;
+        event.shooter = source; event.target = victim;
+        event.origin.x = sim::math::Fixed::from_integer(lost).value();
+        event.outcome = tracked ? tactical::sourced_damage_tracked : 0U;
+        return event;
+    };
+    const auto projectile = [](sim::EntityId shooter, sim::EntityId victim, int lost, bool tracked) {
+        tactical::CombatEvent event;
+        event.tick = 31; event.kind = tactical::CombatEventKind::projectile_hit;
+        event.shooter = shooter; event.target = victim;
+        event.threat_lost = sim::math::Fixed::from_integer(lost).value();
+        event.threat_tracked = tracked;
+        return event;
+    };
+    ModeWorld world;
+    world.fixture_combat_events = {sourced(20, 10, 5, true), sourced(20, 10, 3, true), sourced(22, 11, 7, false),
+        sourced(21, 12, 0, true), projectile(20, 13, 6, true), projectile(20, 13, 2, true), projectile(20, 14, 0, true),
+        projectile(22, 15, 4, false), sourced(20, 16, 5, true), projectile(20, 16, 5, true)};
+    ai::EngineContractAccess::track_damage(engine, world, 31);
+    const auto beam = ai::EngineContractAccess::last_hit(engine, 10);
+    expect(beam && beam->first == 20 && beam->second, "WTA-31: a sourced hit is the victim's last hit, deliberate when aimed");
+    const auto threat = ai::EngineContractAccess::threat_of(engine, 10, 20);
+    expect(threat && *threat == ai::real(8), "DT-01: each sourced hit adds the hull and shield it took");
+    const auto field = ai::EngineContractAccess::last_hit(engine, 11);
+    expect(field && field->first == 22 && !field->second, "WTA-31: an untracked source still raises the hit");
+    expect(!ai::EngineContractAccess::threat_of(engine, 11, 22), "DT-01: an untracked source enters no threat");
+    const auto swarm = ai::EngineContractAccess::last_hit(engine, 12);
+    expect(swarm && swarm->first == 30 && swarm->second, "WTA-31: a craft's sourced hit counts for its squadron");
+    expect(!ai::EngineContractAccess::threat_of(engine, 12, 30), "DT-01: a hit that took nothing adds no threat");
+    const auto shot = ai::EngineContractAccess::threat_of(engine, 13, 20);
+    expect(shot && *shot == ai::real(8), "DT-01: each projectile hit adds the hull and shield it took, not its damage");
+    const auto hardpoint = ai::EngineContractAccess::last_hit(engine, 14);
+    expect(hardpoint && hardpoint->first == 20 && !ai::EngineContractAccess::threat_of(engine, 14, 20),
+        "DT-01: a projectile hit that took no hull or shield is a hit but adds no threat");
+    expect(!ai::EngineContractAccess::threat_of(engine, 15, 22), "DT-01: an untracked shooter's hit enters no threat");
+    const auto station = ai::EngineContractAccess::last_hit(engine, 16);
+    expect(station && station->first == 20 && !ai::EngineContractAccess::threat_of(engine, 16, 20),
+        "DT-01: an object without DAMAGE_TRACKING is hit but keeps no threat");
+}
+
+
+// DT-01: a projectile hit's amount reaches the threat record in a real AI session, and a checkpoint taken on the tick
+// of the first booked hit restores to the same record: the continued and restored runs agree tick by tick, and the
+// AI owner's freestore finds the shooter as its unit's deadly enemy in both.
+void projectile_threat_checkpoint() {
+    namespace math = eawr::sim::math;
+    const auto whole = [](std::int64_t value) { return math::Fixed::from_integer(value).value(); };
+    const auto at = [&](std::int64_t x) { return math::Vec3{whole(x), {}, {}}; };
+    tactical::TacticalSetup setup;
+    setup.seed = 7402;
+    setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+    setup.units = {{1, 101, 2, at(0), math::identity_quat(), {}}, {2, 102, 1, at(300), math::identity_quat(), {}}};
+    const std::vector<tactical::SensorProfile> sensors{{101, whole(3000)}, {102, whole(3000)}};
+    tactical::DurabilityTable health;
+    health.damage.emplace();
+    health.damage->damage_types = 1;
+    health.damage->armor_types = 1;
+    health.damage->armor_mods = {whole(1)};
+    health.damage->shield_recharge_frames = 90;
+    tactical::DurabilityProfile shooter_health, victim_health;
+    shooter_health.type_id = 101; shooter_health.max_hull = whole(2000);
+    victim_health.type_id = 102; victim_health.max_hull = whole(300); victim_health.damage_tracking = true;
+    health.profiles = {shooter_health, victim_health};
+    tactical::WeaponProfile laser;
+    laser.range = whole(700);
+    laser.min_recharge_hundredths = 300;
+    laser.max_recharge_hundredths = 400;
+    laser.pulse_count = 5;
+    laser.pulse_delay_frames = 6;
+    laser.cone_width = whole(175);
+    laser.cone_height = whole(160);
+    laser.opportunity_when_idle = true;
+    laser.opportunity_when_targeting = true;
+    laser.fire_a = at(20);
+    laser.shot = tactical::ShotProfile{whole(10), 0, whole(25), whole(700), true, true, {}};
+    tactical::CombatTable combat;
+    const tactical::CollisionBox box{{whole(-20), whole(-10), whole(-10)}, {whole(20), whole(10), whole(10)}};
+    tactical::CombatProfile shooter, victim;
+    shooter.type_id = 101; shooter.category_bits = 1; shooter.max_attack_distance = whole(700);
+    shooter.weapons = {laser}; shooter.collision = box;
+    victim.type_id = 102; victim.category_bits = 2; victim.collision = box;
+    combat.profiles = {shooter, victim};
+    foc::AiSetup ai_setup;
+    ai_setup.seed = setup.seed;
+    ai_setup.players = {{1, "SYNTHETIC", false, true, ""}, {2, "SYNTHETIC", false, false, ""}};
+    ai_setup.freestore_module = "Data/Scripts/FreeStore/ThreatFree.lua";
+    ai_setup.bounds = foc::AiBounds{eawr::script::numeric::LuaNumber(-1000), eawr::script::numeric::LuaNumber(1000),
+        eawr::script::numeric::LuaNumber(1000), eawr::script::numeric::LuaNumber(-1000)};
+    ai_setup.xml = {{"data/xml/gameconstants.xml", "<Root><AI_SpaceThreatDecayStep>0.05</AI_SpaceThreatDecayStep></Root>"}};
+    foc::AiType victim_type;
+    victim_type.type_id = 102; victim_type.name = "THREAT_VICTIM"; victim_type.locomotor = true; victim_type.moves = true;
+    ai_setup.content.types = {victim_type};
+    std::map<std::string, std::string> modules{
+        {"Data/Scripts/FreeStore/ThreatFree.lua",
+            "function Base_Definitions() ServiceRate=0; UnitServiceRate=0; seen=0 end\n"
+            "function main() while true do coroutine.yield(true) end end\n"
+            "function FreeStoreService() end\n"
+            "function On_Unit_Service(object) if FindDeadlyEnemy(object) then seen=seen+1 end end\n"},
+        {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"},
+        {"Data/Scripts/Library/PGBaseDefinitions.lua", ""}};
+    for (const auto name : {"PGCommands", "PGBase", "PGDebug", "PGEvents", "PGTaskForce"})
+        modules.emplace(std::string("Data/Scripts/Library/") + name + ".lua", "");
+    auto created = tactical::TacticalSession::create(setup, sensors, health, {}, std::nullopt, combat);
+    expect(created.has_value(), "DT-01: threat checkpoint world creates");
+    if (!created) return;
+    auto session = foc::create_session(std::move(created).value(), ai_setup, modules);
+    expect(session.has_value(), "DT-01: threat checkpoint session starts");
+    if (!session) { std::cerr << session.error().message << '\n'; return; }
+    const sim::InlineExecutor executor;
+    std::optional<auth::ScriptedTacticalSession> uninterrupted;
+    std::size_t compared = 0;
+    for (std::uint64_t frame = 1; frame <= 240 && compared < 90; ++frame) {
+        auto tick = session.value().step(executor);
+        expect(tick.has_value(), "DT-01: threat checkpoint session steps");
+        if (!tick) return;
+        if (uninterrupted) {
+            auto control = uninterrupted->step(executor);
+            expect(control && control.value().state_sha256 == tick.value().state_sha256,
+                "DT-01: a restored threat record continues tick by tick as the uninterrupted one");
+            ++compared;
+            continue;
+        }
+        const auto events = session.value().world().snapshot()->combat_events();
+        const bool booked = std::any_of(events.begin(), events.end(), [](const tactical::CombatEvent& event) {
+            return event.kind == tactical::CombatEventKind::projectile_hit && event.target == 2 && event.threat_lost.raw() > 0
+                && event.threat_tracked;
+        });
+        if (!booked) continue;
+        const auto saved = session.value().save_scripts();
+        const auto checkpoint = session.value().world().save_checkpoint_state();
+        auto prepared = foc::prepare_session(ai_setup, modules);
+        auto rebuilt_world = tactical::TacticalSession::from_replay(session.value().record(), sensors, health, {},
+            std::nullopt, combat);
+        expect(saved && checkpoint && prepared && rebuilt_world, "DT-01: the tick of a booked hit checkpoints");
+        if (!saved || !checkpoint || !prepared || !rebuilt_world) return;
+        expect(rebuilt_world.value().load_checkpoint_state(checkpoint.value()).has_value(), "DT-01: the world restores");
+        auto restored = auth::ScriptedTacticalSession::restore(std::move(rebuilt_world).value(),
+            std::move(prepared.value().scripts), saved.value());
+        expect(restored && prepared.value().bind(restored.value()), "DT-01: the AI restores with its threat record");
+        if (!restored) return;
+        const auto again = restored.value().save_scripts();
+        expect(again && again.value().native == saved.value().native,
+            "DT-01: the restored threat record saves to the same bytes");
+        uninterrupted.emplace(std::move(session).value());
+        session = std::move(restored);
+    }
+    expect(compared == 90, "DT-01: a projectile hit was booked and both runs continued");
+    for (auto* run : {&session.value(), uninterrupted ? &*uninterrupted : nullptr}) {
+        if (run == nullptr) continue;
+        const auto saved = run->save_scripts();
+        auto inspect = foc::prepare_session(ai_setup, modules);
+        expect(saved && inspect && inspect.value().scripts.load(saved.value().scheduler), "DT-01: freestore state reads back");
+        if (!saved || !inspect) continue;
+        const auto seen = inspect.value().scripts.read_global(foc::freestore_instance(1), "seen");
+        const auto* count = seen && seen.value() ? std::get_if<Real>(&seen.value()->data) : nullptr;
+        expect(count && *count > Real(0), "DT-01: the freestore finds the shooter as its unit's deadly enemy");
     }
 }
 

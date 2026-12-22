@@ -10,6 +10,7 @@
 #include "ui_test_support.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <array>
 #include <cctype>
 #include <fstream>
@@ -88,6 +89,22 @@ void preview_factions() {
         std::rotate(rows.begin(), rows.begin() + 1, rows.end());
     }
     expect(ui::setup_preview_faction(Rows{{0, ""}}, 0).empty(), "WSS-63: no faction leaves no emblem");
+}
+
+void preview_positions() {
+    // A land map measures from the lower left corner; a space map from its centre. +y is up in both. The map spans
+    // the middle nine tenths of the picture.
+    const auto near = [](const ui::PreviewFraction at, const float x, const float y) {
+        return std::abs(at.x - x) < 1e-5F && std::abs(at.y - y) < 1e-5F;
+    };
+    expect(near(ui::setup_preview_position(true, 1000.0F, 3000.0F, 4000.0F, 4000.0F), 0.275F, 0.275F),
+        "WSS-63: a land start near the upper left stays there");
+    expect(near(ui::setup_preview_position(true, 3000.0F, 1000.0F, 4000.0F, 4000.0F), 0.725F, 0.725F),
+        "WSS-63: a land start near the lower right stays there");
+    expect(near(ui::setup_preview_position(false, -1000.0F, 1000.0F, 4000.0F, 4000.0F), 0.275F, 0.275F),
+        "WSS-63: a centred space start keeps its place");
+    expect(near(ui::setup_preview_position(true, -5.0F, 9000.0F, 4000.0F, 4000.0F), 0.05F, 0.05F),
+        "WSS-63: a position outside the map is clamped to its edge");
 }
 
 void blockers() {
@@ -299,6 +316,7 @@ int main() {
     captions();
     game_types();
     preview_factions();
+    preview_positions();
     blockers();
     start_refusals();
     advanced_options();

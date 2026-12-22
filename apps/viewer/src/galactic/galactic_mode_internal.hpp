@@ -23,6 +23,7 @@
 // Private to the galactic mode's translation units (galactic_*.cpp).
 #include "galactic_mode.hpp"
 #include "galactic_mouse_drag.hpp"
+#include "galactic_lan_disconnect.hpp"
 #include "galactic_lan_roster.hpp"
 #include <godot_cpp/classes/theme.hpp>
 #include <chrono>
@@ -128,7 +129,7 @@
 #include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/classes/texture_rect.hpp>
 
-namespace godot { class Polygon2D; }
+namespace godot { class Polygon2D; class ColorRect; class LineEdit; }
 
 #include <array>
 #include <cstdint>
@@ -449,8 +450,43 @@ struct GalacticMode::State final {
         std::uint64_t synced_until_ms{};    // the "back in the match" line stays until then (presentation clock)
         std::uint64_t pressed_count{};
         std::string shown_title, shown_detail, shown_timing;
+        godot::Control* quit{};
     } lan_rejoin;
     void service_lan_rejoin(const GalacticLanView& view, std::uint64_t now_ms);
+    // #11147: the disconnect dialog. Built once per HUD size and player count, then updated in place.
+    struct LanDisconnectUi {
+        struct Player {
+            godot::Control* name{};
+            godot::ColorRect* fill{};
+            float width{};
+            std::string shown;
+            int waited{-1};
+        };
+        godot::Control* root{};
+        godot::Control* panel{};
+        godot::Control* title{};
+        godot::Control* detail{};
+        godot::Control* timing{};
+        godot::Control* countdown{};
+        godot::Control* chat{};
+        godot::LineEdit* edit{};
+        godot::Control* keep{};
+        godot::Control* kick{};
+        godot::Control* quit{};
+        std::vector<Player> players;
+        godot::Vector2 hud_size;
+        godot::Ref<godot::Theme> theme;
+        std::string shown_title, shown_detail, shown_timing, shown_countdown, shown_chat, shown_kick;
+        std::uint64_t chat_revision{};
+        bool enter_down{};
+        galactic_view::LanDisconnectWords words; // resolved once from the text table
+        bool words_loaded{};
+    } lan_disconnect;
+    galactic_view::LanDisconnectModel lan_disconnect_model;
+    // The layer of the two network dialogs: over the galaxy and the battle HUD, under the Escape menu.
+    godot::CanvasLayer* lan_dialog_layer{};
+    [[nodiscard]] godot::Control* lan_dialog_root(const char* name);
+    void service_lan_disconnect(const galactic_view::LanDisconnectDialog& dialog);
     // What the board asks the galaxy HUD for: its command-bar textures, fonts and the faction icons (no other anchor than the viewport).
     class LanRosterHost final : public MpRosterBoard::Host {
     public:
@@ -1685,6 +1721,7 @@ struct GalacticMode::State final {
     double advisor_character_seconds{}, approach_delay{};
     std::uint8_t approach_alpha{};
     void enqueue_approach(sim::galactic::PlanetId);
+    void enqueue_game_message(const std::string& key);
     [[nodiscard]] std::string planet_notice_name(sim::galactic::PlanetId) const;
     [[nodiscard]] std::string faction_display_name(std::optional<sim::galactic::PlayerId> owner) const;
     // WGM-76 / WGUI-66: a planet's political control changed hands. `bonus` is the capture bonus paid to the local player.
@@ -1824,6 +1861,7 @@ struct GalacticMode::State final {
     galactic_view::StoryClickGate story_click_gate; // DISABLE_EVENT / ENABLE_EVENT (WST-136)
     galactic_view::CommandPresses command_presses; // the press path, and the (control, reason) pairs already warned about
     // #236: the local HUD state a story plot drives (flash, control lock, scroll lock); presentation only.
+    bool apply_story_camera(const sim::galactic::story::ConsumerRequest& request); // WST-76
     void service_story_hud();
     // WST-124: the tutorial cursor arrows and the planet points they hang from (projected this label pass).
     TutorialArrowsState tutorial_arrows;

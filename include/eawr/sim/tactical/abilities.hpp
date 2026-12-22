@@ -29,7 +29,7 @@ enum class SpecialAbilityKind : std::uint8_t {
     none, combat_bonus, production_price, concentrate_fire, tractor_beam, energy_weapon,
     sensor_jamming, corrupt_systems, blast, stealth, find_weakness, maximum_firepower, laser_defense, leech_shields,
     redirect_blaster, force_healing = 15, enable_radar = 16, super_laser = 17, lucky_shot = 18, ion_cannon_shot = 19,
-    absorb_blaster = 20,
+    absorb_blaster = 20, force_sight = 21, repair = 22,
 };
 enum class SpecialActivationStyle : std::uint8_t {
     unspecified, space_automatic, ground_automatic, ground_activated, galactic_automatic, user_input,
@@ -59,6 +59,13 @@ struct ChargedBlastProfile {
     friend bool operator==(const ChargedBlastProfile&, const ChargedBlastProfile&) = default;
 };
 enum class HealingLightKind : std::uint8_t { color_flash, linear_pulse, two_way_pulse };
+
+struct LandChannelProfile {
+    std::uint32_t windup_frames{}, active_frames{};
+    TypeId team_member{};
+    math::Fixed min_range{}, max_range{};
+    friend bool operator==(const LandChannelProfile&, const LandChannelProfile&) = default;
+};
 
 // WRB-02, WABS-01: the handlers with the Take_Damage activation that react to a projectile.
 [[nodiscard]] constexpr bool takes_blaster_damage(const SpecialAbilityKind kind) noexcept {
@@ -140,6 +147,7 @@ struct SpecialAbilityProfile {
     std::uint32_t heal_target_light_pulses{1}, heal_owner_light_pulses{1};
     HealingLightKind heal_target_light_kind{}, heal_owner_light_kind{};
     std::array<math::Fixed, 3> heal_target_colour2{}, heal_owner_colour2{};
+    std::optional<LandChannelProfile> land_channel{};
     bool market_purchase_required{}; // WGEP-145
     friend bool operator==(const SpecialAbilityProfile&, const SpecialAbilityProfile&) = default;
 };
@@ -381,6 +389,12 @@ struct CorruptSystemsState {
 inline constexpr std::uint32_t unlisted_entry = ~std::uint32_t{0};
 inline constexpr std::uint32_t mode_entry_count = 2;
 
+// WLAB-11: resolved from the land unit's named Shield_Flare_Ability.
+struct ShieldFlareProfile {
+    math::Fixed radius{}, max_damage{}, charge_seconds{};
+    friend bool operator==(const ShieldFlareProfile&, const ShieldFlareProfile&) = default;
+};
+
 // One Unit_Ability of a type (content, neither replay data nor state).
 struct AbilityProfile {
     AbilityKind kind{AbilityKind::none};
@@ -430,6 +444,7 @@ struct AbilityProfile {
     // first position), counting rows the remake does not model; `unlisted_entry` when the profile was not built from a list.
     std::uint32_t list_entry{unlisted_entry};
     math::Fixed land_recharge_seconds{}; // WAB-11 needs the fractional frame before truncation
+    std::optional<ShieldFlareProfile> shield_flare{};
     friend bool operator==(const AbilityProfile&, const AbilityProfile&) = default;
 };
 

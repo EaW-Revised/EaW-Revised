@@ -9,8 +9,11 @@
 #include "eawr/skirmish/land_start.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/core/text.hpp"
+#include "../../src/sim/tactical/checkpoint_access_internal.hpp"
 #include "eawr/platform/live_session.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/presentation/live/land_console.hpp"
+#include "eawr/presentation/ui/command_sink.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
 #include "eawr/script/numeric/q24_boundary.hpp"
 #include "eawr/sim/tactical/land_movement.hpp"
@@ -25,9 +28,11 @@
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <utility>
 #include <stdexcept>
 #include <string>
@@ -726,6 +731,354 @@ int installed() {
         return found;
     };
     stock_research(*prepared, drop_points);
+
+    // One local human, the same mounted map and the same paid closure.
+    // Require a previously filtered named hero and an actual creation at an admitted point.
+    {
+        auto local = prepared->fixture;
+        local.slots.back().human = false;
+        units::LoadInput load;
+        load.domain = BattleDomain::land;
+        load.catalog = &loaded.catalog;
+        load.filesystem = &filesystem;
+        load.model = cache.access().model;
+        const auto gates = take(skirmish::authored_land_content_inputs(prepared->tables));
+        units::UnitTables extra;
+        skirmish::LandDeployedSellers console_sellers;
+        auto expanded = take(skirmish::build_land_console_start(local, prepared->inputs, gates, load, extra, console_sellers));
+        skirmish::LandDeployedSellers ordinary_sellers;
+        const auto ordinary = take(skirmish::build_land_start(local, prepared->inputs, gates, load, ordinary_sellers));
+        auto models = prepared->tables;
+        skirmish::merge_land_pad_types(models, prepared->inputs.pad_tables);
+        skirmish::merge_land_console_types(models, extra);
+        expect(expanded.content.economy.menus == ordinary.content.economy.menus
+            && expanded.content.economy.upgrades == ordinary.content.economy.upgrades
+            && expanded.start.setup.units == ordinary.start.setup.units
+            && expanded.start.setup.content_identity != ordinary.start.setup.content_identity,
+            "additional mounted content has its own identity without new purchases or start objects");
+        // An ordinary checkpoint still recovers against its original bindings.
+        {
+            const auto& setup = ordinary.start.setup;
+            auto prior = take(TacticalSession::create(setup, ordinary.content));
+            take(prior.step(serial));
+            const auto ids = checkpoint::tactical_identities(setup.content_identity);
+            const auto saved = take(checkpoint::save_tactical_checkpoint(prior, prior.pending_commands(),
+                checkpoint::default_seats(setup), ids));
+            auto recovered = take(checkpoint::load_tactical_checkpoint(saved, ids,
+                [&](const TacticalReplay& replay) { return TacticalSession::from_replay(replay, ordinary.content); }, serial));
+            expect(recovered.work.resimulated_ticks == 0 && recovered.session.canonical_state_bytes() == prior.canonical_state_bytes(),
+                "ordinary content still restores directly after mounting console companies");
+        }
+        expanded.start.setup.debug_permitted = true;
+        const auto& companies = expanded.content.land.companies;
+        std::set<TypeId> member_types;
+        for (const auto& company : models.land_companies)
+            for (const auto& member : company.members) member_types.insert(skirmish::type_id(member.body_type()));
+        const auto text_database = take(data::ui::load_language_text_database(filesystem, "ENGLISH"));
+        data::ui::TextLookup lookup(text_database);
+        std::map<std::string, std::string, std::less<>> labels;
+        for (const auto& binding : companies) {
+            const auto& id = binding.company.id;
+            auto label = presentation::live::console_type_label(loaded.catalog, lookup, id);
+            if (!label.empty()) labels.emplace(id, std::move(label));
+        }
+        namespace console = presentation::console;
+        struct Sequences final : console::SequenceSource {
+            presentation::ui::CommandScheduler scheduler{1, 2}; // the paid order below takes sequence 1
+            std::uint64_t next(PlayerId) override { return scheduler.reserve_sequence(); }
+        };
+        console::BattleFacts facts;
+        facts.space = false;
+        facts.me = 1;
+        facts.players = {{1, local.slots.front().faction, true}, {2, local.slots.back().faction, true}};
+        facts.types = presentation::live::land_console_types(expanded.content.land, expanded.content.economy,
+            models, member_types, labels, std::cerr);
+        {
+            std::set<TypeId> slots;
+            const auto& pad_rules = expanded.content.economy;
+            for (const auto& child : pad_rules.pads.construction) {
+                slots.insert(child.type);
+                slots.insert(child.constructed);
+            }
+            for (const auto& row : expanded.content.land.console_structures) slots.insert(row.type);
+            auto structures = facts;
+            structures.types.clear();
+            structures.permitted = local_land_console_permitted(expanded.start.setup, structures.me);
+            Sequences site_sequences;
+            structures.sequences = &site_sequences;
+            presentation::live::append_land_console_structures(structures.types, expanded.start.setup, expanded.content,
+                models, slots, labels, std::cerr);
+            const auto choices = console::BattleNames(structures).names(console::ArgumentType::type);
+            expect(!choices.empty(), "the mounted fixed pads offer drawable completed structures");
+            for (const auto& choice : choices) {
+                expect(choice.id == skirmish::type_id(choice.name) && !pad_rules.pads.child(choice.id)
+                    && (land_console_freestanding(expanded.content.land, pad_rules, expanded.content.durability,
+                            expanded.content.abilities, choice.id)
+                        || std::any_of(pad_rules.pads.construction.begin(), pad_rules.pads.construction.end(),
+                            [&](const auto& child) { return child.constructed == choice.id; })),
+                    "the console uses the effective construction result, never the unfinished offer");
+            }
+            facts.types.insert(facts.types.end(), structures.types.begin(), structures.types.end());
+            structures.types = facts.types;
+            std::set<TypeId> ids;
+            for (const auto& entry : facts.types)
+                expect(ids.insert(entry.id).second, "the viewer catalog resolves each typed id to one result");
+            bool created = false;
+            auto sites = take(TacticalSession::create(expanded.start.setup, expanded.content));
+            for (const auto& pad : expanded.start.setup.units) {
+                if (pad.owner != 1 || !sites.pads().contains(pad.entity_id) || sites.pads().at(pad.entity_id).constructed) continue;
+                const auto faction = skirmish::faction_id(local.slots.front().faction);
+                const auto choice = std::find_if(choices.begin(), choices.end(), [&](const auto& candidate) {
+                    return land_console_structure(expanded.content.land, pad_rules, expanded.content.durability,
+                        expanded.content.abilities, pad.type_id, faction, candidate.id) != nullptr;
+                });
+                if (choice == choices.end() || !take(sites.pad_build_allowed(1, pad.entity_id))) continue;
+                structures.cursor = pad.position;
+                auto result = console::execute_battle_line("su " + std::string(choice->name), structures);
+                if (result.refused || result.commands.size() != 1) throw std::runtime_error("expected a typed pad result");
+                auto build = take(TacticalSession::create(expanded.start.setup, expanded.content));
+                const auto cursor = build.next_entity_id();
+                must(build.submit(result.commands.front()));
+                take(build.step(serial));
+                const auto child = build.unit_state(cursor);
+                if (!child) continue; // paid proximity alone does not establish a clear footprint
+                expect(child->type_id == choice->id && child->owner == 1 && !child->purchase_token
+                    && build.pads().at(pad.entity_id).constructed == cursor && !build.pad_sale_allowed(1, cursor)
+                    && build.next_entity_id() == cursor + 1, "the typed completed name produces one linked physical child");
+                created = true;
+                break;
+            }
+            expect(created, "an owned empty stock pad accepts a typed result at a legal point");
+            // #10887: a paid site is a dynamic child too. Only console creations get a free-standing body.
+            bool paid = false;
+            for (const auto& pad : expanded.start.setup.units) {
+                if (paid || pad.owner != 1 || !sites.pads().contains(pad.entity_id) || sites.pads().at(pad.entity_id).constructed)
+                    continue;
+                const auto* menu = pad_rules.menu(pad.type_id, skirmish::faction_id(local.slots.front().faction));
+                if (!menu) continue;
+                for (const auto& option : menu->options) {
+                    auto probe = take(TacticalSession::create(expanded.start.setup, expanded.content));
+                    must(probe.submit({{0, 1, 1}, {pad.entity_id}, PadBuildPayload{option.type}}));
+                    take(probe.step(serial));
+                    const auto started = probe.pads().at(pad.entity_id).under_construction;
+                    if (!started) continue;
+                    // Give the site's type a console footprint, whatever the mounted data authors for it.
+                    auto content = expanded.content;
+                    auto& footprints = content.land.console_structures;
+                    const auto type = probe.unit_state(started)->type_id;
+                    const auto at = std::lower_bound(footprints.begin(), footprints.end(), type,
+                        [](const auto& row, TypeId key) { return row.type < key; });
+                    if (at == footprints.end() || at->type != type)
+                        footprints.insert(at, {type, sim::math::Fixed::from_raw(10 * sim::math::Fixed::scale),
+                            sim::math::Fixed::from_raw(10 * sim::math::Fixed::scale), units::LandCollisionGroup::high_obstacle});
+                    auto game = take(TacticalSession::create(expanded.start.setup, content));
+                    must(game.submit({{0, 1, 1}, {pad.entity_id}, PadBuildPayload{option.type}}));
+                    take(game.step(serial));
+                    take(game.step(serial));
+                    const auto site = game.pads().at(pad.entity_id).under_construction;
+                    if (!site) continue;
+                    const auto bodies = checkpoint_detail::Access::state_for_testing(game).land->movement.pads();
+                    expect(std::none_of(bodies.begin(), bodies.end(), [&](const auto& body) { return body.object == site; }),
+                        "a paid construction site gets no second collision body");
+                    paid = true;
+                    break;
+                }
+            }
+            expect(paid, "a paid construction site was started");
+        }
+        const auto names = console::BattleNames(facts).names(console::ArgumentType::type);
+        // #10887: the original also places a single body and a structure on open ground.
+        for (const auto& name : {"AT_ST_Walker", "Han_Solo", "E_Ground_Barracks"}) {
+            const auto type = skirmish::type_id(name);
+            const bool listed = std::any_of(names.begin(), names.end(), [&](const auto& entry) { return entry.name == name; });
+            expect(listed, std::string("the console offers ") + name);
+            if (!listed) {
+                // Which admission input refused it.
+                const auto& content = expanded.content;
+                const auto* point = content.economy.pads.point(type);
+                const auto* health = content.durability.find(type);
+                const auto* actions = content.abilities.find(type);
+                std::cerr << name << ": footprint=" << std::any_of(content.land.console_structures.begin(),
+                    content.land.console_structures.end(), [&](const auto& row) { return row.type == type; })
+                    << " hull=" << (health ? health->max_hull.raw() : -1) << " point=" << (point != nullptr)
+                    << " build_pad=" << (point && point->build_pad)
+                    << " actions=" << (actions != nullptr) << " capacity=" << content.land.reinforcement.capacity(type)
+                    << " replacement=" << (content.economy.pads.replacement(type) != nullptr) << '\n';
+                for (const auto& company : extra.land_companies)
+                    if (!company.members.empty() && company.members.front().type == name)
+                        std::cerr << name << ": decoded company " << company.id << '\n';
+                for (const auto& row : expanded.notes)
+                    if (row.find(name) != std::string::npos) std::cerr << row << '\n';
+            }
+            Sequences sequences;
+            auto request = facts;
+            request.sequences = &sequences;
+            request.permitted = local_land_console_permitted(expanded.start.setup, request.me);
+            const auto place = [&](const auto& candidate) {
+                request.cursor = candidate;
+                auto typed = console::execute_battle_line("su " + std::string(name), request);
+                if (typed.refused || typed.commands.size() != 1) return std::optional<TacticalSession>{};
+                auto game = take(TacticalSession::create(expanded.start.setup, expanded.content));
+                const auto first = game.next_entity_id();
+                must(game.submit(typed.commands.front()));
+                take(game.step(serial));
+                if (!game.unit_state(first)) return std::optional<TacticalSession>{};
+                return std::optional<TacticalSession>{std::move(game)};
+            };
+            const auto site = drop_points([&](const auto& candidate) { return place(candidate).has_value(); }).first;
+            expect(site.has_value(), std::string("an open point admits ") + name);
+            if (!site) continue;
+            auto game = std::move(*place(*site));
+            take(game.step(serial));
+            const auto ids = checkpoint::tactical_identities(expanded.start.setup.content_identity);
+            const auto saved = take(checkpoint::save_tactical_checkpoint(game, game.pending_commands(),
+                checkpoint::default_seats(expanded.start.setup), ids));
+            auto recovered = take(checkpoint::load_tactical_checkpoint(saved, ids,
+                [&](const TacticalReplay& replay) { return TacticalSession::from_replay(replay, expanded.content); }, serial));
+            expect(recovered.session.canonical_state_bytes() == game.canonical_state_bytes(),
+                std::string("direct restore keeps ") + name);
+            const auto replay = take(parse_replay(take(write_replay(game.record()))));
+            auto replayed = take(TacticalSession::from_replay(replay, expanded.content));
+            for (std::uint64_t tick = 0; tick < replay.final_tick_count; ++tick) take(replayed.step(serial));
+            expect(replayed.canonical_state_bytes() == game.canonical_state_bytes(), std::string("replay keeps ") + name);
+            if (std::string_view(name) != "E_Ground_Barracks") continue;
+            // The same point and one inside the placed footprint are occupied now.
+            for (const auto offset : {0, 20}) {
+                auto again = *site;
+                again.x = sim::math::Fixed::from_raw(again.x.raw() + offset * sim::math::Fixed::scale);
+                request.cursor = again;
+                auto typed = console::execute_battle_line("su " + std::string(name), request);
+                if (typed.refused || typed.commands.size() != 1) throw std::runtime_error("expected a typed structure order");
+                auto order = typed.commands.front();
+                order.key.tick = game.completed_tick();
+                const auto next = game.next_entity_id();
+                must(game.submit(order));
+                take(game.step(serial));
+                expect(!game.unit_state(next), "a structure is refused on an occupied point");
+            }
+        }
+        // #10887: the owner's case. With no reinforcement point anywhere the drop is refused, and a typed company still
+        // lands on open ground, as the original's spawnunit has no zone.
+        for (const std::string_view name : {"Destroyer_Droid_Company", "DarkTrooper_P1_Company"}) {
+            const auto type = skirmish::type_id(name);
+            Sequences sequences;
+            auto request = facts;
+            request.sequences = &sequences;
+            request.permitted = local_land_console_permitted(expanded.start.setup, request.me);
+            auto unzoned = expanded.content;
+            expect(unzoned.land.reinforcement.use_points, "the stock skirmish requires reinforcement points");
+            unzoned.land.reinforcement.points.clear();
+            auto probe = take(TacticalSession::create(expanded.start.setup, unzoned));
+            const auto site = drop_points([&](const auto& candidate) {
+                if (take(probe.reinforcement_point(1, type, candidate))) return false;
+                request.cursor = candidate;
+                const auto typed = console::execute_battle_line("su " + std::string(name), request);
+                if (typed.refused || typed.commands.size() != 1) return false;
+                auto game = take(TacticalSession::create(expanded.start.setup, unzoned));
+                const auto first = game.next_entity_id();
+                must(game.submit(typed.commands.front()));
+                take(game.step(serial));
+                return game.unit_state(first).has_value();
+            }).first;
+            expect(site.has_value(), std::string("su places ") + std::string(name) + " outside every reinforcement zone");
+        }
+        expect(std::any_of(names.begin(), names.end(), [&](const auto& name) {
+            const auto label = labels.find(name.name);
+            return label != labels.end() && name.display == label->second && name.display != name.name;
+        }), "completion shows the mounted company text alongside its id");
+        const auto matches = console::complete("Darth_Team_Land", names);
+        expect(std::any_of(matches.begin(), matches.end(), [](const auto& match) {
+            return match.name == "Darth_Team_Land_MP" && match.id == skirmish::type_id(match.name);
+        }), "completion offers the mounted hero by its company name");
+        const auto veers = skirmish::type_id("General_Veers_Team");
+        expect(std::any_of(names.begin(), names.end(), [&](const auto& name) {
+            return name.name == "General_Veers_Team" && name.id == veers;
+        }), "completion offers the mounted company under its wrapper identity");
+        expect(std::any_of(extra.land_companies.begin(), extra.land_companies.end(), [&](const auto& company) {
+            return std::any_of(names.begin(), names.end(), [&](const auto& name) { return name.name == company.id; });
+        }), "the viewer offers a drawable company beyond the ordinary roster");
+        const auto offered = [&](const LandCompanyBinding& row) {
+            return land_console_company(expanded.content.land, row, expanded.content.economy);
+        };
+        expect(std::any_of(companies.begin(), companies.end(), [&](const auto& row) {
+            return offered(row) && std::all_of(row.company.members.begin(), row.company.members.end(), [&](const auto& member) {
+                const auto* model = models.find(member.body_type());
+                return model && !model->model_path.empty();
+            }) && std::any_of(extra.land_companies.begin(), extra.land_companies.end(),
+                [&](const auto& decoded) { return decoded.id == row.company.id; });
+        }), "at least one eligible company comes from beyond the start and pad menus");
+        for (const auto& name : {"Darth_Team_Land_MP", "Field_Com_Empire_Team", "Empire_MDU_Company"})
+            expect(std::any_of(companies.begin(), companies.end(), [&](const auto& row) {
+                return row.type == skirmish::type_id(name) && offered(row);
+            }), "the named hero, field command and tier-two mobile defense companies are offered");
+        std::set<TypeId> spawned;
+        for (const auto& row : companies) {
+            if ((row.type != skirmish::type_id("Darth_Team_Land_MP") && row.type != veers) || !offered(row)
+                || std::none_of(row.company.members.begin(), row.company.members.end(),
+                    [](const auto& member) { return member.named_hero; })) continue;
+            auto game = take(TacticalSession::create(expanded.start.setup, expanded.content));
+            const auto site = drop_points([&](const auto& candidate) {
+                return take(game.reinforcement_point(1, row.type, candidate));
+            }).first;
+            if (!site) continue;
+            auto missing_slot = member_types;
+            missing_slot.erase(row.members.front().type);
+            std::ostringstream notes;
+            const auto incomplete = presentation::live::land_console_types(expanded.content.land, expanded.content.economy,
+                models, missing_slot, labels, notes);
+            expect(std::none_of(incomplete.begin(), incomplete.end(), [&](const auto& type) { return type.id == row.type; })
+                && notes.str().find(row.company.id) != std::string::npos, "a missing member slot excludes and identifies the company");
+            const auto first = game.next_entity_id();
+            must(game.submit({{0, 1, 1}, {factory}, BuyPayload{at_st}}));
+            Sequences sequences;
+            auto request = facts;
+            request.sequences = &sequences;
+            request.cursor = *site;
+            const auto line = "su " + row.company.id;
+            expect(console::execute_battle_line(line, request).refused, "typed hero creation needs permission");
+            request.permitted = local_land_console_permitted(expanded.start.setup, request.me);
+            expect(console::execute_battle_line(line + " 2", request).refused
+                && console::execute_battle_line("victory", request).refused, "the count and land command gates stay in force");
+            auto typed = console::execute_battle_line(line, request);
+            if (typed.refused || typed.commands.size() != 1) throw std::runtime_error("expected one typed land hero order");
+            must(sequences.scheduler.issue_debug(std::move(typed.commands)));
+            auto orders = sequences.scheduler.take(0);
+            if (orders.size() != 1 || orders.front().key.sequence != 2) throw std::runtime_error("unexpected hero sequence");
+            must(game.submit(orders.front()));
+            take(game.step(serial));
+            const auto* account = ledger_of(game, 1);
+            const auto hero_root = game.unit_state(first);
+            expect(hero_root && hero_root->type_id == row.type && hero_root->owner == 1 && game.unit_state(first + 1)
+                && game.unit_state(first + 1)->type_id == row.members.front().type
+                && game.debug_use_records(0).size() == 1 && game.debug_use_records(0).front().accepted
+                && !game.production_counts(1, row.type).current_player && account && account->queues[0].size() == 1
+                && account->queues[0].front().type == at_st && account->pool.empty()
+                && !game.build_allowed(1, factory, level_two_company),
+                "a named hero spawns without buying it, dropping the AT-ST order or unlocking research");
+            if (row.type == veers) {
+                const auto walker = game.unit_state(first + 1);
+                expect(walker && walker->type_id == skirmish::type_id("Veers_AT_AT_Walker")
+                    && walker->contained.size() == 1 && walker->contained.front().type_id == skirmish::type_id("General_Veers")
+                    && walker->contained.front().entity_id == first + 2 && walker->contained.front().parent == first + 1
+                    && !walker->contained.front().combat_preserved && !game.unit_state(first + 2),
+                    "the console uses the walker model and keeps the officer aboard");
+            }
+            const auto ids = checkpoint::tactical_identities(expanded.start.setup.content_identity);
+            const auto saved = take(checkpoint::save_tactical_checkpoint(game, game.pending_commands(),
+                checkpoint::default_seats(expanded.start.setup), ids));
+            auto recovered = take(checkpoint::load_tactical_checkpoint(saved, ids,
+                [&](const TacticalReplay& replay) { return TacticalSession::from_replay(replay, expanded.content); }, serial));
+            expect(recovered.work.resimulated_ticks == 0 && recovered.session.canonical_state_bytes() == game.canonical_state_bytes()
+                && !recovered.session.production_counts(1, row.type).current_player, "installed hero and purchase restore directly");
+            auto replayed = take(TacticalSession::from_replay(take(parse_replay(take(write_replay(game.record())))), expanded.content));
+            take(replayed.step(serial));
+            expect(replayed.canonical_state_bytes() == game.canonical_state_bytes(), "installed hero and purchase replay");
+            std::cout << "Land console hero " << row.company.id << '\n';
+            spawned.insert(row.type);
+        }
+        expect(spawned.contains(skirmish::type_id("Darth_Team_Land_MP")), "a previously refused mounted named hero has a legal placement");
+        expect(spawned.contains(veers), "the mounted walker has a legal typed placement");
+    }
 
     // #7118: the bought company is called down (Reinforce from the pool) and then counts against the population. LC-107 ASSUMPTION,
     // unobserved in retail (#7048): the factory-bought company counts like any called-down company once it lands; the free start

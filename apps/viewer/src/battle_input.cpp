@@ -830,7 +830,8 @@ void BattleInput::cursor_frame(const LiveSessionView& live, const BattleCamera& 
     }
     if (ability_target_) {
         const auto kind = sim::tactical::ability_kind(ui::ability_name(ability_target_->ability));
-        const bool point_target = kind == sim::tactical::AbilityKind::barrage
+        const bool point_target = (live.options().land && ability_target_->ability == ui::ability_index("JET_PACK"))
+            || kind == sim::tactical::AbilityKind::barrage
             || kind == sim::tactical::AbilityKind::fow_reveal_ping
             || kind == sim::tactical::AbilityKind::weaken_enemy || kind == sim::tactical::AbilityKind::buzz_droids
             || kind == sim::tactical::AbilityKind::corrupt_systems;
@@ -854,6 +855,13 @@ void BattleInput::cursor_frame(const LiveSessionView& live, const BattleCamera& 
     }
     input.placing = placing_.has_value();
     input.placement_valid = live.placement_valid();
+    // LR8-20: the garrison pointer over a host; aiming, placing and an armed mode keep their own.
+    if (hovered_ && live.land_terrain() && !input.hud && !ability_target_ && !special_target_source_ && !placing_
+        && input.mode == ui::OrderMode::none && !input.ctrl && !input.alt) {
+        const auto garrison = live.land_garrison_pointer(units_[*hovered_], selection_.units());
+        input.garrison_in = garrison == sim::tactical::LandGarrisonPointer::enter;
+        input.garrison_out = garrison == sim::tactical::LandGarrisonPointer::leave;
+    }
     // WR-93, CU-13: the engine keeps a drag on the control it began on, so a unit on the pointer asks the HUD itself. The
     // pool drag shows the command bar's closed hand over the battle and the HUD alike (WR-96), until the left button is up.
     if (const auto* engine = Input::get_singleton(); pool_drag_ && engine && !engine->is_mouse_button_pressed(MOUSE_BUTTON_LEFT))
@@ -883,6 +891,7 @@ std::optional<sim::math::Vec3> BattleInput::ability_point(
     if (!frame.latest) return std::nullopt;
     const auto instances = frame.latest->instances();
     const auto kind = sim::tactical::ability_kind(ui::ability_name(ability_target_->ability));
+    if (live.options().land && ability_target_->ability == ui::ability_index("JET_PACK")) return point; // WLAB-16
     if (kind == sim::tactical::AbilityKind::fow_reveal_ping) return point; // WFP-02: no range or fog admission gate
     if (kind == sim::tactical::AbilityKind::barrage) {
         // BARR-01, CU-12: logical visibility, independent of the presentation reveal switch.

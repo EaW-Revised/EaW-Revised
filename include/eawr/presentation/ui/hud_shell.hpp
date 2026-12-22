@@ -279,6 +279,7 @@ struct HudShell {
     // `anim_fps`, three tooltip keys in `button.tooltip` order) and its countdown readout style (the component carries
     // the font, the text offset and the dial art; the readout has no shell anchor, the caller places it).
     // HCB-46/63: independent ship-targeted SUPER_LASER control and horizontal recharge bar.
+    std::optional<HudShellButton> bombardment_switch;
     std::optional<HudAbilityButton> superlaser_switch;
     std::optional<HudBar> superlaser_recharge;
     std::optional<HudAbilityButton> deathstar_switch;

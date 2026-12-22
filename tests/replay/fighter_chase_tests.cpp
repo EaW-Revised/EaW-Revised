@@ -43,6 +43,7 @@ struct ChaseCase {
     bool tracked_wing{};                // with `wing`: craft 14 is an unarmed wing_type that alone tracks damage and, with the
                                         // frigate, alone can be hit
     std::int64_t start{};               // squadron 10 and its craft start this far along +x
+    int flees_at{};                     // the tick the frigate's flight is given
 };
 
 struct ChaseTick {
@@ -237,8 +238,12 @@ struct ChaseContent {
     expect(static_cast<bool>(made), "WMV-17: the chase session builds" + (made ? std::string{} : ": " + made.error().message));
     if (!made) return run;
     auto session = std::move(made).value();
-    expect(static_cast<bool>(session.submit({{0, rebel, 1}, {20}, tactical::MovePayload{chase.sideways ? at(chase.gap, 20000) : at(20000, 0)}})),
-        "WMV-17: the target's flight submits");
+    const auto flee = [&](const int tick) {
+        expect(static_cast<bool>(session.submit({{static_cast<std::uint64_t>(tick), rebel, 1}, {20},
+                   tactical::MovePayload{chase.sideways ? at(chase.gap, 20000) : at(20000, 0)}})),
+            "WMV-17: the target's flight submits");
+    };
+    if (chase.flees_at == 0) flee(0);
     if (chase.order == ChaseOrder::guard_unit)
         expect(static_cast<bool>(session.submit({{0, empire, 1}, {10}, tactical::GuardPayload{{}, 30}})), "WMV-17: the guard submits");
     if (chase.order == ChaseOrder::guard_unit && chase.second && !chase.second_idle)
@@ -265,6 +270,7 @@ struct ChaseContent {
             expect(restored.canonical_state_bytes() == live, "WMV-17: the restored chase is the live one");
             session = std::move(restored);
         }
+        if (chase.flees_at != 0 && chase.flees_at == tick) flee(tick);
         if (chase.kill == tick)
             expect(static_cast<bool>(session.submit({{static_cast<std::uint64_t>(tick), rebel, 3}, {20}, tactical::DamagePayload{units(6000)}})),
                 "FD-09: the frigate's end submits");
@@ -529,6 +535,7 @@ void test_chase_range_attack_move() {
     // route until it is out of sight.
     ChaseCase chase{true, units(300), {}, 700, units(8), 1500, ChaseOrder::attack_move};
     chase.sight = 1200;
+    chase.flees_at = 60;
     const auto run = run_chase(1, chase);
     const auto last = run.last_diverted();
     expect(run.ticks.size() == 1500 && last, "WMV-17: the attack-move diverts");
@@ -539,7 +546,10 @@ void test_chase_range_attack_move() {
     expect_worker_equality(chase, run, "WMV-17 attack-move");
 
     // WMV-16: called back on its way to the target, its craft still hold that, and an attack-move under way takes any.
-    const auto again = run_chase(1, {true, units(300), {}, 700, units(8), 400, ChaseOrder::attack_move});
+    auto approach = chase;
+    approach.sight = 8000;
+    approach.ticks = 400;
+    const auto again = run_chase(1, approach);
     std::size_t called_back = 0, kept = 0;
     for (std::size_t tick = 1; tick + 1 < again.ticks.size(); ++tick) {
         if (!again.ticks[tick].waiting || again.ticks[tick - 1].waiting) continue;
@@ -767,6 +777,7 @@ void test_flight_range() {
     // Two squadrons guard the corvette and take the same fleeing frigate, one a little behind the other.
     ChaseCase chase{true, units(100000), {}, 300, units(4), 600, ChaseOrder::guard_unit};
     chase.second = at(-60, 0);
+    chase.flees_at = 60;
     const auto joined = [](const ChaseTick& one, const ChaseTick& other) {
         return one.diverted && other.diverted && one.flight && other.flight && one.flight->same(*other.flight);
     };

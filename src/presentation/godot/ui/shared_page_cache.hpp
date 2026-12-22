@@ -8,7 +8,8 @@
 // while a screen holds it and is freed when the last screen goes, so a page nobody uses is never kept.
 //
 // The key comes from the stored file (read, not decoded), so a screen that finds its page already live never decodes it:
-// no 128 MiB transient and no decode time for the second to ninth screen.
+// no 128 MiB transient and no decode time for the second to ninth screen. A file with a source stamp (Vfs::source_stamp)
+// is found by that stamp instead, before it is read: no 64 MiB read and no hashing either.
 //
 // Engine-free on purpose (the payload is a template parameter), so the sharing rules are unit-testable without Godot.
 
@@ -69,6 +70,25 @@ struct AtlasPageKey final {
     return key;
 }
 
+// The page file as it sits on disk, known without reading it: its container's path, size and time, the entry's offset
+// and size in it, and the same provenance as AtlasPageKey.
+struct AtlasStampKey final {
+    std::string logical_path;
+    std::string source_id;
+    std::string layer_id;
+    std::string container;
+    std::uint64_t container_size{};
+    std::int64_t container_mtime{};
+    std::uint64_t entry_offset{}, entry_size{};
+
+    [[nodiscard]] auto tie() const {
+        return std::tie(logical_path, source_id, layer_id, container, container_size, container_mtime, entry_offset,
+            entry_size);
+    }
+
+    friend bool operator<(const AtlasStampKey& left, const AtlasStampKey& right) { return left.tie() < right.tie(); }
+};
+
 // `Payload` is what one screen shares (the engine image). acquire() returns the live one for the key or builds it with
 // `make` (called with the lock released, so a slow build never blocks another screen's lookup of a different page).
 template <class Payload>
@@ -97,6 +117,20 @@ public:
         return built;
     }
 
+    // The live page last remembered under this stamp, or null.
+    [[nodiscard]] Handle find(const AtlasStampKey& stamp) {
+        const std::lock_guard lock(mutex_);
+        const auto found = stamps_.find(stamp);
+        return found == stamps_.end() ? Handle() : found->second.lock();
+    }
+
+    // Held weakly, like the page itself; an unusable page is never remembered.
+    void remember(const AtlasStampKey& stamp, const Handle& page) {
+        if (!page || !page->usable()) return;
+        const std::lock_guard lock(mutex_);
+        stamps_[stamp] = page;
+    }
+
     // Distinct pages still held by at least one screen.
     [[nodiscard]] std::size_t live_pages() {
         const std::lock_guard lock(mutex_);
@@ -112,6 +146,7 @@ public:
 private:
     std::mutex mutex_;
     std::map<AtlasPageKey, std::weak_ptr<const Payload>> pages_;
+    std::map<AtlasStampKey, std::weak_ptr<const Payload>> stamps_;
 };
 
 } // namespace eawr::presentation::godot_backend::detail

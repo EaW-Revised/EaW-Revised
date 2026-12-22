@@ -40,14 +40,6 @@
 
 namespace eawr::sim::tactical {
 
-namespace {
-
-// WMV-13 (debug build, code constant): the planar distance from a lost target's last observed
-// position within which a unit gives its order on that target up.
-constexpr std::int64_t lost_sight_reach = 40;
-
-} // namespace
-
 core::Result<void> session_detail::Tick::prepare_targets() {
     auto& moving = gather_.value().moving.value();
     const auto& starts = gather_.value().starts.value();
@@ -578,6 +570,18 @@ core::Result<void> session_detail::Tick::targets() {
         core::tick_profile::Scope scope("serial.tactical.targets.buzz");
         if (auto result = retry_buzz_targets(moving, minds, squadron_frames, arrivals); !result) return result;
     }
+    // WSQ-47: a team without a target leaves no member holding one, a player's target too: a new order, the end
+    // of its combat or of its move sets the team's target to none, and that sets every member's.
+    for (const auto& [container, frame] : squadron_frames) {
+        if (minds.read(container).target != invalid_entity_id) continue;
+        for (const auto id : frame.live_roster) {
+            auto* member = live_unit(moving, id);
+            if (member == nullptr || !member->combat) continue;
+            member->combat->attack_target = invalid_entity_id;
+            member->combat->attack_hardpoint = no_hardpoint;
+            member->combat->direct = false;
+        }
+    }
     if (auto result = refresh_target_inputs(moving, craft_squadron); !result) return result;
     auto& world = targets_->world.value();
     const auto& view = world.value();
@@ -680,7 +684,15 @@ core::Result<void> session_detail::Tick::targets() {
                 state.cell.reset();
                 state.joined = false;
             }
-            if (committed.value().notified && squadron_frames.contains(selected) && !acquired.contains(container))
+            // WSQ-20, FA-06: only a team member is notified, and only of a target with a team.
+            const auto has_team = [&](const EntityId squadron) {
+                const auto mind = minds.find(squadron);
+                if (mind == minds.end()) return true;
+                const auto* profile = impl_->motion.squadrons.find_squadron(mind->second.squadron_type);
+                return profile == nullptr || !profile->teamless();
+            };
+            if (committed.value().notified && squadron_frames.contains(selected) && !acquired.contains(container)
+                && has_team(container) && has_team(selected))
                 acquired.emplace(container, std::pair{acquired.size(), selected});
             const auto destination = state.formation ? state.formation->attack_target : invalid_entity_id;
             weapon_inputs[index] = member;
@@ -738,7 +750,7 @@ void session_detail::Tick::service_squadron_sight(LiveUnit& unit, SquadronState&
     if (!lone && state.idle_cell && !same_place(unit.state.position, state.anchor)) return;
     const auto at = lone && state.idle_cell ? state.anchor : unit.state.position;
     state.idle_cell.reset();
-    if (within_range(at, unit.sighting->point, math::Fixed::from_raw(lost_sight_reach * math::Fixed::scale), RangeMetric::planar)) {
+    if (detail::lost_target_reached(at, unit.sighting->point)) {
         release_squadron_target(container, state, target.id);
         unit.state.order = order_for(MovePayload{at}, tick);
         unit.sighting.reset();
@@ -827,9 +839,8 @@ core::Result<void> session_detail::Tick::orders() {
     // WMV-10, WMV-13 (#719): serial, every frame. A unit whose order names a unit keeps where its
     // owner last saw that unit. Once the owner no longer sees it, the order's point is the unit's
     // own place from that last observed position. A unit whose movement has ended (no plan left, no
-    // group wait, no search running) within 40 units of it in the plane becomes a move to where it
+    // group wait, no search running) less than 40 units from it in the plane becomes a move to where it
     // stands and drops the target; otherwise it plans a move there at the order's checks (OR-06).
-    const auto lost_reach = math::Fixed::from_raw(lost_sight_reach * math::Fixed::scale);
     for (std::size_t index = 0; index < moving.size(); ++index) {
         auto& unit = moving[index];
         // OR-29: a detour ends once the unit's movement there has (no plan left, no group wait, no search running); the
@@ -860,7 +871,7 @@ core::Result<void> session_detail::Tick::orders() {
             || (unit.motion && unit.motion->kind != MotionKind::none)) continue;
         const auto place = detail::offset_place(unit.sighting->point, unit.sighting->offset);
         if (!place) return core::Result<void>::failure(place.error());
-        if (!within_range(unit.state.position, place.value(), lost_reach, RangeMetric::planar)) {
+        if (!detail::lost_target_reached(unit.state.position, place.value())) {
             const auto issued = unit.state.order.issued_tick;
             if (tick > issued && (tick - issued) % impl_->motion.rules.reevaluation_frames == 0)
                 approach_plans[index] = Impl::ApproachPlan{place.value(), tick + 1, {}, {}};

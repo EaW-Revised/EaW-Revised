@@ -49,6 +49,7 @@ struct Run {
     std::uint64_t player_hits{}, first_player_hit{}; // all-admitted AI hits on this fixture's human player
     std::uint64_t pad_constructions_started{}, pad_constructions_completed{}, pending_pad_constructions{};
     std::uint64_t pad_constructions_destroyed{}; // the construction object was destroyed before it finished
+    std::uint64_t pad_constructions_in_flight{}; // due to finish after the run's last tick
     std::string hits_csv;                  // every projectile hit
     std::map<std::string, std::uint64_t> orders_by_type; // the AI player's accepted orders per unit type
     std::set<eawr::sim::EntityId> artillery_seen; // observation only: stock proximity consumers

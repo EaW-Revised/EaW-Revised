@@ -626,6 +626,10 @@ void land_garrison_click_contracts() {
         denied.*flag = !(hit.*flag);
         expect(!click(denied, selected), "an ineligible hit never produces a garrison action");
     }
+    auto friendly = hit;
+    friendly.controlled = false;
+    expect(ui::land_garrison_click(friendly, ui::RightRelease::click, ui::OrderMode::none, {}, selected, content, true)
+        && !click(friendly, selected), "LR8-18: an ally's community body takes the order without being controlled");
     expect(!sink.issue(intent(ui::TacticalVerb::land_unload, {8, 9}))
         && !sink.issue(intent(ui::TacticalVerb::land_unload, {8}, {}, 3))
         && !sink.issue(intent(ui::TacticalVerb::land_garrison, {1}))

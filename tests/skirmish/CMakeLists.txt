@@ -431,6 +431,14 @@ target_link_libraries(land_ability_tests PRIVATE eawr::checkpoint eawr::skirmish
 target_compile_features(land_ability_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(land_ability_tests)
 add_test(NAME land_ability_contracts COMMAND land_ability_tests)
+add_test(NAME land_battlefield_modifier_contracts COMMAND land_ability_tests reveal)
+add_test(NAME land_enhance_defense_contracts COMMAND land_ability_tests defense)
+add_test(NAME land_combat_bonus_contracts COMMAND land_ability_tests combat)
+add_test(NAME land_reveal_ping_contracts COMMAND land_ability_tests ping)
+add_test(NAME land_targeted_invulnerability_contracts COMMAND land_ability_tests protection)
+add_test(NAME land_force_healing_contracts COMMAND land_ability_tests healing)
+add_test(NAME land_force_sight_contracts COMMAND land_ability_tests sight)
+add_test(NAME land_targeted_repair_contracts COMMAND land_ability_tests repair)
 set_tests_properties(land_ability_contracts PROPERTIES TIMEOUT 900)
 
 eawr_add_game_data_test(NAME land_session_stock_map COMMAND land_session_tests --installed)
@@ -537,7 +545,7 @@ endif()
 
 
 add_executable(land_factory_buy_tests land_factory_buy_stock_tests.cpp)
-target_link_libraries(land_factory_buy_tests PRIVATE eawr::skirmish eawr::platform)
+target_link_libraries(land_factory_buy_tests PRIVATE eawr::skirmish eawr::platform eawr::ui_model eawr::presentation eawr::ui_data)
 target_compile_features(land_factory_buy_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(land_factory_buy_tests)
 eawr_add_game_data_test(NAME land_factory_buy_stock COMMAND land_factory_buy_tests --installed)

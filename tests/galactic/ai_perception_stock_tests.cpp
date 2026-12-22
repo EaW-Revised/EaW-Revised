@@ -1393,7 +1393,8 @@ std::string force_contracts(unsigned workers) {
     setup.types.clear();
     for (const auto& [id, name, bits, power] : {
         std::tuple{100ULL, "A", 1ULL, 1250}, {200ULL, "B", 2ULL, 5000},
-        {300ULL, "BASE", 4ULL, 9000}, {400ULL, "COMPANY", 8ULL, 126}, {500ULL, "PAYLOAD", 16ULL, 160}}) {
+        {300ULL, "BASE", 4ULL, 9000}, {400ULL, "COMPANY", 8ULL, 126}, {500ULL, "PAYLOAD", 16ULL, 160},
+        {600ULL, "TRANSPORT", 32ULL, 10}}) {
         foc::AiType type; type.type_id = id; type.name = name; type.category_bits = bits; setup.types.push_back(type);
         ai::GalacticForceType facts; facts.type = id; facts.categories = bits; facts.power = real(power); setup.force_types.push_back(facts);
     }
@@ -1435,17 +1436,25 @@ std::string force_contracts(unsigned workers) {
     gc::ProductionSetup production; gc::PlanetProduction base; base.planet = 10; base.starbase_type = 300; base.starbase_owner = 1; production.planets.push_back(base);
     gc::Fleet first; first.id = 50; first.owner = 1; first.orbit = 10; first.members = {{51, 100}, {52, 200}};
     gc::Fleet second; second.id = 60; second.owner = 2; second.orbit = 20; second.members = {{61, 100}};
-    auto movement = std::make_shared<gc::MovementSetup>(); movement->contents = {{70, {{71, 500}}}};
-    gc::PoliticalControlSetup control; gc::ControlPlanet surface; surface.planet = 10; surface.landed = {{70, 400, 1}}; control.planets.push_back(surface);
+    auto movement = std::make_shared<gc::MovementSetup>(); movement->contents = {{70, {{71, 500}}}, {72, {{73, 500}}}};
+    gc::PoliticalControlSetup control; gc::ControlPlanet surface; surface.planet = 10; surface.landed = {{70, 600, 1}, {72, 600, 1}}; control.planets.push_back(surface);
+    // A landed force is represented by its transport; the original company carries its metric. 70 is commissioned (its
+    // actor record holds the carrier type); 72 was placed at campaign start and is known only to the actor records.
+    const auto actors = std::make_shared<const std::vector<gc::CensusObject>>(std::vector<gc::CensusObject>{{70, 600, 1, 10}, {72, 400, 1, 10}});
+    const auto originals = std::make_shared<const std::vector<gc::CensusObject>>(std::vector<gc::CensusObject>{{70, 400, 1, 10}});
     gc::GalacticClock clock; clock.session_tick = clock.galactic_frame = 1;
     const auto snapshot = std::make_shared<gc::GalacticSnapshot>(1, clock, std::vector<gc::GalacticPlayer>{{1, 1, 0}, {2, 2, 0}, {3, 3, 0}},
         std::vector<gc::Planet>{{10, {}, 1}, {20, {whole(100), {}, {}}, 2}, {30, {whole(200), {}, {}}, 3}},
         std::vector<gc::Route>{{40, 10, 30, whole(1)}}, std::vector<gc::Fleet>{first, second}, std::vector<gc::GalacticEvent>{},
-        std::nullopt, std::nullopt, movement, std::nullopt, std::vector<gc::Seat>{}, accounts, production, control);
+        std::nullopt, std::nullopt, movement, std::nullopt, std::vector<gc::Seat>{}, accounts, production, control,
+        std::vector<gc::PoliticalControlEffect>{}, std::vector<gc::PopulationTotal>{}, std::nullopt, std::nullopt, std::nullopt,
+        std::vector<gc::ObservedProductionOffer>{}, nullptr, std::nullopt, originals,
+        std::nullopt, std::nullopt, std::nullopt, std::shared_ptr<const gc::PlanetAccessState>{}, 0ULL,
+        std::shared_ptr<const gc::EconomyInputGeneration>{}, actors);
     ai::GalacticConnectivity connectivity; connectivity.island_paths = {{1, 10, true, false}};
     expect(static_cast<bool>(host.world->bind(snapshot, connectivity, executor, 1, 100)), "force preparation binds completed mixed-domain fixture"); host.initialize(executor);
     expect(host.query("Raw") == real(8750) && host.query("Hero") == real(5000) && host.query("NonHero") == real(3750), "WGA-182/183 raw metric includes starting base garrisons and preserves explicit hero subtraction");
-    expect(host.query("Ground") == real(126) && host.query("Base") == real(9000) && host.query("EnemyBase") == ai::Real{}, "WGA-184/190 landed company original metric and base metric have distinct domains");
+    expect(host.query("Ground") == real(252) && host.query("Base") == real(9000) && host.query("EnemyBase") == ai::Real{}, "WGA-184/190 landed company original metric and base metric have distinct domains");
     expect(host.query("Normalized") == real(3750) / real(10000) && host.query("Disposition") == real(3750) / real(8750)
         && host.query("TargetTotal") == real(3750) / real(8750) && host.query("TargetMax") == real(3750) / real(8750), "WGA-188/189 category-filtered numerator keeps unfiltered game/target normalization denominator");
     expect(host.query("Global") == real(8750), "WGA-189 game aggregation drops incoming category bindings");
@@ -1456,7 +1465,7 @@ std::string force_contracts(unsigned workers) {
     expect(host.query("Connected") == real(1) && host.query("SelfConnected") == ai::Real{} && host.query("Trade") == real(1), "WGA-192/193 connectivity excludes self and includes distant direct trade routes");
     expect(host.query("Isolated") == real(1) && host.query("Largest") == ai::Real{} && !host.query("Largest", 20), "WGA-194 known island flags stay distinct from missing producer facts");
     expect(host.query("Difficulty") == real(1), "stock difficulty parameter name resolves selected Normal context");
-    expect(host.world->work().force_terms == 6 && host.world->work().neighbourhood_pairs == 9, "partitioned force/neighbourhood work is deterministically bounded");
+    expect(host.world->work().force_terms == 7 && host.world->work().neighbourhood_pairs == 9, "partitioned force/neighbourhood work is deterministically bounded");
     expect(static_cast<bool>(host.world->bind(snapshot, connectivity, executor, 1, 100)) && host.world->work().neighbourhood_pairs == 0,
         "unchanged topology reuses neighbourhoods without another pair scan");
     const auto saved = host.world->capture().value();

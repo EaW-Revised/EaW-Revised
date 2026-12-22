@@ -467,6 +467,9 @@ func run():
             self.assertNotEqual(data["status"], "failed", data.get("failure"))
             self.assertEqual(data["failure"], "")
             self.assertEqual(data["campaign"], started.group(1))
+            # WGP-73: the staging screen's galaxy preview drew the selected campaign.
+            self.assertRegex(log, r"campaign opened: .*; preview none")
+            self.assertRegex(log, r"campaign selected: .*; preview \S+")
             self.assertEqual(data["snapshot"]["ownership"], "authored-starting-forces")
             for label in ("single_player", "campaign_setup", "campaign_selected"):
                 image = capture.parent / (capture.stem + "." + label + ".png")

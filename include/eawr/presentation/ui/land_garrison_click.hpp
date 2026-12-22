@@ -21,9 +21,10 @@ namespace eawr::presentation::ui {
 [[nodiscard]] inline std::optional<TacticalIntent> land_garrison_click(const BattleUnit& hit,
     const RightRelease gesture, const OrderMode mode, const Modifiers modifiers,
     const std::span<const sim::EntityId> selected,
-    const sim::tactical::LandSessionContent& content) {
+    const sim::tactical::LandSessionContent& content, const bool allied = false) {
+    // LR8-20: an ally's community-property host (`allied`) takes entrants although the player does not control it.
     if (gesture != RightRelease::click || mode != OrderMode::none || modifiers.ctrl || modifiers.alt || modifiers.shift
-        || selected.empty() || hit.entity == sim::invalid_entity_id || !hit.own || !hit.controlled || hit.hostile
+        || selected.empty() || hit.entity == sim::invalid_entity_id || !hit.own || (!hit.controlled && !allied) || hit.hostile
         || hit.neutral || !hit.mouse_sensitive || !hit.selectable || hit.selection_denied || hit.decoration) return {};
     const bool member = hit.part != sim::invalid_entity_id;
     const auto hosts = [&](const sim::tactical::TypeId type) {

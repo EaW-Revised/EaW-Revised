@@ -624,6 +624,12 @@ MapBoundsBits map_bounds_bits(const assets::Map& map) {
     return result;
 }
 
+std::optional<CameraBoxBits> camera_box_bits(const MapBoundsBits& bounds) noexcept {
+    if (bounds.camera_box) return CameraBoxBits{*bounds.camera_box, false};
+    if (bounds.map_box) return CameraBoxBits{*bounds.map_box, true};
+    return std::nullopt;
+}
+
 namespace {
 bool valid_map_path(const std::string_view path) {
     const auto prefix = path.starts_with("data/art/maps/") ? std::string_view("data/art/maps/")
@@ -982,7 +988,9 @@ core::Result<sim::tactical::MapBox> map_box_of(
     if (!map) return Result::failure(map.error());
     const std::span<const std::uint8_t> octets(
         reinterpret_cast<const std::uint8_t*>(bytes.value().data()), bytes.value().size());
-    return Result::success(map_box_of_extents(declared_extent_bits(octets, map.value())));
+    auto box = map_box_of_extents(declared_extent_bits(octets, map.value()));
+    box.move_bounds = detail::move_bounds_of(map_bounds_bits(map.value()));
+    return Result::success(box);
 }
 
 core::Result<StartInputs> read_start_inputs(

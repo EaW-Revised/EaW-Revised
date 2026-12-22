@@ -196,7 +196,6 @@
    "names": [
     "Set",
     "Set_Black_Market_Tutorial",
-    "Set_Check_Contested_Space",
     "Set_Dialog",
     "Set_Event_Parameter",
     "Set_Reward_Parameter",
@@ -1278,7 +1277,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 152,
+   "order": 151,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -1505,21 +1504,6 @@
    "score": 23
   },
   {
-   "id": "galactic_story.global.resume",
-   "host": "galactic_story",
-   "kind": "global",
-   "family": "resume",
-   "names": [
-    "Resume_Mode_Based_Music"
-   ],
-   "owner_lane": "gc",
-   "mods_blocked": 3,
-   "order": 93,
-   "severity": "high",
-   "call_sites": 7,
-   "score": 21
-  },
-  {
    "id": "galactic_story.member.sample",
    "host": "galactic_story",
    "kind": "member",
@@ -1529,7 +1513,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 3,
-   "order": 94,
+   "order": 93,
    "severity": "high",
    "call_sites": 7,
    "score": 21
@@ -1545,7 +1529,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 4,
-   "order": 95,
+   "order": 94,
    "severity": "high",
    "call_sites": 5,
    "score": 17
@@ -1561,7 +1545,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 4,
-   "order": 96,
+   "order": 95,
    "severity": "high",
    "call_sites": 5,
    "score": 17
@@ -1576,7 +1560,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 2,
-   "order": 97,
+   "order": 96,
    "severity": "high",
    "call_sites": 8,
    "score": 16
@@ -1591,7 +1575,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 4,
-   "order": 98,
+   "order": 97,
    "severity": "high",
    "call_sites": 4,
    "score": 16
@@ -1606,7 +1590,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 4,
-   "order": 99,
+   "order": 98,
    "severity": "high",
    "call_sites": 4,
    "score": 16
@@ -1621,7 +1605,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 4,
-   "order": 100,
+   "order": 99,
    "severity": "high",
    "call_sites": 4,
    "score": 16
@@ -1636,7 +1620,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 4,
-   "order": 101,
+   "order": 100,
    "severity": "high",
    "call_sites": 4,
    "score": 16
@@ -1651,7 +1635,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 4,
-   "order": 102,
+   "order": 101,
    "severity": "high",
    "call_sites": 4,
    "score": 16
@@ -1666,7 +1650,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 3,
-   "order": 103,
+   "order": 102,
    "severity": "high",
    "call_sites": 5,
    "score": 15
@@ -1681,7 +1665,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 104,
+   "order": 103,
    "severity": "high",
    "call_sites": 13,
    "score": 13
@@ -1696,7 +1680,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 3,
-   "order": 105,
+   "order": 104,
    "severity": "high",
    "call_sites": 4,
    "score": 12
@@ -1711,7 +1695,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 2,
-   "order": 106,
+   "order": 105,
    "severity": "high",
    "call_sites": 6,
    "score": 12
@@ -1727,7 +1711,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 2,
-   "order": 107,
+   "order": 106,
    "severity": "high",
    "call_sites": 7,
    "score": 12
@@ -1742,7 +1726,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 2,
-   "order": 108,
+   "order": 107,
    "severity": "high",
    "call_sites": 5,
    "score": 10
@@ -1757,7 +1741,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 109,
+   "order": 108,
    "severity": "high",
    "call_sites": 10,
    "score": 10
@@ -1772,7 +1756,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 110,
+   "order": 109,
    "severity": "high",
    "call_sites": 10,
    "score": 10
@@ -1791,7 +1775,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 111,
+   "order": 110,
    "severity": "high",
    "call_sites": 10,
    "score": 10
@@ -1806,7 +1790,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 3,
-   "order": 112,
+   "order": 111,
    "severity": "high",
    "call_sites": 3,
    "score": 9
@@ -1821,7 +1805,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 2,
-   "order": 113,
+   "order": 112,
    "severity": "high",
    "call_sites": 4,
    "score": 8
@@ -1836,7 +1820,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 2,
-   "order": 114,
+   "order": 113,
    "severity": "high",
    "call_sites": 4,
    "score": 8
@@ -1852,7 +1836,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 2,
-   "order": 115,
+   "order": 114,
    "severity": "high",
    "call_sites": 6,
    "score": 8
@@ -1867,7 +1851,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 2,
-   "order": 116,
+   "order": 115,
    "severity": "high",
    "call_sites": 4,
    "score": 8
@@ -1882,7 +1866,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 117,
+   "order": 116,
    "severity": "high",
    "call_sites": 8,
    "score": 8
@@ -1897,7 +1881,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 118,
+   "order": 117,
    "severity": "high",
    "call_sites": 6,
    "score": 6
@@ -1915,7 +1899,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 119,
+   "order": 118,
    "severity": "high",
    "call_sites": 6,
    "score": 6
@@ -1930,7 +1914,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 2,
-   "order": 120,
+   "order": 119,
    "severity": "high",
    "call_sites": 3,
    "score": 6
@@ -1945,7 +1929,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 121,
+   "order": 120,
    "severity": "high",
    "call_sites": 6,
    "score": 6
@@ -1960,7 +1944,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 2,
-   "order": 122,
+   "order": 121,
    "severity": "high",
    "call_sites": 3,
    "score": 6
@@ -1975,7 +1959,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 123,
+   "order": 122,
    "severity": "high",
    "call_sites": 6,
    "score": 6
@@ -1990,7 +1974,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 2,
-   "order": 124,
+   "order": 123,
    "severity": "high",
    "call_sites": 3,
    "score": 6
@@ -2007,7 +1991,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 125,
+   "order": 124,
    "severity": "high",
    "call_sites": 6,
    "score": 6
@@ -2024,7 +2008,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 126,
+   "order": 125,
    "severity": "high",
    "call_sites": 6,
    "score": 6
@@ -2039,7 +2023,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 2,
-   "order": 127,
+   "order": 126,
    "severity": "high",
    "call_sites": 3,
    "score": 6
@@ -2054,7 +2038,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 2,
-   "order": 128,
+   "order": 127,
    "severity": "high",
    "call_sites": 3,
    "score": 6
@@ -2070,7 +2054,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 129,
+   "order": 128,
    "severity": "high",
    "call_sites": 5,
    "score": 5
@@ -2085,7 +2069,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 2,
-   "order": 130,
+   "order": 129,
    "severity": "high",
    "call_sites": 2,
    "score": 4
@@ -2100,7 +2084,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 131,
+   "order": 130,
    "severity": "high",
    "call_sites": 4,
    "score": 4
@@ -2115,7 +2099,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 2,
-   "order": 132,
+   "order": 131,
    "severity": "high",
    "call_sites": 2,
    "score": 4
@@ -2130,7 +2114,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 133,
+   "order": 132,
    "severity": "high",
    "call_sites": 4,
    "score": 4
@@ -2145,7 +2129,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 134,
+   "order": 133,
    "severity": "high",
    "call_sites": 4,
    "score": 4
@@ -2160,7 +2144,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 2,
-   "order": 135,
+   "order": 134,
    "severity": "high",
    "call_sites": 2,
    "score": 4
@@ -2175,7 +2159,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 136,
+   "order": 135,
    "severity": "high",
    "call_sites": 3,
    "score": 3
@@ -2190,7 +2174,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 137,
+   "order": 136,
    "severity": "high",
    "call_sites": 3,
    "score": 3
@@ -2207,7 +2191,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 138,
+   "order": 137,
    "severity": "high",
    "call_sites": 3,
    "score": 3
@@ -2222,7 +2206,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 139,
+   "order": 138,
    "severity": "high",
    "call_sites": 3,
    "score": 3
@@ -2237,7 +2221,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 140,
+   "order": 139,
    "severity": "high",
    "call_sites": 3,
    "score": 3
@@ -2252,7 +2236,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 141,
+   "order": 140,
    "severity": "high",
    "call_sites": 3,
    "score": 3
@@ -2267,7 +2251,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 142,
+   "order": 141,
    "severity": "high",
    "call_sites": 3,
    "score": 3
@@ -2282,7 +2266,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 143,
+   "order": 142,
    "severity": "high",
    "call_sites": 2,
    "score": 2
@@ -2297,7 +2281,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 144,
+   "order": 143,
    "severity": "high",
    "call_sites": 2,
    "score": 2
@@ -2312,7 +2296,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 145,
+   "order": 144,
    "severity": "high",
    "call_sites": 2,
    "score": 2
@@ -2327,7 +2311,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 146,
+   "order": 145,
    "severity": "high",
    "call_sites": 2,
    "score": 2
@@ -2342,7 +2326,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 147,
+   "order": 146,
    "severity": "high",
    "call_sites": 2,
    "score": 2
@@ -2357,7 +2341,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 148,
+   "order": 147,
    "severity": "high",
    "call_sites": 2,
    "score": 2
@@ -2372,7 +2356,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 149,
+   "order": 148,
    "severity": "high",
    "call_sites": 2,
    "score": 2
@@ -2387,7 +2371,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 150,
+   "order": 149,
    "severity": "high",
    "call_sites": 2,
    "score": 2
@@ -2403,7 +2387,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 151,
+   "order": 150,
    "severity": "high",
    "call_sites": 2,
    "score": 2
@@ -2418,7 +2402,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 153,
+   "order": 152,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -2433,7 +2417,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 154,
+   "order": 153,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -2448,7 +2432,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 155,
+   "order": 154,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -2463,7 +2447,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 156,
+   "order": 155,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -2478,7 +2462,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 157,
+   "order": 156,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -2493,7 +2477,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 158,
+   "order": 157,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -2508,7 +2492,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 159,
+   "order": 158,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -2523,7 +2507,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 160,
+   "order": 159,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -2538,7 +2522,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 161,
+   "order": 160,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -2553,7 +2537,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 162,
+   "order": 161,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -2568,7 +2552,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 163,
+   "order": 162,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -2583,7 +2567,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 164,
+   "order": 163,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -2598,7 +2582,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 165,
+   "order": 164,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -2613,7 +2597,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 166,
+   "order": 165,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -2628,7 +2612,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 167,
+   "order": 166,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -2643,7 +2627,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
-   "order": 168,
+   "order": 167,
    "severity": "high",
    "call_sites": 1,
    "score": 1

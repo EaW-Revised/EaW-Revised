@@ -2,6 +2,8 @@
 #include "battle_source_draw.hpp"
 #include "live_session_internal.hpp"
 #include "skirmish_prepare.hpp"
+#include "skirmish_early_prepare.hpp"
+#include "eawr/vfs/vfs.hpp"
 #include "viewer_path.hpp"
 #include "menu_timeline.hpp"
 #include "eawr/scene/model_prefetch.hpp"
@@ -131,28 +133,285 @@ struct LocalPrep final {
     std::vector<core::Diagnostic> skipped;
     std::optional<skirmish::SessionContent> content;
     std::optional<AttractInputs> attract; // attract only; stages 1-3 read these instead of the view's options
+    bool head_done{}; // stages 1-3 ran ahead of Start (skirmish_early_prepare.hpp); stages 2 and 3 have nothing left to do
 };
+
+// What stages 1-3 read, copied on the main thread when the stages are built: they run on the load worker, or ahead of
+// Start on the setup screen's preparation worker, and never read the view's options.
+struct HeadParams final {
+    LocalStartKind kind{LocalStartKind::selected};
+    bool timeline{};
+    bool destroyed_planet{}; // the battle starts as at a destroyed planet (WGT-57)
+    bool tsw_conflict{};     // staging: the super weapon's gate is open (TSW-04)
+    // The one decision point: a multiplayer battle (host, client, rejoin: `options_.lan` is set) neither reads nor writes
+    // the model facts store.
+    bool use_model_facts{true};
+    std::vector<std::filesystem::path> model_volumes;
+    skirmish::FixtureOptions selected_options;
+    std::optional<std::int64_t> selected_credits;
+    std::filesystem::path load_path;
+    std::shared_ptr<SavedBattlePreparation> saved_preparation;
+    scene::VfsAssetCache::StoreHandle store; // the decoded-model store; null: the mount's
+    [[nodiscard]] bool attract() const noexcept { return kind == LocalStartKind::attract; }
+};
+
+// 1: the fixture and the unit tables.
+// Stages 1-3 read owned inputs and the immutable mounted content, and write only the preparation context.
+bool head_tables(LocalPrep& prep, LoadSideChannel& channel, const vfs::Vfs& filesystem, const data::Catalog& catalog,
+                 const HeadParams& params, std::string& failure) {
+    auto& fixture = prep.fixture;
+    // A saved battle the host's queue step already prepared for this very content and save (exact key): take its
+    // recorded fixture, tables, inputs and start instead of building them all again.
+    const auto& handed = params.saved_preparation;
+    if (params.kind == LocalStartKind::selected && handed && !handed->consumed && !params.load_path.empty()
+        && handed->filesystem.get() == &filesystem && handed->catalog.get() == &catalog
+        && handed->save_path == ViewerPath::utf8(params.load_path)) {
+        handed->consumed = true;
+        fixture = std::move(handed->fixture);
+        prep.prepared.emplace(std::move(handed->prepared));
+    } else if (params.kind == LocalStartKind::selected) {
+        auto selected = skirmish::fixture_from_options(params.selected_options, filesystem, catalog);
+        if (!selected) {
+            failure = "live skirmish options: " + core::format_diagnostic(selected.error());
+            return false;
+        }
+        fixture = std::move(selected).value();
+        if (params.selected_credits) {
+            // --eawr-skirmish-credits: the lobby's credits choice; every other match option keeps the stock default and
+            // the explicit fixture controls (the same carry-over as a fixture without match options).
+            auto defaults = skirmish::read_match_defaults(filesystem);
+            const auto credits = sim::math::Fixed::from_integer(*params.selected_credits);
+            if (!defaults || !credits) { failure = "live skirmish credits: the match defaults or the credits are unusable"; return false; }
+            auto match = std::move(defaults).value();
+            match.credits = credits.value();
+            match.pre_built_base = fixture.pre_built_base;
+            match.free_starting_units = fixture.free_starting_units;
+            fixture.match = std::move(match);
+        }
+        if (!params.load_path.empty()) {
+            std::ifstream input(params.load_path, std::ios::binary);
+            if (!input) { failure = "The battle save could not be read."; return false; }
+            const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
+            auto saved_setup = platform::skirmish_save_setup(bytes);
+            if (!saved_setup) { failure = core::format_diagnostic(saved_setup.error()); return false; }
+            std::string reason;
+            auto tables = load_start_tables(filesystem, catalog, reason, fixture.map, params.use_model_facts);
+            if (!tables) { failure = reason; return false; }
+            auto inputs = skirmish::read_start_inputs(fixture, filesystem, catalog, *tables);
+            if (!inputs) { failure = core::format_diagnostic(inputs.error()); return false; }
+            auto recorded = skirmish::replay_fixture(fixture, inputs.value(), saved_setup.value(), false);
+            if (!recorded) { failure = core::format_diagnostic(recorded.error()); return false; }
+            fixture = std::move(recorded).value();
+        }
+    } else if (params.attract()) {
+        // MAT-08, MAT-09: the demo map's own forces; no lobby, no victory condition.
+        skirmish::PlacedForces forces;
+        forces.ai = prep.attract->ai;
+        auto selected = skirmish::placed_fixture(prep.attract->map, std::move(forces),
+                                                 prep.attract->seed, filesystem, catalog);
+        if (!selected) {
+            failure = "live attract options: " + core::format_diagnostic(selected.error());
+            return false;
+        }
+        fixture = std::move(selected).value();
+        if (auto plan = plan_attract(fixture, filesystem, catalog, prep.attract->placement_names, channel.cancel.get())) {
+            // All dependencies have been planned. The temporary index has already been released.
+            prep.inputs = std::move(plan->inputs);
+            prep.tables = load_attract_tables(*prep.attract, channel, filesystem, catalog, failure,
+                fixture.map, plan->missing, "tables");
+            return prep.tables.has_value();
+        }
+    }
+    if (params.kind == LocalStartKind::selected && !prep.prepared) {
+        auto result = [&]() {
+            if (!channel.defer) return prepare_skirmish(fixture, filesystem, catalog, params.use_model_facts);
+            std::vector<units::DiskKind> kinds;
+            for (const auto& root : params.model_volumes) {
+                std::error_code error;
+                const auto absolute = std::filesystem::absolute(root, error);
+                kinds.push_back(error ? units::DiskKind::unknown : units::volume_disk_kind(absolute.root_name().wstring()));
+            }
+            scene::ModelPrefetchOptions options;
+            options.solid_state = units::slowest_disk(kinds) == units::DiskKind::solid_state;
+            options.store = params.store;
+            scene::ModelPrefetch prefetch(filesystem, options);
+            return prepare_skirmish(fixture, filesystem, catalog, params.use_model_facts, &prefetch, channel.cancel.get(),
+                params.store);
+        }();
+        if (!result) { failure = result.error().message; return false; }
+        prep.prepared.emplace(std::move(result).value());
+    }
+    prep.tables = prep.prepared ? std::optional<units::UnitTables>(std::move(prep.prepared->tables))
+        : params.attract() ? load_attract_tables(*prep.attract, channel, filesystem, catalog, failure, fixture.map, {}, "tables")
+                  : load_start_tables(filesystem, catalog, failure, fixture.map, params.use_model_facts);
+    return prep.tables.has_value();
+}
+
+// 2: the start inputs (and, for a demo map, the tables of the types its placed forces name).
+bool head_inputs(LocalPrep& prep, LoadSideChannel& channel, const vfs::Vfs& filesystem, const data::Catalog& catalog,
+                 const HeadParams& params, std::string& failure) {
+    auto& tables = prep.tables;
+    const bool planned = params.attract() && prep.inputs.has_value();
+    if (prep.prepared) {
+        prep.inputs = std::move(prep.prepared->inputs);
+    } else if (!planned) {
+        auto inputs = skirmish::read_start_inputs(prep.fixture, filesystem, catalog, *tables);
+        if (!inputs) { failure = "live session start inputs: " + core::format_diagnostic(inputs.error()); return false; }
+        prep.inputs = std::move(inputs).value();
+    }
+    prep.inputs->tables = &*tables;
+    if (params.destroyed_planet) prep.inputs->destroyed_planet_backdrop = true;
+    if (params.attract() && !planned) {
+        const auto missing = missing_placed_types(*prep.inputs, *tables);
+        if (!missing.empty()) {
+            auto extended = load_attract_tables(*prep.attract, channel, filesystem, catalog, failure, prep.fixture.map, missing, "placed");
+            if (!extended) return false;
+            tables = std::move(extended); prep.inputs->tables = &*tables;
+        }
+    }
+    return true;
+}
+
+// 3: the start, the session content and what binds to them.
+bool head_session(LocalPrep& prep, LoadSideChannel& channel, const HeadParams& params, std::string& failure) {
+    auto& inputs = *prep.inputs;
+    // The staging flag changes the start inputs, so the start prepared from the unflagged inputs is rebuilt.
+    if (prep.prepared && !params.destroyed_planet) {
+        prep.start = std::move(prep.prepared->start);
+    } else {
+        auto built = skirmish::build_start(prep.fixture, inputs);
+        if (!built) { failure = "live session start: " + core::format_diagnostic(built.error()); return false; }
+        prep.start = std::move(built).value();
+    }
+    auto& start = *prep.start;
+    if (params.tsw_conflict && start.setup.tsw) start.setup.tsw->conflict = tactical::TswConflictSetup{0, true, false};
+    // #76: the ability table's human players are the start's human lobby players, as the victory rules'.
+    std::vector<tactical::PlayerId> humans;
+    for (const battle::StartPlayer& player : start.players) {
+        if (player.lobby && player.human) humans.push_back(player.player.player_id);
+    }
+    // #4589: FoC loads a game with a bad object in it; a bad unit type is skipped and reported here.
+    auto& skipped = prep.skipped;
+    auto content = skirmish::session_content(*prep.tables, humans, {}, units::ContentErrors::skip_object, &skipped);
+    for (const auto& warning : skipped) {
+        std::cerr << "EAWR live session content: " << core::format_diagnostic(warning) << std::endl;
+    }
+    if (!content) {
+        failure = "live session content: " + core::format_diagnostic(content.error());
+        return false;
+    }
+    if (!skipped.empty()) std::cerr << "EAWR live session content: " << skirmish::content_load_summary(skipped) << std::endl;
+    {
+        eawr::core::LoadNoteCollector collector;
+        for (const auto& note : content.value().load_notes) collector.append(note);
+        for (const auto& note : start.load_notes) collector.append(note);
+        content.value().load_notes = collector.snapshot();
+    }
+    skirmish::drop_skipped_starts(start, skipped, &content.value().load_notes);
+    skirmish::bind_skipped_types(start, skirmish::skipped_type_ids(skipped));
+    if (auto bound = skirmish::bind_difficulty(content.value(), start, inputs); !bound) {
+        failure = "live session difficulty: " + core::format_diagnostic(bound.error());
+        return false;
+    }
+    // #495: the map's fog grid. #507's live `--eawr-live-reveal` is a draw-time bypass only
+    // (interpolate_units, LiveFogView, the minimap) and must never change what the session itself
+    // binds: every session keeps its real sensor table on reveal, so skipping fog here
+    // would silently swap visible_to's fog-cell test (V-11 to V-17)
+    // for the exact-range one, changing hashes reveal on vs off.
+    {
+        auto fog = skirmish::fog_rules(inputs);
+        if (!fog) {
+            failure = "live session fog rules: " + core::format_diagnostic(fog.error());
+            return false;
+        }
+        content.value().fog = fog.value();
+        content.value().map_box = skirmish::map_box(inputs);
+    }
+    if (params.timeline) {
+        // The A/B identity of a load-only change: the tables' content identity and the start's digest.
+        const auto hex = [](const std::array<std::uint8_t, 32>& digest) {
+            static constexpr char digits[] = "0123456789abcdef";
+            std::string text;
+            for (const auto byte : digest) { text += digits[byte >> 4U]; text += digits[byte & 15U]; }
+            return text;
+        };
+        timeline_note(channel, "menu_identity", "tables=" + hex(units::content_identity(*prep.tables)) + " units="
+            + std::to_string(prep.tables->units.size()) + " start=" + hex(start.identity.sha256) + " skipped="
+            + std::to_string(skipped.size()));
+    }
+    prep.content = std::move(content).value();
+    return true;
+}
 } // namespace
+
+// Stages 1-3 of a single-player skirmish, run ahead of Start (engine-free, any thread).
+struct SkirmishHead final {
+    std::shared_ptr<const BattleContent> content; // keeps the Vfs and catalog the preparation names alive
+    std::shared_ptr<LocalPrep> prep;
+};
+
+std::optional<SkirmishEarly> prepare_skirmish_head(const SkirmishEarlyRequest& request, const std::atomic<bool>& cancelled) {
+    // Tag tracing records the loader's visits of the Start path itself; such a run never prepares ahead.
+    if (!request.content || !request.content->filesystem || !request.content->catalog || data::tag_trace::enabled())
+        return std::nullopt;
+    const auto& filesystem = *request.content->filesystem;
+    const auto& catalog = *request.content->catalog;
+    HeadParams params;
+    params.selected_options = request.options;
+    params.use_model_facts = !request.multiplayer;
+    params.model_volumes = {request.content->game_root};
+    for (const auto& layer : vfs::mod_chain_folders(request.content->mod_root)) params.model_volumes.push_back(layer);
+    // Its own model store: the scene on screen (the menu's battle) keeps its cache and budget exactly as they are.
+    params.store = scene::VfsAssetCache::make_private_store();
+    // Bounded from the first decode, as Start bounds the mount's store: the preparation keeps no more decoded models.
+    scene::VfsAssetCache(filesystem, params.store).begin_model_load(request.model_load_budget);
+    auto prep = std::make_shared<LocalPrep>();
+    LoadSideChannel channel;
+    channel.defer = true; // nothing here prints through the engine (and a selected start notes nothing)
+    // The loaders' own stop flag is the preparation's (read only; it outlives the job): a dropped job ends within one
+    // unit type, and between the stages below.
+    channel.cancel = std::shared_ptr<std::atomic<bool>>(std::shared_ptr<void>{}, const_cast<std::atomic<bool>*>(&cancelled));
+    std::string failure;
+    if (!head_tables(*prep, channel, filesystem, catalog, params, failure) || cancelled.load()) return std::nullopt;
+    SkirmishEarly early;
+    // As the lobby has always built it: from the start stage 1 prepared, with none of stage 3's edits.
+    if (request.multiplayer && prep->prepared) early.lobby_setup = lan_recording_setup(prep->fixture, prep->prepared->start);
+    if (!head_inputs(*prep, channel, filesystem, catalog, params, failure) || cancelled.load()
+        || !head_session(*prep, channel, params, failure) || cancelled.load()) {
+        if (!early.lobby_setup) return std::nullopt;
+        return early;
+    }
+    prep->head_done = true;
+    early.head = std::make_shared<SkirmishHead>(SkirmishHead{request.content, std::move(prep)});
+    return early;
+}
 
 // The preparation as ordered stages: run back to back they are the former single function; the attract load queues
 // them as separate load steps. Each stage reports its own failure text.
 std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs& filesystem, const data::Catalog& catalog,
                                                                 const LocalStartKind kind) {
-    auto local = std::make_shared<LocalPrep>();
+    // One slot for the preparation context: the first stage may swap in the one prepared ahead of Start, and the later
+    // stages read whichever it holds (never a moved copy: its start inputs point into its own tables).
+    const auto holder = std::make_shared<std::shared_ptr<LocalPrep>>(std::make_shared<LocalPrep>());
     const bool attract = kind == LocalStartKind::attract;
     const auto channel = load_channel_;
     // Read here, on the calling (main) thread: the stages may run on the load worker.
-    const bool timeline = attract && MenuTimeline::enabled();
-    const bool destroyed_planet = options_.skirmish_destroyed_planet; // the battle starts as at a destroyed planet (WGT-57)
-    const bool tsw_conflict = options_.skirmish_tsw_conflict;         // staging: the super weapon's gate is open (TSW-04)
-    // The one decision point: a multiplayer battle (host, client, rejoin: `options_.lan` is set) neither reads nor writes
-    // the model facts store. Read here for the same reason as the flags above.
-    const bool use_model_facts = !options_.lan;
-    const auto model_volumes = options_.model_volumes;
-    const auto selected_options = options_.skirmish;
-    const auto selected_credits = options_.skirmish_credits;
-    const auto load_path = options_.load_path;
-    const auto saved_preparation = options_.saved_preparation;
+    HeadParams params;
+    params.kind = kind;
+    params.timeline = attract && MenuTimeline::enabled();
+    params.destroyed_planet = options_.skirmish_destroyed_planet;
+    params.tsw_conflict = options_.skirmish_tsw_conflict;
+    params.use_model_facts = !options_.lan;
+    params.model_volumes = options_.model_volumes;
+    params.selected_options = options_.skirmish;
+    params.selected_credits = options_.skirmish_credits;
+    params.load_path = options_.load_path;
+    params.saved_preparation = options_.saved_preparation;
+    // The stages 1-3 the setup screen or the lobby ran ahead for exactly this battle (skirmish_early_prepare.hpp), if any.
+    // Taken only for a selected start with none of the inputs the early preparation leaves at their defaults.
+    const bool multiplayer = static_cast<bool>(options_.lan);
+    auto early = kind == LocalStartKind::selected && options_.load_path.empty() && !options_.saved_preparation
+        && !params.destroyed_planet && !params.tsw_conflict && !params.selected_credits ? options_.early_skirmish : nullptr;
     if (attract) {
         AttractInputs inputs;
         inputs.map = options_.skirmish.map.value_or(std::string{});
@@ -160,193 +419,37 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
         inputs.ai = options_.attract_ai;
         inputs.placement_names = options_.attract_placement_names;
         inputs.model_volumes = options_.model_volumes;
-        local->attract = std::move(inputs);
+        (*holder)->attract = std::move(inputs);
     }
     std::vector<BattleSource::Stage> stages;
-    // 1: the fixture and the unit tables.
-    // Stages 1-3 read owned inputs and the immutable mounted content, and write only the preparation context.
-    stages.push_back([&filesystem, &catalog, kind, attract, local, channel, use_model_facts, model_volumes,
-                      selected_options, selected_credits, load_path, saved_preparation](std::string& failure) -> bool {
-        auto& fixture = local->fixture;
-        // A saved battle the host's queue step already prepared for this very content and save (exact key): take its
-        // recorded fixture, tables, inputs and start instead of building them all again.
-        const auto& handed = saved_preparation;
-        if (kind == LocalStartKind::selected && handed && !handed->consumed && !load_path.empty()
-            && handed->filesystem.get() == &filesystem && handed->catalog.get() == &catalog
-            && handed->save_path == ViewerPath::utf8(load_path)) {
-            handed->consumed = true;
-            fixture = std::move(handed->fixture);
-            local->prepared.emplace(std::move(handed->prepared));
-        } else if (kind == LocalStartKind::selected) {
-            auto selected = skirmish::fixture_from_options(selected_options, filesystem, catalog);
-            if (!selected) {
-                failure = "live skirmish options: " + core::format_diagnostic(selected.error());
-                return false;
-            }
-            fixture = std::move(selected).value();
-            if (selected_credits) {
-                // --eawr-skirmish-credits: the lobby's credits choice; every other match option keeps the stock default and
-                // the explicit fixture controls (the same carry-over as a fixture without match options).
-                auto defaults = skirmish::read_match_defaults(filesystem);
-                const auto credits = sim::math::Fixed::from_integer(*selected_credits);
-                if (!defaults || !credits) { failure = "live skirmish credits: the match defaults or the credits are unusable"; return false; }
-                auto match = std::move(defaults).value();
-                match.credits = credits.value();
-                match.pre_built_base = fixture.pre_built_base;
-                match.free_starting_units = fixture.free_starting_units;
-                fixture.match = std::move(match);
-            }
-            if (!load_path.empty()) {
-                std::ifstream input(load_path, std::ios::binary);
-                if (!input) { failure = "The battle save could not be read."; return false; }
-                const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
-                auto saved_setup = platform::skirmish_save_setup(bytes);
-                if (!saved_setup) { failure = core::format_diagnostic(saved_setup.error()); return false; }
-                std::string reason;
-                auto tables = load_start_tables(filesystem, catalog, reason, fixture.map, use_model_facts);
-                if (!tables) { failure = reason; return false; }
-                auto inputs = skirmish::read_start_inputs(fixture, filesystem, catalog, *tables);
-                if (!inputs) { failure = core::format_diagnostic(inputs.error()); return false; }
-                auto recorded = skirmish::replay_fixture(fixture, inputs.value(), saved_setup.value(), false);
-                if (!recorded) { failure = core::format_diagnostic(recorded.error()); return false; }
-                fixture = std::move(recorded).value();
-            }
-        } else if (attract) {
-            // MAT-08, MAT-09: the demo map's own forces; no lobby, no victory condition.
-            skirmish::PlacedForces forces;
-            forces.ai = local->attract->ai;
-            auto selected = skirmish::placed_fixture(local->attract->map, std::move(forces),
-                                                     local->attract->seed, filesystem, catalog);
-            if (!selected) {
-                failure = "live attract options: " + core::format_diagnostic(selected.error());
-                return false;
-            }
-            fixture = std::move(selected).value();
-            if (auto plan = plan_attract(fixture, filesystem, catalog, local->attract->placement_names, channel->cancel.get())) {
-                // All dependencies have been planned. The temporary index has already been released.
-                local->inputs = std::move(plan->inputs);
-                local->tables = load_attract_tables(*local->attract, *channel, filesystem, catalog, failure,
-                    fixture.map, plan->missing, "tables");
-                return local->tables.has_value();
+    stages.push_back([&filesystem, &catalog, holder, channel, params, early, multiplayer](std::string& failure) -> bool {
+        if (early && !early->consumed && early->request.multiplayer == multiplayer
+            && early->request.options == params.selected_options && early->request.content
+            && early->request.content->filesystem.get() == &filesystem && early->request.content->catalog.get() == &catalog) {
+            early->consumed = true;
+            // On the load worker: the main thread keeps polling while the early job finishes. A job that was cancelled or
+            // refused hands nothing, and the stages below prepare the battle as usual. A cancelled load stops the job too.
+            auto result = viewer::galactic::join_forwarding_cancel(early->result, *early->cancelled, channel->cancel.get());
+            if (channel->cancel->load()) { failure = "load cancelled"; return false; }
+            if (result && result->head && result->head->prep && result->head->prep->head_done) {
+                *holder = result->head->prep;
+                if (multiplayer) std::cerr << "EAWR live session: the battle takes the lobby's preparation" << std::endl;
+                return true;
             }
         }
-        if (kind == LocalStartKind::selected && !local->prepared) {
-            auto result = [&]() {
-                if (!channel->defer) return prepare_skirmish(fixture, filesystem, catalog, use_model_facts);
-                std::vector<units::DiskKind> kinds;
-                for (const auto& root : model_volumes) {
-                    std::error_code error;
-                    const auto absolute = std::filesystem::absolute(root, error);
-                    kinds.push_back(error ? units::DiskKind::unknown : units::volume_disk_kind(absolute.root_name().wstring()));
-                }
-                scene::ModelPrefetchOptions options;
-                options.solid_state = units::slowest_disk(kinds) == units::DiskKind::solid_state;
-                scene::ModelPrefetch prefetch(filesystem, options);
-                return prepare_skirmish(fixture, filesystem, catalog, use_model_facts, &prefetch, channel->cancel.get());
-            }();
-            if (!result) { failure = result.error().message; return false; }
-            local->prepared.emplace(std::move(result).value());
-        }
-        local->tables = local->prepared ? std::optional<units::UnitTables>(std::move(local->prepared->tables))
-            : attract ? load_attract_tables(*local->attract, *channel, filesystem, catalog, failure, fixture.map, {}, "tables")
-                      : load_start_tables(filesystem, catalog, failure, fixture.map, use_model_facts);
-        return local->tables.has_value();
+        return head_tables(**holder, *channel, filesystem, catalog, params, failure);
     });
-    // 2: the start inputs (and, for a demo map, the tables of the types its placed forces name).
-    stages.push_back([&filesystem, &catalog, attract, destroyed_planet, local, channel](std::string& failure) -> bool {
-        auto& tables = local->tables;
-        const bool planned = attract && local->inputs.has_value();
-        if (local->prepared) {
-            local->inputs = std::move(local->prepared->inputs);
-        } else if (!planned) {
-            auto inputs = skirmish::read_start_inputs(local->fixture, filesystem, catalog, *tables);
-            if (!inputs) { failure = "live session start inputs: " + core::format_diagnostic(inputs.error()); return false; }
-            local->inputs = std::move(inputs).value();
-        }
-        local->inputs->tables = &*tables;
-        if (destroyed_planet) local->inputs->destroyed_planet_backdrop = true;
-        if (attract && !planned) {
-            const auto missing = missing_placed_types(*local->inputs, *tables);
-            if (!missing.empty()) {
-                auto extended = load_attract_tables(*local->attract, *channel, filesystem, catalog, failure, local->fixture.map, missing, "placed");
-                if (!extended) return false;
-                tables = std::move(extended); local->inputs->tables = &*tables;
-            }
-        }
-        return true;
+    stages.push_back([&filesystem, &catalog, holder, channel, params](std::string& failure) -> bool {
+        if ((*holder)->head_done) return true;
+        return head_inputs(**holder, *channel, filesystem, catalog, params, failure);
     });
-    // 3: the start, the session content and what binds to them.
-    stages.push_back([timeline, destroyed_planet, tsw_conflict, local, channel](std::string& failure) -> bool {
-        auto& inputs = *local->inputs;
-        // The staging flag changes the start inputs, so the start prepared from the unflagged inputs is rebuilt.
-        if (local->prepared && !destroyed_planet) {
-            local->start = std::move(local->prepared->start);
-        } else {
-            auto built = skirmish::build_start(local->fixture, inputs);
-            if (!built) { failure = "live session start: " + core::format_diagnostic(built.error()); return false; }
-            local->start = std::move(built).value();
-        }
-        auto& start = *local->start;
-        if (tsw_conflict && start.setup.tsw) start.setup.tsw->conflict = tactical::TswConflictSetup{0, true, false};
-        // #76: the ability table's human players are the start's human lobby players, as the victory rules'.
-        std::vector<tactical::PlayerId> humans;
-        for (const battle::StartPlayer& player : start.players) {
-            if (player.lobby && player.human) humans.push_back(player.player.player_id);
-        }
-        // #4589: FoC loads a game with a bad object in it; a bad unit type is skipped and reported here.
-        auto& skipped = local->skipped;
-        auto content = skirmish::session_content(*local->tables, humans, {}, units::ContentErrors::skip_object, &skipped);
-        for (const auto& warning : skipped) {
-            std::cerr << "EAWR live session content: " << core::format_diagnostic(warning) << std::endl;
-        }
-        if (!content) {
-            failure = "live session content: " + core::format_diagnostic(content.error());
-            return false;
-        }
-        if (!skipped.empty()) std::cerr << "EAWR live session content: " << skirmish::content_load_summary(skipped) << std::endl;
-        {
-            eawr::core::LoadNoteCollector collector;
-            for (const auto& note : content.value().load_notes) collector.append(note);
-            for (const auto& note : start.load_notes) collector.append(note);
-            content.value().load_notes = collector.snapshot();
-        }
-        skirmish::drop_skipped_starts(start, skipped, &content.value().load_notes);
-        skirmish::bind_skipped_types(start, skirmish::skipped_type_ids(skipped));
-        if (auto bound = skirmish::bind_difficulty(content.value(), start, inputs); !bound) {
-            failure = "live session difficulty: " + core::format_diagnostic(bound.error());
-            return false;
-        }
-        // #495: the map's fog grid. #507's live `--eawr-live-reveal` is a draw-time bypass only
-        // (interpolate_units, LiveFogView, the minimap) and must never change what the session itself
-        // binds: every session keeps its real sensor table on reveal, so skipping fog here
-        // would silently swap visible_to's fog-cell test (V-11 to V-17)
-        // for the exact-range one, changing hashes reveal on vs off.
-        {
-            auto fog = skirmish::fog_rules(inputs);
-            if (!fog) {
-                failure = "live session fog rules: " + core::format_diagnostic(fog.error());
-                return false;
-            }
-            content.value().fog = fog.value();
-            content.value().map_box = skirmish::map_box(inputs);
-        }
-        if (timeline) {
-            // The A/B identity of a load-only change: the tables' content identity and the start's digest.
-            const auto hex = [](const std::array<std::uint8_t, 32>& digest) {
-                static constexpr char digits[] = "0123456789abcdef";
-                std::string text;
-                for (const auto byte : digest) { text += digits[byte >> 4U]; text += digits[byte & 15U]; }
-                return text;
-            };
-            timeline_note(*channel, "menu_identity", "tables=" + hex(units::content_identity(*local->tables)) + " units="
-                + std::to_string(local->tables->units.size()) + " start=" + hex(start.identity.sha256) + " skipped="
-                + std::to_string(skipped.size()));
-        }
-        local->content = std::move(content).value();
-        return true;
+    stages.push_back([holder, channel, params](std::string& failure) -> bool {
+        if ((*holder)->head_done) return true;
+        return head_session(**holder, *channel, params, failure);
     });
     // 4: the AI scripts and the authoritative scoring.
-    stages.push_back([this, &filesystem, &catalog, local](std::string& failure) -> bool {
+    stages.push_back([this, &filesystem, &catalog, holder](std::string& failure) -> bool {
+        const auto local = *holder;
         if (!options_.ai.value_or(true)) return true;
         // #79: the retail freestore of each AI player, from the mounted FoC scripts.
         core::load_profile::Scope lua_scope(core::load_profile::Phase::lua);
@@ -365,7 +468,8 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
         scoring_ = std::move(scoring).value();
         return true;
     });
-    stages.push_back([this, &filesystem, local](std::string& failure) -> bool {
+    stages.push_back([this, &filesystem, holder](std::string& failure) -> bool {
+        const auto local = *holder;
         if (!options_.ai.value_or(true)) return true;
         core::load_profile::Scope lua_scope(core::load_profile::Phase::lua);
         auto& start = *local->start;
@@ -380,7 +484,8 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
         return true;
     });
     // 5: the setup, the rules and the placed ships.
-    stages.push_back([this, attract, local](std::string& failure) -> bool {
+    stages.push_back([this, attract, holder](std::string& failure) -> bool {
+        const auto local = *holder;
         auto& fixture = local->fixture;
         auto& tables = local->tables;
         auto& inputs = *local->inputs;

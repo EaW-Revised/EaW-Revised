@@ -514,7 +514,8 @@ core::Result<void> validate_setup(const TacticalSetup& setup) {
                                    const std::size_t depth) -> bool {
         if (depth > 32 || ++nodes > max_units || object.entity_id == invalid_entity_id || object.type_id == 0
             || object.parent != parent || object.entity_id >= *setup.first_free_entity_id || !object.limbo
-            || object.model_visible || object.collidable || object.selected || object.movement_coordinated) return false;
+            || object.model_visible || object.collidable || object.selected || object.movement_coordinated
+            || object.held_at) return false; // EX-63: only a mid-battle arrival holds an object at a place
         identities.push_back(object.entity_id);
         for (const auto& member : object.members) if (!self(self, member, object.entity_id, depth + 1)) return false;
         return true;

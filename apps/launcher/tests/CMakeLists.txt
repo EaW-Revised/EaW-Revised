@@ -13,6 +13,11 @@ if(NOT WIN32)
     add_test(NAME launcher_linux_self_check_entry COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/linux_self_check_entry.py" "$<TARGET_FILE:eawr_launcher>")
     set_tests_properties(launcher_linux_self_check_entry PROPERTIES TIMEOUT 120)
+    if(NOT APPLE)
+        add_test(NAME launcher_linux_wayland_present COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/linux_wayland_present.py" "$<TARGET_FILE:eawr_launcher>")
+        set_tests_properties(launcher_linux_wayland_present PROPERTIES TIMEOUT 120)
+    endif()
     set_tests_properties(launcher_linux_contracts PROPERTIES TIMEOUT 120)
     eawr_label_tests()
     return()

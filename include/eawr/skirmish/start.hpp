@@ -50,6 +50,7 @@ struct LobbySlot final {
     std::vector<std::string> fleet; // SK-22, after the free starting units
     std::optional<std::uint32_t> colour_index{}; // WSS-20: absent retains the pinned slot palette.
     sim::tactical::AiLevel difficulty{}; // WTA-47: a lobby AI's level (#735); ignored for a human
+    friend bool operator==(const LobbySlot&, const LobbySlot&) = default;
 };
 
 using battle::MatchOptions;
@@ -129,6 +130,7 @@ struct FixtureOptions final {
     // DC-7 #8374: the lobby host's "cheats permitted" setting, the ONE input for a multiplayer skirmish's debug-command
     // permission. Off by default; carried to every peer in the staging options (LAN staging v4) and fixed at Start.
     bool cheats_permitted{};
+    friend bool operator==(const FixtureOptions&, const FixtureOptions&) = default;
 };
 
 // Reads and validates the selected space map and binds its actual SHA-256.
@@ -260,6 +262,14 @@ struct StartInputs final {
 
 // The map's bounds record (GS-10a). A box is kept only when both corners have all three values finite.
 [[nodiscard]] MapBoundsBits map_bounds_bits(const assets::Map& map);
+
+// GS-10a, MV-51: the camera box a space battle's bounds record gives: its own camera box, else its map box with
+// `inset` set (less 400 on each side in x and y). None when the record gives neither.
+struct CameraBoxBits final {
+    std::array<std::uint32_t, 4> corners{};
+    bool inset{};
+};
+[[nodiscard]] std::optional<CameraBoxBits> camera_box_bits(const MapBoundsBits& bounds) noexcept;
 
 struct DataIdentity {
     std::string script_manifest_digest, ai_data_digest;
@@ -449,7 +459,7 @@ enum class SpaceFogContext { skirmish, campaign };
     SpaceFogContext context = SpaceFogContext::skirmish);
 // WDF-05: the space map's box for the fighter grids, its low corner at minus half the declared
 // extents about the origin (the box the fog grid and the playable bounds span, PU-31). A map that
-// declares no usable extents gives the world origin.
+// declares no usable extents gives the world origin. MV-51: it carries the map's move bounds.
 [[nodiscard]] sim::tactical::MapBox map_box(const StartInputs& inputs);
 [[nodiscard]] sim::tactical::MapBox map_box_of_extents(
     const std::optional<std::pair<std::uint32_t, std::uint32_t>>& extents);

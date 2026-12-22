@@ -210,6 +210,7 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
             type.bones.emplace_back(bone, sim::math::Vec3{sim::math::Fixed::from_raw(-placed.y.raw()), placed.x, placed.z});
         }
         if (unit.collision) type.proximity_bounds = std::array{bound(unit.collision->min), bound(unit.collision->max)};
+        type.proximity_candidate = unit.living_projectile_collision;
         type.category_bits = unit.category_bits;
         type.property_bits = unit.property_bits;
         for (const auto& ability : unit.abilities) {
@@ -391,15 +392,18 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         const numeric_value half(2);
         setup.bounds = script::foc::AiBounds{-(width / half), height / half, width / half, -(height / half)};
     }
-    // GS-10a: the region targets cover the map's camera box; without one, the map box less 400 on each side in x and y.
+    // GS-10a: the region targets cover the map's camera box; without one, the map box less 400 on each side in x and y,
+    // the cube of 5000 standing in for a record without a map box (the same box as MV-51's move bounds).
     const auto corners = [](const std::array<std::uint32_t, 4>& bits) {
         return script::foc::AiBounds{lua_float(bits[0]), lua_float(bits[3]), lua_float(bits[2]), lua_float(bits[1])};
     };
     if (setup.bounds) {
-        if (inputs.map_bounds.camera_box) {
-            setup.cell_bounds = corners(*inputs.map_bounds.camera_box);
+        const auto camera = camera_box_bits(inputs.map_bounds);
+        if (camera && !camera->inset) {
+            setup.cell_bounds = corners(camera->corners);
         } else {
-            const auto map = inputs.map_bounds.map_box ? corners(*inputs.map_bounds.map_box) : *setup.bounds;
+            const numeric_value edge(5000);
+            const auto map = camera ? corners(camera->corners) : script::foc::AiBounds{-edge, edge, edge, -edge};
             const numeric_value margin(400);
             using script::foc::ai::to_single;
             setup.cell_bounds = script::foc::AiBounds{to_single(map.left + margin), to_single(map.top - margin),

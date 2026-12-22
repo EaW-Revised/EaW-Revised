@@ -430,6 +430,9 @@ struct ServiceTrace {
 // WGA-01..05/09, GFSA-02/03. Bounded player/template coordination remains ordered;
 // providers partition their immutable per-planet/producer preparation separately.
 inline constexpr std::string_view lifecycle_component = "galactic-ai-lifecycle";
+// Reads the lifecycle row of a saved native state without the configuration-digest check a restore makes (a read-only report
+// of a save, e.g. which providers it holds retired). Fails on a missing or malformed lifecycle component.
+[[nodiscard]] core::Result<LifecycleState> inspect_lifecycle_native_state(const NativeState&);
 class Manager final : public authoritative::GalacticScriptEngine, public TrackedStateContributor {
 public:
     class PhaseSavepoint {

@@ -64,7 +64,7 @@ void StagingPreview::rebuild(TextureRect& preview, const skirmish::SetupMap& map
     const auto extents = preview_extents(filesystem, map.path);
     if (!extents || !std::isfinite(extents->first) || !std::isfinite(extents->second)
         || extents->first <= 0 || extents->second <= 0) return;
-    if (map.domain == sim::tactical::BattleDomain::space && atlas && textures) {
+    if (atlas && textures) {
         for (const auto& faction : factions) {
             if (faction.preview_icon.empty()) continue;
             const auto slot = model::resolve_ui_texture(faction.preview_icon, &atlas->directory, {});
@@ -78,12 +78,11 @@ void StagingPreview::rebuild(TextureRect& preview, const skirmish::SetupMap& map
     for (std::size_t i = 0; i < map.metadata.start_positions->size(); ++i) {
         const auto& point = map.metadata.start_positions->at(i);
         if (!std::isfinite(point.x) || !std::isfinite(point.y)) continue;
-        const float x = std::clamp(0.5F + point.x / extents->first, 0.0F, 1.0F);
-        const float y = std::clamp(0.5F - point.y / extents->second, 0.0F, 1.0F);
+        const auto [x, y] = model::setup_preview_position(map.domain == sim::tactical::BattleDomain::land,
+            point.x, point.y, extents->first, extents->second);
         auto* backing = memnew(Control); // No backdrop: the emblem sits directly on the preview.
         backing->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-        backing->set_position(Vector2(size.x * (0.1F + x * 0.8F) - 10,
-            size.y * (0.1F + y * 0.8F) - 10));
+        backing->set_position(Vector2(size.x * x - 10, size.y * y - 10));
         backing->set_size(Vector2(20, 20));
         preview.add_child(backing);
         auto* emblem = memnew(TextureRect);

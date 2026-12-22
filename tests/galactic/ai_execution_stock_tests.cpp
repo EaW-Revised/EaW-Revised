@@ -279,7 +279,7 @@ void execution_work_contracts() {
         const auto work = ai::galactic_execution_work();
         expect(calls == 3 && player.tasks[0].object == 31 && player.tasks[1].object == 32 && player.tasks[2].failed,
             "selection inputs retain serial first-available assignment and live assigned membership");
-        expect(work.stage_preparations == 4 && work.stage_reuses == 7 && work.production_sites == 8,
+        expect(work.stage_preparations == 4 && work.stage_reuses == 7 && work.production_sites == 3,
             "stage preparation scales with distinct immutable publications, not actor reads");
         expect(garrison_reads == 15 && usability_reads == 12, "cached stage rows never suppress live actor predicates");
         {

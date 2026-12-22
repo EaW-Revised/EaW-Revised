@@ -81,6 +81,9 @@ struct PresentationEvent { Player owner{}; Presentation payload; };
 // seat's list). Selected: then the command-bar control's name and "1" or "0".
 inline constexpr std::string_view tray_hide_request = "EawrTray.Hide_Types";
 inline constexpr std::string_view tray_selected_request = "EawrTray.Set_Selected";
+// WGUI-115: a script's Game_Message, a text request (its parameter is the text key) every player's HUD shows as urgent advisor
+// text. Local presentation only.
+inline constexpr std::string_view game_message_request = "GAME_MESSAGE";
 class PresentationSink {
 public:
     virtual ~PresentationSink() = default;

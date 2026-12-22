@@ -22,6 +22,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -160,6 +161,8 @@ public:
     }
     virtual void owner_census(diagnostics::OwnerCensus&) const {}
     [[nodiscard]] virtual sim::tactical::BattleDomain domain() const noexcept = 0;
+    // Start the streamed textures of every placed ship of these object types (GodotRenderer::prefetch_textures).
+    virtual void prefetch_textures(GodotRenderer&, const std::set<std::string>&) const {}
     // Source coordinates (+Z up). Space supplies the existing battle plane.
     [[nodiscard]] virtual std::optional<ui::Vec3f> ground_point(const ui::PickRay& ray) const noexcept = 0;
 
@@ -216,7 +219,15 @@ public:
     [[nodiscard]] virtual std::size_t fog_model_pieces(sim::EntityId entity) const noexcept = 0;
     [[nodiscard]] virtual const std::vector<sim::RenderInstance>& instances() const noexcept = 0;
     [[nodiscard]] virtual const animation::Player* live_clip(std::size_t ship, bool alternate = false) const noexcept = 0;
+    // WBP-55: points a capture point's ship at its faction's idle or transition clip and returns the looping position
+    // to pose it at; none for a ship without such clips. A variant the model does not have leaves the current clip.
+    [[nodiscard]] virtual std::optional<animation::ClipPosition> capture_point_clip(std::size_t, bool /*transition*/,
+        std::string_view /*faction*/, std::uint32_t /*pick*/, double /*tick*/) { return std::nullopt; }
+    // Report only: a capture point ship's clip length and the bones its last pose shows.
+    [[nodiscard]] virtual std::string capture_point_state(std::size_t) const { return {}; }
     [[nodiscard]] virtual const animation::Player* land_clip(std::size_t, std::size_t) const noexcept { return nullptr; }
+    // The lowercase .ala stem of a bound land clip (the key of AnimationSFXMaps.txt).
+    [[nodiscard]] virtual const std::string* land_clip_stem(std::size_t, std::size_t) const noexcept { return nullptr; }
     // Both are standing loops. Never manufacture a shot, stride or death to fill a missing idle.
     [[nodiscard]] std::optional<std::size_t> land_stance(const std::size_t ship) const noexcept {
         for (const auto type : {animation::clip_types::idle, animation::clip_types::attack_idle})

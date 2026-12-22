@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -394,8 +395,10 @@ void check_references(const Catalog& catalog, GalacticData& data) {
     for (const auto& planet : data.planets) planets.insert(lower(planet.name));
     NameSet factions;
     for (const auto& faction : data.factions) factions.insert(lower(faction.name));
-    NameSet routes;
-    for (const auto& route : data.trade_routes) routes.insert(lower(route.name));
+    // Every campaign names its routes, so they are looked up by key: a scan per name was most of this load's CPU time.
+    // The first route of a name wins, as in GalacticData::trade_route.
+    std::unordered_map<std::string, const TradeRoute*> routes;
+    for (const auto& route : data.trade_routes) routes.try_emplace(lower(route.name), &route);
     const auto object = [&](const std::string_view name) {
         return catalog.find(name, Category::game_object) != nullptr;
     };
@@ -449,7 +452,8 @@ void check_references(const Catalog& catalog, GalacticData& data) {
             }
         }
         for (const auto& name : campaign.trade_routes) {
-            const auto* route = data.trade_route(name);
+            const auto found = routes.find(lower(name));
+            const auto* route = found == routes.end() ? nullptr : found->second;
             if (route == nullptr) {
                 issue(IssueKind::dangling_reference, "Trade_Routes", name, "not a trade route");
                 continue;

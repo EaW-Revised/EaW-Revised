@@ -80,6 +80,12 @@ public:
     // The multiplayer and eligible co-op campaigns, in tab order from the local data.
     [[nodiscard]] const std::vector<sim::galactic::MpLobbyCampaign>& campaigns() const;
     [[nodiscard]] std::optional<core::Diagnostic> load_error() const;
+    // The installed galactic data once the content load has succeeded, else null. Never blocks on the load.
+    [[nodiscard]] std::shared_ptr<const eawr::data::galactic::GalacticData> content_data() const {
+        if (!content_ready()) return {};
+        const std::lock_guard lock(mutex_);
+        return content_.data;
+    }
     void set_restore_thread_launcher(RestoreThreadLauncher launch) { launch_restore_thread_ = launch; }
     void set_adapter_factory(AdapterFactory factory) { adapter_factory_ = std::move(factory); }
     void set_mounted_mods(std::vector<std::uint8_t> value) { mounted_mods_ = std::move(value); }
@@ -164,10 +170,13 @@ public:
         std::shared_ptr<const std::vector<std::uint8_t>> bytes;
     };
     using OfferSink = std::function<void(EarlyOffer)>;
+    // #11140: the host's description and date of the chosen save. They are on both the early and the final manifest, so the
+    // guests (who keep the early one) show the same text as the host.
+    struct DisplayText { std::string description, date; };
     [[nodiscard]] core::Result<PreparedCheckpoint> prepare_checkpoint(const net::LobbySnapshot&,
         sim::galactic::MpRoster, std::vector<net::SetupSeat>,
         std::shared_ptr<const std::vector<std::uint8_t>>, std::uint64_t epoch, const std::atomic<bool>* cancel = nullptr,
-        OfferSink on_offer = {}) const;
+        OfferSink on_offer = {}, DisplayText display = {}) const;
     // #8912: "Restoring: step X of N". Any thread; the host's own restore and a guest's restore both report here.
     static constexpr std::uint32_t restore_steps = 4;
     [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> restore_step() const {

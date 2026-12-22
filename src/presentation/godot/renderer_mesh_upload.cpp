@@ -225,6 +225,16 @@ std::shared_ptr<GodotRenderer::PreparedTextureArray> GodotRenderer::Impl::prepar
             budget.set_device(memory->bytes, memory->source);
         }
     }
+    auto pooled = make_pooled(rendering, source, item, budget.drop());
+    if (!pooled) return false;
+    target = pooled->rid;
+    items.push_back(item);
+    commit_pooled(rendering, std::move(*pooled));
+    return true;
+}
+
+std::optional<GodotRenderer::Impl::PooledTexture> GodotRenderer::Impl::make_pooled(RenderingServer& rendering,
+    const assets::Texture& source, const detail::GpuItem& item, const std::uint32_t drop) {
     PooledTexture pooled{.rid = {}, .references = 1, .item = item, .dropped = 0,
                          .mip_edges = detail::TextureBudget::mip_edges(source), .mip_bytes = {}};
     for (const assets::MipLevel& mip : source.mips) {
@@ -235,19 +245,22 @@ std::shared_ptr<GodotRenderer::PreparedTextureArray> GodotRenderer::Impl::prepar
         const auto tail_bytes = detail::texture_mip_tail_bytes(source);
         pooled.mip_bytes.back() += source.format == assets::PixelFormat::bgr8 ? tail_bytes / 3U * 4U : tail_bytes;
     }
-    pooled.dropped = detail::TextureBudget::usable_drop(pooled.mip_edges, budget.drop());
-    target = create_texture(rendering, source, pooled.dropped);
-    if (!target.is_valid()) return false;
-    pooled.rid = target;
+    pooled.dropped = detail::TextureBudget::usable_drop(pooled.mip_edges, drop);
+    pooled.rid = create_texture(rendering, source, pooled.dropped);
+    if (!pooled.rid.is_valid()) return std::nullopt;
     pooled.item.bytes = resident_bytes(pooled.mip_bytes, pooled.dropped);
+    return pooled;
+}
+
+void GodotRenderer::Impl::commit_pooled(RenderingServer& rendering, PooledTexture pooled) {
+    detail::TextureBudget& budget = detail::texture_budget();
     detail::gpu_memory_ledger().add(pooled.item);
     budget.add(pooled.item.bytes);
-    texture_pool_.emplace(std::pair{item.key, item.check}, std::move(pooled));
-    items.push_back(item);
+    const auto key = std::pair{pooled.item.key, pooled.item.check};
+    texture_pool_.emplace(key, std::move(pooled));
     // GM-04: over budget, every resident texture steps down a mip together (at upload time,
     // that is while loading, all at once).
     texture_drop_.at_upload(budget, [&](const std::size_t limit) { return apply_texture_drop(rendering, limit); });
-    return true;
 }
 
 void GodotRenderer::Impl::enforce_texture_budget(RenderingServer& rendering) {

@@ -3,6 +3,7 @@
 #include "land_checkpoint_fields_internal.hpp"
 #include "session_land_garrison.hpp"
 #include "session_land_direct.hpp"
+#include "session_land_sites.hpp"
 #include "tactical_internal.hpp"
 #include "eawr/checkpoint/checkpoint.hpp"
 #include "eawr/checkpoint/tactical.hpp"
@@ -17,6 +18,7 @@ namespace {
 // Also frames the land-only canonical tail.
 constexpr auto section_id = static_cast<std::uint16_t>(checkpoint::SectionId::land_state);
 constexpr std::uint16_t section_version = checkpoint::land_state_section_version;
+using MemberFields = checkpoint_detail::Fields<LandMovingMember>;
 }
 
 namespace {
@@ -50,6 +52,12 @@ void TacticalSession::Impl::encode_land_partition(const std::size_t partition) c
     encode_rows(state.squad_parts[partition], moving.squads, range.begin, range.end);
     range = partition_range(partition, moving.members.size());
     encode_rows(state.member_parts[partition], moving.members, range.begin, range.end);
+    checkpoint_detail::Writer walkers;
+    auto& part = state.walker_parts[partition];
+    part.clear();
+    walkers.bytes.swap(part);
+    for (auto i = range.begin; i < range.end; ++i) MemberFields::stride(walkers, moving.members[i]);
+    walkers.bytes.swap(part);
     // Contacts are the largest vector of the serial tail in a dense fight; same row encoder, same order.
     state.contact_parts[partition].clear();
     range = partition_range(partition, moving.contacts.size());
@@ -83,7 +91,14 @@ std::vector<std::uint8_t> TacticalSession::Impl::land_bytes(const bool partition
     records(moving.contacts, state.contact_parts);
     out(moving.contact_complexity, moving.last_contact_frame, moving.contacts_serviced, state.requests,
         state.combat_state, state.dynamic_children, state.formations, state.landings, state.landed, state.next_landing,
-        state.walking_formations, state.garrison_entries, state.force_disable_stamps, state.ability_motion);
+        state.walking_formations, state.garrison_entries, state.ongoing_effects);
+    // Section 28 follows the complete section 27 effect list. The earlier rosters
+    // determine the counts and order, including occupants detached from movement.
+    if (partitioned) append_parts(out.bytes, state.walker_parts);
+    else for (const auto& member : moving.members) MemberFields::stride(out, member);
+    for (const auto& [id, entry] : state.garrison_entries)
+        if (entry.detached) for (const auto& member : entry.detached->members) MemberFields::stride(out, member);
+    out(state.force_disable_stamps, state.ability_motion);
     out(static_cast<std::uint64_t>(state.searches.size()));
     for (const auto& [id, search] : state.searches) out(id, LandPathService::checkpoint(search));
     state.canonical_size_hint = out.bytes.size();
@@ -118,6 +133,7 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
         std::uint64_t next_landing{};
         std::map<EntityId, session_detail::LandWalkingFormation> walking_formations;
         std::map<EntityId, session_detail::LandGarrisonEntry> garrison_entries;
+        std::vector<session_detail::LandOngoingEffect> ongoing_effects;
         std::map<EntityId, std::uint64_t> force_disable_stamps;
         std::map<EntityId, session_detail::LandAbilityMotion> ability_motion;
         in(id, version, terrain_identity, clear_bit);
@@ -125,7 +141,11 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
             || clear_bit != land->content.clear_bit)
             throw Invalid("land section terrain or version disagrees with session");
         in(domination, occupancy, moving, requests, combat_state, dynamic_children, formations,
-            landings, landed, next_landing, walking_formations, garrison_entries, force_disable_stamps, ability_motion);
+            landings, landed, next_landing, walking_formations, garrison_entries, ongoing_effects);
+        for (auto& member : moving.members) MemberFields::stride(in, member);
+        for (auto& [object, entry] : garrison_entries)
+            if (entry.detached) for (auto& member : entry.detached->members) MemberFields::stride(in, member);
+        in(force_disable_stamps, ability_motion);
         if (moving.tick != completed_tick) throw Invalid("land section tick disagrees with session");
         // A transfer can nominate a contender with no installed test. Ownership is rechecked only on expiry.
         if (domination && (victory.condition != VictoryCondition::control_point_domination
@@ -172,7 +192,8 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
                 [&](const auto& row) { return row.object == child; });
             const auto squad = std::find_if(moving.squads.begin(), moving.squads.end(),
                 [&](const auto& row) { return row.object == child; });
-            if (!alive(child) || member != moving.members.end() || squad != moving.squads.end()
+            if (!alive(child) || std::binary_search(landed.begin(), landed.end(), child)
+                || member != moving.members.end() || squad != moving.squads.end()
                 || land->bindings.contains(child) || land->static_roots.contains(child))
                 throw Invalid("land dynamic child disagrees with live content");
         }
@@ -255,6 +276,65 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
             if (landing.next_group == 0) ++transfers.counts[{landing.owner, landing.company}];
             last_landing = landing.sequence;
         }
+        // WLAB-34: validate each replacement against both the occupant's rule
+        // and the original vehicle. No other member can acquire a different type.
+        std::map<EntityId, TypeId> stolen;
+        std::set<EntityId> thieves;
+        for (const auto& effect : ongoing_effects) {
+            const auto* theft = std::get_if<session_detail::LandVehicleTheft>(&effect);
+            if (!theft) continue;
+            const auto* thief = session_detail::land_live_unit(live, theft->thief);
+            const auto* host = session_detail::land_live_unit(live, theft->vehicle);
+            const auto clone = land->content.captured_vehicles.find(theft->original);
+            if (!thief || !host || !thief->script_view || !thief->script_view->hidden || !thief->script_view->unselectable
+                || thief->state.owner != host->state.owner || !thieves.insert(theft->thief).second
+                || clone == land->content.captured_vehicles.end() || clone->second != host->state.type_id
+                || !stolen.emplace(theft->vehicle, theft->original).second)
+                throw Invalid("invalid captured vehicle or occupant");
+            const auto rule = land->content.vehicle_thieves.find(thief->state.type_id);
+            if (rule == land->content.vehicle_thieves.end()
+                || !std::binary_search(rule->second.targets.begin(), rule->second.targets.end(), theft->original))
+                throw Invalid("vehicle outside thief's eligible types");
+        }
+        // Company expansion describes the purchased types. Check each replacement
+        // before using its original type to validate a live or detached roster.
+        struct ConversionBinding { TypeId original; const UnitState* current; };
+        std::map<EntityId, ConversionBinding> converted;
+        for (const auto& effect : ongoing_effects) {
+            const auto* change = std::get_if<session_detail::LandConversion>(&effect);
+            if (!change) continue;
+            const auto* body = session_detail::land_live_unit(live, change->object);
+            if (!body) {
+                for (const auto& entry : garrison_entries) {
+                    body = session_detail::land_live_unit(entry.second.hidden, change->object);
+                    if (body) break;
+                }
+            }
+            // The conversion records who took the pad at hack time. Reclamation,
+            // capture and scripts can subsequently change its live owner (LC-55).
+            if (!body || (body->state.owner != change->owner && !economy.pads.point(body->state.type_id))
+                || !player_of(change->owner)
+                || (land->content.bribes.empty() && land->content.hacks.empty() && land->content.conversion_blasts.empty())
+                || !converted.emplace(change->object, ConversionBinding{change->original, &body->state}).second)
+                throw Invalid("invalid land conversion");
+            const auto bound = land->bindings.find(change->object);
+            if (bound != land->bindings.end() && bound->second.first != change->original && bound->second.first != body->state.type_id)
+                throw Invalid("conversion disagrees with setup");
+            // Capture can follow conversion. The theft record has already
+            // validated the captured clone against its pre-capture type.
+            const auto prior = stolen.find(change->object);
+            const auto result_type = prior == stolen.end() ? body->state.type_id : prior->second;
+            if (result_type != change->original) {
+                const auto replacement = land->content.conversion_replacements.find(change->original);
+                if (replacement == land->content.conversion_replacements.end() || replacement->second != result_type)
+                    throw Invalid("unbound conversion replacement");
+            }
+        }
+        const auto company_type = [&](const UnitState& unit) {
+            if (const auto it = converted.find(unit.entity_id); it != converted.end()) return it->second.original;
+            if (const auto it = stolen.find(unit.entity_id); it != stolen.end()) return it->second;
+            return unit.type_id;
+        };
         // A squad and all its surviving members travel together, even inside a garrison host (G-05).
         const auto bind_pending = [&](const LandMovingMember& member, EntityId squad, const auto& roster) {
             if (pending_objects.empty()) return;
@@ -266,7 +346,7 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
                 throw Invalid("land pending member and squad disagree on their landing");
             const auto* wrapper = session_detail::land_live_unit(roster, squad);
             const auto* unit = session_detail::land_live_unit(roster, member.object);
-            if (!wrapper || !unit || wrapper->state.type_id != root->second.landing->company)
+            if (!wrapper || !unit || company_type(wrapper->state) != root->second.landing->company)
                 throw Invalid("land pending squad disagrees with its company");
             root->second.unit = &wrapper->state;
             body->second.unit = &unit->state;
@@ -274,13 +354,14 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
         };
         const auto landed_object = [&](EntityId object) { return std::binary_search(landed.begin(), landed.end(), object); };
         // LC-43: a body can serve several heroes. Match the pair within its purchased company.
-        const auto company_member = [&](TypeId company, TypeId body, const units::LandCompanyMember& source) {
+        const auto company_member = [&](TypeId company, TypeId body, const units::LandCompanyMember& source)
+            -> const LandCompanyBinding* {
             for (const auto& binding : land->content.companies) {
                 if (binding.type != company) continue;
                 for (std::size_t i = 0; i < binding.members.size(); ++i)
-                    if (binding.members[i].type == body && binding.company.members[i] == source) return true;
+                    if (binding.members[i].type == body && binding.company.members[i] == source) return &binding;
             }
-            return false;
+            return nullptr;
         };
         // LR5-13: the passenger is attached at creation, before any garrison occupants.
         // Its reserved id never enters the spatial roster or the landing completion list.
@@ -298,6 +379,28 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
                 throw Invalid("land unique-ground passenger disagrees with its vehicle");
             return true;
         };
+        // RCC-031: each block belongs to the first order that reserved it.
+        // Later refused attempts can name the same block for another kind.
+        std::map<std::uint64_t, const PlayerCommand*> orders;
+        std::map<std::uint64_t, EntityId> references;
+        const auto creation = [&](std::uint64_t base, const UnitState& unit) -> const ScriptCreateObjectPayload& {
+            if (orders.empty()) {
+                for (const auto& command : executed)
+                    if (const auto* create = std::get_if<ScriptCreateObjectPayload>(&command.payload))
+                        orders.emplace(create->identity, &command);
+            }
+            const auto found = orders.find(base);
+            if (found == orders.end()) throw Invalid("land console creation has no reserved order");
+            const auto& command = *found->second;
+            const auto& create = std::get<ScriptCreateObjectPayload>(command.payload);
+            const auto account = economy.player_at(command.key.player_id, command.key.tick);
+            if (!command.debug || !local_land_console_permitted(setup, command.key.player_id)
+                || !account || account->ai || command.key.sequence >= console_spawn_sequence_limit
+                || base != console_spawn_reference(command.key.sequence)
+                || create.type != unit.type_id || create.owner != unit.owner)
+                throw Invalid("land console object disagrees with its creation order");
+            return create;
+        };
         std::uint64_t live_riders = 0;
         EntityId last_member{};
         for (auto& saved : moving.members) {
@@ -307,13 +410,36 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
             auto& squad = moving.squads[saved.squad];
             const auto* member = session_detail::land_live_unit(live, saved.object);
             const auto* team = session_detail::land_live_unit(live, squad.object);
-            if (!member || !team || !saved.bind_speed_bonus(member->upgrade_bonuses[5], &squad, team->upgrade_bonuses[5]))
+            if (!member || !team || !saved.bind_speed_bonus(land_speed_bonus(*member), &squad, land_speed_bonus(*team)))
                 throw Invalid("land research speed disagrees with live roster");
-            if (check_rider(member->state, saved.source)) ++live_riders;
+            const bool mounted = check_rider(member->state, saved.source);
+            if (mounted) ++live_riders;
             if (landed_object(saved.object)) {
-                if (saved.object <= last_member || !landed_object(squad.object)
-                    || !company_member(team->state.type_id, member->state.type_id, saved.source))
+                const auto source_type = company_type(member->state);
+                const auto* binding = company_member(company_type(team->state), source_type, saved.source);
+                if (saved.object <= last_member || !landed_object(squad.object) || !binding)
                     throw Invalid("land landed member disagrees with content");
+                const auto body_ref = member->script_view ? member->script_view->identity : 0;
+                const auto team_ref = team->script_view ? team->script_view->identity : 0;
+                if (is_land_console_spawn(body_ref) || is_land_console_spawn(team_ref)) {
+                    const auto index = body_ref % script_reference_member_limit;
+                    const auto base = body_ref - index;
+                    const auto count = binding->members.size();
+                    if (!is_land_console_spawn(body_ref) || !land_console_company(land->content, *binding, economy)
+                        || index >= count || binding->company.members[index] != saved.source
+                        || binding->members[index].type != source_type
+                        || member->state.owner != team->state.owner || pending_objects.contains(saved.object)
+                        || member->state.purchase_token || member->state.purchase_type
+                        || team->state.purchase_token || team->state.purchase_type || shares.contains(squad.object)
+                        || (mounted && shares.contains(saved.object + 1)) || !references.emplace(body_ref, saved.object).second)
+                        throw Invalid("land console creation disagrees with its member reference");
+                    const auto capacity = binding->company.max_squad_size.value_or(static_cast<std::uint32_t>(count));
+                    const auto group = binding->company.members.front().create_team ? index / capacity : index;
+                    const auto [wrapper, inserted] = references.emplace(team_ref, squad.object);
+                    if (team_ref != base + count + group || (!inserted && wrapper->second != squad.object))
+                        throw Invalid("land console creation disagrees with its wrapper reference");
+                    if (inserted) creation(base, team->state);
+                }
                 bind_pending(saved, squad.object, live);
                 last_member = saved.object;
                 continue;
@@ -436,14 +562,16 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
                         const auto bound = land->bindings.find(unit.entity_id);
                         if (unit.entity_id != expected[i] || (i > 0 && unit.entity_id <= entry.hidden[i - 1].state.entity_id)
                             || alive(unit.entity_id) || unit.owner != entry.hidden.front().state.owner
-                            || (bound != land->bindings.end() ? bound->second.first != unit.type_id || bound->second.second != unit.owner
+                            || (bound != land->bindings.end() ? !converted.contains(unit.entity_id)
+                                && (bound->second.first != unit.type_id || bound->second.second != unit.owner)
                                                               : !landed_object(unit.entity_id)))
                             throw Invalid("land garrison occupant identity disagrees with content");
                         if (unit.entity_id == entrant) { entrant_type = unit.type_id; entrant_owner = unit.owner; }
                     }
+                    const auto* wrapper = session_detail::land_live_unit(entry.hidden, entrant);
                     for (const auto& member : entry.detached->members) {
                         const auto* body = session_detail::land_live_unit(entry.hidden, member.object);
-                        if (!body || !company_member(entrant_type, body->state.type_id, member.source))
+                        if (!wrapper || !body || !company_member(company_type(wrapper->state), company_type(body->state), member.source))
                             throw Invalid("land garrison member disagrees with its company");
                         if (body->state.contained.size() != (check_rider(body->state, member.source) ? 1U : 0U))
                             throw Invalid("land garrison member has unexpected passengers");
@@ -460,7 +588,7 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
                 }
                 const auto* entrant_data = session_detail::land_garrison_data(*land, entrant_type);
                 if (entrant_data == nullptr || !entrant_data->entrant || entrant_data->value != entry.value
-                    || entrant_owner != host->state.owner || !units::land_garrison_compatible(*host_data, *entrant_data))
+                    || !allied(entrant_owner, host->state.owner) || !units::land_garrison_compatible(*host_data, *entrant_data))
                     throw Invalid("land garrison entrant disagrees with the host rules");
             }
             for (const auto& [host_id, total] : used) {
@@ -493,13 +621,16 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
                         throw Invalid("land pending object disagrees with landing authority");
                     if (!claim.member) continue;
                     const auto& binding = *claim.binding;
-                    while (index < claim.member_limit && (binding.members[index].type != claim.unit->type_id
+                    while (index < claim.member_limit && (binding.members[index].type != company_type(*claim.unit)
                         || binding.company.members[index] != claim.member->source)) ++index;
                     if (index == claim.member_limit) throw Invalid("land pending member disagrees with deployed company");
                     ++index;
                 }
             }
         }
+        for (const auto& effect : ongoing_effects)
+            if (!std::visit([&](const auto& payload) { return payload.valid(moving.tick); }, effect))
+                throw Invalid("invalid ongoing land ability effect");
         // Version 18 (WLAB-08): a stamp is no later than the tick the section was saved at (the map is ascending by
         // construction). A unit killed after the scan keeps its stamp until the next scan drops it, so the roster is not
         // compared. A content without carriers keeps no stamp.
@@ -551,13 +682,49 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
         for (const auto child : dynamic_children) {
             const auto unit = std::lower_bound(live.begin(), live.end(), child,
                 [](const auto& row, EntityId key) { return row.state.entity_id < key; });
+            if (unit->script_view && is_land_console_spawn(unit->script_view->identity)) {
+                const auto reference = unit->script_view->identity;
+                const auto& state = unit->state;
+                const auto parent = std::find_if(pads.begin(), pads.end(),
+                    [child](const auto& row) { return row.second.constructed == child; });
+                if (!setup.debug_permitted || state.purchase_token || state.purchase_type
+                    || shares.contains(child) || construction.contains(child))
+                    throw Invalid("land console structure has a paid identity");
+                if (parent == pads.end()) {
+                    // A free-standing structure: the type must be admitted and stand where its order put it.
+                    const auto& order = creation(reference, state);
+                    if (!land_console_freestanding(land->content, economy, durability, abilities, state.type_id)
+                        || order.position.x != state.position.x || order.position.y != state.position.y
+                        || !references.emplace(reference, child).second)
+                        throw Invalid("land console structure disagrees with creation order");
+                    restored->bindings.emplace(child, std::pair{state.type_id, state.owner});
+                    restored->static_roots.emplace(child, state);
+                    continue;
+                }
+                if (!restored->static_roots.contains(parent->first) || parent->second.under_construction
+                    || std::count_if(pads.begin(), pads.end(), [child](const auto& row) { return row.second.constructed == child; }) != 1)
+                    throw Invalid("land console structure has no unique fixed pad");
+                const auto* root = session_detail::land_live_unit(live, parent->first);
+                const auto* owner = player_of(state.owner);
+                const auto* body = root && owner ? land_console_structure(land->content, economy, durability, abilities,
+                    root->state.type_id, owner->faction_id, state.type_id) : nullptr;
+                // A scripted transfer can change the pad owner independently.
+                // The original order below fixes the owner of the finished child.
+                if (!body || root->state.rotation != state.rotation
+                    || session_detail::land_site_position(root->state, *economy.pads.point(root->state.type_id)) != state.position)
+                    throw Invalid("land console structure disagrees with its pad");
+                const auto& create = creation(reference, state);
+                if (!references.emplace(reference, child).second
+                    || !session_detail::land_site_intersects(root->state, *body, {create.position.x, create.position.y}).value_or(false))
+                    throw Invalid("land console structure disagrees with creation order");
+            }
             restored->bindings.emplace(child, std::pair{unit->state.type_id, unit->state.owner});
             restored->static_roots.emplace(child, unit->state);
         }
         restored->dynamic_children = std::move(dynamic_children);
         // LE-OCCUPY: the pad bodies are derived, never archived; a retained row naming a pad was accepted above as a participant
         // that was not yet a body, and becomes a normal row here.
-        if (!session_detail::land_refresh_pads(*restored, pads)) throw Invalid("land pad pose is outside the supported range");
+        if (!session_detail::land_refresh_pads(*restored, pads, live)) throw Invalid("land pad pose is outside the supported range");
         for (const auto object : landed) {
             const auto unit = std::lower_bound(live.begin(), live.end(), object,
                 [](const auto& row, EntityId key) { return row.state.entity_id < key; });
@@ -569,7 +736,33 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
                 restored->bindings.emplace(hidden.state.entity_id, std::pair{hidden.state.type_id, hidden.state.owner});
                 ++restored->residents.counts[{hidden.state.owner, purchase_identity(hidden.state)}];
             }
+        for (const auto& [object, conversion] : converted) {
+            const auto binding = restored->bindings.find(object);
+            if (binding == restored->bindings.end()) throw Invalid("unbound land conversion");
+            binding->second.first = conversion.current->type_id;
+            binding->second.second = conversion.current->owner;
+            if (auto root = restored->static_roots.find(object); root != restored->static_roots.end())
+                root->second.owner = conversion.current->owner;
+        }
+        for (const auto& [vehicle, original_type] : stolen) {
+            const auto members = restored->movement.members();
+            const auto body = std::find_if(members.begin(), members.end(), [&](const auto& row) { return row.object == vehicle; });
+            if (body == members.end() || std::count_if(members.begin(), members.end(),
+                    [&](const auto& row) { return row.squad == body->squad; }) != 1)
+                throw Invalid("captured vehicle requires an independent command");
+            const auto root = restored->movement.squads()[body->squad].object;
+            const auto* host = session_detail::land_live_unit(live, vehicle);
+            const auto* wrapper = session_detail::land_live_unit(live, root);
+            auto binding = restored->bindings.find(vehicle);
+            auto team = restored->bindings.find(root);
+            if (!host || !wrapper || host->state.owner != wrapper->state.owner || binding == restored->bindings.end()
+                || team == restored->bindings.end() || (binding->second.first != original_type && binding->second.first != host->state.type_id))
+                throw Invalid("captured vehicle binding disagrees with command");
+            binding->second.first = host->state.type_id;
+            binding->second.second = team->second.second = host->state.owner;
+        }
         restored->garrison_entries = std::move(garrison_entries);
+        restored->ongoing_effects = std::move(ongoing_effects);
         restored->force_disable_stamps = std::move(force_disable_stamps);
         restored->ability_motion = std::move(ability_motion);
         restored->landings = std::move(landings);
@@ -608,6 +801,11 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
                 if (point_index == starbases.size() || starbases[point_index] != StarbaseEntry{unit.state.entity_id, unit.state.owner})
                     throw Invalid("land domination point disagrees with live owner");
                 ++point_index;
+            }
+            if (unit.script_view && is_land_console_spawn(unit.script_view->identity)) {
+                const auto claim = references.find(unit.script_view->identity);
+                if (claim == references.end() || claim->second != unit.state.entity_id)
+                    throw Invalid("land console reference has no matching company or fixed pad");
             }
             const auto binding = restored->bindings.find(unit.state.entity_id);
             // LC-55: the pad service moves a pad between players (WBP-28), so a pad row's owner is its own state, not

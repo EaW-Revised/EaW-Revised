@@ -98,6 +98,20 @@ public:
         state_->retained.reset();
     }
 
+    // Frame thread: what a worker needs to read this texture, after any pending verification; empty when it can no
+    // longer be read. The reader touches only its own copies.
+    [[nodiscard]] std::function<std::shared_ptr<const assets::Texture>()> reader() const {
+        settle_through(this);
+        if (state_->retained) return [kept = state_->retained] { return kept; };
+        if (!state_->loader) return {};
+        return [loader = state_->loader, source = state_->source, expected = state_->identity]()
+                   -> std::shared_ptr<const assets::Texture> {
+            auto decoded = loader(source);
+            if (!decoded || identity(*decoded) != expected) return {};
+            return std::make_shared<const assets::Texture>(std::move(*decoded));
+        };
+    }
+
     [[nodiscard]] std::shared_ptr<const assets::Texture> read() const {
         settle_through(this);
         if (state_->retained) return state_->retained;

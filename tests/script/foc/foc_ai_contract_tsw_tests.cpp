@@ -163,11 +163,13 @@ void find_first_object_cases() {
     // Extra arguments are ignored.
     report = fixture.call(1, "FirstExtra", {text("Death_Star")});
     expect(report && report->diagnostics.empty() && is_object(fixture.global(1, "found"), second_tsw), "#1713: extra arguments are ignored");
-    // A missing or non-string first argument is a script error.
-    report = fixture.call(1, "FirstNone", {});
-    expect(report && report->diagnostics.size() == 1, "#1713: no argument is a script error");
-    report = fixture.call(1, "FirstNumber", {});
-    expect(report && report->diagnostics.size() == 1, "#1713: a non-string argument is a script error");
+    // A missing or non-string first argument is a script error, which ends its script (L-61).
+    for (const auto& [instance, name] : {std::pair<std::uint64_t, const char*>{11, "FirstNone"}, {12, "FirstNumber"}}) {
+        expect(fixture.scripts->create_instance(instance, "TSW.LUA").has_value(), "#1713: error instance");
+        report = fixture.call(instance, name, {});
+        expect(report && report->diagnostics.size() == 1 && report->removed_instances == std::vector<std::uint64_t>{instance},
+            std::string("#1713: ") + name + " is a script error that ends its script");
+    }
     // The next older object answers when the newest is gone.
     auto& units = fixture.world.view->units;
     units.erase(std::remove_if(units.begin(), units.end(),

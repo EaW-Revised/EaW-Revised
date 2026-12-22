@@ -457,7 +457,7 @@ struct CraftFrame {
     math::Vec3 leader_offset{};
     math::Fixed formation_tolerance{};
     // The squadron's order: attack `target_position` (a unit of `target_radius`, `target_craft`
-    // when it is a fighter), or hold `hold` (FM-20, FM-21).
+    // when it is a squadron, FA-06), or hold `hold` (FM-20, FM-21).
     bool attacking{};
     math::Vec3 target_position{};
     math::Fixed target_radius{};

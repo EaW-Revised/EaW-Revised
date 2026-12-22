@@ -13,6 +13,7 @@
 #include "../support/reverse_partition_executor.hpp"
 #include "../../src/sim/tactical/checkpoint_access_internal.hpp"
 #include "../../src/sim/tactical/session_cmd.hpp"
+#include "../../src/sim/tactical/session_land_sites.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -517,6 +518,18 @@ void console_company_contracts() {
             "a mixed terminal tick restores and replays without a second company");
     }
 
+    // #10887: the console needs no reinforcement zone (the original's spawnunit has none). With points required and
+    // none of the owner's near, it still places a company on open ground.
+    {
+        auto zoned = scene;
+        zoned.content.land.reinforcement.use_points = true;
+        zoned.content.land.reinforcement.points.clear();
+        auto game = take(TacticalSession::create(zoned.setup, zoned.content));
+        const auto id = game.next_entity_id();
+        must(game.submit(spawn(0, 1, 450)));
+        take(game.step(serial));
+        expect(game.unit_state(id).has_value(), "a console company is placed outside every reinforcement zone");
+    }
     const auto first = spawn(0, 10, 450);
     auto world = take(TacticalSession::create(scene.setup, scene.content));
     auto denied = scene.setup;
@@ -642,19 +655,16 @@ void console_company_contracts() {
     bad.content.land.companies.front().members.back().type = 0;
     refuses(bad);
     bad = scene;
-    bad.content.land.companies.front().company.production.lifetime_player = 1;
+    bad.content.land.companies.front().company.direct_object = true;
     refuses(bad);
     bad = scene;
-    bad.content.economy.menus.front().options.front().requirements.current_allies = 1;
+    bad.content.economy.menus.front().options.front().available = false;
     refuses(bad);
     bad = scene;
     bad.setup.first_free_entity_id = script_creation_namespace - 7;
     refuses(bad);
     bad = scene;
-    bad.content.land.companies.front().company.production.prerequisites.push_back("Research");
-    refuses(bad);
-    bad = scene;
-    bad.content.land.reinforcement.use_points = true;
+    bad.content.land.companies.front().company.members.back().kind = units::LandObjectKind::structure;
     refuses(bad);
     bad = scene;
     bad.content.fog = take(skirmish::land_fog_rules(field.terrain->width(), field.terrain->height(),
@@ -663,6 +673,125 @@ void console_company_contracts() {
     sensor.type_id = member_type; sensor.reveal_range = whole(50);
     bad.content.sensors.push_back(sensor);
     refuses(bad);
+
+    // #10887: one formerly refused hero company with two squads. Its real
+    // purchase is the only one that counts, even when both orders share a tick.
+    for (const bool named : {false, true}) {
+        auto heroes = scene;
+        auto& binding = heroes.content.land.companies.front();
+        auto& company = binding.company;
+        for (auto& member : company.members) {
+            member.kind = units::LandObjectKind::hero;
+            member.named_hero = named;
+            member.generic_hero = !named;
+        }
+        company.production.lifetime_player = company.production.current_player = 1;
+        company.production.lifetime_allies = company.production.current_allies = 1;
+        auto& economy = heroes.content.economy;
+        auto& options = economy.menus.front().options;
+        options.front().requirements = {1, 1, 1, 1, {}};
+        auto research = options.front();
+        research.type = 41;
+        research.kind = BuildKind::upgrade;
+        research.queue = BuildQueue::upgrades;
+        research.requirements = {{}, {}, {}, {}, {company_type}};
+        options.push_back(research);
+        UpgradeProfile upgrade;
+        upgrade.type = research.type;
+        economy.upgrades.push_back(upgrade);
+        expect(land_console_company(heroes.content.land, binding, economy), "limited hero is offered");
+        auto hero = take(TacticalSession::create(heroes.setup, heroes.content));
+        auto purchase = take(TacticalSession::create(heroes.setup, heroes.content));
+        const auto first_hero = hero.next_entity_id();
+        must(hero.submit(spawn(0, 1, 450, 1)));
+        must(hero.submit({{0, 1, 2}, {4}, BuyPayload{research.type}}));
+        for (auto* game : {&hero, &purchase}) {
+            must(game->submit({{0, 1, 3}, {4}, BuyPayload{company_type}}));
+            take(game->step(serial));
+        }
+        const auto queued_counts = hero.production_counts(1, company_type);
+        expect(hero.unit_state(first_hero) && hero.next_entity_id() == first_hero + 6
+            && hero.ledgers().front() == purchase.ledgers().front() && queued_counts.queued_player == 1
+            && queued_counts.current_allies == 1 && !queued_counts.owned_player && !queued_counts.lifetime_player
+            && !hero.build_allowed(1, 4, research.type) && !hero.build_allowed(1, 4, company_type),
+            "a debug hero neither supplies a prerequisite nor occupies the paid slot before Buy");
+        const auto interrupted = checkpoint_bytes(hero);
+        auto resumed = take(checkpoint::load_tactical_checkpoint(interrupted, identities, factory(heroes.content), serial));
+        expect(checkpoint_bytes(resumed.session) == interrupted && !resumed.session.build_allowed(1, 4, research.type)
+            && resumed.session.production_counts(1, company_type).current_player == 1,
+            "pending paid queue and exclusion of every live hero wrapper survive direct recovery");
+        for (auto* game : {&hero, &resumed.session}) {
+            must(game->submit(spawn(1, 4, 550, 1)));
+            must(game->submit({{1, 1, 5}, {4}, BuyPayload{company_type}}));
+        }
+        for (auto* game : {&hero, &resumed.session, &purchase})
+            while (game->completed_tick() < 40) take(game->step(serial));
+        const auto counts = hero.production_counts(1, company_type);
+        expect(hero.next_entity_id() == first_hero + 12 && hero.ledgers().front() == purchase.ledgers().front()
+            && hero.ledgers().front().pool.size() == 1 && hero.ledgers().front().pool_tokens.size() == 1
+            && hero.ledgers().front().credits == whole(900) && counts.current_player == 1 && counts.lifetime_allies == 1
+            && !counts.owned_allies && !hero.build_allowed(1, 4, company_type) && hero.build_allowed(1, 4, research.type)
+            && checkpoint_bytes(resumed.session) == checkpoint_bytes(hero),
+            "a second hero cannot invalidate, refund or duplicate the pending paid company");
+        auto journal = take(parse_replay(take(write_replay(hero.record()))));
+        auto replayed = take(TacticalSession::from_replay(journal, heroes.content));
+        test_support::ReverseOrderExecutor reverse(4);
+        while (replayed.completed_tick() < journal.final_tick_count) take(replayed.step(reverse));
+        expect(replayed.canonical_state_bytes() == hero.canonical_state_bytes(), "limited heroes replay with the paid control");
+
+        company.production.prerequisites.push_back("Research");
+        options.front().requirements.prerequisites = {research.type};
+        options.back().requirements.prerequisites.clear();
+        auto locked_hero = take(TacticalSession::create(heroes.setup, heroes.content));
+        must(locked_hero.submit({{0, 1, 1}, {4}, BuyPayload{company_type}}));
+        auto contested = spawn(0, 2, 300);
+        std::get<ScriptCreateObjectPayload>(contested.payload).position.y = whole(365);
+        must(locked_hero.submit(contested));
+        while (locked_hero.completed_tick() < 60) take(locked_hero.step(serial));
+        expect(locked_hero.unit_state(first_hero) && !locked_hero.build_allowed(1, 4, company_type)
+            && locked_hero.ledgers().front().credits == whole(1000) && locked_hero.ledgers().front().pool.empty()
+            && locked_hero.unit_state(5)->owner == 1,
+            "research still gates Buy and an enemy debug hero cannot contest the ordinary squad's capture");
+    }
+
+    // As with paid landings a zero-population company has no share to archive.
+    {
+        auto uncharged = scene;
+        uncharged.content.land.companies.front().company.population_value = 0;
+        auto game = take(TacticalSession::create(uncharged.setup, uncharged.content));
+        const auto created = game.next_entity_id();
+        must(game.submit(first));
+        take(game.step(serial));
+        const auto bytes = checkpoint_bytes(game);
+        auto loaded = take(checkpoint::load_tactical_checkpoint(bytes, identities, factory(uncharged.content), serial));
+        expect(loaded.session.unit_state(created) && loaded.session.land_reinforcement_room(2) == 4
+            && checkpoint_detail::Access::state_for_testing(loaded.session).shares.empty()
+            && checkpoint_bytes(loaded.session) == bytes, "zero population creates no invalid share on recovery");
+    }
+
+    // A mobile member can itself have a menu. Only the ordinary instance may sell.
+    {
+        auto mobile = scene;
+        auto& menus = mobile.content.economy.menus;
+        auto seller = menus.front();
+        seller.station = member_type;
+        menus.insert(menus.begin(), seller);
+        auto game = take(TacticalSession::create(mobile.setup, mobile.content));
+        const auto created = game.next_entity_id();
+        const auto ordinary = game.land_movement()->members().front().object;
+        const auto owned = game.production_counts(1, member_type).owned_player;
+        must(game.submit(spawn(0, 1, 450, 1)));
+        take(game.step(serial));
+        expect(owned != 0 && game.production_counts(1, member_type).owned_player == owned
+            && game.build_allowed(1, ordinary, company_type) && !game.build_allowed(1, created + 1, company_type),
+            "new mobile bodies cannot supply ownership or become producers");
+        must(game.submit({{1, 1, 2}, {created + 1}, BuyPayload{company_type}}));
+        must(game.submit({{1, 1, 3}, {ordinary}, BuyPayload{company_type}}));
+        take(game.step(serial));
+        const auto& buyer = game.ledgers().front();
+        expect(buyer.credits == whole(900) && buyer.queues[0].size() == 1 && buyer.queues[0].front().station == ordinary,
+            "only the ordinary mobile producer accepts and charges a purchase");
+    }
 
     auto paid = take(TacticalSession::create(scene.setup, scene.content));
     must(paid.submit({{0, 1, 1}, {4}, BuyPayload{company_type}}));
@@ -951,6 +1080,8 @@ void check_unload(const Scene& scene, const std::string& order, const std::vecto
                 && std::equal(deployed.begin(), deployed.end(), row.deployed.begin())
                 && pending_locked(session, row.deployed) && state.shares.empty(),
             "LR5-14: earlier group IDs stay locked alongside each new group");
+        const auto preview = take(land_company_placement_slots(binding, {row.position.x, row.position.y}, row.yaw));
+        testing::require(preview.size() == order.size(), "LC-80: one preview position per purchased member");
         const auto root = row.deployed[deployed.size()];
         const auto members = session.land_movement()->members();
         const auto squads = session.land_movement()->squads();
@@ -958,6 +1089,8 @@ void check_unload(const Scene& scene, const std::string& order, const std::vecto
             const auto id = row.deployed[i + call + 1];
             const auto member = std::find_if(members.begin(), members.end(), [id](const auto& m) { return m.object == id; });
             const auto unit = session.unit_state(id);
+            expect(unit && unit->position.x == preview[i].position.x && unit->position.y == preview[i].position.y,
+                "LC-80: each timed unload keeps its source member's whole-company preview position");
             expect(unit && unit->type_id == binding.members[i].type && member != members.end()
                     && member->source == binding.company.members[i] && member->squad < squads.size()
                     && squads[member->squad].object == root && squads[member->squad].has_formation == (order[begin] == 'A'),
@@ -1052,8 +1185,8 @@ void deploy_card_unload(const std::shared_ptr<const LandTerrain>& terrain) {
 }
 
 void whole_company_fit(const std::shared_ptr<const LandTerrain>& terrain) {
-    // LC-43/79/80: the two launchers and the first spotter have overlapping soft circles
-    // at the exact lateral steps 68 and 44.25. The final step of 20.5 clears both circles.
+    // LR5-12: two launchers and two smaller spotters use the first launcher's footprint.
+    // The front launchers' soft circles overlap even with clear hard boxes.
     auto scene = mixed_scene(terrain, "BBBB", 1U);
     auto& binding = scene.content.land.companies.front();
     binding.formation_spacing = Fixed::from_ratio(7, 4).value();
@@ -1075,13 +1208,19 @@ void whole_company_fit(const std::shared_ptr<const LandTerrain>& terrain) {
     must(paid.submit({{0, 1, 1}, {4}, BuyPayload{company_type}}));
     while (paid.completed_tick() < 70) take(paid.step(serial));
     const sim::math::Vec3 clear_site{whole(480), whole(300), {}};
-    // Only the last spotter is within the existing soldier's combined soft radius (8.25 away).
-    const sim::math::Vec3 occupied{whole(300), whole(189), {}};
-    const sim::math::Vec3 outside{whole(520), whole(300), {}}; // only the last slot exceeds point coverage
+    // Only the rear spotter would occupy the existing soldier's position.
+    const sim::math::Vec3 occupied{Fixed::from_ratio(701, 2).value(), whole(330), {}};
+    const sim::math::Vec3 outside{whole(520), whole(300), {}}; // the front rank exceeds point coverage
     for (const auto& site : {occupied, outside, clear_site}) {
         const bool legal = site == clear_site;
-        expect(take(paid.reinforcement_point(1, company_type, site)) == legal,
-            "LC-43/44: preview requires clear ground and coverage at the last spotter");
+        const bool admitted = take(paid.reinforcement_point(1, company_type, site));
+        if (admitted != legal) {
+            const auto slots = take(land_company_placement_slots(binding, {site.x, site.y}, {}));
+            std::cerr << "LC-43/44: expected " << legal << " at " << site.x.raw() << ',' << site.y.raw() << " with slots";
+            for (const auto& slot : slots) std::cerr << " (" << slot.position.x.raw() << ',' << slot.position.y.raw() << ')';
+            std::cerr << '\n';
+        }
+        expect(admitted == legal, "LC-43/44: preview requires every rank to be clear and covered");
         const auto tick = paid.completed_tick();
         must(paid.submit({{tick, 1, 100 + tick}, {}, ReinforcePayload{company_type, site}}));
         const auto step = take(paid.step(serial));
@@ -1099,32 +1238,41 @@ void whole_company_fit(const std::shared_ptr<const LandTerrain>& terrain) {
     scene.setup.debug_permitted = true;
     scene.content.land.reinforcement.base_capacity = 4;
     scene.content.land.reinforcement.use_points = false;
-    auto direct = take(TacticalSession::create(scene.setup, scene.content));
-    const auto first = direct.next_entity_id();
-    PlayerCommand create{{0, 1, 10}, {}, ScriptCreateObjectPayload{company_type, 1, clear_site, console_spawn_reference(10)}};
-    create.debug = true;
-    must(direct.submit(create));
-    take(direct.step(serial));
     const std::vector<Fixed> offsets{Fixed{}, whole(68), Fixed::from_ratio(449, 4).value(), Fixed::from_ratio(531, 4).value()};
-    const auto chain = take(land_company_placement_slots(binding, {}, {}));
-    testing::require(chain.size() == offsets.size(), "LC-80: one preview slot per source member");
-    for (std::size_t i = 0; i < offsets.size(); ++i) {
-        expect(chain[i].local == sim::math::Vec2{Fixed{}, offsets[i]}, "LC-79: mixed footprints advance along positive side");
-        const auto unit = direct.unit_state(first + 1 + static_cast<sim::EntityId>(i));
-        expect(unit && unit->type_id == binding.members[i].type && unit->position.x == clear_site.x
-            && unit->position.y.raw() == clear_site.y.raw() + offsets[i].raw(), "the console creates each exact member");
+    const auto ranks = take(land_company_placement_slots(binding, {}, {}));
+    testing::require(ranks.size() == offsets.size(), "LC-80: one preview slot per source member");
+    const auto front = Fixed::from_ratio(101, 2).value();
+    const auto side = ranks[2].local.y;
+    expect(side > whole(72) && side < whole(73)
+        && ranks[0].local == sim::math::Vec2{front, Fixed::from_raw(-side.raw())}
+        && ranks[1].local == sim::math::Vec2{front, {}} && ranks[2].local.x == front
+        && ranks[3].local == sim::math::Vec2{Fixed::from_raw(-front.raw()), {}},
+        "LR5-12: three front slots and a centred rear slot at the first footprint's depth");
+    // At occupied the soldier blocks the paid rear rank but leaves the direct row clear.
+    for (const auto& site : {clear_site, occupied}) {
+        auto direct = take(TacticalSession::create(scene.setup, scene.content));
+        const auto first = direct.next_entity_id();
+        PlayerCommand create{{0, 1, 10}, {}, ScriptCreateObjectPayload{company_type, 1, site, console_spawn_reference(10)}};
+        create.debug = true;
+        must(direct.submit(create));
+        take(direct.step(serial));
+        for (std::size_t i = 0; i < offsets.size(); ++i) {
+            const auto unit = direct.unit_state(first + 1 + static_cast<sim::EntityId>(i));
+            expect(unit && unit->type_id == binding.members[i].type && unit->position.x == site.x
+                && unit->position.y.raw() == site.y.raw() + offsets[i].raw(), "the console creates each exact member");
+        }
+        const auto saved = checkpoint_bytes(direct);
+        auto loaded = take(checkpoint::load_tactical_checkpoint(saved, checkpoint::tactical_identities(scene.setup.content_identity),
+            factory(scene.content), serial));
+        expect(checkpoint_bytes(loaded.session) == saved, "the exact company restores with its positions and identities");
     }
-    const auto saved = checkpoint_bytes(direct);
-    auto loaded = take(checkpoint::load_tactical_checkpoint(saved, checkpoint::tactical_identities(scene.setup.content_identity),
-        factory(scene.content), serial));
-    expect(checkpoint_bytes(loaded.session) == saved, "the exact company restores with its positions and identities");
 
     const auto preview = [&] {
         auto game = take(TacticalSession::create(scene.setup, scene.content));
         return take(game.reinforcement_point(1, company_type, clear_site));
     };
     std::vector<std::string> ground(40, std::string(48, '.'));
-    ground[23][24] = '#'; // only the final spotter's padded footprint reaches this cell
+    ground[15][21] = '#'; // only the final spotter's padded footprint reaches this cell
     scene.content.land_terrain = make_field(ground).terrain;
     expect(!preview(), "LC-43: a blocked rear footprint cannot search for a different position");
     scene.content.land_terrain = terrain;
@@ -1135,7 +1283,7 @@ void whole_company_fit(const std::shared_ptr<const LandTerrain>& terrain) {
     expect(!preview(), "an incomplete hard box keeps the soft clearance test");
     binding.members.front().hard_x = whole(33);
     // Deliberately malformed binding. An overlap is still illegal even with tiny soft radii.
-    binding.members.front().formation_spacing = Fixed::from_raw(-1);
+    binding.members[1].hard_y = whole(45);
     for (auto& body : binding.members) body.locomotion.radius = whole(1);
     expect(!preview(), "hard overlap between two planned slots refuses the company");
 
@@ -1152,7 +1300,7 @@ void whole_company_fit(const std::shared_ptr<const LandTerrain>& terrain) {
     }
     check_unload(troops, troop_order, {5, 10, 15});
 
-    // At equality only the third squad's outer front member reaches the ring.
+    // A one-unit shift takes the two forward corners outside the ring.
     // Remove the independent hostile prevention disc centred just beyond that edge.
     troops.content.land.reinforcement.preventions.clear();
     auto edge = begin_mixed_drop(troops);
@@ -1161,23 +1309,23 @@ void whole_company_fit(const std::shared_ptr<const LandTerrain>& terrain) {
     const auto turned = take(land_company_placement_slots(squad, at(300, 450), whole(90)));
     testing::require(rows.size() == 15 && turned.size() == 15, "LC-80: three five-member squads");
     const std::vector<sim::math::Vec2> expected{
-        at(0, -16), at(0, 0), at(0, 16), at(-16, -8), at(-16, 8),
-        at(0, 32), at(0, 48), at(0, 64), at(-16, 40), at(-16, 56),
-        at(0, 80), at(0, 96), at(0, 112), at(-16, 88), at(-16, 104)};
+        at(41, -16), at(41, 0), at(41, 16), at(25, -8), at(25, 8),
+        at(8, -16), at(8, 0), at(8, 16), at(-8, -8), at(-8, 8),
+        at(-25, -16), at(-25, 0), at(-25, 16), at(-41, -8), at(-41, 8)};
     for (std::size_t i = 0; i < expected.size(); ++i) {
         const auto [x, y] = expected[i];
         expect(rows[i].local == expected[i] && turned[i].local == expected[i]
             && turned[i].position.x.raw() == whole(300).raw() - y.raw()
             && turned[i].position.y.raw() == whole(450).raw() + x.raw(), "LC-80: rotate each squad around the hit once");
     }
-    expect(take(edge.reinforcement_point(1, company_type, {whole(300), whole(438), {}}))
-        && !take(edge.reinforcement_point(1, company_type, {whole(300), whole(450), {}})),
-        "LC-44: the outer slot at 250 is enabled but at 262 the whole company is refused");
+    expect(take(edge.reinforcement_point(1, company_type, {whole(508), whole(300), {}}))
+        && !take(edge.reinforcement_point(1, company_type, {whole(509), whole(300), {}})),
+        "LC-44: the forward corners cross the ring while the cursor is still inside");
 
     squad.company.max_squad_size = 6;
     const auto regrouped = take(land_company_placement_slots(squad, {}, {}));
-    expect(regrouped.size() == 15 && regrouped[5].local == at(-16, 16) && regrouped[6].local == at(0, 32)
-        && regrouped.back().local == at(-16, 88), "LC-80: two six-member squads and a partial final squad");
+    expect(regrouped.size() == 15 && regrouped[5].local == at(25, 16) && regrouped[6].local == at(8, -16)
+        && regrouped.back().local == at(-25, 16), "LC-80: two six-member squads and a partial final squad");
     squad.members.back().formation_spacing = Fixed::from_raw(std::numeric_limits<std::int64_t>::max());
     expect(!land_company_placement_slots(squad, {}, {}), "LC-80: overflow in the last squad yields no preview layout");
 }
@@ -1963,11 +2111,105 @@ void research_and_arrivals(const std::shared_ptr<const LandTerrain>& terrain) {
     }
 }
 
+PlayerCommand mounted_spawn(std::uint64_t tick, std::uint64_t sequence, PlayerId owner, int x, int y) {
+    PlayerCommand command{{tick, 1, sequence}, {}, ScriptCreateObjectPayload{
+        company_type, owner, {whole(x), whole(y), {}}, console_spawn_reference(sequence)}};
+    command.debug = true;
+    return command;
+}
+
+void console_hostile_prevention() {
+    const sim::InlineExecutor serial;
+    const auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
+    for (const bool prevention : {true, false}) {
+        auto scene = make_scene(field.terrain, Mode{});
+        scene.setup.debug_permitted = true;
+        auto& rules = scene.content.land.reinforcement;
+        rules.base_capacity = 4;
+        rules.points.clear();
+        if (!prevention) rules.preventions.clear();
+        auto game = take(TacticalSession::create(scene.setup, scene.content));
+        const auto id = game.next_entity_id();
+        // RCC-031a: the paid order at this point fails LC-45, 99 units from the enemy source.
+        must(game.submit(mounted_spawn(0, 1, 1, 300, 501)));
+        take(game.step(serial));
+        expect(game.unit_state(id).has_value() && game.next_entity_id() == id + 2,
+            prevention ? "console placement ignores a hostile reinforcement disc"
+                       : "console placement still succeeds without the disc or allied points");
+    }
+}
+
+void unique_ground_console(Scene scene) {
+    const sim::InlineExecutor serial;
+    auto& land = scene.content.land;
+    const auto& binding = land.companies.front();
+    const auto& source = binding.company.members.front();
+    const TypeId rider = core::object_type_crc(source.type);
+    auto& economy = scene.content.economy;
+    auto wrong = binding;
+    wrong.members.front().type = rider;
+    expect(land_console_company(land, binding, economy) && !land_console_company(land, wrong, economy),
+        "only a bound hero and distinct vehicle can be offered");
+    for (const auto type : {rider, binding.members.front().type}) {
+        auto restricted = economy;
+        restricted.disabled_types = std::vector<TypeId>{type};
+        expect(!land_console_company(land, binding, restricted), "either disabled identity blocks the mounted company");
+    }
+    scene.setup.debug_permitted = true;
+    land.reinforcement.base_capacity = 4;
+    land.reinforcement.use_points = false;
+    auto edge = scene.setup;
+    // Three starting bodies leave space for the new wrapper and walker only.
+    edge.first_free_entity_id = script_creation_namespace - 6;
+    auto exhausted = take(TacticalSession::create(edge, scene.content));
+    const auto cursor = exhausted.next_entity_id();
+    must(exhausted.submit(mounted_spawn(0, 1, 2, 300, 365)));
+    take(exhausted.step(serial));
+    expect(cursor == script_creation_namespace - 3 && exhausted.next_entity_id() == cursor
+        && exhausted.script_references().empty() && exhausted.land_reinforcement_room(2) == 3,
+        "the private cursor must cover the passenger before publishing either spatial row");
+    auto game = take(TacticalSession::create(scene.setup, scene.content));
+    const auto root = game.next_entity_id();
+    const auto ref = console_spawn_reference(1);
+    must(game.submit(mounted_spawn(0, 1, 2, 300, 365)));
+    take(game.step(serial));
+    const auto body = game.unit_state(root + 1);
+    const auto& state = checkpoint_detail::Access::state_for_testing(game);
+    CarriedObject passenger;
+    passenger.entity_id = root + 2;
+    passenger.parent = root + 1;
+    passenger.type_id = rider;
+    passenger.named_hero = source.named_hero;
+    expect(game.next_entity_id() == root + 3 && game.unit_state(root) && game.unit_state(root)->owner == 2
+        && body && body->owner == 2 && body->type_id == binding.members.front().type
+        && body->contained.size() == 1 && body->contained.front() == passenger && !game.unit_state(root + 2)
+        && !state.land->bindings.contains(root + 2) && state.shares.size() == 1
+        && state.shares.contains(root + 1) && state.shares.at(root + 1).owner == 2
+        && game.script_references() == std::vector<std::pair<std::uint64_t, sim::EntityId>>{{ref, root + 1}, {ref + 1, root}},
+        "the owner receives two references, one population share and a separate reserved passenger");
+    const auto bytes = checkpoint_bytes(game);
+    auto loaded = take(checkpoint::load_tactical_checkpoint(bytes, checkpoint::tactical_identities(scene.setup.content_identity),
+        factory(scene.content), serial));
+    auto& copy = loaded.session;
+    expect(!loaded.work.resimulated_ticks && checkpoint_bytes(copy) == bytes, "the mounted order restores directly");
+    auto& past = checkpoint_detail::Access::state_for_testing(game).executed;
+    std::get<ScriptCreateObjectPayload>(past.front().payload).owner = 1;
+    expect(!game.load_land_checkpoint_state(take(copy.save_land_checkpoint_state())),
+        "a mounted reference cannot be reassigned to a different owner on restore");
+    must(copy.submit(mounted_spawn(1, 1, 1, 450, 400)));
+    while (copy.completed_tick() < 60) take(copy.step(serial));
+    expect(copy.next_entity_id() == root + 3 && copy.unit_state(5)->owner == 1,
+        "the enemy debug walker cannot contest capture or give its reference to another owner");
+}
+
 // LC-43a: the walker is the only target. Its last hit must retire the passenger and the limited company too.
-void unique_ground_repurchase(const std::shared_ptr<const LandTerrain>& terrain, const LandCompanyBinding& mounted) {
+void unique_ground_repurchase(const std::shared_ptr<const LandTerrain>& terrain, const LandCompanyBinding& mounted,
+    bool with_console) {
     Mode fight;
     fight.fight = true;
+    if (with_console) fight.cap = 4;
     auto scene = make_scene(terrain, fight);
+    scene.setup.debug_permitted = with_console;
     scene.content.land.companies.front() = mounted;
     scene.content.economy.menus.front().options.front().requirements.current_player = 1;
     const auto body = mounted.members.front().type;
@@ -2000,8 +2242,23 @@ void unique_ground_repurchase(const std::shared_ptr<const LandTerrain>& terrain,
         "the live walker carries the officer");
     const auto rider = unit->contained.front().entity_id;
     expect(!world.build_allowed(1, 4, company_type), "the deployed company blocks a second purchase");
+    const auto extra = world.next_entity_id();
+    if (with_console) must(world.submit(mounted_spawn(world.completed_tick(), 3, 1, 300, 390)));
     must(world.submit({{world.completed_tick(), 2, 1}, {2}, AttackPayload{walker}}));
     const auto attack = take(world.step(serial));
+    if (with_console) {
+        const auto copy = world.unit_state(extra + 1);
+        expect(copy && copy->contained.size() == 1 && copy->contained.front().entity_id == extra + 2
+            && copy->contained.front().type_id == hero && world.land_reinforcement_room(1) == 0
+            && world.production_counts(1, company_type).current_player == 1,
+            "a paid walker and a debug walker occupy two shares and one purchase limit");
+        const auto both = checkpoint_bytes(world);
+        auto loaded = take(checkpoint::load_tactical_checkpoint(both, checkpoint::tactical_identities(scene.setup.content_identity),
+            factory(scene.content), serial));
+        expect(checkpoint_bytes(loaded.session) == both && loaded.session.production_counts(1, company_type).current_player == 1,
+            "restore counts only the paid copy");
+        world = std::move(loaded.session);
+    }
     const auto enemy = world.unit_state(2);
     expect(attack.diagnostics.empty() && enemy && enemy->order.kind == OrderKind::attack && enemy->order.target == walker,
         "the enemy squad can target the physical walker");
@@ -2027,10 +2284,37 @@ void unique_ground_repurchase(const std::shared_ptr<const LandTerrain>& terrain,
     auto& resumed = restored.session;
     expect(checkpoint_bytes(resumed) == saved && std::ranges::equal(resumed.snapshot()->losses(), losses)
         && resumed.build_allowed(1, 4, company_type), "restore preserves the casualties and the released limit");
-    must(resumed.submit({{resumed.completed_tick(), 1, 3}, {4}, BuyPayload{company_type}}));
+    must(resumed.submit({{resumed.completed_tick(), 1, with_console ? 4U : 3U}, {4}, BuyPayload{company_type}}));
     for (int tick = 0; tick < 11; ++tick) take(resumed.step(serial));
     expect(resumed.ledgers().front().credits == whole(800) && resumed.ledgers().front().pool == std::vector<TypeId>{company_type}
         && !resumed.build_allowed(1, 4, company_type), "a second paid company enters the pool and occupies the limit again");
+    if (with_console) {
+        const auto survivor = resumed.unit_state(extra + 1);
+        expect(survivor && survivor->contained.size() == 1 && survivor->contained.front().entity_id == extra + 2
+            && resumed.land_reinforcement_room(1) == 2
+            && resumed.script_references().size() == 2, "paid loss and rebuy leave the debug passenger aboard");
+        const auto reserve = resumed.ledgers().front().pool_tokens;
+        const auto victim = resumed.next_entity_id();
+        must(resumed.submit(mounted_spawn(resumed.completed_tick(), 5, 1, 480, 270)));
+        take(resumed.step(serial));
+        testing::require(resumed.unit_state(victim + 1).has_value(), "a second debug walker is in range");
+        must(resumed.submit({{resumed.completed_tick(), 2, 2}, {2}, AttackPayload{victim + 1}}));
+        for (int tick = 0; tick < 120 && resumed.unit_state(victim + 1); ++tick) take(resumed.step(serial));
+        const auto events = resumed.snapshot()->events();
+        for (const auto id : {victim, victim + 1, victim + 2})
+            expect(std::count_if(events.begin(), events.end(), [&](const Event& event) {
+                return event.kind == EventKind::unit_destroyed && event.unit == id;
+            }) == 1, "the debug vehicle, passenger and wrapper each report one loss");
+        expect(resumed.land_reinforcement_room(1) == 2 && resumed.script_references().size() == 2
+            && resumed.ledgers().front().pool_tokens == reserve && !resumed.build_allowed(1, 4, company_type),
+            "a debug casualty releases its own share and leaves the paid reserve intact");
+        const auto replay = take(parse_replay(take(write_replay(resumed.record()))));
+        auto playback = take(TacticalSession::from_replay(replay, scene.content));
+        test_support::ReverseOrderExecutor reverse(4);
+        while (playback.completed_tick() < replay.final_tick_count) take(playback.step(reverse));
+        expect(playback.canonical_state_bytes() == resumed.canonical_state_bytes(),
+            "the two mounted copies, loss and paid rebuy replay in reverse partition order");
+    }
 }
 
 void unique_ground_landing(const std::shared_ptr<const LandTerrain>& terrain) {
@@ -2126,7 +2410,9 @@ void unique_ground_landing(const std::shared_ptr<const LandTerrain>& terrain) {
     while (playback.completed_tick() < replay.final_tick_count) take(playback.step(reverse));
     expect(playback.canonical_state_bytes() == world.canonical_state_bytes(),
         "the restored deployment and reversed replay have identical state");
-    unique_ground_repurchase(terrain, binding);
+    unique_ground_console(scene);
+    unique_ground_repurchase(terrain, binding, false);
+    unique_ground_repurchase(terrain, binding, true);
 }
 
 // WPR-33/61, LR5-11: a pool entry satisfies a prerequisite and occupies a slot throughout the first hold.
@@ -2429,7 +2715,82 @@ void jump_casualties(const std::shared_ptr<const LandTerrain>& terrain) {
     casualty(starter, 1);
 }
 
+// #10887: a free-standing console structure needs passable ground under its whole footprint and no other footprint.
+void console_site_checks() {
+    std::vector<std::string> picture(12, std::string(12, '.'));
+    picture[6][8] = '#';
+    picture[2][2] = '~';
+    const auto field = make_field(picture);
+    const auto dry = walker | infantry; // every class of the fixture without water
+    LandSessionContent::PadBodyBinding large;
+    large.type = 1; large.half_x = whole(50); large.half_y = whole(30);
+    auto small = large;
+    small.type = 2; small.half_x = small.half_y = whole(5);
+    const auto at_point = [](std::int64_t x, std::int64_t y) {
+        UnitState unit{1, 1, 1, {whole(x), whole(y), {}}, {}, {}};
+        unit.rotation.w = whole(1);
+        return unit;
+    };
+    const auto passable = [&](std::int64_t x, std::int64_t y) {
+        return session_detail::land_site_passable(at_point(x, y), large, field.occupancy, dry);
+    };
+    expect(passable(110, 70), "open ground admits a structure");
+    expect(!passable(120, 120), "a wall under the footprint refuses it, away from the centre");
+    expect(!passable(80, 60), "water under the footprint refuses it");
+    expect(!passable(10, 120), "a footprint leaving the map is refused");
+    const auto overlap = [&](std::int64_t x, const LandSessionContent::PadBodyBinding& body) {
+        return session_detail::land_sites_overlap(at_point(x, 100), body, at_point(100, 100), large).value_or(true);
+    };
+    expect(overlap(130, small), "a small structure inside a large one overlaps");
+    expect(overlap(190, large), "two large footprints overlap before their centres do");
+    expect(!overlap(200, large) && !overlap(160, small), "footprints that only touch or are apart do not overlap");
+}
+
+// #10887: the order path admits only clear ground, whatever wider passabilities the movement classes of the map admit.
+void console_ground_contracts() {
+    constexpr std::uint32_t steep = 16, impassable = 32, obstacle = 64;
+    constexpr TypeId structure_type = 900;
+    LandTerrainInput input;
+    input.width = 48; input.height = 40; input.spacing = whole(20);
+    input.movement_masks = {{"walker", walker}, {"infantry", infantry}, {"Flying", walker | steep | obstacle},
+        {"BombingRun", walker | steep | obstacle | impassable}};
+    input.heights.resize(input.width * input.height);
+    input.surfaces.resize(input.width * input.height);
+    input.passability.assign(input.width * input.height, clear);
+    // One cell a corner of the footprint reaches, not the one under its centre.
+    const auto block = [&](std::int64_t x, std::uint32_t bits) {
+        input.passability[static_cast<std::size_t>(480 / 20) * input.width + static_cast<std::size_t>((x + 20) / 20)] = bits;
+    };
+    block(400, steep);
+    block(500, impassable);
+    block(600, obstacle);
+    const auto terrain = std::make_shared<const LandTerrain>(take(LandTerrain::build(std::move(input))));
+    auto scene = make_scene(terrain, Mode{});
+    scene.setup.debug_permitted = true;
+    scene.content.land.console_structures = {{structure_type, whole(30), whole(30), units::LandCollisionGroup::high_obstacle}};
+    DurabilityProfile health;
+    health.type_id = structure_type; health.max_hull = whole(100);
+    scene.content.durability.profiles.push_back(health);
+    const sim::InlineExecutor serial;
+    const auto placed = [&](std::int64_t x) {
+        auto session = take(TacticalSession::create(scene.setup, scene.content));
+        const auto id = session.next_entity_id();
+        PlayerCommand command{{0, 1, 1}, {}, ScriptCreateObjectPayload{
+            structure_type, 1, {whole(x), whole(460), {}}, console_spawn_reference(1)}};
+        command.debug = true;
+        must(session.submit(command));
+        take(session.step(serial));
+        return session.unit_state(id).has_value();
+    };
+    expect(placed(800), "open clear ground admits a console structure");
+    expect(!placed(400), "a cliff cell under the footprint refuses it");
+    expect(!placed(500), "an Impassable cell under the footprint refuses it");
+    expect(!placed(600), "an obstacle cell under the footprint refuses it");
+}
+
 void contracts() {
+    console_site_checks();
+    console_ground_contracts();
     auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
     live_landing_contracts(field.terrain);
     const sim::InlineExecutor serial;
@@ -2541,6 +2902,13 @@ void contracts() {
     }
     whole_company_fit(field.terrain);
     deploy_card_unload(field.terrain);
+    auto vehicles = mixed_scene(field.terrain, "BBB", 1U);
+    for (auto& source : vehicles.content.land.companies.front().company.members) source.kind = units::LandObjectKind::vehicle;
+    auto& vehicle = vehicles.content.land.companies.front();
+    for (auto& body : vehicle.members) {
+        body.hard_x = whole(12); body.hard_y = whole(10); body.formation_spacing = whole(1);
+    }
+    check_unload(vehicles, "BBB", {1, 2, 3});
     mixed_unload(field.terrain, "AABAA", {2, 3, 5});
     mixed_unload(field.terrain, "AABA", {2, 3, 4});
     mixed_unload(field.terrain, "BAA", {1, 3});
@@ -3193,6 +3561,7 @@ int main() {
     try {
         contracts();
         console_company_contracts();
+        console_hostile_prevention();
         landing_search();
         return checks.finish();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }

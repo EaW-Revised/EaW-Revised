@@ -292,6 +292,27 @@ void WorldUiView::draw_bars(const Frame& frame, const RID canvas_item, const flo
             row += "h" + std::to_string(level);
             y += height * *settings_.health_bar_spacing;
         }
+        if (land && shown.health && rules.selected && frame.live->is_ally_of_local(instance->owner)) {
+            const auto slots = frame.live->land_host_slots(instance->type_id);
+            const auto off = slots ? atlas_region(slot_empty_) : std::nullopt;
+            const auto on = slots ? atlas_region(slot_filled_) : std::nullopt;
+            if (off && on && off->size.x > 0 && slot_scale_ > 0.0F && ui_scale > 0.0F) {
+                std::uint64_t used = 0;
+                for (const auto& passenger : snapshot->land_passengers())
+                    if (passenger.host == candidate.entity) used += passenger.slots;
+                const auto size_px = off->size * (slot_scale_ * ui_scale);
+                const float left = (*screen)[0] - size_px.x * static_cast<float>(slots) * 0.5F;
+                // Clip the loop as well as the drawing for wide modded hosts.
+                const auto first = static_cast<std::uint64_t>(std::max(0.0F, std::floor(-left / size_px.x)));
+                for (auto i = first; i < slots && left + static_cast<float>(i) * size_px.x < frame.viewport[0]; ++i) {
+                    const Rect2 rect(Vector2(left + static_cast<float>(i) * size_px.x, y), size_px);
+                    RenderingServer::get_singleton()->canvas_item_add_texture_rect_region(canvas_item, rect,
+                        art_texture(i < used ? slot_filled_ : slot_empty_), i < used ? *on : *off);
+                }
+                row += "g" + std::to_string(used) + "/" + std::to_string(slots);
+                y += size_px.y;
+            }
+        }
         if (!land_team && frame.live->show_energy_bars() && (shown.health || shown.shield)) {
           if (const auto energy = ui::energy_bar_fraction(durability)) {
             bar(canvas_item, (*screen)[0], y, width, height, *energy, ui::energy_bar_colour);

@@ -17,9 +17,26 @@ std::string AbilityFields::operator()(const std::string_view tag) const {
 }
 
 void Loader::load_unit_abilities(Object& object, UnitType& unit) {
-    // WLAB-01 (#3238): a land object keeps the authored rows of the whole vocabulary; the projectile and object requests of
-    // the space kinds (barrage target, override and spawned projectiles) belong to the later land groups, not to this load.
+    // WLAB-01: land rows request only the projectile overrides consumed by their combat service.
     const bool land = input_.domain == sim::tactical::BattleDomain::land;
+    if (land) for (const auto* list : object.ability_lists("Abilities")) for (const auto& node : list->children) {
+        const bool force = iequals(node.name, "Force_Cloak_Ability");
+        if (!force && !iequals(node.name, "Stealth_Ability")) continue;
+        const AbilityFields read{node};
+        sim::tactical::SpecialAbilityProfile handler;
+        for (const auto& attribute : node.attributes) if (iequals(attribute.name, "Name")) {
+            data::tag_trace::used_attribute(node, attribute.name);
+            handler.name = trim(attribute.value);
+        }
+        handler.kind = sim::tactical::SpecialAbilityKind::stealth;
+        handler.style = sim::tactical::special_activation_style(read("Activation_Style"));
+        if (handler.name.empty() || handler.style != sim::tactical::SpecialActivationStyle::user_input) continue;
+        handler.market_purchase_required = boolean(read("Must_Be_Bought_On_Black_Market")).value_or(false);
+        handler.initially_enabled = boolean(read("Initially_Enabled"));
+        handler.service_interval = sim::tactical::special_service_interval(handler.kind);
+        load_special_stealth(unit, handler, read);
+        unit.special_abilities.push_back(std::move(handler));
+    }
     for (const auto* data : object.ability_lists("Unit_Abilities_Data")) {
         for (const auto& node : data->children) {
             if (!iequals(node.name, "Unit_Ability")) continue;
@@ -129,10 +146,11 @@ void Loader::load_unit_abilities(Object& object, UnitType& unit) {
                 } else if (iequals(child.name, "Projectile_Types_Override")) {
                     data::tag_trace::used(child);
                     ability.projectile_override = value;
-                    if (!land) want_projectile(value);
+                    if (!land || ability.type == "MAXIMUM_FIREPOWER" || ability.type == "BARRAGE") want_projectile(value);
                 } else if ((ability.type == "HARMONIC_BOMB" || ability.type == "WEAKEN_ENEMY" || ability.type == "SELF_DESTRUCT"
+                    || (land && ability.type == "AREA_EFFECT_CONVERT")
                     || ability.type == "FOW_REVEAL_PING"
-                    || (!land && (ability.type == "TARGETED_INVULNERABILITY" || ability.type == "AREA_EFFECT_HEAL"))) // #10843
+                    || ability.type == "TARGETED_INVULNERABILITY" || (!land && ability.type == "AREA_EFFECT_HEAL")) // WLAB-25, #10843
                     && iequals(child.name, "Spawned_Object_Type")) {
                     data::tag_trace::used(child);
                     ability.spawned_object = value;
@@ -144,7 +162,8 @@ void Loader::load_unit_abilities(Object& object, UnitType& unit) {
                             || (ability.type == "SELF_DESTRUCT" && names_unit_class(value)))) {
                         ability.spawned_game_object = true;
                         enqueue(value, UnitKind::ship);
-                    } else if (!land) want_projectile(value);
+                    } else if (!land || ability.type == "FOW_REVEAL_PING"
+                        || ability.type == "TARGETED_INVULNERABILITY") want_projectile(value);
                 } else if (ability.type == "HARMONIC_BOMB" && iequals(child.name, "Bomb_Countdown_Seconds")) {
                     data::tag_trace::used(child);
                     ability.bomb_countdown_seconds = real(unit.id, child.name, value);
@@ -191,6 +210,25 @@ void Loader::load_unit_abilities(Object& object, UnitType& unit) {
                 }
             }
             if (ability.type.empty()) report_.missing(unit.id, "Unit_Ability", {}, "ability has no Type");
+            if (land && ability.type == "SHIELD_FLARE" && !ability.gui_activated_ability_name.empty()) {
+                for (const auto* list : object.ability_lists("Abilities")) for (const auto& nested : list->children) {
+                    if (!iequals(nested.name, "Shield_Flare_Ability")) continue;
+                    const AbilityFields read{nested};
+                    const auto name = std::find_if(nested.attributes.begin(), nested.attributes.end(), [&](const auto& key) {
+                        return iequals(key.name, "Name") && iequals(trim(key.value), ability.gui_activated_ability_name);
+                    });
+                    if (name == nested.attributes.end() || !iequals(read("Activation_Style"), "User_Input")
+                        || boolean(read("Initially_Enabled")) == false || boolean(read("Must_Be_Bought_On_Black_Market")) == true)
+                        continue;
+                    data::tag_trace::used(nested);
+                    data::tag_trace::used_attribute(nested, name->name);
+                    const auto radius = real(unit.id, "Damage_Radius", read("Damage_Radius"));
+                    const auto damage = real(unit.id, "Max_Damage_Per_Victim", read("Max_Damage_Per_Victim"));
+                    const auto charge = real(unit.id, "Charge_Up_Seconds", read("Charge_Up_Seconds"));
+                    if (radius && damage && charge)
+                        ability.shield_flare = sim::tactical::ShieldFlareProfile{*radius, *damage, *charge};
+                }
+            }
             if (!land && iequals(ability.type, "BARRAGE")) enqueue("Dummy_Barrage_Target", UnitKind::ship);
             unit.abilities.push_back(std::move(ability));
         }
@@ -275,9 +313,13 @@ void Loader::load_buzz_droids_ability(UnitType& unit, const std::string& name, c
     }
 }
 
-bool Loader::load_special_ability(UnitType& unit, const std::string& name, const AbilityFields& child_text) {
+bool Loader::load_special_ability(UnitType& unit, const std::string& name, const AbilityFields& child_text,
+    const bool land_body) {
     const auto& node = child_text.node;
+    using Kind = sim::tactical::SpecialAbilityKind;
     const auto special_kind = sim::tactical::special_ability_kind(node.name);
+    if ((special_kind == Kind::force_sight || special_kind == Kind::repair)
+        && input_.domain != sim::tactical::BattleDomain::land) return false;
     // WSH-10: retain automatic healers for this domain; multiplayer admission is a session decision.
     if (special_kind == sim::tactical::SpecialAbilityKind::force_healing
         && !sim::tactical::automatic_ability_style(
@@ -344,6 +386,24 @@ bool Loader::load_special_ability(UnitType& unit, const std::string& name, const
             unit.id, "Applicable_Unit_Categories", report_);
         special.filter.excluded_categories = enum_bits(tables_.categories, mask(child_text("Excluded_Unit_Categories")),
             unit.id, "Excluded_Unit_Categories", report_);
+        if (special_kind == Kind::force_sight || special_kind == Kind::repair) {
+            if (special.style != sim::tactical::SpecialActivationStyle::user_input) return false;
+            auto& channel = special.land_channel.emplace();
+            if (special_kind == Kind::force_sight) {
+                constexpr auto tag = "Force_Sight_Duration_In_Secs";
+                const auto seconds = real(unit.id, tag, child_text(tag)).value_or(Fixed{});
+                const auto bounded = std::clamp(seconds.raw(), std::int64_t{0},
+                    Fixed::scale * sim::tactical::max_ability_frames / sim::tactical::logical_frames_per_second);
+                channel.active_frames = static_cast<std::uint32_t>(bounded * sim::tactical::logical_frames_per_second / Fixed::scale);
+            } else {
+                const auto member = child_text("Team_Member_With_Ability");
+                if (!member.empty()) channel.team_member = assets::object_type_crc(member);
+                constexpr auto min_tag = "Activation_Min_Range";
+                constexpr auto max_tag = "Activation_Max_Range";
+                channel.min_range = real(unit.id, min_tag, child_text(min_tag)).value_or(Fixed{});
+                channel.max_range = real(unit.id, max_tag, child_text(max_tag)).value_or(Fixed{});
+            }
+        }
         load_special_healing(unit, special, child_text);
         if (special_kind == sim::tactical::SpecialAbilityKind::force_healing) {
             UnitType::HealingBlob blob;
@@ -379,8 +439,8 @@ bool Loader::load_special_ability(UnitType& unit, const std::string& name, const
         load_special_redirect(unit, special, child_text);
         // WRB-01, WABS-01: no object class is tested (debug build), so every space object with its own body takes the handler,
         // whatever its element (a GenericHeroUnit ship, a mod's station or transport). A carried hero has no body and
-        // is never hit. Land content still takes SpaceUnit and UniqueUnit only.
-        if (!sim::tactical::takes_blaster_damage(special_kind) || iequals(unit.xml_type, "SpaceUnit")
+        // is never hit. On land only physical bodies opt into the Take_Damage reader.
+        if (land_body || !sim::tactical::takes_blaster_damage(special_kind) || iequals(unit.xml_type, "SpaceUnit")
             || iequals(unit.xml_type, "UniqueUnit")
             || (input_.domain == sim::tactical::BattleDomain::space && !unit.model.empty()))
             unit.special_abilities.push_back(std::move(special));
@@ -399,16 +459,43 @@ bool AbilityFields::only_unique_fields(std::initializer_list<std::string_view> n
     });
 }
 
-// GroundVehicle passives use the separate land body reader below.
-// WRB-01..06. Take_Damage runs at impact on the physical vehicle.
+// WRB-01..06, WLAB-59: impact handlers run on the physical body in authored order.
 void Loader::load_land_reflectors(Object& object, UnitType& unit) {
     for (const auto* abilities : object.ability_lists("Abilities")) for (const auto& node : abilities->children) {
-        if (!iequals(node.name, "Redirect_Blaster_Ability")) continue;
+        const auto kind = sim::tactical::special_ability_kind(node.name);
         const AbilityFields read{node};
+        const auto load_named = [&] {
+            for (const auto& attribute : node.attributes) if (iequals(attribute.name, "Name")) {
+                data::tag_trace::used_attribute(node, attribute.name);
+                const auto name = trim(attribute.value);
+                if (!name.empty()) load_special_ability(unit, name, read, true);
+                break;
+            }
+        };
+        if ((kind == sim::tactical::SpecialAbilityKind::laser_defense || kind == sim::tactical::SpecialAbilityKind::maximum_firepower)
+            && iequals(read("Activation_Style"), "User_Input")) {
+            load_named();
+            continue;
+        }
+        if (!sim::tactical::takes_blaster_damage(kind)) continue;
+        if (!iequals(read("Activation_Style"), "Take_Damage")) continue;
+        const auto enabled = read("Initially_Enabled");
+        if (enabled.empty() || boolean(enabled) == true) {
+            if (!read.only_unique_fields({"Activation_Style", "Initially_Enabled", "Redirect_Chance", "Block_Chance",
+                    "Turn_To_Face_Unblockable_Shots", "Applicable_Unit_Categories", "Applicable_Unit_Types",
+                    "Excluded_Unit_Categories", "Excluded_Unit_Types", "Reaction_Arc_In_Degrees",
+                    "Max_Projectile_Redirection_Angle_In_Degrees", "SFXEvent_Activate", "Absorb_Chance",
+                    "Damage_Absorb_Percentage", "Damage_Absorb_Amount"})) continue;
+            load_named();
+            continue;
+        }
+        // Keep paid research on its stricter admission path.
+        if (input_.campaign_scene || !iequals(unit.xml_type, "GroundVehicle")
+            || kind != sim::tactical::SpecialAbilityKind::redirect_blaster) continue;
         if (!read.only_unique_fields({"Activation_Style", "Initially_Enabled", "Redirect_Chance", "Block_Chance",
                 "Turn_To_Face_Unblockable_Shots", "Applicable_Unit_Categories", "Applicable_Unit_Types",
                 "Reaction_Arc_In_Degrees", "Max_Projectile_Redirection_Angle_In_Degrees", "SFXEvent_Activate"})) continue;
-        if (!iequals(read("Activation_Style"), "Take_Damage") || boolean(read("Initially_Enabled")) != false
+        if (boolean(enabled) != false
             || number(read("Redirect_Chance")) != Fixed{} || boolean(read("Turn_To_Face_Unblockable_Shots")) != false
             || !read("Applicable_Unit_Types").empty()) continue;
         sim::tactical::SpecialAbilityProfile handler;
@@ -431,10 +518,19 @@ void Loader::load_land_reflectors(Object& object, UnitType& unit) {
     }
 }
 
-void Loader::load_land_income_abilities(Object& object, UnitType& unit) {
+void Loader::load_land_nested_abilities(Object& object, UnitType& unit) {
+    using Kind = sim::tactical::SpecialAbilityKind;
+    if (std::any_of(unit.abilities.begin(), unit.abilities.end(),
+            [](const auto& ability) { return iequals(ability.type, "TARGETED_REPAIR"); }))
+        unit.land_repairing_frames = land_ability_clip_frames(unit, object, "repairing");
     for (const auto* abilities : object.ability_lists("Abilities")) {
         for (const auto& node : abilities->children) {
-            if (!iequals(node.name, "Income_Stream_Ability") && !iequals(node.name, "Income_Stream_Mod_Ability")) continue;
+            const bool combat_bonus = iequals(node.name, "Combat_Bonus_Ability");
+            const bool healing = iequals(node.name, "Force_Healing_Ability");
+            const auto kind = sim::tactical::special_ability_kind(node.name);
+            const bool channel = kind == Kind::force_sight || kind == Kind::repair;
+            if (!combat_bonus && !healing && !channel && !iequals(node.name, "Income_Stream_Ability") && !iequals(node.name, "Income_Stream_Mod_Ability")
+                && !iequals(node.name, "Battlefield_Modifier_Ability") && !iequals(node.name, "Enhance_Defense_Ability")) continue;
             std::string name;
             for (const auto& attribute : node.attributes) {
                 if (iequals(attribute.name, "Name")) {
@@ -442,8 +538,150 @@ void Loader::load_land_income_abilities(Object& object, UnitType& unit) {
                     name = attribute.value;
                 }
             }
-            load_bonus_abilities(object, unit, name, AbilityFields{node});
+            const AbilityFields fields{node};
+            if (healing || channel) {
+                const auto count = unit.special_abilities.size();
+                if (load_special_ability(unit, name, fields) && kind == Kind::force_sight && unit.special_abilities.size() != count) {
+                    unit.special_abilities.back().land_channel->windup_frames
+                        = land_ability_clip_frames(unit, object, "force_reveal_begin");
+                }
+                continue;
+            }
+            // WHE-13: the combat handler supplies the ordinary tactical recipient filter.
+            const auto prior = unit.special_abilities.size();
+            if (combat_bonus && (!load_special_ability(unit, name, fields) || unit.special_abilities.size() == prior))
+                continue;
+            load_bonus_abilities(object, unit, name, fields);
+            if (combat_bonus) unit.special_abilities.pop_back(); // the command ledger owns these automatic rows
         }
+    }
+}
+
+// WLAB-44..46: player casts only. The target-count curve belongs to automatic Whirlwind.
+void Loader::load_land_attacks(Object& object, UnitType& unit) {
+    using Kind = sim::tactical::AbilityKind;
+    for (const auto* list : object.ability_lists("Abilities")) for (const auto& node : list->children) {
+        sim::tactical::LandAttackProfile attack;
+        if (iequals(node.name, "Force_Telekinesis_Ability")) attack.kind = Kind::force_telekinesis;
+        else if (iequals(node.name, "Force_Whirlwind_Ability")) attack.kind = Kind::force_whirlwind;
+        else if (iequals(node.name, "Force_Lightning_Ability")) attack.kind = Kind::force_lightning;
+        else if (iequals(node.name, "Earthquake_Attack_Ability")) attack.style = sim::tactical::LandAttackStyle::earthquake;
+        else if (iequals(node.name, "Generic_Attack_Ability")) attack.style = sim::tactical::LandAttackStyle::generic;
+        else if (iequals(node.name, "Eat_Attack_Ability")) attack.style = sim::tactical::LandAttackStyle::eat;
+        else if (iequals(node.name, "Arc_Sweep_Attack_Ability")) attack.style = sim::tactical::LandAttackStyle::sweep;
+        else if (iequals(node.name, "Stun_Ability")) attack.kind = Kind::stun;
+        else if (iequals(node.name, "Drain_Life_Ability")) attack.kind = Kind::drain_life;
+        else continue;
+        const AbilityFields field{node};
+        for (const auto& attr : node.attributes) if (iequals(attr.name, "Name")) {
+            data::tag_trace::used_attribute(node, attr.name);
+            attack.name = trim(attr.value);
+        }
+        const bool charged = attack.kind == Kind::drain_life && iequals(field("Activation_Style"), "Special_Attack");
+        if (attack.name.empty() || !boolean(field("Initially_Enabled")).value_or(true)) continue;
+        if (attack.kind == Kind::none) {
+            const auto style = field("Activation_Style");
+            if (!style.empty() && !iequals(style, "Special_Attack")) continue;
+        } else if (!charged && (!iequals(field("Activation_Style"), "User_Input")
+            || std::none_of(unit.abilities.begin(), unit.abilities.end(), [&](const auto& row) {
+                return sim::tactical::land_ability_kind(row.type) == attack.kind
+                    && iequals(row.gui_activated_ability_name, attack.name);
+            }))) continue;
+        const auto read = [&](const char* tag) {
+            const auto value = field(tag);
+            return value.empty() ? std::optional<Fixed>{} : real(unit.id, tag, value);
+        };
+        const auto frames = [&](const char* tag, bool truncate = false) {
+            const auto raw = read(tag).value_or(Fixed{}).raw();
+            if (raw <= 0) return std::uint32_t{};
+            constexpr auto rate = sim::tactical::logical_frames_per_second;
+            const auto count = raw / Fixed::scale * rate + (raw % Fixed::scale * rate + (truncate ? 0 : Fixed::scale / 2)) / Fixed::scale;
+            return static_cast<std::uint32_t>(std::clamp<std::int64_t>(count, truncate ? 0 : 1, std::numeric_limits<std::uint32_t>::max()));
+        };
+        attack.range.activation_min = read("Activation_Min_Range");
+        attack.range.activation_max = read("Activation_Max_Range");
+        attack.amount = read("Damage_Amount").value_or(Fixed{});
+        const auto types = [&](const char* tag) {
+            std::vector<sim::tactical::TypeId> ids;
+            for (const auto& id : tokens(field(tag))) ids.push_back(assets::object_type_crc(id));
+            std::sort(ids.begin(), ids.end());
+            ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+            return ids;
+        };
+        attack.filter.applicable_types = types("Applicable_Unit_Types");
+        attack.filter.excluded_types = types("Excluded_Unit_Types");
+        attack.filter.applicable_categories = enum_bits(tables_.categories, mask(field("Applicable_Unit_Categories")),
+            unit.id, "Applicable_Unit_Categories", report_);
+        attack.filter.excluded_categories = enum_bits(tables_.categories, mask(field("Excluded_Unit_Categories")),
+            unit.id, "Excluded_Unit_Categories", report_);
+        using Style = sim::tactical::LandAttackStyle;
+        if (attack.style == Style::generic || attack.style == Style::eat || attack.style == Style::sweep) {
+            attack.percentage = read("Damage_Percentage").value_or(Fixed{});
+            attack.chance = read("Activation_Chance").value_or(Fixed{});
+            const auto speed = read("Attack_Animation_Speedup").value_or(Fixed::from_raw(Fixed::scale));
+            if (speed <= Fixed{} || attack.chance <= Fixed{}) continue;
+            const auto frame = [&](const char* tag) {
+                Fixed adjusted;
+                const auto n = read(tag);
+                if (!n || !sim::math::try_divide(*n, speed, adjusted) || adjusted <= Fixed{}) return std::uint32_t{};
+                return static_cast<std::uint32_t>(std::min<std::int64_t>(1 + (adjusted.raw() - 1) / Fixed::scale,
+                    std::numeric_limits<std::uint32_t>::max()));
+            };
+            if (attack.style == Style::generic) attack.damage_frame = frame("Damage_Frame_Number");
+            if (attack.style == Style::eat) {
+                attack.damage_frame = frame("Target_Destruction_Frame");
+                attack.attach_frame = frame("Attachment_Frame");
+                attack.heal_amount = read("Health_Per_Victim").value_or(Fixed{});
+                if (attack.attach_frame > attack.damage_frame) continue;
+            }
+            if (attack.style == Style::sweep) {
+                attack.damage_frame = frame("Begin_Applying_Damage_Frame");
+                attack.arc_min = read("Arc_Min_Range").value_or(Fixed{});
+                attack.arc_max = read("Arc_Max_Range").value_or(Fixed{});
+                const auto degrees = read("Arc_Width_In_Degrees").value_or(Fixed{});
+                attack.arc_width = Fixed::from_raw(degrees.raw() / 360);
+                attack.travel = frames("Damage_Sweep_Time_In_Secs");
+                attack.reverse_sweep = boolean(field("Apply_Damage_Right_To_Left")).value_or(false);
+                if (attack.arc_max < attack.arc_min || attack.arc_width <= Fixed{}) continue;
+            }
+        } else if (attack.kind == Kind::force_telekinesis || attack.style == Style::earthquake) {
+            attack.percentage = read("Damage_Percentage").value_or(Fixed{});
+            attack.interval = frames("Damage_Interval_In_Secs");
+            attack.chance = read("Activation_Chance").value_or(Fixed{});
+            attack.terminate_on_move = boolean(field("Terminate_Effect_On_Move_Command")).value_or(false);
+            if (!attack.interval || attack.chance <= Fixed{} || (attack.percentage <= Fixed{} && attack.amount <= Fixed{})) continue;
+        } else if (attack.kind == Kind::force_lightning) {
+            attack.radius = read("Lightning_Targets_Radius").value_or(Fixed{});
+            const auto count = read_integer(field("Lightning_Max_Targets"), report_, unit.id, "Lightning_Max_Targets");
+            attack.max_victims = count && *count > 0 ? static_cast<std::uint32_t>(*count) : 1U; // WLAB-43
+        } else if (attack.kind == Kind::stun) {
+            attack.radius = read("Stun_Range").value_or(Fixed{});
+            attack.travel = frames("Stun_Travel_Time_In_Secs");
+            attack.duration = frames("Stun_Time_In_Secs", true);
+            if (attack.radius <= Fixed{} || !attack.duration) continue;
+        } else if (attack.kind == Kind::drain_life) {
+            if (charged) {
+                attack.charge_frames = frames("Charging_Time_In_Seconds", true);
+                if (!attack.charge_frames) continue;
+            }
+            attack.radius = read("Drain_Radius").value_or(Fixed{});
+            attack.duration = frames("Duration_In_Seconds", true);
+            attack.heal = boolean(field("Should_Heal")).value_or(false);
+            if (const auto count = field("Max_Drain_Victims"); !count.empty()) {
+                const auto parsed = read_integer(count, report_, unit.id, "Max_Drain_Victims");
+                if (!parsed || *parsed <= 0) continue;
+                attack.max_victims = static_cast<std::uint32_t>(*parsed);
+            }
+            const auto dps = read("Damage_Per_Second").value_or(Fixed{});
+            attack.amount = Fixed::from_raw(dps.raw() / sim::tactical::logical_frames_per_second);
+            if (attack.amount <= Fixed{} || attack.radius <= Fixed{} || !attack.duration) continue;
+        } else {
+            attack.radius = read("Damage_Range").value_or(Fixed{});
+            attack.travel = frames("Travel_Time_In_Secs");
+            if (attack.radius <= Fixed{} || attack.amount <= Fixed{}) continue;
+        }
+        data::tag_trace::used(node);
+        unit.land_attacks.push_back(std::move(attack));
     }
 }
 
@@ -475,6 +713,7 @@ void Loader::load_land_weapon_swap(Object& object, UnitType& unit) {
                 continue;
             }
             swap.weapon_index = static_cast<std::uint32_t>(*index);
+            swap.market_purchase_required = boolean(child_text("Must_Be_Bought_On_Black_Market")).value_or(false);
             swap.initially_enabled = boolean(child_text("Initially_Enabled")).value_or(true);
             swap.automatic = sim::tactical::automatic_ability_style(
                 sim::tactical::special_activation_style(child_text("Activation_Style")), input_.domain, true);

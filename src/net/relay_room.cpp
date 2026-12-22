@@ -532,6 +532,10 @@ void RoomService::poll(Time now) {
         auto& room = found->second;
         if (now >= lease_end(room)) { close_room(id, lease_end(room) >= lease_hard_end(room) ? lease_ended_at_maximum : lease_not_renewed, false); continue; }
         bool changed = false;
+        // #11147: a lost seat of a started match stays free for its player as long as somebody is in the room. Its hold only
+        // bounds how long a room with nobody attached waits for them.
+        const bool occupied = std::any_of(room.slots.begin(), room.slots.end(), [](const Slot& slot) {
+            return slot.state == State::attached || slot.attaching; });
         for (std::uint32_t i = 0; i < room.capacity; ++i) {
             auto& slot = room.slots[i];
             if (slot.state == State::reserved && !slot.attaching && slot.reserver != 0 && now >= slot.deadline) {
@@ -541,7 +545,7 @@ void RoomService::poll(Time now) {
             } else if (slot.attaching && !slot.turn_key.empty() && now >= slot.turn_deadline) {
                 sink_.warn(error(1556, "TURN credentials were not ready in time; room member continues without relay candidates"));
                 finalize_attach(room, i, {}, now, slot.reply);
-            } else if (slot.state == State::held && !slot.attaching && now >= slot.deadline) {
+            } else if (!occupied && slot.state == State::held && now >= slot.deadline) {
                 revoke_issued(slot);
                 slot.state = State::left; slot.capability.clear(); changed = true;
             }

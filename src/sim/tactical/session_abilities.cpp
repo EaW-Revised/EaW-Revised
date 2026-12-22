@@ -207,7 +207,10 @@ bool TacticalSession::Impl::heal_in_range(const LiveUnit& source, const LiveUnit
 }
 
 bool TacticalSession::Impl::heal_source_serves(const LiveUnit& source) const {
-    return !source.durability || source.durability->hull.raw() > 0;
+    // WSH-06: skip before claiming the next service deadline.
+    return (!source.durability || source.durability->hull.raw() > 0)
+        && (!land || (!land->garrison_hiding(source.state.entity_id)
+            && !land_force_disabled(source.state.entity_id, completed_tick)));
 }
 
 std::optional<PlayerId> TacticalSession::Impl::healing_player(const PlayerId owner) const {
@@ -277,6 +280,7 @@ core::Result<void> TacticalSession::Impl::service_healing(std::vector<LiveUnit>&
                     const auto& candidate = units[target];
                     const auto* fighting = combat.find(candidate.state.type_id);
                     if (scratch.fractions[target].raw() >= math::Fixed::scale || !fighting
+                        || (land && (!fighting->living_projectile_collision || !fighting->collision))
                         || !allied(*served, candidate.state.owner)
                         || !special_type_matches(handler.filter, candidate.state.type_id, fighting->category_bits)
                         || !in_range(source, candidate, handler.heal_range)) continue;
@@ -360,7 +364,8 @@ core::Result<void> TacticalSession::Impl::select_passive_damage(const UnitStage&
                 auto lowest = math::Fixed::from_raw(math::Fixed::scale);
                 for (const auto* candidate : units) {
                     if (candidate == &source || !candidate->durability || candidate->durability->hull.raw() <= 0
-                        || arriving.contains(candidate->state.entity_id)) continue;
+                        || arriving.contains(candidate->state.entity_id)
+                        || (land && land->garrison_hiding(candidate->state.entity_id))) continue;
                     const auto* fighting = combat.find(candidate->state.type_id);
                     const auto* health = health_profile(*candidate);
                     if (!fighting || !health || !players_hostile(snapshot_players, *served, candidate->state.owner)
@@ -462,8 +467,12 @@ bool TacticalSession::Impl::beam_in_range(const LiveUnit& source, const LiveUnit
     const math::Vec2 delta{dx.value(), dy.value()};
     math::Fixed distance{};
     if (!math::try_length(delta, distance)) return false;
+    // WHE-58 / AT-10: the target type's single-axis hard extents, as the ordinary range test reads them.
+    std::optional<std::pair<math::Fixed, math::Fixed>> extents;
+    if (const auto* geometry = combat.footprint(target.state.type_id)) extents = detail::targeting_extents(*geometry);
+    else if (const auto* footprint = motion.footprint(target.state.type_id)) extents = {{footprint->x_extent, footprint->y_extent}};
     math::Fixed extent{};
-    if (const auto* footprint = motion.footprint(target.state.type_id)) {
+    if (extents) {
         const auto facing = math::to_matrix(target.state.rotation, {});
         if (!facing) return false;
         math::Fixed alignment{};
@@ -471,7 +480,7 @@ bool TacticalSession::Impl::beam_in_range(const LiveUnit& source, const LiveUnit
         const auto threshold = math::multiply(distance, math::Fixed::from_raw(7071 * math::Fixed::scale / 10000));
         if (!threshold) return false;
         extent = (alignment.raw() > threshold.value().raw() || alignment.raw() < -threshold.value().raw())
-            ? footprint->x_extent : footprint->y_extent;
+            ? extents->first : extents->second;
     }
     // WHE-58: compare adjusted distance, avoiding overflow of authored limit + extent.
     const auto adjusted = math::subtract(distance, extent);
@@ -528,12 +537,8 @@ AbilitySwitch TacticalSession::Impl::lock_beam(LiveUnit& source, const EntityId 
     return switched;
 }
 
-bool TacticalSession::Impl::space_locomotor(const TypeId type) const {
-    return std::binary_search(motion.hyperspace_cancel_types.begin(), motion.hyperspace_cancel_types.end(), type);
-}
-
 void TacticalSession::Impl::hold_laser_target(LiveUnit& source, const EntityId target) const {
-    if (!source.combat || space_locomotor(source.state.type_id)) return;
+    if (!source.combat || motion.space_locomotor(source.state.type_id)) return;
     source.combat->attack_target = target;
     source.combat->attack_hardpoint = no_hardpoint;
     source.combat->direct = true;
@@ -1766,6 +1771,13 @@ std::vector<AbilityStatus> TacticalSession::Impl::ability_statuses(const LiveUni
             status.position = slot.position;
             status.active = slot.active;
             status.ready = ability_ready(ability, slot, gate, tick);
+            const bool cloak = ability.kind == AbilityKind::stealth || ability.kind == AbilityKind::force_cloak;
+            if (land && status.ready && !slot.active
+                && (ability.kind == AbilityKind::sprint || ability.kind == AbilityKind::jet_pack
+                    || ability.kind == AbilityKind::rocket_attack || ability.kind == AbilityKind::stim_pack
+                    || ability.kind == AbilityKind::swap_weapons || ability.kind == AbilityKind::power_to_weapons || cloak))
+                status.ready = land_member_ready(unit, profile, index, tick)
+                    && (!cloak || ordinary_handler_ready(unit, ability, named_ability_locks, SpecialAbilityKind::stealth));
             if (ability.kind == AbilityKind::laser_defense)
                 status.ready = status.ready && ordinary_handler_ready(unit, ability, named_ability_locks,
                     SpecialAbilityKind::laser_defense);

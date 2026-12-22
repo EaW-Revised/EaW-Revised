@@ -15,8 +15,11 @@
 #include "eawr/data/xml_fwd.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/presentation/audio/ability_history.hpp"
+#include "eawr/presentation/animation/land_locomotion_clips.hpp"
+#include "eawr/presentation/audio/animation_sfx.hpp"
 #include "eawr/presentation/audio/projectile_history.hpp"
 #include "eawr/presentation/audio/sfx.hpp"
+#include "eawr/sim/tactical/land_terrain.hpp"
 #include "eawr/presentation/audio/land_ambient.hpp"
 #include "eawr/presentation/audio/announcements.hpp"
 #include "eawr/presentation/audio/health_warning.hpp"
@@ -130,6 +133,8 @@ public:
     void release();
     // RP-05: the local player pressed the retreat button and the request was refused.
     void retreat_refused(sim::tactical::RetreatRefusal refusal);
+    // WGUI-66: an urgent advisor line's popup opened.
+    void advisor_urgent();
     void loading_complete();
     // The preload's file reads run on their own threads from prepare() on (no `queue`): the loading code calls
     // pump_loading() often (it publishes finished buffers on this thread, in the order the files were requested,
@@ -221,6 +226,25 @@ private:
     std::vector<LandAmbientLoop> marker_loops_;
     std::map<sim::EntityId, LandAmbientLoop> land_ambient_loops_;
     std::optional<std::uint64_t> land_ambient_tick_;
+    std::uint64_t land_flyby_through_{};
+    // AnimationSFXMaps.txt (walker footsteps, hydraulics, vehicle motors): the rows by clip stem, and the cues
+    // of the rows that belong to a land model of this battle, by lowercase event name or SurfaceFX trigger.
+    audio::AnimationSfxMap animation_sfx_;
+    std::map<std::string, const audio::SfxEvent*, std::less<>> animation_cues_;
+    // By WLEN-32 surface ID; surface 0 is the `default` row, which unnamed surfaces also use.
+    struct SurfaceCues final { std::array<const audio::SfxEvent*, audio::surface_names.size()> by_surface{}; };
+    std::map<std::string, SurfaceCues, std::less<>> surface_cues_;
+    audio::SurfaceSoundMap surface_sounds_; // SurfaceFX name -> SoundFX_Name per Surface_Settings row, while preparing
+    std::uint64_t animation_sounds_played_{};
+    std::map<std::string, std::uint64_t> animation_clips_played_; // cues per .ala stem, for the report
+    std::size_t land_animation_logged_{}; // animation rows within land_sfx_rows_
+    void present_death_clip_sounds(const LiveSessionView& live);
+    std::uint64_t death_clip_heard_{}; // the last death clip span played
+    std::set<sim::EntityId> death_heard_; // destroyed units the listener saw up to the kill
+    // The rows one clip span crosses; `ground` is the unit's simulation position, for the footstep surface.
+    void present_animation_sounds(sim::EntityId attached, const std::string& clip, audio::AnimationClipSpan span,
+                                  const audio::Vec3& at, const sim::tactical::LandTerrain* terrain,
+                                  sim::math::Fixed ground_x, sim::math::Fixed ground_y);
     void present_land_music(const LiveSessionView& live, const LiveSessionView::BattleFrame& battle, sim::tactical::PlayerId local);
     void present_reached_audio(const LiveSessionView& live, const LiveSessionView::BattleFrame& battle, const sim::tactical::PlayerId local);
     void present_combat_audio(const LiveSessionView& live, const LiveSessionView::BattleFrame& battle, const sim::tactical::PlayerId local, const std::vector<BattleEffects::TerminalSound>& terminal_sounds);
@@ -245,7 +269,9 @@ private:
         std::map<std::uint32_t, const audio::SfxEvent*> ability_detonate;
         std::map<std::uint32_t, const audio::SfxEvent*> ability_detonate_armor;
         std::map<std::uint32_t, const audio::SfxEvent*> barrage_detonate;
+        std::map<std::uint32_t, const audio::SfxEvent*> maximum_firepower_detonate;
         std::map<std::uint32_t, const audio::SfxEvent*> barrage_detonate_armor;
+        std::map<std::uint32_t, const audio::SfxEvent*> maximum_firepower_detonate_armor;
         std::map<std::uint32_t, const audio::SfxEvent*> charged_detonate;
         std::map<std::uint32_t, const audio::SfxEvent*> charged_detonate_armor;
         const audio::SfxEvent* blast_activate{};
@@ -424,6 +450,7 @@ private:
     [[nodiscard]] const BuildSounds& build_sounds(const std::string& faction);
     std::map<std::string, BuildSounds> build_sounds_;
     std::array<const audio::SfxEvent*, 4> reinforcement_sounds_{};
+    const audio::SfxEvent* advisor_urgent_{};
     std::array<const audio::SfxEvent*, static_cast<std::size_t>(audio::CommandCue::count)> command_cues_{};
     std::map<sim::EntityId, audio::EventQueue::Handle> pad_loops_;
     struct AbilityLoop final {

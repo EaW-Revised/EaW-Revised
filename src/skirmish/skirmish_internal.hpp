@@ -36,6 +36,10 @@ namespace eawr::skirmish::detail {
 // zero, a negative, a subnormal, an infinity, a NaN or a value past the Q24 range.
 [[nodiscard]] std::optional<std::int64_t> q24_from_binary32_bits(std::uint32_t bits) noexcept;
 
+// MV-51: the move bounds of a space map's bounds record: its camera box (GS-10a), the cube of +-5000 standing in for a
+// missing map box. Nullopt when a corner is not representable in Q24.
+[[nodiscard]] std::optional<sim::tactical::MoveBounds> move_bounds_of(const MapBoundsBits& bounds) noexcept;
+
 // One mini of a chunk payload: its id byte, its size byte, then that many bytes. The first of an id
 // wins (the same as the other chunk readers).
 [[nodiscard]] std::optional<std::span<const std::byte>> mini_of(const std::vector<std::byte>& payload, std::uint8_t id);

@@ -8,6 +8,7 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -98,7 +99,8 @@ public:
 
     // The events after `cursor` for one owner and every screen text and movie request (none for an unknown owner), or, when the reader's cursor has fallen off the
     // front of the window, `incomplete` with the owner's objective state.
-    [[nodiscard]] LiveStoryPresentations after(std::uint64_t cursor, std::optional<sim::galactic::story::Player> owner) const {
+    [[nodiscard]] LiveStoryPresentations after(std::uint64_t cursor, std::optional<sim::galactic::story::Player> owner,
+        const std::set<sim::galactic::story::Player>& human_owners = {}) const {
         LiveStoryPresentations result;
         result.through = cursor_;
         result.incomplete = !rows_.empty() && cursor < rows_.front().cursor - 1;
@@ -106,9 +108,17 @@ public:
         for (const auto& row : rows_) {
             if (row.cursor <= cursor) continue;
             // WST-135: screen text and the command-bar movie go to the local HUD whichever player's plot asked for them.
+            // WST-58: so do the holocron goals and the summary request of a story dialog, but only for a plot whose owner has
+            // no human seat (a campaign's intro plot belongs to a non-playable player; the original opens its summary for the
+            // local player all the same). One human's plot never opens on another human's HUD.
             const auto* request = std::get_if<sim::galactic::story::ConsumerRequest>(&row.event.payload);
-            if (row.event.owner == *owner || (request && (request->consumer == sim::galactic::story::Consumer::text
-                || request->consumer == sim::galactic::story::Consumer::movie)))
+            const bool dialog = std::holds_alternative<sim::galactic::story::GoalChanged>(row.event.payload)
+                || std::holds_alternative<sim::galactic::story::SummaryRequest>(row.event.payload);
+            if (row.event.owner == *owner || (dialog && !human_owners.contains(row.event.owner)) || (request && (request->consumer == sim::galactic::story::Consumer::text
+                || request->consumer == sim::galactic::story::Consumer::movie))
+                // WST-76: a story camera move or selection of a plot no human seat owns reaches the local screen too.
+                || (request && !human_owners.contains(row.event.owner) && (request->reward_name == "POSITION_CAMERA"
+                    || request->reward_name == "SELECT_PLANET" || request->reward_name == "ZOOM_OUT")))
                 result.events.push_back(row);
         }
         if (result.incomplete) {

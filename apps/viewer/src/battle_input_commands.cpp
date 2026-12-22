@@ -478,7 +478,8 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
     if (ability_target_) {
         const auto kind = sim::tactical::ability_kind(ui::ability_name(ability_target_->ability));
         // AB-09 / WAD-38: area abilities accept a world point, including empty space.
-        if (kind == sim::tactical::AbilityKind::weaken_enemy || kind == sim::tactical::AbilityKind::fow_reveal_ping || kind == sim::tactical::AbilityKind::barrage
+        if ((live.options().land && ability_target_->ability == ui::ability_index("JET_PACK"))
+            || kind == sim::tactical::AbilityKind::weaken_enemy || kind == sim::tactical::AbilityKind::fow_reveal_ping || kind == sim::tactical::AbilityKind::barrage
             || kind == sim::tactical::AbilityKind::buzz_droids || kind == sim::tactical::AbilityKind::corrupt_systems) {
             const auto point = ability_point(at, live);
             if (!point) {

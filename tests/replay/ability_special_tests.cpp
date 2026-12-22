@@ -1,4 +1,5 @@
 #include "ability_fixtures.hpp"
+#include "../../src/sim/tactical/combat_internal.hpp"
 #include "../../src/sim/tactical/session_store_abilities.hpp"
 #include "eawr/presentation/console/battle.hpp"
 
@@ -463,9 +464,9 @@ void test_impact_shooter_bonus() {
 
 
 void test_fire_range_bonus() {
-    // WFR-01: Combat_Bonus Fire_Range_Bonus_Percentage scales a hardpoint weapon's fire range
-    // (the sum of the per-category winners); the object weapon's targeting range is untouched.
-    // Targeting reaches 1200 in every case, so only the fire gate separates the outcomes.
+    // WFR-01: Combat_Bonus Fire_Range_Bonus_Percentage scales a weapon's fire range (the sum of the per-category
+    // winners): a hardpoint's Fire_Range_Distance, the object weapon's distance, and the shot's travel with them.
+    // Targeting reaches 1200 in every case, so only the fire gate and the travel separate the outcomes.
     for (const unsigned scenario : {0U, 1U, 2U, 3U, 4U, 5U}) {
         std::vector<std::string> reference;
         for (const auto workers : {1U, 2U, 4U, 8U}) {
@@ -478,7 +479,8 @@ void test_fire_range_bonus() {
             if (scenario != 4) weapon.hardpoint = 0;
             weapon.cone_width = units(175); weapon.cone_height = units(160);
             weapon.opportunity_when_idle = true; weapon.opportunity_when_targeting = true;
-            weapon.shot = tactical::ShotProfile{units(10), 0, units(25), units(1500), true, true, {}};
+            // The loader's travel limit: the hardpoint's Fire_Range_Distance; the object weapon's is the unit's distance.
+            weapon.shot = tactical::ShotProfile{units(10), 0, units(25), units(700), true, true, {}};
             shooter.weapons = {weapon};
             tactical::CombatProfile target;
             target.type_id = frigate_type;
@@ -551,18 +553,204 @@ void test_fire_range_bonus() {
                 }
             }
             // 0: no bonus, 1: x1.15 hardpoint weapon, 2: same-category winner only, 3: categories add,
-            // 4: the object weapon ignores the bonus; 5: the category winner cannot reach 820.
-            const bool fired = scenario == 1 || scenario == 2 || scenario == 3;
+            // 4: the object weapon's range is scaled too; 5: the category winner cannot reach 820.
+            const bool fired = scenario >= 1 && scenario <= 4;
             expect((hits > 0) == fired, scenario == 0 ? "WFR-01: no bonus leaves the target out of fire range"
-                : scenario == 4 ? "WFR-01: the object weapon's range is not scaled"
+                : scenario == 4 ? "WFR-01: the bonus extends the object weapon's reach and its shot's travel"
                 : scenario == 5 ? "WFR-01: same-category bonuses take the largest rather than their sum"
-                : "WFR-01: the fire-range bonus extends the hardpoint weapon's reach");
+                : "WFR-01: the fire-range bonus extends the hardpoint weapon's reach and its shot's travel");
             if (reference.empty()) reference = hashes;
             else expect(reference == hashes, "WFR-01: fire range hashes agree at 1/2/4/8 workers");
         }
     }
 }
 
+
+void test_targeting_range_bonus() {
+    // A-07/T-05/OR-04/WFR-01: the targeting attack range is the attack distance x (1 + the fire-range bonus). A
+    // corvette of distance 700 meets a frigate 790 away (hard extents 10): only the bonus (x1.15: 805) reaches it.
+    namespace d = tactical::detail;
+    const auto session_case = [](const bool bonus, const bool ordered, const std::size_t workers) {
+        struct Outcome { bool targeted{}; bool fired{}; bool hit{}; Fixed moved{}; bool turned{}; std::vector<std::string> hashes; };
+        Outcome outcome;
+        auto health = durability();
+        for (auto& row : health.profiles) { row.max_shields = {}; row.shield_refresh = {}; row.hardpoints.clear(); }
+        tactical::CombatProfile shooter;
+        shooter.type_id = corvette_type; shooter.max_attack_distance = units(700);
+        tactical::WeaponProfile weapon;
+        weapon.range = units(700); weapon.pulse_count = 1;
+        weapon.cone_width = units(360); weapon.cone_height = units(360);
+        weapon.opportunity_when_idle = true; weapon.opportunity_when_targeting = true;
+        weapon.shot = tactical::ShotProfile{units(10), 0, units(25), units(700), true, true, {}};
+        shooter.weapons = {weapon};
+        tactical::CombatProfile target;
+        target.type_id = frigate_type;
+        target.collision = tactical::CollisionBox{at(-10, -10, -10), at(10, 10, 10)};
+        tactical::CombatProfile provider; provider.type_id = plain_type;
+        tactical::CombatTable combat; combat.profiles = {shooter, target, provider};
+        tactical::EconomyRules economy;
+        if (bonus) {
+            tactical::CommandBonusProfile range;
+            range.type = plain_type; range.bonus.applicable = {corvette_type};
+            range.bonus.percentages[6] = decimal("0.15");
+            economy.command_bonuses = {range};
+        }
+        auto initial = setup();
+        // Ordered: the frigate lies beam-on to the corvette's heading, so an in-range hold turns it in place (A-04).
+        initial.units = {{1, corvette_type, 1, at(0, 0), math::identity_quat(), {}},
+            {2, frigate_type, 2, ordered ? at(0, 790) : at(790, 0), math::identity_quat(), {}},
+            {3, plain_type, 1, at(-3000, 0), math::identity_quat(), {}}};
+        const std::vector<tactical::SensorProfile> sensors{{corvette_type, units(1500)}, {frigate_type, units(1500)}};
+        auto created = tactical::TacticalSession::create(initial, sensors, health,
+            ordered ? motion() : tactical::MotionTable{}, std::nullopt, combat, {}, {}, economy);
+        expect(static_cast<bool>(created), "WFR-01: targeting range fixture creates");
+        if (!created) return outcome;
+        auto world = std::move(created).value();
+        if (ordered) expect(static_cast<bool>(world.submit(command(0, 1, 0, 1, tactical::AttackPayload{2}))),
+            "OR-04: attack order submits");
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        for (unsigned frame = 0; frame < 90; ++frame) {
+            const auto step = world.step(executor);
+            expect(static_cast<bool>(step), "WFR-01: targeting range step succeeds");
+            if (!step) break;
+            outcome.hashes.push_back(step.value().state_sha256);
+            const auto state = world.combat_state(1);
+            outcome.targeted = outcome.targeted || (state && state->attack_target == 2);
+            for (const auto& event : step.value().snapshot->combat_events()) {
+                outcome.fired = outcome.fired || (event.kind == tactical::CombatEventKind::weapon_fired && event.shooter == 1);
+                outcome.hit = outcome.hit || event.kind == tactical::CombatEventKind::projectile_hit;
+            }
+        }
+        for (const auto& unit : world.units()) {
+            if (unit.entity_id != 1) continue;
+            const auto x = unit.position.x.raw(), y = unit.position.y.raw();
+            outcome.moved = Fixed::from_raw(std::max<std::int64_t>(x < 0 ? -x : x, y < 0 ? -y : y));
+            outcome.turned = unit.rotation != math::identity_quat();
+        }
+        return outcome;
+    };
+    for (const bool bonus : {false, true}) {
+        std::vector<std::string> scan_reference, order_reference;
+        for (const auto workers : {1U, 8U}) {
+            const auto scan = session_case(bonus, false, workers);
+            expect(scan.targeted == bonus, bonus ? "T-05/WFR-01: the scan finds and takes a target inside the bonus range"
+                : "T-05: without a bonus the scan leaves a target beyond the attack distance");
+            expect(scan.fired == bonus, "WFR-01: the object weapon fires within the bonus-scaled range only");
+            expect(scan.hit == bonus, "WWP-48/WFR-01: the object weapon's shot travels the bonus-scaled range");
+            const auto order = session_case(bonus, true, workers);
+            expect(bonus ? order.moved < units(1) : order.moved > units(5), bonus
+                ? "OR-04/OR-05: a unit within the bonus range holds where it is"
+                : "OR-04/OR-05: without a bonus the unit approaches the target");
+            if (bonus) expect(order.turned, "A-04: the unit in range turns in place toward its ordered target");
+            if (scan_reference.empty()) { scan_reference = scan.hashes; order_reference = order.hashes; }
+            else expect(scan_reference == scan.hashes && order_reference == order.hashes,
+                "WFR-01: targeting range hashes agree at 1/8 workers");
+        }
+    }
+
+    // Unit level: the scan, the divert tests, adoption and a squadron's own reach.
+    tactical::CombatProfile scanner_profile;
+    scanner_profile.type_id = corvette_type; scanner_profile.max_attack_distance = units(700);
+    tactical::WeaponProfile gun;
+    gun.range = units(700); gun.pulse_count = 1; gun.cone_width = units(360); gun.cone_height = units(360);
+    scanner_profile.weapons = {gun};
+    tactical::CombatProfile target_profile;
+    target_profile.type_id = frigate_type;
+    target_profile.collision = tactical::CollisionBox{at(-10, -10, -10), at(10, 10, 10)};
+    tactical::CombatTable table;
+    table.profiles = {scanner_profile, target_profile};
+    const std::vector<tactical::Player> players{{1, 1, 1, tactical::player_flag_commandable},
+        {2, 2, 2, tactical::player_flag_commandable}};
+    const std::array<tactical::SnapshotPlayer, 2> relations{{{1, 1, false}, {2, 2, false}}};
+    tactical::CombatState state;
+    const auto world_of = [&](const bool bonus, const std::int64_t x, const bool own_scan = true) {
+        d::CombatUnit scanner, candidate;
+        scanner.id = 1; scanner.owner = 1; scanner.type_id = corvette_type; scanner.profile = &table.profiles[0];
+        scanner.combat = &state;
+        scanner.opportunity_fire_prevented = !own_scan; // POF-02: no scan of its own, so only adoption can take it
+        if (bonus) scanner.range_bonus = decimal("1.15");
+        candidate.id = 2; candidate.type_id = frigate_type; candidate.owner = 2;
+        candidate.profile = &table.profiles[1]; candidate.visible_to = 1; candidate.position = at(x, 0);
+        d::CombatWorld world;
+        world.players = players; world.relationships = relations; world.table = &table;
+        world.units = {scanner, candidate};
+        const std::array<tactical::SpaceBody, 2> bodies{{{1, 1, scanner.position}, {2, 2, candidate.position}}};
+        world.index = tactical::SpaceIndex::build(bodies).value();
+        return world;
+    };
+    for (const bool bonus : {false, true}) {
+        state = {};
+        auto world = world_of(bonus, 790);
+        expect((d::target_combat(world, world.units[0], {}, 0, {}).attack_target == 2) == bonus,
+            "T-05/WFR-01: the scan square and own reach read the bonus-scaled range");
+        // The no-formation divert: 100 from the anchor, the candidate 890 out: 790 from the circle's edge.
+        state = {};
+        world = world_of(bonus, 890);
+        expect((d::target_combat(world, world.units[0], units(100), 0, at(0, 0)).attack_target == 2) == bonus,
+            "WMV-17/WFR-01: the divert reach from the anchor reads the bonus-scaled range");
+        d::FormationAttackContext formation;
+        formation.present = true; formation.allows_divert = true; formation.leader = &world.units[0];
+        const auto admitted = d::formation_can_attack(world, world.units[1], units(100), at(0, 0), formation);
+        expect(admitted && admitted.value() == bonus, "WMV-17/WFR-01: the formation divert test reads the leader's bonus range");
+        // WSQ-41 adoption and a squadron member's own reach (WDF-14) read the same range.
+        state = {};
+        world = world_of(bonus, 790, false);
+        formation.leader = &world.units[0];
+        formation.allows_divert = false;
+        formation.base_attack_target = 2;
+        expect((d::target_combat(world, world.units[0], {}, 0, {}, &formation).attack_target == 2) == bonus,
+            "WSQ-41/WFR-01: the formation target is adopted within the bonus range only");
+        tactical::CombatState held;
+        held.attack_target = 2;
+        formation.base_attack_target = eawr::sim::invalid_entity_id;
+        const auto finished = d::finish_squadron_target(world, world.units[0], held, formation, 3, false);
+        expect(finished && (held.attack_target == 2) == bonus, "WDF-14/WFR-01: a member keeps a target within its bonus reach");
+    }
+
+    // WFR-01: a hardpoint's scatter spreads over its bonus-scaled fire range.
+    tactical::CombatProfile gunner;
+    tactical::WeaponProfile hardpoint;
+    hardpoint.hardpoint = 0; hardpoint.range = units(700); hardpoint.pulse_count = 1;
+    hardpoint.cone_width = units(360); hardpoint.cone_height = units(360);
+    hardpoint.shot.emplace();
+    hardpoint.shot->speed = units(10); hardpoint.shot->max_travel = units(700);
+    hardpoint.shot->inaccuracy = {tactical::InaccuracyRow{1, units(100)}};
+    gunner.weapons = {hardpoint};
+    tactical::CombatProfile aimed;
+    aimed.category_bits = 1;
+    const auto widest = [&](const bool bonus) {
+        d::CombatWorld world;
+        world.players = players; world.relationships = relations; world.seed = 10501;
+        tactical::CombatState fire;
+        fire.attack_target = 2; fire.direct = true; fire.weapons.resize(1);
+        d::CombatUnit self, other;
+        self.id = 1; self.owner = self.team = 1; self.profile = &gunner; self.combat = &fire;
+        self.transform = math::identity_matrix();
+        if (bonus) { self.fire_range = decimal("1.15"); self.range_bonus = decimal("1.15"); }
+        other.id = 2; other.owner = other.team = 2; other.visible_to = 1; other.profile = &aimed;
+        other.position = other.previous_position = at(600, 0);
+        other.transform = math::to_matrix(math::identity_quat(), other.position).value();
+        world.units = {self, other};
+        std::int64_t most = 0;
+        for (std::uint64_t frame = 100; frame < 164; ++frame) {
+            fire.weapons[0].countdown = 0;
+            fire.weapons[0].pulses_left = 1;
+            world.frame = frame;
+            const auto step = d::step_combat(world, world.units.front());
+            if (!step || step.value().events.empty()) continue;
+            fire = step.value().state;
+            const auto aim = step.value().events.front().aim;
+            for (const std::int64_t off : {aim.x.raw() - units(600).raw(), aim.y.raw(), aim.z.raw()})
+                most = std::max<std::int64_t>(most, off < 0 ? -off : off);
+        }
+        return most;
+    };
+    // Twice the row x 600 over the range: 171.4 at 700, 149.1 at 805.
+    const auto plain = widest(false);
+    const auto boosted = widest(true);
+    expect(plain > units(150).raw() && plain <= decimal("171.5").raw(), "DG-24: the spread over the bare fire range");
+    expect(boosted > 0 && boosted <= decimal("149.2").raw(), "DG-24/WFR-01: the spread over the bonus-scaled fire range");
+}
 
 void test_script_cannot_be_killed() {
     // SCK-01: a lethal hit on a unit flagged by Lua Set_Cannot_Be_Killed leaves its hull at what it was before the hit (at least
@@ -1861,6 +2049,52 @@ void test_script_creation_reference() {
     const auto unmarked = turned_forward(at_reference(23));
     expect(unmarked && std::abs((*unmarked)[0] - 1.0) < 1e-6 && std::abs((*unmarked)[1]) < 1e-6,
         "TL-20: a creation that is not a Reinforce_Unit's keeps the zero facing");
+
+    // T-10: a ship that Spawn_Unit or Create_Generic_Object makes has no movement formation until its first order (here
+    // a teleport, which stops it); a Reinforce_Unit's arrives in one.
+    tactical::CombatTable armed;
+    tactical::CombatProfile gunship;
+    gunship.type_id = made_type;
+    tactical::WeaponProfile cannon;
+    cannon.range = Fixed::from_integer(500).value();
+    gunship.weapons = {cannon};
+    armed.profiles = {gunship};
+    auto moving = motion();
+    moving.hyperspace_cancel_types = {made_type}; // a ship has a space locomotor (T-08)
+    auto formed = tactical::TacticalSession::create(setup(), {}, durability(), moving, std::nullopt, armed, {}, {}, economy);
+    expect(static_cast<bool>(formed), "T-10: the formation fixture creates");
+    if (!formed) return;
+    const std::array<tactical::ScriptCreateObjectPayload, 3> spawned{{
+        {made_type, 1, at(900, 900), at_reference(31), tactical::script_creation_faces_origin},
+        {made_type, 1, at(-900, 900), at_reference(32)},
+        {made_type, 1, at(900, -900), at_reference(33), tactical::script_creation_reinforcement}}};
+    for (std::uint32_t index = 0; index < spawned.size(); ++index) {
+        tactical::PlayerCommand create;
+        create.key = {0, 1, index};
+        create.payload = spawned[index];
+        expect(static_cast<bool>(formed.value().submit(create)), "T-10: the creation submits");
+    }
+    const tactical::PlayerCommand poll_one{{0, 1, 3}, {at_reference(33)}, tactical::ScriptPollCreationsPayload{}};
+    expect(formed.value().submit(poll_one) && formed.value().step(eawr::platform::ThreadWorkerAdapter(1)),
+        "T-10: the creations step");
+    const auto formationless = [&](const std::uint64_t reference) -> std::optional<bool> {
+        for (const auto& [held, unit] : formed.value().script_references()) {
+            if (held != reference) continue;
+            const auto combat = formed.value().combat_state(unit);
+            if (!combat) return std::nullopt;
+            return combat->formationless;
+        }
+        return std::nullopt;
+    };
+    expect(formationless(at_reference(31)) == std::optional<bool>{true}, "T-10: a Spawn_Unit ship has no formation");
+    expect(formationless(at_reference(32)) == std::optional<bool>{true}, "T-10: a Create_Generic_Object ship has no formation");
+    expect(formationless(at_reference(33)) == std::optional<bool>{false}, "T-10: a Reinforce_Unit ship arrives in one");
+    expect(static_cast<bool>(formed.value().submit(command(1, 1, 4, at_reference(31), tactical::ScriptTeleportPositionPayload{at(100, 100, 0)}))),
+        "T-10: the teleport submits");
+    for (unsigned frame = 0; frame < 3; ++frame)
+        expect(static_cast<bool>(formed.value().step(eawr::platform::ThreadWorkerAdapter(1))), "T-10: later ticks step");
+    expect(formationless(at_reference(31)) == std::optional<bool>{false}, "T-10: its first order gives the ship a formation");
+    expect(formationless(at_reference(32)) == std::optional<bool>{true}, "T-10: an unordered ship stays without one");
 }
 
 void test_spawn_unit_open_position() {

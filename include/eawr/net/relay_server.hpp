@@ -79,7 +79,7 @@ struct RelayServerOptions {
     std::size_t room_operations_per_member_per_minute{480};
     std::size_t room_bytes_per_member_per_minute{2 * 1024 * 1024};
     std::chrono::milliseconds room_reservation_timeout{30000}; // an admitted guest must attach within this
-    std::chrono::milliseconds room_hold_timeout{300000};       // a started match holds a lost seat this long
+    std::chrono::milliseconds room_hold_timeout{300000};       // a started room nobody is attached to waits this long
 };
 
 // One owner thread calls poll. Uses the existing native socket layer and TLS;

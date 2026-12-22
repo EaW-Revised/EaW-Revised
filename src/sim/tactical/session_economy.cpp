@@ -171,7 +171,7 @@ core::Result<void> TacticalSession::Impl::build_bonus_profiles(const std::vector
 
 core::Result<TacticalSession::Impl::CommandLedger> TacticalSession::Impl::update_command_ledger(
     const std::vector<LiveUnit>& live, const EntityId first_new, const PartitionExecutor& executor,
-    const std::vector<PlayerEconomy>* staged_accounts) const {
+    const std::vector<PlayerEconomy>* staged_accounts, const std::span<const EntityId> returning) const {
     using Result = core::Result<CommandLedger>;
     using math::Fixed;
     CommandLedger result;
@@ -206,6 +206,12 @@ core::Result<TacticalSession::Impl::CommandLedger> TacticalSession::Impl::update
         std::make_move_iterator(part.begin()), std::make_move_iterator(part.end()));
     const auto first = static_cast<std::size_t>(std::lower_bound(live.begin(), live.end(), first_new,
         [](const LiveUnit& unit, const EntityId id) { return unit.state.entity_id < id; }) - live.begin());
+    // A land garrison exit restores an old identity below the allocation cursor.
+    const auto scan_begin = returning.empty() ? first : std::size_t{0};
+    const auto newly_present = [&](std::size_t index) {
+        const auto id = live[index].state.entity_id;
+        return index >= first || (std::binary_search(returning.begin(), returning.end(), id) && !handles.contains(id));
+    };
     std::array<std::vector<CommandSource>, tick_partition_count> born;
     const auto registered = executor.execute_phase("command-source-events", tick_partition_count, [&](const std::size_t partition) {
         const auto add = [&](const EntityId id, const EntityId host, const TypeId type) {
@@ -220,9 +226,11 @@ core::Result<TacticalSession::Impl::CommandLedger> TacticalSession::Impl::update
                 self(self, object.members, host);
             }
         };
-        const auto range = partition_range(partition, live.size() - first);
+        const auto range = partition_range(partition, live.size() - scan_begin);
         for (auto offset = range.begin; offset < range.end; ++offset) {
-            const auto& unit = live[first + offset];
+            const auto index = scan_begin + offset;
+            if (!newly_present(index)) continue;
+            const auto& unit = live[index];
             add(unit.state.entity_id, unit.state.entity_id, unit.state.type_id);
             riders(riders, unit.state.contained, unit.state.entity_id);
         }
@@ -254,8 +262,9 @@ core::Result<TacticalSession::Impl::CommandLedger> TacticalSession::Impl::update
             }
             std::erase_if(source.targets, [&](const EntityId target) { return find(target) == nullptr; });
             // WHE-53/54: existing applications survive an owner change; qualify only notifications.
-            const auto begin = index < existing ? first : std::size_t{0};
+            const auto begin = index < existing ? scan_begin : std::size_t{0};
             for (auto target_index = begin; target_index < live.size(); ++target_index) {
+                if (index < existing && !newly_present(target_index)) continue;
                 const auto& target = live[target_index];
                 if (!target.durability || (source.id == target.state.entity_id && !profile.apply_to_self)
                     || !std::binary_search(profile.bonus.applicable.begin(), profile.bonus.applicable.end(), target.state.type_id)) continue;
@@ -717,6 +726,8 @@ std::vector<EconomyView> TacticalSession::Impl::economy_views(
                 ledger.completed, ledger.lifetime, ledger.tech_level, ledger.pool_tokens});
             views.back().special_weapons_enabled = special_weapons_enabled(ledger.player, staged_ledgers);
             views.back().campaign_extra_releases = ledger.campaign_extra_releases;
+            views.back().reinforcement_blocked = std::binary_search(story_world.reinforcement_blocked.begin(),
+                story_world.reinforcement_blocked.end(), ledger.player);
             if (setup.campaign) for (std::size_t index = 0; index < ledger.pool.size()
                 && index < ledger.pool_tokens.size(); ++index) {
                 const auto token = ledger.pool_tokens[index];
@@ -966,6 +977,9 @@ PlayerEconomy* TacticalSession::Impl::ledger_of(std::vector<PlayerEconomy>& stag
     }
 
 const BuildOption* TacticalSession::Impl::build_option(const LiveUnit& station, const PlayerId buyer, const TypeId type) const {
+        // #10887: a mobile type can carry its own menu. Its debug instance
+        // must never become a paid producer, including on the creation tick.
+        if (land && station.script_view && is_land_console_spawn(station.script_view->identity)) return nullptr;
         if (economy.disabled_types.contains(type)) return nullptr;
         if (land) if (const auto* seller = land->seller(station.state.type_id)) {
             if (std::any_of(seller->offers.begin(), seller->offers.end(),
@@ -1284,6 +1298,8 @@ std::optional<core::Result<void>> execute_economy_transfers(auto& impl, const Pl
         }
         const auto& unit = sold->second.state;
         if (unit.owner != issuer) return finish(RejectReason::unit_not_owned);
+        if (impl.land && sold->second.script_view && is_land_console_spawn(sold->second.script_view->identity))
+            return finish(RejectReason::cannot_produce);
         const auto* sale = impl.economy.pad_sale(unit.type_id);
         auto parent = std::find_if(stage.pads.begin(), stage.pads.end(),
             [&](const auto& entry) { return entry.second.constructed == unit.entity_id; });
@@ -1751,6 +1767,9 @@ core::Result<void> execute_economy_reinforcement(auto& impl, const PlayerCommand
         return finish(RejectReason::cannot_produce);
     }
     if (impl.outcome) return finish(RejectReason::battle_decided); // WR-19, before creation/pool consumption
+    // WST-43: a player the battle's story blocks reinforces nothing, human or AI.
+    if (std::binary_search(impl.story_world.reinforcement_blocked.begin(), impl.story_world.reinforcement_blocked.end(), issuer))
+        return finish(RejectReason::cannot_produce);
     auto pooled = ledger->pool.end();
     if (reinforce.pool_token == 0) {
         pooled = std::find(ledger->pool.begin(), ledger->pool.end(), reinforce.type);
@@ -1840,6 +1859,7 @@ core::Result<void> execute_economy_reinforcement(auto& impl, const PlayerCommand
             stage.next_id = stage.next_id == std::numeric_limits<EntityId>::max() ? invalid_entity_id : stage.next_id + 1;
         }
     }
+    hold_contained_here(staged.at(event.unit).state);
     staged.at(event.unit).state.purchase_token = reinforce.pool_token;
     ledger->pool_controllers.erase(pool_token);
     if (pool_index < ledger->pool_tokens.size())
@@ -2148,10 +2168,19 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
                             return Void::failure(detail::diagnostic(diagnostic_codes::worker_failure, "invalid rider parent"));
                         stage.next_id = stage.next_id == std::numeric_limits<EntityId>::max() ? invalid_entity_id : stage.next_id + 1;
                     }
+                    hold_contained_here(carrier);
                 }
                 if (made.members.size() + made.teams.size() > script_reference_member_limit)
                     return Void::failure(detail::diagnostic(diagnostic_codes::resource_limit,
                         "script object factory creation exceeds its reference block"));
+                // T-10: a ship that Spawn_Unit or Create_Generic_Object makes has no movement formation until its first
+                // order; a Reinforce_Unit's arrives with one.
+                if (!polled && !command.debug)
+                    for (const auto id : made.members) {
+                        auto& unit = staged.at(id);
+                        if (unit.combat && motion.find(unit.state.type_id) != nullptr && !motion.squadrons.find_craft(unit.state.type_id))
+                            unit.combat->formationless = true;
+                    }
                 std::uint64_t reference = created->identity;
                 for (const auto& group : {&made.members, &made.teams}) for (const auto id : *group) {
                     auto& view = staged.at(id).script_view.emplace();

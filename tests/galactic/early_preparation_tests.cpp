@@ -150,14 +150,73 @@ void a_passing_highlight_keeps_the_job() {
     expect(preparation.take({"a"}) == "a prepared", "the job survives a highlight shorter than the settle time");
     expect(worker.cancelled.empty() && worker.started.size() == 1, "nothing was cancelled or restarted");
 }
+
+// A load worker joining a handed-over job: the load's cancel reaches the job, which then ends.
+void a_cancelled_load_stops_the_joined_job() {
+    Worker worker;
+    Preparation preparation(worker.prepare(), 0ms);
+    preparation.offer(Request{"a"});
+    worker.wait_started(1);
+    auto running = preparation.take_running({"a"});
+    expect(running.has_value(), "the running job is handed over");
+    if (!running) return;
+    std::atomic<bool> load_cancelled{false};
+    std::thread quitter([&] { std::this_thread::sleep_for(30ms); load_cancelled.store(true); });
+    static_cast<void>(eawr::viewer::galactic::join_forwarding_cancel(running->result, *running->cancelled, &load_cancelled));
+    quitter.join();
+    expect(worker.cancelled.size() == 1, "the joined job saw the load's cancel");
+}
+
+void an_uncancelled_join_returns_the_result() {
+    Worker worker;
+    Preparation preparation(worker.prepare(), 0ms);
+    preparation.offer(Request{"a"});
+    worker.wait_started(1);
+    auto running = preparation.take_running({"a"});
+    if (!running) { expect(false, "the running job is handed over"); return; }
+    const std::atomic<bool> load_cancelled{false};
+    std::thread opener([&] { std::this_thread::sleep_for(30ms); worker.set_open(true); });
+    const auto result = eawr::viewer::galactic::join_forwarding_cancel(running->result, *running->cancelled, &load_cancelled);
+    opener.join();
+    expect(result == "a prepared", "the join returns the result");
+    expect(worker.cancelled.empty(), "nothing cancelled the job");
+}
+
+// A multiplayer lobby's kept preparation: the choices can change after it was built, and it can finish after the room
+// was left. Neither is ever given out.
+void a_stale_held_result_is_never_taken() {
+    eawr::viewer::galactic::HeldPreparation<Request, std::string> held;
+    // Built for "a"; the lobby changed to "b" before Start and no newer preparation ran.
+    const auto first = held.begin();
+    held.keep(first, {"a"}, "a prepared");
+    expect(!held.take({"b"}).has_value(), "a result for other choices is not taken");
+    expect(!held.take({"a"}).has_value(), "and nothing is kept after a take");
+    // Built for the current choices: taken once.
+    const auto second = held.begin();
+    held.keep(second, {"b"}, "b prepared");
+    expect(held.take({"b"}) == "b prepared", "the matching result is taken");
+    expect(!held.take({"b"}).has_value(), "only once");
+    // A preparation still running when the room is left keeps nothing.
+    const auto left = held.begin();
+    held.drop();
+    held.keep(left, {"a"}, "a prepared");
+    expect(!held.take({"a"}).has_value(), "a result finishing after the drop is not kept");
+    // A newer preparation releases the older result at once.
+    held.keep(held.begin(), {"a"}, "a prepared");
+    static_cast<void>(held.begin());
+    expect(!held.take({"a"}).has_value(), "a newer preparation releases the previous result");
+}
 } // namespace
 
 int main() {
+    a_stale_held_result_is_never_taken();
     matching_take_waits_for_the_result();
     mismatched_take_does_not_wait();
     changed_back_and_forth_prepares_again();
     next_job_waits_for_a_dropped_one();
     release_cancels_a_running_job();
     a_passing_highlight_keeps_the_job();
+    a_cancelled_load_stops_the_joined_job();
+    an_uncancelled_join_returns_the_result();
     return failures == 0 ? 0 : 1;
 }

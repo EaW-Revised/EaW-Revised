@@ -798,6 +798,44 @@ void test_paused_frame_reveal_follows_story_ally() {
         "V-04/TM-10a: the next ticks keep the shared circle");
 }
 
+// WST-43: a story battle's DISABLE_REINFORCEMENTS refuses the blocked player's call-in, keeps the pooled unit, and lets it in
+// once the plot allows it again. The block is published, saved and restored with the battle.
+void test_story_reinforcement_block() {
+    auto initial = setup();
+    initial.story = tactical::StoryBattleSetup{};
+    const eawr::sim::InlineExecutor executor;
+    const auto block = [](const bool blocked, const std::uint64_t tick, const std::uint64_t sequence) {
+        return tactical::PlayerCommand{{tick, human, sequence}, {},
+            tactical::ScriptStoryPayload{tactical::StoryCommand::reinforcements, human, blocked}};
+    };
+    auto created = tactical::TacticalSession::create(initial, sensors, {}, motion(), {}, {}, {}, {}, rules());
+    expect(static_cast<bool>(created), "WST-43: create the story fixture");
+    if (!created) return;
+    auto world = std::move(created).value();
+    expect(static_cast<bool>(world.submit(buy(0, human, 0, human_station, ship_type)))
+            && static_cast<bool>(world.submit(block(true, 900, 1))),
+        "WST-43: the buy and the story block submit");
+    step_to(world, 910);
+    expect(ledger(world, human)->pool.size() == 1
+            && world.story_world().reinforcement_blocked == std::vector<tactical::PlayerId>{human}
+            && world.snapshot()->economy()[0].reinforcement_blocked,
+        "WST-43: the story blocks the player's reinforcement and the frame says so");
+    const auto saved = world.save_checkpoint_state();
+    expect(static_cast<bool>(world.submit(reinforce(910, human, 2, ship_type, at(-2000, 1000)))), "WST-43: the call-in submits");
+    step_to(world, 912);
+    expect(world.arrivals().empty() && ledger(world, human)->pool.size() == 1,
+        "WST-43: a blocked player's call-in brings nothing in and keeps the unit pooled");
+    auto restored = std::move(tactical::TacticalSession::create(initial, sensors, {}, motion(), {}, {}, {}, {}, rules())).value();
+    expect(saved && restored.load_checkpoint_state(saved.value())
+            && restored.story_world().reinforcement_blocked == std::vector<tactical::PlayerId>{human},
+        "WST-43: the block is saved with the battle");
+    expect(static_cast<bool>(world.submit(block(false, 912, 3))), "WST-43: the story allows reinforcement again");
+    step_to(world, 913);
+    expect(static_cast<bool>(world.submit(reinforce(913, human, 4, ship_type, at(-2000, 1000)))), "WST-43: the second call-in submits");
+    step_to(world, 915);
+    expect(world.arrivals().size() == 1 && ledger(world, human)->pool.empty(), "WST-43: once allowed, the call-in brings the unit in");
+}
+
 // The live session side of the same rule: a call-in that reaches a paused session through the command source runs at once and
 // the frame carries the object while the completed tick holds; what the source cannot have run is handed back.
 void test_live_paused_frame_reinforcement() {

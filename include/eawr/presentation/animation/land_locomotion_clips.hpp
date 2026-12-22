@@ -13,7 +13,10 @@ inline constexpr std::uint32_t land_clip_subdivisions = 1024;
 // same quantized step to draw between commits.
 [[nodiscard]] std::uint64_t land_clip_position(std::uint64_t position, std::uint32_t frames,
     float fps, float rate, bool loop, double ticks) noexcept;
-[[nodiscard]] float land_outgoing_weight(std::uint64_t elapsed, std::uint64_t duration, double fraction) noexcept;
+[[nodiscard]] inline float land_outgoing_weight(std::uint64_t elapsed, std::uint64_t duration, double fraction) noexcept {
+    if (elapsed >= duration) return 0.0F;
+    return 1.0F - static_cast<float>(static_cast<double>(elapsed) + fraction) / static_cast<float>(duration);
+}
 
 // WLAN-01..06, 10..12. The caller supplies published motion and authored values.
 enum class LandClip { idle, move, walk, crouch, start, stop, turn_left, turn_right,
@@ -22,6 +25,9 @@ enum class LandClip { idle, move, walk, crouch, start, stop, turn_left, turn_rig
 enum class LandMotion { stopped, starting, moving, turning, stopping };
 enum class LandStartFrame { random, zero, carried, normalized };
 enum class LandTurnPhase { main, begin, end };
+[[nodiscard]] LandClip land_turn_end(LandClip active) noexcept;
+[[nodiscard]] LandTurnPhase land_turn_phase(LandTurnPhase phase, bool was_turning, bool turning,
+    bool finished, LandMotion motion, float speed) noexcept;
 inline constexpr std::uint32_t land_no_shot = 0xFFFFFFFFu;
 // The ATTACKIDLE fallback hold in 30 Hz ticks for units without body aim.
 inline constexpr std::uint32_t land_attack_hold_ticks = 90;
@@ -44,8 +50,9 @@ struct LandClipInputs {
     float infantry_turn_blend{}, idle_walk_blend{}, crouch_idle_walk_blend{};
     float cycle_phase{}; // normalized movement position for the stop-region choice
     std::uint32_t stop_clip_count{};
+    std::uint32_t stop_variant{}; // one based when the simulation has committed a stride region
     bool bike{}, walk_transition{}, pre_turn{}, spread_out{}, team{}, has_walk{}, has_crouch{}, has_turn{}, blending{}, stop_point{};
-    bool has_crouch_idle{};
+    bool has_crouch_idle{}, turn_finished{}, aligning_start{};
     // UA-04 on land (presentation only): ticks since this member's weapon last fired (land_no_shot: never), whether its
     // ATTACK clip has played to its end, which attack clips its model has, and the blend into ATTACK and ATTACKIDLE.
     std::uint32_t ticks_since_shot{land_no_shot};
@@ -67,6 +74,9 @@ struct LandClipChoice {
 // (no squad, or a halted squad whose members still walk to their slots).
 [[nodiscard]] float land_clip_speed(float member_speed, float team_speed, bool has_team_speed) noexcept;
 [[nodiscard]] float land_bike_roll(float current, float rate, float limit, LandClip active) noexcept;
+// LR6-22: a land flyer's bank in degrees after one logical frame that turned by `turn_degrees` (positive: left). It rolls
+// into the turn, five degrees per degree turned up to `limit` (Bank_Turn_Angle), by at most `rate` (Max_Rate_Of_Roll).
+[[nodiscard]] float land_flyer_roll(float current, float rate, float limit, float turn_degrees) noexcept;
 // D-9: a presentation estimate from committed turns per tick and maximum turns per second.
 [[nodiscard]] float land_turn_fraction(float facing_delta, float turn_rate_limit, float ticks_per_second) noexcept;
 } // namespace eawr::presentation::animation

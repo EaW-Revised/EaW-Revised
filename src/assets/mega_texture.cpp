@@ -319,7 +319,8 @@ core::Result<MegaTextureAtlas> load_mega_texture_atlas(
 }
 
 core::Result<EncodedMegaTextureAtlas> read_mega_texture_atlas(
-    const vfs::Vfs& filesystem, const std::string_view mtd_path) {
+    const vfs::Vfs& filesystem, const std::string_view mtd_path,
+    const HavePage have_page, void* const context) {
     using Result = core::Result<EncodedMegaTextureAtlas>;
     auto directory = load_mega_texture(filesystem, mtd_path);
     if (!directory) return Result::failure(directory.error());
@@ -333,6 +334,8 @@ core::Result<EncodedMegaTextureAtlas> read_mega_texture_atlas(
     const core::load_profile::IoScope io_scope(core::load_profile::Phase::texture_read, &io_bytes);
     auto record = filesystem.stat(page_path.value());
     if (!record) return Result::failure(record.error());
+    if (have_page && have_page(record.value(), context))
+        return Result::success(EncodedMegaTextureAtlas{std::move(directory.value()), source_from(record.value()), {}});
     auto bytes = filesystem.open(page_path.value());
     if (!bytes) return Result::failure(bytes.error());
     core::load_profile::count(core::load_profile::Counter::texture_read_bytes, bytes.value().size());

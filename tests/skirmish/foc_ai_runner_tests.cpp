@@ -504,9 +504,15 @@ std::optional<Run> run(const Content& content, std::size_t workers, std::uint64_
         out.total_instructions += tick_load;
     }
     out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    // A construction due after the cutoff is still in flight, not stuck: the run stopped before it could finish
+    // (as with a secure-pad plan started too late, below in the witness). One that is due and unfinished is pending.
     if (observe_stock) for (const auto& [id, pad] : session.value().world().pads()) {
         (void)id;
-        if (pad.under_construction != 0) ++out.pending_pad_constructions;
+        if (pad.under_construction == 0) continue;
+        const auto& building = session.value().world().construction();
+        const auto found = building.find(pad.under_construction);
+        if (found == building.end() || found->second.finish_frame <= ticks) ++out.pending_pad_constructions;
+        else if (found->second.builder == 2) ++out.pad_constructions_in_flight; // the player whose starts are counted
     }
     out.record = session.value().record();
     out.journal = *setup.journal;

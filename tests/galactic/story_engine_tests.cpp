@@ -2404,6 +2404,76 @@ void story_hud_requests() {
     for (const auto& digest : control_digests) expect(digest == control_digests.front(), "1/2/4/8 workers keep equal digests in the control run");
 }
 
+// WST-76: POSITION_CAMERA, SELECT_PLANET and ZOOM_OUT become camera requests; a POSITION_CAMERA without an object takes
+// the event's Reward_Position, a SELECT_PLANET without its planet is refused.
+void story_camera_requests() {
+    const auto note = [](const char* name, const char* trigger, const char* reward, std::vector<std::vector<std::string>> params) {
+        auto e = make(name, "STORY_CLICK_GUI", {trigger}); e.perpetual = true; e.reward_type = reward;
+        for (std::size_t slot = 0; slot < params.size(); ++slot) e.reward_params[slot] = std::move(params[slot]);
+        return e;
+    };
+    auto point = note("CAMERA_POINT", "b_b", "POSITION_CAMERA", {{}, {"1", "2", "3"}});
+    point.reward_position = {"10", "20", "30"};
+    const std::vector<st::SubPlotDef> plots{sub("H.xml", 1, {
+        note("CAMERA", "b_a", "POSITION_CAMERA", {{" Byss "}, {"0", "0", "0"}}),
+        point,
+        note("SELECT_BAD", "b_e", "SELECT_PLANET", {}),
+        note("SELECT", "b_c", "SELECT_PLANET", {{"Ryloth"}}),
+        note("OUT", "b_d", "ZOOM_OUT", {})})};
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    auto game = take(eawr::campaign::GameSession::create(session_setup()));
+    take(game.install_story({}, {{1, "h.xml"}}, plots));
+    std::uint64_t sequence{};
+    std::vector<std::string> seen, outcomes;
+    for (const char* control : {"b_a", "b_b", "b_c", "b_d", "b_e"}) {
+        take(game.submit(gc::GameCommand{{game.completed_tick(), {1}, ++sequence}, gc::GuiClick{control}}));
+        const auto tick = take(game.step(executor));
+        for (const auto& row : tick.story_presentation) {
+            const auto* request = std::get_if<st::ConsumerRequest>(&row.payload);
+            if (!request || row.owner != 1 || request->consumer != st::Consumer::camera) continue;
+            std::string text = request->reward_name;
+            for (const auto& p : request->parameters) text += ":" + p;
+            seen.push_back(std::move(text));
+        }
+        for (const auto& row : tick.story_triggers) outcomes.push_back(row.outcome);
+    }
+    expect(seen == (std::vector<std::string>{"POSITION_CAMERA:Byss:0,0,0", "POSITION_CAMERA::1,2,3:10,20,30", "SELECT_PLANET:Ryloth", "ZOOM_OUT"}),
+        "the camera rewards reach the plot owner's seat with their object or point and offset");
+    expect(outcomes.size() == 5 && outcomes[4].starts_with("refused: SELECT_PLANET needs its object"),
+        "a selection without its planet is refused by name");
+}
+
+// WST-38/76: a SELECT_PLANET reward raises STORY_SELECT_PLANET itself, once for every plot however many human seats there
+// are, with no viewer command; a name that is no planet raises nothing.
+void story_scripted_selection() {
+    auto select = make("SELECT", "STORY_CLICK_GUI", {"b_a"});
+    select.reward_type = "SELECT_PLANET"; select.reward_params[0] = {"ryloth"};
+    auto unknown = make("UNKNOWN", "STORY_CLICK_GUI", {"b_a"});
+    unknown.reward_type = "SELECT_PLANET"; unknown.reward_params[0] = {"Nowhere"};
+    auto heard = make("HEARD", "STORY_SELECT_PLANET", {"Ryloth"});
+    heard.perpetual = true; heard.reward_type = "CREDITS"; heard.reward_params[0] = {"1"};
+    auto any = heard;
+    any.name = "ANY"; any.params[0].clear();
+    const std::vector<st::SubPlotDef> plots{sub("P1.xml", 1, {select, unknown, heard}), sub("P2.xml", 2, {any})};
+    std::vector<std::string> digests;
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto game = take(eawr::campaign::GameSession::create(session_setup()));
+        take(game.install_story({}, {{1, "p1.xml"}, {2, "p2.xml"}}, plots));
+        game.set_story_identities({{1, "Ryloth"}}, {}, {}, {});
+        static_cast<void>(take(game.step(executor)));
+        take(game.submit(gc::GameCommand{{game.completed_tick(), {1}, 1}, gc::GuiClick{"b_a"}}));
+        std::size_t own = 0, other = 0;
+        for (int step = 0; step < 3; ++step) {
+            const auto tick = take(game.step(executor));
+            for (const auto& row : tick.story_triggers) { own += row.event == "HEARD"; other += row.event == "ANY"; }
+        }
+        expect(own == 1 && other == 1, "one scripted selection reaches every plot once with two human seats");
+        digests.push_back(game.state_sha256());
+    }
+    for (const auto& digest : digests) expect(digest == digests.front(), "1/2/4/8 workers keep equal digests across a scripted selection");
+}
+
 // WST-124: FLASH_PLANET_GUI, FLASH_PRODUCTION_CHOICE and HIDE_TUTORIAL_CURSOR become cursor requests for the plot owner's
 // seat with their positional parameters (trimmed, absent ones empty); one without its target is refused by name.
 void story_tutorial_cursor_requests() {
@@ -2793,7 +2863,7 @@ int case_galactic_story_engine_tests(int argc, char** argv) {
         loader(argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("story-engine"));
         campaign_story_routes(argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("story-engine"));
         check_destroyed_events(); battle_events(); battle_perpetual_and_classes(); conquest_events(); loss_events(); counters_save_and_digest(); counter_restart_after_lua_edit(); travel_events(); move_events(); hero_moves_per_arrival(); hero_defeat_events(); tactical_destroy_events(); construct_events();
-        session(); counters_in_the_game_checkpoint(); speech_queue(); speech_in_the_session(); text_and_corruption_events(); victory_and_forced_triggers(); landing_takeover(); land_mission_owner_side(); holocron_goals(); forced_clicks(); click_gates(); story_pause_toggle(); story_hud_requests(); story_tutorial_cursor_requests(); story_lock_release(); story_objectives(); story_goal_rewards(); story_summary_close_completes_goal(); planet_selection(); ability_type_locks(); space_tactical_plots(); retreat_blocks(); click_every_control(); session_rewards(); published_story_fault(); hero_respawn_after_auto_resolve();
+        session(); counters_in_the_game_checkpoint(); speech_queue(); speech_in_the_session(); text_and_corruption_events(); victory_and_forced_triggers(); landing_takeover(); land_mission_owner_side(); holocron_goals(); forced_clicks(); click_gates(); story_pause_toggle(); story_hud_requests(); story_tutorial_cursor_requests(); story_camera_requests(); story_scripted_selection(); story_lock_release(); story_objectives(); story_goal_rewards(); story_summary_close_completes_goal(); planet_selection(); ability_type_locks(); space_tactical_plots(); retreat_blocks(); click_every_control(); session_rewards(); published_story_fault(); hero_respawn_after_auto_resolve();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

@@ -2,6 +2,7 @@
 #include <array>
 #include "ui/movie_player.hpp"
 #include "tactical_hud.hpp"
+#include "tactical_hud_advisor.hpp"
 #include "tactical_texture_lookup.hpp"
 #include "ui/hud_icon_text.hpp"
 
@@ -246,7 +247,10 @@ public:
     // blending it (PU-70), so the icon under it stays visible.
     void set_special_overlays(const Ref<Texture2D>& hover, const Ref<Texture2D>& selected, const Ref<Texture2D>& disabled,
                               bool selected_additive = false, bool hover_additive = false) {
+        // A restyle calls this again (the build tray's handle, #10764): the art is replaced, the layer and its
+        // connections are made once.
         special_hover_ = hover; special_selected_ = selected; special_disabled_ = disabled;
+        special_hover_additive_.unref(); special_additive_.unref();
         if (hover_additive && hover.is_valid()) {
             // GCF-01: add authored RGB, independently of the rollover's stored alpha.
             // get_image returns the texture's image copy; keep the shared source texture unchanged.
@@ -262,16 +266,16 @@ public:
             special_additive_.instantiate();
             special_additive_->set_blend_mode(CanvasItemMaterial::BLEND_MODE_ADD);
         }
-        special_overlay_ = memnew(TextureRect);
-        special_overlay_->set_mouse_filter(MOUSE_FILTER_IGNORE);
-        special_overlay_->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
-        special_overlay_->set_stretch_mode(TextureRect::STRETCH_SCALE);
-        add_child(special_overlay_);
-        special_overlay_->set_anchors_and_offsets_preset(PRESET_FULL_RECT);
-        connect("mouse_entered", callable_mp(this, &EawrHudButton::refresh_special_overlay));
-        connect("mouse_exited", callable_mp(this, &EawrHudButton::refresh_special_overlay));
-        connect("button_down", callable_mp(this, &EawrHudButton::refresh_special_overlay));
-        connect("button_up", callable_mp(this, &EawrHudButton::refresh_special_overlay));
+        if (!special_overlay_) {
+            special_overlay_ = memnew(TextureRect);
+            special_overlay_->set_mouse_filter(MOUSE_FILTER_IGNORE);
+            special_overlay_->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
+            special_overlay_->set_stretch_mode(TextureRect::STRETCH_SCALE);
+            add_child(special_overlay_);
+            special_overlay_->set_anchors_and_offsets_preset(PRESET_FULL_RECT);
+            for (const char* signal : {"mouse_entered", "mouse_exited", "button_down", "button_up"})
+                connect(signal, callable_mp(this, &EawrHudButton::refresh_special_overlay));
+        }
         refresh_special_overlay();
     }
     // #10333: a button whose art authors no state pictures (the planet finder copies the zoom button, which has none) still shows
@@ -707,6 +711,8 @@ struct TacticalHud::State final {
     bool story_gui_hidden{};         // TSC-01: a story cinematic is running
     std::optional<float> movie_height;
     std::function<void()> movie_handler;
+    std::function<void(const std::string&)> click_listener; // WST-37
+    void clicked(const std::string& control) const { if (click_listener) click_listener(control); }
     std::function<void()> options_handler;
     model::CinematicBands bands; // the battle camera's and a tactical script's letterbox request (legacy #6634)
     // #459: the time panel's live buttons, and #453/#459's overlay.
@@ -753,6 +759,7 @@ struct TacticalHud::State final {
     // #425: the unit cards, and what they look up: object types (Icon_Name, Text_ID), the text DB
     // and the command bar's textures, each decoded once.
     EawrUnitCards* cards{};
+    AdvisorPopup advisor; // WGUI-66..69: the battle's advisor text popup
     // #944: the battle hero tray.
     EawrHeroTray* heroes{};
     std::optional<std::pair<std::uint64_t, std::string>> world_hover;

@@ -609,6 +609,21 @@ sub-meshes on `MeshAdditive.fx`, which is why its emblem takes the capturing fac
 `GodotRenderer::set_unit_hologram` feeds the capture colour (`ui::capture_colour`) and
 `ui::capture_hologram_fill` to the `MeshAdditive*` family's per-instance uniforms.
 
+- **WBP-55** (**debug build**, capture service, transition start and end, the object's
+  animation and variant routines; **data**, the reinforcement pedestal's clips): a type with a
+  `Faction_Anim_Subindex` table shows its faction through model clips, all looping at rate 1
+  from the moment they are set. At load and at rest it plays the `IDLE` variant of its owner's
+  faction. When the progress leaves zero it plays the `TRANS` variant of the faction taking
+  the point, or of the owner when the point is being neutralised, and keeps it while progress
+  remains. Completion and a full fall back play the new owner's `IDLE` variant. The first
+  matching row wins; a variant the model does not have leaves the current clip playing, and a
+  faction without a row draws a random variant (the remake picks by entity id).
+  On the stock pedestal the variants are Rebel 0, Empire 1, neutral 2 (light cone only, no
+  crest) and Underworld 3, and `TRANS` swaps the line crest for the fill crest that the
+  hologram fill above drives, with its transition particle. It has no `TRANS_03`.
+  The remembered copy under fog keeps FW-30. Viewer:
+  `ui::update_capture_point_clip`, `SpacePopulation::capture_point_clip`.
+
 **Bar tints (debug build):** the tactical bracket service (the world health and shield
 bars) sets every bar's colour to opaque white in every game mode and takes their hue from the
 bar textures; no owner or player colour reaches it, so our health and shield bars stay

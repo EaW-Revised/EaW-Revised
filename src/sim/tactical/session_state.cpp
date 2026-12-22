@@ -44,6 +44,13 @@
 
 namespace eawr::sim::tactical {
 
+namespace {
+[[nodiscard]] bool carries_fire_handoff(const session_detail::LiveUnit& unit) noexcept {
+    return unit.combat && (unit.combat->handed_target != invalid_entity_id
+        || unit.combat->handed_hardpoint != no_hardpoint || unit.combat->formationless);
+}
+} // namespace
+
 core::Result<std::vector<std::uint8_t>> TacticalSession::save_checkpoint_state() const {
     try {
         checkpoint_detail::Writer out;
@@ -84,13 +91,18 @@ core::Result<std::vector<std::uint8_t>> TacticalSession::save_checkpoint_state()
         out.pending_creations = !impl_->pending_creations.empty();
         // TL-22: units flying out of the battle.
         out.departures = !impl_->departures.empty();
+        // EX-63: a carried object taken in during the battle.
+        out.held_positions = std::any_of(live.begin(), live.end(), [](const auto& unit) { return holds_battle_position(unit.state.contained); });
+        // T-10: a ship that handed its weapons a target, or a script-created ship without a formation.
+        out.fire_handoffs = std::any_of(live.begin(), live.end(), [](const auto& unit) { return carries_fire_handoff(unit); });
         // Domain 38 base: script-view units archive their direct-creation reference (domain 37 layouts are refused).
-        // +1 fire range; +2 script invulnerability; +4 final facing; +8 deploy clips; +16 hold fire; +32 random-hardpoint projectiles; +64 script view flags; +128 combat-modifier projectiles; +256 suspended locomotors; +512 squadron group orders; +1024 attack detours; +2048 pending script creations; +4096 script departures. Older layouts are refused.
+        // +1 fire range; +2 script invulnerability; +4 final facing; +8 deploy clips; +16 hold fire; +32 random-hardpoint projectiles; +64 script view flags; +128 combat-modifier projectiles; +256 suspended locomotors; +512 squadron group orders; +1024 attack detours; +2048 pending script creations; +4096 script departures; +8192 held carried objects; +16384 weapon handoffs. Older layouts are refused.
         out(std::uint32_t{38U + (out.fire_range_bonuses ? 1U : 0U) + (out.script_invulnerable ? 2U : 0U)
             + (out.final_facing ? 4U : 0U) + (out.deploy_poses ? 8U : 0U) + (out.hold_fire ? 16U : 0U)
             + (out.random_hardpoints ? 32U : 0U) + (out.script_view ? 64U : 0U) + (out.combat_mods ? 128U : 0U)
             + (out.suspended_locomotor ? 256U : 0U) + (out.squadron_group_orders ? 512U : 0U) + (out.attack_detours ? 1024U : 0U)
-            + (out.pending_creations ? 2048U : 0U) + (out.departures ? 4096U : 0U)});
+            + (out.pending_creations ? 2048U : 0U) + (out.departures ? 4096U : 0U) + (out.held_positions ? 8192U : 0U)
+            + (out.fire_handoffs ? 16384U : 0U)});
         checkpoint_detail::Access::state(out, std::as_const(*impl_));
         out(live);
         out(checkpoint_detail::Access::visibility(*impl_));
@@ -138,7 +150,7 @@ core::Result<void> TacticalSession::load_checkpoint_state(const std::span<const 
         checkpoint_detail::Reader in(bytes);
         std::uint32_t version{};
         in(version);
-        if (version < 38U || version > 8229U) throw checkpoint_detail::Invalid("unsupported child state domain");
+        if (version < 38U || version > 32805U) throw checkpoint_detail::Invalid("unsupported child state domain");
         in.fire_range_bonuses = (version - 38U) % 2U == 1U;
         in.script_invulnerable = (version - 38U) % 4U >= 2U;
         in.final_facing = (version - 38U) % 8U >= 4U;
@@ -151,7 +163,9 @@ core::Result<void> TacticalSession::load_checkpoint_state(const std::span<const 
         in.squadron_group_orders = (version - 38U) % 1024U >= 512U;
         in.attack_detours = (version - 38U) % 2048U >= 1024U;
         in.pending_creations = (version - 38U) % 4096U >= 2048U;
-        in.departures = version - 38U >= 4096U;
+        in.departures = (version - 38U) % 8192U >= 4096U;
+        in.held_positions = (version - 38U) % 16384U >= 8192U;
+        in.fire_handoffs = version - 38U >= 16384U;
         const auto cursors = impl_->last_submitted;
         checkpoint_detail::Access::state(in, *impl_);
         // OA-01: "opening" is not saved; the setup's opening set says which unscripted arrivals are the battle's own.
@@ -214,12 +228,18 @@ core::Result<void> TacticalSession::load_checkpoint_state(const std::span<const 
         if (in.hold_fire && std::none_of(live.begin(), live.end(), [](const auto& unit) {
                 return unit.hold_fire;
             })) throw checkpoint_detail::Invalid("noncanonical empty hold-fire domain");
+        if (in.fire_handoffs && std::none_of(live.begin(), live.end(), [](const auto& unit) {
+                return carries_fire_handoff(unit);
+            })) throw checkpoint_detail::Invalid("noncanonical empty weapon-handoff domain");
         if (in.suspended_locomotor && std::none_of(live.begin(), live.end(), [](const auto& unit) {
                 return unit.suspended_locomotor;
             })) throw checkpoint_detail::Invalid("noncanonical empty suspended-locomotor domain");
         if (in.script_view && std::none_of(live.begin(), live.end(), [](const auto& unit) {
                 return unit.script_view.has_value();
             })) throw checkpoint_detail::Invalid("noncanonical empty script-view domain");
+        if (in.held_positions && std::none_of(live.begin(), live.end(), [](const auto& unit) {
+                return holds_battle_position(unit.state.contained);
+            })) throw checkpoint_detail::Invalid("noncanonical empty held-position domain");
         if (in.final_facing && std::none_of(live.begin(), live.end(), [](const auto& unit) {
                 return unit.state.order.final_yaw.has_value() || (unit.waypoints && std::any_of(
                     unit.waypoints->points.begin(), unit.waypoints->points.end(),
@@ -314,8 +334,14 @@ core::Result<void> TacticalSession::load_checkpoint_state(const std::span<const 
             if (!profile || (spawner.ready && spawner.entries.size() != profile->entries.size()))
                 throw checkpoint_detail::Invalid("hangar binding disagrees with content");
         }
-        if (impl_->tracks_player_reveal() || impl_->tracks_player_effects()) {
+        const bool saved_reveal = impl_->tracks_player_reveal();
+        const bool derived_land_defence = !saved_reveal && impl_->land
+            && std::any_of(impl_->economy.command_bonuses.begin(), impl_->economy.command_bonuses.end(),
+                [](const auto& profile) { return profile.battlefield && profile.bonus.percentages[4].raw() != 0; });
+        if (saved_reveal || impl_->tracks_player_effects() || derived_land_defence) {
             auto derived = impl_->update_command_ledger(live, impl_->next_id, InlineExecutor{});
+            if (derived && derived_land_defence)
+                impl_->command_ledger.battlefield_defence = derived.value().battlefield_defence;
             if (!derived || derived.value().battlefield_defence != impl_->command_ledger.battlefield_defence
                 || derived.value().reveal_multipliers != impl_->command_ledger.reveal_multipliers
                 || derived.value().stealth_categories != impl_->command_ledger.stealth_categories
@@ -342,7 +368,7 @@ core::Result<void> TacticalSession::load_checkpoint_state(const std::span<const 
             in(id, saved, frame, target, max_speed, inputs, plan);
             if (id <= previous_search || saved.entity != id) throw checkpoint_detail::Invalid("invalid sliced search identity");
             previous_search = id;
-            auto search = SpacePathService::restore(impl_->motion, saved);
+            auto search = SpacePathService::restore(impl_->motion, saved, impl_->map_box.move_bounds);
             if (!search) throw checkpoint_detail::Invalid(search.error().message);
             impl_->searches.emplace(id, Impl::SlicedSearch{std::move(search).value(), frame, target, max_speed, inputs, plan});
         }
@@ -640,7 +666,7 @@ void TacticalSession::Impl::publish_staged(const std::vector<LiveUnit>& live, st
         current_snapshot = std::make_shared<const TacticalSnapshot>(completed_tick, snapshot_players,
             std::move(instances), std::move(events), std::move(combat_events), projectiles, outcome,
             std::vector<SpinningCraft>{}, std::vector<SquadronTarget>{}, squadrons, economy_views(ledgers, shares), pad_views(), quits,
-            losses, productions, manual_clock_views(), economy_cues, ability_spawns, retreat_views(), garrison_timer_views(), beacons, setup.controllers, std::move(tsw_rows), std::move(paths), scan_debug_use());
+            losses, productions, manual_clock_views(), economy_cues, ability_spawns, retreat_views(), garrison_timer_views(), beacons, setup.controllers, std::move(tsw_rows), std::move(paths), scan_debug_use(), land_passenger_views());
     }
 
 std::vector<GarrisonTimerView> TacticalSession::Impl::garrison_timer_views() const {
@@ -778,7 +804,8 @@ TacticalInstance TacticalSession::Impl::instance_for(const LiveUnit& unit, const
                     special.index, special.target_action, special.valid_targets, state, readiness};
             }
         }
-        instance.has_movement_path = unit.motion && unit.motion->kind == MotionKind::path;
+        instance.has_movement_path = (unit.motion && unit.motion->kind == MotionKind::path)
+            || (land && session_detail::land_flyer_under_way(*land, unit.state.entity_id, unit.state.type_id));
         if (unit.combat) instance.presentation_attack_target = unit.combat->attack_target;
         if (unit.motion && motion.find(unit.state.type_id)) instance.locomotor_speed_per_frame = unit.speed;
         instance.in_tractor_beam = unit.in_tractor_beam;

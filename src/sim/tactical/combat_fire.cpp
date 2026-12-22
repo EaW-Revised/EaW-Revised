@@ -55,19 +55,26 @@ core::Result<CombatStep> UnitCombat::run(const BattleDomain domain) {
             return core::Result<CombatStep>::failure(detail::diagnostic(diagnostic_codes::worker_failure,
                 "combat state does not match the type's weapons"));
         }
+        domain_ = domain;
         ship_target(domain);
         point_object_turret_target(domain);
         // OR-23: an ordered hardpoint lasts while the order's target stands and so does it; then
         // the unit goes back to picking the target's nearest hardpoint (OR-24). WSQ-65: a squadron
         // craft's held hardpoint lasts the same way.
+        // T-09/T-10: an object without a locomotor, or a ship, keeps the hardpoint it took with its
+        // scanned target until it is destroyed.
         if (state_.attack_hardpoint != no_hardpoint) {
-            const auto* ordered = (state_.direct || unit_.target_prepared) && state_.attack_target != invalid_entity_id
+            const bool kept = keeps_hardpoint() && !state_.direct && !unit_.target_prepared;
+            const auto* ordered = (state_.direct || unit_.target_prepared || kept) && state_.attack_target != invalid_entity_id
                 ? world_.resolve_target(world_.find(state_.attack_target), unit_.position)
                 : nullptr;
-            if (ordered == nullptr || standing_hardpoint(*ordered, state_.attack_hardpoint) == nullptr) {
+            if (ordered == nullptr
+                || (kept ? surviving_hardpoint(*ordered, state_.attack_hardpoint)
+                         : standing_hardpoint(*ordered, state_.attack_hardpoint)) == nullptr) {
                 state_.attack_hardpoint = no_hardpoint;
             }
         }
+        hand_off_hardpoint();
         // WSQ-66: without one, a craft of a squadron in a formation takes the formation's attachment
         // on its autonomous target while it stands, else the target's best hardpoint as it sees it.
         if (unit_.target_prepared && unit_.squadron_formation && !state_.direct
@@ -97,6 +104,33 @@ core::Result<CombatStep> UnitCombat::run(const BattleDomain domain) {
         return core::Result<CombatStep>::success(
             CombatStep{std::move(state_), std::move(events_), face_, energy_spent_, std::move(aim_offsets_),
                 std::move(manual_fired_), std::move(manual_feedback_), charged_blast_});
+    }
+
+void UnitCombat::hand_off_hardpoint() {
+        if (state_.handed_target != invalid_entity_id) {
+            const auto* handed = world_.find(state_.handed_target);
+            // T-10: a handed target that died is dropped, and stealth drops it too.
+            if (handed == nullptr || (handed->durability && handed->durability->hull.raw() <= 0) || unit_.stealth_on) {
+                state_.handed_target = invalid_entity_id;
+                state_.handed_hardpoint = no_hardpoint;
+            }
+        }
+        if (!unit_.ship) return;
+        if (unit_.ship_formation) state_.formationless = false;
+        // T-10: a ship in a movement formation whose held hardpoint is gone takes the formation's for its
+        // target while it stands, else the target's best for the ship, and hands both to every weapon
+        // hardpoint. Without a formation it takes none (T-09).
+        if (!unit_.ship_formation || unit_.target_prepared || state_.attack_target == invalid_entity_id
+            || state_.attack_hardpoint != no_hardpoint) return;
+        const auto* target = world_.find(state_.attack_target);
+        if (target == nullptr) return;
+        const TargetHardpoint* chosen = unit_.order_target == state_.attack_target
+            ? surviving_hardpoint(*target, unit_.order_hardpoint) : nullptr;
+        if (chosen == nullptr) chosen = best_hardpoint(world_.table, &profile_, *target, unit_.position, unit_.priority_override);
+        if (chosen == nullptr) return;
+        state_.attack_hardpoint = chosen->hardpoint;
+        state_.handed_target = state_.attack_target;
+        state_.handed_hardpoint = chosen->hardpoint;
     }
 
 core::Result<CombatStep> UnitCombat::fire_planetary(const CombatUnit& target) {
@@ -131,7 +165,7 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
         // AB-66 (#561): while the squadron's ION_CANNON_SHOT is on, a craft's hardpoint fires only
         // the override shot, at the ion target, until the craft has fired it; otherwise nothing.
         std::optional<WeaponProfile> ion;
-        std::optional<WeaponProfile> barrage;
+        std::optional<WeaponProfile> targeted;
         if (unit_.ion_held) {
             const auto& selected = unit_.lucky_held ? lucky_shot(profile_.weapons[slot], unit_.lucky_holder_type) : profile_.weapons[slot].ability_shot;
             if (!unit_.ion_armed || !selected) {
@@ -144,13 +178,23 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
                 ion->shot = selected;
             }
         }
-        if (!ion && unit_.barrage_target != invalid_entity_id && target_id == unit_.barrage_target) {
-            if (!profile_.weapons[slot].barrage_shot) return false;
-            barrage = profile_.weapons[slot];
-            barrage->shot = barrage->barrage_shot;
+        const bool barrage = unit_.barrage_point || (target_id != invalid_entity_id && target_id == unit_.barrage_target);
+        const bool firepower = target_id != invalid_entity_id && target_id == unit_.maximum_firepower_target
+            && mode_weapon.maximum_firepower_shot.has_value();
+        if (!ion && (barrage || firepower)) {
+            const auto& shot = barrage ? mode_weapon.barrage_shot : mode_weapon.maximum_firepower_shot;
+            if (!shot) return false;
+            targeted = mode_weapon;
+            targeted->shot = shot;
         }
         // WAD-35: charged selection precedes the ordinary unit-ability override.
-        const auto& authored = ion ? *ion : barrage ? *barrage : blast ? *blast : profile_.weapons[slot];
+        const bool alternate = unit_.alternate_projectile && mode_weapon.hardpoint == object_weapon && !ion && !targeted && !charged;
+        if (alternate) {
+            if (!mode_weapon.ability_shot) return false;
+            blast = mode_weapon;
+            blast->shot = mode_weapon.ability_shot;
+        }
+        const auto& authored = ion ? *ion : targeted ? *targeted : blast ? *blast : profile_.weapons[slot];
         const auto& assignment = state_.weapons[slot].manual;
         std::optional<WeaponProfile> posed;
         if (authored.requires_manual_target && assignment && authored.manual_turret) {
@@ -217,19 +261,27 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
         // WWP-49: a team container resolved to one of its craft has no aimed hardpoint; a hardpoint
         // weapon's random craft goes straight to the R-10 aim-point search (WWP-19).
         const bool resolved_craft = target != held;
-        // A hardpoint weapon aims at the nearest live targetable hardpoint (WWP-16), else the
-        // aim-point search. For the unit's own weapon the targeting service has attached the unit's
-        // best hardpoint (WCC-18) to the attack target when it acquired it (G-W3, OR-24), so it is
-        // the weapon's aimed hardpoint just like an ordered one (WWP-50).
+        // A hardpoint weapon aims at the hardpoint its ship handed it while it stands (T-10), else
+        // at the nearest live targetable hardpoint (WWP-16), else the aim-point search. The unit's
+        // own weapon aims at the held hardpoint: an ordered one, a squadron craft's, or the one an
+        // object without a locomotor or a ship took with its target (T-09, T-10); other shooters
+        // take their best hardpoint per shot (WCC-18, G-W3).
         // OR-25: the ordered hardpoint of the ordered target, with no fallback to another point.
         // WSQ-65: a squadron craft's weapons fire at its held hardpoint the same way.
-        if (!resolved_craft && target_id == state_.attack_target && (state_.direct || unit_.target_prepared)) {
-            if (const auto* ordered = standing_hardpoint(*target, state_.attack_hardpoint)) {
-                if (facing_only) aim->hardpoint = ordered->hardpoint; // Keep the target reference, not its aim point.
-                else aim = Aim{world_point(*target, ordered->position), ordered->hardpoint};
-            }
+        const bool kept_hardpoint = keeps_hardpoint() && !state_.direct && !unit_.target_prepared;
+        const bool held_target = !resolved_craft && target_id == state_.attack_target;
+        const TargetHardpoint* aimed = nullptr;
+        if (held_target && (state_.direct || unit_.target_prepared)) aimed = standing_hardpoint(*target, state_.attack_hardpoint);
+        if (aimed == nullptr && !own_weapon && !resolved_craft && unit_.ship && target_id == state_.handed_target)
+            aimed = surviving_hardpoint(*target, state_.handed_hardpoint);
+        if (aimed == nullptr && own_weapon && held_target && kept_hardpoint)
+            aimed = surviving_hardpoint(*target, state_.attack_hardpoint);
+        if (aimed != nullptr) {
+            if (facing_only) aim->hardpoint = aimed->hardpoint; // Keep the target reference, not its aim point.
+            else aim = Aim{world_point(*target, aimed->position), aimed->hardpoint};
         }
-        if (!aim && !resolved_craft) {
+        // T-09/T-10: the held hardpoint is replaced only through a formation (run()), never per shot.
+        if (!aim && !resolved_craft && !(own_weapon && held_target && kept_hardpoint)) {
             // WWP-16/72: the hardpoint distance starts at the shooter's adjusted position.
             auto reference_point = unit_.position;
             reference_point.z = take(math::add(reference_point.z, profile_.ranged_target_z_adjust));
@@ -267,7 +319,7 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
         }
         // W-05 / WWP-21: planar aim distance includes the target's loaded soft radius.
         const auto reach = take(math::add(this->fire_reach(weapon), target_soft_radius(world_.motion, *target)));
-        if (!planetary_target && !within_range(midpoint, aim->point, reach, RangeMetric::planar)) {
+        if ((!planetary_target || unit_.barrage_point) && !within_range(midpoint, aim->point, reach, RangeMetric::planar)) {
             return false;
         }
         // WWP-20: the inclusive lower bound uses the pre-lead aim point, without target-radius padding.
@@ -325,7 +377,8 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
         }
         events_.push_back(CombatEvent{world_.frame, CombatEventKind::weapon_fired, unit_.id, weapon.hardpoint,
             target->id, aim->hardpoint, muzzle, scattered,
-            (ion ? (unit_.lucky_held ? fired_lucky_shot : fired_ability_shot) : barrage ? fired_barrage_shot : 0U) | (charged ? fired_charged_shot : 0U)});
+            (ion ? (unit_.lucky_held ? fired_lucky_shot : fired_ability_shot)
+                 : barrage ? fired_barrage_shot : firepower ? fired_maximum_firepower_shot : alternate ? fired_ability_shot : 0U) | (charged ? fired_charged_shot : 0U)});
         if (muzzled) events_.back().presentation_muzzle = static_cast<std::uint32_t>(muzzle_index);
         events_.back().facing_only = facing_only;
         if (facing_only) {
@@ -373,7 +426,12 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
     }
 
 math::Fixed UnitCombat::fire_reach(const WeaponProfile& weapon) {
-    if (weapon.hardpoint == object_weapon) return unit_.ability_attack_range.value_or(weapon.range);
+    if (weapon.hardpoint == object_weapon) {
+        // WFR-01: the object weapon reaches the targeting range: its distance x (1 + the fire-range bonus).
+        const auto base = unit_.ability_attack_range.value_or(weapon.range);
+        if (unit_.range_bonus.raw() == one_raw) return base;
+        return take(math::multiply(base, unit_.range_bonus), base);
+    }
     if (unit_.fire_range.raw() == one_raw) return weapon.range;
     return take(math::multiply(weapon.range, unit_.fire_range), weapon.range);
 }
@@ -499,12 +557,14 @@ void UnitCombat::service_weapon(const std::uint32_t slot) {
             // The unit's own weapon fires at its ship-level target. EN-05: a shot that costs
             // energy waits, with its countdown at zero and its burst unspent, until the pool holds
             // the cost; a unit without a pool never fires it.
-            if (state_.attack_target == invalid_entity_id) return;
+            if (!unit_.barrage_point && state_.attack_target == invalid_entity_id) return;
             // WAD-38/EN-05: energy admission uses the projectile selected for this target.
             const auto* lucky = unit_.lucky_held && unit_.ion_armed ? &lucky_shot(weapon, unit_.lucky_holder_type) : nullptr;
-            const auto& selected = lucky && lucky->has_value() ? *lucky : !unit_.ion_held && unit_.barrage_target != invalid_entity_id
-                    && state_.attack_target == unit_.barrage_target
-                ? weapon.barrage_shot : weapon.shot;
+            const auto& selected = lucky && lucky->has_value() ? *lucky : !unit_.ion_held && (unit_.barrage_point
+                    || (unit_.barrage_target != invalid_entity_id && state_.attack_target == unit_.barrage_target))
+                ? weapon.barrage_shot
+                : !unit_.ion_held && state_.attack_target == unit_.maximum_firepower_target && weapon.maximum_firepower_shot
+                    ? weapon.maximum_firepower_shot : unit_.alternate_projectile ? weapon.ability_shot : weapon.shot;
             const auto cost = selected ? selected->energy_per_shot : math::Fixed{};
             if (cost.raw() > 0) {
                 if (world_.damage == nullptr || unit_.durability_profile == nullptr || unit_.durability == nullptr) return;
@@ -512,9 +572,14 @@ void UnitCombat::service_weapon(const std::uint32_t slot) {
                 pool.energy = math::Fixed::from_raw(pool.energy.raw() - energy_spent_.raw());
                 if (!draw_energy(*unit_.durability_profile, *world_.damage, pool, cost)) return;
             }
-            if (attempt(slot, state_.attack_target, random, burst_begun)) {
+            const auto victim = unit_.barrage_point ? invalid_entity_id : state_.attack_target;
+            if (attempt(slot, victim, random, burst_begun, unit_.barrage_point)) {
                 energy_spent_ = math::Fixed::from_raw(energy_spent_.raw() + cost.raw());
             }
+            return;
+        }
+        if (unit_.barrage_point) {
+            attempt(slot, invalid_entity_id, random, burst_begun, unit_.barrage_point);
             return;
         }
         // WSQ-47: the team setter also hands an autonomous target to its members' hardpoints.
@@ -526,13 +591,21 @@ void UnitCombat::service_weapon(const std::uint32_t slot) {
             const auto* previous = world_.find(held);
             if (previous == nullptr || (previous->durability && previous->durability->hull.raw() <= 0)) return;
         }
-        const auto attack = state_.direct || unit_.target_prepared ? state_.attack_target : invalid_entity_id;
+        // R-01: an AI owner's quick-recharge hardpoint counts both flags as on.
+        const bool forced = weapon.ai_opportunity_forced && unit_.ai_owned;
+        auto attack = state_.direct || unit_.target_prepared ? state_.attack_target : invalid_entity_id;
+        // T-10: a ship's weapon hardpoint holds the target its ship handed it. It fires at it while that is
+        // its formation's attack target, or regardless when it may fire when idle; otherwise it holds fire.
+        if (attack == invalid_entity_id && unit_.ship && state_.handed_target != invalid_entity_id) {
+            const bool formation_target = unit_.ship_formation
+                && (state_.handed_target == state_.attack_target || state_.handed_target == unit_.order_target);
+            if (!formation_target && !weapon.opportunity_when_idle && !forced) return;
+            attack = state_.handed_target;
+        }
         if (attack != invalid_entity_id) {
             const auto* target = world_.resolve_target(world_.find(attack), unit_.position);
             if (target == nullptr || restricted(weapon, *target)) return;
         }
-        // R-01: an AI owner's quick-recharge hardpoint counts both flags as on.
-        const bool forced = weapon.ai_opportunity_forced && unit_.ai_owned;
         if (attack == invalid_entity_id && !weapon.opportunity_when_idle && !forced) return;
         if (attack != invalid_entity_id && attempt(slot, attack, random)) return;
         if (attack != invalid_entity_id && !weapon.opportunity_when_targeting && !forced) return;

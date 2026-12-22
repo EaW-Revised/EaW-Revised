@@ -21,6 +21,7 @@ struct PlanetRun {
     std::vector<std::string> reports;  // one text per Report(...) call, in order
     std::vector<std::string> codes;
     std::vector<std::string> messages;
+    bool ended{};
 };
 
 std::string describe(const auth::Value& value) {
@@ -76,6 +77,7 @@ PlanetRun planet_run(const std::string& body, const std::vector<std::uint64_t>& 
     const auto report = scripts.value().service(eawr::sim::InlineExecutor{});
     if (!report) return out;
     out.loaded = true;
+    out.ended = report.value().removed_instances == std::vector<std::uint64_t>{1};
     for (const auto& diagnostic : report.value().diagnostics) {
         out.codes.push_back(diagnostic.code);
         out.messages.push_back(diagnostic.message);
@@ -91,10 +93,12 @@ void battle_planet_family_contracts() {
     expect(run.loaded && run.codes.empty()
             && run.reports == std::vector<std::string>{"h1:10", "h1:10", "s:nil", "h1:10"},
         "family 1: FindPlanet answers the first battle object of the type, case-insensitive, nil when unknown, extra arguments ignored");
-    // A missing or non-string argument is a script error that ends the thread.
+    // A missing or non-string argument is a script error: the thread runs on, then the script ends (L-61).
     for (const char* call : {"FindPlanet()", "FindPlanet(3)", "FindPlanet(nil)"}) {
         run = planet_run(std::string(call) + " Report('after')", {});
-        expect(run.loaded && run.reports.empty() && !run.codes.empty(), std::string("family 1: ") + call + " is a script error");
+        expect(run.loaded && run.reports == std::vector<std::string>{"s:after"} && run.ended
+                && run.codes == std::vector<std::string>{std::string(auth::codes::invalid_request)},
+            std::string("family 1: ") + call + " is a script error");
     }
     // Get_All_Planets: the campaign's planets newest first (highest identity) as galactic-planet handles; empty in a skirmish.
     run = planet_run("local all = FindPlanet.Get_All_Planets() Report(all) Report(all[1], all[3])", {3, 5, 9});

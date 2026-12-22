@@ -17,7 +17,7 @@ struct GraphEdge {
 struct GraphNode {
     PlanetId id{};
     math::Vec3 position;
-    std::vector<GraphEdge> edges; // ascending destination ID
+    std::vector<GraphEdge> edges; // descending destination ID (newest planet first, WGM-16)
     friend bool operator==(const GraphNode&, const GraphNode&) = default;
 };
 struct GraphWork {

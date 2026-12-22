@@ -301,6 +301,13 @@ struct SpacePopulation {
     std::string failure_;
     std::vector<sim::RenderInstance> instances_;
     std::vector<std::uint8_t> piece_visibility_, piece_counts_;
+    std::vector<std::size_t> frame_pieces_;
+    // PopulationIndex::gather's result (population_index_contracts holds it to this walk).
+    void gather_frame_pieces() {
+        frame_pieces_.clear();
+        for(std::size_t i=0;i<pieces_.size();++i)
+            if(!pieces_[i].live || *pieces_[i].live>=live_shown_.size() || live_shown_[*pieces_[i].live]) frame_pieces_.push_back(i);
+    }
     std::vector<bool> live_shown_,live_alternates_,live_defend_,live_stealth_,live_blast_charged_,live_blast_charging_;
     std::vector<std::set<std::uint32_t>> live_script_hidden_meshes_;
     std::vector<std::vector<scene::HardpointState>> hardpoint_states_;

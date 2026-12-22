@@ -40,6 +40,11 @@ public:
     net::PeerIndex self() const override { const std::lock_guard lock(net::checkpoint_io_mutex()); return stream().self(); }
     std::uint32_t peer_count() const override { const std::lock_guard lock(net::checkpoint_io_mutex()); return stream().peer_count(); }
     std::optional<net::LinkStats> link_stats(net::PeerIndex peer) const override { const std::lock_guard lock(net::checkpoint_io_mutex()); return stream().link_stats(peer); }
+    // Online (GNS) links only; TCP staging has no send-rate control and reports uncontrolled.
+    net::SendRateReport set_send_rate_limits(net::PeerIndex peer, std::uint32_t min_bps, std::uint32_t max_bps) override {
+        const std::lock_guard lock(net::checkpoint_io_mutex());
+        return gns_ ? gns_->set_send_rate_limits(peer, min_bps, max_bps) : net::SendRateReport{};
+    }
     std::size_t queued_received(net::PeerIndex peer) const override {
         const std::lock_guard lock(net::checkpoint_io_mutex());
         return stream().queued_received(peer) + (checkpoint_ && checkpoint_->pending_from(peer) ? 1U : 0U);
@@ -92,7 +97,9 @@ public:
     std::optional<net::GnsMeshEvent> take_mesh_event() { const std::lock_guard lock(net::checkpoint_io_mutex()); return mesh() ? gns_->take_event() : std::nullopt; }
     bool repair_open() const { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ && !net::gns_repair_ends_seat(gns_->repair_refusal()); }
     bool seat_kept(net::PeerIndex peer) const { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ && gns_->seat_kept(peer); }
+    bool seat_attached(net::PeerIndex peer) const { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ && gns_->seat_attached(peer); }
     bool seat_released(net::PeerIndex peer) const { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ && gns_->seat_released(peer); }
+    core::Result<void> kick_seat(net::PeerIndex peer) { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ ? gns_->kick_seat(peer) : unavailable(); }
     void learn_room_id(std::string_view id) { const std::lock_guard lock(net::checkpoint_io_mutex()); if (gns_) gns_->learn_room_id(id); }
     net::GnsPairDiagnostic pair(net::PeerIndex peer) const { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ ? gns_->pair(peer) : net::GnsPairDiagnostic{}; }
     net::GnsQueueProgress queue_progress(net::PeerIndex peer) const { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ ? gns_->queue_progress(peer) : net::GnsQueueProgress{}; }
@@ -126,6 +133,10 @@ private:
         net::LinkState link(net::PeerIndex peer) const override { return owner_.stream().link(peer); }
         net::PeerIndex self() const override { return owner_.self(); }
         std::uint32_t peer_count() const override { return owner_.peer_count(); }
+        std::optional<net::LinkStats> link_stats(net::PeerIndex peer) const override { return owner_.link_stats(peer); }
+        net::SendRateReport set_send_rate_limits(net::PeerIndex peer, std::uint32_t min_bps, std::uint32_t max_bps) override {
+            return owner_.set_send_rate_limits(peer, min_bps, max_bps);
+        }
     private:
         MatchTransport& owner_;
     } native_{*this};

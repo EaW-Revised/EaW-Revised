@@ -143,10 +143,14 @@ std::optional<math::Vec3> lead_history(const math::Vec3 now, const math::Vec3 pr
 }
 
 const TargetHardpoint* standing_hardpoint(const CombatUnit& target, const std::uint32_t index) {
+    const auto* kept = surviving_hardpoint(target, index);
+    return kept != nullptr && kept->targetable ? kept : nullptr;
+}
+
+const TargetHardpoint* surviving_hardpoint(const CombatUnit& target, const std::uint32_t index) {
     if (index == no_hardpoint || target.profile == nullptr) return nullptr;
     for (const auto& hardpoint : target.profile->hardpoints) {
         if (hardpoint.hardpoint != index) continue;
-        if (!hardpoint.targetable) return nullptr;
         if (target.durability_profile != nullptr && target.durability != nullptr
             && index < target.durability_profile->hardpoints.size()
             && tactical::hardpoint_destroyed(*target.durability_profile, *target.durability, index)) {
@@ -688,7 +692,9 @@ void UnitCombat::hardpoint_turret(const std::uint32_t slot) {
 
 [[nodiscard]] math::Vec3 UnitCombat::scatter(const WeaponProfile& weapon, const math::Fixed distance, const CombatUnit& target,
         const math::Vec3& point, CombatRandom& random) {
-        const auto range = weapon.hardpoint == object_weapon ? unit_.ability_attack_range.value_or(weapon.range) : weapon.range;
+        // WFR-01: a hardpoint's spread is over its bonus-scaled fire range; the object weapon's over its bare distance.
+        const auto range = weapon.hardpoint == object_weapon ? unit_.ability_attack_range.value_or(weapon.range)
+            : this->fire_reach(weapon);
         if (!weapon.shot || range.raw() <= 0) {
             return point;
         }
@@ -791,7 +797,7 @@ void UnitCombat::face_target() {
         }
         if (!destination_turn) {
             const auto reach = take(target_attack_distance(world_.motion, *target, unit_.position,
-                *unit_.attack_distance(), has_aim_hardpoint(*target)));
+                *unit_.targeting_range(), has_aim_hardpoint(*target)));
             if (!within_range(unit_.position, aim, reach, RangeMetric::planar)) return;
         }
         motion_detail::Calc calc;

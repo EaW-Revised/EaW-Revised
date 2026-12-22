@@ -263,11 +263,22 @@ private:
     // points at the target (MV-15), legal for a bearing difference in [0.01, theta].
     bool match(const Component& parent, const motion_detail::Heading& h, Component& child);
 
-    // Compute_Linear_Expansion_Cost (research E71-06); the map-edge rule is not modelled
-    // (AV-U4). `distance` is the step end's distance to the target.
+    // Compute_Linear_Expansion_Cost (research E71-06) with the map-edge rule (AV-22). `distance`
+    // is the step end's distance to the target.
     template <typename Facing>
     bool linear_cost(Fixed& cost, const int op, const LinearQuery& query, const Fixed parent_velocity,
         const Fixed distance, Facing&& facing) {
+        if (!on_map(query.end.x, query.end.y, world_.map_bounds)) {
+            // AV-22: away from the search's start, or as an end leg, a step off the map is dropped when the search
+            // starts and ends on it; otherwise it costs OffMapCostPenalty times more.
+            const Fixed from_start = calc_.length(calc_.sub(query.start.x, start_.x), calc_.sub(query.start.y, start_.y));
+            const Fixed change = calc_.sub(config_.max_speed, start_speed_);
+            const Fixed reach = calc_.add(calc_.add(calc_.add(calc_.mul(rules_.occupation_radius, config_.radius), turn_radius_),
+                calc_.div(calc_.mul(change, change), calc_.mul(limits_.acceleration, whole(2)))), whole(100));
+            if ((reach < from_start || op == op_end) && on_map(start_.x, start_.y, world_.map_bounds)
+                && on_map(end_.x, end_.y, world_.map_bounds)) return false;
+            cost = calc_.mul(rules_.off_map_penalty, cost);
+        }
         switch (op) {
         case op_match:
             cost = calc_.mul(cost, match_factor);

@@ -554,6 +554,37 @@ void staged_paid_build_leaves_freestore() {
         expect(!store.contains(1, object), "WGA-160 a staged build leaves the free store even when it cannot be assigned");
     }
 }
+// WGA-226/254/259: the stage is the first entry of the target's published site list, not the lowest planet ID, and it
+// needs no producer.
+void stage_site_order_contracts() {
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    auto session = must(gc::GalacticSession::create(setup()));
+    Owner owner(session, executor);
+    ai::GalacticPerceptionSetup perception;
+    perception.players = {{1, 1, "Empire", "Normal", false, true, false, 10}};
+    perception.planets = {{10, "ALPHA", 1000, {}, {}, {}, {}, {}}, {20, "BETA", 1000, {}, {}, {}, {}, {}}};
+    perception.types = owner.host->setup.content.types;
+    auto world = std::make_shared<ai::GalacticWorld>(perception);
+    ai::GalacticConnectivity connectivity; connectivity.goal_reach.push_back({1, 10, "ANY", {20, 10}});
+    auto published = session.snapshot();
+    must(world->bind(published, connectivity, executor, 0, session.next_entity_id()));
+    expect(world->goal_sites(1, 10, "ANY") == std::optional{std::vector<gc::PlanetId>{20, 10}},
+        "the stage list keeps the published order");
+    auto plan = definition(); plan.ignore_target = false; plan.allow_free_store = true; plan.galactic_contrast_qualified = true;
+    auto plans = std::make_shared<ai::galactic_goals::MaterializedPlanCatalog>();
+    plans->constraints[plan.name].forces.resize(plan.taskforces.size());
+    const auto heroes = [](auto, auto, auto, const auto&) {
+        return eawr::core::Result<ai::GalacticHeroSelection>::success({});
+    };
+    const auto freestore = [](auto, auto, const auto&) {
+        return eawr::core::Result<std::vector<ai::GalacticSelectionObject>>::success({});
+    };
+    auto provider = ai::stock_selection_provider(indexed_selection_content(), plans, world, owner.engine,
+        [&] { return published; }, heroes, freestore);
+    const auto selected = must(provider(1, 10, data().goals.at("GOAL"), plan));
+    expect(selected->missing_facts.empty(), "the stage fixture supplies every selection fact");
+    expect(selected->force_stages == std::vector<gc::PlanetId>{20}, "staging takes the first listed site");
+}
 void staging_contracts() {
     ai::PlanDef plan; plan.taskforces.resize(3);
     std::vector<ai::galactic_goals::GalacticForceConstraints> constraints(3);
@@ -868,6 +899,7 @@ int main() {
             expect(static_cast<bool>(result), "a missing selected goal equation skips its function set instead of refusing startup");
         }
         staging_contracts();
+        stage_site_order_contracts();
         staged_paid_build_leaves_freestore();
         goal_reach_index_contracts();
         shared_planet_list_contracts();
@@ -1582,7 +1614,7 @@ int main() {
                 staged.engine->set_galactic_stage_catalog(catalog);
                 ai::GalacticConnectivity paths; paths.execution_available = true;
                 paths.execution_routes = {{1, 10, 20, false, ai::real(7), {}, {}}};
-                paths.goal_reach = {{1, 20, "ANY", {10}}};
+                paths.goal_reach = {{1, 10, "ANY", {10}}, {1, 20, "ANY", {10}}};
                 must(staged.world->bind(stage_session.snapshot(), paths, executor, 0, stage_session.next_entity_id()));
                 const auto input = staged.world->copy_input();
                 expect(std::any_of(input->producers.begin(), input->producers.end(), [](const auto& producer) {
@@ -1632,8 +1664,7 @@ int main() {
                 }
                 {
                     // A goal proposed inside the pass is seen by the next read: no goal targets planet 10 yet, so the
-                    // stage type is unresolved. The allowed-producer flags of the same completed input stay kept.
-                    const auto targets = staged.world->copy_input()->targets.size();
+                    // stage type is unresolved. Stage lists come from the site list, not from producer flags.
                     const auto kept = ai::galactic_selection_work();
                     expect(!staged.engine->galactic_freestore_selection_facts(1, 10, 31, staged.engine->plans().front()),
                         "stage type is unresolved before a goal of the plan targets the planet");
@@ -1641,15 +1672,12 @@ int main() {
                     expect(static_cast<bool>(staged.engine->galactic_freestore_selection_facts(1, 10, 31, staged.engine->plans().front())),
                         "a goal proposed inside the pass resolves the stage type at the next read");
                     const auto reused = ai::galactic_selection_work();
-                    expect(reused.allowed_site_reads == kept.allowed_site_reads && reused.allowed_site_reuses - kept.allowed_site_reuses == targets,
-                        "the goal change re-resolved the stage list from the kept allowed-producer flags");
+                    expect(reused.allowed_site_reads == kept.allowed_site_reads && reused.allowed_site_reuses == kept.allowed_site_reuses,
+                        "WGA-226 resolving a stage list reads no producer admission");
                 }
                 paths.execution_routes.front().threat = ai::real(5);
                 must(staged.world->bind(stage_session.snapshot(), paths, executor, 0, stage_session.next_entity_id()));
-                const auto before_rebind = ai::galactic_selection_work();
                 expect(must(staged.engine->galactic_freestore_selection_facts(1, 20, 31, staged.engine->plans().front())).first == ai::parse_real("12.5").value(), "failed helper still contributes XY when another stage helper succeeds");
-                expect(ai::galactic_selection_work().allowed_site_reads - before_rebind.allowed_site_reads == staged.world->copy_input()->targets.size(),
-                    "a rebound world publishes a new input, so its allowed-producer flags are read again");
                 usable = false; must(staged.actions->qualified_freestore().update(actor));
                 expect(must(staged.engine->galactic_freestore_selection_facts(1, 20, 31, staged.engine->plans().front())).first == ai::galactic_goals::rejected_estimate(), "unusable source rejects actor without a reachable helper");
                 combat_skip = true; must(staged.actions->qualified_freestore().update(actor));

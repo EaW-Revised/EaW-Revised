@@ -221,13 +221,13 @@ const LiveUnit* land_live_unit(const std::vector<LiveUnit>& live, const EntityId
 }
 
 void land_garrison_owner_changed(LandSession& land, std::vector<LiveUnit>& live, const EntityId object,
-    const PlayerId owner, const std::uint64_t tick) {
-    // LC-97: admission and restore require the same owner. Only a walk or fade can still be cancelled.
+    const PlayerId owner, const std::span<const SnapshotPlayer> players, const std::uint64_t tick) {
+    // LC-97: admission and restore require an own or allied host. Only a walk or fade can still be cancelled.
     std::erase_if(land.garrison_entries, [&](const auto& row) {
         const auto& entry = row.second;
         if (resident(entry) || (entry.host != object && entry.entrant != object)) return false;
         const auto* other = land_live_unit(live, entry.host == object ? entry.entrant : entry.host);
-        if (!other || other->state.owner == owner) return false;
+        if (!other || players_allied(players, owner, other->state.owner)) return false;
         stop_squad(land, live, entry.entrant, tick);
         return true;
     });
@@ -330,12 +330,46 @@ const units::LandGarrisonData* boarding_candidate(const LandSession& land, const
 }
 } // namespace
 
+std::optional<Vec2> land_garrison_entrance(const LandSession& land, const std::vector<LiveUnit>& live,
+    const LandGarrisonEntry& entry) {
+    const auto* data = land_garrison_data(land, entry.host_type);
+    const auto* host = land_live_unit(live, entry.host);
+    const auto pose = host ? state_pose(host->state) : std::nullopt;
+    return data && pose ? entrance_point(*data, *pose, entry.bone) : std::nullopt;
+}
+
+namespace {
+// LG-BONEPICK (WLPA-48, LR8-05): the entrance bone is the one nearest the entrant when the order is taken. The command's
+// bone stays when the host has no placed bones.
+std::uint32_t nearest_entrance(const units::LandGarrisonData& data, const Pose& pose, const Vec2 from,
+    const std::uint32_t requested) {
+    auto best = requested;
+    std::optional<Fixed> nearest;
+    for (std::uint32_t bone = 0; bone < data.bones.size(); ++bone) {
+        const auto point = bone_point(data, pose, bone);
+        Vec2 delta;
+        Fixed distance;
+        if (!point || !math::try_subtract(point->x, from.x, delta.x) || !math::try_subtract(point->y, from.y, delta.y)
+            || !math::try_length(delta, distance) || (nearest && distance >= *nearest)) continue;
+        nearest = distance;
+        best = bone;
+    }
+    return best;
+}
+} // namespace
+
 std::vector<EntityId> admit_land_garrison(LandSession& land, std::vector<LiveUnit>& live, const PlayerId issuer,
-    const PlayerCommand& command, const LandGarrisonPayload& payload, const std::uint64_t tick, bool& refused_spawn) {
+    const PlayerCommand& command, const LandGarrisonPayload& payload, const std::span<const SnapshotPlayer> players,
+    const std::uint64_t tick, bool& refused_spawn) {
     std::vector<EntityId> accepted;
     const auto* host = land_live_unit(live, payload.host);
     const auto* host_data = host != nullptr ? land_garrison_data(land, host->state.type_id) : nullptr;
-    if (host_data == nullptr || !host_data->host || host->state.owner != issuer) return accepted;
+    // LR8-18: the host is the issuer's or an ally's.
+    if (host_data == nullptr || !host_data->host || !players_allied(players, issuer, host->state.owner)) return accepted;
+    if (host->script_view && is_land_console_spawn(host->script_view->identity)) {
+        refused_spawn = true;
+        return accepted;
+    }
     const auto host_pose = state_pose(host->state);
     if (!host_pose) return accepted;
     const auto* host_member = find_member(land, payload.host);
@@ -354,7 +388,11 @@ std::vector<EntityId> admit_land_garrison(LandSession& land, std::vector<LiveUni
             host_member, *host_pose, false);
         if (!data) continue;
         LandGarrisonEntry entry;
-        entry.entrant = id; entry.host = payload.host; entry.host_type = host_type; entry.bone = payload.bone;
+        const auto squads = land.movement.squads();
+        const auto squad = std::find_if(squads.begin(), squads.end(),
+            [id](const LandMovingSquad& row) { return row.object == id; });
+        entry.entrant = id; entry.host = payload.host; entry.host_type = host_type;
+        entry.bone = nearest_entrance(*host_data, *host_pose, squad->position, payload.bone);
         entry.value = data->value; entry.destroy_with_host = host_data->hovering;
         entry.host_position = host_pose->position; entry.host_facing = host_pose->turns;
         land.garrison_entries.emplace(id, std::move(entry));
@@ -364,17 +402,26 @@ std::vector<EntityId> admit_land_garrison(LandSession& land, std::vector<LiveUni
     return accepted;
 }
 
+bool land_garrison_occupies(const LandGarrisonEntry& entry, const PlayerId player) {
+    return entry.phase == LandGarrisonPhase::inside && std::any_of(entry.hidden.begin(), entry.hidden.end(),
+        [&](const auto& unit) { return unit.state.entity_id == entry.entrant && unit.state.owner == player; });
+}
+
 std::size_t admit_land_unload(LandSession& land, std::vector<LiveUnit>& live, const PlayerId issuer,
-    const PlayerCommand& command, const LandUnloadPayload& payload, const std::uint64_t tick) {
+    const PlayerCommand& command, const LandUnloadPayload& payload, const std::span<const SnapshotPlayer> players,
+    const std::uint64_t tick) {
     if (command.units.size() != 1) return 0;
     const auto host_id = command.units.front();
     const auto* host = land_live_unit(live, host_id);
-    if (host == nullptr || host->state.owner != issuer) return 0;
+    // LR8-18: on an ally's host a player releases only their own occupants.
+    if (host == nullptr || !players_allied(players, issuer, host->state.owner)) return 0;
+    const bool owns_host = host->state.owner == issuer;
     std::size_t accepted = 0;
     for (auto& pair : land.garrison_entries) {
         auto& entry = pair.second;
         if (entry.host != host_id || entry.phase != LandGarrisonPhase::inside) continue;
         if (!payload.all && pair.first != payload.occupant) continue;
+        if (!owns_host && !land_garrison_occupies(entry, issuer)) continue;
         entry.phase = LandGarrisonPhase::waiting_exit;
         ++accepted;
     }
@@ -465,7 +512,9 @@ bool enter_host(LandSession& land, std::vector<LiveUnit>& live, LandGarrisonEntr
     const auto squads = land.movement.squads();
     const auto squad = std::find_if(squads.begin(), squads.end(),
         [&entry](const LandMovingSquad& row) { return row.object == entry.entrant; });
-    if (squad == squads.end() || land_live_unit(live, entry.host) == nullptr) return false;
+    const auto* destination = land_live_unit(live, entry.host);
+    if (squad == squads.end() || !destination
+        || (destination->script_view && is_land_console_spawn(destination->script_view->identity))) return false;
     const auto index = static_cast<std::size_t>(squad - squads.begin());
     std::vector<EntityId> ids{entry.entrant};
     for (const auto& member : land.movement.members()) if (member.squad == index) ids.push_back(member.object);
@@ -569,13 +618,30 @@ bool leave_host(LandSession& land, std::vector<LiveUnit>& live, LandGarrisonEntr
 
 namespace eawr::sim::tactical {
 
+std::vector<LandPassengerView> TacticalSession::Impl::land_passenger_views() const {
+    std::vector<LandPassengerView> result;
+    if (!land) return result;
+    for (const auto& [id, entry] : land->garrison_entries) {
+        if (!session_detail::resident(entry)) continue;
+        auto& row = result.emplace_back();
+        row.host = entry.host;
+        row.entrant = id;
+        row.slots = entry.value;
+        for (const auto& unit : entry.hidden) {
+            if (unit.state.entity_id == id) row.type = unit.state.type_id;
+            else if (unit.durability) row.bodies.push_back({unit.state.type_id, unit.durability->hull});
+        }
+    }
+    return result;
+}
+
 std::vector<EntityId> TacticalSession::land_garrison_units(const PlayerId player, const EntityId host,
     const OrderKind order, const std::span<const EntityId> selected) const {
     using namespace session_detail;
     if (!impl_->land || selected.empty() || host == invalid_entity_id) return {};
     const auto& land = *impl_->land;
     const auto state = unit_state(host);
-    if (!state || state->owner != player) return {};
+    if (!state || !players_allied(impl_->snapshot_players, player, state->owner)) return {};
     const auto* data = land_garrison_data(land, state->type_id);
     if (!data || !data->host) return {};
     const auto* member = find_member(land, host);
@@ -586,13 +652,19 @@ std::vector<EntityId> TacticalSession::land_garrison_units(const PlayerId player
         if (selected.size() != 1 || selected.front() != root) return {};
         // A moving host is eligible. The actual command stops it and G-07 waits for a legal exit.
         for (const auto& pair : land.garrison_entries)
-            if (pair.second.host == host && pair.second.phase == LandGarrisonPhase::inside) return {host};
+            if (pair.second.host == host && pair.second.phase == LandGarrisonPhase::inside
+                && (state->owner == player || land_garrison_occupies(pair.second, player))) return {host};
         return {};
     }
     if (order != OrderKind::land_garrison) return {};
+    // As in admit_land_garrison, a console creation cannot hide a real squad.
+    const auto& registry = std::as_const(impl_->registry);
+    const auto destination = impl_->handles.find(host);
+    if (destination == impl_->handles.end()) return {};
+    const auto* host_view = registry.try_get<ScriptView>(destination->second);
+    if (host_view && is_land_console_spawn(host_view->value.identity)) return {};
     const auto pose = state_pose(*state);
     if (!pose) return {};
-    const auto& registry = std::as_const(impl_->registry);
     std::vector<EntityId> accepted;
     for (const auto id : selected) {
         const auto found = impl_->handles.find(id);
@@ -604,6 +676,25 @@ std::vector<EntityId> TacticalSession::land_garrison_units(const PlayerId player
         accepted.push_back(id);
     }
     return accepted;
+}
+
+LandGarrisonPointer TacticalSession::land_garrison_pointer(const PlayerId player, const EntityId host,
+    const std::span<const EntityId> selected) const {
+    using namespace session_detail;
+    if (!land_garrison_units(player, host, OrderKind::land_unload, selected).empty()) return LandGarrisonPointer::leave;
+    const auto entrants = land_garrison_units(player, host, OrderKind::land_garrison, selected);
+    if (entrants.empty()) return LandGarrisonPointer::none;
+    const auto& land = *impl_->land;
+    const auto state = unit_state(host);
+    const auto* data = land_garrison_data(land, state->type_id);
+    const auto used = occupied_slots(land, host);
+    // LR8-20: room for one of them, an exact fit included; pending entrants reserve nothing.
+    for (const auto id : entrants) {
+        const auto unit = unit_state(id);
+        const auto* entrant = unit ? land_garrison_data(land, unit->type_id) : nullptr;
+        if (entrant && used + entrant->value <= data->slots) return LandGarrisonPointer::enter;
+    }
+    return LandGarrisonPointer::none;
 }
 
 // The named garrison service seam (frame order FS-47..FS-49, FC-79): one poll per entrant every logical frame (interval 1,
@@ -772,7 +863,7 @@ core::Result<void> session_detail::Tick::land_garrison_deaths(std::vector<LiveUn
             }
         }
         if (!released) {
-            state.lose_direct_wrapper(entry.entrant, impl_->completed_tick);
+            state.retire_production_exclusion(entry.entrant, impl_->completed_tick);
             // A hovering host, or no legal spot at all (LG-DEADEXIT): the occupants are lost with the host. Carried members of a
             // hovering host were accounted by the destruction journal; the others and the squad roots are accounted here.
             for (const auto& unit : entry.hidden) {

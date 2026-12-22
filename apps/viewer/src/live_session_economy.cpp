@@ -479,19 +479,32 @@ std::optional<ui::UnitAbilityState> LiveSessionView::Abilities::land_state(const
         if (holder.entity_id == root_id) return commandable(holder);
         return holder.owner == view_.player_ && view_.can_control(holder);
     };
-    if (kind == tactical::AbilityKind::hunt) {
-        const auto allowed = [&](sim::EntityId root, const auto& holders, bool active) {
-            return feed->land_hunt_allowed(snapshot->completed_tick(), root, holders, active);
-        };
-        return cards.hunt_state(unit, lookup, controlled, allowed, view_.land_content_->abilities);
-    }
+    if (kind == tactical::AbilityKind::capture_vehicle || kind == tactical::AbilityKind::eject_vehicle_thief
+        || kind == tactical::AbilityKind::targeted_hack || kind == tactical::AbilityKind::tactical_bribe
+        || kind == tactical::AbilityKind::force_confuse || kind == tactical::AbilityKind::cable_attack
+        || kind == tactical::AbilityKind::area_effect_convert)
+        return cards.control_state(unit, kind, lookup, controlled, land);
+    if (kind == tactical::AbilityKind::force_lightning
+        || kind == tactical::AbilityKind::drain_life || kind == tactical::AbilityKind::stun
+        || kind == tactical::AbilityKind::force_telekinesis || kind == tactical::AbilityKind::force_whirlwind)
+        return cards.attack_state(unit, kind, lookup, controlled, land, view_.land_content_->abilities);
     if (kind == tactical::AbilityKind::deploy) {
         const auto allowed = [&](sim::EntityId root, sim::EntityId member) {
             return feed->land_deploy_allowed(snapshot->completed_tick(), root, member);
         };
         return cards.deploy_state(unit, lookup, controlled, allowed, land, view_.land_content_->abilities);
     }
-    return disabled;
+    if (kind == tactical::AbilityKind::targeted_repair)
+        return cards.repair_state(unit, lookup, controlled, view_.land_content_->abilities);
+    const auto allowed = [&](sim::EntityId root, const auto& holders, bool active) {
+        if (kind == tactical::AbilityKind::hunt)
+            return feed->land_hunt_allowed(snapshot->completed_tick(), root, holders, active);
+        if (kind != tactical::AbilityKind::jet_pack || active) return true;
+        return std::ranges::all_of(holders, [&](sim::EntityId id) {
+            return std::ranges::binary_search(land.jumps, lookup(id)->type_id, {}, &tactical::LandSessionContent::Jump::type);
+        });
+    };
+    return cards.member_state(kind, unit, lookup, controlled, allowed, view_.land_content_->abilities);
 }
 
 std::optional<ui::UnitAbilityState> LiveSessionView::Abilities::state(const sim::EntityId unit,
@@ -582,7 +595,7 @@ void LiveSessionView::Abilities::request(const ui::AbilityRequest& request) {
                 return !std::binary_search(intent->units.begin(), intent->units.end(), cards.root(id));
             });
             view_.ability_clicks_.push_back({intent->unit_ability,
-                intent->ability_action == tactical::AbilityAction::activate, std::move(units), false});
+                intent->ability_action == tactical::AbilityAction::activate, std::move(units), request.targeted});
         } else {
             ++refused_;
         }
@@ -1027,7 +1040,8 @@ std::size_t LiveSessionView::pending_reinforcements() const {
 }
 
 bool LiveSessionView::reinforcement_allowed() const {
-    if (!setup_ || outcome_ || local_economy() == nullptr) return false;
+    const auto* ledger = local_economy();
+    if (!setup_ || outcome_ || ledger == nullptr || ledger->reinforcement_blocked) return false; // WST-43: story block
     const auto found = std::find_if(setup_->players.begin(), setup_->players.end(), [this](const tactical::Player& player) {
         return player.player_id == player_;
     });

@@ -279,6 +279,47 @@ void test_hotkeys() {
     expect(hotkey(damaged, "Shift+O") == defend, "a damaged override keeps the default");
 }
 
+void test_land_attacks() {
+    namespace tactical = sim::tactical;
+    using Kind = tactical::AbilityKind;
+    const std::map<sim::EntityId, sim::EntityId> roots{{11, 10}, {12, 10}};
+    const std::map<sim::EntityId, std::vector<sim::EntityId>> members{{10, {11, 12}}};
+    const ui::LandAbilityCards cards{roots, members};
+    for (const auto name : {"FORCE_TELEKINESIS", "FORCE_WHIRLWIND", "DRAIN_LIFE", "STUN", "FORCE_LIGHTNING"}) {
+        const auto button = ui::ability_index(name);
+        const auto kind = ui::land_toggle_kind(button);
+        expect(kind == tactical::land_ability_kind(name)
+            && ui::ability_targeted(button) == (kind == Kind::force_telekinesis || kind == Kind::force_lightning), "attack button and targeting mode");
+        std::map<sim::EntityId, tactical::TacticalInstance> live;
+        for (const auto id : {10U, 11U, 12U}) {
+            live[id].entity_id = id;
+            live[id].type_id = id;
+            live[id].owner = 1;
+        }
+        tactical::AbilityTable abilities;
+        auto& profile = abilities.profiles.emplace_back();
+        profile.type_id = 11;
+        profile.abilities.emplace_back().kind = kind;
+        auto& slot = live[11].abilities.emplace_back();
+        slot.kind = kind;
+        slot.ready = true;
+        tactical::LandSessionContent land;
+        const auto read = [&](sim::EntityId id) {
+            return cards.attack_state(id, kind, [&](auto unit) { return &live.at(unit); },
+                [](const auto&) { return true; }, land, abilities);
+        };
+        expect(read(10).status == ui::AbilityStatus::disabled, "unbound attack stays disabled");
+        land.attacks[11].emplace_back().kind = kind;
+        expect(read(10).status == ui::AbilityStatus::ready && read(11).status == ui::AbilityStatus::ready
+            && read(12).status == ui::AbilityStatus::disabled, "only the command root and carrier can cast");
+        slot.ready = false;
+        slot.remaining_frames = 3;
+        slot.total_frames = 4;
+        expect(read(10).status == ui::AbilityStatus::recharging && read(10).recharge == 0.25,
+            "the attack card reads the physical carrier countdown");
+    }
+}
+
 void test_land_hunt() {
     namespace tactical = sim::tactical;
     using Kind = tactical::AbilityKind;
@@ -287,6 +328,11 @@ void test_land_hunt() {
     ui::PlayerSettings rebound;
     rebound.keys["HUNT_ENEMIES"] = "F7";
     expect(hotkey(rebound, "F7") == hunt && !hotkey(rebound, "Shift+H"), "Hunt uses the rebound chord");
+    expect(ui::land_toggle_kind(ui::ability_index("CAPTURE_VEHICLE")) == Kind::capture_vehicle
+        && ui::ability_targeted(ui::ability_index("CAPTURE_VEHICLE"))
+        && ui::land_toggle_kind(ui::ability_index("EJECT_VEHICLE_THIEF")) == Kind::eject_vehicle_thief
+        && !ui::ability_targeted(ui::ability_index("EJECT_VEHICLE_THIEF")),
+        "WLAB-33/34: capture takes an object and ejection is an immediate button");
     expect(ui::land_toggle_kind(hunt) == Kind::hunt && ui::land_toggle_kind(turbo) == Kind::none,
         "the live whitelist admits Hunt only with its own reader");
 
@@ -329,11 +375,50 @@ void test_land_hunt() {
         return body.owner == 1 && body.entity_id != denied && !scheduler.consumed(pending);
     };
     bool locked = false;
+    {
+        tactical::LandSessionContent land;
+        auto& slot = live.at(11).abilities.front();
+        for (const auto kind : {Kind::force_confuse, Kind::cable_attack, Kind::area_effect_convert, Kind::tactical_bribe}) {
+            slot.kind = kind;
+            expect(cards.control_state(10, kind, lookup, controlled, land).status == Status::disabled,
+                "a missing member binding keeps the control button disabled");
+            if (kind == Kind::force_confuse) land.confusion[11] = {};
+            if (kind == Kind::cable_attack) land.cables[11] = {};
+            if (kind == Kind::area_effect_convert) land.conversion_blasts[11] = {};
+            if (kind == Kind::tactical_bribe) land.bribes[11] = {};
+            expect(cards.control_state(10, kind, lookup, controlled, land).status == Status::ready,
+                "the member binding enables the company control button");
+        }
+        live.at(10).abilities.front().kind = Kind::targeted_hack;
+        land.hacks[10].member = 14;
+        expect(cards.control_state(10, Kind::targeted_hack, lookup, controlled, land).status == Status::disabled,
+            "WLAB-67: the team needs its named hacker");
+        land.hacks[10].member = 11;
+        expect(cards.control_state(10, Kind::targeted_hack, lookup, controlled, land).status == Status::ready,
+            "WLAB-67: the team switch is ready with its hacker");
+        live.at(10).abilities.front() = other;
+        slot.kind = Kind::capture_vehicle;
+        expect(cards.control_state(10, Kind::capture_vehicle, lookup, controlled, land).status == Status::disabled,
+            "WLAB-34: a button alone cannot confer the thief behaviour");
+        land.vehicle_thieves[11] = {};
+        expect(cards.control_state(10, Kind::capture_vehicle, lookup, controlled, land).status == Status::ready,
+            "WLAB-34: the named thief makes the company action available");
+        slot.kind = Kind::eject_vehicle_thief;
+        slot.ready = false;
+        slot.remaining_frames = 10;
+        slot.total_frames = 20;
+        expect(cards.control_state(10, Kind::eject_vehicle_thief, lookup, controlled, land).status == Status::recharging,
+            "WLAB-33: the vehicle shows its eject lockout");
+        slot.ready = true;
+        expect(cards.control_state(10, Kind::eject_vehicle_thief, lookup, controlled, land).status == Status::ready,
+            "WLAB-33: the vehicle can eject after the lockout");
+        slot = other;
+    }
     std::vector<sim::EntityId> physical{11, 12};
     const auto allowed = [&](sim::EntityId id, const auto& holders, bool cancelling) {
         return (cancelling || !locked) && (id == 10 ? holders == physical : holders == std::vector<sim::EntityId>{21});
     };
-    const auto read = [&](sim::EntityId id) { return cards.hunt_state(id, lookup, controlled, allowed, abilities); };
+    const auto read = [&](sim::EntityId id) { return cards.member_state(Kind::hunt, id, lookup, controlled, allowed, abilities); };
     expect(read(10).status == Status::ready && read(12).status == Status::ready && read(13).status == Status::disabled,
         "grouped holders ignore wrapper mirror and casualties, a dead member card cannot command");
     expect(read(20).status == Status::active && read(21).status == Status::active,
@@ -584,6 +669,89 @@ void test_land_spread() {
         "a lost root invalidates a stale group deactivation");
 }
 
+void test_land_member_button(std::string_view name, sim::tactical::AbilityKind kind) {
+    namespace tactical = sim::tactical;
+    using Status = ui::AbilityStatus;
+    const auto ability = ui::ability_index(name);
+    const bool jump = kind == tactical::AbilityKind::jet_pack;
+    const bool area = kind == tactical::AbilityKind::barrage;
+    const bool object = kind == tactical::AbilityKind::maximum_firepower;
+    expect(ui::land_toggle_kind(ability) == kind && ui::ability_targeted(ability) == (jump || object || area), "land card route");
+    const std::map<sim::EntityId, sim::EntityId> roots{{11, 10}, {12, 10}};
+    const std::map<sim::EntityId, std::vector<sim::EntityId>> members{{10, {11, 12}}};
+    const ui::LandAbilityCards cards{roots, members};
+    tactical::AbilityTable abilities;
+    auto& profile = abilities.profiles.emplace_back();
+    profile.type_id = 1;
+    profile.abilities.emplace_back().kind = kind;
+    std::map<sim::EntityId, tactical::TacticalInstance> live;
+    for (const auto id : {10U, 11U, 12U}) {
+        auto& body = live[id];
+        body.entity_id = id;
+        body.owner = 1;
+        body.type_id = 1;
+        auto& slot = body.abilities.emplace_back();
+        slot.kind = kind;
+        if (kind == tactical::AbilityKind::shield_flare) {
+            auto& health = body.durability.emplace();
+            health.hull = health.shields.emplace(sim::math::Fixed::from_raw(1));
+        }
+        slot.active = id == 10; // a stale company mirror
+        slot.ready = id != 10;
+    }
+    const auto read = [&](sim::EntityId id) {
+        return cards.member_state(kind, id, [&](auto key) { return &live.at(key); },
+            [](const auto& body) { return body.owner == 1; },
+            [](auto, const auto& holders, bool) { return holders.size() == 2; }, abilities);
+    };
+    ui::ReadyAbilities states;
+    const auto refresh = [&] { states.stage({{10, ability, read(10)}, {11, ability, read(11)}}); };
+    refresh();
+    ui::AbilityButton button;
+    button.ability = ability;
+    button.units = {11, 10};
+    auto click = ui::ability_click(button, false, states);
+    expect(click && click->kind == ui::AbilityRequest::Kind::activate, "physical slots ready");
+    if (!click) return;
+    if (object) {
+        expect(!cards.intent(*click, states), "maximum firepower waits for a victim");
+        click->target = 55;
+    }
+    if (jump || area) {
+        expect(!cards.intent(*click, states), "wait for the world click");
+        click->position = sim::math::Vec3{sim::math::Fixed::from_raw(123), sim::math::Fixed::from_raw(456), {}};
+    }
+    const auto intent = cards.intent(*click, states);
+    ui::CommandScheduler scheduler(1);
+    scheduler.present_snapshot(0);
+    expect(intent && intent->units == std::vector<sim::EntityId>{10} && scheduler.issue(*intent), "one company order");
+    const auto commands = scheduler.take(0);
+    const auto* payload = commands.size() == 1 ? std::get_if<tactical::AbilityPayload>(&commands.front().payload) : nullptr;
+    const auto* point = commands.size() == 1 ? std::get_if<tactical::AreaAbilityPayload>(&commands.front().payload) : nullptr;
+    if (area) expect(point && point->ability == kind && point->point == click->position, "scheduled barrage point");
+    else expect(payload && payload->ability == kind && payload->action == tactical::AbilityAction::activate
+        && payload->target == click->target && payload->position == click->position, "scheduled ability and destination");
+    auto& slot = live[12].abilities.front();
+    slot.ready = false;
+    slot.total_frames = 8;
+    slot.remaining_frames = 6;
+    refresh();
+    expect(read(10).status == Status::recharging && read(11).recharge == 0.25 && !cards.intent(*click, states),
+        "one cooling holder vetoes a stale activation");
+    if (!jump) {
+        slot.active = true;
+        expect(read(10).status == Status::disabled, "mixed switches cannot toggle");
+        live[11].abilities.front() = slot;
+        refresh();
+        const auto off = ui::ability_click(button, false, states);
+        const auto cancel = off ? cards.intent(*off, states) : std::nullopt;
+        expect(read(10).recharge == 0.75 && cancel && cancel->ability_action == tactical::AbilityAction::deactivate,
+            "active holders can switch off");
+    }
+    live[12].owner = 2;
+    expect(read(10).status == Status::disabled, "stale owner vetoes the company");
+}
+
 void test_land_deploy() {
     namespace tactical = sim::tactical;
     using Kind = tactical::AbilityKind;
@@ -705,8 +873,10 @@ void test_land_deploy() {
     physical = false;
     refresh();
     expect(read(30).status == Status::disabled && !cards.intent(*off, states), "a new physical veto invalidates pack-up");
-    expect(ui::land_toggle_kind(turbo) == Kind::none && ui::land_toggle_kind(ui::ability_index("SPRINT")) == Kind::none,
-        "other land switches require their own admission");
+    expect(ui::land_toggle_kind(turbo) == Kind::none, "turbo remains unavailable on land");
+    expect(ui::land_toggle_kind(ui::ability_index("STEALTH")) == Kind::stealth
+        && ui::land_toggle_kind(ui::ability_index("FORCE_CLOAK")) == Kind::force_cloak,
+        "land cloak switches resolve to their own ability kinds");
 }
 
 // #7186, CU-09, WHE-14: the pointer asks the aimed ability's authored filter, per ability family.
@@ -778,7 +948,26 @@ void test_target_filter() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    using Kind = sim::tactical::AbilityKind;
+    if (argc == 2) {
+        const std::string_view name{argv[1]};
+        if (name == "STEALTH") test_land_member_button(name, Kind::stealth);
+        else if (name == "FORCE_CLOAK") test_land_member_button(name, Kind::force_cloak);
+        else if (name == "POWER_TO_WEAPONS") test_land_member_button(name, Kind::power_to_weapons);
+        else if (name == "SPRINT") test_land_member_button(name, Kind::sprint);
+        else if (name == "JET_PACK") test_land_member_button(name, Kind::jet_pack);
+        else if (name == "SHIELD_FLARE") test_land_member_button(name, Kind::shield_flare);
+        else if (name == "BARRAGE") test_land_member_button(name, Kind::barrage);
+        else if (name == "MAXIMUM_FIREPOWER") test_land_member_button(name, Kind::maximum_firepower);
+        else if (name == "MISSILE_SHIELD") test_land_member_button(name, Kind::missile_shield);
+        else if (name == "LASER_DEFENSE") test_land_member_button(name, Kind::laser_defense);
+        else if (name == "ROCKET_ATTACK") test_land_member_button(name, Kind::rocket_attack);
+        else if (name == "STIM_PACK") test_land_member_button(name, Kind::stim_pack);
+        else if (name == "SWAP_WEAPONS") test_land_member_button(name, Kind::swap_weapons);
+        else return 2;
+        return test::ui::failures() ? 1 : 0;
+    }
     test_target_filter();
     test_buttons();
     test_m2_roster_marks_resolve_icons();
@@ -787,6 +976,7 @@ int main() {
     test_shared_icon_order();
     test_clicks();
     test_hotkeys();
+    test_land_attacks();
     test_land_hunt();
     test_land_spread();
     test_land_deploy();

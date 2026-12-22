@@ -250,7 +250,7 @@ bool LiveEventLog::presented(const tactical::CombatEvent& event) noexcept {
         || event.kind == tactical::CombatEventKind::point_defence_zap
         || event.kind == tactical::CombatEventKind::heal_pulse
         || (event.kind == tactical::CombatEventKind::weapon_fired
-            && (event.outcome & (tactical::fired_ability_shot | tactical::fired_barrage_shot)) != 0U);
+            && (event.outcome & (tactical::fired_ability_shot | tactical::fired_barrage_shot | tactical::fired_maximum_firepower_shot)) != 0U);
 }
 
 std::size_t LiveEventLog::record_bytes(const LiveTickEvents& record) noexcept {
@@ -688,11 +688,14 @@ public:
                     result.deployable.emplace_back(member.object, movement->squads()[member.squad].object);
                 if (has_squad) capture_hunt(member, movement->squads()[member.squad].object, *instance);
             }
+            const auto variant = member.walker.variant;
+            const auto stop_step = variant ? member.walker.steps[variant] : sim::math::Fixed{};
             result.members.push_back({member.object, member.state, member.speed, member.speed_limit(),
                 member.profile.turn_rate, member.facing, member.transition_frame, member.position, target,
-                has_target, turning, spread_out, false, input.heading_error, input.turn_fraction, input.valid, input.turn_fraction_valid,
+                has_target, turning, spread_out, variant != 0, input.heading_error, input.turn_fraction, input.valid, input.turn_fraction_valid,
                 team_speed, has_squad, has_squad ? movement->squads()[member.squad].object : sim::EntityId{},
-                static_cast<std::uint64_t>(member.deployment_frame.raw() / sim::math::Fixed::scale)});
+                static_cast<std::uint64_t>(member.deployment_frame.raw() / sim::math::Fixed::scale),
+                variant, member.walker.cursor, stop_step});
         }
         return result;
     }
@@ -750,6 +753,13 @@ public:
         const tactical::OrderKind order, const std::span<const sim::EntityId> selected) const {
         const std::lock_guard lock(session_mutex_);
         return world().land_garrison_units(player, host, order, selected);
+    }
+
+    std::optional<tactical::LandGarrisonPointer> land_garrison_pointer(const tactical::PlayerId player,
+        const sim::EntityId host, const std::span<const sim::EntityId> selected) const {
+        const std::unique_lock lock(session_mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return std::nullopt;
+        return world().land_garrison_pointer(player, host, selected);
     }
 
     std::shared_ptr<const tactical::LandOverlayData> land_overlay() const {
@@ -966,7 +976,7 @@ private:
         for (std::size_t index = 0; index < players.size(); ++index) {
             if (players[index].player_id != *options_.fog_player) continue;
             return std::make_shared<const LiveFog>(LiveFog{world().completed_tick(), cells->rules(),
-                *options_.fog_player, cells->value_rows(index), cells->fully_revealed(*options_.fog_player)});
+                *options_.fog_player, cells->presented_rows(index), cells->fully_revealed(*options_.fog_player)});
         }
         return nullptr;
     }
@@ -2137,6 +2147,10 @@ std::vector<std::pair<sim::EntityId, sim::EntityId>> LiveSession::land_roster() 
 std::vector<sim::EntityId> LiveSession::land_garrison_units(const tactical::PlayerId player, const sim::EntityId host,
     const tactical::OrderKind order, const std::span<const sim::EntityId> selected) const {
     return impl_->land_garrison_units(player, host, order, selected);
+}
+std::optional<tactical::LandGarrisonPointer> LiveSession::land_garrison_pointer(const tactical::PlayerId player,
+    const sim::EntityId host, const std::span<const sim::EntityId> selected) const {
+    return impl_->land_garrison_pointer(player, host, selected);
 }
 std::optional<LiveLandMotion> LiveSession::land_motion() const { return impl_->land_motion(); }
 std::uint64_t LiveSession::land_reserved_population_at(const std::uint64_t tick, const tactical::PlayerId player,

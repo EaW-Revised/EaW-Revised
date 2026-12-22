@@ -579,6 +579,13 @@ bool GnsTransport::seat_kept(PeerIndex peer) const {
     static_cast<void>(peer); return false;
 #endif
 }
+bool GnsTransport::seat_attached(PeerIndex peer) const {
+#if EAWR_HAS_GNS
+    return mesh_ && mesh_->locked && peer < mesh_->peers && peer != mesh_->self && mesh_->slot[peer].state == GnsRoomSlotState::attached;
+#else
+    static_cast<void>(peer); return false;
+#endif
+}
 bool GnsTransport::seat_released(PeerIndex peer) const {
 #if EAWR_HAS_GNS
     return mesh_ && mesh_->locked && peer < mesh_->peers && peer != mesh_->self && mesh_->slot[peer].state == GnsRoomSlotState::left;
@@ -619,6 +626,13 @@ core::Result<void> GnsTransport::restart_links(TcpRejoinAuth auth) {
     }
 #endif
     return core::Result<void>::success();
+}
+core::Result<void> GnsTransport::kick_seat(PeerIndex peer) {
+#if EAWR_HAS_GNS
+    if (mesh_ && mesh_->locked && mesh_->host() && mesh_->room && !mesh_->closing && peer < mesh_->peers && peer != mesh_->self)
+        return mesh_->room->kick(peer);
+#endif
+    static_cast<void>(peer); return core::Result<void>::failure(error(1790, "Only the room host can remove a player"));
 }
 core::Result<void> GnsTransport::close_peer(PeerIndex peer) {
 #if EAWR_HAS_GNS

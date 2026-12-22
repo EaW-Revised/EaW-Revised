@@ -15,6 +15,22 @@
 
 namespace eawr::sim::tactical {
 
+math::Vec3 clamp_move_destination(const math::Vec3& point, const MapBox& box) noexcept {
+    if (!box.move_bounds) return point;
+    const auto& bounds = *box.move_bounds;
+    const auto bound = [](const math::Fixed value, const math::Fixed low, const math::Fixed high) {
+        return value < low ? low : (high < value ? high : value);
+    };
+    constexpr auto height = math::Fixed::from_raw(std::int64_t{5000} << math::Fixed::fractional_bits);
+    return {bound(point.x, bounds.min_x, bounds.max_x), bound(point.y, bounds.min_y, bounds.max_y),
+        bound(point.z, math::Fixed::from_raw(-height.raw()), height)};
+}
+
+bool on_map(const math::Fixed x, const math::Fixed y, const std::optional<MoveBounds>& bounds) noexcept {
+    if (!bounds) return true;
+    return !(x < bounds->min_x) && x < bounds->max_x && !(y < bounds->min_y) && y < bounds->max_y;
+}
+
 namespace motion_detail {
 
 using math::Fixed;
@@ -294,6 +310,10 @@ const MotionProfile* MotionTable::find(const TypeId type_id) const noexcept {
     return found != profiles.end() && found->type_id == type_id ? &*found : nullptr;
 }
 
+bool MotionTable::space_locomotor(const TypeId type_id) const noexcept {
+    return std::binary_search(hyperspace_cancel_types.begin(), hyperspace_cancel_types.end(), type_id);
+}
+
 const Footprint* MotionTable::footprint(const TypeId type_id) const noexcept {
     const auto found = std::lower_bound(footprints.begin(), footprints.end(), type_id,
         [](const Footprint& footprint, const TypeId id) { return footprint.type_id < id; });
@@ -492,6 +512,7 @@ void normalize_motion(MotionTable& table, core::LoadNoteBuffer& notes) {
     rule(rules.failure_rotation, 0, rate_limit_raw, "SpacePathFailureRotationExpansionIncrement");
     rule(rules.failure_forward, 0, rate_limit_raw, "SpacePathFailureForwardExpansionIncrement");
     rule(rules.destination_search_increment, 1, rate_limit_raw, "DestinationSearchRadiusIncrementSpace");
+    rule(rules.off_map_penalty, 0, rate_limit_raw, "OffMapCostPenalty");
     const auto bounded_count = [&](auto& value, std::uint64_t maximum, const char* tag) {
         count(value, 1, maximum, "EAWR-LOAD-0158", tag, "avoidance rules are out of range");
     };

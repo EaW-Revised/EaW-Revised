@@ -210,7 +210,8 @@ core::Result<void> session_detail::Tick::create_destruction_survivors(const Unit
             if (auto planned = impl_->plan_order(unit, MovePayload{destination.value()}, tick + 1); !planned) return planned;
             if (auto mind = born.minds.find(id); mind != born.minds.end()) {
                 auto& order = born.minds.at(id);
-                order.mode = SquadronMode::move; order.anchor = destination.value(); order.move_origin = source.position;
+                order.mode = SquadronMode::move; order.anchor = clamp_move_destination(destination.value(), impl_->map_box); // MV-51
+                order.move_origin = source.position;
                 order.formation.reset();
             }
             // DS-08: actual births, including creation defaults, precede the old

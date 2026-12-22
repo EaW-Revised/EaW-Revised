@@ -1,11 +1,14 @@
 #include "../../support/check.hpp"
 #include "eawr/presentation/space/compose_slot_pages.hpp"
 #include "eawr/presentation/space/population_index.hpp"
+#include "eawr/presentation/space/view_cull.hpp"
 #include "eawr/presentation/skin_pose.hpp"
+#include "../../../src/presentation/godot/texture_stream.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +16,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <new>
 #include <optional>
 #include <span>
@@ -55,6 +59,9 @@ void test_linear_frame_budget() {
         space::PopulationIndex index;
         index.rebuild(ships, pieces, clips, hull);
         expect(index.work().rebuilt_pieces == 7 * ships + 1, "composition indexes each piece once");
+        std::vector<std::size_t> listed;
+        index.gather(pieces.size(), [](const std::size_t ship) { return ship == 3; }, listed);
+        expect(listed.size() == 8, "a frame visits the shown ship and the map, however many slots are pooled");
         for (unsigned frame = 0; frame < 8; ++frame) {
             const auto before = index.work();
             for (std::size_t ship = 0; ship < ships; ++ship) {
@@ -360,6 +367,105 @@ void test_parallel_visibility_and_palettes() {
     }
 }
 
+// The pieces a walk over the whole population would not skip for a hidden ship, in its order.
+std::vector<std::size_t> full_walk(const std::vector<Piece>& pieces, const std::vector<bool>& shown) {
+    std::vector<std::size_t> listed;
+    for (std::size_t index = 0; index < pieces.size(); ++index) {
+        const auto& live = pieces[index].live;
+        if (live && *live < shown.size() && !shown[*live]) continue;
+        listed.push_back(index);
+    }
+    return listed;
+}
+
+void test_gathered_pieces_equal_full_walk() {
+    for (std::uint32_t seed = 1; seed <= 40; ++seed) {
+        std::uint32_t state = seed * 2654435761U;
+        const auto random = [&state](const std::uint32_t below) {
+            state = state * 1664525U + 1013904223U;
+            return (state >> 8U) % below;
+        };
+        std::vector<Piece> pieces;
+        std::vector<Clip> clips;
+        std::vector<bool> shown;
+        std::size_t ships = 0;
+        EntityId next = 1;
+        const auto add_shipless = [&] { pieces.push_back({{next++, 1, {}}, std::nullopt}); };
+        const auto add_ship = [&] {
+            const auto surfaces = random(5); // some slots compose no piece at all
+            for (std::uint32_t surface = 0; surface < surfaces; ++surface)
+                pieces.push_back({{next++, 1, {}}, ships, {}, surface == 3});
+            ++ships;
+            shown.push_back(random(4) == 0);
+        };
+        for (std::uint32_t entry = 0, count = 20 + random(200); entry < count; ++entry) {
+            if (random(10) == 0) add_shipless();
+            else add_ship();
+        }
+        space::PopulationIndex index;
+        index.rebuild(ships, pieces, clips, hull);
+        std::vector<std::size_t> listed{7, 7, 7}; // stale scratch
+        std::vector<std::pair<std::size_t, std::vector<Piece>>> parked;
+        for (std::uint32_t step = 0; step < 60; ++step) {
+            const auto action = random(5);
+            if (action == 0 && ships > 0) {
+                // Retirement takes a ship's pieces out; a pooled slot keeps them for later.
+                const std::size_t ship = random(static_cast<std::uint32_t>(ships));
+                std::vector<Piece> taken;
+                for (const auto piece : index.pieces(ship)) taken.push_back(pieces[piece]);
+                if (!taken.empty()) {
+                    parked.emplace_back(ship, std::move(taken));
+                    std::erase_if(pieces, [&](const Piece& piece) { return piece.live == ship; });
+                    index.rebuild(ships, pieces, clips, hull);
+                    shown[ship] = false;
+                }
+            } else if (action == 1 && !parked.empty()) {
+                // Reuse restores the original identities and submission order.
+                pieces.insert(pieces.end(), parked.back().second.begin(), parked.back().second.end());
+                shown[parked.back().first] = random(2) == 0;
+                parked.pop_back();
+                std::sort(pieces.begin(), pieces.end(), [](const Piece& left, const Piece& right) {
+                    return left.instance.entity_id < right.instance.entity_id;
+                });
+                index.rebuild(ships, pieces, clips, hull);
+            } else if (action == 2) {
+                const auto first_piece = pieces.size();
+                add_ship();
+                add_ship();
+                index.append(ships, pieces, first_piece, clips, clips.size(), hull);
+            } else if (action == 3 && random(3) == 0) {
+                // A failed append drops the new pieces and rows, and the next append reuses their places.
+                const auto first_piece = pieces.size();
+                const auto first_ship = ships;
+                add_shipless();
+                add_ship();
+                index.append(ships, pieces, first_piece, clips, clips.size(), hull);
+                pieces.resize(first_piece);
+                index.truncate(first_ship);
+                ships = first_ship;
+                shown.resize(first_ship);
+                index.gather(pieces.size(), [&](const std::size_t ship) { return shown[ship]; }, listed);
+                expect(listed == full_walk(pieces, shown), "a rolled back append leaves no listed piece");
+                add_shipless();
+                index.append(ships, pieces, first_piece, clips, clips.size(), hull);
+            } else {
+                for (std::uint32_t flips = random(8); flips > 0 && ships > 0; --flips) {
+                    const std::size_t ship = random(static_cast<std::uint32_t>(ships));
+                    shown[ship] = !shown[ship];
+                }
+            }
+            index.gather(pieces.size(), [&](const std::size_t ship) { return shown[ship]; }, listed);
+            expect(listed == full_walk(pieces, shown), "the gathered pieces are the full walk's, in its order");
+        }
+    }
+}
+
+std::vector<std::size_t> every(const std::vector<Piece>& pieces) {
+    std::vector<std::size_t> listed(pieces.size());
+    std::iota(listed.begin(), listed.end(), std::size_t{0});
+    return listed;
+}
+
 void test_identity_piece_conversion() {
     auto extremes = math::identity_matrix();
     extremes.rows[0][0] = math::Fixed::from_raw(std::numeric_limits<std::int64_t>::min());
@@ -396,7 +502,7 @@ void test_identity_piece_conversion() {
         Executor executor(workers);
         auto pieces = initial;
         std::vector<std::uint8_t> errors(initial.size(), 1);
-        expect(space::compose_population_pieces(std::span<Piece>(pieces), transforms, errors,
+        expect(space::compose_population_pieces(std::span<Piece>(pieces), every(pieces), transforms, errors,
                    workers ? &executor : nullptr, convert) && errors == expected_errors,
                "identity pieces clear stale errors and preserve adjacent checked failures");
         for (std::size_t index = 0; index < pieces.size(); ++index)
@@ -432,7 +538,7 @@ void test_exact_parallel_compose() {
         auto pieces = initial;
         std::vector<std::uint8_t> errors;
         const auto identity = [](const math::Mat3x4& value) { return value; };
-        expect(space::compose_population_pieces(std::span<Piece>(pieces), transforms, errors, &executor, identity),
+        expect(space::compose_population_pieces(std::span<Piece>(pieces), every(pieces), transforms, errors, &executor, identity),
                "parallel exact piece composition completes");
         expect(executor.runs == 1 && executor.tasks == 9, "partition covers all pieces once including the last partial batch");
         for (std::size_t index = 0; index < pieces.size(); ++index) {
@@ -440,28 +546,96 @@ void test_exact_parallel_compose() {
                    "worker count preserves every raw Q24 transform and static or hidden piece");
         }
         expect(transforms == immutable, "composition never writes ship transforms used by effects and picking");
+        // Only the listed pieces are written; an error keeps its place in the list.
+        {
+            auto subset = initial;
+            const std::vector<std::size_t> listed{1, 8, 130, 512};
+            std::vector<std::uint8_t> staged;
+            expect(space::compose_population_pieces(std::span<Piece>(subset), listed, transforms, staged, &executor,
+                       identity) && staged == std::vector<std::uint8_t>(listed.size(), 0),
+                   "a listed composition completes");
+            for (std::size_t index = 0; index < subset.size(); ++index) {
+                const bool named = std::find(listed.begin(), listed.end(), index) != listed.end();
+                expect(subset[index].instance == (named ? expected[index] : initial[index].instance),
+                       "composition writes the listed pieces and no other");
+            }
+        }
         const auto* scratch = errors.data();
         pieces.erase(pieces.begin() + 2, pieces.end());
-        expect(space::compose_population_pieces(std::span<Piece>(pieces), transforms, errors, &executor, identity)
+        expect(space::compose_population_pieces(std::span<Piece>(pieces), every(pieces), transforms, errors, &executor, identity)
                && errors.data() == scratch && executor.runs == 1, "small frames retain scratch and stay inline");
         pieces.resize(513, initial.front());
         transforms[0] = math::identity_matrix();
         transforms[0]->rows[0][0] = math::Fixed::from_raw(std::numeric_limits<std::int64_t>::max());
         pieces[0].live = 0;
         pieces[0].local.rows[0][0] = math::Fixed::from_raw(2 * math::Fixed::scale);
-        expect(space::compose_population_pieces(std::span<Piece>(pieces), transforms, errors, &executor, identity)
+        expect(space::compose_population_pieces(std::span<Piece>(pieces), every(pieces), transforms, errors, &executor, identity)
                && errors[0] == 1, "overflow is staged for ordered main-thread diagnostics");
         executor.fail = true;
-        expect(!space::compose_population_pieces(std::span<Piece>(pieces), transforms, errors, &executor, identity),
+        expect(!space::compose_population_pieces(std::span<Piece>(pieces), every(pieces), transforms, errors, &executor, identity),
                "executor failure reaches the caller");
         transforms = immutable;
     }
 }
 } // namespace
 
+
+// Hull groups upload only the members whose sphere, swept along the light, reaches the widened frustum.
+void test_view_cull_sweep() {
+    // Eye at the origin looking down -Z, 45 degrees vertical, 16:9.
+    const space::ViewCull view({0.0F, 0.0F, 0.0F}, {0.0F, 0.0F, -1.0F}, {0.0F, 1.0F, 0.0F}, std::tan(0.3926990817F), 16.0F / 9.0F);
+    const std::array<float, 3> none{};
+    expect(view.visible({0.0F, 0.0F, -100.0F}, 10.0F, none), "a ship in the middle of the view is kept");
+    expect(view.visible({0.0F, 0.0F, -100.0F}, 10.0F, {5000.0F, 0.0F, 0.0F}), "a ship in view casts whatever the light direction");
+    expect(!view.visible({900.0F, 0.0F, -100.0F}, 10.0F, none), "a ship far off to the right is dropped without a sweep");
+    expect(view.visible({900.0F, 0.0F, -100.0F}, 10.0F, {-1000.0F, 0.0F, 0.0F}),
+        "a ship just outside the view still casts when the light carries its shadow into the view");
+    expect(!view.visible({900.0F, 0.0F, -100.0F}, 10.0F, {1000.0F, 0.0F, 0.0F}),
+        "a ship whose shadow falls away from the view is dropped");
+    expect(!view.visible({0.0F, 900.0F, -100.0F}, 10.0F, {0.0F, 1000.0F, 0.0F}), "above the view, shadow falling upward");
+    expect(view.visible({0.0F, 900.0F, -100.0F}, 10.0F, {0.0F, -1000.0F, 0.0F}), "above the view, shadow falling down into it");
+    expect(view.visible({0.0F, 0.0F, 500.0F}, 10.0F, {0.0F, 0.0F, -1000.0F}), "a ship behind the eye whose shadow runs through the view");
+    expect(!view.visible({0.0F, 0.0F, 500.0F}, 10.0F, none), "a ship behind the eye with no sweep is dropped");
+    // The 15 percent widening keeps a ship that only just touches the frustum edge, and a big sphere reaches in.
+    const float edge = 100.0F * std::tan(0.3926990817F) * (16.0F / 9.0F);
+    expect(view.visible({edge * 1.05F + 10.0F, 0.0F, -100.0F}, 10.0F, none), "the widened edge keeps a ship that grazes the view");
+    expect(view.visible({1000.0F, 0.0F, -100.0F}, 950.0F, none), "a large sphere reaching into the view is kept");
+}
+
+// The texture stream makes each job once however it is asked for, and a take never misses.
+void test_texture_stream() {
+    using Stream = eawr::presentation::godot_backend::detail::TextureStream<int, std::function<std::optional<int>()>>;
+    std::atomic<int> runs{0};
+    const auto job = [&runs](const int value) -> Stream::Job { return [&runs, value] { ++runs; return std::optional<int>(value); }; };
+    {
+        Stream stream(2);
+        for (int index = 0; index < 40; ++index) stream.request({7, static_cast<std::uint64_t>(index)}, job(index), index % 5 == 0);
+        // a repeated request is the same job
+        for (int index = 0; index < 40; ++index) stream.request({7, static_cast<std::uint64_t>(index)}, job(-1), true);
+        for (int index = 39; index >= 0; --index) {
+            const auto made = stream.take({7, static_cast<std::uint64_t>(index)}, job(-2));
+            expect(made.has_value() && *made == index, "a taken texture is the job that was asked for");
+            expect(stream.find({7, static_cast<std::uint64_t>(index)}) == Stream::Found::absent, "a taken texture leaves the stream");
+        }
+        expect(runs.load() == 40, "each job ran once however often it was asked for");
+        // never asked: the caller's fallback makes it
+        const auto fallback = stream.take({9, 9}, job(5));
+        expect(fallback.has_value() && *fallback == 5 && runs.load() == 41, "an unasked texture is made by the fallback");
+        // a failed job is a failed take, not a hang
+        stream.request({3, 3}, [] { return std::optional<int>(); }, false);
+        expect(!stream.take({3, 3}, job(0)).has_value(), "a failed job is a failed take");
+        // what nobody takes is handed back at stop
+        stream.request({4, 4}, job(44), false);
+        while (stream.find({4, 4}) != Stream::Found::ready) std::this_thread::yield();
+        const auto left = stream.stop();
+        expect(left.size() == 1 && left.front() == 44, "an untaken texture is handed back at stop");
+    }
+}
+
 int main() {
     test_linear_frame_budget();
     test_append_equals_rebuild();
+    test_gathered_pieces_equal_full_walk();
     test_compose_slot_growth();
     test_compose_slot_rollback();
     test_attachment_marks();
@@ -469,6 +643,8 @@ int main() {
     test_identity_piece_conversion();
     test_exact_parallel_compose();
     test_parallel_visibility_and_palettes();
+    test_view_cull_sweep();
+    test_texture_stream();
     if (failures) return 1;
     std::cout << "population piece index contracts passed\n";
 }

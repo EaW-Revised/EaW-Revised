@@ -1,4 +1,5 @@
 #include "galaxy_view.hpp"
+#include "eawr/presentation/ui/galaxy_extents.hpp"
 #include "eawr/presentation/ui/minimap.hpp"
 
 #include <algorithm>
@@ -770,15 +771,11 @@ CameraLighting PlanetCamera::lighting() const {
 
 RadarExtents radar_extents(const GalaxyView& galaxy, const bool fit) noexcept {
     RadarExtents result;
-    if (fit) for (const auto& planet : galaxy.planets) {
-        if (!std::isfinite(planet.position.x) || !std::isfinite(planet.position.y)) continue;
-        result.x = std::max(result.x, std::abs(planet.position.x));
-        result.y = std::max(result.y, std::abs(planet.position.y));
-    }
-    // WGUI-177: leave in-extent axes unchanged; margin belongs only to an expanded axis.
-    if (result.x > RadarExtents{}.x) result.x /= 0.95F;
-    if (result.y > RadarExtents{}.y) result.y /= 0.95F;
-    return result;
+    if (!fit) return result;
+    // WGUI-177: the fit itself is shared with the campaign preview.
+    const auto fitted = presentation::ui::fit_galaxy_extents({result.x, result.y}, galaxy.planets,
+        [](const auto& planet) { return std::pair<float, float>{planet.position.x, planet.position.y}; });
+    return {fitted.x, fitted.y};
 }
 
 std::optional<Bounds> radar_camera_bounds(const presentation::FixedCamera& camera, const RadarExtents extents) {

@@ -2,6 +2,7 @@
 // (presentation::live::interpolate_units). Synthetic snapshots only.
 
 #include "../../../apps/viewer/src/live_pose_lookup.hpp"
+#include "../../../apps/viewer/src/live_tick_reuse.hpp"
 #include "../../../apps/viewer/src/no_fog_option.hpp"
 #include "../../support/check.hpp"
 #include "eawr/presentation/live/live_units.hpp"
@@ -21,6 +22,8 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -501,6 +504,117 @@ void test_live_pose_lookup() {
     expect(frames.empty() && !live::story_unit_pose({}, 3), "empty frames leave no stale attachments");
 }
 
+// The index answers what a walk over the whole list answers, also for slots appended after a lookup.
+void test_launch_slot_index() {
+    struct Slot {
+        tactical::TypeId type;
+        std::size_t ship;
+        tactical::PlayerId station_owner;
+    };
+    std::vector<Slot> slots;
+    live::LaunchSlotIndex index;
+    std::size_t ship = 0;
+    for (std::size_t round = 0; round < 8; ++round) {
+        for (std::size_t added = 0; added < 37; ++added) {
+            ship += 1 + (slots.size() % 3);
+            slots.push_back({static_cast<tactical::TypeId>(10 + slots.size() * 7 % 5), ship,
+                             static_cast<tactical::PlayerId>(1 + slots.size() * 11 % 3)});
+        }
+        index.sync(slots);
+        for (tactical::TypeId type = 9; type < 16; ++type) for (tactical::PlayerId owner = 0; owner < 5; ++owner) {
+            std::vector<std::uint32_t> walked;
+            for (std::size_t slot = 0; slot < slots.size(); ++slot)
+                if (slots[slot].type == type && slots[slot].station_owner == owner)
+                    walked.push_back(static_cast<std::uint32_t>(slot));
+            const auto found = index.of_kind(type, owner);
+            expect(std::equal(found.begin(), found.end(), walked.begin(), walked.end()),
+                   "the slots of a type and owner come in list order");
+        }
+        for (std::size_t probe = 0; probe < ship + 3; ++probe) {
+            const auto walked = std::find_if(slots.begin(), slots.end(), [&](const Slot& slot) { return slot.ship == probe; });
+            const auto found = index.of_ship(probe);
+            expect(walked == slots.end() ? !found : found == static_cast<std::size_t>(walked - slots.begin()),
+                   "a ship leads to the slot that draws it");
+        }
+    }
+}
+
+// One walk per snapshot and the pending units after it release what a walk every frame releases.
+void test_slot_release() {
+    struct Row { eawr::sim::EntityId entity_id; };
+    struct Snapshot {
+        std::vector<Row> rows;
+        [[nodiscard]] std::span<const Row> instances() const { return rows; }
+    };
+    std::uint64_t state = 17;
+    const auto roll = [&](const std::uint64_t below) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return (state >> 33) % below;
+    };
+    std::map<eawr::sim::EntityId, std::size_t> reused, walked;
+    live::SlotRelease release;
+    std::shared_ptr<const Snapshot> latest;
+    std::size_t releases = 0, later = 0;
+    for (std::size_t frame = 0; frame < 600; ++frame) {
+        const bool new_tick = frame % 5 == 0;
+        if (new_tick) {
+            auto made = std::make_shared<Snapshot>();
+            for (eawr::sim::EntityId id = 1; id <= 90; ++id) if (roll(3) != 0) made->rows.push_back({id});
+            latest = std::move(made);
+        }
+        std::set<eawr::sim::EntityId> clones;
+        for (eawr::sim::EntityId id = 1; id <= 90; ++id) if (roll(8) == 0) clones.insert(id);
+        const auto cloned = [&](const eawr::sim::EntityId id) { return clones.contains(id); };
+        std::set<eawr::sim::EntityId> expected, released;
+        for (auto binding = walked.begin(); binding != walked.end();) {
+            const bool standing = std::any_of(latest->rows.begin(), latest->rows.end(),
+                [&](const Row& row) { return row.entity_id == binding->first; });
+            if (standing || cloned(binding->first)) {
+                ++binding;
+                continue;
+            }
+            expected.insert(binding->first);
+            binding = walked.erase(binding);
+        }
+        release.release(latest, reused, cloned, [&](const eawr::sim::EntityId id, const std::size_t ship) {
+            expect(ship == id * 2 && released.insert(id).second, "a binding is released once, with its ship");
+        });
+        expect(released == expected && reused == walked, "frame " + std::to_string(frame) + " releases what a full walk does");
+        releases += released.size();
+        if (!new_tick) later += released.size();
+        for (std::size_t bind = 0; bind < 6; ++bind) {
+            const eawr::sim::EntityId id = 1 + roll(90);
+            if (walked.emplace(id, id * 2).second) {
+                reused.emplace(id, id * 2);
+                release.bound(id);
+            }
+        }
+    }
+    expect(releases > later && later > 100, "both the snapshot walk and the frames after it release bindings");
+}
+
+void test_tick_memo() {
+    live::TickMemo<int> memo;
+    const auto first = std::make_shared<int>(1);
+    const auto second = std::make_shared<int>(2);
+    memo.begin(first, 1);
+    expect(memo.find(3) == nullptr, "a new memo holds nothing");
+    memo.keep(3, 30);
+    memo.keep(7, 70);
+    memo.keep(5, 50);
+    memo.begin(first, 1);
+    expect(memo.find(2) == nullptr, "an unseen unit is looked up");
+    const auto* three = memo.find(3);
+    expect(three && *three == 30 && memo.find(5) == nullptr, "a unit kept out of order is not held");
+    const auto* seven = memo.find(7);
+    expect(seven && *seven == 70, "later frames of a snapshot read the kept values");
+    memo.begin(first, 2);
+    expect(memo.find(3) == nullptr, "another viewer starts over");
+    memo.keep(3, 31);
+    memo.begin(second, 2);
+    expect(memo.find(3) == nullptr, "another snapshot starts over");
+}
+
 void test_pose_block_matching() {
     // Removed IDs shift the same-slot hint. New units interleave with survivors, then fill
     // the tail after the previous roster is exhausted. Both ID lists include stale entries.
@@ -639,6 +753,9 @@ int main() {
     test_script_view_lists();
     test_script_mesh_hide();
     test_live_pose_lookup();
+    test_launch_slot_index();
+    test_slot_release();
+    test_tick_memo();
     test_pose_worker_budget();
     test_pose_block_matching();
     test_requested_poses();

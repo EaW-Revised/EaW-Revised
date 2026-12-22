@@ -1602,7 +1602,7 @@ void install_live_income_service(CampaignSetupServices& services,
             if (income_source) profiles.emplace(id, &type);
             result.types.push_back(std::move(economic).value());
         }
-        std::sort(result.types.begin(), result.types.end(), [](const auto& a, const auto& b) { return a.type < b.type; });
+        std::sort(result.types.mutable_rows().begin(), result.types.mutable_rows().end(), [](const auto& a, const auto& b) { return a.type < b.type; });
         for (const auto& planet : setup.planets) {
             const auto* source = planet_source(*owned, input, planet.id);
             if (!source) return refuse<gc::IncomeSetup>("missing income planet source");

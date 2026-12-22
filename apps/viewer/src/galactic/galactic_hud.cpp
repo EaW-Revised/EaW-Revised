@@ -2312,6 +2312,54 @@ void GalacticMode::State::service_forced_clicks() {
 // (see the map's frame step). Presentation only: nothing here is saved, hashed or replayed. A flash naming a control the
 // loaded data does not have is reported once per name and changes nothing; never an abort. The scope of the lock beyond
 // the command bar and the pan, and the meaning of the flash numbers, are unread in the debug build (WST-U09).
+// WST-76: POSITION_CAMERA, SELECT_PLANET and ZOOM_OUT of a story plot, on the galaxy map only. A name that is no drawn
+// planet changes nothing. An empty POSITION_CAMERA object means the point is the event's Reward_Position (parameter 3).
+bool GalacticMode::State::apply_story_camera(const sim::galactic::story::ConsumerRequest& request) {
+    if (request.consumer != sim::galactic::story::Consumer::camera) return false;
+    const bool position = request.reward_name == "POSITION_CAMERA", select = request.reward_name == "SELECT_PLANET";
+    if (!position && !select && request.reward_name != "ZOOM_OUT") return false;
+    if (tactical || loading) return true;
+    if (!position && !select) {
+        if (seat_flight().zoom_out()) apply_camera();
+        return true;
+    }
+    if (request.parameters.empty()) return true;
+    const bool at_point = position && request.parameters.front().empty();
+    const auto target = at_point ? galaxy->planets.end() : std::find_if(galaxy->planets.begin(), galaxy->planets.end(),
+        [&](const auto& planet) { return core::iequals(planet.name, request.parameters.front()); });
+    if (!at_point && target == galaxy->planets.end()) {
+        UtilityFunctions::push_warning(String::utf8((request.reward_name + ": no planet named " + request.parameters.front()).c_str()));
+        return true;
+    }
+    if (select) {
+        auto effects = map_input.select(selection_planets(), target->id, seat_flight().state(), false);
+        effects.tutorial = false; // WST-38: the galaxy already raised STORY_SELECT_PLANET for the reward, once for all seats
+        apply_selection(effects);
+        return true;
+    }
+    // Parameter 2 adds an x,y,z offset; the galaxy camera keeps its own height (WGP-42), so only x and y move it.
+    const auto xy = [](const std::string& text, float (&out)[2]) {
+        const char* at = text.data();
+        const char* const end = at + text.size();
+        for (auto& value : out) {
+            const auto parsed = core::from_chars(at, end, value);
+            if (parsed.ec != std::errc{}) break;
+            at = parsed.ptr;
+            if (at != end && *at == ',') ++at;
+        }
+    };
+    auto point = at_point ? decltype(galaxy->planets.front().position){} : target->position;
+    float offset[2]{}, base[2]{};
+    if (request.parameters.size() > 1) xy(request.parameters[1], offset);
+    if (at_point && request.parameters.size() > 2) xy(request.parameters[2], base);
+    point.x += base[0] + offset[0];
+    point.y += base[1] + offset[1];
+    seat_flight().position(point);
+    apply_camera();
+    static_cast<void>(update_routes());
+    return true;
+}
+
 void GalacticMode::State::service_story_hud() {
     if (!game || !galaxy) return;
     const auto published = game->story_presentation_after(story_hud_cursor, sim::SeatId{galaxy->local.seat});
@@ -2319,6 +2367,12 @@ void GalacticMode::State::service_story_hud() {
         story_hud_cursor = row.cursor;
         const auto* request = std::get_if<sim::galactic::story::ConsumerRequest>(&row.event.payload);
         if (request && request->consumer == sim::galactic::story::Consumer::gui && apply_tutorial_cursor(*request)) continue;
+        if (request && apply_story_camera(*request)) continue; // WST-76
+        if (request && request->consumer == sim::galactic::story::Consumer::text
+                && request->reward_name == sim::galactic::story::game_message_request && !request->parameters.empty()) {
+            enqueue_game_message(request->parameters.front());
+            continue;
+        }
         if (!request || !story_hud.apply(*request)) continue;
         if (request->reward_name != "FLASH_GUI" || find_command_button(command_buttons, request->parameters.front())) continue;
         if (!story_hud_reported.insert(request->parameters.front()).second) continue;
@@ -2353,9 +2407,13 @@ void GalacticMode::State::service_story_movie() {
     for (const auto& row : published.events) {
         story_movie_cursor = row.cursor;
         const auto* request = std::get_if<story::ConsumerRequest>(&row.event.payload);
-        // OPC-22: a story script's Stop_All_Music reaches whichever music is playing, the battle's or the galaxy's.
-        if (request && request->consumer == story::Consumer::control && request->reward_name == "STOP_ALL_MUSIC") {
-            if (tactical) tactical->stop_story_music(); else if (audio) audio->stop_music();
+        // OPC-22/23: a story script's Stop_All_Music and Resume_Mode_Based_Music reach whichever music is playing, the battle's
+        // or the galaxy's.
+        if (request && request->consumer == story::Consumer::control
+            && (request->reward_name == "STOP_ALL_MUSIC" || request->reward_name == "RESUME_MODE_BASED_MUSIC")) {
+            const bool stop = request->reward_name == "STOP_ALL_MUSIC";
+            if (tactical) tactical->story_music(stop ? "Stop_All_Music" : "Resume_Mode_Based_Music");
+            else if (audio) stop ? audio->stop_music() : audio->ambient(true);
             continue;
         }
         if (!request || request->consumer != story::Consumer::movie) continue;
@@ -3800,6 +3858,19 @@ void GalacticMode::State::enqueue_approach(sim::galactic::PlanetId planet) {
         battle_text("TEXT_ENEMY_FLEET_APPROACHING_LOCATION"), arguments).c_str());
     // WGUI-66/114: urgent prepend, no duplicate suppression; interrupt removal delay.
     AdvisorLine entry; entry.text = std::move(line); entry.urgent = true;
+    approach_text.push_front(std::move(entry));
+    approach_delay = 0;
+}
+
+// WGUI-115: the script's text key, or the key itself when the text files have no entry for it (the original adds the key as
+// its own text), in white to the history, urgent.
+void GalacticMode::State::enqueue_game_message(const std::string& key) {
+    if (advisor_character_seconds < 0 || !approach_label || !hud || !battle_text) return;
+    const auto text = battle_text(key);
+    AdvisorLine entry;
+    entry.text = String::utf8((text.empty() ? key : text).c_str());
+    entry.colour = {255, 255, 255, 255};
+    entry.urgent = true;
     approach_text.push_front(std::move(entry));
     approach_delay = 0;
 }

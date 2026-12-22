@@ -261,7 +261,7 @@ struct FlightState {
 };
 
 // WRB-10: a key into the immutable combat table, independent of damage ownership.
-enum class ProjectileProfileKind : std::uint32_t { ordinary, ability, barrage, death, charged_blast = 4, lucky_shot = 5 };
+enum class ProjectileProfileKind : std::uint32_t { ordinary, ability, barrage, death, charged_blast = 4, lucky_shot = 5, maximum_firepower = 6 };
 struct ProjectileProfileKey {
     TypeId type{};
     std::uint32_t weapon{};

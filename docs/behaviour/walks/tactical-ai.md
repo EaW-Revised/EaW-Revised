@@ -331,7 +331,12 @@
     in the `DATK` block). They extend the chase range (WMV-17) and admit an escort's retaliation
     (WTA-29). The AI's own threat estimate keeps its separate table (DT-02).
 - **WTA-31** (debug build; EX-44) The damaged signal of an AI unit in a TaskForce queues that
-  TaskForce's `Unit_Damaged(tf, unit, attacker, deliberate)` (WTA-20).
+  TaskForce's `Unit_Damaged(tf, unit, attacker, deliberate)` (WTA-20). The unit sends the signal after
+  every damage delivery that has a live attacker: the damage source, or a projectile's shooter (a craft
+  counts as its squadron). Projectile hits direct and by area, energy-weapon and super-laser beams,
+  attack abilities, buzz droids, a teammate's redirected share (each member takes its share from the
+  same source) and asteroid fields (the field) all have one; script damage, debris, burning and retreat
+  have none (debug build, the damage routine and its callers).
 - **WTA-32** (debug build ETA-07) `Get_Rate_Of_Damage_Taken()` returns the rate of WTA-30.
   `Get_Time_Till_Dead()` returns the unit's remaining health over that rate, where the remaining
   health is:
@@ -510,7 +515,7 @@ Ours:
 | WTA-25 | FH-24, AB-44 | same |
 | WTA-29 | `session_step_combat.cpp` groups accepted damage notifications and evaluates retaliation in a partitioned phase: UNIT_AI admission, craft-to-team attacker normalization, team leader routing, non-direct target assignment, suitability/priority/direct-order and retained-formation gates. FD-04 remains the craft service. A moving escort's older threats come from WTA-30's record. | matches the ordinary space damage path |
 | WTA-30 | the AI engine keeps the threat lists (DT-01, DT-02); the simulation keeps the rate for every `DAMAGE_TRACKING` unit (WCC-82) (legacy EAWR-701) | same |
-| WTA-31 | `last_hits_` → `Unit_Damaged` | same |
+| WTA-31 | `last_hits_` → `Unit_Damaged`, from the `projectile_hit` and `sourced_damage` combat events; the simulation reports every other sourced delivery (area impacts, beams and the super laser, passive damage pulses, buzz droids, redirected shares, asteroid fields) as `sourced_damage` | same |
 | WTA-32 | `Get_Rate_Of_Damage_Taken` and `Get_Time_Till_Dead` read the unit's damage tracking through the AI view (`host.hpp`, `tactical::time_to_death`) | same |
 | WTA-33 | DT-03 | same |
 | WTA-34, WTA-35, WTA-37 | scripts run as data | same |

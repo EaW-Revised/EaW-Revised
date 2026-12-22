@@ -1,6 +1,7 @@
 #pragma once
 
 #include "galactic_lan_hud.hpp"
+#include "notice_text.hpp"
 #include "eawr/presentation/ui/compact_player_roster.hpp"
 #include "eawr/presentation/ui/gc_battle_colours.hpp"
 #include "eawr/presentation/ui/roster_groups.hpp"
@@ -54,6 +55,8 @@ struct LanRosterRow {
     bool host{};
     std::uint32_t team{}; // human side; zero means unavailable
     LanRosterState state{LanRosterState::present};
+    std::string free_label; // #11147: a departed human's seat, "Seat free - <faction> (last played by <name>)"
+    bool removable{};       // #11147: the viewer is the host and may remove whoever last played this free seat
     friend bool operator==(const LanRosterRow&, const LanRosterRow&) = default;
 };
 
@@ -65,7 +68,7 @@ struct LanRosterRow {
         roster::Row row;
         row.player = source.player;
         row.seat_id = source.seat.value;
-        row.name = source.name;
+        row.name = source.free_label.empty() ? source.name : source.free_label;
         row.faction = source.faction;
         row.local = source.you;
         row.host = source.host;
@@ -85,24 +88,31 @@ struct LanRosterWords {
     std::string you, host, waiting, left_quit, left_lost, left, ai, team;
     std::string computer;     // the name of an AI row
     std::string player;       // "Player" + " N": a seat the lobby did not name, a faction the map cannot name
+    std::string seat_free, last_played, remove; // #11147: a departed human's seat; `remove` takes the name (%s)
 };
 
-inline constexpr std::array<std::string_view, 10> lan_roster_word_keys{
+inline constexpr std::array<std::string_view, 13> lan_roster_word_keys{
     "TEXT_EAWR_ROSTER_YOU", "TEXT_EAWR_ROSTER_HOST",
     "TEXT_EAWR_ROSTER_WAITING", "TEXT_EAWR_ROSTER_LEFT_QUIT", "TEXT_EAWR_ROSTER_LEFT_LOST", "TEXT_EAWR_ROSTER_LEFT",
-    "TEXT_EAWR_ROSTER_AI", "TEXT_EAWR_ROSTER_COMPUTER", "TEXT_EAWR_ROSTER_PLAYER", "TEXT_EAWR_ROSTER_TEAM"};
+    "TEXT_EAWR_ROSTER_AI", "TEXT_EAWR_ROSTER_COMPUTER", "TEXT_EAWR_ROSTER_PLAYER", "TEXT_EAWR_ROSTER_TEAM",
+    "TEXT_EAWR_ROSTER_SEAT_FREE", "TEXT_EAWR_ROSTER_LAST_PLAYED", "TEXT_EAWR_ROSTER_REMOVE"};
 
 // `text(key)` returns the table's text for a key (a missing key renders as the key, so a gap shows up in the list).
 template <class Text>
 [[nodiscard]] inline LanRosterWords lan_roster_words(const Text& text) {
     LanRosterWords words;
     std::string* const fields[]{&words.you, &words.host, &words.waiting, &words.left_quit,
-        &words.left_lost, &words.left, &words.ai, &words.computer, &words.player, &words.team};
+        &words.left_lost, &words.left, &words.ai, &words.computer, &words.player, &words.team, &words.seat_free, &words.last_played, &words.remove};
     for (std::size_t index = 0; index < lan_roster_word_keys.size(); ++index) {
         std::string value = text(lan_roster_word_keys[index]);
         *fields[index] = value.empty() ? std::string(lan_roster_word_keys[index]) : std::move(value);
     }
     return words;
+}
+
+// #11147: what a departed human's row says instead of the name: the seat is free, and who had it.
+[[nodiscard]] inline std::string lan_roster_free_label(const LanRosterRow& row, const LanRosterWords& words) {
+    return words.seat_free + " - " + row.faction + " (" + words.last_played + " " + row.name + ")";
 }
 
 // The words of a row's state column ("You, Host", "Waiting", "Left the game", "Lost connection", "AI"). Empty for a plain
@@ -139,6 +149,8 @@ template <class Seats, class View>
     mix(0xA7); for (const auto& id : view.departed_lost) mix(id.value);
     mix(0xA8); for (const auto& peer : view.waiting_for) mix(static_cast<std::uint64_t>(peer));
     mix(0xA9); mix(local.value);
+    mix(0xAA); for (const auto& id : view.removed_by_host) mix(id.value);
+    mix(0xAB); mix(view.may_remove ? 1U : 0U);
     return hash;
 }
 
@@ -207,6 +219,10 @@ template <class FactionOf>
         row.you = seat->seat_id == local;
         row.host = at != players.end() && at->peer == 0;
         const bool gone = !seat->active || listed(view.departed, seat->seat_id);
+        if (gone) row.free_label = lan_roster_free_label(row, words);
+        // #11147: only someone of this match (they have a connection to deny), and only once.
+        row.removable = gone && view.may_remove && at != players.end() && at->peer != 0
+            && !listed(view.removed_by_host, seat->seat_id);
         if (gone) row.state = listed(view.departed_quit, seat->seat_id) ? LanRosterState::left_quit
             : listed(view.departed_lost, seat->seat_id) ? LanRosterState::left_lost : LanRosterState::left;
         else if (at != players.end() && std::find(view.waiting_for.begin(), view.waiting_for.end(), at->peer) != view.waiting_for.end())
@@ -264,9 +280,15 @@ template <class FactionOf>
             if (line.kind == Kind::member) entry.indented = true;
             else entry.faction_icon = row.faction;
             if (line.kind != Kind::member || row.match_colour) entry.colour = row.colour;
-            entry.columns[1] = row.name;
-            if (line.kind == Kind::single) entry.columns[2] = row.faction;
+            // #11147: a free seat's words take the name and faction columns (the faction is part of them).
+            entry.columns[1] = row.free_label.empty() ? row.name : row.free_label;
+            entry.wide = !row.free_label.empty();
+            if (line.kind == Kind::single && row.free_label.empty()) entry.columns[2] = row.faction;
             entry.columns[3] = lan_roster_status_text(row, words);
+            if (row.removable) {
+                entry.action = expand_printf_notice(words.remove, std::span<const std::string>(&row.name, 1));
+                entry.action_id = static_cast<std::int64_t>(row.seat.value);
+            }
         }
         result.push_back(std::move(entry));
     }
@@ -296,6 +318,8 @@ template <class FactionOf>
         row.state = samples[index].state; row.you = samples[index].you; row.host = samples[index].host;
         row.human = row.state != LanRosterState::ai;
         if (row.human) row.team = static_cast<std::uint32_t>(index % 2 + 1);
+        if (row.state == LanRosterState::left_quit || row.state == LanRosterState::left_lost)
+            row.free_label = lan_roster_free_label(row, words);
         rows.push_back(std::move(row));
     }
     return rows;
@@ -333,6 +357,8 @@ template <class FactionOf>
         row.faction_colour = sample.own ? Rgb{20, 130, 255} : sample.colour; row.match_colour = sample.own;
         row.you = sample.you; row.host = sample.host; row.human = sample.state != LanRosterState::ai;
         if (row.human) row.team = sample.player;
+        if (row.state == LanRosterState::left_quit || row.state == LanRosterState::left_lost)
+            row.free_label = lan_roster_free_label(row, words);
         rows.push_back(std::move(row));
     }
     return rows;

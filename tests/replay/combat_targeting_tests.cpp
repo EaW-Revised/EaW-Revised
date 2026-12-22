@@ -875,20 +875,23 @@ void test_ship_level_suitability() {
 }
 
 // T-08: a space object without a locomotor ends its hold on its own target when that leaves its reach. An order
-// holds, and so does the choice of a ship that can move.
+// holds, and so does the choice of a ship that can move. A speed and a turn rate without a locomotor (the Eclipse) don't
+// make it one that can move; the tactical super weapon behaviour (Death Star II) does.
 void test_immobile_target_reach() {
-    enum class Case { alone, other, ordered, mobile, station };
+    enum class Case { alone, other, ordered, mobile, station, speed_only, super_weapon };
     const auto fly_off = [](const Case kind, const std::size_t workers, std::vector<std::string>& hashes) {
         auto profiles = table();
         auto& rows = profiles.priority_sets[0].rows;
         rows.insert(rows.begin(), {shooter_type, units(1)}); // priority 1.0: no scan replaces it while it is suitable
         profiles.profiles[4].star_base = kind == Case::station;
+        if (kind == Case::super_weapon) profiles.profiles[4].tactical_super_weapon = tactical::TswProfile{};
         auto motion = turning_motion();
-        if (kind == Case::mobile) {
+        if (kind == Case::mobile || kind == Case::speed_only) {
             auto own = motion.profiles.front();
             own.type_id = gunship_type;
             motion.profiles.push_back(own);
         }
+        if (kind == Case::mobile) motion.hyperspace_cancel_types = {gunship_type};
         std::vector<tactical::UnitState> list{unit(1, gunship_type, 1, at(0, 0)), unit(2, shooter_type, 2, at(900, 0))};
         if (kind != Case::alone) list.push_back(unit(3, fighter_type, 2, at(0, 400)));
         const auto create = [&] {
@@ -914,7 +917,8 @@ void test_immobile_target_reach() {
                 in_reach = in_reach && held == 2;
             } else {
                 left = true;
-                const eawr::sim::EntityId expected = kind == Case::alone ? 0 : kind == Case::other ? 3 : 2;
+                const bool drops_to_other = kind == Case::other || kind == Case::speed_only;
+                const eawr::sim::EntityId expected = kind == Case::alone ? 0 : drops_to_other ? 3 : 2;
                 expect(held == expected, "T-08: the target after the held one left reach, case "
                     + std::to_string(static_cast<int>(kind)) + " tick " + std::to_string(tick));
                 expect(value.combat_state(1)->direct == (kind == Case::ordered), "T-08: only the ordered target is an order");
@@ -933,9 +937,10 @@ void test_immobile_target_reach() {
         }
         expect(in_reach, "T-08: the target is held while it is in reach");
         expect(left, "T-08: the target leaves reach");
-        expect(shot_other == (kind == Case::other), "T-08: the object weapon turns to the target in reach");
+        expect(shot_other == (kind == Case::other || kind == Case::speed_only), "T-08: the object weapon turns to the target in reach");
     };
-    for (const auto kind : {Case::alone, Case::other, Case::ordered, Case::mobile, Case::station}) {
+    for (const auto kind : {Case::alone, Case::other, Case::ordered, Case::mobile, Case::station, Case::speed_only,
+             Case::super_weapon}) {
         std::vector<std::string> reference;
         for (const std::size_t workers : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
             std::vector<std::string> hashes;
@@ -972,6 +977,33 @@ void test_immobile_target_reach() {
         expect(chosen(300, held) == 2 && chosen(1000, held) == 2, "T-08: both ends of the reach are inclusive");
         expect(chosen(1001, held) == 0, "T-08: a target beyond the attack distance is neither taken nor held");
     }
+
+    // T-09/T-10: an object without a locomotor or a ship takes the target's best hardpoint with the
+    // scanned target (here the nearest, with no ranks); a shooter that is neither takes none with it.
+    auto hardpointed = profiles.profiles[2];
+    hardpointed.hardpoints = {{0, at(60, 0), true}, {1, at(-60, 0), true}};
+    candidate.profile = &hardpointed;
+    const auto attached = [&](const bool immobile, const bool ship = false) {
+        state = {};
+        scanner.immobile = immobile;
+        scanner.ship = ship;
+        candidate.position = at(500, 0);
+        candidate.transform = math::to_matrix(math::identity_quat(), candidate.position).value();
+        d::CombatWorld world;
+        world.players = players; world.relationships = relations; world.table = &profiles;
+        world.units = {scanner, candidate};
+        const std::array<tactical::SpaceBody, 2> bodies{{{1, 1, scanner.position}, {2, 2, candidate.position}}};
+        world.index = tactical::SpaceIndex::build(bodies).value();
+        const auto result = d::target_combat(world, scanner, {}, 0, {});
+        return std::pair{result.attack_target, result.attack_hardpoint};
+    };
+    expect(attached(true) == std::pair<eawr::sim::EntityId, std::uint32_t>{2, 1},
+        "T-09: the scan takes the target with its best hardpoint for an object without a locomotor");
+    expect(attached(false, true) == std::pair<eawr::sim::EntityId, std::uint32_t>{2, 1},
+        "T-10: the scan takes the target with its best hardpoint for a ship");
+    expect(attached(false) == std::pair<eawr::sim::EntityId, std::uint32_t>{2, tactical::no_hardpoint},
+        "T-09: a scan attaches no hardpoint for a shooter that is neither");
+    scanner.ship = false;
 }
 
 void test_noncollidable_opportunity_target() {

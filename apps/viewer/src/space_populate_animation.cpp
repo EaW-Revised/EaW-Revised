@@ -18,6 +18,7 @@
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/presentation/animation/animation.hpp"
 #include "eawr/presentation/animation/unit_clips.hpp"
+#include "eawr/core/text.hpp"
 #include "eawr/presentation/ui/pads.hpp"
 #include "eawr/presentation/ui/beacon_placement.hpp"
 #include "eawr/presentation/particles/map_attachment_owner.hpp"
@@ -641,8 +642,49 @@ bool SpacePopulation::pose_live_turrets(GodotRenderer& renderer, const std::span
 }
 
 const animation::Player* SpacePopulation::live_clip(const std::size_t ship, const bool alternate) const noexcept {
+    if (!alternate && !capture_clips_.empty()) {
+        if (const auto capture = capture_clips_.find(ship); capture != capture_clips_.end())
+            return capture->second.current.get();
+    }
     const auto& bound = alternate ? live_alternate_clips_ : live_clips_;
     return ship < bound.size() && bound[ship] ? clips_[*bound[ship]].get() : nullptr;
+}
+
+const std::string* SpacePopulation::land_clip_stem(const std::size_t ship, const std::size_t type) const noexcept {
+    if (ship >= land_clips_.size() || type >= land_clips_[ship].size() || !land_clips_[ship][type]) return nullptr;
+    const auto found = land_clip_stems_.find(*land_clips_[ship][type]);
+    return found == land_clip_stems_.end() ? nullptr : &found->second;
+}
+
+std::optional<animation::ClipPosition> SpacePopulation::capture_point_clip(const std::size_t ship,
+    const bool transition, const std::string_view faction, const std::uint32_t pick, const double tick) {
+    const auto found = capture_clips_.find(ship);
+    if (found == capture_clips_.end()) return std::nullopt;
+    CapturePointClips& clips = found->second;
+    const auto& bank = transition ? clips.transition : clips.idle;
+    const auto mapped = std::find_if(clips.factions.begin(), clips.factions.end(),
+        [&](const auto& row) { return core::iequals(row.first, faction); });
+    // The debug build draws a random variant for a faction the table does not name; `pick` keeps ours repeatable.
+    const std::size_t variant = mapped != clips.factions.end() ? mapped->second
+        : bank.empty() ? 0U : pick % bank.size();
+    auto next = variant < bank.size() ? bank[variant] : nullptr;
+    if (!next && !clips.current)
+        for (const auto& clip : clips.idle) if (clip) { next = clip; break; }
+    if (next && next != clips.current) { clips.current = std::move(next); clips.since = tick; }
+    if (!clips.current || clips.current->playable_frames() == 0) return std::nullopt;
+    constexpr std::uint32_t subdivisions = 64;
+    const double frame = std::fmod(std::max(0.0, tick - clips.since) * clips.current->frames_per_second()
+        / sim::tactical::logical_frames_per_second, static_cast<double>(clips.current->playable_frames()));
+    return animation::ClipPosition{static_cast<std::uint64_t>(frame * subdivisions), subdivisions};
+}
+
+std::string SpacePopulation::capture_point_state(const std::size_t ship) const {
+    const auto found = capture_clips_.find(ship);
+    if (found == capture_clips_.end() || !found->second.current) return {};
+    std::string state = std::to_string(found->second.current->playable_frames()) + ':';
+    if (ship < contact_bones_.size())
+        for (const auto& bone : contact_bones_[ship]) state += bone.visible ? '1' : '0';
+    return state;
 }
 
 const animation::Player* SpacePopulation::land_clip(const std::size_t ship, const std::size_t type) const noexcept {
@@ -1003,12 +1045,16 @@ bool SpacePopulation::prepare_live_transforms(const std::span<const LivePose> po
 
 bool SpacePopulation::pose_live(const std::span<const LivePose> poses, const particles::StepExecutor* workers) {
     particles::lane::guard_main(); // L1.2: counts a main-thread call while a lane job owns this state; never aborts
+    // Only a ship the last frame showed holds a transform (a retirement resets its own), so
+    // the other pooled slots are not rewritten each frame.
+    for (std::size_t ship = 0; ship < std::min(live_shown_.size(), live_transforms_.size()); ++ship) {
+        if (live_shown_[ship]) live_transforms_[ship].reset();
+    }
     std::fill(live_shown_.begin(), live_shown_.end(), false);
     std::fill(live_defend_.begin(), live_defend_.end(), false);
     std::fill(live_stealth_.begin(), live_stealth_.end(), false);
     std::fill(live_blast_charging_.begin(), live_blast_charging_.end(), false);
     std::fill(live_blast_charged_.begin(), live_blast_charged_.end(), false);
-    std::fill(live_transforms_.begin(), live_transforms_.end(), std::nullopt);
     if (workers && !prepare_live_transforms(poses, *workers)) {
         failure_ = "live transform workers failed";
         return false;
@@ -1059,7 +1105,8 @@ bool SpacePopulation::pose_live(const std::span<const LivePose> poses, const par
         }
     }
     FrameTimer compose_timer(trace_frames_ ? &compose_ms_ : nullptr);
-    if (!space::compose_population_pieces(std::span<GatedInstance>(pieces_), live_transforms_,
+    gather_frame_pieces();
+    if (!space::compose_population_pieces(std::span<GatedInstance>(pieces_), frame_pieces_, live_transforms_,
             compose_errors_, workers, source_to_render)) {
         failure_ = "live piece pose workers failed";
         return false;
@@ -1067,7 +1114,7 @@ bool SpacePopulation::pose_live(const std::span<const LivePose> poses, const par
     // Ordered error selection keeps diagnostics independent of worker order.
     for (std::size_t index = 0; index < compose_errors_.size(); ++index) {
         if (compose_errors_[index] == 0) continue;
-        failure_ = "live unit " + std::to_string(options_.placed_ships[*pieces_[index].live].live_entity)
+        failure_ = "live unit " + std::to_string(options_.placed_ships[*pieces_[frame_pieces_[index]].live].live_entity)
             + ": a piece transform leaves the Q24 range";
         return false;
     }
@@ -1296,6 +1343,7 @@ void SpacePopulation::retire_live_ship(GodotRenderer& renderer, const std::size_
         live_clips_[ship].reset();
         if (live_alternate_clips_[ship]) clips_[*live_alternate_clips_[ship]].reset();
         live_alternate_clips_[ship].reset();
+        capture_clips_.erase(ship);
     }
     held_clips_.erase(ship);
     std::vector<animation::BonePose>{}.swap(contact_bones_[ship]);

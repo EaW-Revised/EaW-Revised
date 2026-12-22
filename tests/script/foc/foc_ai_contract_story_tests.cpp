@@ -22,6 +22,8 @@ struct StoryRun {
     std::vector<bool> flags;  // the Boolean arguments of Flag(b)
     std::size_t commands{};
     std::vector<auth::ScriptCommand> issued;
+    std::vector<auth::ScriptCommand> presented;
+    bool ended{};
 };
 
 StoryRun story_run(const std::string& body) {
@@ -75,6 +77,8 @@ StoryRun story_run(const std::string& body) {
     out.loaded = true;
     out.commands = report.value().commands.size();
     out.issued = report.value().commands;
+    out.presented = report.value().presentation;
+    out.ended = report.value().removed_instances == std::vector<std::uint64_t>{1};
     for (const auto& diagnostic : report.value().diagnostics) {
         out.codes.push_back(diagnostic.code);
         out.messages.push_back(diagnostic.message);
@@ -106,6 +110,14 @@ void bad_call(const std::string& name, const std::string& call) {
         expect(code != std::string(auth::codes::missing_api), "#7977 f5: " + name + " bad call is not missing_api");
 }
 
+// L-61: a script error of the original: the thread runs on, then the script ends.
+void script_error_call(const std::string& name, const std::string& call) {
+    const auto run = story_run(call + " Mark(1)");
+    expect(run.loaded, "#7977 f5: " + name + " bad call script runs");
+    expect(run.marks == std::vector<int>{1} && run.ended, "L-61: " + name + " runs on to the thread's end, then the script ends");
+    expect(only_code(run, std::string(auth::codes::invalid_request)), "L-61: " + name + " reports a script error");
+}
+
 } // namespace
 
 void battle_story_contracts() {
@@ -123,15 +135,22 @@ void battle_story_contracts() {
         expect(run.loaded && run.marks == std::vector<int>{1} && run.flags == std::vector<bool>{false} && only_code(run, std::string(auth::codes::unsupported_api)) && run.commands == 0,
             std::string("#7977 f5: ") + call + " answers false with a note");
     }
-    bad_call("Check_Story_Flag(2 args)", "Check_Story_Flag(Me(), 'F')");
-    bad_call("Check_Story_Flag(3 args)", "Check_Story_Flag(Me(), 'F', Unit())");
-    bad_call("Check_Story_Flag(non-player)", "Check_Story_Flag(5, 'F', nil, true)");
-    bad_call("Check_Story_Flag(non-string)", "Check_Story_Flag(Me(), 7, nil, true)");
-    bad_call("Check_Story_Flag(bad object)", "Check_Story_Flag(Me(), 'F', 'X', true)");
-    bad_call("Check_Story_Flag(bad reset)", "Check_Story_Flag(Me(), 'F', nil, 'yes')");
-    bad_call("Check_Story_Flag(5 args)", "Check_Story_Flag(Me(), 'F', nil, true, 1)");
+    script_error_call("Check_Story_Flag(2 args)", "Check_Story_Flag(Me(), 'F')");
+    script_error_call("Check_Story_Flag(3 args)", "Check_Story_Flag(Me(), 'F', Unit())");
+    script_error_call("Check_Story_Flag(non-player)", "Check_Story_Flag(5, 'F', nil, true)");
+    script_error_call("Check_Story_Flag(non-string)", "Check_Story_Flag(Me(), 7, nil, true)");
+    script_error_call("Check_Story_Flag(bad object)", "Check_Story_Flag(Me(), 'F', 'X', true)");
+    script_error_call("Check_Story_Flag(bad reset)", "Check_Story_Flag(Me(), 'F', nil, 'yes')");
+    script_error_call("Check_Story_Flag(5 args)", "Check_Story_Flag(Me(), 'F', nil, true, 1)");
 
-    valid_call("Game_Message", "Game_Message('TEXT_KEY')");
+    // WGUI-115: Game_Message stages its key as one presentation request for the battle's advisor popup, with no note.
+    {
+        const auto run = story_run("Game_Message('TEXT_KEY') Mark(1)");
+        const auto* key = run.presented.size() == 1 && run.presented[0].arguments.size() == 2
+            ? std::get_if<std::string>(&run.presented[0].arguments[1].data) : nullptr;
+        expect(run.loaded && run.marks == std::vector<int>{1} && run.codes.empty() && run.commands == 0 && key != nullptr
+            && *key == "TEXT_KEY" && run.presented[0].verb == foc::verb_presentation_call, "Game_Message stages its key");
+    }
     bad_call("Game_Message()", "Game_Message()");
     bad_call("Game_Message(number)", "Game_Message(4)");
     bad_call("Game_Message(2 args)", "Game_Message('A', 'B')");

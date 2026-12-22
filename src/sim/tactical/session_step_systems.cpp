@@ -444,6 +444,11 @@ core::Result<void> session_detail::Tick::commit_environmental_hits(std::vector<L
                 [](const LiveUnit& candidate, const EntityId sought) { return candidate.state.entity_id < sought; });
             if (source != inputs.end() && source->state.entity_id == hit.source) unmark(*source);
         }
+        if (hit.source != invalid_entity_id && !applied.value().cancelled) {
+            const auto source = std::lower_bound(inputs.begin(), inputs.end(), hit.source,
+                [](const LiveUnit& candidate, const EntityId sought) { return candidate.state.entity_id < sought; });
+            if (source != inputs.end() && source->state.entity_id == hit.source) report_sourced_damage(unit, hull, shields, &*source);
+        }
         impl_->end_depleted_defend(unit, tick, applied.value().storm_shield_branch);
         asteroid_impacts[index].push_back({id, hit, applied.value()});
         if (applied.value().damage.destroyed_hardpoint)
@@ -700,7 +705,10 @@ void session_detail::Tick::service_systems_partition(const std::size_t& partitio
                 if (recharged && tick >= state.next_shield_frame) {
                     state.next_shield_frame =
                         tick + scaled_interval(damage_rules->shield_recharge_frames, factor(AbilityModifier::shield_regen_interval));
-                    recharged = recharge_shields(profile, *damage_rules, state, tick, factor(AbilityModifier::shield_regen));
+                    // WHZ-30, IS-11: an ion-stunned unit misses this recharge; the next one stays on schedule.
+                    if (!ion_stunned(unit.ion_stun, tick)) {
+                        recharged = recharge_shields(profile, *damage_rules, state, tick, factor(AbilityModifier::shield_regen));
+                    }
                     if (recharged && profile.max_shields.raw() > 0 && unit.combat) {
                         // WHZ-30/31: recharge first, then refresh contact every shield service.
                         // Neither membership nor a successful refresh cancels DEFEND.

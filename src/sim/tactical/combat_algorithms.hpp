@@ -290,6 +290,12 @@ public:
     // T-01: the drop runs for every unit. Without an attack distance FoC's scan finds nothing,
     // so the remake skips it (its next-scan frame is then never read).
     void ship_target(BattleDomain domain = BattleDomain::space);
+    void keep_scanned_hardpoint(const CombatUnit& found);
+    void hand_off_hardpoint();
+    // T-09/T-10 are space rules: a land targeting turn takes a scanned target with no hardpoint.
+    [[nodiscard]] bool keeps_hardpoint() const noexcept {
+        return (unit_.immobile || unit_.ship) && domain_ == BattleDomain::space;
+    }
     // WSQ-41/OR-12: lock a formation's attack target the unit can fire at; false when the range arithmetic fails.
     [[nodiscard]] bool adopt_attack_target(EntityId target, std::uint32_t hardpoint);
 
@@ -318,6 +324,7 @@ public:
 private:
     const CombatWorld& world_;
     const CombatUnit& unit_;
+    BattleDomain domain_ = BattleDomain::space; // set by run() and ship_target()
     const CombatProfile& profile_;
     CombatState state_;
     std::optional<ChargedBlastState> charged_blast_{};

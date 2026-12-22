@@ -1818,6 +1818,32 @@ private:
     eawr::testing::FakeTransport& native_;
 };
 
+// #11139: the worker pins links through a transport that lives only as long as its thread. Stopping mid-transfer (leaving the
+// lobby) must release them before stop() returns, and a later new room must not touch that transport again.
+void checkpoint_worker_stop_releases_rate() {
+    using namespace std::chrono_literals;
+    const auto fixture = pacing_fixture(40 * net::save_chunk_bytes);
+    eawr::testing::FakeNetwork network(2);
+    eawr::testing::FakeTransport native_host(network, 0);
+    RateFloorTransport host(native_host);
+    net::GalacticCheckpointWorker worker;
+    worker.start(host);
+    require(worker.select(host, fixture.manifest, fixture.file,
+        [](const auto&, auto) { return eawr::core::Result<void>::success(); }, 0));
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!worker.view().timed_chunks && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(1ms);
+    expect(worker.view().timed_chunks, "the worker sends the first chunk");
+    worker.stop();
+    expect(!host.calls.empty() && host.calls.front().min_bps == host.calls.front().max_bps,
+        "the link rate is pinned through the worker's transport");
+    expect(!host.calls.empty() && host.calls.back().min_bps == net::save_send_rate_base
+            && host.calls.back().max_bps == net::save_send_rate_release_max,
+        "stopping mid-transfer releases the link before stop returns");
+    const auto calls = host.calls.size();
+    worker.new_room();
+    expect(host.calls.size() == calls, "a new room after stop does not reach the old worker's transport");
+}
+
 // Runs one transfer to `guests` receivers over a rate-controlled transport; `abandon` cancels it mid-way. A second
 // transfer on the same transport must re-seed every link at its start, whatever rate the first one left behind.
 void send_rate_floor_case(std::uint32_t guests, bool abandon) {
@@ -2323,10 +2349,71 @@ void recovery_transfer_contracts() {
     }
 }
 
+// #11139: one save transfer between two real processes through gns_wan_processes.py's WAN shaper (--save-bytes), through the
+// same worker the lobby uses. The host prints the pacer's first-chunk trace (controlled=yes/no, ping_ms) and the elapsed time.
+int wan_save_peer(bool host_side, std::uint16_t port, std::size_t byte_count) {
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    // Incompressible-looking but deterministic bytes: both processes derive the same file.
+    auto fixture = pacing_fixture(0);
+    auto bytes = std::make_shared<Bytes>(byte_count);
+    std::uint64_t x = 0x9E3779B97F4A7C15ULL;
+    for (auto& b : *bytes) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; b = static_cast<std::uint8_t>(x); }
+    fixture.file = bytes;
+    {
+        auto payload = require(net::decode_galactic_setup(fixture.manifest.offer.setup));
+        payload.checkpoint_digest = eawr::core::sha256(*fixture.file);
+        fixture.manifest.byte_length = fixture.file->size();
+        fixture.manifest.offer.setup = require(net::encode_galactic_setup(payload));
+    }
+    net::GnsOptions options; options.build_identity = "wan-save";
+    options.timeout = 60s; options.handshake_timeout = 60s;
+    auto transport = host_side ? require(net::GnsTransport::host("127.0.0.1", port, options))
+                               : require(net::GnsTransport::connect("127.0.0.1", port, options));
+    if (host_side) std::cout << "PORT " << transport->port() << std::endl;
+    const auto remote = host_side ? 1U : 0U;
+    const auto connected = Clock::now() + 60s;
+    while (transport->link(remote) != net::LinkState::open) {
+        static_cast<void>(transport->poll());
+        if (Clock::now() > connected) throw std::runtime_error("wan-save handshake deadline");
+        std::this_thread::sleep_for(1ms);
+    }
+    net::GalacticCheckpointWorker worker;
+    worker.set_trace([](std::string_view event, const std::string& detail) { std::cout << "TRACE " << event << ' ' << detail << std::endl; });
+    worker.start(*transport);
+    const auto started = Clock::now();
+    const auto ms = [&] { return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count()); };
+    if (host_side)
+        require(worker.select(*transport, fixture.manifest, fixture.file, [](const auto&, auto) { return eawr::core::Result<void>::success(); }, 0));
+    bool restored = false;
+    while (host_side ? !worker.view().agreed : !restored) {
+        if (!host_side) worker.service_restore([&](const auto&, auto got) {
+            if (got->size() != byte_count) throw std::runtime_error("wan-save size differs");
+            restored = true; return eawr::core::Result<bool>::success(true);
+        });
+        static_cast<void>(worker.pump(*transport, ms())); // drains the protocol's trace lines on this (foreground) thread
+        if (worker.failure()) throw std::runtime_error(worker.failure()->message);
+        if (ms() > 170'000) throw std::runtime_error("wan-save deadline");
+        std::this_thread::sleep_for(20ms);
+    }
+    const auto elapsed = ms();
+    std::cout << "SAVE side=" << (host_side ? "host" : "guest") << " bytes=" << byte_count << " elapsed_ms=" << elapsed
+              << " mb_per_s=" << (static_cast<double>(byte_count) / 1048576.0) / (static_cast<double>(elapsed) / 1000.0) << std::endl;
+    // Let the peer see our last acknowledgement before the link closes.
+    const auto linger = Clock::now() + 3s;
+    while (Clock::now() < linger) std::this_thread::sleep_for(10ms);
+    worker.stop();
+    std::cout << "RESULT hash=" << eawr::core::sha256_hex(*fixture.file) << std::endl;
+    return 0;
+}
 } // namespace
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 5 && std::string_view(argv[1]) == "--wan-save") {
+            if (!net::GnsTransport::available()) { std::cout << "GNS disabled\n"; return 77; }
+            return wan_save_peer(std::string_view(argv[2]) == "host", static_cast<std::uint16_t>(std::stoul(argv[3])), std::stoull(argv[4]));
+        }
         if (argc == 4 && std::string_view(argv[1]) == "--disk-checkpoint") { checkpoint_transfer_disk(argv[2], argv[3]); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--large-checkpoint") { checkpoint_transfer_large(); return 0; }
         if (argc == 2 && (std::string_view(argv[1]) == "--gns-checkpoint" || std::string_view(argv[1]) == "--gns-checkpoint-slow")) {
@@ -2345,7 +2432,7 @@ int main(int argc, char** argv) {
             checkpoint_worker_new_room(false); checkpoint_worker_new_room(true);
             checkpoint_worker_stress(); return 0;
         }
-        checkpoint_transfer_contracts(); checkpoint_transfer_new_room_epochs(); checkpoint_refusal_cause_both_ways(); checkpoint_transfer_pacing(); checkpoint_transfer_trace(); checkpoint_transfer_send_rate_floor(); checkpoint_transfer_send_on_ack(); checkpoint_transfer_over_tcp(); checkpoint_transfer_async_restore(); checkpoint_transfer_long_restore(); checkpoint_transfer_restore_beyond_wire_budget(); checkpoint_transfer_simultaneous_restore(); recovery_transfer_contracts();
+        checkpoint_transfer_contracts(); checkpoint_transfer_new_room_epochs(); checkpoint_refusal_cause_both_ways(); checkpoint_transfer_pacing(); checkpoint_transfer_trace(); checkpoint_transfer_send_rate_floor(); checkpoint_worker_stop_releases_rate(); checkpoint_transfer_send_on_ack(); checkpoint_transfer_over_tcp(); checkpoint_transfer_async_restore(); checkpoint_transfer_long_restore(); checkpoint_transfer_restore_beyond_wire_budget(); checkpoint_transfer_simultaneous_restore(); recovery_transfer_contracts();
         skirmish_layout_pinned(); payload_codec(); local_load_notes(); roster_refusals(); offer_refusals();
         agreement_rules_flavour(); agreement_two_peers(); agreement_eight_seats(); data_driven_factions();
         content_refusals(); incompatible_content(); seed_refusal(); forged_host_digest(); forged_controller_claim(); difficulty_is_agreed_and_a_mismatch_is_refused(); readiness();

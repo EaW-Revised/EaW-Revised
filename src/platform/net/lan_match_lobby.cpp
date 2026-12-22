@@ -1,4 +1,5 @@
 #include "lan_match_internal.hpp"
+#include "galactic_lan_match.hpp"
 #include "galactic_lobby_backend.hpp"
 #include "eawr/net/galactic_adapter.hpp"
 #include "eawr/core/build_identity.hpp"
@@ -157,9 +158,10 @@ void TcpLanMatch::configure_galactic(std::shared_ptr<GalacticLobbyBackend> backe
     });
     if (galactic_ && !galactic_->can_start()) {
         auto executor = std::make_shared<sim::InlineExecutor>();
-        galactic_->set_adapter_factory([executor](const net::SetupOffer&, const campaign::MpAgreement& agreement)
+        galactic_->set_adapter_factory([executor](const net::SetupOffer& offer, const campaign::MpAgreement& agreement)
             -> core::Result<std::unique_ptr<net::SessionAdapter>> {
             net::GalacticAdapterOptions options; options.clock_policy = net::GalacticClockPolicy::limited;
+            if (!offer.seats.empty()) options.host_seat = offer.seats.front().seat;
             auto adapter = std::make_unique<net::GalacticSessionAdapter>(*agreement.session, *executor, options);
             if (agreement.resume && !agreement.resume->network_state.empty()) {
                 auto restored = adapter->restore_network_state(agreement.resume->network_state);
@@ -709,7 +711,8 @@ net::LobbyHooks TcpLanMatch::lobby_hooks() {
                     return dense < slots.size() && io_->transport.tcp && io_->transport.tcp->seat_released(slots[dense]);
                 };
                 mesh.repair_open = [this] { return io_->transport.tcp && io_->transport.tcp->repair_open(); };
-                context.options.session.mesh = std::move(mesh);
+                context.options.session.mesh = online_room_mesh(std::move(mesh),
+                    net::lobby_game_mode(staged.game) == net::LobbyGameMode::galactic);
                 context.providers.configure_session = [this, revision = staged.frozen_revision](net::SessionOptions&, const net::SetupOffer& offer) {
                     return provision_mesh_repair(offer, revision);
                 };
@@ -796,6 +799,7 @@ net::LobbyHooks TcpLanMatch::lobby_hooks() {
 void TcpLanMatch::reset_lobby() {
         if (io_->transport.tcp) io_->transport.tcp->stop_checkpoint();
         gate_.reset();
+        if (const auto& kept = battle_preparation()) kept->drop();
         lobby_.reset(); lobby_result_.reset(); lobby_stream_ = nullptr; prepared_setup_.reset(); prepare_failed_game_.reset(); lobby_setup_accepted_ = false; lobby_room_committed_ = false;
         removed_peers_.clear(); known_edges_.clear(); mod_review_edges_.clear(); mod_review_state_sent_.clear(); closing_peers_.clear(); lobby_notice_.reset(); last_lobby_state_.reset(); identity_retry_at_ms_ = 0;
         galactic_host_game_.reset(); galactic_pick_.clear(); galactic_start_.reset(); galactic_flush_started_.reset(); galactic_pending_start_.reset();

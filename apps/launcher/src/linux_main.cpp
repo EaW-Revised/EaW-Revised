@@ -6,6 +6,7 @@
 #include "launcher_state.hpp"
 #include "posix_os.hpp"
 #include "posix_platform.hpp"
+#include "wayland_present.hpp"
 
 #include <csignal>
 #include <cstdio>
@@ -69,6 +70,11 @@ int main(int argc, char** argv) {
     if (options.user_data.empty()) options.user_data = default_user_data_dir();
     if (!options.game_root) options.game_root = environment_path("EAWR_EAW_GAME_ROOT");
     if (!options.godot) options.godot = environment_path("EAWR_GODOT_EXECUTABLE");
+#ifndef __APPLE__
+    // Still single threaded: every child (the game, Revised Launcher, the self-check) inherits it.
+    const bool commit_timing_off = wants_mesa_commit_timing_off(std::getenv("WAYLAND_DISPLAY"), std::getenv(kMesaWsiDebugVariable))
+        && ::setenv(kMesaWsiDebugVariable, kMesaWsiNoCommitTiming, 0) == 0;
+#endif
 
     if (options.help) {
         std::fputs(usage().c_str(), stdout);
@@ -89,6 +95,12 @@ int main(int argc, char** argv) {
     }
     Log log(options.user_data.empty() ? fs::path()
                                       : instance_launcher_dir(options.user_data, options.instance.value_or(1)) / "launcher.log");
+#ifndef __APPLE__
+    if (commit_timing_off) {
+        log.line(std::string("Wayland: ") + kMesaWsiDebugVariable + "=" + kMesaWsiNoCommitTiming
+                 + " for the game (Mesa commit timing off; set the variable yourself to choose otherwise)");
+    }
+#endif
     if (options.instance_auto && auto_claim.status == ClaimStatus::claimed_after_stale) {
         log.line("instance " + std::to_string(*options.instance) + ": reused a stale slot claim");
     }

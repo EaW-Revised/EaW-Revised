@@ -921,7 +921,7 @@ struct EconomicSource {
     friend bool operator==(const EconomicSource&, const EconomicSource&) = default;
 };
 struct IncomeSetup {
-    std::vector<EconomicType> types; // ascending original type
+    SharedRows<EconomicType> types; // ascending original type; shared between copies (every publication copies the income state)
     std::vector<EconomicPlanet> planets; // complete, ascending planet
     // Declared nonplanet identities must be supplied by an owning lifecycle producer.
     // Missing movement/destruction callbacks remain GFS-U05, never guessed polling.
@@ -932,7 +932,7 @@ struct IncomeSetup {
         math::Fixed price, seconds; // WGEP-29/32: before reduction and price rounding
         friend bool operator==(const OfferBasis&, const OfferBasis&) = default;
     };
-    std::vector<OfferBasis> offers; // ascending (planet, type), required for modifier admission
+    SharedRows<OfferBasis> offers; // ascending (planet, type), required for modifier admission; shared between copies
     friend bool operator==(const IncomeSetup&, const IncomeSetup&) = default;
 };
 struct GamblingIncomeState {

@@ -135,6 +135,7 @@ public:
     bool story_victory_request(galactic::story::Triggered& record, bool replaying); // WST-45
     galactic::story::RewardResult apply_victory_reward(const galactic::story::Reward& reward, const sim::PartitionExecutor& workers);
     bool story_hud_request(galactic::story::Triggered& record);
+    core::Result<bool> story_select_planet(galactic::story::Triggered& record, bool replaying); // WST-38/76
     bool story_objective_request(galactic::story::Triggered& record);
     bool story_goal_request(galactic::story::Triggered& record);
     bool story_text_request(galactic::story::Triggered& record);

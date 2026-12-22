@@ -533,7 +533,7 @@
       "summary": "Places one eligible company in a single-player land skirmish. In space, places units on a grid 250 world units apart.",
       "example": "spawn X-wing 4 p2 cursor",
       "record": "Journaled as a cheat command; replays repeat it exactly.",
-      "limits": "In space, up to 50 units of any faction for any faction. On land, use Tab to find a company. The owner needs population room and legal, revealed reinforcement ground for every member. Wait for pending landings to finish. No pool entry is spent. Console-created units cannot enter garrisons."
+      "limits": "In space, up to 50 units of any faction for any faction. On land, use Tab to find a company. The owner needs population room and free, passable, revealed ground for every member. Wait for pending landings to finish. No pool entry is spent. Console-created units cannot enter garrisons."
     },
     {
       "scope": "battle",

@@ -38,12 +38,83 @@
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <godot_cpp/godot.hpp>
 
+#include "gpu_reset.hpp"
+#include <godot_cpp/classes/logger.hpp>
+#include <godot_cpp/classes/rendering_server.hpp>
+#include <godot_cpp/classes/script_backtrace.hpp>
+
+#include <atomic>
+#include <mutex>
+
 // Keep Windows macros out of the UI and binding headers.
 #ifdef _WIN32
 #include <windows.h>
 #endif
 
 using namespace godot;
+
+namespace eawr::presentation::godot_backend {
+
+class EawrGpuResetLogger final : public Logger {
+    GDCLASS(EawrGpuResetLogger, Logger)
+
+    std::atomic_flag exiting{};
+    std::mutex breadcrumb_lock;
+    String last_pass;
+
+protected:
+    static void _bind_methods() {}
+
+public:
+    String device;
+
+    void _log_message(const String& message, bool error) override {
+        // Vulkan dumps these newest first via OS::printerr before CRASH_NOW_MSG.
+        if (!error) return;
+        const String marker = "Last known breadcrumb: ";
+        const auto pos = message.find(marker);
+        if (pos < 0) return;
+        std::lock_guard lock(breadcrumb_lock);
+        if (last_pass.is_empty()) last_pass = message.substr(pos + marker.length()).strip_edges();
+    }
+
+    void _log_error(const String& function, const String& file, int32_t, const String& code,
+                    const String& rationale, bool, int32_t, const TypedArray<Ref<ScriptBacktrace>>&) override {
+        const auto source = file.utf8();
+        if (!lost_gpu_device(source.get_data(), rationale.utf8().get_data()) &&
+            !lost_gpu_device(source.get_data(), code.utf8().get_data())) return;
+        if (exiting.test_and_set()) return;
+
+        String pass;
+        {
+            std::lock_guard lock(breadcrumb_lock);
+            pass = last_pass.is_empty() ? String("unknown") : last_pass;
+        }
+        // No RenderingServer calls or orderly teardown on a dead device.
+        // printerr flushes Godot's file logger before we terminate the process.
+        UtilityFunctions::printerr("EAWR GPU reset (exit 74) ", device, " last_pass=", pass, " detected_at=", function);
+        end_process_now(gpu_reset_exit_code);
+    }
+};
+
+static Ref<EawrGpuResetLogger> reset_logger;
+
+void install_gpu_reset_logger() {
+    auto* server = RenderingServer::get_singleton();
+    if (!server || reset_logger.is_valid()) return;
+    auto* os = OS::get_singleton();
+    reset_logger.instantiate();
+    const auto driver = os->get_video_adapter_driver_info();
+    reset_logger->device = String("api=") + server->get_current_rendering_driver_name() +
+        " adapter=" + server->get_video_adapter_name() + " driver=" +
+        (driver.is_empty() ? String("unknown") : String(" ").join(driver));
+    os->add_logger(reset_logger);
+    if (os->get_environment("EAWR_TEST_GPU_RESET") == "d3d12")
+        reset_logger->_log_error("buffer_create", "drivers/d3d12/rendering_device_driver_d3d12.cpp", 0,
+            "", "Can't create buffer of size: 8064, error 0x887a0005.", false, 0, {});
+}
+
+} // namespace eawr::presentation::godot_backend
 
 namespace {
 
@@ -97,6 +168,7 @@ void initialize_eawr_viewer(const ModuleInitializationLevel level) {
             if (arguments[index] == "--eawr-test-crash") deliberate_test_crash();
 #endif
         remove_old_viewer_logs();
+        GDREGISTER_INTERNAL_CLASS(EawrGpuResetLogger);
         configure_model_facts_store();
         GDREGISTER_CLASS(eawr::presentation::godot_backend::ViewerHost);
         GDREGISTER_CLASS(eawr::presentation::godot_backend::EawrLoadingScreen);
@@ -119,6 +191,11 @@ void initialize_eawr_viewer(const ModuleInitializationLevel level) {
 
 void uninitialize_eawr_viewer(const ModuleInitializationLevel level) {
     if (level == MODULE_INITIALIZATION_LEVEL_SCENE) {
+        using namespace eawr::presentation::godot_backend;
+        if (reset_logger.is_valid()) {
+            OS::get_singleton()->remove_logger(reset_logger);
+            reset_logger.unref();
+        }
         // L1.3: every particle lane thread was joined by MapMode::State::~State; a thread still alive here would end the
         // process with a non-zero exit code (std::terminate on a joinable thread). Report it, never abort.
         if (const int leaked = eawr::presentation::godot_backend::ParticleWorkers::live_lane_threads(); leaked != 0) {

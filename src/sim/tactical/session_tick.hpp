@@ -27,7 +27,7 @@ public:
     core::Result<void> land_combat(std::vector<LiveUnit>& live,
         const std::vector<std::pair<EntityId, math::Vec3>>& starts,
         const std::vector<PlayerCommand>& object_commands, std::vector<EntityId>& unloaded,
-        std::vector<Event>& events, std::vector<CombatEvent>& combat_events);
+        std::vector<Event>& events, std::vector<CombatEvent>& combat_events, std::span<const EntityId> flares);
     // LC-91: one V-19 flash per weapon_fired event, from the combat view of this tick (session_land_combat.cpp).
     core::Result<void> land_fire_flashes(const SensorField& sensing, const std::vector<CombatEvent>& combat_events,
         std::vector<FogFlash>& flashes) const;
@@ -59,6 +59,13 @@ private:
     bool controller_committed_{};
     void record_damage_change(const LiveUnit& target, math::Fixed before,
         EntityId source = invalid_entity_id, const UnitStage* staged = nullptr);
+    // WTA-31/DT-01: a delivery that was not cancelled, from a source still in the battle.
+    void report_sourced_damage(const LiveUnit& victim, math::Fixed hull_before, math::Fixed shields_before,
+        const LiveUnit* source);
+    // DT-01: the hull plus shield the victim lost to one hit (at least zero), and whether the source's type is a
+    // valid target collidable by living projectiles.
+    [[nodiscard]] std::pair<math::Fixed, bool> threat_of_hit(const LiveUnit& victim, math::Fixed hull_before,
+        math::Fixed shields_before, const LiveUnit* source) const;
     void remember_damage(LiveUnit& unit, math::Fixed hull_before, math::Fixed shields_before, EntityId source) const;
     // POF-03: a delivered hit ends the victim's opportunity-fire mark when it was aimed at the victim, and the shooter's.
     void end_opportunity_marks(LiveUnit& victim, bool aimed, EntityId shooter, UnitStage& staged);

@@ -2,6 +2,7 @@
 
 #include "motion_internal.hpp"
 #include "eawr/sim/tactical/pathfind.hpp"
+#include "eawr/sim/tactical/space.hpp"
 
 #include <algorithm>
 
@@ -107,6 +108,10 @@ core::Result<math::Vec3> offset_place(const math::Vec3& target, const math::Vec3
     return core::Result<math::Vec3>::success(place);
 }
 
+bool lost_target_reached(const math::Vec3& at, const math::Vec3& place) noexcept {
+    return strictly_within_range(at, place, math::Fixed::from_raw(lost_sight_reach * math::Fixed::scale), RangeMetric::planar);
+}
+
 core::Result<std::optional<math::Vec3>> open_approach_slot(const math::Vec3& slot, const math::Vec3& centre,
     const math::Vec3& position, const AvoidanceRules& rules, const Footprint& footprint,
     const CollisionWorld& world, const EntityId entity, const std::uint64_t frame, const bool through_hazards,
@@ -143,7 +148,9 @@ core::Result<std::optional<math::Vec3>> open_approach_slot(const math::Vec3& slo
         if (candidates != nullptr) ++*candidates;
         const auto collision = find_dual_collision(world, footprint.layer, query, rules.static_obstacle_bonus);
         if (!collision) return Result::failure(collision.error());
-        if ((collision.value() & filter.value()) == 0) return Result::success(candidate);
+        // A clear candidate off the map is not taken (MV-52).
+        if ((collision.value() & filter.value()) == 0 && on_map(candidate.x, candidate.y, world.map_bounds))
+            return Result::success(candidate);
         if (dx.raw() == 0 && dy.raw() == 0) break;
     }
     if (!calc.ok()) return Result::failure(calc.error("open approach slot"));

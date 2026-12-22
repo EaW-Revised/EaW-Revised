@@ -43,6 +43,8 @@ public:
     bool attack_detours = false; // OR-29: +1024 on the domain, each order then carries its optional detour point
     bool pending_creations = false; // TL-20: +2048 on the domain, the state then carries the waiting script reinforcements
     bool departures = false; // TL-22: +4096 on the domain, the state then carries the units flying out
+    bool held_positions = false; // EX-63: +8192 on the domain, each carried object then carries its optional held position
+    bool fire_handoffs = false; // T-10: +16384 on the domain, each combat state then carries its weapon handoff and formation flag
     std::vector<std::uint8_t> bytes;
     template <class... T> void operator()(const T&... values) { (value(values), ...); }
     template <std::integral T> void value(T input) {
@@ -71,7 +73,7 @@ public:
     template <class T> void value(const std::vector<T>& input) { value(static_cast<std::uint64_t>(input.size())); for (const auto& v : input) value(v); }
     template <class K, class V, class C, class A> void value(const std::map<K, V, C, A>& input) { value(static_cast<std::uint64_t>(input.size())); for (const auto& v : input) value(v); }
     template <class T> void value(const std::set<T>& input) { value(static_cast<std::uint64_t>(input.size())); for (const auto& v : input) value(v); }
-    template <class... T> void value(const std::variant<T...>& input) { value(static_cast<std::uint32_t>(input.index())); std::visit([this](const auto& v) { value(v); }, input); }
+    template <class... T> void value(const std::variant<T...>& input) { value(static_cast<std::uint32_t>(input.index())); std::visit([this](const auto& v) { this->value(v); }, input); }
     void value(const std::string& input) { value(static_cast<std::uint64_t>(input.size())); for (const auto c : input) value(static_cast<std::uint8_t>(c)); }
     template <class T> requires (!std::integral<T> && !std::is_enum_v<T>) void value(const T& input) { Fields<T>::apply(*this, input); }
 };
@@ -92,6 +94,8 @@ public:
     bool attack_detours = false; // OR-29: +1024 on the domain, each order then carries its optional detour point
     bool pending_creations = false; // TL-20: +2048 on the domain, the state then carries the waiting script reinforcements
     bool departures = false; // TL-22: +4096 on the domain, the state then carries the units flying out
+    bool held_positions = false; // EX-63: +8192 on the domain, each carried object then carries its optional held position
+    bool fire_handoffs = false; // T-10: +16384 on the domain, each combat state then carries its weapon handoff and formation flag
     explicit Reader(std::span<const std::uint8_t> bytes) : bytes_(bytes) { if (bytes.size() > byte_limit) throw Invalid("state exceeds byte budget"); }
     template <class... T> void operator()(T&... values) { (value(values), ...); }
     [[nodiscard]] std::size_t remaining() const { return bytes_.size() - cursor_; }

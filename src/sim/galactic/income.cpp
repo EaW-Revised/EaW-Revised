@@ -562,22 +562,36 @@ std::shared_ptr<const std::vector<EconomicSource>> resolve_income_sources(const 
 template<class Gather>
 std::shared_ptr<const IncomeSourceRows> update_income_section(const std::shared_ptr<const IncomeSourceRows>& old,
     const std::vector<std::uint64_t>& changed, Gather&& gather, std::size_t& regathered) {
-    const auto is_changed = [&](std::uint64_t key) { return std::binary_search(changed.begin(), changed.end(), key); };
     IncomeSourceRows added;
     for (const auto key : changed) gather(key, added);
     regathered += added.size();
-    const bool removed = std::any_of(old->begin(), old->end(), [&](const auto& row) { return is_changed(row.key); });
-    if (!removed && added.empty()) return old;
+    // A section is ascending by key (the container order its rows are gathered in) and `changed` is ascending, so the old rows
+    // of one changed key are one run found by binary search: the section is unchanged when every run equals what was
+    // gathered for its key, and only then is it not rebuilt (the vector compare of the whole section is gone).
+    const auto by_key = [](const IncomeSourceRow& row, std::uint64_t key) { return row.key < key; };
+    const auto key_of = [](std::uint64_t key, const IncomeSourceRow& row) { return key < row.key; };
+    bool same = true;
+    std::size_t next = 0;
+    for (const auto key : changed) {
+        const auto first = std::lower_bound(old->begin(), old->end(), key, by_key);
+        const auto last = std::upper_bound(first, old->end(), key, key_of);
+        auto end = next;
+        while (end < added.size() && added[end].key == key) ++end;
+        if (static_cast<std::size_t>(last - first) != end - next || !std::equal(first, last, added.begin() + static_cast<std::ptrdiff_t>(next))) { same = false; break; }
+        next = end;
+    }
+    if (same) return old;
     auto out = std::make_shared<IncomeSourceRows>();
     out->reserve(old->size() + added.size());
-    std::size_t next = 0;
-    for (const auto& row : *old) {
-        if (is_changed(row.key)) continue;
-        while (next < added.size() && added[next].key < row.key) out->push_back(added[next++]);
-        out->push_back(row);
+    next = 0;
+    auto at = old->begin();
+    for (const auto key : changed) {
+        const auto first = std::lower_bound(at, old->end(), key, by_key);
+        out->insert(out->end(), at, first);
+        at = std::upper_bound(first, old->end(), key, key_of);
+        while (next < added.size() && added[next].key == key) out->push_back(added[next++]);
     }
-    while (next < added.size()) out->push_back(added[next++]);
-    if (*out == *old) return old;
+    out->insert(out->end(), at, old->end());
     return out;
 }
 std::vector<std::pair<PlanetId, math::Fixed>> income_rows(const FiscalSetup& fiscal, std::span<const PlanetIncomeContribution> contributions) {
@@ -685,7 +699,7 @@ std::shared_ptr<const IncomeProjectionBasis> session_detail::project_native_inco
     ++counts.sources_rebuilt;
     if (incremental && *sources == *previous->sources) {
         // Same resolved sources: the bonus and the contributions read nothing else this view edits.
-        basis->sources = previous->sources; basis->income = previous->income;
+        basis->sources = previous->sources; basis->income = previous->income; basis->order = previous->order;
         return basis;
     }
     basis->sources = std::move(sources);
@@ -736,9 +750,8 @@ const IncomeSetup& GalacticSession::Impl::live_income_inputs() const {
     return inputs;
 }
 
-static bool set_modifier_order(IncomeState& state, PlanetId planet, PlanetIncomeForecast::Line::Kind kind,
+static bool set_modifier_order(std::vector<IncomeModifierIdentity>& order, PlanetId planet, PlanetIncomeForecast::Line::Kind kind,
     EntityId source, bool present) {
-    auto& order = state.modifier_order;
     const IncomeModifierIdentity key{planet, source, static_cast<std::uint8_t>(kind)};
     const auto first = std::lower_bound(order.begin(), order.end(), planet,
         [](const auto& entry, auto id) { return entry.planet < id; });
@@ -753,18 +766,25 @@ static bool set_modifier_order(IncomeState& state, PlanetId planet, PlanetIncome
 
 void GalacticSession::Impl::set_income_modifier_order(PlanetId planet, PlanetIncomeForecast::Line::Kind kind,
     EntityId source, bool present) {
-    if (!income || !set_modifier_order(*income, planet, kind, source, present)) return;
+    if (!income || !set_modifier_order(income->modifier_order, planet, kind, source, present)) return;
     dirty[static_cast<std::size_t>(StateSection::income)] = true;
     income_breakdown_key = 0;
 }
 
 bool session_detail::reconcile_income_order(IncomeState& state, const IncomeSourceTables& live,
     std::span<const Planet> owners) {
+    return reconcile_income_order(state.modifier_order, state.gambling, live, owners);
+}
+
+bool session_detail::reconcile_income_order(std::vector<IncomeModifierIdentity>& order, std::span<const GamblingIncomeState> gambling,
+    const IncomeSourceTables& live, std::span<const Planet> owners) {
     // WGEP-10/77: loss, departure and qualifying ownership changes remove the
     // old source; a later activation or arrival installs a new entry at the end.
     using Kind = PlanetIncomeForecast::Line::Kind;
     std::vector<IncomeModifierIdentity> active;
-    std::set<std::pair<PlanetId, EntityId>> active_keys;
+    // The keys are looked up in sorted vectors, not node sets: the lookups and so the resulting order are the same.
+    std::vector<std::pair<PlanetId, EntityId>> active_keys;
+    active.reserve(live.sources.size()); active_keys.reserve(live.sources.size());
     for (const auto& source : live.sources) {
         const auto* type = profile(live, source.type);
         const auto owner = std::lower_bound(owners.begin(), owners.end(), source.planet,
@@ -774,33 +794,34 @@ bool session_detail::reconcile_income_order(IncomeState& state, const IncomeSour
             || owner == owners.end() || owner->id != source.planet
             || income_withdrawn(live.withdrawn, source.planet, source.id)) continue;
         active.push_back({source.planet, source.id, static_cast<std::uint8_t>(Kind::source)});
-        active_keys.emplace(source.planet, source.id);
+        active_keys.emplace_back(source.planet, source.id);
     }
-    auto& order = state.modifier_order;
+    std::sort(active_keys.begin(), active_keys.end());
     const auto old_size = order.size();
     std::erase_if(order, [&](const auto& entry) {
         if (entry.kind == static_cast<std::uint8_t>(Kind::source))
-            return !active_keys.contains({entry.planet, entry.source});
+            return !std::binary_search(active_keys.begin(), active_keys.end(), std::pair{entry.planet, entry.source});
         if (entry.kind != static_cast<std::uint8_t>(Kind::gambling)) return false;
         const auto source = std::lower_bound(live.sources.begin(), live.sources.end(), entry.source,
             [](const auto& value, auto id) { return value.id < id; });
-        const auto old = std::lower_bound(state.gambling.begin(), state.gambling.end(), entry.source,
+        const auto old = std::lower_bound(gambling.begin(), gambling.end(), entry.source,
             [](const auto& value, auto id) { return value.source < id; });
         const auto owner = std::lower_bound(owners.begin(), owners.end(), entry.planet,
             [](const auto& value, auto id) { return value.id < id; });
         if (source == live.sources.end() || source->id != entry.source || !source->enabled
-            || source->planet != entry.planet || old == state.gambling.end() || old->source != entry.source
+            || source->planet != entry.planet || old == gambling.end() || old->source != entry.source
             || owner == owners.end() || owner->id != entry.planet) return true;
         return !source->planet_source && owner->owner != old->planet_owner
             && (old->planet_owner == 0 || old->planet_owner == source->owner);
     });
     bool changed = order.size() != old_size;
-    std::set<std::pair<PlanetId, EntityId>> retained;
+    std::vector<std::pair<PlanetId, EntityId>> retained;
     for (const auto& entry : order)
-        if (entry.kind == static_cast<std::uint8_t>(Kind::source)) retained.emplace(entry.planet, entry.source);
+        if (entry.kind == static_cast<std::uint8_t>(Kind::source)) retained.emplace_back(entry.planet, entry.source);
+    std::sort(retained.begin(), retained.end());
     for (const auto& entry : active)
-        if (!retained.contains({entry.planet, entry.source}))
-            changed |= set_modifier_order(state, entry.planet, Kind::source, entry.source, true);
+        if (!std::binary_search(retained.begin(), retained.end(), std::pair{entry.planet, entry.source}))
+            changed |= set_modifier_order(order, entry.planet, Kind::source, entry.source, true);
     return changed;
 }
 

@@ -517,17 +517,18 @@ void foc_fleet(const bool formation_only, const bool fire_bones_only) {
         expect((item.production.upgrade_object || item.kind == UnitKind::squadron || item.category_bits != 0) && (item.property_bits & 0x100) == 0,
                "fleet type has categories and is an opportunity target: " + item.id);
     }
-    // #9554 loads two additional optional space pathing constants from stock GameConstants.
-    expect(tables.constants.scalars.size() == 60, "combat, hazard, multiplayer tech, craft idle, pathing and threat decay scalars");
+    // #9554 loads two additional optional space pathing constants from stock GameConstants; AV-22 adds OffMapCostPenalty.
+    expect(tables.constants.scalars.size() == 61, "combat, hazard, multiplayer tech, craft idle, pathing, map edge and threat decay scalars");
     for (const auto& [tag, expected] : {
             std::pair{std::string_view{"Under_Construction_Damage_Multiplier"}, Fixed::from_raw(raw(2))},
             std::pair{std::string_view{"Asteroid_Field_Damage"}, Fixed::from_raw(raw(20))},
             std::pair{std::string_view{"Asteroid_Field_Damage_Rate"}, Fixed::from_decimal("0.20").value()},
-            std::pair{std::string_view{"AI_SpaceThreatDecayStep"}, Fixed::from_decimal("0.05").value()}}) {
+            std::pair{std::string_view{"AI_SpaceThreatDecayStep"}, Fixed::from_decimal("0.05").value()},
+            std::pair{std::string_view{"OffMapCostPenalty"}, Fixed::from_raw(raw(20))}}) {
         const auto constant = std::find_if(tables.constants.scalars.begin(), tables.constants.scalars.end(),
             [&](const auto& value) { return value.tag == tag; });
         expect(constant != tables.constants.scalars.end() && constant->value == expected,
-            "WCC-41, WHZ-11/12, WTA-30: stock construction, asteroid damage and threat decay scalars are retained");
+            "WCC-41, WHZ-11/12, WTA-30, AV-22: stock construction, asteroid damage, threat decay and off-map cost scalars are retained");
     }
     // #70: the five roster ships move; Max_Speed, OverrideAcceleration/Deceleration and
     // Max_Rate_Of_Turn x 1.2 (docs/behaviour/space-movement.md MV-01).

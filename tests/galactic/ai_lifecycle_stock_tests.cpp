@@ -515,6 +515,12 @@ void native_retirement_state() {
         const auto saved = must(owner.manager->capture()); const auto hash = must(owner.manager->state_hash());
         expect(saved.components != legacy.components && hash != legacy_hash
             && must(owner.manager->record_sync_hash()) == must(owner.manager->record_sync_hash(true)), "retirement participates in native SHA and warm/cold record hashes");
+        const auto inspected = must(a::inspect_lifecycle_native_state(saved));
+        expect(inspected.retired_providers == owner.manager->lifecycle().retired_providers && inspected.retired_providers.size() == 2
+            && inspected.retired_providers.at(2) == a::NativeProviderFault::result
+            && inspected.retired_providers.at(4) == a::NativeProviderFault::deterministic_exception
+            && inspected.players.size() == 3 && must(a::inspect_lifecycle_native_state(legacy)).retired_providers.empty(),
+            "the read-only lifecycle report lists the retired providers of a saved native state, none for a no-tail one");
         const auto notes = owner.manager->retirement_notes();
         expect(notes.size() == 2 && notes[0].authored_value == "result" && notes[1].authored_value == "deterministic-exception"
             && notes[0].phase == core::LoadPhase::runtime && notes[0].effective_value == "retired", "retirement derives ordered runtime notes without exception text");

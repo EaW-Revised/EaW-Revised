@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tools'))
 from native_cpp_fixture import compile_fixture, select_toolchain
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from viewer_mode_sources import source_text  # noqa: E402
+from viewer_mode_sources import slot_reuse_classes, source_text  # noqa: E402
 
 
 def extract_function(source, signature):
@@ -127,6 +127,9 @@ struct EconomyRules {
 }
 }
 namespace tactical = sim::tactical;
+namespace live {
+__SLOT_REUSE__
+}
 
 namespace units {
 struct SquadronMember { std::string craft; std::optional<sim::math::Vec3> offset; };
@@ -257,6 +260,7 @@ struct SpacePopulation { struct Options { struct PlacedShip {
     void arrival_ahead_use(std::uint64_t, bool) {}
     void arrival_ahead_release(std::uint64_t ticket) { held.erase(ticket); }
     int arrival_ahead_stats() const { return 0; }
+    void prefetch_textures(GodotRenderer&, const std::set<std::string>&) const {}
     AppendState step_live_append(double) { return append_state; }
     void restore_live_ship(GodotRenderer&, std::size_t ship) { restored.push_back(ship); }
     void bind_live_identity(std::size_t, std::size_t) {}
@@ -307,6 +311,8 @@ struct LiveSessionView {
     struct LaunchSlot { tactical::TypeId type{}; std::size_t ship{}; bool bound{}; std::optional<std::size_t> clone;
                         tactical::TypeId required_station{}; tactical::PlayerId station_owner{}; bool shadow_bound{}; };
     std::vector<LaunchSlot> launch_slots_;
+    live::LaunchSlotIndex slot_index_;
+    live::SlotRelease slot_release_;
     struct PlacementClone { tactical::TypeId type{}; std::size_t ship{}; sim::math::Vec3 offset; sim::math::Fixed layer_z; };
     std::vector<PlacementClone> placement_clones_;
     std::vector<DeathClone> launch_clones_;
@@ -344,6 +350,9 @@ struct LiveSessionView {
     struct { bool note(tactical::PlayerId, tactical::TypeId, std::uint32_t) { return false; } } hangar_warm_seen_;
     void plan_hangar_warm_for(const units::UnitType&, tactical::PlayerId, std::uint32_t) {}
     void plan_field_hangar_warm(const tactical::TacticalSnapshot&) {}
+    void want_textures(tactical::PlayerId, const std::string&, std::uint32_t) {}
+    std::set<std::string> texture_wanted_;
+    std::pair<std::size_t, std::size_t> texture_asked_{};
     void pump_hangar_warm(BattleScene&, GodotRenderer&, const tactical::TacticalSnapshot&);
     std::map<tactical::TypeId, const units::UnitType*> presentation_types_;
     std::map<sim::EntityId, int> arrivals_;
@@ -1219,9 +1228,10 @@ struct PopulationStorage {
     struct { std::vector<int> placed_ships; } options_;
     struct { std::vector<int> players; void clear() { players.clear(); } } bind_players_;
     std::vector<std::optional<int>> live_decisions_, live_models_, live_clips_, turret_bindings_, live_alternate_clips_;
+    std::map<std::size_t, int> capture_clips_;
     std::map<int, int> model_mesh_names_;
     std::vector<int> live_mesh_names_, live_script_hidden_meshes_;
-    std::vector<std::optional<int>> land_clips_, land_idle_, land_clip_bindings_;
+    std::vector<std::optional<int>> land_clips_, land_idle_, land_clip_bindings_, live_clip_bindings_;
     std::map<std::size_t, int> land_treads_;
     std::vector<std::vector<int>> hull_surface_assets_, contact_bones_, hardpoint_states_;
     std::vector<std::map<std::uint32_t, int>> hardpoint_turret_bindings_;
@@ -1331,7 +1341,7 @@ bool unload_contract() {
             directory = Path(temp)
             cpp = directory / 'launch_slots.cpp'
             exe = directory / ('launch_slots.exe' if os.name == 'nt' else 'launch_slots')
-            cpp.write_text(HARNESS.replace('__DEF_WARM__', str(defaults['warm_launches'])).replace('__DEF_PURCHASE__', str(defaults['purchase_slots'])).replace('__DEF_BUDGET__', str(defaults['arrival_slot_budget'])).replace('__STORAGE__', storage).replace('__ARRIVAL_HEADER__', header).replace('__ARRIVAL_IMPL__', plan).replace('__SOURCE_LABEL__', source_label).replace('__ADD_SLOT__', add_slot).replace('__GROW__', grow).replace('__PREPARE__', prepare).replace('__WARM__', warm).replace('__FALLBACK__', fallback).replace('__CAMPAIGN_HEADER__', campaign_header).replace('__SURVIVOR_HEADER__', survivor_header).replace('__WARM_HEADER__', warm_header).replace('__DEVICE_HEADER__', device_header).replace('__SELECT__', select).replace('__BIND_IDENTITY__', bind_identity).replace('__SHIP_OF__', ship_of).replace('__P1__', p1_index).replace('__REUSE__', reuse).replace('__JOB__', job).replace('__PUMP__', pump).replace('__ROWS__', rows), encoding='utf-8')
+            cpp.write_text(HARNESS.replace('__DEF_WARM__', str(defaults['warm_launches'])).replace('__DEF_PURCHASE__', str(defaults['purchase_slots'])).replace('__DEF_BUDGET__', str(defaults['arrival_slot_budget'])).replace('__STORAGE__', storage).replace('__ARRIVAL_HEADER__', header).replace('__ARRIVAL_IMPL__', plan).replace('__SOURCE_LABEL__', source_label).replace('__ADD_SLOT__', add_slot).replace('__GROW__', grow).replace('__PREPARE__', prepare).replace('__WARM__', warm).replace('__FALLBACK__', fallback).replace('__CAMPAIGN_HEADER__', campaign_header).replace('__SURVIVOR_HEADER__', survivor_header).replace('__WARM_HEADER__', warm_header).replace('__DEVICE_HEADER__', device_header).replace('__SELECT__', select).replace('__BIND_IDENTITY__', bind_identity).replace('__SHIP_OF__', ship_of).replace('__P1__', p1_index).replace('__REUSE__', reuse).replace('__JOB__', job).replace('__PUMP__', pump).replace('__ROWS__', rows).replace('__SLOT_REUSE__', slot_reuse_classes()), encoding='utf-8')
             compile_fixture(toolchain, cpp, exe)
             ran = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
             self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)

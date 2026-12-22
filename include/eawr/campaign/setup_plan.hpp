@@ -201,6 +201,8 @@ private:
 // False when the type is a company without an authored transport or members, or a company or squadron whose
 // transport or member names (or the members' own) resolve to no type in the table: FoC cannot create it (CGS-08).
 [[nodiscard]] bool campaign_type_creatable(const units::GalacticTypeTable&, std::string_view name);
+// CGS-09: whether the placement pass hands a starting record of a type with these behaviours to creation.
+[[nodiscard]] bool campaign_behavior_creates(std::span<const std::string> behavior);
 
 // A type's Required_Special_Structures as AND groups of OR alternatives, with the debug build's positional rule for a null
 // (unresolved) name (CGS-07, RGC-09): a null entry that leads a chain is skipped and the next entry leads it; a null

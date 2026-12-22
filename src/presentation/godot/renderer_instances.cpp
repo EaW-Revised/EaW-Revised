@@ -468,17 +468,8 @@ std::span<const std::uint8_t> GodotRenderer::Impl::skin_geometry_bones_view(cons
         prepared = skin_batch_.prepare(bones, convert, skin_profile_ ? &skin_work_ : nullptr);
         if (!prepared) return failure(diagnostic_codes::invalid_skin_pose,
             "skin pose contains a non-finite palette matrix");
-    } else {
-        // A live turret/clip may follow a shared idle pose. Compare against the
-        // palette actually submitted, preserving the ordinary retained buffers.
-        const auto retained = skin_poses_.find(entity_id);
-        if (retained != skin_poses_.end() && retained->second.prepared)
-            retained->second.palette = retained->second.active_palette();
-        if (!cache_skin_pose(skin_poses_, entity_id, asset_id, bones, convert, &skin_changes_)) {
-            return failure(diagnostic_codes::invalid_skin_pose,
-                "skin pose contains a non-finite palette matrix");
-        }
-        skin_poses_.at(entity_id).prepared.reset();
+    } else if (!retain_skin_pose(skin_poses_, skin_intern_, entity_id, asset_id, bones, convert, prepared, &skin_changes_)) {
+        return failure(diagnostic_codes::invalid_skin_pose, "skin pose contains a non-finite palette matrix");
     }
     return bind_skin_pose(entity_id, asset_id, resource->second, std::move(prepared));
 }
@@ -1752,6 +1743,7 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
     }
     const auto batch_start = measure_submit_ ? SubmitClock::now() : SubmitClock::time_point{};
     if (hull_batching::enabled) batch_update(*rendering);
+    stream_service(*rendering, snapshot->completed_tick());
     if (measure_submit_) submit_timings_.batch_ms = elapsed(batch_start);
     if (render_categories::ablation != "off") update_diagnostic_instances(*rendering);
     const auto fog_start = measure_submit_ ? SubmitClock::now() : SubmitClock::time_point{};

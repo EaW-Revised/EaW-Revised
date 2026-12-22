@@ -1,3 +1,4 @@
+#include "setup_start_inputs.hpp"
 #include "revised_layer.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "viewer_profile_arguments.hpp"
@@ -59,6 +60,15 @@ std::uint64_t total_physical_memory_bytes() {
 #endif
 }
 } // namespace
+} // namespace eawr::presentation::godot_backend
+
+namespace eawr::viewer {
+std::uint64_t battle_model_load_budget(const std::optional<std::uint64_t> override_bytes) {
+    return override_bytes.value_or(model_cache_load_budget(presentation::godot_backend::total_physical_memory_bytes()));
+}
+} // namespace eawr::viewer
+
+namespace eawr::presentation::godot_backend {
 
 bool MapMode::State::fail_ready(std::string message) {
     State& state = *this;
@@ -485,9 +495,7 @@ bool MapMode::State::configure_ready_options(std::string& lighting_argument, std
         state.live_options.deploy_overlay = false;
     }
     if (state.options.setup) {
-        state.live_options.fixture = "skirmish";
-        state.live_options.skirmish = *state.options.setup;
-        state.live_options.lan = state.options.lan;
+        apply_setup_start(state.live_options, *state.options.setup, state.options.lan, state.options.early_skirmish);
         // The asynchronous loader owns its preparation until the worker joins.
         // Saved preparations and LAN have separately shared state and stay on their existing route.
         state.live_options.load_offload = separate && !state.options.lan && !state.options.saved_preparation;
@@ -1246,8 +1254,8 @@ struct MapMode::State::ReadyLoad final {
             context.model_load = std::make_unique<scene::VfsAssetCache::ModelLoadScope>(*state.filesystem);
             // Bound the strong cache from the first decode instead of only at the end of load. A galactic battle load
             // keeps the cache unbounded: the call is ignored while the load scope above is open.
-            scene::VfsAssetCache(*state.filesystem).begin_model_load(state.model_cache_load_budget_override.value_or(
-                eawr::viewer::model_cache_load_budget(total_physical_memory_bytes())));
+            scene::VfsAssetCache(*state.filesystem).begin_model_load(
+                eawr::viewer::battle_model_load_budget(state.model_cache_load_budget_override));
             if (state.options.attract) MenuTimeline::mark("attract_load_content");
             return true;
         },

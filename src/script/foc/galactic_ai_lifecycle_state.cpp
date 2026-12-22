@@ -241,6 +241,15 @@ core::Result<void> Manager::restore(const NativeState& state) {
     if (!saved) return core::Result<void>::failure(saved.error());
     return restore_lifecycle(saved.value());
 }
+core::Result<LifecycleState> inspect_lifecycle_native_state(const NativeState& state) {
+    const auto found = state.components.find(lifecycle_component);
+    if (found == state.components.end()) return core::Result<LifecycleState>::failure(lifecycle_error("lifecycle native component is missing"));
+    Reader in{found->second};
+    const bool domain_matches = in.text() == component_domain;
+    static_cast<void>(in.text()); // the configuration digest: a restore compares it, a report does not need it
+    if (!domain_matches || in.bad) return core::Result<LifecycleState>::failure(lifecycle_error("lifecycle native component domain differs"));
+    return decoded(in);
+}
 core::Result<std::string> Manager::state_hash() const {
     auto state = capture(); if (!state) return core::Result<std::string>::failure(state.error());
     return native_state_hash(state.value());

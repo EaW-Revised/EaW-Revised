@@ -289,7 +289,7 @@ TacticalSnapshot::TacticalSnapshot(
     std::optional<BattleControllerPolicy> controllers,
     std::vector<TswView> tsw_views,
     std::vector<SnapshotPredictedPath> predicted_paths,
-    DebugUse debug_use)
+    DebugUse debug_use, std::vector<LandPassengerView> passengers)
     : debug_use_(debug_use), predicted_paths_(std::move(predicted_paths)), completed_tick_(completed_tick), players_(std::move(players)), instances_(std::move(instances)),
       events_(std::move(events)), combat_events_(std::move(combat_events)), projectiles_(std::move(projectiles)),
       outcome_(outcome), spinning_(std::move(spinning)), squadron_targets_(std::move(squadron_targets)),
@@ -299,6 +299,7 @@ TacticalSnapshot::TacticalSnapshot(
     retreat_views_ = std::move(retreat_views);
     tsw_views_ = std::move(tsw_views);
     ability_spawns_ = std::move(ability_spawns);
+    passengers_ = std::move(passengers);
     garrison_timers_ = std::move(garrison_timers);
     beacons_ = std::move(beacons);
     controllers_ = std::move(controllers);

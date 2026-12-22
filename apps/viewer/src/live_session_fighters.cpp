@@ -708,42 +708,30 @@ void LiveSessionView::register_squadron(const tactical::Squadron& squadron, cons
     for (const sim::EntityId member : squadron.members) squadron_of_[member] = squadron.container;
 }
 
-void LiveSessionView::release_dead_slots(const tactical::TacticalSnapshot& latest) {
-    const auto instances = latest.instances();
-    // Bound entities and the immutable snapshot both ascend by ID, even as bindings are erased.
-    auto standing = instances.begin();
+void LiveSessionView::release_dead_slots(const std::shared_ptr<const tactical::TacticalSnapshot>& latest) {
     const auto cloned = [&](const sim::EntityId entity) {
         const auto is = [&](const ActiveClone& clone) { return clone.unit == entity; };
         return std::any_of(active_clones_.begin(), active_clones_.end(), is)
             || std::any_of(retiring_clones_.begin(), retiring_clones_.end(), is);
     };
-    for (auto bound = launched_ship_of_entity_.begin(); bound != launched_ship_of_entity_.end();) {
-        while (standing != instances.end() && standing->entity_id < bound->first) ++standing;
-        if ((standing != instances.end() && standing->entity_id == bound->first) || cloned(bound->first)) {
-            ++bound;
-            continue;
-        }
+    slot_index_.sync(launch_slots_);
+    slot_release_.release(latest, launched_ship_of_entity_, cloned, [&](const sim::EntityId entity, const std::size_t ship) {
         // The physical slot returns now, also for a terminally retired source. The shadow pool keeps that
         // slot reserved for the session (the seed identity, #4218); every other unit frees both at once. The
         // identity entry stays (not held): a spin-away craft leaves the snapshot and rebinds every frame, and
         // the rebind then updates the entry in place, with no node allocation.
-        for (LaunchSlot& slot : launch_slots_) {
-            if (slot.ship == bound->second) slot.bound = false;
-        }
-        if (!terminal_source_leases_.contains(bound->first)) {
-            if (const auto identity = slot_identity_of_entity_.find(bound->first);
+        if (const auto slot = slot_index_.of_ship(ship)) launch_slots_[*slot].bound = false;
+        if (!terminal_source_leases_.contains(entity)) {
+            if (const auto identity = slot_identity_of_entity_.find(entity);
                 identity != slot_identity_of_entity_.end() && identity->second.held) {
-                for (LaunchSlot& slot : launch_slots_) {
-                    if (slot.ship == identity->second.ship) slot.shadow_bound = false;
-                }
+                if (const auto slot = slot_index_.of_ship(identity->second.ship)) launch_slots_[*slot].shadow_bound = false;
                 --shadow_held_;
                 identity->second.held = false;
             }
         }
-        death_clones_.erase(bound->first);
+        death_clones_.erase(entity);
         ++slots_released_;
-        bound = launched_ship_of_entity_.erase(bound);
-    }
+    });
 }
 
 // #4218: pick the slot this unit binds and the slot its particle seeds and idle start come from. The shadow pool
@@ -767,8 +755,10 @@ LiveSessionView::LaunchSlot& LiveSessionView::bind_slot_identity(const sim::Enti
         return real;
     }
     LaunchSlot* shadow = nullptr;
-    for (LaunchSlot& slot : launch_slots_) {
-        if (slot.shadow_bound || slot.type != type || slot.station_owner != owner || slot.required_station != 0) continue;
+    slot_index_.sync(launch_slots_);
+    for (const auto index : slot_index_.of_kind(type, owner)) {
+        LaunchSlot& slot = launch_slots_[index];
+        if (slot.shadow_bound || slot.required_station != 0) continue;
         shadow = &slot;
         break;
     }
@@ -877,9 +867,12 @@ std::optional<std::size_t> LiveSessionView::ship_of(const sim::EntityId entity, 
         slotless_hits_[{owner, type}].insert(entity);
         return std::nullopt;
     }
-    for (LaunchSlot& candidate : launch_slots_) {
+    slot_index_.sync(launch_slots_);
+    // of_kind holds until the next sync, which is after this loop returns (bind_slot_identity adds no slot).
+    for (const auto index : slot_index_.of_kind(type, owner)) {
+        LaunchSlot& candidate = launch_slots_[index];
         // The model and its death clone were composed with this owner's lobby colour.
-        if (candidate.bound || candidate.type != type || candidate.station_owner != owner || candidate.required_station != 0) continue;
+        if (candidate.bound || candidate.required_station != 0) continue;
         if (takes_projectile_slot(candidate.ship)) continue;
         LaunchSlot& slot = bind_slot_identity(entity, candidate, type, owner);  // the candidate, or the shadow slot
         if (slot.clone) {
@@ -891,6 +884,7 @@ std::optional<std::size_t> LiveSessionView::ship_of(const sim::EntityId entity, 
         }
         slot.bound = true;
         launched_ship_of_entity_.emplace(entity, slot.ship);
+        slot_release_.bound(entity);
         bind_debris(entity, slot.ship);
         note_spawned(type);
         real_peak_ = std::max(real_peak_, launched_ship_of_entity_.size());
@@ -903,6 +897,7 @@ std::optional<std::size_t> LiveSessionView::ship_of(const sim::EntityId entity, 
         auto& slot = launch_slots_.back();
         slot.bound = true;
         launched_ship_of_entity_.emplace(entity, *ship);
+        slot_release_.bound(entity);
         bind_debris(entity, *ship);
         note_spawned(type);
         bind_slot_identity(entity, slot, type, owner);
@@ -1440,6 +1435,31 @@ void LiveSessionView::plan_console_warm(const tactical::TacticalSnapshot& snapsh
     }
 }
 
+// The type, its company members, the craft its hangar launches and the wrecks all of these leave.
+void LiveSessionView::want_textures(const tactical::PlayerId owner, const std::string& name, const std::uint32_t tech) {
+    std::vector<std::string> names{name};
+    if (const auto hangar = hangar_of(owner, name, tech)) {
+        for (const auto& [craft, count] : hangar->hangar) names.push_back(craft);
+    }
+    if (const auto found = hangar_names_.find(battle::type_id(name)); found != hangar_names_.end()) {
+        for (const auto& member : found->second->members) names.push_back(member.craft);
+    }
+    for (const std::string& wanted : names) {
+        if (!texture_wanted_.insert(wanted).second || !arrival_slots_.catalog) continue;
+        const auto object = arrival_slots_.catalog->resolve(wanted, data::Category::game_object);
+        if (!object) continue;
+        std::vector<std::string> entries;
+        for (const data::EffectiveValue& value : object.value().values) {
+            const std::string_view tag = value.value.name;
+            constexpr std::string_view death = "Death_Clone";
+            if (tag.size() == death.size() && std::equal(tag.begin(), tag.end(), death.begin(), [](char a, char b) {
+                    return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+                })) entries.push_back(value.value.raw_text);
+        }
+        if (const auto clone = animation::death_clone_type(entries)) texture_wanted_.insert(*clone);
+    }
+}
+
 void LiveSessionView::plan_hangar_warm_for(const units::UnitType& type, const tactical::PlayerId owner, const std::uint32_t tech) {
     const auto lookup = [this](const tactical::PlayerId who, const std::string& name, const std::uint32_t level) {
         return hangar_of(who, name, level);
@@ -1512,6 +1532,7 @@ void LiveSessionView::pump_hangar_warm(BattleScene& population, GodotRenderer& r
         const auto* hero = economy_.hero(type);
         const auto named = hangar_names_.find(hero ? hero->deployed : type);
         if (named == hangar_names_.end() || !hangar_warm_seen_.note(owner, named->first, tech)) return;
+        want_textures(owner, named->second->id, tech);
         plan_hangar_warm_for(*named->second, owner, tech);
     };
     try {
@@ -1524,6 +1545,11 @@ void LiveSessionView::pump_hangar_warm(BattleScene& population, GodotRenderer& r
         }
         plan_console_warm(snapshot); // before the field hangars: the spawned hull goes ahead of its craft
         plan_field_hangar_warm(snapshot);
+        // Placed ships composed since the last request are asked for too.
+        if (const std::pair asked{texture_wanted_.size(), placed_ships_.size()}; asked != texture_asked_) {
+            texture_asked_ = asked;
+            population.prefetch_textures(renderer, texture_wanted_);
+        }
     } catch (const std::bad_alloc&) {
         // What is dropped must give its read-ahead back, or the scene's oldest ticket never finishes (see abandon_hangar_jobs).
         abandon_hangar_jobs(hangar_warm_jobs_, [&](const std::uint64_t ticket) { population.arrival_ahead_release(ticket); });

@@ -113,6 +113,10 @@ public:
         sim::EntityId host, sim::tactical::OrderKind order, std::span<const sim::EntityId> selected) const {
         return session_->land_garrison_units(player, host, order, selected);
     }
+    [[nodiscard]] std::optional<sim::tactical::LandGarrisonPointer> land_garrison_pointer(sim::tactical::PlayerId player,
+        sim::EntityId host, std::span<const sim::EntityId> selected) const {
+        return session_->land_garrison_pointer(player, host, selected);
+    }
     void submit(LiveOrder order) override { (void)try_submit(std::move(order)); }
     core::Result<void> try_submit(LiveOrder order) override { return session_->submit(std::move(order)); }
     std::optional<core::Diagnostic> submission_notice() const override { return session_->submission_notice(); }

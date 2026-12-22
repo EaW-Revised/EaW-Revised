@@ -22,6 +22,7 @@ void test_created_squadron_autofire();
 void test_hero_damage_modes();
 void test_impact_shooter_bonus();
 void test_fire_range_bonus();
+void test_targeting_range_bonus();
 void test_script_invulnerable();
 void test_script_cannot_be_killed();
 void test_script_despawn();

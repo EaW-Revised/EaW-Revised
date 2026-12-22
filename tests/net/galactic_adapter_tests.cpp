@@ -312,6 +312,19 @@ void classification_and_codec() {
             && net::galactic_payload_authority(galactic::RecheckOrbit{}) == net::GalacticPayloadAuthority::engine_only
             && net::galactic_payload_authority(galactic::SeatLeave{}) == net::GalacticPayloadAuthority::human_wire,
         "payload classification");
+    // #11147: only the room's host removes a player; a batch carries its sender's seat, so a forged one is refused too.
+    net::GalacticAdapterOptions hosted;
+    hosted.host_seat = {1};
+    const net::GalacticSessionAdapter room(game, executor, hosted);
+    const auto kick = [&](const net::GalacticSessionAdapter& by, const std::uint32_t seat, const std::uint32_t target) {
+        return by.validate({stamp(seat), require(net::encode_galactic_input(stamp(seat), galactic::SeatKick{{target}}))});
+    };
+    expect(static_cast<bool>(kick(room, 1, 2)), "the host may remove a player");
+    expect(!kick(room, 2, 1) && kick(room, 2, 1).error().code == net::session_errors::admission, "a guest may not");
+    expect(!kick(adapter, 1, 2), "without an agreed host nobody may");
+    const auto kicked = require(net::decode_galactic_input({stamp(1), require(net::encode_galactic_input(stamp(1), galactic::SeatKick{{2}}))}));
+    expect(std::get<galactic::SeatKick>(kicked.payload).seat.value == 2, "the removed seat survives the wire");
+
     for (const auto& payload : std::vector<galactic::CommandPayload>{
              galactic::PostLoadFixup{}, galactic::SeatRejoin{}, galactic::RecheckOrbit{planet}}) {
         const auto refused = accepted(1, payload);

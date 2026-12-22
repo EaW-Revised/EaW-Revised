@@ -79,7 +79,7 @@ slot that does not exist and, in a battle, a slot that takes no orders (a neutra
 | Command | Where | Who it accepts | Refusal | Note |
 |---|---|---|---|---|
 | `money`, `cash`, `$` | skirmish, campaign battle, galaxy | any slot | a slot that does not exist; in a battle, a slot that takes no orders | Includes single-player land skirmishes. |
-| `spawn <type> [count] [faction]` | skirmish, campaign battle, galaxy | any slot | a slot that does not exist; in a battle, a slot that takes no orders | The unit's owner is the named slot. Single-player land skirmishes take one company. |
+| `spawn <type> [count] [faction]` | skirmish, campaign battle, galaxy | any slot | a slot that does not exist; in a battle, a slot that takes no orders | The unit's owner is the named slot. Single-player land skirmishes take one company or one eligible fixed-pad structure. |
 | `reveal [faction]` | skirmish, campaign battle | any slot (the reveal is that slot's own fog) | a slot that does not exist | In the galaxy `reveal` shows the whole map on your own screen only (draw-only), so it takes no player. |
 | `victory <faction>` | space battle, galaxy | any slot | a slot that does not exist; in a battle, a slot that takes no orders | The named slot wins; every hostile object goes. |
 | `endbattle [faction]` | space battle, single-player land skirmish | any playing slot | a slot that does not exist or takes no orders | The named slot wins and units stay in play until the result. |
@@ -154,7 +154,7 @@ console, and a creation the game cannot make is rejected in the battle log and n
 | Command | Aliases | Arguments | What it does | Example | Replays and saves | Limits |
 |---|---|---|---|---|---|---|
 | `money <amount> [faction]` | `cash`, `$` | `amount`: Whole credits, 1 to 1,000,000,000; negative takes credits away.<br>`faction`: Player: `me`, `p<N>`, the slot number or the faction's own name. Any slot works, teammate or enemy, human or AI. Default: `me`. | Adds credits to any player's ledger for the rest of the battle; a negative amount takes them away. | `money 5000 p2` | Journaled as a cheat command under your own key, naming the player; replays repeat it exactly. | At most 1,000,000,000 credits either way per command; zero is refused and a balance stops at zero. A slot that takes no orders is refused. Includes single-player land skirmishes. |
-| `spawn <type> [count] [faction] [at]` | `su` | `type`: A unit type the battle can create.<br>`count`: One on land, 1 to 50 in space. Default: `1`.<br>`faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`.<br>`at`: Where: two numbers `x y`, `cursor` or `camera`. Default: `cursor`. | Places one eligible company in a single-player land skirmish. In space, places units on a grid 250 world units apart. | `spawn X-wing 4 p2 cursor` | Journaled as a cheat command; replays repeat it exactly. | In space, up to 50 units of any faction for any faction. On land, use Tab to find a company. The owner needs population room and legal, revealed reinforcement ground for every member. Wait for pending landings to finish. No pool entry is spent. Console-created units cannot enter garrisons. |
+| `spawn <type> [count] [faction] [at]` | `su` | `type`: A unit type the battle can create.<br>`count`: One on land, 1 to 50 in space. Default: `1`.<br>`faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`.<br>`at`: Where: two numbers `x y`, `cursor` or `camera`. Default: `cursor`. | Places one eligible company in a single-player land skirmish. In space, places units on a grid 250 world units apart. | `spawn X-wing 4 p2 cursor` | Journaled as a cheat command; replays repeat it exactly. | In space, up to 50 units of any faction for any faction. On land, use Tab to find a company. The owner needs population room and free, passable, revealed ground for every member. Wait for pending landings to finish. No pool entry is spent. Console-created units cannot enter garrisons. |
 | `kill [target] [-silent]` | `destroy` | `target`: A unit id (the suggestions read `id Name (Faction)`; `selected` lists the selected ones), or `sel` for every selected unit. Default: `sel`.<br>`-silent`: Remove the unit with no death. | Destroys a unit so that it dies as in combat; `-silent` removes it with no death. | `kill sel -silent` | Journaled as a cheat command; replays repeat it exactly. | Space battles only. Only units you can see. The echo names each unit it took. |
 | `reveal [faction] [shown]` | `fow`, `RevealAll` | `faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`.<br>`shown`: `on` (also `true`, `1`) reveals; `off` (also `false`, `0`) puts the faction's own fog back. Default: `on`. | Reveals the whole map to a faction until `reveal off` puts its own fog back. | `reveal p2 off` | Journaled as a cheat command (one replay command with a reveal or restore mode); replays repeat it exactly. | Space and land battles both take it. In multiplayer it needs the host's Allow cheats, takes only your own faction, sends nothing and changes only your screen. |
 | `damage [shown]` | `ObjectsDamaged` | `shown`: `on` (also `true`, `1`) lets objects take damage again; `off` (also `false`, `0`) stops all damage. With no word the battle flips the switch itself, in command order; the echo says `toggled`. | Switches damage to every object on or off for the whole battle; the echo names the new state, or `toggled` when no word was given. | `damage off` | Journaled as a cheat command; replays repeat it exactly. The switch is read from executed orders. | In space battles and single-player land skirmishes, impacts use the setting at the start of their tick. A blocked hit is spent. On land the switch also covers ability self-damage. In space it blocks scripted damage and `kill` (`kill -silent` still removes). |
@@ -195,12 +195,20 @@ Use `ceasefire on` to hold fire on both sides, including troops in bunkers. Shot
 Use `damage off` to prevent damage while units keep firing. Both switches act from the next simulation tick.
 `ceasefire off` and `damage on` restore normal combat. Omit the argument to toggle either setting.
 
-Type `spawn ` and press Tab to see eligible companies. In a stock Rebel vehicle start, try
-`spawn Rebel_Light_Tank_Brigade` over clear ground near your reinforcement point. The order needs
-room for all five tanks and one company of population. The owner must see every placement.
+Type `spawn ` and press Tab to see eligible companies and structures. For a structure, point at the centre of
+a clear build pad and choose the finished structure's name. It occupies the pad and cannot be sold or used
+to buy units. Income sources and mobile builder sites are excluded.
+
+In a stock Rebel vehicle start, try
+`spawn Rebel_Light_Tank_Brigade` over clear ground. The order needs
+room for all five tanks and one company of population. You and the owner must see the cursor point
+and every placement, including the attachment point of a structure.
 Use `su Rebel_Light_Tank_Brigade 1 p2 cursor` to place one for player 2 under that player's rules.
 The order places the entire company or leaves the roster unchanged. It spends no credits or pool entry.
-The new units cannot enter garrisons. Ordinary troops of the same type still can.
+Eligible companies include mobile heroes and units you have yet to research. For a hero who rides in a
+vehicle, use the company name. For example, `su General_Veers_Team` places the walker with its officer aboard.
+Spawning one leaves your build limits and research requirements unchanged. Console units cannot capture
+points, enter garrisons or take on passengers. Ordinary troops of the same type keep their usual rules.
 
 Land refuses `kill`, `remove` and `victory`.
 

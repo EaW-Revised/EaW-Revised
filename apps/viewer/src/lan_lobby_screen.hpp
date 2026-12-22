@@ -110,9 +110,11 @@ public:
         std::vector<std::string> lines; // one per human (name and mods state); empty for a slot with fewer than two
         std::vector<std::string> cell_texts; // what each cell shows (the name and the longest mods note that fits the box)
         std::vector<int> line_fits;     // 1 when that cell shows the whole name
+        std::vector<int> cell_ready;    // #11138: 1 when the human of that cell is ready (one marker per cell of a shared slot)
         std::vector<std::string> items; // the name combo's list of a stacked slot: the humans, then one Kick entry per non-host human
         std::size_t cells{1};           // name cells drawn on this row
         float top{};                    // y of the row's first name cell in the dialog frame
+        float bottom{};                 // y under the row's last name cell
     };
     struct Snapshot final {
         std::string page;
@@ -133,6 +135,8 @@ public:
         std::vector<std::string> settings;
         std::vector<std::string> campaigns;  // a Galactic Conquest room's drawn campaign list (the host's choices)
         std::string campaign_description;    // the drawn description of the selected campaign
+        std::string galaxy_preview;          // the campaign the galaxy preview draws; empty while it is not shown
+        std::size_t galaxy_dots{};           // its planet glyphs
         bool preview_visible{}, settings_read_only{};
         std::string start_caption;
         std::string start_reason;
@@ -300,7 +304,7 @@ private:
     bool press_load_without_old_battle_history();
     void new_campaign();
     void refresh_galactic_preview(Impl& impl, PageState& state, Resources& resources,
-                                  const sim::galactic::MpLobbyCampaign* campaign);
+                                  const sim::galactic::MpLobbyCampaign* campaign, std::string_view local_faction);
     void refresh_galactic_roster(Impl& impl, PageState& state, Resources& resources, const LanView& view,
                                  const std::optional<LanLobbyState>& room,
                                  std::vector<presentation::ui::StagingRow>& rows, std::size_t dialog_rows);

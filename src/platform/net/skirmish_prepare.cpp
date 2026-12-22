@@ -11,6 +11,8 @@
 #include "eawr/platform/model_facts.hpp"
 #include <algorithm>
 #include <charconv>
+#include <future>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 namespace eawr::presentation::godot_backend {
@@ -90,10 +92,11 @@ PrepareBuildCounts prepare_build_counts() noexcept {
                                                            std::string& failure, const std::string& space_map, const bool use_model_facts,
                                                            const std::set<std::string>& additional_types,
                                                            scene::ModelPrefetch* prefetch,
-                                                           const std::atomic<bool>* cancel) {
+                                                           const std::atomic<bool>* cancel,
+                                                           scene::VfsAssetCache::StoreHandle store) {
     core::load_profile::Scope load_scope(core::load_profile::Phase::unit_tables);
     (additional_types.empty() ? default_table_builds : extended_table_builds).fetch_add(1, std::memory_order_relaxed);
-    scene::VfsAssetCache cache(filesystem);
+    scene::VfsAssetCache cache(filesystem, std::move(store));
     // With a model facts store configured, a model it already knows is not read, hashed or decoded; any other model is
     // decoded as before and recorded for the next load. Without a store (or in multiplayer, `use_model_facts` false) this is
     // cache.access().model.
@@ -138,20 +141,40 @@ core::Result<PreparedSkirmish> tables_failure(const std::string& failure) {
 
 core::Result<PreparedSkirmish> prepare_skirmish(const skirmish::Fixture& fixture,
     const vfs::Vfs& filesystem, const data::Catalog& catalog, const bool use_model_facts,
-    scene::ModelPrefetch* prefetch, const std::atomic<bool>* cancel) {
+    scene::ModelPrefetch* prefetch, const std::atomic<bool>* cancel, scene::VfsAssetCache::StoreHandle store) {
     std::string failure;
-    auto tables = load_start_tables(filesystem, catalog, failure, fixture.map, use_model_facts, {}, prefetch, cancel);
+    // The identity hashes the mounted XML/Lua files; the tables read the catalog and the models. Neither reads what the
+    // other writes, so the identity runs on its own thread meanwhile (the future is joined on every path below).
+    // A caller's load-profile recording sees the identity phase as before: the side thread records into its own, merged
+    // after the join (a recording is per thread).
+    auto* const recording = core::load_profile::active;
+    std::optional<core::load_profile::Recording> side;
+    if (recording != nullptr) {
+        side.emplace();
+        side->detailed = recording->detailed;
+    }
+    auto identity_job = std::async(std::launch::async, [&filesystem, target = side ? &*side : nullptr] {
+        struct Recorder final {
+            explicit Recorder(core::load_profile::Recording* into) { core::load_profile::active = into; }
+            ~Recorder() { core::load_profile::active = nullptr; }
+        } const recorder(target);
+        return read_counted_identity(filesystem);
+    });
+    auto tables = load_start_tables(filesystem, catalog, failure, fixture.map, use_model_facts, {}, prefetch, cancel, store);
+    auto identity = identity_job.get();
+    if (side) core::load_profile::merge(*recording, *side);
     if (!tables) return tables_failure(failure);
-    auto identity = read_counted_identity(filesystem);
     if (!identity) {
         auto error = identity.error(); error.message = "live session start inputs: " + core::format_diagnostic(error);
         return core::Result<PreparedSkirmish>::failure(std::move(error));
     }
-    return prepare_skirmish(fixture, filesystem, catalog, std::move(*tables), identity.value(), use_model_facts, prefetch, cancel);
+    return prepare_skirmish(fixture, filesystem, catalog, std::move(*tables), identity.value(), use_model_facts, prefetch, cancel,
+        std::move(store));
 }
 core::Result<PreparedSkirmish> prepare_skirmish(const skirmish::Fixture& fixture, const vfs::Vfs& filesystem,
     const data::Catalog& catalog, units::UnitTables tables, const skirmish::DataIdentity& identity,
-    const bool use_model_facts, scene::ModelPrefetch* prefetch, const std::atomic<bool>* cancel) {
+    const bool use_model_facts, scene::ModelPrefetch* prefetch, const std::atomic<bool>* cancel,
+    scene::VfsAssetCache::StoreHandle store) {
     std::string failure;
     auto inputs = skirmish::read_start_inputs(fixture, filesystem, catalog, tables, identity);
     if (!inputs) {
@@ -162,7 +185,8 @@ core::Result<PreparedSkirmish> prepare_skirmish(const skirmish::Fixture& fixture
     // Keep the existing closure when every selected type is already loaded.
     const auto missing = missing_start_types(fixture, inputs.value(), tables);
     if (!missing.empty()) {
-        auto extended = load_start_tables(filesystem, catalog, failure, fixture.map, use_model_facts, missing, prefetch, cancel);
+        auto extended = load_start_tables(filesystem, catalog, failure, fixture.map, use_model_facts, missing, prefetch, cancel,
+            std::move(store));
         if (!extended) return tables_failure(failure);
         tables = std::move(*extended);
     }

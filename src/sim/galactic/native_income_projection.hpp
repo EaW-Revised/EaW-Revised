@@ -22,6 +22,10 @@ struct IncomeSourceTables {
 };
 // Reconcile a staged or live roster without changing input tables or values.
 [[nodiscard]] bool reconcile_income_order(IncomeState&, const IncomeSourceTables&, std::span<const Planet>);
+// The same reconcile on the order rows alone: a shadow view copies the order, not the whole income state, to find out
+// whether it changes (the gambling rows are read, never written).
+[[nodiscard]] bool reconcile_income_order(std::vector<IncomeModifierIdentity>& order, std::span<const GamblingIncomeState> gambling,
+    const IncomeSourceTables&, std::span<const Planet>);
 [[nodiscard]] core::Result<std::vector<math::Fixed>> project_native_income_bonuses(
     const IncomeSourceTables*, std::span<const GamblingIncomeState>, std::span<const Planet>,
     std::span<const math::Fixed>, const PartitionExecutor&);
@@ -57,11 +61,20 @@ void gather_actor_income_sources(std::span<const EconomicType> types, const Cens
 namespace eawr::sim::galactic {
 // What one view's income projection keeps for the next view: the gathered candidates by section, the sources they resolve
 // to, and the per-planet income those sources give. Derived cache, never state: excluded from every hash and byte stream.
+// The income modifier order a view reconciled against one resolved source list: `to` is the fixed point of the reconcile for
+// exactly those sources, so a later view of the same lineage that starts from `to` and resolves the same sources (the same
+// vector object, pinned here) needs no reconcile. Everything else the reconcile reads (planet owners, withdrawals, gambling
+// rows, type and planet tables) is a column a view never edits, so it is the same along one lineage.
+struct IncomeOrderMemo {
+    std::shared_ptr<const std::vector<EconomicSource>> sources;
+    std::vector<IncomeModifierIdentity> to;
+};
 struct IncomeProjectionBasis {
     std::shared_ptr<const session_detail::IncomeSourceRows> fleets, detached, landed, production, actors;
     std::shared_ptr<const std::vector<PlanetId>> inactive_planets;
     std::shared_ptr<const std::vector<EconomicSource>> sources;
     std::optional<std::vector<std::pair<PlanetId, math::Fixed>>> income;
+    std::shared_ptr<const IncomeOrderMemo> order; // derived cache, see IncomeOrderMemo
 };
 } // namespace eawr::sim::galactic
 

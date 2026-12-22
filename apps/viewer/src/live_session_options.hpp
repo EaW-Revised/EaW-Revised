@@ -35,6 +35,7 @@ namespace eawr::presentation::godot_backend {
 
 class LanMatch;
 struct SavedBattlePreparation;
+struct SkirmishHandoff;
 
 namespace live_session {
 
@@ -235,6 +236,9 @@ struct Options final {
     // A saved battle the host already prepared for exactly this `load_path` (the queue step, skirmish_prepare.hpp). The
     // first load stage takes it only for the same mounted content and path; otherwise it prepares the battle itself.
     std::shared_ptr<SavedBattlePreparation> saved_preparation;
+    // The setup screen's early preparation of a single-player skirmish's stages 1-3 (skirmish_early_prepare.hpp). The first
+    // load stage takes it only for the same mounted content and options, in single player, with no save and no staging flag.
+    std::shared_ptr<SkirmishHandoff> early_skirmish;
     // --eawr-live-fault-tick: a test hook that throws on the simulation thread right
     // before this tick runs (#316 review 2).
     std::optional<std::uint64_t> fault_tick;

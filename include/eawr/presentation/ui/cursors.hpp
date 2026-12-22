@@ -22,6 +22,9 @@ struct CursorInput final {
     bool placing{};
     bool placement_valid{};
     bool repair{};
+    // CU-16: a click would enter the hovered garrison host, or empty the selected one.
+    bool garrison_in{};
+    bool garrison_out{};
     bool ctrl{};
     bool alt{};
     OrderMode mode{OrderMode::none};

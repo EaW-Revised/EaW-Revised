@@ -141,6 +141,7 @@ void BattleEffects::plan_projectile_models(std::vector<SpacePopulation::Options:
         for (const auto& [holder, weapons] : looks.lucky_weapons)
             for (const auto& [slot, look] : weapons) all.push_back(&look);
         for (const auto& [slot, look] : looks.barrage_weapons) all.push_back(&look);
+        for (const auto& [slot, look] : looks.maximum_firepower_weapons) all.push_back(&look);
         for (const auto& [slot, look] : looks.charged_weapons) all.push_back(&look);
         for (const ProjectileLook* entry : all) {
             const ProjectileLook& look = *entry;
@@ -181,6 +182,7 @@ const BattleEffects::ProjectileLook* BattleEffects::look_of(const tactical::Proj
         }
         const auto& looks = key.kind == tactical::ProjectileProfileKind::ability ? type->second.ability_weapons
             : key.kind == tactical::ProjectileProfileKind::barrage ? type->second.barrage_weapons
+            : key.kind == tactical::ProjectileProfileKind::maximum_firepower ? type->second.maximum_firepower_weapons
             : key.kind == tactical::ProjectileProfileKind::charged_blast && type->second.charged_weapons.contains(key.weapon)
                 ? type->second.charged_weapons : type->second.weapons;
         const auto look = looks.find(key.weapon);
@@ -1256,7 +1258,7 @@ void BattleEffects::note_ability_shots(const std::span<const platform::LiveTickE
         const auto launched = snapshot_at ? snapshot_at(record.tick) : nullptr;
         for (const tactical::CombatEvent& event : record.combat_events) {
             if (event.kind != tactical::CombatEventKind::weapon_fired
-                || (event.outcome & (tactical::fired_ability_shot | tactical::fired_barrage_shot | tactical::fired_lucky_shot)) == 0U) {
+                || (event.outcome & (tactical::fired_ability_shot | tactical::fired_maximum_firepower_shot | tactical::fired_barrage_shot | tactical::fired_lucky_shot)) == 0U) {
                 continue;
             }
             const auto list = launched ? launched->projectiles() : latest.projectiles();
@@ -1269,7 +1271,7 @@ void BattleEffects::note_ability_shots(const std::span<const platform::LiveTickE
                 if (shot == nullptr || projectile.id > shot->id) shot = &projectile;
             }
             if (shot == nullptr) continue;
-            auto& selected = (event.outcome & (tactical::fired_ability_shot | tactical::fired_lucky_shot)) != 0U
+            auto& selected = (event.outcome & (tactical::fired_ability_shot | tactical::fired_maximum_firepower_shot | tactical::fired_lucky_shot)) != 0U
                 ? ability_projectiles_ : barrage_projectiles_;
             selected.emplace(shot->id, record.tick);
             const ProjectileLook* look = look_of(*shot);

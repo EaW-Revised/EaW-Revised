@@ -162,8 +162,10 @@ void domain_tags() {
         write_fixture(tree.root, variant);
         const auto loaded = load(tree.root, assets, "Normal_Default", BattleDomain::land);
         const auto* fighter = loaded.tables ? loaded.tables->find("Test_Fighter") : nullptr;
-        expect(fighter && fighter->production.combat_bonuses.empty(),
-               "B6243: combat automatic remains unadmitted in land tables");
+        // B6243-01: Combat_Automatic applies in both tactical domains and defaults to enabled.
+        expect(fighter && fighter->production.combat_bonuses.size() == 1
+                   && fighter->production.combat_bonuses.front().enabled,
+               "B6243: land tables admit the enabled combat automatic bonus");
     }
     write_fixture(tree.root, xml);
     const auto space_identity = eawr::units::content_identity(*space.tables);

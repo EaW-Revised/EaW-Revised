@@ -151,6 +151,16 @@ struct SetupRow final {
 [[nodiscard]] std::string_view setup_preview_faction(std::span<const SetupRow> occupied,
                                                     std::uint32_t team) noexcept;
 
+// A start position's place in the preview picture, as a fraction from its top left (WSS-63): the map, clamped, spans
+// the middle nine tenths of the picture. A space map's positions are measured from the map's centre, a land map's from
+// its lower left corner (as the map header list, GPD-05); +y is up.
+struct PreviewFraction final {
+    float x{};
+    float y{};
+};
+[[nodiscard]] PreviewFraction setup_preview_position(bool corner_origin, float x, float y,
+                                                     float width, float height) noexcept;
+
 // R-SETUP-01 and WSS-16 to WSS-18: what keeps Start from working, in the order the retail checks are
 // listed (at least two players, at least two teams, one faction per team; the order between checks
 // that fail together is not verified).

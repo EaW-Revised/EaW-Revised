@@ -966,12 +966,19 @@ byte-identical to version 1; only the snapshot digests changed. Version 3 (hardp
 the durability block. Again only the snapshot digests of the existing goldens changed.
 
 A snapshot whose frame produced combat events then appends a uint64 count and 80-byte
-combat events: uint64 tick, uint32 kind (1 target acquired, 2 weapon fired, 3 projectile hit), uint32 weapon
+combat events: uint64 tick, uint32 kind (1 target acquired, 2 weapon fired, 3 projectile hit, 8 sourced damage), uint32 weapon
 (the `HardPoints` index, `0xFFFFFFFF` for the object weapon), uint64 shooter, uint64 target,
-uint32 target hardpoint (`0xFFFFFFFF` for none), uint32 zero, and the int64 raw x, y, z of the
+uint32 target hardpoint (`0xFFFFFFFF` for none), uint32 outcome (the event's outcome bits, zero for an
+acquisition), and the int64 raw x, y, z of the
 shot's origin and aim point (zero for an acquisition). A projectile hit names the unit it
 reached as target and the hardpoint it damaged (`0xFFFFFFFF` for the hull or the shield alone), and
-carries the projectile's position at the start of the frame and the contact point. A snapshot
+carries the projectile's position at the start of the frame and the contact point. A sourced damage
+event (kind 8, WTA-31) reports a hit from a live source by any other route (area, beam, passive pulse,
+buzz droid, redirected share, asteroid field): the source as shooter, the victim as target, weapon zero,
+target hardpoint `0xFFFFFFFF`, the outcome word bit 0 when the source's type is a valid target collidable
+by living projectiles (DT-01), origin x the raw hull plus shield the victim lost, and the other
+coordinates zero. Kind 8 changes no replay, state or checkpoint layout; only the snapshots of frames with
+such a hit gain events. Kinds 4 to 7 are presentation only and not encoded. A snapshot
 without combat events encodes exactly as before, so the existing snapshot goldens did not change;
 nor did any golden of a session without damage rules. A snapshot of a decided battle ends
 with the same `VICT` outcome block as the state; an undecided one encodes exactly as before.

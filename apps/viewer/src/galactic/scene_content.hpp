@@ -14,6 +14,7 @@
 
 #include <array>
 #include <map>
+#include <memory>
 #include <optional>
 
 namespace eawr::viewer::galactic {
@@ -126,6 +127,14 @@ struct ProductionArt final {
     std::vector<std::string> category_names, members, behaviors;
     // GBT-05 (legacy #8160): the authored Encyclopedia_Unit_Class text key, which splits a category group.
     std::string encyclopedia_class;
+    // Tags later load steps read from the resolved type, kept from this pass so they do not resolve every type again:
+    // the battle summary's loss rows (WBF-45/46) and the fleet reveal ranges of the first frame (WGUI-112). No value when
+    // the type does not resolve.
+    struct KeptTags {
+        std::string score_cost, named_hero;
+        std::shared_ptr<const data::XmlNode> fleet_reveal_range; // the whole tag, null when absent (tag tracing reads it)
+    };
+    std::optional<KeptTags> kept_tags;
 };
 // WGP-16: the model a galaxy-map fleet marker uses: the override model of the first member, in fleet order, whose type
 // authors one (`override_of(type)` returns it, empty for none), else the stock marker. Which member decides in a fleet

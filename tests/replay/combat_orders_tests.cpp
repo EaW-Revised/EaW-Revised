@@ -148,6 +148,22 @@ void test_orders_approach() {
         expect(fallback && fallback.value().x <= units(edge) && fallback.value().y > units(920),
             fallback ? "the original fallback still finds a representable destination beyond the obstacle"
                      : fallback.error().message);
+
+        // OR-28, MV-52: a clear candidate off the map is not taken. The slot on the east edge is off it; the first
+        // candidate 5 degrees round the ring is on it.
+        world.layers = {};
+        world.statics = nullptr;
+        world.map_bounds = tactical::MoveBounds{units(-1000), units(-1000), units(1000), units(1000)};
+        const auto east_slot = at(1000, 0, -290);
+        const auto moved = tactical::detail::open_approach_slot(east_slot, centre, position, avoidance, footprint, world, 1, 1,
+            false, &candidates);
+        expect(moved && moved.value() && !(*moved.value() == east_slot)
+                && tactical::on_map(moved.value()->x, moved.value()->y, world.map_bounds) && candidates == 2,
+            "OR-28: a slot on the east edge moves to the next candidate round the ring, on the map");
+        world.map_bounds.reset();
+        const auto kept = tactical::detail::open_approach_slot(east_slot, centre, position, avoidance, footprint, world, 1, 1,
+            false, &candidates);
+        expect(kept && kept.value() && *kept.value() == east_slot, "OR-28: without bounds the clear slot is kept");
     }
 
     // OR-28: no point on a short guard ring can clear these large hulls. Preserve
@@ -344,10 +360,13 @@ void test_orders_approach() {
     // AT-10 / OR-03 / W-05: centre admission uses the facing-selected hard extent;
     // a hardpoint aim uses the soft radius. Test the inclusive boundary and one raw
     // unit outside it, separately from the shorter mapping slot.
-    const auto footprint_session = [](const math::Vec3 position, const bool hardpoint) {
+    const auto footprint_session = [](const math::Vec3 position, const bool hardpoint, const bool model_box = false) {
         auto combat = table();
         if (hardpoint) combat.profiles[2].hardpoints = {{0, at(-50, 0), true}};
         combat.footprints = {{bomber_type, units(100), units(200), units(50)}};
+        // A model-box type: the pair form holds the box's X half (beam) and Y half (length); the range test reads
+        // the single-axis form, length along the bow.
+        if (model_box) combat.footprints = {{bomber_type, units(100), units(50), units(200), units(200), units(50)}};
         auto motion = turning_motion_all();
         tactical::Footprint footprint;
         footprint.type_id = bomber_type;
@@ -376,6 +395,19 @@ void test_orders_approach() {
     expect(static_cast<bool>(beam.submit({{0, 1, 0}, {1}, tactical::AttackPayload{2}})), "beam order queued");
     static_cast<void>(run(beam, 1));
     expect(beam.motion_state(1)->kind == tactical::MotionKind::none, "AT-10: beam admission adds Y, not X");
+    // AT-10: a long ship from its model box: bow-on the reach adds its length half, beam-on its beam half.
+    for (const bool bow : {true, false}) {
+        for (const bool outside : {false, true}) {
+            auto point = bow ? at(1200, 0) : at(0, 1050);
+            (bow ? point.x : point.y) = Fixed::from_raw((bow ? point.x : point.y).raw() + (outside ? 1 : 0));
+            auto value = footprint_session(point, false, true);
+            expect(static_cast<bool>(value.submit({{0, 1, 0}, {1}, tactical::AttackPayload{2}})), "model-box order queued");
+            static_cast<void>(run(value, 1));
+            expect(value.motion_state(1)->kind == (outside ? tactical::MotionKind::path : tactical::MotionKind::none),
+                bow ? "AT-10: bow-on, a model-box type adds its single-axis X (the box's Y half), not the pair's X"
+                    : "AT-10: beam-on, a model-box type adds its single-axis Y (the box's X half), not the pair's Y");
+        }
+    }
     for (const bool outside : {false, true}) {
         auto point = at(805, 0); // fire midpoint X=5, range=700, target soft radius=100
         if (outside) point.x = Fixed::from_raw(point.x.raw() + 1);
@@ -791,6 +823,16 @@ void test_orders_lost_target() {
     }
     expect(std::all_of(finals.begin(), finals.end(), [&](const std::string& hash) { return hash == finals[0]; }),
         "lost target: 1, 2, 4 and 8 workers end on the same state");
+
+    // WMV-13, FO-03: the end test is strictly less than 40 in the plane; height does not count.
+    const auto raw = [](const std::int64_t value) { return math::Fixed::from_raw(value); };
+    const math::Vec3 origin{};
+    expect(!tactical::detail::lost_target_reached(origin, at(40, 0)), "WMV-13: exactly 40 units away the order holds");
+    expect(!tactical::detail::lost_target_reached(origin, at(24, 32)), "WMV-13: exactly 40 units on a slant, the order holds");
+    expect(tactical::detail::lost_target_reached(origin, {raw(units(40).raw() - 1), {}, {}}),
+        "WMV-13: just under 40 units the order ends");
+    expect(tactical::detail::lost_target_reached(origin, {units(24), units(31), units(900)}),
+        "WMV-13: the test is in the plane");
 }
 
 void test_orders_unseen_target() {
@@ -1072,6 +1114,68 @@ void test_hardpoint_orders() {
     expect(stopped.combat_state(1)->attack_hardpoint == tactical::no_hardpoint && !stopped.combat_state(1)->direct,
         "a stop clears the ordered hardpoint");
     expect(state_of(stopped, 1).order.hardpoint == tactical::attack_hull, "a stop leaves no ordered hardpoint");
+}
+
+void test_ship_hardpoint_handoff() {
+    // T-10: a ship's attack on the unit (a movement formation) takes the ship's best hardpoint, the
+    // one amidships, holds it and hands it to its weapon hardpoints; the handoff is checkpointed
+    // (+16384 on the child-state domain); once that hardpoint dies the next best is taken and handed.
+    // A ship has a space locomotor: a motion profile alone gives an object without one (T-08).
+    const auto ship_motion = [] {
+        auto motion = turning_motion();
+        motion.hyperspace_cancel_types = {shooter_type};
+        return motion;
+    };
+    const auto make = [&] {
+        auto created = tactical::TacticalSession::create(
+            setup({unit(1, shooter_type, 1, at(0, 0)), unit(2, capital_type, 2, at(300, 0))}),
+            hardpoint_sensors(), hardpoint_durability(), ship_motion(), std::nullopt, hardpoint_table());
+        expect(static_cast<bool>(created), "T-10: the ship session is created");
+        return std::move(created).value();
+    };
+    auto live = make();
+    expect(static_cast<bool>(live.submit({{0, 1, 0}, {1}, tactical::AttackPayload{2}})), "T-10: the hull attack is queued");
+    expect(all_at(fired(run(live, 60)), 2), "T-10: the ship's weapons fire at the hardpoint it took");
+    const auto held = live.combat_state(1);
+    expect(held && held->attack_hardpoint == 2 && held->handed_target == 2 && held->handed_hardpoint == 2,
+        "T-10: the ship holds its best hardpoint and hands it to its weapon hardpoints");
+    const auto saved = live.save_checkpoint_state();
+    expect(saved && saved.value().size() >= 4, "T-10: the checkpoint is saved");
+    if (!saved || saved.value().size() < 4) return;
+    const auto& bytes = saved.value();
+    const auto domain = static_cast<std::uint32_t>(bytes[0]) | (static_cast<std::uint32_t>(bytes[1]) << 8U)
+        | (static_cast<std::uint32_t>(bytes[2]) << 16U) | (static_cast<std::uint32_t>(bytes[3]) << 24U);
+    expect(domain >= 38U + 16384U, "T-10: a handoff selects the +16384 child-state domain");
+    auto fresh = tactical::TacticalSession::from_replay(live.record(), hardpoint_sensors(), hardpoint_durability(),
+        ship_motion(), std::nullopt, hardpoint_table());
+    expect(static_cast<bool>(fresh), "T-10: a fresh session exists");
+    if (!fresh) return;
+    auto restored = std::move(fresh).value();
+    expect(static_cast<bool>(restored.load_checkpoint_state(bytes)), "T-10: the checkpoint loads");
+    expect(restored.combat_state(1) == live.combat_state(1), "T-10: the restored handoff matches");
+    const auto resaved = restored.save_checkpoint_state();
+    expect(resaved && resaved.value() == bytes, "T-10: the checkpoint round-trips");
+    expect(restored.canonical_state_bytes() == live.canonical_state_bytes(), "T-10: the restored state hashes alike");
+    const auto with_domain = [&](const std::uint32_t value) {
+        auto copy = bytes;
+        for (std::size_t i = 0; i < 4; ++i) copy[i] = static_cast<std::uint8_t>((value >> (8U * i)) & 255U);
+        auto target = tactical::TacticalSession::from_replay(live.record(), hardpoint_sensors(), hardpoint_durability(),
+            ship_motion(), std::nullopt, hardpoint_table());
+        return target && static_cast<bool>(target.value().load_checkpoint_state(copy));
+    };
+    expect(!with_domain(domain + 8192U), "T-10: the +8192 domain (EX-63) without a held carried object is refused");
+
+    for (auto* value : {&live, &restored})
+        expect(static_cast<bool>(value->submit({{60, 1, 1}, {2}, tactical::DamagePayload{units(100), 2}})),
+            "T-10: the held hardpoint's destruction is queued");
+    const auto after = fired(run(live, 200), 62);
+    const auto replaced = live.combat_state(1);
+    expect(replaced && replaced->attack_hardpoint != 2 && replaced->attack_hardpoint != tactical::no_hardpoint
+            && replaced->handed_hardpoint == replaced->attack_hardpoint,
+        "T-10: the destroyed hardpoint is replaced by the next best and handed on");
+    expect(replaced && all_at(after, replaced->attack_hardpoint), "T-10: every later shot goes to the replacement");
+    static_cast<void>(run(restored, 200));
+    expect(restored.canonical_state_bytes() == live.canonical_state_bytes(), "T-10: the restored run follows the live run");
 }
 
 void test_hardpoint_orders_replay() {

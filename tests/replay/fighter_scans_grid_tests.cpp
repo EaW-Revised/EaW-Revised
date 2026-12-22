@@ -496,7 +496,10 @@ void test_team_retarget() {
             if (!step) break;
             hashes.push_back(step.value().state_sha256);
             const auto after = session.squadron_state(10);
-            if (before && after && before->target == 30 && after->target == 31) {
+            // WSQ-43/45: a craft holding the team's target takes the better find alone; its notification moves the
+            // formation's destination (WDF-03), not the team's target.
+            if (before && after && before->target == 30 && after->formation && after->formation->attack_target == 31
+                && !(before->formation && before->formation->attack_target == 31)) {
                 replaced = true;
                 expect(before->formation && after->formation && after->formation->attack_target == 31,
                     "WSQ-64: autonomous replacement uses the preserved formation");

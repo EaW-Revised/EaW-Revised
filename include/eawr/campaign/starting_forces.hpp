@@ -29,6 +29,9 @@ struct InitialCampaignRelations {
 };
 [[nodiscard]] core::Result<sim::galactic::NestedCreationSetup> prepare_nested_creation(const StartingForceInputs&,
     core::LoadNoteBuffer* notes = nullptr, std::set<sim::galactic::TypeId>* omitted = nullptr);
+// Composites the setup cannot create (no transport behind a company, no squadron container), and everything that
+// holds one, become ordinary entries and are collected in `omitted`.
+void omit_unusable_templates(sim::galactic::NestedCreationSetup&, std::set<sim::galactic::TypeId>& omitted);
 // Load-only indexed equivalent; first matching type and binding retain precedence.
 [[nodiscard]] core::Result<sim::galactic::NestedCreationSetup> prepare_initial_nested_creation(
     const StartingForceInputs&, core::LoadNoteBuffer*, std::set<sim::galactic::TypeId>*);

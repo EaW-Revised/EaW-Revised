@@ -962,11 +962,12 @@ void synthetic_tables() {
     // fields of the shared object type, so every class that can stand in a space battle takes the same path.
     for (const std::string_view xml_class : {"SpaceUnit", "TransportUnit", "StarBase", "SpaceBuildable", "HeroUnit",
             "SpaceHero", "Freighter", "UnderConstructionShip", "Template", "DummyStructure"}) {
-        for (const auto& [tags, expected_x, expected_y] : std::array{
-            std::tuple{"", 20, 40},
-            std::tuple{"<Custom_Hard_XExtent>3</Custom_Hard_XExtent>", 6, 40},
-            std::tuple{"<Custom_Hard_YExtent>4</Custom_Hard_YExtent>", 20, 8},
-            std::tuple{"<Custom_Hard_XExtent>3</Custom_Hard_XExtent><Custom_Hard_YExtent>4</Custom_Hard_YExtent>", 6, 8}}) {
+        // The last two columns are the single-axis form (AT-10): a missing custom value takes the box's other axis.
+        for (const auto& [tags, expected_x, expected_y, expected_bow, expected_beam] : std::array{
+            std::tuple{"", 20, 40, 40, 20},
+            std::tuple{"<Custom_Hard_XExtent>3</Custom_Hard_XExtent>", 6, 40, 6, 20},
+            std::tuple{"<Custom_Hard_YExtent>4</Custom_Hard_YExtent>", 20, 8, 40, 8},
+            std::tuple{"<Custom_Hard_XExtent>3</Custom_Hard_XExtent><Custom_Hard_YExtent>4</Custom_Hard_YExtent>", 6, 8, 6, 8}}) {
             TempTree tree;
             auto xml = units_xml("3600", "Unit_Select_Test");
             const std::string scale = "<Scale_Factor>0.70</Scale_Factor>";
@@ -1007,6 +1008,13 @@ void synthetic_tables() {
                 && footprint->y_extent == Fixed::from_raw(raw(expected_y))
                 && footprint->radius == Fixed::from_raw(raw(80)),
                 "AV-05: inherited hard extents override each model axis, scale once and preserve the soft radius");
+            const auto combat = eawr::units::combat_table(*loaded.tables);
+            const auto* geometry = combat ? combat.value().footprint(eawr::assets::object_type_crc("Test_Frigate")) : nullptr;
+            expect(geometry && geometry->x_extent == Fixed::from_raw(raw(expected_x))
+                && geometry->y_extent == Fixed::from_raw(raw(expected_y))
+                && geometry->bow_extent == Fixed::from_raw(raw(expected_bow))
+                && geometry->beam_extent == Fixed::from_raw(raw(expected_beam)),
+                "AV-05/AT-10: the combat geometry carries both forms; with both custom extents they agree [" + class_name + "]");
             if (!footprint) continue;
             const auto tracked = eawr::sim::tactical::tracking_leaf(1, *footprint, {}, {});
             expect(static_cast<bool>(tracked), "AV-05: XML hard extents enter live tracking");

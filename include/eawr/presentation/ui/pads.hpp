@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <optional>
 #include <utility>
 
@@ -54,6 +55,23 @@ template <class Drawn>
 // so a point that ended owned shows 0 and one that ended neutral shows 1.
 [[nodiscard]] inline double capture_hologram_fill(const double progress, const bool toward_neutral) noexcept {
     return progress > 0 ? capture_fill(progress, toward_neutral) : (toward_neutral ? 1.0 : 0.0);
+}
+
+// WBP-55 (debug build capture service): the model clip a capture point shows. At rest it loops the idle variant of its
+// owner's faction. A capture that begins starts the looping transition variant of the faction that is coming (the
+// owner's when the point is being neutralised) and keeps it until the progress is gone or the owner changes.
+struct CapturePointClip {
+    std::uint32_t owner{};      // the owner the clip was chosen under
+    std::uint32_t faction_of{}; // the player whose faction picks the variant
+    bool transition{};
+    bool chosen{};
+};
+
+inline void update_capture_point_clip(CapturePointClip& clip, const std::uint32_t owner, const std::uint32_t target,
+    const std::uint32_t neutral, const double progress) noexcept {
+    if (progress <= 0) clip = {owner, owner, false, true};
+    else if (!clip.chosen || !clip.transition || clip.owner != owner)
+        clip = {owner, target == neutral ? owner : target, true, true};
 }
 
 // #9390 (debug build capture service): the colour a capture point shows is the old owner's colour moving to the new

@@ -17,6 +17,7 @@
 #include "eawr/sim/tactical/combat.hpp"
 #include "eawr/sim/tactical/abilities.hpp"
 #include "eawr/sim/tactical/durability.hpp"
+#include "eawr/sim/tactical/land_abilities.hpp"
 #include "eawr/sim/tactical/land_surface.hpp"
 #include "eawr/sim/tactical/land_deployment.hpp"
 #include "eawr/sim/tactical/motion.hpp"
@@ -110,6 +111,7 @@ struct UnitType final {
     std::vector<std::uint32_t> previous_base_levels{}; // SAE-02: resolved Prev_Level_Base chain, AI-only
     std::optional<Fixed> fow_reveal_range; // the type's own range (#68); used only with `reveal`
     bool force_sensitive{}; // WAB-54: Is_Force_Sensitive
+    std::uint32_t land_repairing_frames{};
     bool reveal{}; // REVEAL in its Behavior or SpaceBehavior list (#271)
     Fixed dense_fow_multiplier{Fixed::from_raw(Fixed::scale / 2)};
     bool multisample_fow{};
@@ -133,7 +135,35 @@ struct UnitType final {
     std::optional<std::uint32_t> neutral_fog_animation_index; // FW-30: presentation only
     bool shielded{}; // SHIELDED in its Behavior or SpaceBehavior list (#74)
     // WLAB-08 (#3238): a land type with DISABLE_FORCE_ABILITIES and an authored Disable_Force_Abilities_Range. Land tables only.
+    struct VehicleThief {
+        std::string name;
+        std::vector<std::string> targets;
+        Fixed minimum{}, maximum{}, chance{};
+        bool operator==(const VehicleThief&) const = default;
+    };
+    std::optional<VehicleThief> vehicle_thief;
+    struct ConversionBlast {
+        Fixed radius{};
+        std::uint64_t categories{};
+        bool operator==(const ConversionBlast&) const = default;
+    };
+    std::optional<ConversionBlast> conversion_blast;
+    std::optional<std::pair<Fixed, Fixed>> land_bribe;
+    struct CrowdControl {
+        std::string name;
+        std::vector<std::string> targets;
+        std::uint64_t categories{};
+        Fixed minimum{}, maximum{}, chance{}, length_fraction{}, end_speed_fraction{};
+        std::uint32_t travel{}, duration{}, drop{}, pull{};
+        bool cancel_on_move{};
+        bool operator==(const CrowdControl&) const = default;
+    };
+    std::optional<CrowdControl> confusion, cable;
+    std::string conversion_replacement;
+    std::string vehicle_thief_inside_clone;
     std::optional<Fixed> force_disable_range;
+    bool telekinesis_target{}, stunnable{}, earthquake_target{};
+    std::vector<sim::tactical::LandAttackProfile> land_attacks;
     // WLAB-16 (#3239): the locomotor names of a land type with Uses_Multiple_Locomotors. Land tables only; both names stay empty
     // when the type does not use several. A jet-pack carrier names a secondary locomotor beside its walking one.
     bool uses_multiple_locomotors{};
@@ -158,6 +188,7 @@ struct UnitType final {
         std::uint32_t weapon_index{};
         bool initially_enabled{true};
         bool automatic{}; // Ground_Automatic: the only style the service reads
+        bool market_purchase_required{};
         bool operator==(const PermanentWeaponSwap&) const = default;
     };
     std::optional<PermanentWeaponSwap> permanent_weapon_swap;
@@ -540,6 +571,8 @@ struct LoadInput final {
     FileDigest digest;
     std::vector<std::string> types; // empty = pinned_m2_types()
     std::vector<std::string> obstacles; // empty with empty `types` = pinned_m2_obstacles()
+    // #10887, land only: requested types that also get a placement-only direct company when they are mobile bodies.
+    std::vector<std::string> placement_bodies;
     std::string difficulty{"Normal_Default"}; // SK-42 default; alternate difficulties use their XML values
     std::vector<CampaignAbilityLock> campaign_ability_locks;
     std::string space_map; // WHZ-01: load effective profiles for this map's actual placed types

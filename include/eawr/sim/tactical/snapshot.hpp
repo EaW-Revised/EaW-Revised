@@ -115,6 +115,15 @@ struct GarrisonTimerView {
     bool operator==(const GarrisonTimerView&) const = default;
 };
 
+// Presentation only, excluded from canonical bytes. One row per committed squad.
+struct LandPassengerView {
+    EntityId host{}, entrant{};
+    TypeId type{};
+    std::uint32_t slots{};
+    struct Body { TypeId type{}; math::Fixed hull{}; };
+    std::vector<Body> bodies;
+};
+
 class TacticalSnapshot final {
     friend struct checkpoint_detail::Access;
 public:
@@ -143,7 +152,10 @@ public:
         std::optional<BattleControllerPolicy> controllers = std::nullopt,
         std::vector<TswView> tsw_views = {},
         std::vector<SnapshotPredictedPath> predicted_paths = {},
-        DebugUse debug_use = {});
+        DebugUse debug_use = {},
+        std::vector<LandPassengerView> passengers = {});
+
+    [[nodiscard]] std::span<const LandPassengerView> land_passengers() const noexcept { return passengers_; }
 
     // DC-4 #8372: what the battle's debug commands amount to so far (count 0: a clean battle). Presentation only: not part
     // of canonical_bytes(), so it moves no snapshot hash.
@@ -206,6 +218,7 @@ private:
     std::vector<BeaconState> beacons_;
     std::optional<BattleControllerPolicy> controllers_;
     std::vector<GarrisonTimerView> garrison_timers_;
+    std::vector<LandPassengerView> passengers_;
     std::optional<BattleOutcome> outcome_;
     std::vector<SpinningCraft> spinning_;
     std::vector<SquadronTarget> squadron_targets_;

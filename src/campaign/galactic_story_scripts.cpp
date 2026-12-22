@@ -127,6 +127,13 @@ core::Diagnostic problem(std::string message) {
     return out;
 }
 
+// L-61: a script error the original raises: reported, the script's exit flag set, no value; the thread runs on to its yield.
+core::Result<auth::ValueList> script_error_exit(auth::BindingContext& context, std::string message) {
+    context.report(auth::codes::invalid_request, std::move(message));
+    context.request_exit();
+    return core::Result<auth::ValueList>::success({});
+}
+
 std::string lower(std::string_view text) {
     std::string out(text);
     for (char& character : out) if (character >= 'A' && character <= 'Z') character = static_cast<char>(character + ('a' - 'A'));
@@ -883,10 +890,13 @@ void add_galactic_despawn_rule(GalacticWorldImmediateRules& rules) {
     });
 }
 
+static void add_galactic_contested_check_rule(GalacticWorldImmediateRules& rules);
+
 // WGCH-223: galactic Activate_Ability over the story batch. The object is a fleet in orbit, or a ship of one: each ship (of
 // the named type, for a fleet) is deployed to the fleet's planet when the batch publishes.
 void add_galactic_activate_ability_rule(GalacticWorldImmediateRules& rules) {
     using Values = core::Result<auth::ValueList>;
+    add_galactic_contested_check_rule(rules);
     rules.verbs.emplace("galactic.story_activate_ability", [](GalacticWorldBatch& batch, const auth::ValueList& args) -> Values {
         const auto* object = args.empty() ? nullptr : std::get_if<auth::Handle>(&args.front().data);
         if (!object || object->kind != script::foc::handle_game_object || args.size() > 2)
@@ -924,6 +934,22 @@ void add_galactic_activate_ability_rule(GalacticWorldImmediateRules& rules) {
             batch.on_publish([owner, unit, planet](sim::galactic::GalacticSession& world) {
                 return world.deploy_script_ability(owner, unit, planet);
             }, 1);
+        return Values::success({});
+    });
+}
+
+// GA-06 / WGCH-160: Set_Check_Contested_Space(flag) brackets a script's Activate_Ability, so it is staged in the same
+// publication order as the deploy.
+static void add_galactic_contested_check_rule(GalacticWorldImmediateRules& rules) {
+    using Values = core::Result<auth::ValueList>;
+    rules.verbs.emplace("galactic.story_contested_check", [](GalacticWorldBatch& batch, const auth::ValueList& args) -> Values {
+        const auto* object = args.size() == 2 ? std::get_if<auth::Handle>(&args[0].data) : nullptr;
+        const auto* enabled = args.size() == 2 ? std::get_if<bool>(&args[1].data) : nullptr;
+        if (!object || object->kind != script::foc::handle_game_object || !enabled)
+            return Values::failure(problem("Set_Check_Contested_Space requires a game object and a Boolean"));
+        batch.on_publish([actor = object->id, flag = *enabled](sim::galactic::GalacticSession& world) {
+            return world.set_script_contested_check(actor, flag);
+        }, 1);
         return Values::success({});
     });
 }
@@ -1653,6 +1679,18 @@ static core::Result<void> register_player_stances(auth::ScriptScheduler& schedul
 // rules: a bad call is reported and answers nothing. The original creates a particle object on the receiver and answers its
 // wrapper; we create none and answer nothing. On the story host (`draws`) a good call is published for the galaxy map to
 // draw; the object host's presentation is not published, so there a good call is reported.
+// WGUI-115: Game_Message(key) queues urgent advisor text on the machine running the script; it names no player, so in a
+// lockstep game every player's HUD shows it. Presentation only.
+static core::Result<void> register_game_message(auth::ScriptScheduler& scheduler) {
+    return scheduler.register_binding("Game_Message",
+            [](auth::BindingContext& context, const auth::ValueList& args) -> core::Result<auth::ValueList> {
+        const auto* key = args.size() == 1 ? std::get_if<std::string>(&args[0].data) : nullptr;
+        if (!key) return core::Result<auth::ValueList>::failure(problem("Game_Message requires exactly one text key"));
+        context.issue_presentation(std::string(verb_game_message), {auth::Value::text(*key)});
+        return core::Result<auth::ValueList>::success({});
+    });
+}
+
 static core::Result<void> register_particle_attach(auth::ScriptScheduler& scheduler, const GalacticStoryPlayers& players,
     const bool draws) {
     using Values = core::Result<auth::ValueList>;
@@ -1826,14 +1864,7 @@ core::Result<void> register_galactic_object_bindings(auth::ScriptScheduler& sche
     if (auto added = register_type_reach(scheduler, players); !added) return added;
     if (auto added = register_particle_attach(scheduler, players, false); !added) return added;
     if (auto added = register_type_tech_level(scheduler, players); !added) return added;
-    // Game_Message: one text key, shown to the local player as urgent advisor text. The advisor/text presentation consumer is
-    // not hosted (the same seam as Enable_Advisor_Hints), so the call validates its argument, reports and continues.
-    if (auto added = scheduler.register_binding("Game_Message", [](auth::BindingContext& context, const auth::ValueList& args) -> Values {
-        if (args.size() != 1 || !std::get_if<std::string>(&args[0].data))
-            return Values::failure(problem("Game_Message requires exactly one text key"));
-        context.report(auth::codes::unsupported_api, "Game_Message presentation is unavailable; object script continues");
-        return Values::success({});
-    }); !added) return added;
+    if (auto added = register_game_message(scheduler); !added) return added;
     // Find_First_Object: the story host's rule (register_galactic_first_object) over the world query: a planet of that name, or a
     // live object of the type of that name. Both are candidates; the newest (highest identity) wins (RGC-113).
     if (auto added = scheduler.register_binding("Find_First_Object", [names, planet_names = std::move(planet_names)](
@@ -1895,10 +1926,8 @@ core::Result<void> register_galactic_object_bindings(auth::ScriptScheduler& sche
     if (auto added = scheduler.register_binding("Find_All_Objects_Of_Type", [](auth::BindingContext& context,
             const auth::ValueList& args) -> Values {
         auto result = context.query_immediate("galactic.object_find_all", args);
-        if (!result && result.error().code == object_filter_error) {
-            context.report(auth::codes::script_warning, result.error().message);
-            return Values::success({}); // RS-01: log the filter and answer nil.
-        }
+        if (!result && result.error().code == object_filter_error)
+            return script_error_exit(context, result.error().message); // RS-01, L-61
         return result;
     }); !added) return added;
     // `TestValid` is the data's own Lua function (the stock base library defines it over the wrapper's `Is_Valid`
@@ -2266,7 +2295,8 @@ core::Result<std::shared_ptr<const GalacticStoryScripts>> GalacticStoryScripts::
     };
     for (const auto& [path, bytes] : out->modules_) {
         const script::SearchableScript module(bytes);
-        find(out->uses_immediate_effects_, module.text(), {"Spawn_Unit", "Prevent_AI_Usage", "Give_Money", "Assemble_Fleet", "Make_Ally", "Make_Enemy", "Change_Owner"});
+        find(out->uses_immediate_effects_, module.text(), {"Spawn_Unit", "Prevent_AI_Usage", "Give_Money", "Assemble_Fleet", "Make_Ally", "Make_Enemy", "Change_Owner",
+            "Set_Check_Contested_Space"});
         find(out->uses_perception_, module.text(), {"EvaluatePerception", "Reachable_Target", "Find_Path"}); // GA-13, WST-133, GA-02
         find(out->uses_object_query_, module.text(), {"Find_All_Objects_Of_Type", "Is_Category", "Has_Property", "Is_Hero"}); // GOL-11
         find(out->uses_tray_, module.text(), {auth::tray_table});
@@ -2666,13 +2696,7 @@ static core::Result<void> register_story_world_reads(auth::ScriptScheduler& sche
         if (!player || !factions.contains(player->id)) return Values::failure(problem("Get_ID requires a registered player"));
         return Values::success({auth::Value::number(script::numeric::LuaNumber(static_cast<int>(player->id)))});
     }); !added) return added;
-    // Game_Message: the same validated no-op as the object scripts' call (one text key; the advisor text consumer is not hosted).
-    if (auto added = scheduler.register_binding("Game_Message", [](auth::BindingContext& context, const auth::ValueList& args) -> Values {
-        if (args.size() != 1 || !std::get_if<std::string>(&args[0].data))
-            return Values::failure(problem("Game_Message requires exactly one text key"));
-        context.report(auth::codes::unsupported_api, "Game_Message presentation is unavailable; story script continues");
-        return Values::success({});
-    }); !added) return added;
+    if (auto added = register_game_message(scheduler); !added) return added;
     // WST-125..127: the type's lock and affiliation questions, answered from the published production setup (the player's
     // build lists and the type's authored initial lock and affiliation).
     for (const auto& [method, number] : std::array<std::pair<std::string_view, int>, 3>{{
@@ -2751,20 +2775,27 @@ static core::Result<void> register_story_world_reads(auth::ScriptScheduler& sche
         }
         return answer;
     }); !added) return added;
+    // GA-06: exactly one Boolean, a script error otherwise.
+    if (auto added = scheduler.register_method(script::foc::handle_game_object, "Set_Check_Contested_Space",
+            [](auth::BindingContext& context, const auth::ValueList& args) -> Values {
+        if (args.size() != 2 || !std::get_if<bool>(&args[1].data))
+            return Values::failure(problem("Set_Check_Contested_Space expects one Boolean"));
+        return context.apply_immediate("galactic.story_contested_check", args);
+    }); !added) return added;
     // WST-98 (legacy #6826): Assemble_Fleet(list), checked here and assembled by the story batch (galactic.assemble_fleet), which
     // sees the units spawned earlier in the same step and stages a lift in call order.
     if (auto added = scheduler.register_binding("Assemble_Fleet", [](auth::BindingContext& context, const auth::ValueList& args) -> Values {
-        if (args.size() != 1) return Values::failure(problem("Assemble_Fleet -- invalid number of parameters. Expected 1, got " + std::to_string(args.size()) + "."));
+        if (args.size() != 1) return script_error_exit(context, "Assemble_Fleet -- invalid number of parameters. Expected 1, got " + std::to_string(args.size()) + ".");
         const auto* list = std::get_if<std::vector<auth::Value>>(&args[0].data);
-        if (!list) return Values::failure(problem("Assemble_Fleet -- invalid type for parameter 1. Expected lua table of units."));
-        if (list->empty()) return Values::failure(problem("Assemble_Fleet -- table of units to assemble is empty."));
+        if (!list) return script_error_exit(context, "Assemble_Fleet -- invalid type for parameter 1. Expected lua table of units.");
+        if (list->empty()) return script_error_exit(context, "Assemble_Fleet -- table of units to assemble is empty.");
         return context.apply_immediate("galactic.assemble_fleet", args);
     }); !added) return added;
     // GA-25: planet Change_Owner(player): the argument count is checked first (TL-12); the batch does the rest.
     if (auto added = scheduler.register_method(script::foc::handle_game_object, "Change_Owner",
             [](auth::BindingContext& context, const auth::ValueList& args) -> Values {
         if (args.size() != 2)
-            return Values::failure(problem("Change_Owner -- invalid number of parameters.  Expected 1, got " + std::to_string(args.size() - 1) + "."));
+            return script_error_exit(context, "Change_Owner -- invalid number of parameters.  Expected 1, got " + std::to_string(args.size() - 1) + ".");
         auto result = context.apply_immediate("galactic.story_change_owner", args);
         if (!result) return result;
         if (!result.value().empty())
@@ -2805,7 +2836,7 @@ static core::Result<void> register_story_world_reads(auth::ScriptScheduler& sche
     if (auto added = scheduler.register_method(script::foc::handle_game_object, "Invade",
             [](auth::BindingContext& context, const auth::ValueList& args) -> Values {
         if (args.size() != 1)
-            return Values::failure(problem("Invade -- invalid number of parameters.  Expected 0, got " + std::to_string(args.size() - 1) + "."));
+            return script_error_exit(context, "Invade -- invalid number of parameters.  Expected 0, got " + std::to_string(args.size() - 1) + ".");
         auto result = context.apply_immediate("galactic.story_invade", args);
         if (!result) return result;
         if (!result.value().empty())
@@ -3077,10 +3108,7 @@ static core::Result<auth::ScriptScheduler> build_story_scheduler(const GalacticS
                 [catalog = players.object_query_catalog, reader](auth::BindingContext& context, const auth::ValueList& arguments) -> core::Result<auth::ValueList> {
             using Values = core::Result<auth::ValueList>;
             auto filter = parse_galactic_object_filter(arguments, *catalog);
-            if (!filter) {
-                context.report(auth::codes::script_warning, filter.error().message);
-                return Values::success({}); // RS-01
-            }
+            if (!filter) return script_error_exit(context, filter.error().message); // RS-01, L-61
             auto staged = context.query_immediate("galactic.object_find_all", arguments); // SSU-06: with this step's spawns
             if (staged || staged.error().code != auth::codes::missing_api) return staged;
             const auto snapshot = reader ? reader() : nullptr;
@@ -3350,23 +3378,28 @@ static core::Result<auth::ScriptScheduler> build_story_scheduler(const GalacticS
                 auth::letter_box_binding(std::string(name), std::string(direction), std::string(verb_letter_box))); !added)
             return Result::failure(added.error());
     }
-    // Stop_All_Music() (OPC-22): the one music player stops, so every human player hears it stop. Staged like Letter_Box_In;
-    // nothing here reaches the simulation. Arguments are a warning that stages nothing (OPC-02).
-    if (auto added = scheduler.value().register_binding("Stop_All_Music", [](auth::BindingContext& context,
-            const auth::ValueList& arguments) -> core::Result<auth::ValueList> {
-            if (!arguments.empty()) context.report(auth::codes::script_warning, "Stop_All_Music takes no parameters; the call is ignored.");
-            else context.issue_command(std::string(verb_stop_all_music), {});
-            return core::Result<auth::ValueList>::success({});
-        }); !added) return Result::failure(added.error());
+    // Stop_All_Music() (OPC-22) and Resume_Mode_Based_Music() (OPC-23): the one music player stops or goes back to the mode's
+    // ambient music, for every human player. Staged like Letter_Box_In; nothing here reaches the simulation. Arguments are a
+    // warning that stages nothing (OPC-02).
+    for (const auto& [name, verb] : std::array<std::pair<std::string_view, std::string_view>, 2>{{
+             {"Stop_All_Music", verb_stop_all_music}, {"Resume_Mode_Based_Music", verb_resume_mode_music}}}) {
+        if (auto added = scheduler.value().register_binding(std::string(name), [name, verb](auth::BindingContext& context,
+                const auth::ValueList& arguments) -> core::Result<auth::ValueList> {
+                if (!arguments.empty())
+                    context.report(auth::codes::script_warning, std::string(name) + " takes no parameters; the call is ignored.");
+                else context.issue_command(std::string(verb), {});
+                return core::Result<auth::ValueList>::success({});
+            }); !added) return Result::failure(added.error());
+    }
     constexpr std::array<std::string_view, 4> gui_calls{"GUI_Component_Visibility", "GUI_Component_Enable", "GUI_Component_Text", "GUI_Button_Icon"};
     // A host without a sealed registry has no linked component, which is the retail state with no command bar: every call
-    // finds no component and faults its script (docs/behaviour/story-gui-calls.md, SGC-02).
+    // finds no component, a script error that ends its script after the thread's pass (docs/behaviour/story-gui-calls.md, SGC-02).
     const std::shared_ptr<const StoryGuiLookup> gui_lookup = players.gui_lookup ? players.gui_lookup : std::make_shared<const StoryGuiRegistry>(std::vector<std::string>{});
     for (const auto name : gui_calls) {
         if (auto added = scheduler.value().register_binding(std::string(name), [name, lookup = gui_lookup](
                 auth::BindingContext& context, const auth::ValueList& arguments) -> core::Result<auth::ValueList> {
             auto checked = parse_story_gui_request(name, arguments, *lookup);
-            if (!checked) return core::Result<auth::ValueList>::failure(checked.error());
+            if (!checked) return script_error_exit(context, checked.error().message);
             const auto& gui = checked.value();
             auth::ValueList request{auth::Value::text(std::string(name)), auth::Value::text(gui.component)};
             if (gui.kind == StoryGuiRequest::Kind::visibility || gui.kind == StoryGuiRequest::Kind::enable)
@@ -3385,7 +3418,7 @@ static core::Result<auth::ScriptScheduler> build_story_scheduler(const GalacticS
     register_story_tray_bindings(scheduler.value(), players); // docs/ui/tray-lua-api.md
 
     std::vector<std::string_view> implemented{"GlobalValue.Get", "GlobalValue.Set", "Game_Message", "Get_Game_Mode", "Find_First_Object", "Find_Object_Type", "Spawn_Unit", "FindPlanet", "FindPlanet.Get_All_Planets", "FindTarget.Reachable_Target", "Find_Path", "EvaluatePerception", "Assemble_Fleet", "Find_Player", "DiscreteDistribution.Create", "GameRandom", "GameRandom.Get_Float", "_OuputDebug", "_ScriptMessage",
-        "_CustomScriptMessage", "_MessagePopup", "DumpCallStack", "Get_Story_Plot", "Story_Event", "Check_Story_Flag", "Letter_Box_In", "Letter_Box_Out", "Stop_All_Music",
+        "_CustomScriptMessage", "_MessagePopup", "DumpCallStack", "Get_Story_Plot", "Story_Event", "Check_Story_Flag", "Letter_Box_In", "Letter_Box_Out", "Stop_All_Music", "Resume_Mode_Based_Music",
         "GUI_Component_Visibility", "GUI_Component_Enable", "GUI_Component_Text", "GUI_Button_Icon", "Script.Debug_Should_Issue_Event_Alert"};
     if (players.object_query_catalog) implemented.push_back("Find_All_Objects_Of_Type");
     // `Object`, `Target`, `Budget`, `FreeStore` and `PlayerObject` are variables of the scripts (Common_Base_Definitions

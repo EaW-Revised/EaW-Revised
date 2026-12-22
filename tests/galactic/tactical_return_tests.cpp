@@ -2441,6 +2441,101 @@ void third_side_story_victory() {
     const auto withdrawn = checked(campaign::plan_tactical_return(c, result, *world.snapshot()));
     expect(withdrawn.retreat_fleets.empty() && withdrawn.invader_retreat_fleets.empty(), "a third side's withdrawal moves no fleet");
 }
+void battle_only_story_victory() {
+    // A story VICTORY can name a faction that is no side of the battle: the battle map gave it its own player (5), which the
+    // galaxy does not list. The return reads it as the galaxy's player of that faction (3).
+    constexpr gc::PlayerId battle_only = 5;
+    auto setup = galaxy();
+    setup.players = {{1, 1, 0}, {2, 2, 0}, {3, 3, 0}, {4, 4, 0}}; // 4: the neutral player control needs
+    setup.seats = {{{1}, 1, gc::SeatKind::human, 0, true, 1}, {{2}, 2, gc::SeatKind::ai, 1, true, 0},
+        {{3}, 3, gc::SeatKind::ai, 2, true, 0}};
+    setup.fleets = {{10, 1, 1, {{20, 1}}}, {12, 2, 1, {{40, 1}}}};
+    setup.movement->contents.clear();
+    for (const gc::PlayerId id : {3U, 4U}) {
+        setup.movement->players.push_back({id, f(1), f(3), false});
+        for (const auto& planet : setup.planets) setup.movement->access.push_back({id, planet.id, true, false});
+    }
+    setup.control.emplace(); auto& control = *setup.control;
+    control.change_seconds = f(7); control.max_ground_forces = 10;
+    control.routes = {{4, f(1)}};
+    control.players = {{1, false, true, 1}, {2, false, true, 2}, {3, false, false, 3}, {4, true, false, 4}};
+    for (const auto& a : control.players) for (const auto& b : control.players)
+        control.relations.push_back({a.player, b.player, a.player == b.player});
+    control.types = {{1, 0, false, false}, {2, 0, false, true}};
+    for (const auto& planet : setup.planets) {
+        gc::ControlPlanet row; row.planet = planet.id; row.type = 100 + planet.id; row.surface_accessible = true;
+        control.planets.push_back(row);
+    }
+    campaign::ConflictRecord c; c.id = checked(gc::GalacticSession::create(setup)).next_entity_id();
+    c.planet = 1; c.invader = 1; c.defender = 2; c.story_plot = "mission.xml";
+    c.forces = {{20, 1, 1, 10}, {40, 1, 2, 12}};
+    c.seats = {{{1}, 1}};
+    c.tactical.story = tactical::StoryBattleSetup{};
+    c.tactical.players = {{1, 1, 1, 1}, {2, 2, 2, 1}, {battle_only, battle_only, eawr::battle::faction_id("Outsiders"), 1}};
+    c.tactical.first_free_entity_id = c.id + 2;
+    for (const auto id : {eawr::sim::EntityId{20}, eawr::sim::EntityId{40}, eawr::sim::EntityId{c.id + 1}}) {
+        tactical::UnitState unit; unit.entity_id = id; unit.type_id = 1;
+        unit.owner = id == 20 ? 1 : id == 40 ? 2 : battle_only;
+        c.tactical.units.push_back(unit);
+    }
+    auto rules = content(c); rules.retreat.reset();
+    rules.victory.contenders = rules.victory.controlled_players = {1, 2, battle_only};
+    rules.victory.humans = {1};
+    std::vector<std::string> reference;
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto game = checked(campaign::GameSession::create(setup)); hero(game);
+        game.set_story_identities({}, {{1, "Rebels"}, {2, "Imperials"}, {3, "Outsiders"}});
+        okay(game.stage_battle(c, rules, eawr::campaign::ScriptRequirement::none));
+        std::vector<std::string> hashes{checked(game.step(executor)).state_hash.get()};
+        okay(game.submit({{game.completed_tick(), {1}, 1},
+            envelope(c, {{0, 1, 1}, {}, tactical::ScriptStoryPayload{tactical::StoryCommand::victory, battle_only, false}})}));
+        std::optional<campaign::BattleResult> result;
+        for (unsigned tick = 1; tick <= 900 && !result; ++tick) {
+            const auto stepped = checked(game.step(executor)); hashes.push_back(stepped.state_hash.get());
+            if (stepped.result) result = stepped.result;
+        }
+        expect(result && result->winner == 3, "a battle-only winner returns as its faction's galactic player");
+        expect(game.mode() == campaign::SessionMode::galaxy, "the battle-only victory reaches the galaxy");
+        if (reference.empty()) reference = hashes; else expect(hashes == reference, "battle-only victory agrees on 1/2/4/8 workers");
+    }
+}
+// The same id rule for the rest of the return: kill credit moves to the faction's galactic player, and a battle-only
+// player's credit ledger is dropped.
+void battle_only_return_ids() {
+    auto setup = galaxy();
+    setup.players.push_back({3, 3, 0}); // the neutral player control needs
+    setup.movement->players.push_back({3, f(1), f(3), false});
+    for (const auto& planet : setup.planets) setup.movement->access.push_back({3, planet.id, true, false});
+    setup.control.emplace(); auto& control = *setup.control;
+    control.change_seconds = f(7); control.max_ground_forces = 10; control.routes = {{4, f(1)}};
+    control.players = {{1, false, true, 1}, {2, false, true, 2}, {3, true, false, 3}};
+    for (const auto& a : control.players) for (const auto& b : control.players)
+        control.relations.push_back({a.player, b.player, a.player == b.player});
+    control.types = {{1, 0, false, false}, {2, 0, false, true}, {3, 0, false, false}};
+    for (const auto& planet : setup.planets) {
+        gc::ControlPlanet row; row.planet = planet.id; row.type = 100 + planet.id; row.surface_accessible = true;
+        control.planets.push_back(row);
+    }
+    const auto world = checked(gc::GalacticSession::create(setup));
+    // 5 is no galactic id. 2 is one, but of another faction: the map numbers its players after the highest side id.
+    struct Case { gc::PlayerId battle_only; const char* faction; gc::PlayerId galactic; };
+    for (const auto& row : {Case{5, "Imperials", 2}, Case{2, "Outsiders", 3}}) {
+        campaign::ConflictRecord c;
+        c.tactical.players = {{1, 1, eawr::battle::faction_id("Rebels"), 1},
+            {row.battle_only, row.battle_only, eawr::battle::faction_id(row.faction), 1}};
+        campaign::TacticalReturnPlan plan;
+        plan.result.winner = row.battle_only; plan.result.superweapon_killer = row.battle_only;
+        plan.result.forces = {{20, campaign::ForceDisposition::destroyed, row.battle_only}};
+        plan.killers = {{20, row.battle_only}};
+        plan.result.credits = {{1, f(10)}, {row.battle_only, f(20)}};
+        campaign::to_galactic_players(*world.snapshot(), c, {{1, "Rebels"}, {2, "Imperials"}, {3, "Outsiders"}}, plan);
+        expect(plan.result.winner == row.galactic && plan.result.superweapon_killer == row.galactic
+                && plan.result.forces[0].final_blow_player == row.galactic && plan.killers[0].killer == row.galactic,
+            "every battle-only id returns as its faction's galactic player");
+        expect(plan.result.credits.size() == 1 && plan.result.credits[0].player == 1, "a battle-only ledger is dropped");
+    }
+}
 // WST-134: the post-battle resolution of a linked space mission, after its ordinary return.
 void linked_resolution_return() {
     constexpr std::uint8_t destroy_ai = 0, retreat_player = 1, retreat_ai = 2;
@@ -3225,7 +3320,7 @@ void installed() {
 }
 }
 int case_galactic_tactical_return_tests(int argc, char** argv) {
-    try { if (argc > 1 && std::string_view(argv[1]) == "--nonadjacent-retreat") parent_return(true); else if (argc > 1) installed(); else { purchased_station_upgrade_return(); retreat_destination_ties(); retreat_orbital_occupation(); retreat_reported_geometry(); gift_keeps_campaign_return(); campaign_globals_round_trip(); pure_policy(); hero_fallback(); cinematic_authority(); countdown_turn(); countdown_turn_craft(); station_explosion(); faction_factors(); parent_return(); parent_return(true); hero_victory_return(); hero_space_battle_story(); land_loss_story_notices(); stealth_loser_fleet_retreats(); despawned_family_return(); hero_respawn_negative_default(); selected_recording(); vanished_force_begin(); vanished_side_begin(); squadron_return(); deployed_reserve(); paused_battle_call_in(); land_return_keeps_orbit(); nonwinner_space_return(); linked_resolution_return(); third_side_story_victory(); retreat_clears_space_structures(); stock_faction_retreat(); stock_interdiction(); } }
+    try { if (argc > 1 && std::string_view(argv[1]) == "--nonadjacent-retreat") parent_return(true); else if (argc > 1) installed(); else { purchased_station_upgrade_return(); retreat_destination_ties(); retreat_orbital_occupation(); retreat_reported_geometry(); gift_keeps_campaign_return(); campaign_globals_round_trip(); pure_policy(); hero_fallback(); cinematic_authority(); countdown_turn(); countdown_turn_craft(); station_explosion(); faction_factors(); parent_return(); parent_return(true); hero_victory_return(); hero_space_battle_story(); land_loss_story_notices(); stealth_loser_fleet_retreats(); despawned_family_return(); hero_respawn_negative_default(); selected_recording(); vanished_force_begin(); vanished_side_begin(); squadron_return(); deployed_reserve(); paused_battle_call_in(); land_return_keeps_orbit(); nonwinner_space_return(); linked_resolution_return(); third_side_story_victory(); battle_only_story_victory(); battle_only_return_ids(); retreat_clears_space_structures(); stock_faction_retreat(); stock_interdiction(); } }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

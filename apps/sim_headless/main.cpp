@@ -6,6 +6,7 @@
 #include "eawr/vfs/vfs.hpp"
 #include "cli_galactic.hpp"
 #include "cli_console.hpp"
+#include "cli_retired_ai.hpp"
 #include "cli_internal.hpp"
 #include "eawr/platform/model_facts.hpp"
 
@@ -149,6 +150,10 @@ namespace {
 
 int run(const int argc, const char* const argv[]) {
     if (argc > 1 && std::string_view(argv[1]) == "console") return run_console(argc, argv);
+    if (argc >= 2 && std::string_view(argv[1]) == "--list-retired-ai") {
+        if (argc != 3) return report_argument_error("--list-retired-ai takes one save file");
+        return run_list_retired_ai(argv[2], std::cout, std::cerr);
+    }
     if (argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--help")) {
         print_help(std::cout);
         print_galactic_help(std::cout);

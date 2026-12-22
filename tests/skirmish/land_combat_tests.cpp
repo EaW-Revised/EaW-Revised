@@ -1013,6 +1013,45 @@ void land_reflect_impacts(const TacticalContent* stock = nullptr) {
         }
         return;
     }
+    // WRB-05: an authored passive works from the first shot without buying a switch.
+    auto passive = field;
+    auto& handler = passive.content.abilities.profiles.front().special.front();
+    handler.initially_enabled.reset();
+    static_cast<void>(run(passive, 0, true, serial, true));
+    handler.filter.applicable_categories = 2;
+    static_cast<void>(run(passive, 0, false, serial, false));
+
+    // WLAB-59: absorb cancels consecutive eligible hits at full health without a return or recharge.
+    handler = {};
+    handler.name = "Recover";
+    handler.kind = SpecialAbilityKind::absorb_blaster;
+    handler.filter.applicable_types = {12};
+    handler.absorb_chance = whole(1);
+    handler.absorb_amount = whole(3);
+    auto& shot = *passive.content.combat.profiles.front().weapons.front().shot;
+    shot.absorb_damage = shot.damage;
+    for (const bool eligible : {false, true}) {
+        shot.absorbable = eligible;
+        auto duel = take(TacticalSession::create(passive.setup, passive.content));
+        const auto victim = duel.land_movement()->members().front().object;
+        must(duel.submit({{0, 2, 1}, {2}, AttackPayload{1}}));
+        unsigned contacts = 0;
+        for (unsigned tick = 0; tick < 100 && contacts < 2; ++tick) {
+            const auto before_hit = duel.durability_state(victim)->hull;
+            const auto frame = take(duel.step(serial));
+            for (const auto& event : frame.snapshot->combat_events()) {
+                if (event.kind != CombatEventKind::projectile_hit || event.target != victim) continue;
+                ++contacts;
+                const auto after_hit = duel.durability_state(victim)->hull;
+                const auto shots = duel.projectiles();
+                expect(((event.outcome & hit_outcome_redirected) != 0) == eligible
+                    && (eligible ? after_hit == before_hit : after_hit < before_hit)
+                    && std::none_of(shots.begin(), shots.end(), [](const auto& p) { return p.reflected; }),
+                    "absorption cancels only eligible projectiles and emits no return");
+            }
+        }
+        expect(contacts >= 2, "the passive is tested twice in one burst");
+    }
     const auto control = run(field, 0, false, serial, false);
     if (control.contact <= 1) throw std::runtime_error("land block needs a multi-frame shot");
     const auto before = control.contact - 1;
@@ -1049,6 +1088,182 @@ void land_reflect_impacts(const TacticalContent* stock = nullptr) {
                 && moving.checkpoint == walking.checkpoint, "moving damage and return survive restore and partition order");
         }
     }
+}
+
+// WLAB-29, WLAB-38: exercise both defences against the same incoming missile.
+void land_projectile_defences() {
+    sim::InlineExecutor serial;
+    for (const bool laser : {false, true}) {
+        auto field = scenario(true, 1);
+        auto& content = field.content;
+        auto& shot = *content.combat.profiles.front().weapons.front().shot;
+        shot.homing = true;
+        shot.turn_rate = whole(90);
+        content.combat.profiles.back().weapons.clear();
+        content.land.ability_effects = make_land_ability_effects();
+        auto& actor = content.abilities.profiles.emplace_back();
+        actor.type_id = 22;
+        auto& row = actor.abilities.emplace_back();
+        row.kind = laser ? AbilityKind::laser_defense : AbilityKind::missile_shield;
+        row.team = ability_kind_flags(row.kind).team;
+        row.expiration_frames = 60;
+        row.recharge_frames = 90;
+        row.disable_movement = !laser;
+        row.effective_radius = whole(140);
+        if (laser) {
+            auto& handler = actor.special.emplace_back();
+            handler.kind = SpecialAbilityKind::laser_defense;
+            handler.style = SpecialActivationStyle::user_input;
+            handler.name = "Interceptor";
+            handler.defence_radius = whole(140);
+            handler.defence_duration_frames = row.expiration_frames;
+            handler.defence_categories = defence_category_missile;
+            handler.defence_beam_frames = 2;
+            handler.defence_min_travel = whole(1);
+            row.gui_activated_ability_name = handler.name;
+            row.recharge_at_activation = true;
+        }
+        auto duel = take(TacticalSession::create(field.setup, content));
+        const auto victim = duel.land_movement()->members().front().object;
+        must(duel.submit({{0, 1, 1}, {1}, AbilityPayload{row.kind, AbilityAction::activate}}));
+        must(duel.submit({{0, 2, 1}, {2}, AttackPayload{1}}));
+        if (!laser) must(duel.submit({{1, 1, 2}, {1}, MovePayload{{whole(300), whole(100), {}}}}));
+        bool zapped = false, turned = false;
+        for (unsigned tick = 0; tick <= 60; ++tick) {
+            const auto frame = take(duel.step(serial));
+            const auto state = duel.ability_state(victim);
+            testing::require(state && !state->slots.empty(), "the defender has a switch");
+            expect(state->slots.front().active == (tick < 60), "the defence runs for its specified window");
+            if (!laser && tick == 1) expect(duel.unit_state(1)->order.kind == OrderKind::stop, "the shield locks movement");
+            for (const auto& event : frame.snapshot->combat_events())
+                if (event.kind == CombatEventKind::point_defence_zap && event.shooter == victim) zapped = true;
+            for (const auto& missile : duel.projectiles())
+                if (missile.step.x.raw() > 0) turned = true;
+        }
+        expect(laser ? zapped : (turned && !zapped), "laser destroys an incoming missile while a shield turns it away");
+        expect(duel.ability_state(victim)->slots.front().ready_tick == (laser ? 90U : 150U),
+            "laser recharges from activation and shield from expiry");
+    }
+}
+
+void land_permanent_swap_fire() {
+    sim::InlineExecutor serial;
+    for (const bool swapped : {false, true}) {
+        auto field = scenario(true, 1);
+        auto& content = field.content;
+        auto& gun = content.combat.profiles.front().weapons.front();
+        gun.ability_shot = gun.shot;
+        gun.ability_shot->damage = whole(9);
+        content.combat.profiles.back().weapons.clear();
+        content.land.weapon_swaps.push_back({12, static_cast<std::uint8_t>(swapped)});
+        auto duel = take(TacticalSession::create(field.setup, content));
+        must(duel.submit({{0, 2, 1}, {2}, AttackPayload{1}}));
+        for (unsigned tick = 0; tick < 100 && duel.projectiles().empty(); ++tick) take(duel.step(serial));
+        const auto shots = duel.projectiles();
+        testing::require(!shots.empty(), "the automatic swap carrier fires");
+        expect(shots.front().damage == whole(swapped ? 9 : 4) && shots.front().profile_key
+            && shots.front().profile_key->kind == (swapped ? ProjectileProfileKind::ability : ProjectileProfileKind::ordinary),
+            "WLAB-71 selects the authored projectile for the first shot without a command or cooldown");
+    }
+}
+
+void land_flare_discharge() {
+    sim::InlineExecutor serial;
+    for (const bool within : {false, true}) {
+        auto field = scenario(true, 1);
+        auto& content = field.content;
+        content.durability.profiles.front().max_shields = whole(10);
+        for (auto& gun : content.combat.profiles) gun.weapons.clear();
+        content.land.ability_effects = make_land_ability_effects();
+        auto& actor = content.abilities.profiles.emplace_back();
+        actor.type_id = 12;
+        auto& row = actor.abilities.emplace_back();
+        row.kind = AbilityKind::shield_flare;
+        row.gui_activated_ability_name = "pulse";
+        row.shield_flare = ShieldFlareProfile{whole(within ? 120 : 40), whole(9), {}};
+        row.expiration_frames = 3;
+        row.recharge_at_activation = true;
+        row.recharge_frames = 20;
+        auto duel = take(TacticalSession::create(field.setup, content));
+        const auto victim = duel.land_movement()->members().front().object;
+        const auto shooter = duel.land_movement()->members().back().object;
+        must(duel.submit({{0, 2, 1}, {2}, AbilityPayload{row.kind}}));
+        for (unsigned tick = 0; tick < 3; ++tick) take(duel.step(serial));
+        expect(duel.durability_state(shooter)->shields == whole(10) && duel.durability_state(victim)->hull == whole(48),
+            "flare delays shield drain and damage");
+        duel = restore(duel, content, serial);
+        take(duel.step(serial));
+        const auto held = duel.ability_state(shooter)->slots.front();
+        expect(!held.active && held.ready_tick == 20 && duel.durability_state(shooter)->shields == Fixed{}
+            && duel.durability_state(victim)->hull == whole(within ? 39 : 48),
+            "flare recharges at activation and discharges only inside the radius");
+    }
+}
+
+void land_targeted_fire(bool area) {
+    sim::InlineExecutor serial;
+    auto field = scenario(true, 1);
+    auto& content = field.content;
+    auto& gun = content.combat.profiles.front().weapons.front();
+    // The scenario otherwise starts with up to 30 frames of random spawn delay.
+    // These ten-frame modes exercise a ready gun, including the first pulse.
+    gun.min_recharge_hundredths = gun.max_recharge_hundredths = 0;
+    gun.maximum_firepower_shot = gun.shot;
+    gun.maximum_firepower_shot->damage = whole(7);
+    gun.barrage_shot = gun.shot;
+    gun.barrage_shot->damage = whole(9);
+    content.combat.profiles.back().weapons.clear();
+    content.land.ability_effects = make_land_ability_effects();
+    auto& actor = content.abilities.profiles.emplace_back();
+    actor.type_id = 12;
+    actor.abilities.resize(2);
+    auto& focus = actor.abilities[0];
+    focus.kind = AbilityKind::maximum_firepower;
+    focus.modifiers.weapon_delay = {};
+    focus.modifiers.allow_target_diminishing_firepower = false;
+    if (!area) content.durability.profiles.front().allow_diminishing_firepower = true;
+    actor.abilities[1].kind = AbilityKind::barrage;
+    actor.abilities[1].barrage_target_type = 33;
+    for (auto& mode : actor.abilities) {
+        mode.expiration_frames = 10;
+        mode.recharge_frames = 20;
+    }
+    const auto active = area ? 1U : 0U;
+    const auto& row = actor.abilities[active];
+    auto duel = take(TacticalSession::create(field.setup, content));
+    const auto victim = duel.land_movement()->members().front().object;
+    const auto shooter = duel.land_movement()->members().back().object;
+    const auto point = duel.unit_state(victim)->position;
+    if (area) must(duel.submit({{0, 2, 1}, {2}, AreaAbilityPayload{row.kind, point}}));
+    else must(duel.submit({{0, 2, 1}, {2}, AbilityPayload{row.kind, AbilityAction::activate, victim}}));
+    const auto check_shots = [&] {
+        bool found = false;
+        for (const auto& shot : duel.projectiles()) {
+            if (shot.shooter != shooter) continue;
+            expect(shot.damage == whole(area ? 9 : 7) && shot.target == (area ? invalid_entity_id : victim)
+                    && !shot.allow_diminishing_firepower && shot.profile_key
+                    && shot.profile_key->kind == (area ? ProjectileProfileKind::barrage : ProjectileProfileKind::maximum_firepower),
+                "only the active mode selects the projectile and its retained key");
+            found = true;
+        }
+        return found;
+    };
+    bool restored = false;
+    for (unsigned tick = 0; tick <= 10; ++tick) {
+        take(duel.step(serial));
+        if (tick < 10 && check_shots() && !restored) {
+            duel = restore(duel, content, serial);
+            const auto held = duel.ability_state(shooter)->slots[active];
+            expect(held.active && (area ? held.position == point : held.target == victim), "active aim survives a checkpoint");
+            expect(check_shots(), "the active mode's shot survives a checkpoint");
+            restored = true;
+        }
+    }
+    const auto state = duel.ability_state(shooter);
+    expect(restored, area ? "barrage fires its override at the point" : "maximum firepower fires its override at the victim");
+    expect(state && !state->slots[active].active && state->slots[active].ready_tick == 30
+        && state->slots[active].target == invalid_entity_id && !state->slots[active].position,
+        area ? "barrage releases its point and recharges" : "maximum firepower releases its target and recharges");
 }
 
 void land_muzzle_origins() {
@@ -2199,8 +2414,9 @@ FogRun fog_run(const Scenario& input, const sim::PartitionExecutor& executor, co
 // faces two unarmed enemies: A is nearer and fogged, B is farther and inside the reveal circle of a player 1
 // spotter (infantry, range 60). Without the clause the squad picks (or keeps the order on) A and never fires,
 // because the weapon refuses a fogged target; with it the squad passes A over and fires at B.
-struct TwoEnemies { std::vector<EntityId> targets; EntityId a{}, b{}; };
-TwoEnemies two_enemy_fight(const bool ordered, const sim::PartitionExecutor& executor) {
+struct TwoEnemies { std::vector<EntityId> targets; std::vector<sim::math::Vec3> flight; EntityId a{}, b{}; };
+TwoEnemies two_enemy_fight(const bool ordered, const sim::PartitionExecutor& executor,
+    int hidden_y = 0, bool order_visible = false) {
     auto input = fog_scenario({60, true});
     input.content.sensors.clear();
     SensorProfile spotter;
@@ -2213,8 +2429,18 @@ TwoEnemies two_enemy_fight(const bool ordered, const sim::PartitionExecutor& exe
     far_enemy.entity_id = 4; far_enemy.position.x = whole(240);
     input.setup.units.push_back(friend_spotter);
     input.setup.units.push_back(far_enemy);
+    if (hidden_y) {
+        auto& craft = input.content.land.companies.back().company;
+        craft.members.front().locomotor = "FLYING_LOCOMOTOR";
+        craft.members.front().create_team = false;
+        craft.locomotion.resize(1);
+        craft.locomotion.front().clearance = whole(13);
+        craft.locomotion.front().loiter_speed = whole(2);
+        craft.locomotion.front().strafe_distance = whole(100);
+        input.setup.units[1].position.y = whole(hidden_y);
+    }
     auto session = take(TacticalSession::create(input.setup, input.content));
-    if (ordered) must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+    if (ordered) must(session.submit({{0, 1, 1}, {1}, AttackPayload{order_visible ? 4U : 2U}}));
     TwoEnemies result;
     result.a = member_of(session, 2); result.b = member_of(session, 4);
     const auto attacker = member_of(session, 1);
@@ -2224,7 +2450,8 @@ TwoEnemies two_enemy_fight(const bool ordered, const sim::PartitionExecutor& exe
         "LC-27: the local observer sees only the farther hostile member");
     for (int tick = 0; tick < 100; ++tick) {
         const auto output = take(session.step(executor));
-        if (ordered && tick == 0) {
+        if (hidden_y) result.flight.push_back(session.unit_state(attacker)->position);
+        if (ordered && !order_visible && tick == 0) {
             const auto state = session.combat_state(attacker);
             expect(session.unit_state(1)->order.target == 2 && state && !state->direct && state->attack_target != result.a,
                 "LC-90: retaining an order on a fogged squad cannot give its member a direct fire target");
@@ -2299,6 +2526,15 @@ void fog_two_enemies() {
             ordered ? "LC-90: an ordered target that is fogged is passed over for a visible enemy"
                     : "LC-90: a nearer fogged enemy is not held; the squad fires at the visible one");
     }
+    const auto left = two_enemy_fight(true, serial, 40);
+    const auto right = two_enemy_fight(true, serial, 160);
+    const auto direct = two_enemy_fight(true, serial, 40, true);
+    for (const auto* run : {&left, &right, &direct})
+        expect(!run->targets.empty() && std::all_of(run->targets.begin(), run->targets.end(),
+            [&](EntityId id) { return id == run->b; }), "LC-90: the flyer fires only at visible B");
+    expect(left.flight == right.flight, "LC-90: a hidden target's bearing cannot steer an attack run");
+    expect(direct.flight != left.flight && direct.flight[30].x > direct.flight.front().x,
+        "LR6-18: the armed flyer approaches B when ordered to attack visible B");
 }
 
 void fog_targeting() {
@@ -2881,6 +3117,7 @@ int installed_walker() {
     int first_unit = 0, first_speed = 0, first_starting = 0, first_moving = 0;
     double travelled = 0;
     std::uint32_t wait_ticks = 0;
+    bool restored_stride = false;
     for (const auto& member : session.land_movement()->members())
         if (member.profile.walk_transition) wait_ticks = std::max(wait_ticks, member.profile.start_clip_ticks);
     for (int i = 1; i <= 900; ++i) {
@@ -2894,7 +3131,15 @@ int installed_walker() {
         if (first_speed == 0 && squad.speed > Fixed{}) first_speed = i;
         if (first_starting == 0 && lead.state == sim::tactical::LandWalkState::starting) first_starting = i;
         if (first_moving == 0 && lead.state == sim::tactical::LandWalkState::moving) first_moving = i;
+        if (!restored_stride && lead.walker.cursor > Fixed{}) {
+            const auto saved = lead.walker;
+            auto peer = restore(session, content, executor);
+            expect(peer.land_movement()->members()[lead_index].walker == saved,
+                "the stock walker retains its active stride through a section 28 save");
+            restored_stride = true;
+        }
     }
+    expect(restored_stride, "the stock walker exercised a nonzero stride checkpoint");
     // One short line: the owner's test output keeps only 1 KB per test.
     std::cout << "stock walker ticks: wait=" << wait_ticks << " starting=" << first_starting << " moving=" << first_moving
               << " speed=" << first_speed << " one_unit=" << first_unit << " travelled=" << static_cast<int>(travelled) << '\n';
@@ -2906,9 +3151,10 @@ int installed_walker() {
                   << " max_speed=" << (company.members.front().max_speed ? static_cast<double>(company.members.front().max_speed->raw()) / static_cast<double>(Fixed::scale) : -1.0)
                   << " movement_animation_speed=" << (loco.movement_animation_speed ? static_cast<double>(loco.movement_animation_speed->raw()) / static_cast<double>(Fixed::scale) : -1.0) << '\n';
     }
-    expect(first_unit > 0 && first_unit <= static_cast<int>(wait_ticks) + 90, "a stock walker leaves its place once its start clip has played");
+    expect(first_unit > 0 && first_unit < first_moving && first_speed >= first_starting,
+        "the stock walker translates during its start clip");
     expect(wait_ticks > 0 && first_starting > 0 && first_moving - first_starting >= static_cast<int>(wait_ticks),
-        "the stock AT-ST waits its MOVESTART clip in starting before it walks");
+        "the stock AT-ST remains in starting until its MOVESTART clip is almost finished");
     expect(travelled > 60.0, "a stock walker ordered across the stock map walks tens of units, it does not stand for ever");
     return checks.finish();
 }
@@ -2923,6 +3169,11 @@ int main(int argc, char** argv) {
         surface_turns();
         battle_switches();
         land_reflect_impacts();
+        land_projectile_defences();
+        land_permanent_swap_fire();
+        land_targeted_fire(false);
+        land_targeted_fire(true);
+        land_flare_discharge();
         terrain_contacts(); range_policy(); ground_blast_once(); retained_contact_death(); direct_body_wrapper(); land_muzzle_origins(); commands_and_armor(); target_priorities_and_replacement(); replacement_deterministic(); fog_targeting(); fog_two_enemies(); deterministic(); return checks.finish();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
 }

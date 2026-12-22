@@ -430,7 +430,7 @@ Ours: `src/sim/tactical/combat_fire.cpp` and `src/sim/tactical/combat_aim.cpp` (
 | WWP-12 | `service_opportunity` | same |
 | WWP-13, WWP-15 | `attempt` (live, fogged, restricted); stealth and hero clash not modelled | same for M2 |
 | WWP-14 | not modelled | missing (not in M2) |
-| WWP-16 | nearest targetable hardpoint from the shooter's height-adjusted position | **same** for space units and structures |
+| WWP-16 | the hardpoint a ship handed it while it survives (space-weapon-fire T-10), else the nearest targetable hardpoint from the shooter's height-adjusted position | **same** for space units and structures (the given one: ships only, T-10) |
 | WWP-17 | ordinary TURRET objects use authored mechanical aim/readiness and posed muzzle | applied to ordinary space objects and attached manual hardpoint turret models |
 | WWP-18 | projectile override comes with targeted ion-shot input and HUD (legacy EAWR-561) | same after the targeted ion-shot input and HUD work |
 | WWP-19 | a squadron resolves to a random live craft per hardpoint attempt (`random_member`, a draw keyed by seed, frame, unit and slot), then the R-10 search on it | **same** (G-04 resolved) |
@@ -451,7 +451,7 @@ Ours: `src/sim/tactical/combat_fire.cpp` and `src/sim/tactical/combat_aim.cpp` (
 | WWP-44 | drops only a dead or fogged target | same for M2 (no ownership changes) |
 | WWP-45, WWP-46 | `service_weapon` | same |
 | WWP-47 | the object weapon's muzzle bones (`Muzzle_Bone_Name`, default `MUZZLEA`, then `_00` and consecutive two-digit suffixes; U-06), next one in turn kept in the weapon state and advanced on every launch attempt, also one the cone or lead rejects (EWW-07); the unit's origin when the model has no `_00` bone | **same** for the first projectile type (the loader reads the first of several types); the bone of the current type's index is not modelled |
-| WWP-48 | the type's `Targeting_Max_Attack_Distance` plus the target's soft radius and the height (`launch_projectile`); the projectile's own flight distance only when the type authors none | **same**; the fire range modifiers of walk 7 are not applied to travel (none is active in M2 skirmish) |
+| WWP-48 | the type's `Targeting_Max_Attack_Distance` (an active ability's first) x (1 + the fire-range bonus, WFR-01) plus the target's soft radius and the height (`launch_projectile`, `session_step_combat.cpp`); the projectile's own flight distance only when the type authors none | **same** |
 | WWP-49 | `resolve_target` from the next actual muzzle for object weapons, substituting the parent position only when the immutable parent has an ordinary combat binding, without an aimed hardpoint | conditional parent-targeting clause implemented; team target metadata alone retains the muzzle reference |
 | WWP-50 | the object weapon: the hardpoint attached to its attack target (ordered, else the unit's best one the targeting attached, capital-combat WCC-18, EWW-09 with G-W3), else a keyed draw over `Target_Bones` at their bind positions, else the height-adjusted position; hardpoint weapons keep the nearest hardpoint (WWP-19, G-04) | **same**; bone positions are bind poses until animated attachment poses exist (legacy EAWR-1759); the attachment is chosen per shot instead of kept until destroyed (G-W3) |
 | WWP-51, WWP-52 | `lead`; no unit weapon scatter | same |

@@ -223,7 +223,33 @@ bool LiveSessionView::prepare_land(const vfs::Vfs& filesystem, const data::Catal
             bindings = *staged_land_bindings_;
         } else bindings = read_bindings(options_.land_bindings);
         skirmish::LandDeployedSellers sellers;
-        auto start = skirmish::build_land_start(fixture, inputs.value(), bindings, load, sellers);
+        player_ = options_.player.value_or(std::find_if(fixture.slots.begin(), fixture.slots.end(),
+            [](const auto& slot) { return slot.human; })->slot); // the first human (one exists, checked above)
+        // Only a new local battle can take these orders. Keep the ordinary content identity
+        // for load attempts. The viewer's battle-save gate still excludes land.
+        const bool local_host = !view_only() && !observer_multiplayer() && !options_.borrowed_feed && !replay_
+            && options_.replay_input.empty() && options_.load_path.empty() && !options_.save_tick
+            && std::any_of(fixture.slots.begin(), fixture.slots.end(),
+                [&](const auto& slot) { return slot.human && slot.slot == player_; });
+        std::optional<units::UnitTables> console_tables;
+        const auto build = [&](bool extend) {
+            auto start = extend
+                ? skirmish::build_land_console_start(fixture, inputs.value(), bindings, load, console_tables.emplace(), sellers)
+                : skirmish::build_land_start(fixture, inputs.value(), bindings, load, sellers);
+            if (start) {
+                setup_ = start.value().start.setup;
+                // As in space, the local skirmish grants permission at setup. A spectator has no console orders.
+                setup_->debug_permitted = !options_.view_only;
+            }
+            return start;
+        };
+        auto start = build(local_host);
+        // Check the actual setup before adopting the extension or its identity.
+        if (console_tables && (!start || !tactical::local_land_console_permitted(*setup_, player_))) {
+            if (!start) std::cerr << "land console extension unavailable: " << core::format_diagnostic(start.error()) << std::endl;
+            console_tables.reset();
+            start = build(false);
+        }
         if (!start) throw std::runtime_error(core::format_diagnostic(start.error()));
         // #3207 G1-b: the AI players of the land start. The scripted session wraps the land TacticalSession in the
         // session start (LiveSession::Options::scripts); the closure, template and difficulty come from the mounted data.
@@ -242,10 +268,7 @@ bool LiveSessionView::prepare_land(const vfs::Vfs& filesystem, const data::Catal
             ai_players_ = std::move(ai.value().players);
         }
         start_ = std::move(start.value().start);
-        setup_ = start_->setup;
         if (options_.load_path.empty()) setup_->queue_identities = true; // PU-17/63: HUD cancels by entry ID.
-        // As in space, the local skirmish grants permission at setup. A spectator has no console orders.
-        setup_->debug_permitted = !options_.view_only;
         land_content_ = std::move(start.value().content);
         land_passability_bits_ = bindings.unverified_passability_bits;
         content_.emplace(); // The complete tactical content, including LC-35/36 fog, is in land_content_.
@@ -258,6 +281,14 @@ bool LiveSessionView::prepare_land(const vfs::Vfs& filesystem, const data::Catal
         // children are decoded in the start inputs. Merge them (the start build does the same for the bindings) so the
         // presentation, the pick shapes and the slot growth below know their models and selection flags.
         skirmish::merge_land_pad_types(*tables_, inputs.value().pad_tables);
+        land_console_only_.clear();
+        if (console_tables) {
+            skirmish::merge_land_console_types(*tables_, *console_tables);
+            for (const auto& company : console_tables->land_companies)
+                land_console_only_.push_back(skirmish::type_id(company.id));
+            std::sort(land_console_only_.begin(), land_console_only_.end());
+            console_tables.reset();
+        }
         // #7251: a company a structure's menu sells lands after tick zero, and its members must have a row here to get a drawn
         // slot then (the load above read the selected companies' members only). Read the missing member rows now, so the
         // landing frame composes a model and does not search the catalog.
@@ -309,14 +340,16 @@ bool LiveSessionView::prepare_land(const vfs::Vfs& filesystem, const data::Catal
                 land_structure_types_.insert(child->constructed);
             }
         }
+        // #10887: a structure the console places on open ground takes a draw slot when it first appears, like a pad child.
+        for (const auto& row : land_content_->land.console_structures) land_structure_types_.insert(row.type);
         arrival_slots_.filesystem = &filesystem;
         arrival_slots_.catalog = &catalog;
-        player_ = options_.player.value_or(std::find_if(fixture.slots.begin(), fixture.slots.end(),
-            [](const auto& slot) { return slot.human; })->slot); // the first human (one exists, checked above)
         if (std::none_of(start_->players.begin(), start_->players.end(), [&](const auto& p) {
                 return p.player.player_id == player_ && (options_.view_only || (p.lobby && p.human));
             }))
             throw std::runtime_error("land local player must identify a human lobby slot for play");
+        if (local_host && tactical::local_land_console_permitted(*setup_, player_))
+            prepare_console_names(filesystem, catalog);
         for (const auto& player : setup_->players) team_of_player_[player.player_id] = player.team_id;
         shield_flash_constants_ = presentation_constants::load_flash(filesystem);
         order_flash_constants_ = presentation_constants::load_order_flash(filesystem);
@@ -335,6 +368,7 @@ void LiveSessionView::init_land_playback(LandPlayback& playback, const tactical:
             if (skirmish::type_id(company.members[index].body_type()) != type) continue;
             playback.data = company.locomotion[index];
             playback.bike = skirmish::type_id(company.members[index].locomotor) == skirmish::type_id(bike_locomotor);
+            playback.flyer = skirmish::type_id(company.members[index].locomotor) == skirmish::type_id("FLYING_LOCOMOTOR");
             playback.team = company.members.size() > 1 || company.members.front().create_team;
             playback.infantry = !playback.bike && company.members[index].kind == units::LandObjectKind::infantry;
             found_member = true;
@@ -375,7 +409,8 @@ bool LiveSessionView::bind_landed_member(const platform::LiveLandMemberMotion& m
 std::optional<ui::TacticalIntent> LiveSessionView::land_garrison_click(const ui::BattleUnit& hit, const ui::RightRelease gesture,
     const ui::OrderMode mode, const ui::Modifiers modifiers, const std::span<const sim::EntityId> selected) {
     if (!land_content_) return {};
-    auto intent = ui::land_garrison_click(hit, gesture, mode, modifiers, selected, land_content_->land);
+    const bool allied = land_garrison_allied(hit);
+    auto intent = ui::land_garrison_click(hit, gesture, mode, modifiers, selected, land_content_->land, allied);
     if (!intent) return {};
     // Land skirmish uses a standalone feed. Recheck both the selected root and the physical
     // host against this frame, including true ownership for community-selectable structures.
@@ -384,10 +419,14 @@ std::optional<ui::TacticalIntent> LiveSessionView::land_garrison_click(const ui:
         const auto* unit = snapshot_index_.instance(id);
         return unit && ui::land_garrison_controlled(*unit, player_, can_control(*unit), snapshot_index_.visible());
     };
+    const auto enterable = [&](const sim::EntityId id) {
+        const auto* unit = snapshot_index_.instance(id);
+        return allied ? unit && ui::land_garrison_controlled(*unit, unit->owner, true, snapshot_index_.visible()) : local(id);
+    };
     const bool unload = intent->verb == ui::TacticalVerb::land_unload;
     const auto host = unload ? intent->units.front() : intent->target;
     if (!feed || phase_ != Phase::running || outcome_ || view_only() || !battle_participant(player_) || !command_sink()
-        || !local(hit.entity) || (hit.part != sim::invalid_entity_id && !local(hit.part))) {
+        || !enterable(hit.entity) || (hit.part != sim::invalid_entity_id && !enterable(hit.part))) {
         intent->units.clear();
         return intent;
     }
@@ -396,6 +435,36 @@ std::optional<ui::TacticalIntent> LiveSessionView::land_garrison_click(const ui:
         unload ? tactical::OrderKind::land_unload : tactical::OrderKind::land_garrison,
         unload ? selected : std::span<const sim::EntityId>{intent->units});
     return intent;
+}
+
+bool LiveSessionView::land_garrison_allied(const ui::BattleUnit& hit) const {
+    const auto* unit = snapshot_index_.instance(hit.entity);
+    // The pick list marks an ally's body own only when it is community property.
+    return hit.own && unit && unit->owner != player_ && is_ally_of_local(unit->owner);
+}
+
+tactical::LandGarrisonPointer LiveSessionView::land_garrison_pointer(const ui::BattleUnit& hit,
+    const std::span<const sim::EntityId> selected) const {
+    constexpr auto none = tactical::LandGarrisonPointer::none;
+    if (!land_content_ || selected.empty() || phase_ != Phase::running || outcome_ || view_only()
+        || !battle_participant(player_)) return none;
+    const auto intent = ui::land_garrison_click(hit, ui::RightRelease::click, ui::OrderMode::none, {}, selected,
+        land_content_->land, land_garrison_allied(hit));
+    const auto* feed = dynamic_cast<const platform::StandaloneTacticalFeed*>(session_.get());
+    if (!intent || !feed) return none;
+    const bool unload = intent->verb == ui::TacticalVerb::land_unload;
+    const auto host = unload ? intent->units.front() : intent->target;
+    const auto answer = feed->land_garrison_pointer(player_, host,
+        unload ? selected : std::span<const sim::EntityId>{intent->units});
+    const auto body = hit.part != sim::invalid_entity_id ? hit.part : hit.entity;
+    if (answer) {
+        garrison_pointer_.body = body;
+        garrison_pointer_.selected.assign(selected.begin(), selected.end());
+        garrison_pointer_.answer = *answer;
+        return *answer;
+    }
+    return garrison_pointer_.body == body && std::ranges::equal(garrison_pointer_.selected, selected)
+        ? garrison_pointer_.answer : none;
 }
 
 void LiveSessionView::bind_land_roster(const platform::LiveSession& session) {
@@ -484,6 +553,8 @@ void LiveSessionView::bind_land_roster(const platform::LiveSession& session) {
     // Project choice (legacy #7210). Bind the admission offsets once. The frame
     // rotates them about the current hit and samples terrain for each clone.
     for (const auto& binding : land_content_->land.companies) {
+        // Console-only companies have no dock card. Their bodies grow on demand.
+        if (std::binary_search(land_console_only_.begin(), land_console_only_.end(), binding.type)) continue;
         const auto slots = tactical::land_company_placement_slots(binding, {}, {});
         if (!slots) continue;
         for (std::size_t i = 0; i < binding.company.members.size(); ++i) {
@@ -646,7 +717,7 @@ void LiveSessionView::advance_land_playback(BattleScene& population, const platf
         return &*row;
     };
     constexpr auto subdivisions = animation::land_clip_subdivisions;
-    animation::Pose rifle_pose;
+    animation::Pose pose_scratch;
     const auto authored = [](const auto& optional) { return optional ? motion_value(*optional) : 0.0F; };
     const auto constant = [&](const std::string_view name) {
         const auto found = std::find_if(tables_->land_animation_constants.begin(), tables_->land_animation_constants.end(),
@@ -664,12 +735,61 @@ void LiveSessionView::advance_land_playback(BattleScene& population, const platf
         const auto ship_index = land_ship_of(member.entity);
         if (entry == land_playback_.end() || !ship_index) continue;
         auto& playback = entry->second;
+        // LR6-21/SND-46: the original starts the moving cue at each new flight leg.
+        // Sample before clip selection (a rigid flyer may have no clips), including catch-up ticks.
+        if (playback.flyer && snapshot) {
+            auto& flight = playback.flight;
+            const auto rows = snapshot->instances();
+            const auto body = std::lower_bound(rows.begin(), rows.end(), member.entity,
+                [](const auto& unit, auto id) { return unit.entity_id < id; });
+            if (body != rows.end() && body->entity_id == member.entity) {
+                const bool path = body->has_movement_path;
+                // A return crosses perpendicular to the incoming course. Small corrections
+                // and a moment of steady yaw within the turn do not start another leg.
+                const bool continuous = flight.sampled && motion.tick == flight.tick + 1;
+                const bool straight = member.facing == flight.facing;
+                if (!continuous || path || straight || member.position == flight.position) {
+                    flight.course = motion_value(member.facing);
+                    flight.returning = false;
+                }
+                const bool reversal = !flight.returning
+                    && std::abs(std::remainder(motion_value(member.facing) - flight.course, 1.0F)) >= 0.25F;
+                if (reversal) flight.returning = true;
+                const auto group = squadron_members_.find(member.squad_object);
+                const bool leader = group == squadron_members_.end() || group->second.empty()
+                    || group->second.front() == member.entity;
+                if (leader && continuous && ((path && !flight.path) || reversal)) {
+                    // Retain distinct starts across the motion catch-up window.
+                    std::erase_if(flight.starts, [&](auto tick) { return motion.tick - tick > land_motion_buffer_.size(); });
+                    flight.starts.push_back(motion.tick);
+                }
+                flight.tick = motion.tick;
+                flight.sampled = true;
+                flight.path = path;
+                flight.position = member.position;
+                flight.facing = member.facing;
+            }
+        }
         namespace types = animation::clip_types;
         const bool deploying = member.state >= tactical::LandWalkState::deploying;
+        // AnimationSFXMaps.txt: where this tick's clip playback starts, read before the pose is reset or advanced.
+        const bool clip_continues = playback.initialized;
+        const auto clip_before = static_cast<std::int64_t>(playback.position);
+        const auto clip_type_before = playback.type;
+        const auto record_clip_sounds = [&](const std::size_t type, const bool continues, const bool loops) {
+            const auto* stem = population.land_clip_stem(*ship_index, type);
+            if (!stem) return;
+            const auto span = audio::animation_clip_span(continues, clip_before,
+                static_cast<std::int64_t>(playback.position), loops);
+            if (!span) return;
+            playback.clip_spans.push_back({motion.tick, stem, *span});
+            std::erase_if(playback.clip_spans, [&](const auto& item) { return motion.tick - item.tick > land_motion_buffer_.size(); });
+        };
         if (deploying || playback.deployment_clip()) {
             // Never advance or blend a deployment as a stride. Release and a
             // missing clip both start ordinary playback from a clean stance.
-            playback.initialized = playback.blending = playback.turning = false;
+            playback.initialized = playback.turning = false;
+            playback.blend.reset();
             playback.active = animation::LandClip::idle;
             playback.phase = animation::LandTurnPhase::main;
             playback.type = types::idle;
@@ -691,6 +811,9 @@ void LiveSessionView::advance_land_playback(BattleScene& population, const platf
                     playback.tick = motion.tick;
                     playback.facing = motion_value(member.facing);
                     playback.initialized = true;
+                    // A new deploy or pack-up clip counts from its start; a held pose passes no row. A unit first
+                    // sampled already deployed (rebuilt or loaded view) has passed its rows before this view.
+                    if (clip_continues) record_clip_sounds(pose->type, clip_type_before == pose->type, false);
                     continue;
                 }
             }
@@ -702,7 +825,7 @@ void LiveSessionView::advance_land_playback(BattleScene& population, const platf
         };
         if (playback.initialized) {
             playback.position = advance(playback.position, playback.type, playback.rate, playback.loop);
-            if (playback.blending) playback.outgoing_position = advance(playback.outgoing_position,
+            if (playback.blend.active() && playback.blend.stance().empty()) playback.outgoing_position = advance(playback.outgoing_position,
                 playback.outgoing_type, playback.outgoing_rate, playback.outgoing_loop);
         }
         const auto idle_position = population.land_idle_position(*ship_index, motion.tick);
@@ -712,15 +835,10 @@ void LiveSessionView::advance_land_playback(BattleScene& population, const platf
                 + (idle_position->position % idle_position->subdivisions) * subdivisions / idle_position->subdivisions;
         };
         if (playback.type == 0 && idle_position) playback.position = idle_units();
-        if (playback.blending && playback.outgoing_type == 0 && idle_position)
+        if (playback.blend.active() && playback.outgoing_type == 0 && idle_position)
             playback.outgoing_position = idle_units();
         const auto* previous = population.land_clip(*ship_index, playback.type);
         const bool finished = previous && playback.position >= static_cast<std::uint64_t>(previous->playable_frames()) * subdivisions;
-        if (!playback.data.has_pre_turn_animation) playback.phase = animation::LandTurnPhase::main;
-        else if (member.turning && !playback.turning) playback.phase = animation::LandTurnPhase::begin;
-        else if (!member.turning && playback.turning) playback.phase = animation::LandTurnPhase::end;
-        else if (finished && playback.phase == animation::LandTurnPhase::begin) playback.phase = animation::LandTurnPhase::main;
-        else if (finished && playback.phase == animation::LandTurnPhase::end) playback.phase = animation::LandTurnPhase::main;
         animation::LandClipInputs input;
         switch (member.state) {
         case tactical::LandWalkState::starting: input.motion = animation::LandMotion::starting; break;
@@ -729,10 +847,14 @@ void LiveSessionView::advance_land_playback(BattleScene& population, const platf
         case tactical::LandWalkState::stopping: input.motion = animation::LandMotion::stopping; break;
         default: input.motion = animation::LandMotion::stopped; break;
         }
-        if (member.turning || playback.phase == animation::LandTurnPhase::end) input.motion = animation::LandMotion::turning;
-        input.active = playback.active; input.turn_phase = playback.phase;
+        input.active = playback.active;
+        input.turn_finished = finished;
         const float linear_speed = animation::land_clip_speed(motion_value(member.speed), motion_value(member.team_speed), member.has_team_speed);
         input.set_linear_speeds(linear_speed, motion_value(member.maximum_speed), land_speed_multiplier_, tactical::logical_frames_per_second);
+        playback.phase = input.turn_phase = playback.data.has_pre_turn_animation
+            ? animation::land_turn_phase(playback.phase, playback.turning, member.turning, finished, input.motion, input.speed)
+            : animation::LandTurnPhase::main;
+        if (member.turning || playback.phase == animation::LandTurnPhase::end) input.motion = animation::LandMotion::turning;
         if (!playback.bike && input.speed > 0.0F && input.motion == animation::LandMotion::turning)
             input.motion = animation::LandMotion::moving;
         input.heading_degrees = member.has_motion_input ? motion_value(member.heading_error) * 360.0F
@@ -755,7 +877,12 @@ void LiveSessionView::advance_land_playback(BattleScene& population, const platf
         input.idle_walk_blend = idle_walk_blend; input.crouch_idle_walk_blend = crouch_idle_walk_blend;
         input.bike = playback.bike; input.team = playback.team; input.walk_transition = playback.data.walk_transition;
         input.pre_turn = playback.data.has_pre_turn_animation; input.spread_out = member.spread_out;
-        input.stop_point = member.stop_point; input.blending = playback.blending;
+        input.stop_point = member.stop_point; input.stop_variant = member.stop_variant;
+        // Hold the opening pose while lining up, including the hand-off from a
+        // planted stop into a new leg. A real stationary pivot keeps its own clips.
+        input.aligning_start = member.state == tactical::LandWalkState::stopped && member.has_path_target
+            && !member.turning && member.has_motion_input && member.heading_error.raw() != 0 && playback.data.stride_frames[1];
+        input.blending = playback.blend.active();
         input.has_walk = population.land_clip(*ship_index, animation::clip_types::walk_move) != nullptr;
         input.has_crouch = population.land_clip(*ship_index, animation::clip_types::crouch_move) != nullptr;
         input.has_crouch_idle = population.land_clip(*ship_index, types::crouch_idle) != nullptr;
@@ -769,10 +896,9 @@ void LiveSessionView::advance_land_playback(BattleScene& population, const platf
             && !population.land_clip(*ship_index, input.heading_degrees < 0 ? types::turn_left_begin : types::turn_right_begin)) {
             playback.phase = input.turn_phase = animation::LandTurnPhase::main;
         }
+        const auto turn_end = animation::land_turn_end(playback.active);
         if (input.pre_turn && input.turn_phase == animation::LandTurnPhase::end
-            && !population.land_clip(*ship_index, playback.active == animation::LandClip::turn_left
-                || playback.active == animation::LandClip::turn_left_quarter || playback.active == animation::LandClip::turn_left_half
-                || playback.active == animation::LandClip::turn_left_begin ? types::turn_left_end : types::turn_right_end)) {
+            && (turn_end == animation::LandClip::idle || !population.land_clip(*ship_index, land_clip_type(turn_end, 0)))) {
             playback.phase = input.turn_phase = animation::LandTurnPhase::main;
             input.motion = animation::LandMotion::stopped;
         }
@@ -859,7 +985,7 @@ void LiveSessionView::advance_land_playback(BattleScene& population, const platf
             if (!stance) {
                 // Keep advancing the member's own last clip, if any. An interrupted
                 // blend must not pin its outgoing pose or replay a stale shot.
-                playback.blending = false;
+                playback.blend.reset();
                 playback.tick = motion.tick;
                 if (shot != land_last_shot_.end()) playback.shot_seen = shot->second;
                 continue;
@@ -870,10 +996,17 @@ void LiveSessionView::advance_land_playback(BattleScene& population, const platf
         }
         const auto* player = population.land_clip(*ship_index, selected);
         if (!playback.initialized || playback.type != selected) {
+            // Both previous clocks have advanced to this tick. Preserve their
+            // mixture before replacing either endpoint, including a short
+            // return step that ends while the soldier is still standing up.
+            const auto* outgoing = playback.blend.active() ? population.land_clip(*ship_index, playback.outgoing_type) : nullptr;
+            if (selected == types::idle && choice.blend_seconds == 0 && playback.blend.weight(motion.tick) > 0
+                && (!playback.blend.stance().empty() || playback.active == animation::LandClip::crouch))
+                choice.blend_seconds = input.idle_walk_blend;
+            playback.blend.begin(motion.tick, animation::seconds_to_ticks(choice.blend_seconds, 30).value_or(0),
+                playback.initialized ? previous : nullptr, playback.position, outgoing, playback.outgoing_position, pose_scratch);
             playback.outgoing_type = playback.type; playback.outgoing_position = playback.position;
-            playback.outgoing_rate = playback.rate; playback.outgoing_loop = playback.loop; playback.blend_start = motion.tick;
-            playback.blend_ticks = animation::seconds_to_ticks(choice.blend_seconds, 30).value_or(0);
-            playback.blending = playback.initialized && playback.blend_ticks != 0;
+            playback.outgoing_rate = playback.rate; playback.outgoing_loop = playback.loop;
             const auto end = static_cast<std::uint64_t>(player->playable_frames()) * subdivisions;
             if (choice.start_frame == animation::LandStartFrame::zero) playback.position = 0;
             else if (choice.start_frame == animation::LandStartFrame::random)
@@ -881,9 +1014,13 @@ void LiveSessionView::advance_land_playback(BattleScene& population, const platf
             else if (choice.start_frame == animation::LandStartFrame::normalized && previous && previous->playable_frames())
                 playback.position = playback.position * player->playable_frames() / previous->playable_frames();
             if (end) playback.position %= end;
+        } else if (finished && input.pre_turn && input.motion == animation::LandMotion::turning
+            && input.turn_phase == animation::LandTurnPhase::main && animation::land_turn_end(choice.kind) != animation::LandClip::idle) {
+            // A long turn can need another full step of the same kind.
+            playback.position = 0;
         } else if (choice.kind == animation::LandClip::attack && fresh_shot) {
             // A further shot restarts the ATTACK clip from its first frame.
-            playback.position = 0; playback.blending = false;
+            playback.position = 0; playback.blend.reset();
         }
         if (shot != land_last_shot_.end()) playback.shot_seen = shot->second;
         if (selected == 0 && idle_position) playback.position = idle_units();
@@ -894,26 +1031,38 @@ void LiveSessionView::advance_land_playback(BattleScene& population, const platf
             if (std::isfinite(position) && position >= 0.0)
                 playback.position = position >= static_cast<double>(end) ? end : static_cast<std::uint64_t>(position);
         }
+        if (choice.kind == animation::LandClip::stop && member.stop_variant
+            && selected == types::move_end_first + member.stop_variant - 1U) {
+            const auto end = static_cast<std::uint64_t>(player->playable_frames()) * subdivisions;
+            const auto cursor = static_cast<double>(motion_value(member.stop_frame)) * subdivisions;
+            playback.position = cursor >= static_cast<double>(end) ? end : static_cast<std::uint64_t>(cursor);
+            if (player->frames_per_second() > 0)
+                choice.rate = motion_value(member.stop_step) * tactical::logical_frames_per_second / player->frames_per_second();
+        }
         playback.active = selected == 0 ? animation::LandClip::idle : choice.kind;
+        // A switch starts the new clip at its start frame: a row at time zero fires, and a clip entered at a
+        // random or carried frame has played none of its rows yet.
+        if (const bool continues = clip_continues && clip_type_before == selected; continues || playback.position == 0)
+            record_clip_sounds(selected, continues, choice.loop);
         playback.type = selected; playback.rate = choice.rate; playback.loop = choice.loop; playback.tick = motion.tick;
         playback.facing = motion_value(member.facing); playback.turning = member.turning; playback.initialized = true;
-        if (playback.blending && motion.tick - playback.blend_start >= playback.blend_ticks) playback.blending = false;
+        if (playback.blend.active() && playback.blend.weight(motion.tick) <= 0) playback.blend.reset();
         // Match prepare_live_clip's committed blend. The firing tick, including
         // a moving shot, never adds a fractional advance. Preserve all bone locals.
         if (aim.target && aim.bone && (aim.fired || selected == types::attack || selected == types::attack_idle)) {
-            const auto* outgoing = playback.blending ? population.land_clip(*ship_index, playback.outgoing_type) : nullptr;
-            const auto weight = outgoing ? animation::land_outgoing_weight(motion.tick - playback.blend_start,
-                playback.blend_ticks, 0.0) : 0.0F;
-            const bool blended = outgoing && weight > 0.0F && player->blend_compatible(*outgoing)
-                && player->sample_blend(playback.position, *outgoing, playback.outgoing_position, subdivisions, weight, rifle_pose);
-            if ((blended || player->sample_position(playback.position, subdivisions, rifle_pose))
-                && *aim.bone < rifle_pose.bones.size()) {
-                const auto& axis = rifle_pose.bones[*aim.bone].model_asset;
+            const auto* outgoing = playback.blend.active() ? population.land_clip(*ship_index, playback.outgoing_type) : nullptr;
+            const bool blended = playback.blend.sample(*player, playback.position, outgoing, playback.outgoing_position,
+                playback.blend.weight(motion.tick), pose_scratch);
+            if ((blended || player->sample_position(playback.position, subdivisions, pose_scratch))
+                && *aim.bone < pose_scratch.bones.size()) {
+                const auto& axis = pose_scratch.bones[*aim.bone].model_asset;
                 aim.yaw = turn_body({axis[0], axis[1]});
             }
         }
         if (playback.bike) playback.roll = animation::land_bike_roll(playback.roll, authored(playback.data.max_rate_of_roll),
             authored(playback.data.bank_turn_angle), playback.active);
+        else if (playback.flyer) playback.roll = animation::land_flyer_roll(playback.roll,
+            authored(playback.data.max_rate_of_roll), authored(playback.data.bank_turn_angle), facing_delta * 360.0F);
     }
 }
 

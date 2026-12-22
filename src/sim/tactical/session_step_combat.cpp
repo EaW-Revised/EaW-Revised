@@ -68,6 +68,30 @@ void session_detail::Tick::record_damage_change(const LiveUnit& target, const ma
     damage_changes_.push_back(std::move(change));
 }
 
+void session_detail::Tick::report_sourced_damage(const LiveUnit& victim, const math::Fixed hull_before,
+    const math::Fixed shields_before, const LiveUnit* const source) {
+    // WTA-31/DT-01: the AI hears of every hit with a live source; projectile hits already report as projectile_hit.
+    if (source == nullptr || !victim.durability) return;
+    const auto [lost, tracked] = threat_of_hit(victim, hull_before, shields_before, source);
+    CombatEvent event{};
+    event.tick = tick;
+    event.kind = CombatEventKind::sourced_damage;
+    event.shooter = source->state.entity_id;
+    event.target = victim.state.entity_id;
+    event.origin.x = lost;
+    event.outcome = tracked ? sourced_damage_tracked : 0U;
+    targets_->combat_events->push_back(event);
+}
+
+std::pair<math::Fixed, bool> session_detail::Tick::threat_of_hit(const LiveUnit& victim, const math::Fixed hull_before,
+    const math::Fixed shields_before, const LiveUnit* const source) const {
+    if (!victim.durability) return {};
+    const auto lost = std::max<std::int64_t>(0, hull_before.raw() + shields_before.raw()
+        - victim.durability->hull.raw() - victim.durability->shields.raw());
+    const auto* profile = source == nullptr ? nullptr : impl_->combat.find(source->state.type_id);
+    return {math::Fixed::from_raw(lost), profile != nullptr && profile->valid_target && profile->living_projectile_collision};
+}
+
 void session_detail::Tick::remember_damage(LiveUnit& unit, const math::Fixed hull_before,
     const math::Fixed shields_before, const EntityId source) const {
     // WTA-30: a DAMAGE_TRACKING unit remembers what each attacker took from it; a craft's hits count for its
@@ -493,6 +517,7 @@ core::Result<void> session_detail::CombatPhases::launch_shots() {
             const ShotProfile* shot{};
             math::Vec3 offset{};
             std::uint64_t id{};
+            math::Fixed range{}; // the weapon's authored range (a hardpoint's Fire_Range_Distance)
         };
         std::vector<LaunchInput> inputs;
         std::size_t shot_index{};
@@ -511,9 +536,10 @@ core::Result<void> session_detail::CombatPhases::launch_shots() {
             const auto& shot = (event.outcome & fired_lucky_shot) != 0U ? lucky_shot(*weapon, shooter->lucky_holder_type)
                 : (event.outcome & fired_ability_shot) != 0U ? weapon->ability_shot
                 : (event.outcome & fired_barrage_shot) != 0U ? weapon->barrage_shot
+                : (event.outcome & fired_maximum_firepower_shot) != 0U ? weapon->maximum_firepower_shot
                 : (event.outcome & fired_charged_shot) != 0U && weapon->charged_shot ? weapon->charged_shot : weapon->shot;
             if (!shot) continue;
-            inputs.push_back({&event, &*shot, offset, next_projectile++});
+            inputs.push_back({&event, &*shot, offset, next_projectile++, weapon->range});
         }
         std::vector<std::optional<Projectile>> prepared(inputs.size());
         std::vector<std::optional<core::Diagnostic>> errors(inputs.size());
@@ -523,19 +549,29 @@ core::Result<void> session_detail::CombatPhases::launch_shots() {
                 const auto& input = inputs[index];
                 const auto& event = *input.event;
                 const auto* shooter = view.find(event.shooter);
-                // DG-05: the shooter's mode flag, on by default and only off without a durability
-                // profile's data saying otherwise; no modelled ability changes it (space-abilities AB-25).
-                const bool allow_diminishing_firepower =
-                    shooter->durability_profile == nullptr || shooter->durability_profile->allow_diminishing_firepower;
+                // DG-05, WLAB-37: a land mode can override the ordinary shooter flag at launch.
+                const bool allow_diminishing_firepower = shooter->allow_target_diminishing_firepower.value_or(
+                    shooter->durability_profile == nullptr || shooter->durability_profile->allow_diminishing_firepower);
                 const auto* target = view.find(event.target);
                 const auto target_radius = detail::projectile_target_radius(view, *shooter, target);
                 if (!target_radius) { errors[index] = target_radius.error(); continue; }
-                // WRA-03 / WWP-48: an object weapon takes its travel limit from
-                // the current targeting range at launch; hardpoint ranges stay independent.
+                // WRA-03 / WWP-48 / WFR-01: an object weapon takes its travel limit from the current targeting range at
+                // launch, an ability's distance or the type's, x (1 + the fire-range bonus); a hardpoint with its own
+                // range travels its fire range (DG-23). A type without a distance keeps the projectile's own.
                 std::optional<ShotProfile> ranged_shot;
-                if (event.weapon == object_weapon && shooter->ability_attack_range) {
-                    ranged_shot = *input.shot;
-                    ranged_shot->max_travel = *shooter->ability_attack_range;
+                if (event.weapon == object_weapon) {
+                    const bool scaled = shooter->range_bonus.raw() != math::Fixed::scale;
+                    const auto authored = shooter->attack_distance();
+                    if (shooter->ability_attack_range || (scaled && authored && authored->raw() > 0)) {
+                        ranged_shot = *input.shot;
+                        ranged_shot->max_travel = *shooter->targeting_range();
+                    }
+                } else if (shooter->fire_range.raw() != math::Fixed::scale && input.range.raw() > 0) {
+                    math::Fixed travel;
+                    if (math::try_multiply(input.range, shooter->fire_range, travel)) {
+                        ranged_shot = *input.shot;
+                        ranged_shot->max_travel = travel;
+                    }
                 }
                 auto projectile = detail::launch_projectile(
                     event, ranged_shot ? *ranged_shot : *input.shot, shooter->owner, allow_diminishing_firepower,
@@ -550,6 +586,7 @@ core::Result<void> session_detail::CombatPhases::launch_shots() {
                     (event.outcome & fired_lucky_shot) != 0U ? ProjectileProfileKind::lucky_shot
                     : (event.outcome & fired_ability_shot) != 0U ? ProjectileProfileKind::ability
                     : (event.outcome & fired_barrage_shot) != 0U ? ProjectileProfileKind::barrage
+                    : (event.outcome & fired_maximum_firepower_shot) != 0U ? ProjectileProfileKind::maximum_firepower
                     : (event.outcome & fired_charged_shot) != 0U ? ProjectileProfileKind::charged_blast : ProjectileProfileKind::ordinary,
                     (event.outcome & fired_lucky_shot) != 0U ? shooter->lucky_holder_type : TypeId{}};
                 if ((event.outcome & fired_charged_shot) != 0U) {
@@ -830,7 +867,11 @@ core::Result<void> session_detail::Tick::deliver_redirected_impact(const EntityI
     remember_damage(unit, hull, shields, attacker);
     record_damage_change(unit, hull, attacker, &staged);
     end_opportunity_marks(unit, false, attacker, staged); // a redirected share was aimed at another unit
-    if (!taken.value().cancelled) notify_retaliation(unit, attacker, hit.amount);
+    if (!taken.value().cancelled) {
+        notify_retaliation(unit, attacker, hit.amount);
+        const auto source = staged.find(attacker);
+        report_sourced_damage(unit, hull, shields, source == staged.end() ? nullptr : &source->second);
+    }
     impl_->end_depleted_defend(unit, tick, taken.value().storm_shield_branch);
     if (taken.value().damage.destroyed_hardpoint) events.push_back(destruction_event(tick,
         EventKind::hardpoint_destroyed, unit.state, *taken.value().damage.destroyed_hardpoint));
@@ -887,7 +928,10 @@ core::Result<void> session_detail::Tick::deliver_area_impact(const Projectile& p
     remember_damage(target->second, hull, shields, projectile.shooter);
     record_damage_change(target->second, hull, projectile.shooter, &staged);
     end_opportunity_marks(target->second, projectile.target == recipient.id, projectile.shooter, staged);
-    if (!taken.value().cancelled) notify_retaliation(target->second, projectile.shooter, hit.value().amount);
+    if (!taken.value().cancelled) {
+        notify_retaliation(target->second, projectile.shooter, hit.value().amount);
+        report_sourced_damage(target->second, hull, shields, source == staged.end() ? nullptr : &source->second);
+    }
     impl_->end_depleted_defend(target->second, tick, taken.value().storm_shield_branch);
     const auto& damage = taken.value().damage;
     if (damage.destroyed_hardpoint) events.push_back(destruction_event(tick,
@@ -1037,6 +1081,10 @@ core::Result<void> session_detail::CombatPhases::apply_direct_impact(const UnitS
     combat_events.push_back(CombatEvent{context_.tick, CombatEventKind::projectile_hit, projectile.shooter,
         projectile.weapon, *flight->hit, hardpoint == hull_target ? no_hardpoint : hardpoint, flight->from,
         flight->contact, taken, projectile.target});
+    // DT-01: only this direct delivery books threat; a deflected, delayed or redirected hit took nothing itself.
+    const auto shooter = staged.find(projectile.shooter);
+    std::tie(combat_events.back().threat_lost, combat_events.back().threat_tracked) = context_.threat_of_hit(
+        target->second, hull_before, shields_before, shooter == staged.end() ? nullptr : &shooter->second);
     const auto& result = outcome.value().damage;
     if (result.destroyed_hardpoint) {
         events.push_back(context_.destruction_event(
@@ -1088,6 +1136,7 @@ core::Result<bool> session_detail::Tick::redirect_projectile_impact(const UnitSt
                 const auto& selected = key.kind == ProjectileProfileKind::lucky_shot ? lucky_shot(*weapon, key.holder)
                     : key.kind == ProjectileProfileKind::ability ? weapon->ability_shot
                     : key.kind == ProjectileProfileKind::barrage ? weapon->barrage_shot
+                    : key.kind == ProjectileProfileKind::maximum_firepower ? weapon->maximum_firepower_shot
                     : key.kind == ProjectileProfileKind::charged_blast && weapon->charged_shot ? weapon->charged_shot : weapon->shot;
                 if (selected) shot = &*selected;
             }
@@ -1536,7 +1585,11 @@ core::Result<void> session_detail::Tick::late_impacts() {
         remember_damage(unit, hull, shields, attacker);
         record_damage_change(unit, hull, attacker, &staged);
         end_opportunity_marks(unit, false, attacker, staged); // a redirected share was aimed at another unit
-        if (!taken.value().cancelled) notify_retaliation(unit, attacker, hit.amount);
+        if (!taken.value().cancelled) {
+            notify_retaliation(unit, attacker, hit.amount);
+            const auto source = staged.find(attacker);
+            report_sourced_damage(unit, hull, shields, source == staged.end() ? nullptr : &source->second);
+        }
         impl_->end_depleted_defend(unit, tick, taken.value().storm_shield_branch);
         if (taken.value().damage.destroyed_hardpoint) events.push_back(destruction_event(tick,
             EventKind::hardpoint_destroyed, unit.state, *taken.value().damage.destroyed_hardpoint));
@@ -1639,7 +1692,10 @@ core::Result<void> session_detail::Tick::late_impacts() {
         remember_damage(target->second, hull_before, shields_before, service.source);
         record_damage_change(target->second, hull_before, service.source, &staged);
         end_opportunity_marks(target->second, service.source != invalid_entity_id, service.source, staged);
-        if (!taken.value().cancelled) notify_retaliation(target->second, service.source, hit.amount);
+        if (!taken.value().cancelled) {
+            notify_retaliation(target->second, service.source, hit.amount);
+            report_sourced_damage(target->second, hull_before, shields_before, &source->second);
+        }
         impl_->end_depleted_defend(target->second, tick, taken.value().storm_shield_branch);
         if (taken.value().damage.destroyed_hardpoint)
             events.push_back(destruction_event(tick, EventKind::hardpoint_destroyed, target->second.state, *taken.value().damage.destroyed_hardpoint));
@@ -1935,7 +1991,12 @@ core::Result<void> session_detail::Tick::service_buzz_droids(UnitStage& staged, 
         remember_damage(target->second, hull_before, shields_before, attacker);
         record_damage_change(target->second, hull_before, attacker, &staged);
         end_opportunity_marks(target->second, attacker != invalid_entity_id, attacker, staged);
-        if (!taken.value().cancelled) notify_retaliation(target->second, attacker, hit.amount);
+        if (!taken.value().cancelled) {
+            notify_retaliation(target->second, attacker, hit.amount);
+            const auto source = staged.find(attacker);
+            report_sourced_damage(target->second, hull_before, shields_before,
+                source == staged.end() ? nullptr : &source->second);
+        }
         impl_->end_depleted_defend(target->second, tick, taken.value().storm_shield_branch);
         if (taken.value().damage.destroyed_hardpoint)
             events.push_back(destruction_event(tick, EventKind::hardpoint_destroyed, target->second.state,

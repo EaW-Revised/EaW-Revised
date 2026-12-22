@@ -887,14 +887,11 @@ Engine::GalacticFreestoreActorFacts Engine::galactic_freestore_selection_batch(
                 if (!b.stages) {
                     if (memo) ++memo->work.stage_preparations;
                     std::vector<gc::PlanetId> sites;
-                    const AllowedProductionSites allowed_sites(input, id);
-                    std::size_t site_index{};
-                    for (const auto& site : input->targets) {
-                        if (memo) ++memo->work.production_sites;
-                        if (const auto allowed = allowed_sites.at(site_index++); !allowed || !allowed.value()) continue;
-                        const auto reach = world->goal_reachable(id, target_id, site.planet, goal_type->reachability);
-                        if (!reach) { b.stage_failure = detail::make_error(authoritative::codes::missing_api, "BTP-U04: stage production-site relation unavailable"); break; }
-                        if (*reach) sites.push_back(site.planet);
+                    if (target_id && upper_case(goal_type->reachability) != "SINGLE_HOP_DISCONNECTED") {
+                        auto listed = world->goal_sites(id, target_id, goal_type->reachability);
+                        if (!listed) b.stage_failure = detail::make_error(authoritative::codes::missing_api, "BTP-U04: stage production-site relation unavailable");
+                        else sites = std::move(*listed);
+                        if (memo) memo->work.production_sites += sites.size();
                     }
                     if (!b.stage_failure) {
                         auto computed = galactic_force_stages(definition, constraints->second.forces, target_id, goal_type->reachability, sites);

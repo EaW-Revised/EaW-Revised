@@ -189,7 +189,12 @@ AI selection, perception, ability and event interfaces identified here.
   to their reserved income, accumulates goal funds and decrements their remaining
   funding time, clamping time to zero. Positive accumulated funding has a minimum
   increment of `0.0001` credits per cycle (code). Cost to completion stays at
-  least the amount already marked for spending.
+  least the amount already marked for spending. The cycle first rebuilds each
+  category's total from its available cash, then adds back what its goals hold
+  (accumulated income and capital contribution). Available cash taken away since
+  the last maintenance, as by a category flush (WGA-24), therefore leaves the
+  category and returns through the WGA-15 residual. A maintenance that runs
+  first restores available cash from total and undoes the flush.
 - **WGA-15** - **debug build, EGA-02**. Fiscal reconciliation compares the ledger
   with actual player credits, including obligations retained from dead goals.
   If template equations changed, category capital is redistributed by the new

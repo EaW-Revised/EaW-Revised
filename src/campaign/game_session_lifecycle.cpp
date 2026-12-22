@@ -1152,7 +1152,13 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
             else if (++impl.gui_clicks_this_tick[command.key.seat] > galactic::max_gui_clicks_per_tick)
                 out.diagnostics.push_back(fail<void>("GUI click dropped: more than " + std::to_string(galactic::max_gui_clicks_per_tick)
                     + " clicks from one seat in one tick (a story click loop?)").error());
-            else if (impl.story_engine) {
+            else if (impl.child && impl.child_story && click->component != galactic::story::close_story_dialog_click
+                && !click->component.starts_with(galactic::story::select_planet_click)
+                && (player == impl.child->conflict.invader || player == impl.child->conflict.defender)) {
+                // WST-37: a battle player's running mode is the story battle, so its plot hears the command bar, not the
+                // galaxy's. A seat outside the battle is still on the galaxy map and takes the path below.
+                impl.child_story->click(player, click->component);
+            } else if (impl.story_engine) {
                 // #10359: the summary closing (WST-84 CLOSE_STORY_DIALOG) rides the click command; it is a STORY_GENERIC, not a click.
                 const bool closed = click->component == galactic::story::close_story_dialog_click;
                 // WST-38: a planet selection rides it too and is a STORY_SELECT_PLANET. The original names no player, so
@@ -1279,6 +1285,7 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
                 || std::holds_alternative<galactic::SaveRequest>(command.payload)
                 || std::holds_alternative<galactic::SeatLeave>(command.payload)
                 || std::holds_alternative<galactic::SeatRejoin>(command.payload)
+                || std::holds_alternative<galactic::SeatKick>(command.payload)
                 || std::holds_alternative<galactic::JoinBattleSide>(command.payload)
                 || std::holds_alternative<galactic::BattleViewReady>(command.payload)) {
                 const auto leaving_player = impl.player(command.key.seat);
@@ -1702,6 +1709,7 @@ core::Result<void> GameSession::reconcile_child_return(StepContext& tick_context
         : plan_tactical_return(context, *out.result, *impl.world().snapshot(),
             impl.child->session.world().outcome()->condition == sim::tactical::VictoryCondition::story_forced);
     if (!planned) { impl.failure = planned.error(); return core::Result<void>::failure(*impl.failure); }
+    to_galactic_players(*impl.world().snapshot(), context, impl.story_factions, planned.value());
     out.result = planned.value().result;
     if (impl.hero_resolver && !context.corruption_mission) for (std::size_t i = 0; i < context.forces.size(); ++i) {
         if (!out.result->forces[i].hero_defeated) continue;

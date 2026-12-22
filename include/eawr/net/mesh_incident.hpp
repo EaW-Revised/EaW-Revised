@@ -27,6 +27,7 @@ inline constexpr std::string_view malformed = "EAWR-NET-1783";   // forged, malf
 inline constexpr std::string_view options = "EAWR-NET-1784";     // invalid roster or incident options
 inline constexpr std::string_view flapping = "EAWR-NET-1785";    // a repeatedly failing pair counts as lost
 inline constexpr std::string_view frozen = "EAWR-NET-1786";      // adaptive timing is frozen at its last agreed delay
+inline constexpr std::string_view kicked = "EAWR-NET-1788";      // the host removed this seat (#11147)
 }
 
 // A report row with this value means the pair has no smoothed round trip yet; a pair whose two ends both say so is unknown,
@@ -67,6 +68,13 @@ struct MeshIncidentOptions {
     // `return_hold` since the incident began (a little longer than the room's hold). Empty: as the other seats.
     std::function<bool()> repair_open;
     std::chrono::milliseconds return_hold{330'000};
+    // The longest the others wait for a missing seat (#11147). A seat that still reaches a majority of the active set (itself
+    // included) counts its pair to a missing one as failed, whatever the repair attempts and the room say, once neither it
+    // nor any seat it reaches has had that one for this long; the majority then removes it at the window's deadline and plays
+    // on. Each missing seat has its own time. A seat that any of them reaches is never given up this way (a player who is
+    // partly back, one broken pair). A seat without a majority (the one that dropped, or an even split) goes on waiting.
+    // Empty: only the evidence above decides.
+    std::optional<std::chrono::milliseconds> drop_after;
     // Smoothed round trip to a remote seat, milliseconds. Empty reads MessageTransport::link_stats.
     std::function<std::optional<std::uint32_t>(PeerIndex)> rtt_ms;
 };
@@ -82,9 +90,21 @@ struct MeshIncidentResult {
     std::string message;
 };
 
-// Wire. Little-endian, bounded; a decode failure is EAWR-NET-1783.
-struct MeshReportFrame { MeshLinkReport report; std::uint32_t elapsed_ms{}; MeshSeats active{}; };
-[[nodiscard]] core::Result<std::vector<std::uint8_t>> encode_mesh_report(const MeshLinkReport&, std::uint32_t elapsed_ms, MeshSeats active);
+// What the disconnect dialog reads of a running incident (#11147). Presentation only.
+struct MeshWaitStatus {
+    MeshSeats missing{};  // seats that neither this one nor any seat it reaches has
+    MeshSeats released{}; // missing seats the players chose to play on without
+    MeshSeats ejected{};  // seats the host is removing
+    std::chrono::milliseconds elapsed{};                  // since the incident began
+    std::optional<std::chrono::milliseconds> remaining;   // until the current window ends
+    bool majority{};      // the seats that are not missing can still decide
+};
+
+// Wire. Little-endian, bounded; a decode failure is EAWR-NET-1783. `released`: see MeshIncident::release; `ejected`:
+// MeshIncident::eject.
+struct MeshReportFrame { MeshLinkReport report; std::uint32_t elapsed_ms{}; MeshSeats active{}, released{}, ejected{}; };
+[[nodiscard]] core::Result<std::vector<std::uint8_t>> encode_mesh_report(const MeshLinkReport&, std::uint32_t elapsed_ms, MeshSeats active,
+    MeshSeats released = 0, MeshSeats ejected = 0);
 [[nodiscard]] core::Result<MeshReportFrame> decode_mesh_report(std::span<const std::uint8_t>);
 // kind is mesh_proposal_kind or mesh_pledge_kind (a pledge echoes the exact topology snapshot, RTT excluded).
 [[nodiscard]] core::Result<std::vector<std::uint8_t>> encode_mesh_decision(std::uint8_t kind, const MeshLossDecision&);
@@ -131,6 +151,23 @@ public:
     [[nodiscard]] std::optional<MeshIncidentResult> take_result();
     // The session finished every agreed departure of the last departure result.
     void settled();
+    // A player chose to play on without these seats (#11147, "Keep the seat open"; drop_after only). The choice travels with
+    // the reports. A seat that neither this one nor any seat it hears reaches is then given up at once and its departure
+    // agreed without waiting for the window to end. A seat that is still reached keeps its place, and the choice about it
+    // lapses. It takes effect on the next service of a running incident; without one, or when it would leave no majority of
+    // the active set, it is ignored.
+    void release(MeshSeats seats);
+    // The host removes these players (#11147, Kick; host only, drop_after only). Unlike release() it takes a seat that is
+    // still reached: the host's reports name it, every seat that hears them counts its own pair to it as lost, and the
+    // ordinary agreement removes it, so all survivors settle it at one tick. A seat that reads its own name in the host's
+    // report leaves with mesh_errors::kicked. Only the host's reports are believed. Refused (ignored) when the others would
+    // be no majority of the active set, and for the host itself. An incident starts for it when none runs.
+    void eject(MeshSeats seats);
+    // Whether eject() would be taken for `seat` now: this seat is the host and the others stay a majority.
+    [[nodiscard]] bool can_eject(PeerIndex seat) const;
+    // Every seat the host removed in this session, as this seat heard it.
+    [[nodiscard]] MeshSeats ejected() const { return ejected_; }
+    [[nodiscard]] std::optional<MeshWaitStatus> wait_status(Time now) const;
     // The active set changed through an ordinary departure (a quit whose batch arrived, a timeout or held agreement; growth when
     // such an agreement is abandoned). Quiet: taken at once. Running with nothing proposed or pledged yet: the policy restarts
     // over the new set (same incident ID, time base and a monotonic report revision). Otherwise ignored: the incident fails
@@ -164,6 +201,10 @@ private:
     // Whether a window that ends now without a decision is followed by another one (see relay_holds, relay_released, repair_open).
     [[nodiscard]] bool return_possible(Time now) const;
     [[nodiscard]] MeshLinkReport local_row(Time now);
+    // Adds to the incident's chosen seats unless that would leave no majority of the active set.
+    void take_release(MeshSeats seats);
+    void take_eject(MeshSeats seats);
+    void give_up_missing(MeshLinkReport& row, Time now);
     [[nodiscard]] core::Result<void> send(PeerIndex to, const std::vector<std::uint8_t>& frame);
     [[nodiscard]] core::Result<void> broadcast(MeshSeats to, const std::vector<std::uint8_t>& frame);
     [[nodiscard]] core::Result<void> begin(Time now, Time elapsed);
@@ -175,6 +216,13 @@ private:
     MeshIncidentOptions options_;
     PeerIndex self_{};
     MeshSeats active_{}, removed_{}, flapping_{}, was_open_{}, send_failed_{};
+    // release(): the seats this incident was asked to give up, those of them nobody reaches (given up now), and a press that
+    // the next service takes.
+    MeshSeats chosen_{}, let_go_{}, choice_{};
+    // eject(): the seats the host removed (ejected_), those this incident acts on (out_, never changed under a pending
+    // decision) and the host's press that the next service takes.
+    MeshSeats ejected_{}, out_{}, ejecting_{};
+    std::array<Time, max_match_seats> reached_{}; // drop_after: when this side last had each seat, in this incident
     std::uint64_t incident_{1}, revision_{};
     unsigned round_{};
     std::optional<bool> extend_; // return_possible, decided once per window

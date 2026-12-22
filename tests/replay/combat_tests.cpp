@@ -2017,6 +2017,8 @@ int main(int argc, char** argv) {
     test_fires_forward();
     test_fixed_scatter_radius();
     test_unit_weapon_targeting_and_muzzles();
+    test_immobile_kept_hardpoint();
+    test_ship_formation_hardpoint();
     test_deploy_pose_weapon_bones();
     test_deploy_pose_checkpoint();
     test_rocket_launch_axis();
@@ -2036,6 +2038,7 @@ int main(int argc, char** argv) {
     test_orders_unseen_target();
     test_orders_regained_target();
     test_hardpoint_orders();
+    test_ship_hardpoint_handoff();
     test_hardpoint_orders_replay();
     test_battle(argv[1], update);
     if (failures != 0) {

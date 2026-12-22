@@ -19,8 +19,14 @@ namespace eawr::units::detail {
 
 [[nodiscard]] std::string trim(std::string_view value);
 
-// AV-05 / WWP-21: the same scaled geometry for movement and combat, with no layer gate.
-[[nodiscard]] core::Result<sim::tactical::Footprint> space_footprint(const std::string& id,
+// AV-05 / WWP-21: the same scaled geometry for movement and combat, with no layer gate. The footprint carries the
+// pair form of the hard extents; bow_extent and beam_extent are the single-axis form (AT-10).
+struct SpaceGeometry {
+    sim::tactical::Footprint footprint;
+    Fixed bow_extent{};
+    Fixed beam_extent{};
+};
+[[nodiscard]] core::Result<SpaceGeometry> space_footprint(const std::string& id,
     const std::optional<Fixed>& scale_factor, const SpaceFootprint& data, core::LoadNoteBuffer& load_notes);
 
 // #71: the X and Y half extents of a model's collision bounds in the bind pose, before

@@ -38,6 +38,14 @@ public:
     std::uint32_t peer_count() const override {
         const std::lock_guard lock(checkpoint_io_mutex()); return native_.peer_count();
     }
+    // The transfer's per-link rate floor and pacer need both: without them every online transfer ran at the transport's
+    // default rate (~125 KB/s per guest, controlled=no ping_ms=-1 in the host log, 12-05).
+    std::optional<LinkStats> link_stats(PeerIndex peer) const override {
+        const std::lock_guard lock(checkpoint_io_mutex()); return native_.link_stats(peer);
+    }
+    SendRateReport set_send_rate_limits(PeerIndex peer, std::uint32_t min_bps, std::uint32_t max_bps) override {
+        const std::lock_guard lock(checkpoint_io_mutex()); return native_.set_send_rate_limits(peer, min_bps, max_bps);
+    }
 private:
     MessageTransport& native_;
 };
@@ -198,6 +206,8 @@ public:
         } catch (const std::exception&) {
             const std::lock_guard lock(mutex); error = worker_error("Checkpoint worker failed.");
         }
+        // The protocol remembers the transport it pinned a link through; that is this stack object, so release before it dies.
+        protocol.detach(transport);
         attached.store(false, std::memory_order_release);
     }
 };

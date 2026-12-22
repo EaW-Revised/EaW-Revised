@@ -33,6 +33,8 @@ struct InstalledCampaignRequest {
     std::string report_path;
     std::string save_loop_directory; // Save and verify every save_every-th tick (default fifth) from save_from on, in this directory.
     std::uint64_t save_every{5}, save_from{5};
+    std::uint64_t save_continue{}; // Then run the loaded game this many ticks and compare its tick hashes with the original's.
+    std::size_t save_continue_workers{}; // The loaded game's worker count (0: the run's own).
     // With live: answer the human seat's open hero menu by taking its n-th buyable row (0 = the first).
     std::optional<std::size_t> hero_choice{};
 };

@@ -87,6 +87,10 @@ struct SquadronProfile {
     math::Fixed formation_min_speed{}; // WMV-48: team container minimum, scaled once; grouping only
     std::optional<math::Fixed> formation_merge_max_speed{}; // WMV-49: unscaled member-type maximum
     bool creates_team{}; // WSQ-05a: a solo craft whose type authors Create_Team has a team, so it idles as a squadron
+    // WSQ-05: a craft that is its own whole container and authors no Create_Team has no team.
+    [[nodiscard]] bool teamless() const noexcept {
+        return !creates_team && members.size() == 1 && members.front() == type_id;
+    }
     friend bool operator==(const SquadronProfile&, const SquadronProfile&) = default;
 };
 

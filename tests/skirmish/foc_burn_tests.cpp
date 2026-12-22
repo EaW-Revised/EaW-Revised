@@ -422,12 +422,14 @@ int main(int argc, char** argv) {
     std::optional<std::uint64_t> burn_start;
     std::optional<std::uint64_t> burn_order;
     std::string burn_order_detail;
+    tactical::PlayerId burn_player{};
     std::size_t abandoned = 0;
     for (const auto& event : first.plans.plans) {
         if (event.plan == "burnunits" && event.event == "started" && !burn_start) burn_start = event.tick;
         if (event.plan == "burnunits" && event.event == "order" && !burn_order) {
             burn_order = event.tick;
             burn_order_detail = event.detail;
+            burn_player = event.player;
         }
         if (burn_start && event.event == "abandoned" && event.tick < *burn_start + 30) ++abandoned;
     }
@@ -486,10 +488,54 @@ int main(int argc, char** argv) {
     }
     std::set<eawr::sim::EntityId> kept;
     for (const auto& [key, ids] : held_by_running_plan) kept.insert(ids.begin(), ids.end());
-    std::string missing;
-    for (const auto id : first.empire_ships_at_order) {
-        if (!ordered_units.contains(id) && !kept.contains(id)) missing += ' ' + std::to_string(id);
+    // WTA-24 / EX-12: a ship that a plan released into a locked order (the stock damage response
+    // moves a badly hit unit away, locks that move and releases it) stays out of the free store until
+    // the move is over, so the collect leaves it. The free store's own service shows it: every line
+    // since the ship's last plan ended, up to the order, reads it ineligible. It joins a later burn
+    // order once the lock is over.
+    std::map<eawr::sim::EntityId, std::uint64_t> left_plan;
+    std::map<std::string, std::set<eawr::sim::EntityId>> plan_members;
+    for (const auto& event : first.plans.plans) {
+        if (!burn_order || event.tick > *burn_order || event.plan == "burnunits") continue;
+        const auto key = std::to_string(event.player) + '/' + event.plan + '/' + event.goal + '/' + event.target;
+        if (event.event == "produced") {
+            const auto members = bracketed(event.detail);
+            plan_members[key].insert(members.begin(), members.end());
+        }
+        if (event.event == "finished" || event.event == "failed" || event.event == "abandoned") {
+            for (const auto id : plan_members[key]) left_plan[id] = event.tick;
+            plan_members.erase(key);
+        }
     }
+    std::map<eawr::sim::EntityId, std::pair<std::size_t, bool>> service; // lines since its last plan, any eligible
+    for (const auto& event : first.plans.plans) {
+        if (!burn_order || event.tick > *burn_order || event.event != "freestore_unit" || event.player != burn_player
+            || !event.target.starts_with("OBJECT_")) continue;
+        const auto id = static_cast<eawr::sim::EntityId>(std::strtoull(event.target.c_str() + 7, nullptr, 10));
+        if (const auto left = left_plan.find(id); left != left_plan.end() && event.tick <= left->second) continue;
+        auto& seen = service[id];
+        ++seen.first;
+        seen.second = seen.second || event.detail.starts_with("eligible=1");
+    }
+    std::string missing;
+    std::string locked_out;
+    std::string never_ordered;
+    for (const auto id : first.empire_ships_at_order) {
+        if (ordered_units.contains(id) || kept.contains(id)) continue;
+        const auto seen = service.find(id);
+        if (seen == service.end() || seen->second.first == 0 || seen->second.second) {
+            missing += ' ' + std::to_string(id);
+            continue;
+        }
+        locked_out += ' ' + std::to_string(id);
+        const bool later = std::any_of(first.plans.plans.begin(), first.plans.plans.end(), [&](const auto& event) {
+            return event.plan == "burnunits" && event.event == "order" && event.tick > *burn_order
+                && bracketed(event.detail).contains(id);
+        });
+        if (!later) never_ordered += ' ' + std::to_string(id);
+    }
+    std::cout << "WTA-24: ships out of the free store at the burn order:" << (locked_out.empty() ? " none" : locked_out) << '\n';
+    expect(never_ordered.empty(), "a ship out of the free store at the first burn order joins a later one:" + never_ordered);
     // EX-12 / PL-21 / PL-45: collect the available population; neither the call nor
     // the burn plan requires a surviving free squadron. Retained TaskForces keep
     // all their produced teams, including the bombing run's bombers and fighters.

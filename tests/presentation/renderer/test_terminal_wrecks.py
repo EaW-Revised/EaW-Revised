@@ -211,6 +211,7 @@ struct SpacePopulation {
     std::vector<std::set<std::uint32_t>> live_script_hidden_meshes_;
     std::vector<std::optional<sim::math::Mat3x4>> live_transforms_;
     std::vector<std::optional<std::size_t>> live_clips_, live_alternate_clips_;
+    std::map<std::size_t, int> capture_clips_;
     std::vector<std::shared_ptr<const animation::Player>> clips_;
     std::vector<std::vector<animation::BonePose>> contact_bones_;
     std::vector<std::uint8_t> clip_effects_;

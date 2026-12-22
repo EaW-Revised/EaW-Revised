@@ -7,6 +7,7 @@
 #include "eawr/net/transport.hpp"
 #include "eawr/presentation/ui/net_perf.hpp"
 
+#include <chrono>
 #include <functional>
 #include <filesystem>
 #include <cstdint>
@@ -31,7 +32,7 @@ namespace eawr::presentation::godot_backend {
 // than the notice delay (MP-33: a message, never a pause). running: ticks flow. departed: another human seat left by an
 // agreed departure and the match continues. ended: finished, left, lost or desynchronized (see reason).
 enum class GalacticLanPhase { connecting, waiting_for_peer, running, departed, ended };
-enum class GalacticLanReason { none, completed, local_left, link_lost, stalled, desync, failed };
+enum class GalacticLanReason { none, completed, local_left, link_lost, stalled, desync, failed, removed };
 
 // Hot join PR A: the dropped player's own return, as the Rejoin entry and its progress screen read it. Presentation only: nothing
 // here reaches the simulation, a hash, a save or the wire. `none` outside a rejoin; `waiting` = the player pressed Rejoin and the
@@ -49,6 +50,27 @@ struct GalacticLanRejoin {
     std::uint64_t elapsed_ms{};   // since this rejoin began (the Rejoin press or the first automatic attempt)
     std::uint64_t synced_count{}; // rejoins completed in this match, the agreed tick the last one ended at and how long it took
     std::uint64_t synced_tick{}, synced_elapsed_ms{};
+};
+
+// #11147: one remote player still in the match, as the disconnect dialog shows them.
+struct GalacticLanPeerWait {
+    net::PeerIndex peer{};
+    bool waited{};             // the shared clock waits for this player
+    bool lost{};               // no link to them (in an online room: nobody else reaches them either)
+    std::uint64_t silent_ms{}; // since anything was last heard from a waited or lost player (0 for the others)
+    std::uint64_t lost_ms{};   // since a lost player's loss was seen
+    bool down{};               // this seat has no open link to them (lost, or only this seat's pair is broken)
+    bool can_kick{};           // the host may remove this waited or lost player now (remove_player)
+    friend bool operator==(const GalacticLanPeerWait&, const GalacticLanPeerWait&) = default;
+};
+// #11147: the facts of the disconnect dialog. Presentation only: nothing here reaches the simulation, a hash or a save.
+struct GalacticLanDisconnect {
+    std::uint64_t waited_ms{}; // how long the match has stood still (0: it runs)
+    std::vector<GalacticLanPeerWait> peers;    // every remote player still in the match
+    std::optional<std::uint64_t> remaining_ms; // until the match goes on without the lost players (online room)
+    bool can_keep_open{};                      // keep_seats_open() works now: some player is reached by nobody
+    bool keeping_open{};                       // somebody chose it: the players are agreeing
+    bool removing{};                           // the host is removing a player: the players are agreeing
 };
 
 struct GalacticLanClockRefusal {
@@ -70,6 +92,10 @@ struct GalacticLanView {
     std::optional<net::GalacticRecoveryAnchor> recovery_anchor;
     std::string recovery_refusal;
     GalacticLanRejoin rejoin;
+    GalacticLanDisconnect disconnect;
+    // #11147: seats whose player the host removed, in the order this peer heard of them; they may not come back.
+    std::vector<sim::SeatId> removed_by_host;
+    bool may_remove{};     // this peer is the host of an online room of three or more: remove_player works
     bool recovery_ended{}; // The match ended because recovery quarantined this peer (the refusal is why), not a plain quit.
     bool clock_paused{}; // Current agreed player pause, excluding the child-owned strategic hold.
     std::uint64_t clock_change_tick{};
@@ -107,6 +133,24 @@ struct GalacticLanView {
         || view.phase == GalacticLanPhase::departed;
 }
 
+// #11147: a peer silent this long counts as dropped even while its link still reads open.
+inline constexpr std::uint64_t galactic_lan_silent_ms = 30'000;
+// #11147 (owner 12-21): how long the disconnect dialog offers its choice before the match goes on by itself.
+inline constexpr std::chrono::seconds galactic_lan_drop_wait{60};
+
+// #11147: the pair-loss options of an online room of three or more, from the hooks the lobby filled in. A galactic match gives
+// a missing player up 55 s after the loss, removes the seat when the 60 s window ends (the disconnect dialog's countdown) or at
+// once when a player chooses to keep the seat open, and leaves the room's seat for their Rejoin. Skirmish goes on waiting for
+// the room, as before.
+[[nodiscard]] inline net::MeshIncidentOptions online_room_mesh(net::MeshIncidentOptions mesh, const bool galactic) {
+    if (galactic) {
+        // The window is the repair grace and the agreement's 10 s decision window; the seat is given up 5 s before its end.
+        mesh.repair_grace = galactic_lan_drop_wait - std::chrono::seconds{10};
+        mesh.drop_after = galactic_lan_drop_wait - std::chrono::seconds{5};
+    }
+    return mesh;
+}
+
 struct GalacticLanOptions {
     net::GalacticClockPolicy clock_policy{net::GalacticClockPolicy::limited};
     // One entry per transport peer, in peer-index order; may_submit false makes a peer an observer.
@@ -115,6 +159,8 @@ struct GalacticLanOptions {
     // Standalone driver only: production configures the session before lobby setup.
     // Recovery carries the agreed delay; a pending transition refuses a frontier.
     bool adaptive_timing{};
+    // Standalone driver only, as above: the room mesh of three or more peers (the lobby configures it in production).
+    std::optional<net::MeshIncidentOptions> mesh;
     // Replaces the transport's measured round trip for the host's delay policy (qualification and tests); empty reads
     // MessageTransport::link_stats. Diagnostics and timing only.
     std::function<std::optional<std::uint64_t>(net::PeerIndex)> adaptive_rtt_ms;
@@ -138,8 +184,14 @@ struct GalacticLanOptions {
     std::function<unsigned()> recovery_repair_refusal;
     // Over the relay: the room has released this peer's seat, so no repair attempt is made on its behalf any more.
     std::function<bool(net::PeerIndex)> recovery_peer_released;
-    // How long one repair attempt lasts before the next starts, and how long after a loss attempts go on (the relay holds a lost
-    // seat for 300 s; this is a little longer). Milliseconds of the driver's clock.
+    // Over the relay: the room reports this peer's player attached now.
+    std::function<bool(net::PeerIndex)> recovery_peer_attached;
+    // #11147: the host of an online room only: the room denies this peer's identity from now on (room_kick). Empty: this
+    // peer cannot remove players (a guest, a LAN match, a match of two).
+    std::function<void(net::PeerIndex)> kick_seat;
+    // How long one repair attempt lasts before the next starts, and how long after a loss attempts go on. After that a new
+    // stretch starts when the room shows a missing player attached again (#11147: the room holds the seat with no time
+    // limit). Milliseconds of the driver's clock.
     std::uint64_t repair_cycle_ms{30'000}, repair_hold_ms{330'000};
     // Qualification only (the rejoin acceptance run): closes every link of this peer at once, as a lost network would.
     std::function<void()> acceptance_drop_links;
@@ -212,6 +264,15 @@ public:
     // the other players and asks the lowest connected one for the agreed base; completion is the refusal or the publication, as
     // request_recovery. A two-player match refuses (a link split of two players continues as two campaigns). Thread-safe.
     [[nodiscard]] std::future<net::GalacticRecoveryRefusal> request_rejoin();
+    // #11147: "Keep the seat open" on the disconnect dialog. Every player the online room has lost (nobody left reaches them,
+    // view().disconnect) is given up at once and their seats stay free; the others agree on it and go on. A player somebody
+    // still reaches keeps the seat. Thread-safe; nothing without a lost player.
+    void keep_seats_open();
+    // #11147: the host removes the player of `seat` (Kick on the disconnect dialog, Remove on a free seat). A player still
+    // seated is given up by the agreement first, also while others reach them; then the removal is one agreed command,
+    // the relay denies that identity and the seat stays free. Thread-safe; nothing on a peer that may not remove
+    // (view().may_remove), for its own seat, or when the others would be no majority.
+    void remove_player(sim::SeatId seat);
     // Qualification only: close this peer's links on the next owner pass; `hold_repair` also stops the automatic reconnection
     // until acceptance_release_repair(), so the Rejoin entry is what brings the player back.
     void acceptance_drop_links(bool hold_repair);

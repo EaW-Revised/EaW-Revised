@@ -41,6 +41,8 @@ struct CompactPlayerRow {
     bool wide{};              // the name column's text may run on through the faction column (a faction line)
     std::int64_t player{};    // the player id the line stands for (a test hook; zero when none)
     bool has_team{};
+    std::string action;       // a button on the line with this caption (empty: none); `action_id` comes back when pressed
+    std::int64_t action_id{};
     friend bool operator==(const CompactPlayerRow&, const CompactPlayerRow&) = default;
 };
 

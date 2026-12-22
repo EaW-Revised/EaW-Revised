@@ -168,8 +168,8 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
             Arithmetic arithmetic;
             // WLPA-97: a pair the sweep held in the latest step still meets, whatever the prediction says (the prediction stops
             // at the next path node, the step may turn the corner after it), so the row that owns the hold is kept.
-            proposal.predicts = pairs.collision_test(arithmetic, a, b, pairs.settings)
-                || pair_blocker_[x] == b.object || pair_blocker_[y] == a.object;
+            proposal.predicts = !boards(a, b) && (pairs.collision_test(arithmetic, a, b, pairs.settings)
+                || pair_blocker_[x] == b.object || pair_blocker_[y] == a.object);
             proposal.score = arithmetic.length(arithmetic.sub(a.position, b.position));
             // LE-OCCUPY: a pad has no squad; its heading is its own fixed pose.
             const auto first_facing = a.pad ? a.facing : state_.squads[a.squad].facing;
@@ -1122,7 +1122,7 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
                 const auto& b = bodies_[j];
                 // LE-OCCUPY: a pad only ever meets a moving body; an idle body beside a pad has nothing to resolve (project
                 // choice: nothing authored says an idle body must leave a pad, and the pad cannot be pushed away).
-                if ((a.pad || b.pad) && !a.moving && !b.moving) return;
+                if (((a.pad || b.pad) && !a.moving && !b.moving) || boards(a, b)) return;
                 if (!discovery.collision_test(arithmetic, a, b, profile)) return;
                 LandContact c; c.first = a.object; c.second = b.object;
                 c.kind = a.moving && b.moving ? LandContactKind::moving_moving

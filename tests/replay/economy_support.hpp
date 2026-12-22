@@ -78,6 +78,7 @@ void test_paused_frame_checkpoint();
 void test_live_paused_frame_reinforcement();
 void test_paused_frame_widens_drop_area();
 void test_paused_frame_reveal_follows_story_ally();
+void test_story_reinforcement_block();
 void test_arrival_widens_drop_area();
 void test_pending_victory_reinforcement();
 [[nodiscard]] tactical::MotionTable arrival_lane_motion();

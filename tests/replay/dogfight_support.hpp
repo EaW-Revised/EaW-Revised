@@ -60,6 +60,7 @@ void test_fight_end();
 void test_spin_in_dogfight();
 void test_avoidance();
 void test_intercepted();
+void test_order_clears_member_targets();
 void test_retarget_clears_the_hardpoint();
 void test_bomber_hardpoint_approach();
 void test_group_move();
@@ -67,6 +68,7 @@ void test_group_escort();
 void test_solo_group_move();
 void test_group_move_lanes();
 void test_solo_team_idle();
+void test_teamless_idle_off_map();
 
 struct Order {
     tactical::PlayerId player{};

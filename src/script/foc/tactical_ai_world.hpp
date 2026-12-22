@@ -6,6 +6,7 @@
 #include "eawr/sim/tactical/fighters.hpp"
 #include "ai_mode.hpp"
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <mutex>
@@ -13,7 +14,7 @@
 namespace eawr::script::foc::detail {
 // SOS-42: one row projection for completed publications and in-tick copies.
 inline ViewUnit build_view_row(const tactical::UnitState& unit, const tactical::TacticalInstance* instance,
-    math::Fixed damage_rate = {}, std::optional<math::Fixed> time_till_dead = {}) {
+    math::Fixed damage_rate = {}, std::optional<math::Fixed> time_till_dead = {}, bool damage_tracking = false) {
     const auto fraction = [](math::Fixed part, math::Fixed whole) {
         if (whole.raw() <= 0) return LuaNumber(0);
         return numeric::from_fixed(part) / numeric::from_fixed(whole);
@@ -29,6 +30,7 @@ inline ViewUnit build_view_row(const tactical::UnitState& unit, const tactical::
     entry.order = unit.order.kind;
     entry.order_target = unit.order.target;
     entry.order_issued = unit.order.issued_tick;
+    entry.damage_tracking = damage_tracking;
     if (instance != nullptr) {
         entry.team = instance->team;
         entry.visible_to = instance->visible_to;
@@ -254,7 +256,7 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
         const auto* profile = published ? world.durability().find(unit.type_id) : nullptr;
         const auto health = profile && profile->damage_tracking ? world.durability_state(unit.entity_id) : std::nullopt;
         auto entry = build_view_row(unit, published, health ? health->damage_rate : math::Fixed{},
-            health ? tactical::time_to_death(*profile, *health) : std::nullopt);
+            health ? tactical::time_to_death(*profile, *health) : std::nullopt, profile && profile->damage_tracking);
         const auto squadron = std::lower_bound(squadrons.begin(), squadrons.end(), unit.entity_id,
             [](const tactical::Squadron& row, sim::EntityId id) { return row.container < id; });
         if (squadron != squadrons.end() && squadron->container == unit.entity_id) {
@@ -307,22 +309,32 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
       }
     });
     if (!prepared) throw std::runtime_error("AI world view preparation failed: " + prepared.error().message);
-    // The carried passengers (and a company's members), each riding with its transport.
+    // The carried passengers (and a company's members), with their transport's owner and visibility. EX-63: each stays where
+    // it was taken in (held_at), or for one the setup already carries, at its transport's setup position; a member where
+    // its company is.
+    const auto& setup_units = world.initial_setup().units;
     for (std::size_t index = 0; index < carried.size(); ++index) {
         if (carried[index].empty()) continue;
         const auto& transport = view->units[index];
-        const auto add = [&](auto&& self, const std::vector<tactical::CarriedObject>& objects, sim::EntityId company) -> void {
-            for (const auto& object : objects) {
+        const auto placed = std::find_if(setup_units.begin(), setup_units.end(),
+            [&](const tactical::UnitState& unit) { return unit.entity_id == transport.id; });
+        const auto setup_position = placed != setup_units.end() ? placed->position : transport.position;
+        const auto add = [&](auto&& self, const std::vector<tactical::CarriedObject>& objects, sim::EntityId company,
+            const sim::math::Vec3& around) -> void {
+            for (std::size_t order = 0; order < objects.size(); ++order) {
+                const auto& object = objects[order];
+                const auto held = object.held_at.value_or(around);
                 ViewUnit row;
                 row.id = object.entity_id; row.type = object.type_id; row.owner = transport.owner; row.team = transport.team;
-                row.position = transport.position; row.rotation = transport.rotation; row.visible_to = transport.visible_to;
+                row.position = held; row.rotation = transport.rotation; row.visible_to = transport.visible_to;
                 row.carrier = transport.id;
                 row.company = company;
+                row.carried_order = static_cast<std::uint32_t>(order);
                 view->passengers.push_back(std::move(row));
-                self(self, object.members, object.entity_id);
+                self(self, object.members, object.entity_id, held);
             }
         };
-        add(add, carried[index], sim::EntityId{});
+        add(add, carried[index], sim::EntityId{}, setup_position);
     }
     std::sort(view->passengers.begin(), view->passengers.end(), [](const ViewUnit& left, const ViewUnit& right) { return left.id < right.id; });
     // SSU-03: the small hidden-upgrade list supplies Lua references; no extra live-entity pass.
@@ -367,7 +379,7 @@ inline std::shared_ptr<const WorldView> build_turn_view(const sim::PartitionExec
             const auto range = sim::partition_range(partition, turn.rows.size());
             for (auto index = range.begin; index < range.end; ++index) {
                 const auto& row = turn.rows[index];
-                auto entry = build_view_row(row.state, &row.published, row.damage_rate, row.time_till_dead);
+                auto entry = build_view_row(row.state, &row.published, row.damage_rate, row.time_till_dead, row.damage_tracking);
                 entry.attack_target = row.attack_target;
                 entry.moving = row.moving;
                 entry.formation_target = row.formation_target;

@@ -247,6 +247,9 @@ std::vector<eawr::vfs::MountSpec> overlay(const Overlay& folder, bool tiny, cons
             "<?xml version=\"1.0\" ?>\n<Story_Mode_Plots>\n\t<Active_Plot>Story_Underworld_M02_SPACE.xml</Active_Plot>\n</Story_Mode_Plots>\n");
         write_text(folder.directory / "xml" / "story_underworld_m02_space.xml", "<?xml version=\"1.0\" ?>\n<Story>\n"
             + event("Tiny_Begin", "STORY_ELAPSED", {"0"}, "ENABLE_VICTORY", {"0"})
+            + event("Tiny_No_Fog", "STORY_ELAPSED", {"1"}, "ENABLE_FOW", {"0"})
+            + event("Tiny_No_Reinforce", "STORY_ELAPSED", {"1"}, "DISABLE_REINFORCEMENTS", {"1"})
+            + event("Tiny_Reinforce_Again", "STORY_ELAPSED", {"2"}, "DISABLE_REINFORCEMENTS", {"0", "Underworld"})
             + event("Tiny_Win", "STORY_ELAPSED", {"3"}, "VICTORY", {"Underworld"})
             + event("Tiny_Flag", "STORY_VICTORY", {"Underworld"}, "SET_FLAG", {"Underworld_Mission_02_Win", "1"})
             + (change_type.empty() ? std::string{} : event("Tiny_Change", "STORY_ELAPSED", {"1"}, "CHANGE_OWNER", {change_type, "Rebel"}))
@@ -285,7 +288,7 @@ void story_battle(bool tiny) {
     for (const auto& seat : installed.options.seats) if (seat.kind == gc::SeatKind::human) human = seat.seat_id;
     must(game->submit({{game->completed_tick(), human, 1}, gc::LaunchFromSurface{{tyber}, 0, 0}}));
     std::vector<std::string> presented;
-    bool battled{}, held{}, blocked{}, ended{}, starts_when_loaded{};
+    bool battled{}, held{}, blocked{}, ended{}, starts_when_loaded{}, unfogged{}, both_grounded{}, one_allowed{};
     std::optional<cp::BattleResult> result;
     int after_end = 0;
     std::uint64_t sequence = 1, reported_line = 0, speech_reports = 0;
@@ -315,6 +318,12 @@ void story_battle(bool tiny) {
             battled = true;
             if (game->conflict()) starts_when_loaded = cp::linked_battle_starts_when_loaded(*game->conflict());
             held = held || battle->story_world().victory_waits > 0;
+            unfogged = unfogged || battle->story_world().fog_off;
+            const auto& grounded = battle->story_world().reinforcement_blocked;
+            const bool rebel_grounded = std::binary_search(grounded.begin(), grounded.end(), rebel);
+            const bool underworld_grounded = std::binary_search(grounded.begin(), grounded.end(), underworld);
+            both_grounded = both_grounded || (rebel_grounded && underworld_grounded);
+            one_allowed = one_allowed || (both_grounded && rebel_grounded && !underworld_grounded);
             const auto& blocks = battle->story_world().retreat_blocked;
             blocked = blocked || (std::binary_search(blocks.begin(), blocks.end(), rebel) && std::binary_search(blocks.begin(), blocks.end(), underworld));
             if (!tiny && battle->completed_tick() > 3600) break;
@@ -329,6 +338,9 @@ void story_battle(bool tiny) {
     const auto& story = *game->story_engine();
     if (tiny) {
         expect(ended && result && result->winner == underworld, "WGS-130: the plot's VICTORY ends the battle for the Underworld");
+        expect(unfogged, "WST-42: the plot's ENABLE_FOW 0 switches the battle's fog off");
+        expect(both_grounded && one_allowed,
+            "WST-43: DISABLE_REINFORCEMENTS with no faction blocks both sides, and 0 with a faction allows that side again");
         expect(story.flag("Underworld_Mission_02_Win") == std::optional<std::int64_t>(1)
                 && story.triggered(plot_name, "TEST_MISSION_TWO_WON"),
             "WST-62: the mission's win flag reaches the galactic plots");

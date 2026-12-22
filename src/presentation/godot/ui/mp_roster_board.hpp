@@ -12,6 +12,7 @@
 #include <godot_cpp/classes/control.hpp>
 #include <godot_cpp/classes/nine_patch_rect.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
+#include <godot_cpp/classes/theme.hpp>
 #include <godot_cpp/variant/rect2.hpp>
 #include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/variant/vector2.hpp>
@@ -32,11 +33,13 @@ namespace eawr::vfs { class Vfs; }
 namespace eawr::presentation::godot_backend {
 
 class EawrHudButton;
+class EawrUiButton;
 
 // The in-match player list as the mod's own production-tray family draws it (docs/ui/mp-match-hud.md): the frame art and the
 // text look come from the mounted command bar, the placement from the layered Data/XML/RevisedMpRoster.xml. One board draws
 // both the skirmish roster (strip and P panel) and the galaxy map's Players list; a mode only composes the lines.
-// Display only: every control ignores the pointer, nothing here reads or changes the simulation.
+// Every control ignores the pointer except a line's action button (CompactPlayerRow::action), whose press the mode reads
+// with take_action(); nothing here reads or changes the simulation.
 class MpRosterBoard final {
 public:
     enum class Kind : std::uint8_t { strip, panel, galaxy };
@@ -62,6 +65,7 @@ public:
         std::size_t max_rows{8};
         godot::String header;
         Host* host{};
+        godot::Ref<godot::Theme> action_theme; // the kit theme of the action buttons; only lines with an action need it
     };
 
     // Loads the layered definition and the tray look from the mounted skin. False (with the reason in `diagnostics`) when no file
@@ -74,6 +78,8 @@ public:
 
     void show(const Show& request);
     void hide();
+    // The `action_id` of an action button pressed since the last call.
+    [[nodiscard]] std::optional<std::int64_t> take_action();
     [[nodiscard]] bool visible() const { return group_ && group_->is_visible(); }
     [[nodiscard]] godot::Rect2 rect() const { return rect_; }
     [[nodiscard]] std::string report_json() const;
@@ -82,6 +88,8 @@ private:
     struct Row {
         std::array<EawrHudButton*, 5> columns{};
         godot::ColorRect* chip{};
+        EawrUiButton* action{}; // built when the line first has one
+        std::int64_t action_id{};
     };
 
     FontProvider* fonts_{};

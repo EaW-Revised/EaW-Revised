@@ -149,7 +149,8 @@ Rules for the adapters of the missing names above; the wiki page "Lua Commands" 
   remake asks the story batch for an object the completed world does not hold yet.
   `Is_Corrupted` answers whether the planet is corrupted. `Force_Test_Space_Conflict` works only
   for fleets and planets (a script error otherwise). `Set_Check_Contested_Space(flag)` takes
-  exactly one boolean. `Mark_Parent_Mode_Object_For_Death` is a script error on a dead object. The
+  exactly one boolean; a galactic story script binds it, and the flag holds from that call in the
+  step's order, so it covers an `Activate_Ability` made between a false and a true (WGCH-160). `Mark_Parent_Mode_Object_For_Death` is a script error on a dead object. The
   wiki's remaining GC-only notes (`FindPlanet`, `Get_All_Planets`, `Release_Credits_For_Tactical`, the
   effect of `Invade` outside the campaign) were not read.
 - **GA-07 `Resume_Hyperspace_In()`** takes no argument and releases the held hyperspace-arrival

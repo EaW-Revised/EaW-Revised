@@ -277,7 +277,7 @@ documented residual; rotating coturn's shared secret would end every live alloca
 | Relay `Kind` 34..49 | 16 (14 used, 48..49 spare) | room open/opened, attach/attached, roster, signal, forwarded, leave, release, kick, lock, reattach, closed, ack. 1..12 base, 13..19 ticket E, 20..33 ticket I are taken. The server's request routing needs an explicit range check for these (ticket I review found a `kind >= 20` predicate). |
 | `TcpMessage` 15..18 | 4 | GNS mesh controls on host streams: pair grant, member vacated, pair report (open/failed/lost), mesh ready. The existing `mesh_pair` (12) is reused for the pair handshake. GNS-only bodies; TCP refuses them. |
 | Lockstep app kinds | 4 | 82 link report (63 bytes: per remote open/lost and smoothed RTT, plus the sender's active set; feeds both the pair-loss decision and adaptive timing), 83 pair-loss proposal, 84 pledge, 85 confirmation (section 3; slice N4 split the sealed decision into proposal, pledge and confirmation). 80..81 are taken by the LAN credential delivery (`lan_credentials_kind`). |
-| `EAWR-NET-1778..1789` | 12 | slice N4, pair loss in battle. Emitted: 1778 you left (excluded or isolated), 1780 no majority/decider, 1781 decision without confirmation, 1782 overlapping second loss, 1783 malformed or unexpected mesh control, 1784 invalid mesh options. Declared in `mesh_errors` and not emitted by N4 (the survivors' notice, the flapping hold-down and the timing freeze are not failures): 1779, 1785, 1786. 1787 is the online match's "the service issues no room codes" (a host that can only be joined by code, such as the online test kit, fails at once on a `room_aliases=0` service; the lobby screen joins through the room list and does not require a code). 1788..1789 are spare. The staging refusals reuse 1762 (pair unreachable) and 1764 (mesh incomplete) through two new `LobbyReason` values. |
+| `EAWR-NET-1778..1789` | 12 | slice N4, pair loss in battle. Emitted: 1778 you left (excluded or isolated), 1780 no majority/decider, 1781 decision without confirmation, 1782 overlapping second loss, 1783 malformed or unexpected mesh control, 1784 invalid mesh options. Declared in `mesh_errors` and not emitted by N4 (the survivors' notice, the flapping hold-down and the timing freeze are not failures): 1779, 1785, 1786. 1787 is the online match's "the service issues no room codes" (a host that can only be joined by code, such as the online test kit, fails at once on a `room_aliases=0` service; the lobby screen joins through the room list and does not require a code). 1788 is "you were removed by the host" (the Kick of a galactic match); 1789 is spare. The staging refusals reuse 1762 (pair unreachable) and 1764 (mesh incomplete) through two new `LobbyReason` values. |
 | EAWR-NET-1760..1779 | 20 | room service: unknown/closed room, capability, slot reserved/expired/full, locked, not a member, kicked, room budget, reattach refused, roster mismatch; client: pair unreachable direct and relay, pair handshake timeout, mesh incomplete at Start, pair lost in battle, repair failed, departure selected for pair loss, invalid room size. `LobbyReason` values for the new staging refusals take numbers from this range. |
 
 ## 3. Client: GnsTransport with N peers
@@ -474,6 +474,12 @@ steady play is rejected: sealed batches are not signed per sender, so a forwarde
 alter another seat's commands. (The existing departure recovery already relays a
 departed seat's retained batches among survivors once, inside its bounded protocol.)
 
+**Host removal (galactic matches).** The host's link report may name seats it removes (`MeshIncident::eject`). Only reports from
+the host's own authenticated pair are believed. Every receiver counts its pair to a named seat as failed and releases that seat's
+reports in the policy, so the ordinary majority selection, pledge and confirmation remove it; the named seat leaves with
+`EAWR-NET-1788`. A removal that would leave no majority of the active set is ignored. The report frame carries the mask beside
+the released one.
+
 ### Host loss (owner decision 4: no host migration)
 
 - **Before Lock:** host loss closes staging for everyone; the service closes the room
@@ -543,7 +549,7 @@ Landed in `include/eawr/net/mesh_incident.hpp`, `src/net/mesh_incident.cpp`, `Lo
   seat a confirmation named. A decider that goes silent without closing its links ends the same way at the same deadlines. Every
   wait is bounded, so no seat hangs. `mesh_session_tests` (`decider_loss_ends_the_match`) pins the codes through `LockstepSession`.
 - **Relay churn (legacy EAWR-4021).** On a relay that keeps dropping pairs, a pair goes silent while still reading open, its watchdog
-  closes it 15 s later and the redial takes a few seconds, so an incident easily runs the whole 40 s window. Three rules keep that
+  closes it 15 s later and the redial takes a few seconds, so an incident easily runs the whole window (40 s; 60 s in a galactic room). Three rules keep that
   from ending the match for everyone (`mesh_cascade_tests`: nine seats, silent pairs, a model of the transport's repair deadline):
   (1) a *restoration* removes nobody, so a pair lost while it is pending does not break it (the loss opens the next incident), and a
   seat whose own view of some pair is older than the decider's snapshot (that pair is silent towards it) still pledges it;

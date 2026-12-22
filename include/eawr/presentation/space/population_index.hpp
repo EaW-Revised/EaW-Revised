@@ -34,10 +34,14 @@ public:
             row.hull.clear();
             row.clips.clear();
         }
+        shipless_.clear();
         for (std::size_t index = 0; index < pieces.size(); ++index) {
             const auto& piece = pieces[index];
             ++work_.rebuilt_pieces;
-            if (!piece.live || *piece.live >= ships) continue;
+            if (!piece.live || *piece.live >= ships) {
+                shipless_.push_back(index);
+                continue;
+            }
             auto& row = rows_[*piece.live];
             row.pieces.push_back(index);
             row.entities.push_back(piece.instance.entity_id);
@@ -54,10 +58,14 @@ public:
     void append(const std::size_t ships, const Pieces& pieces, const std::size_t first_piece, const Clips& clips,
                 const std::size_t first_clip, const Hull& hull) {
         rows_.resize(ships);
+        while (!shipless_.empty() && shipless_.back() >= first_piece) shipless_.pop_back();
         for (std::size_t index = first_piece; index < pieces.size(); ++index) {
             const auto& piece = pieces[index];
             ++work_.rebuilt_pieces;
-            if (!piece.live || *piece.live >= ships) continue;
+            if (!piece.live || *piece.live >= ships) {
+                shipless_.push_back(index);
+                continue;
+            }
             auto& row = rows_[*piece.live];
             row.pieces.push_back(index);
             row.entities.push_back(piece.instance.entity_id);
@@ -66,6 +74,27 @@ public:
         for (std::size_t index = first_clip; index < clips.size(); ++index) {
             if (clips[index].ship < ships) rows_[clips[index].ship].clips.push_back(index);
         }
+    }
+    // The pieces a frame has to visit: those of the ships `shown` accepts and every piece without a
+    // ship, in ascending piece order (the order a walk over all pieces would meet them). A battle holds
+    // a composed piece for every pooled slot, so frame passes visit this list instead of all of them.
+    template<class Shown>
+    void gather(const std::size_t count, const Shown& shown, std::vector<std::size_t>& out) const {
+        out.clear();
+        std::size_t next = 0;
+        bool ordered = true;
+        const auto add = [&](const std::size_t index) {
+            if (index >= count) return;
+            if (!out.empty() && out.back() > index) ordered = false;
+            out.push_back(index);
+        };
+        for (std::size_t ship = 0; ship < rows_.size(); ++ship) {
+            if (!shown(ship) || rows_[ship].pieces.empty()) continue;
+            while (next < shipless_.size() && shipless_[next] < rows_[ship].pieces.front()) add(shipless_[next++]);
+            for (const std::size_t index : rows_[ship].pieces) add(index);
+        }
+        while (next < shipless_.size()) add(shipless_[next++]);
+        if (!ordered) std::sort(out.begin(), out.end());
     }
     [[nodiscard]] std::size_t ship_count() const noexcept { return rows_.size(); }
     // Drops the rows of ships appended after `ships` (a failed append).
@@ -101,7 +130,7 @@ public:
         if (ship < rows_.size()) rows_[ship].opacity.reset();
     }
     [[nodiscard]] const Work& work() const noexcept { return work_; }
-    void clear() { rows_.clear(); work_ = {}; }
+    void clear() { rows_.clear(); shipless_.clear(); work_ = {}; }
 
 private:
     struct Row final {
@@ -114,6 +143,7 @@ private:
         std::optional<float> opacity;
     };
     std::vector<Row> rows_;
+    std::vector<std::size_t> shipless_; // pieces no row holds, ascending
     mutable Work work_;
 };
 
@@ -176,16 +206,17 @@ template<class Visible>
 // No renderer calls on workers. Each task reads immutable ship transforms and
 // writes only its piece's transform and byte-sized error slot. Exact Q24 is kept
 // for attachments, hardpoints, emitter anchors and pick volumes as well as hulls.
+// `listed` names the pieces to compose, each once; errors[k] belongs to piece listed[k].
 template<class Piece, class Convert>
 [[nodiscard]] bool compose_population_pieces(
-    const std::span<Piece> pieces,
+    const std::span<Piece> pieces, const std::span<const std::size_t> listed,
     const std::span<const std::optional<sim::math::Mat3x4>> transforms,
     std::vector<std::uint8_t>& errors, const particles::StepExecutor* executor,
     const Convert& convert) {
-    errors.assign(pieces.size(), 0);
+    errors.assign(listed.size(), 0);
     constexpr auto identity = sim::math::identity_matrix();
-    const auto compose = [&](const std::size_t index) {
-        auto& piece = pieces[index];
+    const auto compose = [&](const std::size_t slot) {
+        auto& piece = pieces[listed[slot]];
         if (!piece.live || !transforms[*piece.live]) return;
         const auto& ship = *transforms[*piece.live];
         // Hull surfaces use the ship frame directly. Multiplying by the exact Q24 identity
@@ -195,19 +226,19 @@ template<class Piece, class Convert>
             return;
         }
         auto placed = sim::math::compose(ship, piece.local);
-        if (!placed) errors[index] = 1;
+        if (!placed) errors[slot] = 1;
         else piece.instance.fixed_transform = convert(placed.value());
     };
     constexpr std::size_t batch_size = 64;
     constexpr std::size_t parallel_threshold = 256;
-    if (executor && pieces.size() >= parallel_threshold) {
+    if (executor && listed.size() >= parallel_threshold) {
         const auto batch = [&](const std::size_t task) {
-            const auto end = std::min(pieces.size(), (task + 1) * batch_size);
-            for (std::size_t index = task * batch_size; index < end; ++index) compose(index);
+            const auto end = std::min(listed.size(), (task + 1) * batch_size);
+            for (std::size_t slot = task * batch_size; slot < end; ++slot) compose(slot);
         };
-        if (!executor->run((pieces.size() + batch_size - 1) / batch_size, batch)) return false;
+        if (!executor->run((listed.size() + batch_size - 1) / batch_size, batch)) return false;
     } else {
-        for (std::size_t index = 0; index < pieces.size(); ++index) compose(index);
+        for (std::size_t slot = 0; slot < listed.size(); ++slot) compose(slot);
     }
     return true;
 }

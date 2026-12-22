@@ -3,6 +3,7 @@
 // tactical_live_session_contracts; the buttons in the viewer are test_tactical_hud.py and
 // test_live_session.py.
 
+#include "eawr/presentation/ui/advisor_queue.hpp"
 #include "eawr/presentation/ui/battle_messages.hpp"
 #include "eawr/data/ui/command_bar.hpp"
 #include "eawr/vfs/vfs_fwd.hpp"
@@ -327,8 +328,24 @@ void test_shared_speed_notice() {
 
 } // namespace
 
+// WGUI-66..68: the battle's advisor queue.
+void test_advisor_queue() {
+    eawr::presentation::ui::AdvisorQueue queue;
+    queue.urgent("first");
+    expect(!queue.advance(0.1, false) && queue.pending() == 1, "a closed gate keeps the line");
+    expect(queue.advance(0.1, true) == std::optional<std::string>("first"), "an open gate takes it");
+    queue.hold(1.0);
+    expect(!queue.advance(0.5, true) && queue.alpha() == 8, "the popup fades in by 8 while its delay runs");
+    queue.urgent("older");
+    queue.urgent("newer");
+    expect(!queue.advance(0.0, true) && queue.alpha() == 0, "an urgent line cuts the delay and the popup fades out");
+    expect(queue.advance(0.0, true) == std::optional<std::string>("newer") && queue.pending() == 1,
+        "urgent lines go to the front");
+}
+
 int main() {
     test_battle_messages();
+    test_advisor_queue();
     test_command_component_font();
     test_speed_steps();
     test_fast_forward();

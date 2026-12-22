@@ -214,7 +214,8 @@ void invalid_options() {
 // giving the match up): only the room's own refusals end the seat.
 static_assert(!eawr::net::gns_repair_ends_seat(0) && !eawr::net::gns_repair_ends_seat(1519));
 static_assert(eawr::net::gns_repair_ends_seat(eawr::net::gns_repair_seat_refused)
-    && eawr::net::gns_repair_ends_seat(eawr::net::gns_repair_room_gone));
+    && eawr::net::gns_repair_ends_seat(eawr::net::gns_repair_room_gone)
+    && eawr::net::gns_repair_ends_seat(eawr::net::gns_repair_seat_removed));
 void room_contracts() {
     const auto room_options = [](std::uint32_t peers) { auto value = options(); value.peers = peers; return value; };
     const auto code = [](const auto& result) { return result ? std::string{} : result.error().code; };

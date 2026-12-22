@@ -1337,6 +1337,11 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
                 out.flag(value.walk_transition); out.flag(value.has_pre_turn_animation);
                 out.fixed(value.movement_animation_speed); out.flag(value.start_clip_read);
                 out.u32(value.start_clip_frames); out.fixed(value.start_clip_fps);
+                if (value.stride_frames[1]) {
+                    out.fixed(value.stopped_rate_of_turn);
+                    for (const auto frames : value.stride_frames) out.u32(frames);
+                    for (const auto rate : value.stride_fps) out.fixed(rate);
+                }
             });
             out.each(company.members, [&](const LandCompanyMember& member) {
                 out.text(member.type);
@@ -1374,6 +1379,18 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
             out.text("land-member-clearance-v1");
             out.each(tables.land_companies, [&](const LandCompany& company) {
                 out.each(company.locomotion, [&](const LandLocomotionData& row) { out.fixed(row.clearance); });
+            });
+        }
+        const auto has_loiter = [](const LandCompany& company) {
+            return std::any_of(company.locomotion.begin(), company.locomotion.end(),
+                [](const LandLocomotionData& row) { return row.loiter_speed.has_value(); });
+        };
+        if (std::any_of(tables.land_companies.begin(), tables.land_companies.end(), has_loiter)) {
+            out.text("land-flyer-loiter-v1");
+            out.each(tables.land_companies, [&](const LandCompany& company) {
+                out.each(company.locomotion, [&](const LandLocomotionData& row) {
+                    out.fixed(row.loiter_speed); out.fixed(row.strafe_distance);
+                });
             });
         }
     }
@@ -1496,6 +1513,13 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
         out.text("land-ability-rows-v1");
         const auto row = [&](const Ability& ability) {
             out.text(ability.type); out.text(ability.gui_activated_ability_name);
+            if (ability.type == "MAXIMUM_FIREPOWER") {
+                out.text(ability.projectile_override); out.u32(ability.projectile_index);
+            }
+            if (ability.shield_flare) {
+                out.text("shield-flare-v1"); out.fixed(ability.shield_flare->radius);
+                out.fixed(ability.shield_flare->max_damage); out.fixed(ability.shield_flare->charge_seconds);
+            }
             out.fixed(ability.expiration_seconds); out.fixed(ability.recharge_seconds);
             out.each(ability.modifiers, [&](const ModMultiplier& modifier) { out.text(modifier.modifier); out.fixed(modifier.value); });
             out.flag(ability.supports_autofire);
@@ -1559,6 +1583,7 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
             if (!unit.permanent_weapon_swap) return;
             out.text(unit.permanent_weapon_swap->name); out.u32(unit.permanent_weapon_swap->weapon_index);
             out.flag(unit.permanent_weapon_swap->initially_enabled); out.flag(unit.permanent_weapon_swap->automatic);
+            if (unit.permanent_weapon_swap->market_purchase_required) out.text("market-ability-v1");
         });
     }
     // WLAB-08 (#3238): the Force-disabling carriers of a land table (the behaviour's authored radius). Written only when some

@@ -41,30 +41,58 @@ stop-velocity policy remain integration work; this service represents their
 gates without claiming a complete animation player. Deployed movement and
 terrain body pitch/roll are outside this first following service.
 
-Start transition (legacy EAWR-6115), LR13-17. A `Walk_Transition` member that starts from standing plays its `MOVESTART` clip and
-the walk (member and container alike) is held until the clip is almost finished. Nothing published that gate in a live
-session, so such a unit (the stock walkers, the bike, the scout trooper) stood for ever after its first order. The
-land content adapter now reads the clip (`<model>_movestart_00.ala`, the first variant, from the model or its
-`Land_Model_Anim_Override_Name`) and works out the wait in whole logical frames at load, so no float reaches the simulation:
-the clip's stored frame count minus 2 frames at its frame rate (read to 1/1000) times `Max_Speed / Movement_Animation_Speed`
-(1 when that tag is zero or absent), rounded up to logical frames and one frame short. The member's `transition_frame` counts
-the frames it has waited while `starting`, and the gate opens when that reaches the profile's wait (retail: the active frame is at
-least the frame count minus 2 minus the animation's playback-rate multiplier, as observed in the debug build (LR13-17);
-in clip frames that is one frame of playback whatever the rate, so the wait here
-agrees with retail to within a tick). A model with no such clip has nothing to wait for. A published `start_almost_finished` still opens the gate, and a
-profile built by hand (no clock) waits for it alone. Deviations: the blend into the clip (`gStartWalkBlendTime`) and
-the variant choice among several start clips are not modelled.
+Start transition (legacy EAWR-6115, EAWR-6277), LR13-17/24. In the debug build a walker advances physically during
+`MOVESTART`. The almost-finished test switches the animation state to moving. A stationary walker begins at
+zero speed, then approaches the requested speed on each physical step. In a Naboo observation, the AT-ST
+and AT-AA both began translating within the first third of a second and built up speed over several more steps.
+The AT-AT pivoted before accelerating. For a forward departure the single walker lines up within one turn
+step before spending its start clock. In an admitted reversal the matched walkers initially step along
+their old facing. The current approximation projects that step onto the turning body's direction
+until the new leg is ahead. It does not consume any route node during this outward step.
+As the walker lines up at zero speed, the viewer holds the opening step instead of flashing
+idle between braking and launch. The last brake ignores sub-progress position error for
+heading selection, preventing a one-frame turn as the feet come to rest. A path turn, deployment or other independent movement gate can still
+hold translation. An externally driven profile without a clip clock retains its explicit start gate.
+
+The debug build uses the first start variant's full frame count N, the effective maximum speed V per logical
+frame and the movement animation speed scaled by model size A. The speed increment per logical frame is
+`V^2 / (N * A)`. The adapter converts this to world units per second squared. A generic team applies the
+ramp to each walker. A single object's path tracker follows its own ramp so it cannot race ahead of the model.
+The adapter retains its ordinary acceleration fallback for missing or unusable clip data.
+
+The separate transition clock uses the stored frame count minus two, clip FPS and the current authored speed
+ratio. It rounds up to logical frames and opens one step early. The member's `transition_frame` counts elapsed
+start steps. A published `start_almost_finished` can open that gate earlier. Exact blend timing, model scale in
+the playback clock and selection among multiple start variants remain open.
 
 The retail stop transition is documented in [LR13-18, debug read ER13-17](../research/land/R13-land-locomotion-animation.md).
-A transition walker retains its stop velocity, selects a matching MOVE_END at a permitted stride point and waits for
-the clip to be almost finished before entering pre-stopped. The land simulation does not yet produce the stop-point
-or almost-finished clock (U-LR13-02). It can therefore continue publishing stopping after travel and turning have
-ceased, then publish moving directly when another move order arrives.
+For a walker with MOVE and a contiguous set of MOVE_END clips, the land binding reads the playable
+frame counts and frame rates. Each stride step uses the effective top speed divided by the scaled
+movement reference, converted from clip frames to logical ticks. The first end clip supplies the
+path braking horizon. A pivot uses the authored stopped turn budget when positive. It leaves the
+start clock at zero until the body finishes turning.
 
-While that gate is pending, the land view temporarily selects its standing stance when both linear and turning
-stride are zero. A selected MOVE_END takes priority. The normal standing weapon rules still select ATTACK or
-ATTACKIDLE when applicable ([UA-04](unit-animation.md)). The zero-input check approximates the observed settled
-stance. The original speed threshold and clip variant remain unverified.
+On an unobstructed single walker's final leg, entering braking range waits for the next stride
+region or the last step that reaches the destination. The body then sheds speed each tick and
+can pass the last node, subject to terrain and contact admission. The order finishes on the
+last physical step. At brake entry the discrete coast can be half a step shorter than the
+continuous braking distance. If that would leave the walker short of the goal it retains
+entry speed on the first brake sample. Temporary paths and formations retain their own endpoint rules.
+
+Land section 28 writes the walker records after the ongoing effects and before the
+Force-disable stamps. Live members follow movement roster order, then detached
+occupants follow garrison entry and member order. Both counts come from the earlier
+rosters. The reader rejects section 27 before it attempts to read these records.
+
+Final approach or loss of the walking request selects an end region once. The movement cycle is
+divided equally across available end clips. The walker carries the within-region frame and holds
+its entry velocity. The end clip plays at the movement multiplier even on a slow approach. A new move can
+interrupt the stop. The live feed publishes the chosen variant and frame, including after a
+checkpoint restore. At rest the last frame releases the walker to idle. Exact admission edges,
+turn interruptions and braking distance on uneven terrain remain open (U-LR13-02).
+
+Without the clip set the previous external gates apply. The view selects a standing stance when
+linear and turning stride are both zero. Standing fire follows [UA-04](unit-animation.md).
 
 In the 3 December 2026 stock FoC Naboo capture (30 fps, evidence under
 `out/ls/retail-9224/stop-restart/`, `matched.video.mp4` and `orders.json`), the AT-ST finishes a step after
@@ -247,7 +275,11 @@ walk-turning state (the parent rotates at the slowest member turn rate with no
 translation; a squad with a non-positive member turn rate never enters it). Members
 mirror the state, and slot correction or avoidance steer facing without zeroing speed.
 
-WLPA-88/89: a move order given to a squad that is translating along its own path
+WLPA-88/89: a lone walker redirects from its current position. On a moving turn
+back, the body yaws immediately. While the new target remains behind it, the
+walker can use its residual braking speed along that heading without consuming
+the new waypoint. This coasting distance is an estimate. A replacement
+move order given to a team container that is translating along its own path
 does not drop the order. The squad keeps walking while the new path is searched from
 the nearer of the current leg end and one second of travel (`land_reorder_lookahead_ticks`).
 The old route is cut at that anchor. A result arriving in time is spliced behind the squad

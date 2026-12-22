@@ -60,6 +60,27 @@ void test_column_slots() {
         "the slowest ships keep full speed");
 }
 
+// FM-05, MV-52: a slot's ray point off the map is not free. The +Y corvette's ray runs off the box from its first
+// points, so its 30 points end in the open position search at the target (FM-05a), on the map.
+void test_slots_on_map() {
+    const std::vector<tactical::FormationMember> members{
+        member(1, corvette_type, at(0, -100, -20)),
+        member(2, corvette_type, at(0, 0, -20)),
+        member(3, corvette_type, at(0, 100, -20)),
+    };
+    tactical::CollisionWorld world{90, {}, nullptr};
+    world.map_bounds = tactical::MoveBounds{units(-5000), units(-5000), units(5000), units(100)};
+    const auto mapped = tactical::map_group_move(members, at(2000, 0, 0), world, 31, *foc_table().avoidance);
+    expect(mapped && mapped.value().size() == 3, "FM-05: the bounded column maps three slots");
+    if (!mapped || mapped.value().size() != 3) return;
+    for (const auto& slot : mapped.value())
+        expect(tactical::on_map(slot.destination.x, slot.destination.y, world.map_bounds),
+            "FM-05: every slot is on the map (" + std::to_string(slot.entity) + ")");
+    expect(near(slot_of(mapped.value(), 1)->destination, at(2000, -150, 0), decimal("0.001")),
+        "FM-05: the -Y corvette's slot is on the map and stays at -150");
+    expect(slot_of(mapped.value(), 3)->destination.y < units(100), "FM-05: the +Y corvette's slot is held below the high edge");
+}
+
 // A line along the move: the ship ahead maps first and plans first (FM-05, FM-07). By hand:
 // (100, 0) is nearer the target; both are 100 from the centroid, so the nearer keeps its
 // place: its slot is target + 82.94 along +X; the other steps from the target along -X to

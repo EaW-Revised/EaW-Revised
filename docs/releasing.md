@@ -98,6 +98,7 @@ while the owner has paused release work.
 | After all gates below | Owner approves; maintainer publishes manually. | T0+60 / T0+180 min |
 | After the owner OKs the release | Copy `docs/console-guide.md` into the Console page of the public repository wiki (`EaW-Revised.wiki.git`) through the public export rules and the publish scan (`tools/publish_scan`). Nothing else goes to the wiki. | With publication |
 | After publication | ARM/Apple verification may open a follow-up ticket; it never blocks or pulls a release. | Outside publication path |
+| After publication | Close the public PRs this release contains: each outside PR ported into the development tree and now in the released public source gets one facts-only comment (shipped in v<version>, published <date>; thanks; no promises), then is closed as done (the release sync cannot show it as merged). Answer any open contributor question first. | Same day |
 
 The **critical path** is delta export/review → exact tag → pool build/package →
 fresh-user checks → approval/publication. Pool core/viewer work should use separate output trees and run concurrently when capacity permits. Escalate capacity or

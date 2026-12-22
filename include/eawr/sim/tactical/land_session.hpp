@@ -28,6 +28,7 @@ struct LandMemberBinding {
     std::uint32_t collision_class{};
     std::optional<math::Fixed> formation_spacing;
     math::Fixed hard_x{}, hard_y{};
+    LandWalkerMotion walker{};
 };
 // LC-51: immutable inputs for a protected flight. No target registration, sight, damage or ownership grant.
 // Keep armor names, since indices in a separate durability table are not session damage-rule indices.
@@ -169,6 +170,32 @@ struct LandSessionContent {
     std::optional<math::Fixed> spread_out_spacing;
     // WLAB-16 (#3239): the land types that use more than one locomotor (a secondary one different from the primary), ascending.
     // JET_PACK switches such a unit to its secondary locomotor; one with a single locomotor keeps it.
+    struct VehicleThief {
+        math::Fixed minimum{}, maximum{}, chance{};
+        std::vector<TypeId> targets;
+    };
+    std::map<TypeId, VehicleThief> vehicle_thieves;
+    struct Hack {
+        TypeId member{};
+        std::uint32_t frames{};
+        math::Fixed minimum{}, maximum{};
+        std::vector<TypeId> targets;
+    };
+    struct ConversionBlast { math::Fixed radius{}; std::uint64_t categories{}; };
+    struct CrowdControl {
+        std::vector<TypeId> targets;
+        std::uint64_t categories{};
+        math::Fixed minimum{}, maximum{}, chance{}, length_fraction{}, end_speed_fraction{};
+        std::uint32_t travel{}, duration{}, drop{}, pull{};
+        bool cancel_on_move{};
+    };
+    std::map<TypeId, CrowdControl> confusion, cables;
+    std::map<TypeId, ConversionBlast> conversion_blasts;
+    std::map<TypeId, Hack> hacks;
+    std::map<TypeId, std::pair<math::Fixed, math::Fixed>> bribes;
+    std::map<TypeId, math::Fixed> bribe_prices;
+    std::map<TypeId, TypeId> conversion_replacements;
+    std::map<TypeId, TypeId> captured_vehicles;
     std::vector<TypeId> multi_locomotor_types;
     // WLAB-16 (#7084): the jet-pack flight of the land types that author Alternate_Max_Speed, ascending. The ratios are the
     // authored Alternate_Max_Speed and Max_Lift over the type's own Max_Speed, so the flight speed and the lift rate follow the
@@ -180,7 +207,11 @@ struct LandSessionContent {
     // toggles the current projectile index of such a unit between 0 and 1; a type with no row keeps one weapon and the switch
     // does nothing. `permanent` is Weapon_Index of the type's Permanent_Weapon_Swap_Ability when it is available (enabled,
     // automatic, an index below the type count, 0 or 1): the unit's index is held at that value.
-    struct WeaponSwap { TypeId type{}; std::optional<std::uint8_t> permanent{}; };
+    struct WeaponSwap {
+        TypeId type{};
+        std::optional<std::uint8_t> permanent{};
+        std::string market_ability{};
+    };
     std::vector<WeaponSwap> weapon_swaps;
     // WLAB-08 (#3238): the Force-disabling carriers: a type with the DISABLE_FORCE_ABILITIES behaviour and its authored
     // Disable_Force_Abilities_Range. Strictly increasing type. No row means no carrier, so a session without rows never
@@ -196,6 +227,8 @@ struct LandSessionContent {
     // increasing type; a row only matters for a static root of that type. A pad type with no positive authored extents has no row.
     struct PadBodyBinding { TypeId type{}; math::Fixed half_x{}, half_y{}; units::LandCollisionGroup group{units::LandCollisionGroup::build_pad}; };
     std::vector<PadBodyBinding> pad_bodies;
+    // #10887: footprints of the structures a permitted console may place without a pad, ascending type. Empty otherwise.
+    std::vector<PadBodyBinding> console_structures;
     // LC-44..53: map objects with no obstacle geometry (reinforcement points): admitted as static roots without an
     // instance occupation. Strictly increasing; a type may not also be a static object.
     std::vector<TypeId> point_objects;
@@ -208,11 +241,32 @@ struct LandSessionContent {
     // WLAB-01..11 (#3238): the effects the land ability switch calls, by kind. Code, not data: it is not part of the content
     // identity and is not saved. Null (or a kind without a row) means that kind has no effect yet and fails closed.
     std::shared_ptr<const LandAbilityEffects> ability_effects;
+    std::map<TypeId, std::vector<LandAttackProfile>> attacks;
+    std::vector<TypeId> telekinesis_targets, stunnable_types, earthquake_targets;
+    [[nodiscard]] const LandAttackProfile* attack(TypeId type, AbilityKind kind, bool charged = false) const {
+        const auto found = attacks.find(type);
+        if (found != attacks.end())
+            for (const auto& entry : found->second)
+                if (entry.kind == kind && (entry.charge_frames != 0) == charged
+                    && (kind != AbilityKind::none || entry.style == LandAttackStyle::earthquake))
+                    return &entry;
+        return nullptr;
+    }
     // LC-71: an authored zero arms a hold. An unbound start cannot arm one.
     std::optional<std::int64_t> domination_services{};
 };
 
 struct EconomyRules;
+struct DurabilityTable;
+struct AbilityTable;
+// The command names the completed type. Only a fixed pad's actual construction
+// offer can supply the link and the hard footprint used at the cursor.
+// #10887: the footprint of a structure the console may place on open ground, or null.
+[[nodiscard]] const LandSessionContent::PadBodyBinding* land_console_freestanding(const LandSessionContent& land,
+    const EconomyRules& economy, const DurabilityTable& durability, const AbilityTable& abilities, TypeId type);
+[[nodiscard]] const LandSessionContent::PadBodyBinding* land_console_structure(const LandSessionContent& land,
+    const EconomyRules& economy, const DurabilityTable& durability, const AbilityTable& abilities,
+    TypeId station, FactionId faction, TypeId type);
 [[nodiscard]] bool land_console_company(const LandSessionContent& land, const LandCompanyBinding& binding,
     const EconomyRules& economy);
 

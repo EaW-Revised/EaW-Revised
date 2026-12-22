@@ -704,6 +704,18 @@ void test_buzz_droids() {
                 && unit->position == at(120, 0) && world.durability_state(2)->hull == units(3595)
                 && world.durability_state(3)->hull == units(3600),
                 "WAB-72/73: droids in reach stay and damage every enemy there; one outside the chase radius is untouched");
+            if (frame == 4) {
+                const auto reported = step.value().snapshot->combat_events();
+                const auto sourced = [&](const eawr::sim::EntityId target) {
+                    return std::count_if(reported.begin(), reported.end(), [&](const tactical::CombatEvent& event) {
+                        return event.kind == tactical::CombatEventKind::sourced_damage && event.target == target; });
+                };
+                expect(sourced(2) == 1 && std::any_of(reported.begin(), reported.end(), [&](const tactical::CombatEvent& event) {
+                        return event.kind == tactical::CombatEventKind::sourced_damage && event.target == 2
+                            && event.shooter == *droid && event.origin.x == units(5) && event.outcome == 0U; })
+                    && sourced(*droid) == 0,
+                    "WTA-31: a droid hit reports the droid as its source (no combat profile: untracked); its own wear has none");
+            }
             if (!droid_now && !droid_died) {
                 droid_died = true;
                 expect(frame == 22 && std::any_of(events.begin(), events.end(), [&](const tactical::Event& event) {
@@ -988,6 +1000,47 @@ void test_hero_beams() {
             "WHE-58: maximum equality passes, positive minimum equality fails, storage-limit addition cannot overflow");
     }
 
+    // WHE-58 / AT-10: a long model-box target: the gate adds its single-axis extent from the combat type geometry,
+    // the length half bow-on and the beam half beam-on, inclusive to one raw unit.
+    for (const bool bow : {true, false}) {
+        for (const bool outside : {false, true}) {
+            auto initial = setup();
+            const auto reach = units(bow ? 340 : 310);
+            const auto past = Fixed::from_raw(reach.raw() + (outside ? 1 : 0));
+            initial.units = {{1, corvette_type, 1, bow ? math::Vec3{past, {}, {}} : math::Vec3{{}, past, {}},
+                math::identity_quat(), {}}, {2, frigate_type, 2, at(0, 0), math::identity_quat(), {}}};
+            tactical::AbilityProfile ordinary;
+            ordinary.kind = tactical::AbilityKind::energy_weapon;
+            ordinary.gui_activated_ability_name = "long_beam";
+            auto holder = unit_of(corvette_type, ordinary);
+            tactical::SpecialAbilityProfile nested;
+            nested.name = "long_beam"; nested.style = tactical::SpecialActivationStyle::user_input;
+            nested.kind = tactical::SpecialAbilityKind::energy_weapon;
+            nested.filter.applicable_categories = 2;
+            nested.beam_max_range = units(300);
+            holder.special = {nested};
+            tactical::AbilityTable table; table.profiles = {holder};
+            tactical::CombatProfile source; source.type_id = corvette_type; source.category_bits = 1;
+            tactical::CombatProfile target; target.type_id = frigate_type; target.category_bits = 2;
+            tactical::CombatTable combat; combat.profiles = {source, target};
+            combat.footprints = {{frigate_type, units(40), units(10), units(40), units(40), units(10)}};
+            auto created = tactical::TacticalSession::create(initial, {}, durability(), tactical::MotionTable{},
+                std::nullopt, combat, {}, table);
+            expect(static_cast<bool>(created), "WHE-58: model-box target session binds");
+            if (!created) continue;
+            auto world = std::move(created).value();
+            expect(static_cast<bool>(world.submit(command(0, 1, 0, 1,
+                tactical::AbilityPayload{tactical::AbilityKind::energy_weapon, tactical::AbilityAction::activate, 2}))),
+                "WHE-58: model-box target command submits");
+            const eawr::platform::ThreadWorkerAdapter executor(1);
+            expect(static_cast<bool>(world.step(executor)), "WHE-58: model-box geometry steps");
+            const auto state = world.ability_state(1);
+            expect(state && state->slots.front().active == !outside,
+                bow ? "WHE-58/AT-10: bow-on, the gate adds the target's length half (single-axis X)"
+                    : "WHE-58/AT-10: beam-on, the gate adds the target's beam half (single-axis Y)");
+        }
+    }
+
     using K = tactical::AbilityKind;
     for (const auto kind : {K::energy_weapon, K::tractor_beam}) {
         for (const auto scenario : {0U, 1U, 2U, 3U, 4U, 5U}) {
@@ -1044,11 +1097,15 @@ void test_hero_beams() {
                     tactical::AbilityPayload{kind, tactical::AbilityAction::deactivate}))), "beam release command submits");
                 const eawr::platform::ThreadWorkerAdapter executor(workers);
                 std::vector<std::string> hashes;
+                unsigned sourced = 0;
                 for (unsigned frame = 0; frame < 6; ++frame) {
                     const auto stepped = world.step(executor);
                     expect(static_cast<bool>(stepped), "beam service tick succeeds");
                     if (!stepped) break;
                     hashes.push_back(stepped.value().state_sha256);
+                    for (const auto& event : stepped.value().snapshot->combat_events())
+                        if (event.kind == tactical::CombatEventKind::sourced_damage && event.shooter == 1 && event.target == 2
+                            && event.origin.x == units(50) && event.outcome == tactical::sourced_damage_tracked) ++sourced;
                     if (frame == 0) {
                         const auto slot = world.ability_state(1)->slots.front();
                         expect(slot.active == (scenario != 2), "WHE-58: adjusted maximum equality accepted, positive minimum equality refused; Z ignored");
@@ -1080,6 +1137,7 @@ void test_hero_beams() {
                     const auto hits = scenario == 2 ? 0 : scenario == 5 ? 2 : 3;
                     expect(final && final->hull == units(3600 - hits * 50),
                         "WHE-26: Damage_Per_Frame enters direct ordinary damage once per service, stopping at release or expiry");
+                    expect(sourced == static_cast<unsigned>(hits), "WTA-31: each beam service reports its source and the hull it took");
                 }
                 if (scenario == 5) expect(!world.ability_state(1)->slots.front().active
                     && world.ability_state(1)->slots.front().target == 0, "beam release clears tracked target and nested recipients");
@@ -1805,10 +1863,17 @@ void test_hero_wingmen() {
             expect(static_cast<bool>(world.submit(command(damage_tick, ordinary ? 2 : 1, sequence, ordinary ? 1 : 11,
                 ordinary ? tactical::CommandPayload{tactical::AbilityPayload{K::energy_weapon, tactical::AbilityAction::activate, 11}}
                     : tactical::CommandPayload{tactical::DamagePayload{units(60), tactical::hull_target}}))), "routed damage submits");
+            std::size_t sourced_shares = 0, sourced_other = 0;
             for (unsigned frame = damage_tick; frame <= damage_tick + 2; ++frame) {
                 auto step = world.step(executor); expect(static_cast<bool>(step), "routed damage frame completes");
                 if (step) hashes.push_back(step.value().state_sha256);
+                if (step) for (const auto& event : step.value().snapshot->combat_events()) {
+                    if (event.kind != tactical::CombatEventKind::sourced_damage) continue;
+                    if (event.shooter == 1 && event.target != 11) ++sourced_shares; else ++sourced_other;
+                }
             }
+            expect(sourced_other == 0 && sourced_shares == (ordinary && !guard ? authored_count - 1 : 0U),
+                "WTA-31: each beam share a teammate takes reports the beam's owner; the redirecting leader and script damage report none");
             const auto leader_health = world.durability_state(11);
             expect(leader_health && leader_health->hull == Fixed::from_raw(units(1000).raw()
                 - (ordinary ? 0 : math::multiply(units(60), decimal("0.1")).value().raw())),
@@ -1870,6 +1935,14 @@ void test_hero_environment_damage_routing() {
         if (!step) continue;
         expect(world.durability_state(11)->hull == units(1000) && world.durability_state(12)->hull == units(985)
             && world.durability_state(13)->hull == units(985), "WHE-64 one environmental raw hit routes before modes to both remote worker recipients");
+        const auto reported = step.value().snapshot->combat_events();
+        std::vector<eawr::sim::EntityId> field_hits;
+        for (const auto& event : reported)
+            if (event.kind == tactical::CombatEventKind::sourced_damage && event.shooter == 1 && event.origin.x == units(15)
+                && event.outcome == 0U) field_hits.push_back(event.target);
+        expect(field_hits == std::vector<eawr::sim::EntityId>{12, 13} && std::count_if(reported.begin(), reported.end(),
+            [](const tactical::CombatEvent& event) { return event.kind == tactical::CombatEventKind::sourced_damage; }) == 2,
+            "WTA-31: each share of an asteroid hit reports the field, untracked (not collidable by living projectiles)");
         if (workers == 1) reference = step.value().state_sha256;
         else expect(step.value().state_sha256 == reference, "environmental recipient commit is equal at 1/2/4/8 workers");
     }

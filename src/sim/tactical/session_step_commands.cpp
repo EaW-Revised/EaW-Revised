@@ -172,10 +172,17 @@ void session_detail::Tick::register_jammer(const EntityId source, const bool act
 
 void session_detail::Tick::spawn_instant_ability(LiveUnit& source, const AbilityKind kind,
     const SpawnedAbilityProfile& spawn, const math::Vec3& position, const EntityId original_target) {
+    impl_->construct_ability_projectiles(source, kind, spawn, position, original_target, tick,
+        flights_.value().next_projectile.value(), impacts_.value().projectiles.value());
+}
+
+void TacticalSession::Impl::construct_ability_projectiles(const LiveUnit& source, const AbilityKind kind,
+    const SpawnedAbilityProfile& spawn, const math::Vec3& position, const EntityId original_target,
+    const std::uint64_t tick, std::uint64_t& next, std::vector<Projectile>& output) {
     const auto count = kind == AbilityKind::cluster_bomb ? spawn.ring_count : 1U;
     for (std::uint32_t bomb = 0; bomb < count; ++bomb) {
         Projectile projectile;
-        projectile.id = flights_.value().next_projectile.value()++;
+        projectile.id = next++;
         projectile.shooter = source.state.entity_id;
         projectile.owner = source.state.owner;
         projectile.weapon = object_weapon;
@@ -213,12 +220,12 @@ void session_detail::Tick::spawn_instant_ability(LiveUnit& source, const Ability
         }
         // EUS-15: retained delayed-area input only; EUS-16 immediate hits resolve shooter.
         projectile.source_damage_factor = math::Fixed::from_raw(math::Fixed::scale + source.upgrade_bonuses[1].raw());
-        impl_->ability_spawns.push_back({projectile.id, spawn.type, kind, source.state.owner, source.state.entity_id,
+        ability_spawns.push_back({projectile.id, spawn.type, kind, source.state.owner, source.state.entity_id,
             position, source.state.rotation, kind == AbilityKind::fow_reveal_ping ? 0
                 : tick + std::max<std::uint32_t>(1, spawn.countdown_frames), false,
             original_target == invalid_entity_id ? std::vector<WeakenRecipient>{}
                 : std::vector<WeakenRecipient>{{original_target, 0}}});
-        impacts_.value().projectiles.value().push_back(projectile);
+        output.push_back(std::move(projectile));
     }
 }
 

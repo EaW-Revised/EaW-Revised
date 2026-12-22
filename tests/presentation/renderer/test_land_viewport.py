@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -58,6 +59,13 @@ func _process(_delta):
         snapshot("timeout")
         quit(2)
         return false
+    # The window manager may clamp the initial decorated window to the
+    # desktop. Request the real client size again after the first resize notification.
+    var requested = Vector2i(int(arg("--probe-width", "0")), int(arg("--probe-height", "0")))
+    if frames == 3 and (root.size.x < requested.x or root.size.y < requested.y):
+        root.borderless = true
+        root.max_size = requested
+        root.size = requested
     if frames < 10: return false
     if not begun:
         var loading = root.find_child("EawrLoadingScreen", true, false)
@@ -103,8 +111,101 @@ func _process(_delta):
 '''
 
 
+LOBBY_DRIVER = '''extends SceneTree
+func find(name): return root.find_child(name, true, false)
+func settle():
+    for frame in range(12): await process_frame
+    await RenderingServer.frame_post_draw
+func arg(name):
+    var args = OS.get_cmdline_user_args()
+    return args[args.find(name) + 1]
+func _initialize():
+    call_deferred("run")
+func run():
+    var output = arg("--probe-output")
+    var scene = load("res://main.tscn").instantiate()
+    root.add_child(scene)
+    current_scene = scene
+    for frame in range(1800):
+        await process_frame
+        if find("EawrSetupPreview") != null and find("IDC_STAGING_MAP_LIST") != null: break
+    var types = find("IDC_GAME_TYPE_LIST")
+    var maps = find("IDC_STAGING_MAP_LIST")
+    var preview = find("EawrSetupPreview")
+    if types == null or maps == null or preview == null:
+        quit(2)
+        return
+    await settle()
+    types.select(0)
+    await settle()
+    var rows = []
+    for name in ["Naboo", "Dagobah", "Yavin", "Hoth"]:
+        for i in range(maps.item_count):
+            if maps.get_item_text(i).contains(name):
+                maps.select(i)
+                break
+        await settle()
+        var markers = []
+        var emblems = 0
+        for backing in preview.get_children():
+            if backing.is_queued_for_deletion(): continue
+            var centre = backing.position + backing.size * 0.5
+            markers.append([centre.x / preview.size.x, centre.y / preview.size.y])
+            for child in backing.get_children():
+                if child is TextureRect and child.visible: emblems += 1
+        var texture = preview.texture
+        rows.append({"map": name, "texture": [texture.get_width(), texture.get_height()] if texture else [0, 0],
+            "markers": markers, "emblems": emblems})
+        root.get_texture().get_image().save_png(output.path_join(name.to_lower() + ".png"))
+    var file = FileAccess.open(output.path_join("lobby.json"), FileAccess.WRITE)
+    file.store_string(JSON.stringify(rows))
+    file.close()
+    quit()
+'''
+
+# Stock land starts as fractions of the map from its upper left (map data), Naboo, Dagobah, Yavin, Hoth.
+LOBBY_STARTS = {
+    "Naboo": (4980, [(935, 4155), (4189, 4055)]),
+    "Dagobah": (4980, [(1049, 2355), (3963, 2833), (2580, 4049)]),
+    "Yavin": (4360, [(1103, 3419), (3272, 953)]),
+    "Hoth": (4360, [(2875, 2407), (728, 3152)]),
+}
+
+
 @unittest.skipUnless(RUNTIME, "requires the rig viewer and installed FoC data")
 class LandViewportGpu(unittest.TestCase):
+    def test_land_lobby_map_preview(self):
+        """WSS-10/63: the land lobby shows the map's own picture with an emblem or number at each start."""
+        retained = os.environ.get("EAWR_LAND_HUD_CAPTURE_DIR") or os.environ.get("EAWR_JOB_LAND_HUD_CAPTURE_DIR")
+        for resolution in ("1920x1080", "1280x720"):
+            directory = Path(tempfile.mkdtemp(prefix="eawr-land-lobby-"))
+            driver = directory / "lobby.gd"
+            driver.write_text(LOBBY_DRIVER, encoding="utf-8")
+            result = subprocess.run([
+                os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", resolution, "--max-fps", "60",
+                "--path", str(ROOT / "apps/viewer/project"), "--script", str(driver), "--", "--eawr-skirmish-setup",
+                "--eawr-setup-profile", str(directory / "profile.txt"), "--eawr-audio", "off",
+                "--eawr-game-root", os.environ["EAWR_EAW_GAME_ROOT"],
+                "--eawr-font-cache", os.environ.get("EAWR_FONT_CACHE", str(ROOT / "out/fonts")),
+                "--probe-output", str(directory)],
+                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300)
+            self.assertEqual(result.returncode, 0, result.stdout[-6000:])
+            rows = json.loads((directory / "lobby.json").read_text(encoding="utf-8"))
+            if retained:
+                for name in LOBBY_STARTS:
+                    shutil.copy(directory / (name.lower() + ".png"),
+                                Path(retained) / f"lobby-{name.lower()}-{resolution}.png")
+            self.assertEqual([row["map"] for row in rows], list(LOBBY_STARTS))
+            for row in rows:
+                size, starts = LOBBY_STARTS[row["map"]]
+                with self.subTest(resolution=resolution, map=row["map"]):
+                    self.assertEqual(row["texture"], [512, 512], row)
+                    self.assertEqual(row["emblems"], 2, row)
+                    self.assertEqual(len(row["markers"]), len(starts), row)
+                    for (x, y), (fx, fy) in zip(starts, row["markers"]):
+                        self.assertAlmostEqual(fx, 0.05 + 0.9 * x / size, delta=0.006, msg=str(row))
+                        self.assertAlmostEqual(fy, 0.05 + 0.9 * (1 - y / size), delta=0.006, msg=str(row))
+
     def run_view(self, domain, size, scale):
         directory = Path(tempfile.mkdtemp(prefix=f"eawr-{domain}-viewport-"))
         driver = directory / "viewport.gd"
@@ -121,7 +222,8 @@ class LandViewportGpu(unittest.TestCase):
                    "--eawr-skirmish-slot", "1:Rebel:0:human", "--eawr-skirmish-slot", "2:Empire:1:human",
                    "--eawr-skirmish-fleet", "1:none", "--eawr-skirmish-fleet", "2:none",
                    "--eawr-map-effects", "off", "--eawr-lighting", "sh", "--eawr-environment", "map",
-                   "--eawr-shadows", "on", "--eawr-audio", "off", "--probe-scale", str(scale)]
+                   "--eawr-shadows", "on", "--eawr-audio", "off", "--probe-scale", str(scale),
+                   "--probe-width", str(size[0]), "--probe-height", str(size[1])]
         result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=300, check=False)
         (directory / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -415,6 +415,32 @@ void test_session_stun() {
     }
 }
 
+// IS-11, WHZ-30: no shield recharge lands while the unit is ion-stunned.
+void test_stun_blocks_shield_recharge() {
+    const eawr::sim::InlineExecutor executor;
+    auto value = duel(true);
+    bool was_stunned = false;
+    unsigned stunned_rises = 0, stunned_ticks = 0;
+    for (int tick = 0; tick < 900; ++tick) {
+        const auto before = value.durability_state(2)->shields;
+        static_cast<void>(value.step(executor));
+        bool stunned = false;
+        const auto snapshot = value.snapshot();
+        for (const auto& instance : snapshot->instances()) {
+            if (instance.entity_id == 2) stunned = instance.ion_stun_frames != 0;
+        }
+        // Stunned before and after the tick: a recharge in it happened under the stun.
+        if (was_stunned && stunned) {
+            ++stunned_ticks;
+            if (value.durability_state(2)->shields > before) ++stunned_rises;
+        }
+        was_stunned = stunned;
+    }
+    expect(stunned_ticks > 200 && stunned_rises == 0,
+        "IS-11: a stunned unit's shield never recharges (" + std::to_string(stunned_rises) + " rises in "
+            + std::to_string(stunned_ticks) + " stunned ticks)");
+}
+
 void test_energy_bar_state() {
     const eawr::sim::InlineExecutor executor;
     const auto fraction = [&](const std::int64_t amount, const bool hit) {
@@ -682,6 +708,7 @@ int main() {
     test_drain();
     test_stun_rules();
     test_session_stun();
+    test_stun_blocks_shield_recharge();
     test_energy_bar_state();
     test_radial_stun();
     test_session_speed();

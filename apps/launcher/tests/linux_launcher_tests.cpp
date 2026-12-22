@@ -9,6 +9,7 @@
 #include "linux_watchdog.hpp"
 #include "posix_os.hpp"
 #include "posix_platform.hpp"
+#include "wayland_present.hpp"
 
 #include "eawr/mods/steam/library_folders.hpp"
 
@@ -290,6 +291,16 @@ void non_ascii_paths_reach_the_children() {
     }
 }
 
+void mesa_commit_timing_off_only_under_wayland() {
+    CHECK(wants_mesa_commit_timing_off("wayland-0", nullptr));
+    CHECK(!wants_mesa_commit_timing_off(nullptr, nullptr));        // X11 session
+    CHECK(!wants_mesa_commit_timing_off("", nullptr));
+    CHECK(!wants_mesa_commit_timing_off("wayland-0", "noshm"));    // the player's value stays
+    CHECK(!wants_mesa_commit_timing_off("wayland-0", ""));         // so does an empty one
+    CHECK(std::string(kMesaWsiDebugVariable) == "MESA_VK_WSI_DEBUG");
+    CHECK(std::string(kMesaWsiNoCommitTiming) == "nowlts");
+}
+
 void process_identity_reads_proc() {
     const auto self = current_process_identity();
     CHECK(self.pid == static_cast<unsigned>(::getpid()));
@@ -450,6 +461,7 @@ int main() {
     case_distinct_steam_libraries_are_kept();
     extra_instance_seeds_the_folder_its_game_reads();
     non_ascii_paths_reach_the_children();
+    mesa_commit_timing_off_only_under_wayland();
     process_identity_reads_proc();
     runner_starts_contains_and_reports();
     watches_wake_the_launch_loop();

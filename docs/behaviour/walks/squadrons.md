@@ -72,12 +72,12 @@
   constant's getter result goes straight to the speed adjust, with no multiplier on the way) (legacy EAWR-8117).
   Stock FoC and BFC author 0.0, so the craft slows at its thrust and then stays still; without the tag
   the debug build's initializer is 1 (debug build, the game-constants reset) (legacy EAWR-8117). It uses 0 where its position
-  is not a legal space position. In one game-mode type it uses the craft's current minimum speed
+  is off the map (space-movement MV-52). In one game-mode type it uses the craft's current minimum speed
   instead. A type with the fighter locomotor that is no Squadron (a solo craft, e.g. a modded carrier
   hull, or an escort with `Number_per_Squadron` 1) is such a craft; the branch depends only on the
   missing team, not on `Is_Escort` or `Number_per_Squadron`. It never circles a hold point
   (legacy EAWR-8117). The remake reads the loaded value (an authored negative value is clamped to 0 with a load
-  note); the legal-position test and the game-mode minimum-speed case are not modelled. This is the
+  note) and 0 off the map; the game-mode minimum-speed case is not modelled. This is the
   service of an *idle* craft: a guard or attack-move of a unit (space-fighters FM-28 included) makes a
   solo craft fly to that unit as a squadron does (FM-20), never at the idle speed (legacy EAWR-10528).
   The debug build ends a team-less craft's move when its path ends and returns it to the idle
@@ -236,7 +236,10 @@
   something else, the team locomotor notifies every member. A member whose chase timer has run
   out immediately chases the first craft of the target squadron (roster order) whose own timer has
   run out, without the follow test (FD-05); both timers restart at ten seconds and the chased
-  craft drops its own chase (FD-06's bookkeeping). So a squadron that turns on another squadron
+  craft drops its own chase (FD-06's bookkeeping). Only a craft with a team is notified, and only of
+  a target that has a team: a craft without a team (WSQ-05) neither pairs this way nor is paired with
+  (debug build: the notification tests the craft's team membership and the target's team behaviour
+  first; space-fighters FA-06). So a squadron that turns on another squadron
   can pair its craft with the enemy's before it reaches the cell. The space targeting service
   compares the held target and hardpoint to the formation's attack target and hardpoint. The
   team setter passes its player-direct flag as both the direct and pursuit flags. An autonomous
@@ -361,6 +364,8 @@ conversion; the retail rotation read-back remains unverified.
   random start; a priority-1 find ends the scan (space-targeting).
 - **WSQ-43** (debug build, EWSQ-26) What a squadron craft's scan finds goes to the squadron, not
   the craft: the squadron takes it as its attack target (WSQ-47) and every member takes it.
+  Only a craft that holds no target shares: a craft holding one that finds a better target takes it
+  alone (WSQ-45) and notifies (WSQ-46); the team and its other members keep theirs.
   The remake partitions this work by squadron, visits its members in ascending-ID service order,
   and stops after the first share. Sparse results commit in global ascending-ID order, including
   target loss; unused later scans neither run nor advance their clocks.
@@ -369,7 +374,8 @@ conversion; the retail rotation read-back remains unverified.
   craft's owner. When the craft held the team's target, the loss is shared in the same ordered
   commit: the team drops its target, hardpoint and approach and leaves its cell, every member
   holding that target lets go, and the formation's attack destination is cleared as an unmatched
-  find would (a member's different target is kept).
+  find would (a member's different target is kept by the loss itself; the ended combat then sets
+  the team's target to none, which clears it, WSQ-47).
 - **WSQ-45** (debug build, EWSQ-26; G-F5) A held target that is unsuitable, or whose priority is
   not the best (1), is re-scanned for a better one on the scan period; a better find replaces it.
   Candidate admission accepts the exact held formation target, the craft's own attack reach, or
@@ -398,10 +404,24 @@ conversion; the retail rotation read-back remains unverified.
 
 - **WSQ-47** (debug build, EWSQ-22) Setting the squadron's attack target: a craft of a squadron
   stands for its squadron; the squadron signals a move start; every member's targeting and every
-  weapon hardpoint of every member takes the target (FT-05, FO-04).
+  weapon hardpoint of every member takes the target (FT-05, FO-04). Setting it to none does the
+  same: a new order whose formation has no attack target, the end of a combat without a target
+  and the end of a move each set the team's target to none, and every member is left without
+  one. This clears a player-given target too (the craft's target is cleared without its lock;
+  only an ability's forced target survives). The remake applies it at the start of each targeting
+  step: a squadron that holds no target leaves no member holding one, so a member takes a target
+  again only by a fresh scan (WSQ-43). Weapon targets follow the craft's target as in the
+  share. A team target removed with its object, with no setter run, is the WSQ-44 loss.
+  Timing: the debug build clears in the craft's next locomotor service after the order, not at
+  the order itself; the remake clears at the next frame's targeting, since orders apply after a
+  frame's targeting. No shot falls in between (shots launch after targeting in each frame) and
+  flight follows the formation's destination, which the order has already cleared; only the
+  order frame's snapshot still shows each craft's old target.
 - **WSQ-64** (debug build, ER2866-01/02; WSQ-20, WSQ-47) Sharing or replacing a live squadron
   attack target updates targeting and acquisition pairing without changing an idle craft's
-  desired hold point. It does not revert the craft to idle. Movement notification can separately
+  desired hold point. A craft holding the team's live target that finds a better one takes it
+  alone (WSQ-43); its notification can move the formation's destination to it (WDF-03) while the
+  team keeps its target, and the hold point stays. It does not revert the craft to idle. Movement notification can separately
   adopt a formation attack destination under WDF-03; genuine idle reversion still follows
   WSQ-11/14. In particular, an idle craft without a movement formation keeps its hold point
   when its retained shared target changes. Recentring it at its current position is not part
@@ -510,7 +530,7 @@ conversion; the retail rotation read-back remains unverified.
 | FM-20 | same (WSQ-06); **missing there**: the hold point is the squadron's idle cell (WSQ-08, WSQ-09) |
 | FM-21 | **differs**: FoC's escort is a formation move toward the escorted unit (WSQ-10, WSQ-12; movement walk) that ends in an idle cell; FM-21 holds the carrier's exact position |
 | FA-01 to FA-05, FA-07 | same (WSQ-15, WSQ-16, WSQ-18) |
-| FA-06 | **differs**: a lone craft target gets ship runs (WSQ-18), not a chase |
+| FA-06 | same: a craft without a team gets ship runs (WSQ-18), never a chase or a dogfight |
 | FD-01 to FD-08, FD-10, FD-11 | same (WSQ-15, WSQ-19, WSQ-31 to WSQ-36); **missing there**: the pairing at target acquisition (WSQ-20) |
 | FD-09 | same, plus the idle cell claim at the end (WSQ-14) |
 | FD-12, FD-13 | recording-based, not re-read |
@@ -537,14 +557,14 @@ Our code: `src/sim/tactical/fighters_motion.cpp` and `src/sim/tactical/fighters_
 | --- | --- | --- |
 | WSQ-01 to WSQ-03 | `Locomotor::run`: the mode is chosen per squadron (attacking, moving, idle) | same in effect; the dead-stop state is missing (not needed in M2) |
 | WSQ-04 | `CraftStep` out-of-combat defense | same |
-| WSQ-05 | tests/replay/fighter_spawner_tests.cpp test_teamless_idle | implemented (legacy EAWR-8117), legal-position zero speed missing |
+| WSQ-05 | tests/replay/fighter_spawner_tests.cpp test_teamless_idle; tests/replay/dogfight_order_tests.cpp test_teamless_idle_off_map | implemented (legacy EAWR-8117) |
 | WSQ-06, WSQ-07 | `Locomotor::idle` | same |
 | **WSQ-08, WSQ-09, WSQ-50** | none: an idle squadron holds `SquadronState::anchor`, the exact point it was given | **missing** (overlapping squadron craft (legacy EAWR-674): escorts of one carrier and squadrons ending one move stack) |
 | WSQ-10, WSQ-11 | `Locomotor::move`, `squadron_move_arrived` | same, except the idle cell claim (WSQ-09) |
 | WSQ-12 | none: the escort flies at `Max_Speed` | differs (escort override speed; movement walk) |
 | WSQ-13 to WSQ-17 | `Locomotor::directed_combat`, `form_up`; the strafe reach adds the target's soft radius from the combat geometry (WWP-21: ordinary space craft and team containers use the type radius; ideal geometry requires a specialized formation-team locomotor) | same |
 | WSQ-18a | `Locomotor::target_speed` | **differs**: gated on the craft's own error, not the squadron's largest (WSQ-52) |
-| WSQ-18 | `directed_combat` with `target_craft` | differs for a lone craft target (FA-06); none in M2 |
+| WSQ-18 | `directed_combat` with `target_craft` | same: `target_craft` only for a team target, a craft without a team gets the runs (FA-06) |
 | WSQ-19, WSQ-22 | `dogfight`, the session's dogfight and chase phases | same |
 | WSQ-20 | partitioned pairing candidates in `Tick::targets`, sparse roster-order commit | acquisition pairing before cell reach/follow tests |
 | WSQ-21 | FD-09 in the session | same |

@@ -151,6 +151,8 @@ struct GalacticOptions {
     std::string save_loop_directory;
     std::optional<std::size_t> hero_choice{};
     std::uint64_t save_every{5}, save_from{5}; // --live-save-every / --live-save-from: the save loop's stride and first tick
+    std::uint64_t save_continue{}; // --live-save-continue: ticks each loaded save runs beside the original (0 = off)
+    std::size_t save_continue_workers{}; // --live-save-continue-workers: the loaded game's workers (0 = --workers)
     std::uint64_t goals_every{}; // --live-goals: print the native AI's goals every n ticks (0 = off)
     std::size_t workers{1};
 };
@@ -220,11 +222,19 @@ struct GalacticOptions {
             options.hero_choice = parsed;
         } else if (argument == "--live-save-loop") {
             options.save_loop_directory = value;
-        } else if (argument == "--live-save-every" || argument == "--live-save-from") {
+        } else if (argument == "--live-save-every" || argument == "--live-save-from"
+            || argument == "--live-save-continue") {
             std::uint64_t parsed{};
             const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
             if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || parsed == 0 || parsed > galactic::galactic_max_ticks) return std::nullopt;
-            (argument == "--live-save-every" ? options.save_every : options.save_from) = parsed;
+            (argument == "--live-save-every" ? options.save_every
+                : argument == "--live-save-from" ? options.save_from : options.save_continue) = parsed;
+        } else if (argument == "--live-save-continue-workers") {
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), options.save_continue_workers);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || options.save_continue_workers == 0
+                || options.save_continue_workers > eawr::platform::ThreadWorkerAdapter::max_worker_count) {
+                return std::nullopt;
+            }
         } else if (argument == "--live-perception") {
             options.perception_trace = value;
         } else if (argument == "--gc-tick-trace") {
@@ -270,6 +280,10 @@ struct GalacticOptions {
     if (options.replay_path.empty() == options.campaign_path.empty()) return std::nullopt;
     // --play, --live and --live-ai belong to an installed campaign by name; elsewhere they would be accepted and ignored.
     if (!options.save_loop_directory.empty() && options.live_ticks < 6) return std::nullopt;
+    // The continuation and its closing save must end before the next save.
+    if (options.save_continue_workers && !options.save_continue) return std::nullopt;
+    if (options.save_continue && (options.save_loop_directory.empty() || options.save_continue + 2 >= options.save_every))
+        return std::nullopt;
     if (!options.play_buy.empty() && !options.play_ticks) return std::nullopt;
     const bool installed_only = !options.play_buy.empty() || options.seed.has_value() || options.lobby_prepare || options.play_ticks || options.live_ticks || options.live_ai_given || options.goals_every || !options.perception_trace.empty() || !options.tick_trace.empty() || options.fingerprint;
     if (!options.replay_path.empty()) {
@@ -538,6 +552,8 @@ int run_galactic(const int argc, const char* const argv[]) {
         request.save_loop_directory = options->save_loop_directory;
         request.hero_choice = options->hero_choice;
         request.save_every = options->save_every; request.save_from = options->save_from;
+        request.save_continue = options->save_continue;
+        request.save_continue_workers = options->save_continue_workers;
         request.fingerprint = options->fingerprint;
         request.perception_trace = options->perception_trace;
         request.workers = options->workers;

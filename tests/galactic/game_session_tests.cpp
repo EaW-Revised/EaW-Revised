@@ -10,6 +10,7 @@
 #include <array>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -420,6 +421,39 @@ void story_locks_reach_the_battle() {
         "WST-41: the staged battle gets the plot's unlock");
 }
 
+class IdleEngine final : public eawr::script::authoritative::ScriptEngine {
+public:
+    eawr::core::Result<eawr::script::authoritative::ServiceOptions> before_service(const tactical::TacticalSession&,
+        const tactical::TacticalTick&, eawr::script::authoritative::ScriptScheduler&) override {
+        return eawr::core::Result<eawr::script::authoritative::ServiceOptions>::success({});
+    }
+};
+
+// Runs the battle's story plot in the child, as the stock script factory does.
+void attach_story_battles(GameSession& game, const tactical::TacticalContent& content) {
+    namespace auth = eawr::script::authoritative;
+    auto hooks = std::make_shared<std::optional<GameSession::StoryBattleHooks>>();
+    GameSession::ConflictLayerServices services;
+    services.content = [content](const campaign::ConflictRecord&) {
+        return eawr::core::Result<tactical::TacticalContent>::success(content);
+    };
+    services.scripts = [hooks, ask = game.story_battle_hook_provider()](const campaign::ConflictRecord& record) {
+        auto asked = ask(record);
+        if (!asked) return eawr::core::Result<auth::ScriptScheduler>::failure(asked.error());
+        *hooks = std::move(asked).value();
+        auth::SessionConfig config;
+        return auth::ScriptScheduler::create(config, {});
+    };
+    services.configure = [hooks](auth::ScriptedTacticalSession& child) {
+        if (!*hooks) return eawr::core::Result<void>::success();
+        auto engine = (*hooks)->wrap(child, std::make_shared<IdleEngine>());
+        if (!engine) return eawr::core::Result<void>::failure(engine.error());
+        return child.set_engine(std::move(engine).value());
+    };
+    services.script_requirement = eawr::campaign::ScriptRequirement::none;
+    expect(bool(game.install_conflict_layer(campaign::BattleLayer::space, std::move(services))), "the story battle layer installs");
+}
+
 // WST-35: a space battle loads the plot a STORY_SPACE_TACTICAL event names, keeps it over a save inside the battle, and
 // drops it when the battle ends or does not stage.
 void space_battle_loads_its_plot() {
@@ -433,7 +467,8 @@ void space_battle_loads_its_plot() {
     st::SubPlotDef galaxy_plot; galaxy_plot.name = "G.xml"; galaxy_plot.owner = 1; galaxy_plot.active = true;
     galaxy_plot.events = {space};
     st::EventDef inside; inside.name = "INSIDE"; inside.type = "STORY_AI_NOTIFICATION";
-    st::SubPlotDef battle_plot; battle_plot.name = "B.xml"; battle_plot.active = true; battle_plot.events = {inside};
+    st::EventDef clicked; clicked.name = "CLICKED"; clicked.type = "STORY_CLICK_GUI"; clicked.params[0] = {"b_camera_t"};
+    st::SubPlotDef battle_plot; battle_plot.name = "B.xml"; battle_plot.active = true; battle_plot.events = {inside, clicked};
     const auto install = [&](GameSession& game) {
         expect(bool(game.install_story({}, {{1, "g.xml"}}, {galaxy_plot})), "the galaxy plot installs");
         game.set_story_missions({{"GENERIC_SPACE.XML", {battle_plot}}});
@@ -441,6 +476,7 @@ void space_battle_loads_its_plot() {
     const auto asked = [](const GameSession& game) { return game.story_engine()->state().battle_plots.size(); };
     auto game = GameSession::create(setup).value();
     install(game);
+    attach_story_battles(game, content);
     auto unsupported = record;
     unsupported.seats.insert(unsupported.seats.end() - 1, campaign::BattleSeat{{3}, 3});
     expect(!game.stage_battle(unsupported, content, eawr::campaign::ScriptRequirement::none) && asked(game) == 0,
@@ -449,16 +485,26 @@ void space_battle_loads_its_plot() {
     expect(bool(game.step(executor)) && game.battle(), "the battle is entered");
     if (!game.battle()) return;
     expect(asked(game) == 1 && game.conflict()->tactical.story.has_value(), "the starting battle asks for the plot");
-    const auto hooks = game.story_battle_hooks(*game.conflict());
-    expect(hooks && hooks.value().has_value(), "the named plot loads into the battle");
+    // WST-37: the command bar's click reaches the running battle's plot.
+    const auto* plots = game.battle_story_engine();
+    expect(plots != nullptr, "the named plot loads into the battle");
+    expect(plots && plots->click_listeners() == std::vector<std::string>{"B_CAMERA_T"}, "the battle plot lists its click");
+    const auto clicked_fired = [&] {
+        for (const auto& sub : plots->state().subplots)
+            for (const auto& event : sub.events)
+                if (event.name == "CLICKED") return event.triggered;
+        return false;
+    };
+    expect(plots && !clicked_fired(), "the click event waits for its click");
+    expect(bool(game.submit({{game.completed_tick(), {1}, 1}, galactic::GuiClick{"b_camera_t"}})), "the click is submitted");
+    for (int i = 0; i < 2; ++i) expect(bool(game.step(executor)), "the battle steps on the click");
+    expect(plots && clicked_fired(), "WST-37: the battle plot's click event fires");
     const auto saved = game.save_checkpoint_state();
     expect(bool(saved), "a save inside the battle");
     if (saved) {
         auto loaded = GameSession::create(setup).value();
         install(loaded);
-        loaded.set_conflict_service({}, [content](const campaign::ConflictRecord&) {
-            return eawr::core::Result<tactical::TacticalContent>::success(content);
-        }, {}, eawr::campaign::ScriptRequirement::none);
+        attach_story_battles(loaded, content);
         const auto restored = loaded.load_checkpoint_state(saved.value());
         expect(bool(restored), "the save loads");
         if (!restored) std::cerr << restored.error().code << ": " << restored.error().message << '\n';
@@ -467,11 +513,89 @@ void space_battle_loads_its_plot() {
         expect(restored && loaded.state_sha256() == game.state_sha256(), "the loaded game has the saved state");
     }
     const auto defender = std::find_if(record.forces.begin(), record.forces.end(), [](const auto& force) { return force.owner == 2; })->id;
-    expect(bool(game.submit({{1, {1}, 1},
+    expect(bool(game.submit({{game.completed_tick(), {1}, 2},
                tactical_input(record, {{0, 1, 1}, {defender}, tactical::DamagePayload{math::Fixed::from_integer(1000).value()}})})),
         "the defender is destroyed");
     while (game.mode() == campaign::SessionMode::battle && game.completed_tick() < 20) expect(bool(game.step(executor)), "the battle steps");
     expect(game.mode() == campaign::SessionMode::galaxy && asked(game) == 0, "the battle's end drops the plot");
+}
+
+// WST-37: only a battle player's click reaches the battle plot, and a click the plot has not heard yet survives a save.
+void story_battle_clicks_follow_their_player() {
+    namespace st = galactic::story;
+    const eawr::sim::InlineExecutor executor;
+    auto campaign = coop_campaign();
+    campaign.galaxy.coop_seat = false;
+    campaign.galaxy.human_sides = 3; // the third seat is human and outside the battle
+    const auto setup = eawr::campaign::build_synthetic_campaign(campaign).value();
+    const auto record = conflict_record(setup);
+    const auto content = battle_content(record);
+    st::EventDef space;
+    space.name = "SPACE"; space.type = "STORY_SPACE_TACTICAL"; space.params[0] = {"Generic_Space.xml"}; space.perpetual = true;
+    st::EventDef outside; outside.name = "OUTSIDE"; outside.type = "STORY_CLICK_GUI"; outside.params[0] = {"b_camera_t"};
+    st::SubPlotDef galaxy_plot; galaxy_plot.name = "G.xml"; galaxy_plot.owner = 1; galaxy_plot.active = true;
+    galaxy_plot.events = {space};
+    st::SubPlotDef other_plot; other_plot.name = "O.xml"; other_plot.owner = 3; other_plot.active = true;
+    other_plot.events = {outside};
+    st::EventDef clicked = outside; clicked.name = "CLICKED"; clicked.reward_type = "DISABLE_RETREAT"; clicked.reward_params[0] = {"Rebel"};
+    clicked.reward_params[1] = {"1"};
+    st::SubPlotDef battle_plot; battle_plot.name = "B.xml"; battle_plot.active = true; battle_plot.events = {clicked};
+    st::Config config; config.factions = {{"REBEL", 1}};
+    const auto install = [&](GameSession& game) {
+        expect(bool(game.install_story(config, {{1, "g.xml"}, {3, "o.xml"}}, {galaxy_plot, other_plot})), "the plots install");
+        game.set_story_missions({{"GENERIC_SPACE.XML", {battle_plot}}});
+    };
+    const auto triggered = [](const st::Engine* engine, std::string_view name) {
+        if (engine)
+            for (const auto& sub : engine->state().subplots)
+                for (const auto& event : sub.events)
+                    if (event.name == name) return event.triggered;
+        return false;
+    };
+    auto game = GameSession::create(setup).value();
+    install(game);
+    attach_story_battles(game, content);
+    expect(bool(game.stage_battle(record, content, eawr::campaign::ScriptRequirement::none)), "the versus battle stages");
+    for (int i = 0; i < 3; ++i) expect(bool(game.step(executor)), "the battle starts");
+    if (!game.battle() || !game.battle_story_engine()) { expect(false, "the battle holds its plot"); return; }
+    std::uint64_t sequence{};
+    const auto order = [&](GameSession& to, std::uint32_t seat, galactic::CommandPayload payload) {
+        expect(bool(to.submit({{to.completed_tick(), {seat}, ++sequence}, std::move(payload)})), "the order is submitted");
+        expect(bool(to.step(executor)), "the session steps");
+    };
+    order(game, 3, galactic::GuiClick{"b_camera_t"});
+    order(game, 2, galactic::GuiClick{"b_camera_t"});
+    expect(game.step(executor) && !triggered(game.battle_story_engine(), "CLICKED") && game.mode() == campaign::SessionMode::battle,
+        "neither an uninvolved seat nor the other side clicks the plot owner's button");
+    expect(triggered(game.story_engine(), "OUTSIDE"), "the uninvolved seat's click still reaches its galaxy plot");
+
+    // The plot's first service comes after the battle's first tick, so a pause and a click on that tick stay pending over it.
+    auto early = GameSession::create(setup).value();
+    install(early);
+    attach_story_battles(early, content);
+    expect(bool(early.stage_battle(record, content, eawr::campaign::ScriptRequirement::none)) && early.step(executor)
+            && early.battle(),
+        "the battle is entered at its first tick");
+    if (!early.battle()) return;
+    expect(bool(early.submit({{early.completed_tick(), {1}, ++sequence}, galactic::PauseGalaxy{}}))
+            && early.submit({{early.completed_tick(), {1}, ++sequence}, galactic::GuiClick{"b_camera_t"}}) && early.step(executor),
+        "the pause and the click run on the first tick");
+    expect(early.child_paused(), "the battle is paused");
+    const auto saved = early.save_checkpoint_state();
+    expect(bool(saved), "a save with the click pending");
+    if (!saved) return;
+    auto loaded = GameSession::create(setup).value();
+    install(loaded);
+    attach_story_battles(loaded, content);
+    const auto restored = loaded.load_checkpoint_state(saved.value());
+    expect(bool(restored), "the paused battle reloads");
+    if (!restored) { std::cerr << restored.error().code << ": " << restored.error().message << '\n'; return; }
+    for (auto* side : {&early, &loaded}) {
+        order(*side, 1, galactic::ResumeGalaxy{});
+        for (int i = 0; i < 4; ++i) expect(bool(side->step(executor)), "the battle resumes");
+        expect(side->battle() && side->battle()->story_world().retreat_blocked == std::vector<tactical::PlayerId>{1},
+            side == &early ? "the paused click's reward runs" : "the reloaded paused click's reward runs");
+    }
 }
 
 void battle_plots_keep_their_player() {
@@ -942,6 +1066,7 @@ int case_galactic_game_session_tests() {
     story_locks_reach_the_battle();
     story_retreat_blocks_reach_the_battle();
     space_battle_loads_its_plot();
+    story_battle_clicks_follow_their_player();
     battle_plots_keep_their_player();
     campaign_battle_debug_permission();
     multiplayer_boolean_pause_and_child();

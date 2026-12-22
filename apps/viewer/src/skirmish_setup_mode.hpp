@@ -45,6 +45,9 @@ public:
     void process();
     void request_start();
     [[nodiscard]] std::optional<skirmish::FixtureOptions> take_start();
+    // The options a local single-player Start would take now (the screen shown, a space map, nothing being edited, no Start
+    // pending), for the preparation ahead of Start; nothing otherwise (LAN/online, land, an invalid choice).
+    [[nodiscard]] std::optional<skirmish::FixtureOptions> previewed_start() const;
     [[nodiscard]] const std::string& local_player_name() const;
     // A start was asked for and the host has not taken it yet (the front end stops the attract then).
     [[nodiscard]] bool start_pending() const;

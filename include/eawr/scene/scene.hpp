@@ -302,6 +302,7 @@ struct Placement final {
     // A gameplay owner can later select the corresponding idle clip. TED's
     // editor owner_player remains separate from this runtime capture state.
     bool capture_point{};
+    bool reinforcement_point{};  // A station may have a faction model without capture behaviour.
     CaptureState capture_state{CaptureState::uncaptured};
     std::string capture_owner_faction;
     std::optional<std::array<std::uint8_t, 3>> team_colour;

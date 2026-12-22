@@ -172,8 +172,10 @@ core::Result<void> session_detail::Tick::object_turn_seam() {
                         row.published.arrival_exit = arriving->second.exit;
                     }
                     if (const auto* profile = unit.durability ? impl_->health_profile(unit) : nullptr;
-                        profile && profile->damage_tracking)
+                        profile && profile->damage_tracking) {
+                        row.damage_tracking = true;
                         row.time_till_dead = time_to_death(*profile, *unit.durability);
+                    }
                     if (const auto box = impl_->collection_member(unit); !box)
                         throw std::runtime_error(box.error().message);
                     else if (box.value()) row.proximity_bounds = std::array{box.value()->bounds.min, box.value()->bounds.max};
@@ -305,7 +307,8 @@ core::Result<RejectReason> session_detail::Tick::apply_object_turn_use(const Obj
             auto destination = container.state.position;
             if (team.attack_path && !team.attack_path->stack.empty() && !team.attack_path->stack.back().nodes.empty())
                 destination = team.attack_path->stack.back().nodes.back();
-            apply_squadron_order(team, MovePayload{destination}, container.state.position, impl_->motion.squadrons);
+            apply_squadron_order(team, MovePayload{destination}, container.state.position, impl_->motion.squadrons,
+                impl_->map_box);
             container.state.order = order_for(MovePayload{destination}, tick);
         }
         if (preserve_escort) {

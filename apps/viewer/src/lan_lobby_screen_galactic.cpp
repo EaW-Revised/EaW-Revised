@@ -8,10 +8,13 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <random>
 
 #include <godot_cpp/classes/font.hpp>
+#include <godot_cpp/classes/os.hpp>
+#include <godot_cpp/classes/performance.hpp>
 #include <godot_cpp/classes/text_server.hpp>
 
 // GCMP-07 (#4363): the Galactic Conquest mode of the LAN/online staging. The host picks it with the retail "Campaign"
@@ -386,60 +389,54 @@ void EawrLanLobby::review_host_mods() {
     box->connect("result_chosen", callable_mp(this, &EawrLanLobby::on_box_result));
 }
 
-// Retail's campaign staging draws the galaxy backdrop with a dot at each planet of the selected campaign where a
-// skirmish room draws its map preview (captured on the FoC LAN host setup, #4553).
+// Retail's campaign staging draws the galaxy where a skirmish room draws its map preview (captured on the FoC LAN host
+// setup, #4553): the shared campaign preview (WGP-73), in the colours of the side this player holds.
 void EawrLanLobby::refresh_galactic_preview(Impl& impl, PageState& state, Resources& resources,
-                                            const sim::galactic::MpLobbyCampaign* campaign) {
+                                            const sim::galactic::MpLobbyCampaign* campaign, const std::string_view local_faction) {
     if (state.preview == nullptr) return;
+    impl.preview_path.clear(); // a later skirmish room draws its map again
+    // The open cost goes to the log: once per campaign drawn (the first one also builds the component).
     const std::string wanted = campaign != nullptr ? campaign->name : std::string{};
-    const std::string key = "campaign:" + wanted;
-    state.preview->set_visible(true);
-    if (impl.preview_path == key) return;
-    impl.preview_path = key;
-    Ref<Image> image;
-    std::string failure;
-    for (const char* extension : {".tga", ".dds"}) {
-        auto texture = assets::load_texture(*resources.content->filesystem, std::string("data/art/textures/galactic_back") + extension);
-        if (!texture) continue;
-        image = texture_image(texture.value(), failure);
-        if (image.is_valid()) break;
-    }
-    state.preview->set_texture(image.is_valid() ? ImageTexture::create_from_image(image) : Ref<ImageTexture>());
-    constexpr const char* blips_key = "EAWR_CAMPAIGN_BLIPS";
-    Control* blips = state.controls.count(blips_key) != 0 ? state.controls.at(blips_key) : nullptr;
-    if (blips == nullptr) {
-        blips = memnew(Control);
-        blips->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-        state.preview->add_child(blips);
-        state.controls[blips_key] = blips;
-    }
-    blips->set_position(Vector2(0, 0));
-    blips->set_size(state.preview->get_size());
-    while (blips->get_child_count() > 0) {
-        Node* child = blips->get_child(0);
-        blips->remove_child(child);
-        memdelete(child);
-    }
-    if (campaign == nullptr) return;
-    // The radar's world window the points are normalised against (x by 440, y by 520), as the campaign menu's preview.
-    constexpr double x_origin = 220.0, x_span = 440.0, y_origin = 260.0, y_span = 520.0;
-    constexpr float blip_size = 4.0F;
-    const Vector2 size = blips->get_size();
-    const auto number = [](const sim::math::Fixed value) {
-        return static_cast<double>(value.raw()) / static_cast<double>(sim::math::Fixed::scale);
+    const auto started = std::chrono::steady_clock::now();
+    const auto memory = [] {
+        return static_cast<std::int64_t>(OS::get_singleton()->get_static_memory_usage())
+            + static_cast<std::int64_t>(Performance::get_singleton()->get_monitor(Performance::RENDER_TEXTURE_MEM_USED));
     };
-    for (const auto& [fixed_x, fixed_y] : campaign->planet_points) {
-        const double x = number(fixed_x), y = number(fixed_y);
-        const double nx = std::clamp((x + x_origin) / x_span, 0.0, 1.0);
-        const double ny = std::clamp((y + y_origin) / y_span, 0.0, 1.0);
-        auto* blip = memnew(ColorRect);
-        blip->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-        blip->set_color(Color(0.7F, 0.7F, 0.7F, 1.0F));
-        blip->set_size(Vector2(blip_size, blip_size));
-        blip->set_position(Vector2(static_cast<float>(nx) * size.x - blip_size * 0.5F,
-                                   static_cast<float>(1.0 - ny) * size.y - blip_size * 0.5F));
-        blips->add_child(blip);
+    const std::int64_t before = memory();
+    if (!state.galaxy && impl.galactic_backend) {
+        state.galaxy_data = impl.galactic_backend->content_data();
+        if (state.galaxy_data) {
+            state.galaxy.emplace();
+            state.galaxy->build(*state.dialog->frame, state.galaxy_rect,
+                GalaxyPreview::Resources{&*resources.content->filesystem, &*resources.content->catalog, state.galaxy_data.get()});
+        }
     }
+    if (!state.galaxy) {
+        // The content is still loading: the plain backdrop, so the slot is never an empty hole.
+        state.preview->set_visible(true);
+        if (state.preview->get_texture().is_valid()) return;
+        std::string failure;
+        for (const char* extension : {".tga", ".dds"}) {
+            auto texture = assets::load_texture(*resources.content->filesystem, std::string("data/art/textures/galactic_back") + extension);
+            if (!texture) continue;
+            const Ref<Image> image = texture_image(texture.value(), failure);
+            if (image.is_null()) continue;
+            state.preview->set_texture(ImageTexture::create_from_image(image));
+            break;
+        }
+        return;
+    }
+    state.preview->set_visible(false);
+    const bool changed = wanted != state.galaxy_campaign;
+    state.galaxy_campaign = wanted;
+    const auto* saved = ActiveSettings::get();
+    state.galaxy->show_campaign(state.galaxy_campaign, local_faction, saved && saved->gameplay.simplified_faction_colours);
+    state.galaxy->set_visible(true);
+    if (!changed || wanted.empty()) return;
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count();
+    const auto line = "EAWR lobby: campaign preview " + wanted + " drawn in " + std::to_string(us / 1000) + "."
+        + std::to_string(us / 100 % 10) + " ms, " + std::to_string((memory() - before) / 1024) + " KiB";
+    UtilityFunctions::print(String::utf8(line.data(), static_cast<std::int64_t>(line.size())));
 }
 
 void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resources& resources, const LanView& view,
@@ -475,7 +472,6 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
         impl.tab_multiplayer_shown = tabs.multiplayer_shown;
         impl.tab_coop_shown = tabs.coop_shown;
     }
-    refresh_galactic_preview(impl, state, resources, campaign);
     const bool staging = room && room->snapshot.phase == net::LobbyPhase::staging;
     if (auto* button = EAWR_CONTROL(EawrUiButton, "IDC_SELECT_OPTIONS")) {
         button->set_visible(impl.host);
@@ -504,7 +500,7 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
     // D8 (#8071): the factions the dialog has no row for are named by one line on the row after the last drawn one.
     const std::string hidden_line = model::galactic_hidden_rows_line(facts, order);
     // #8020: the humans of a slot, one entry each (name and mods state), in seat order.
-    struct SlotPlayer final { net::PeerIndex peer{}; std::string name; std::string line; std::array<std::string, 3> tags; };
+    struct SlotPlayer final { net::PeerIndex peer{}; std::string name; std::string line; std::array<std::string, 3> tags; bool ready{}; };
     std::vector<std::vector<SlotPlayer>> slot_players(dialog_rows);
     for (std::size_t slot = 0; slot < shown_rows; ++slot) {
         const std::size_t index = order[slot]; // the campaign row drawn on dialog row `slot`
@@ -526,12 +522,18 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
             const bool tag_done = mod_check != room->mod_checks.end() && mod_check->done;
             const std::string line = seat.selection.name + model::mod_check_tag(tag_known, tag_done);
             row.name += (first ? "" : ", ") + line;
-            if (slot < slot_players.size()) slot_players[slot].push_back({seat.peer, seat.selection.name, line, model::mod_check_tag_tiers(tag_known, tag_done)});
+            if (slot < slot_players.size()) slot_players[slot].push_back({seat.peer, seat.selection.name, line, model::mod_check_tag_tiers(tag_known, tag_done), seat.ready});
             row.local = row.local || seat.peer == view.seat;
             row.accepted = first ? seat.ready : row.accepted && seat.ready;
             first = false;
         }
     }
+
+    // The preview follows the campaign and the side this player sits on.
+    std::string_view local_faction;
+    for (const model::StagingRow& row : rows)
+        if (row.local) local_faction = row.faction;
+    refresh_galactic_preview(impl, state, resources, campaign, local_faction);
 
     // Refill the combos only when what they show changed: a refill closes an open drop-down.
     std::string signature = std::string(impl.host ? "GH" : "GJ") + (checkpoint ? "saved" : "new") + std::to_string(shown_rows) + hidden_line + (staging ? "s" : "-")
@@ -539,6 +541,12 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
     for (const model::StagingRow& row : rows)
         signature += "|" + std::to_string(static_cast<int>(row.kind)) + "," + row.name + "," + row.faction + ","
             + (row.team ? std::to_string(*row.team) : std::string("-")) + "," + (row.accepted ? "a" : "p") + (row.local ? "l" : "r");
+    // #11138: every human of a shared slot has a ready marker of its own, so each one's state is part of what is drawn.
+    for (const auto& players : slot_players) {
+        if (players.size() < 2U) continue;
+        signature += "|r";
+        for (const auto& player : players) signature += player.ready ? 'a' : 'p';
+    }
     if (options) {
         signature += "#" + std::to_string(options->custom) + "," + std::to_string(options->credits) + "," + std::to_string(options->starting_tech)
             + "," + std::to_string(options->maximum_tech) + "," + std::to_string(options->allow_heroes) + "," + std::to_string(options->auto_resolve) + "," + std::to_string(options->vote_timeout) + "," + std::to_string(options->cheats_permitted) + "," + std::to_string(options->pending_retreat) + "," + std::to_string(options->untagged_story_events) + "," + options->difficulty;
@@ -554,25 +562,25 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
     // single-human slots and every slot without a stack stay on their authored rectangles.
     std::vector<std::size_t> cells(dialog_rows, 1U);
     std::vector<float> shift(dialog_rows, 0.0F);
-    float pitch = 0.0F;
-    if (dialog_rows >= 2U && shown_rows > 0U) {
-        const auto* first = find_gadget(*state.dialog, "IDC_PLAYER_NAME_0");
-        const auto* second = find_gadget(*state.dialog, "IDC_PLAYER_NAME_1");
-        const auto* last = find_gadget(*state.dialog, "IDC_PLAYER_NAME_" + std::to_string(dialog_rows - 1U));
-        const auto* drawn_last = find_gadget(*state.dialog, "IDC_PLAYER_NAME_" + std::to_string(shown_rows - 1U));
-        if (first != nullptr && second != nullptr && last != nullptr && drawn_last != nullptr) {
-            pitch = local_rect(*state.dialog, *second).position.y - local_rect(*state.dialog, *first).position.y;
-            const float slack = local_rect(*state.dialog, *last).position.y - local_rect(*state.dialog, *drawn_last).position.y;
-            std::size_t budget = pitch > 0.0F ? static_cast<std::size_t>(std::max(0.0F, slack / pitch + 0.01F)) : 0U;
-            float moved = 0.0F;
-            for (std::size_t slot = 0; slot < shown_rows; ++slot) {
-                shift[slot] = moved;
-                const std::size_t want = slot_players[slot].size() >= 2U ? slot_players[slot].size() - 1U : 0U;
-                const std::size_t give = std::min(want, budget);
-                budget -= give;
-                cells[slot] = 1U + give;
-                moved += static_cast<float>(give) * pitch;
-            }
+    float step = 0.0F;      // from one stacked cell to the next
+    float row_scale = 1.0F; // #11138: below 1 when the rows and cells must shrink for every human to have a cell
+    {
+        std::vector<float> authored_top;
+        float box = 0.0F;
+        for (std::size_t slot = 0; slot < dialog_rows; ++slot) {
+            const auto* authored = find_gadget(*state.dialog, "IDC_PLAYER_NAME_" + std::to_string(slot));
+            if (authored == nullptr) break;
+            authored_top.push_back(local_rect(*state.dialog, *authored).position.y);
+            if (slot == 0U) box = local_rect(*state.dialog, *authored).size.y;
+        }
+        std::vector<std::size_t> humans(shown_rows + (hidden_line.empty() ? 0U : 1U), 1U); // the hidden-rows line takes a row place
+        for (std::size_t slot = 0; slot < shown_rows && slot < humans.size(); ++slot) humans[slot] = slot_players[slot].size();
+        const auto stack = model::galactic_row_stack(authored_top, box, humans);
+        step = stack.step;
+        row_scale = stack.scale;
+        for (std::size_t slot = 0; slot < stack.top.size() && slot < dialog_rows; ++slot) {
+            shift[slot] = stack.top[slot] - authored_top[slot];
+            cells[slot] = stack.cells[slot];
         }
     }
     // What a stacked cell shows for one player: the name with the longest mods note that fits the box whole, the shorter notes
@@ -654,6 +662,16 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
             if (const auto* authored = find_gadget(*state.dialog, gadget_id))
                 control->set_position(local_rect(*state.dialog, *authored).position + Vector2(0.0F, shift[slot]));
         };
+        // #11138: a shrunk row keeps its width; its height, text and list shrink together.
+        const auto fit = [&](Control* control, const float width) {
+            if (control == nullptr) return;
+            control->set_scale(Vector2(row_scale, row_scale));
+            control->set_size(Vector2(width / row_scale, control->get_size().y));
+        };
+        const auto authored_width = [&](const std::string& gadget_id) {
+            const auto* authored = find_gadget(*state.dialog, gadget_id);
+            return authored != nullptr ? local_rect(*state.dialog, *authored).size.x : 0.0F;
+        };
         RowState row_state;
         const auto fill_stack = [&](EawrUiCombo& combo, const std::size_t selected) {
             combo.clear();
@@ -683,6 +701,7 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
                     auto size = local_rect(*state.dialog, *authored_name).size;
                     size.x += local_rect(*state.dialog, *authored_colour).size.x / 2.0F;
                     name->set_size(size);
+                    fit(name, size.x);
                 }
             if (stacked) {
                 fill_stack(*name, 0U);
@@ -714,8 +733,9 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
             cell->set_visible(used);
             if (!used || name == nullptr) continue;
             cell->set_size(name->get_size());
+            cell->set_scale(name->get_scale());
             place(cell, "IDC_PLAYER_NAME_" + suffix);
-            cell->set_position(cell->get_position() + Vector2(0.0F, static_cast<float>(j) * pitch));
+            cell->set_position(cell->get_position() + Vector2(0.0F, static_cast<float>(j) * step));
             fill_stack(*cell, j);
             const auto shown_text = cell_text(*cell, players[j]);
             cell->set_text(shown_text.first);
@@ -727,7 +747,10 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
         row_state.cells = stacked ? cells[slot] : 1U;
         if (stacked && name != nullptr)
             for (int item = 0; item < name->get_item_count(); ++item) row_state.items.push_back(utf8(name->get_item_text(item)));
-        if (name != nullptr) row_state.top = name->get_position().y;
+        if (name != nullptr) {
+            row_state.top = name->get_position().y;
+            row_state.bottom = row_state.top + static_cast<float>(row_state.cells - 1U) * step + name->get_size().y * row_scale;
+        }
         if (faction != nullptr) {
             faction->clear();
             faction->set_visible(shown);
@@ -777,15 +800,44 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
                     size.x += extra;
                     faction->set_size(size);
                     faction->set_position(faction->get_position() + Vector2(extra, 0.0F));
+                    fit(faction, size.x);
                 }
         place(colour, "IDC_PLAYER_COLOR_" + suffix);
         place(team, "IDC_PLAYER_TEAM_" + suffix);
+        fit(team, authored_width("IDC_PLAYER_TEAM_" + suffix));
+        fit(EAWR_CONTROL(EawrUiButton, "IDC_BUTTON_KICK_PLAYER" + suffix), authored_width("IDC_BUTTON_KICK_PLAYER" + suffix));
         const auto icon = state.accept_icons.find("IDC_ACCEPT_PLAYER_" + suffix);
+        const auto ready_colour = [](const bool ready) { return ready ? Color(0.2F, 0.85F, 0.3F, 0.95F) : Color(0.15F, 0.15F, 0.15F, 0.9F); };
         if (icon != state.accept_icons.end()) {
             if (const auto* authored = find_gadget(*state.dialog, "IDC_ACCEPT_PLAYER_" + suffix))
-                icon->second->set_position(local_rect(*state.dialog, *authored).position + Vector2(2.0F, 2.0F + shift[slot]));
+                icon->second->set_position(local_rect(*state.dialog, *authored).position + Vector2(2.0F, 2.0F * row_scale + shift[slot]));
+            icon->second->set_scale(Vector2(row_scale, row_scale));
             icon->second->set_visible(shown && row.occupied());
-            icon->second->set_color(row.accepted ? Color(0.2F, 0.85F, 0.3F, 0.95F) : Color(0.15F, 0.15F, 0.15F, 0.9F));
+            // #11138: a shared slot's first marker is the first human's own; the others follow on their cells.
+            icon->second->set_color(ready_colour(stacked ? players[0].ready : row.accepted));
+            for (std::size_t j = 1; j < dialog_rows; ++j) {
+                const std::string icon_id = "IDC_ACCEPT_PLAYER_" + suffix + "_" + std::to_string(j);
+                auto found = state.accept_icons.find(icon_id);
+                const bool used = stacked && j < cells[slot];
+                if (found == state.accept_icons.end()) {
+                    if (!used || icon->second->get_parent() == nullptr) continue;
+                    auto* extra = memnew(ColorRect);
+                    extra->set_size(icon->second->get_size());
+                    extra->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+                    icon->second->get_parent()->add_child(extra);
+                    found = state.accept_icons.emplace(icon_id, extra).first;
+                }
+                found->second->set_visible(used);
+                if (!used) continue;
+                found->second->set_scale(icon->second->get_scale());
+                found->second->set_position(icon->second->get_position() + Vector2(0.0F, static_cast<float>(j) * step));
+                const bool ready = players[j].ready;
+                found->second->set_color(ready_colour(ready));
+                row_state.cell_ready.push_back(ready ? 1 : 0);
+            }
+            if (stacked) {
+                row_state.cell_ready.insert(row_state.cell_ready.begin(), players[0].ready ? 1 : 0);
+            }
         }
         row_state.kind = row.kind == model::RowKind::human ? "human" : row.kind == model::RowKind::ai ? "ai"
                        : row.kind == model::RowKind::open ? "open" : line_slot ? "more" : "none";
@@ -869,8 +921,7 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
             for (std::size_t slot = 0; slot < impl.row_states.size(); ++slot) {
                 const RowState& drawn = impl.row_states[slot];
                 if (!drawn.visible) continue;
-                const float height = static_cast<float>(drawn.cells > 1U ? drawn.cells - 1U : 0U) * pitch + name_rect.size.y;
-                rows_end = std::max(rows_end, drawn.top + height);
+                rows_end = std::max(rows_end, drawn.bottom);
             }
             const float top = rows_end + name_rect.size.y * 0.5F;
             const float height = local_rect(*state.dialog, *column_end).get_end().y - top;

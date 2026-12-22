@@ -282,6 +282,11 @@ core::Result<void> GameSession::Impl::apply_story_rewards(const unsigned depth) 
                     declined = !skipped.value();
                 }
                 else if (record.reward_type == "LINK_TACTICAL") declined = !request_story_battle(record, replaying); // WST-50
+                else if (record.reward_type == "SELECT_PLANET") { // WST-38: it is a story notice too, in a replay as well
+                    auto selected = story_select_planet(record, replaying);
+                    if (!selected) { finish_locks(); return core::Result<void>::failure(selected.error()); }
+                    declined = !selected.value();
+                }
                 else if (replaying) record.outcome = "replayed from the native journal";
                 else if (record.reward_type == "LOAD_CAMPAIGN") declined = !campaign_switch_request(record); // WST-95: the host acts on it
                 else if (record.reward_type == "SCREEN_TEXT") declined = !story_text_request(record); // WST-48: the HUD shows the line
@@ -292,8 +297,9 @@ core::Result<void> GameSession::Impl::apply_story_rewards(const unsigned depth) 
                     declined = !input_gate_request(record); // WST-136: the HUD owns the gate
                 else if (record.reward_type == "FLASH_GUI" || record.reward_type == "LOCK_CONTROLS" || record.reward_type == "SCROLL_LOCK"
                     || record.reward_type == "FLASH_PLANET_GUI" || record.reward_type == "FLASH_PRODUCTION_CHOICE"
-                    || record.reward_type == "HIDE_TUTORIAL_CURSOR")
-                    declined = !story_hud_request(record); // WST-75, WST-124: local HUD state, never simulation state
+                    || record.reward_type == "HIDE_TUTORIAL_CURSOR" || record.reward_type == "POSITION_CAMERA"
+                    || record.reward_type == "ZOOM_OUT")
+                    declined = !story_hud_request(record); // WST-75, WST-76, WST-124: local HUD state, never simulation state
                 else if (!story_rewards || !executor) { record.outcome = "refused: no reward provider is bound"; declined = true; }
                 else {
                     world().note_native_output_published();
@@ -844,6 +850,32 @@ bool GameSession::Impl::story_hud_request(galactic::story::Triggered& record) {
         record.outcome = "applied";
         return true;
     }
+    // WST-76: the camera and selection rewards. POSITION_CAMERA (1 object, 2 x,y,z offset) moves the galaxy camera to the
+    // object, SELECT_PLANET (1 planet) selects it, ZOOM_OUT has no parameter. An empty parameter 1 of POSITION_CAMERA
+    // uses the event's Reward_Position (the origin when the event has none), which travels as a third parameter.
+    if (record.reward_type == "POSITION_CAMERA" || record.reward_type == "SELECT_PLANET" || record.reward_type == "ZOOM_OUT") {
+        std::vector<std::string> parameters;
+        if (record.reward_type != "ZOOM_OUT") {
+            parameters.push_back(first(0));
+            if (parameters.front().empty() && record.reward_type == "SELECT_PLANET") {
+                record.outcome = "refused: " + record.reward_type + " needs its object as parameter 1";
+                return false;
+            }
+        }
+        if (record.reward_type == "POSITION_CAMERA") {
+            std::string offset;
+            for (const auto& token : record.reward_params[1]) offset += (offset.empty() ? "" : ",") + trimmed(token);
+            parameters.push_back(std::move(offset));
+            if (parameters.front().empty()) {
+                std::string at;
+                for (const auto& token : record.reward_position) at += (at.empty() ? "" : ",") + trimmed(token);
+                parameters.push_back(std::move(at));
+            }
+        }
+        story_presentation.push_back({record.owner, st::ConsumerRequest{st::Consumer::camera, record.reward_type, std::move(parameters)}});
+        record.outcome = "applied";
+        return true;
+    }
     if (record.reward_type == "FLASH_GUI") {
         auto component = first(0);
         if (component.empty() || component.size() > galactic::max_gui_component_name) {
@@ -871,6 +903,22 @@ bool GameSession::Impl::story_hud_request(galactic::story::Triggered& record) {
     }
     record.outcome = "applied";
     return true;
+}
+
+// WST-76/38: SELECT_PLANET goes through the ordinary selection, which raises STORY_SELECT_PLANET with no player on every
+// machine. The galaxy raises it here, once for the reward however many seats watch; the viewer's scripted selection sends
+// nothing. A parameter naming no planet raises nothing (the original stops there).
+core::Result<bool> GameSession::Impl::story_select_planet(galactic::story::Triggered& record, const bool replaying) {
+    if (replaying) record.outcome = "replayed from the native journal";
+    else if (!story_hud_request(record)) return core::Result<bool>::success(false);
+    const auto name = trimmed_token(record, 0);
+    for (const auto& [id, planet] : story_planets) {
+        if (!core::iequals(planet, name)) continue;
+        if (auto told = story_notice({std::nullopt, galactic::story::ViewNotice{galactic::story::View::select_planet, planet}}); !told)
+            return core::Result<bool>::failure(told.error());
+        break;
+    }
+    return core::Result<bool>::success(true);
 }
 
 // #236: a lock never outlives the plot that set it. When the plot has been suspended or is gone, the seat gets the same
@@ -2534,6 +2582,9 @@ const galactic::story::Engine* GameSession::story_engine() const noexcept {
 const galactic::story::SpeechQueue* GameSession::battle_story_speech() const noexcept {
     return impl_->child && impl_->child_story ? &impl_->child_story->engine().speech() : nullptr;
 }
+const galactic::story::Engine* GameSession::battle_story_engine() const noexcept {
+    return impl_->child && impl_->child_story ? &impl_->child_story->engine() : nullptr;
+}
 const GameSession::PendingLandMission* GameSession::pending_land_mission() const noexcept {
     return impl_->pending_land_mission ? &*impl_->pending_land_mission : nullptr;
 }
@@ -2664,6 +2715,15 @@ core::Result<void> GameSession::connect_story_link(const std::shared_ptr<Galacti
                 }
             }
         }
+        // WGUI-115: script advisor messages, for every player's HUD. Presentation only.
+        if (!impl->world().replaying_native_effects()) {
+            for (const auto& command : report.presentation) {
+                if (command.verb != verb_game_message || command.arguments.size() != 1) continue;
+                if (const auto* key = std::get_if<std::string>(&command.arguments[0].data))
+                    impl->story_presentation.push_back({galactic::story::Player{}, galactic::story::ConsumerRequest{
+                        galactic::story::Consumer::text, std::string(galactic::story::game_message_request), {*key}}});
+            }
+        }
         // GOL-21: script particle objects, for every player to see. Presentation only.
         if (!impl->world().replaying_native_effects()) {
             std::optional<std::uint64_t> frame;
@@ -2707,12 +2767,13 @@ core::Result<void> GameSession::connect_story_link(const std::shared_ptr<Galacti
                 }
                 return true;
             }
-            if (command.verb == verb_stop_all_music) {
+            if (command.verb == verb_stop_all_music || command.verb == verb_resume_mode_music) {
+                const char* call = command.verb == verb_stop_all_music ? "STOP_ALL_MUSIC" : "RESUME_MODE_BASED_MUSIC";
                 if (!impl->world().replaying_native_effects())
                     for (const auto& seat : impl->world().snapshot()->seats())
                         if (seat.kind == galactic::SeatKind::human && seat.active)
                             impl->story_presentation.push_back({seat.player,
-                                galactic::story::ConsumerRequest{galactic::story::Consumer::control, "STOP_ALL_MUSIC", {}}});
+                                galactic::story::ConsumerRequest{galactic::story::Consumer::control, call, {}}});
                 return true;
             }
             if (command.verb != verb_letter_box) return false;

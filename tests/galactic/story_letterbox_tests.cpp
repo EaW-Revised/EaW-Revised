@@ -223,11 +223,12 @@ Outcome run(const std::size_t workers, const std::filesystem::path& root, const 
             "1:GUI_Button_Icon:ExampleButton:icon.tga:0:1:0:1"}), "GUI calls reach only the plot owner in script order");
         expect(requests_one == (std::vector<std::string>{"LETTER_BOX_IN:2", "LETTER_BOX_OUT:0", "LETTER_BOX_IN:0.5"}),
             "the owner's seat gets the calls in script order, with the seconds as written");
-        expect(requests_two == std::vector<std::string>{"LETTER_BOX_IN:3"},
-            "the other owner gets only its own good call; the seven faulty calls published nothing");
+        expect(requests_two == std::vector<std::string>{"LETTER_BOX_IN:9"},
+            "the seven faulty calls publish nothing; the invalid GUI component's thread runs on to its own good call, and the script "
+            "then ends before main's later call (SGC-02, L-61)");
     }
     expect(faults >= 7, "each faulty call is a named script fault, the match runs on");
-    expect(gui_faults >= 1, "an invalid GUI component faults its script thread");
+    expect(gui_faults == 1, "an invalid GUI component is one script error, and its script ends");
     out.digest = game.state_sha256();
     for (const auto& line : requests_one) out.trail += "1:" + line + ";";
     for (const auto& line : requests_two) out.trail += "2:" + line + ";";

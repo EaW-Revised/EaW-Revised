@@ -96,6 +96,7 @@ int main(int argc, char* argv[]) {
     test_projectile_defence_transaction();
     test_impact_shooter_bonus();
     test_fire_range_bonus();
+    test_targeting_range_bonus();
     test_script_invulnerable();
     test_script_cannot_be_killed();
     test_script_despawn();

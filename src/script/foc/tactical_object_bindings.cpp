@@ -195,9 +195,9 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
     // walk). A missing or non-string argument is a script error. FindPlanet.Get_All_Planets reads the FIRST mode's planet
     // objects: the galaxy in a campaign battle (every planet, newest first, as planet handles), nothing in a skirmish.
     global("FindPlanet", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
-        if (arguments.empty()) return fail("FindPlanet -- No planet name set");
+        if (arguments.empty()) return script_error_exit(context, "FindPlanet -- No planet name set");
         const std::string* name = as_text(arguments[0]);
-        if (name == nullptr) return fail("FindPlanet -- Parameter 1 is not a valid string");
+        if (name == nullptr) return script_error_exit(context, "FindPlanet -- Parameter 1 is not a valid string");
         return first_object_of_type(*host, context, *name);
     });
     global("FindPlanet.Get_All_Planets", [host](BindingContext& context, const ValueList&) -> core::Result<ValueList> {

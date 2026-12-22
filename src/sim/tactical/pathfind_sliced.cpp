@@ -224,6 +224,7 @@ struct SlicedPathSearch::State {
           search(table, limits, footprint, world, entity, tick, position, yaw, speed, target, PathSearchMode::bounded,
               scratch, through_hazards, filter_destination) {
         world.interval = world_in.interval;
+        world.map_bounds = world_in.map_bounds;
         if (const auto index = dynamic_layer_index(footprint.layer); index && world_in.layers[*index] != nullptr) {
             layer = *world_in.layers[*index];
             world.layers[*index] = &layer;
@@ -296,7 +297,8 @@ SlicedPathSearch::Checkpoint SlicedPathSearch::checkpoint() const {
     return saved;
 }
 
-core::Result<SlicedPathSearch> SlicedPathSearch::from_checkpoint(const MotionTable& table, const Checkpoint& saved) {
+core::Result<SlicedPathSearch> SlicedPathSearch::from_checkpoint(const MotionTable& table, const Checkpoint& saved,
+    const std::optional<MoveBounds>& map_bounds) {
     const auto invalid = [] {
         return core::Result<SlicedPathSearch>::failure(core::Diagnostic{"EAWR-SIM-0305", core::Severity::error,
             "invalid sliced-search checkpoint", {}, {}, {}, {}});
@@ -304,6 +306,7 @@ core::Result<SlicedPathSearch> SlicedPathSearch::from_checkpoint(const MotionTab
     if (saved.tick > max_ticks || saved.expansions > 100000000U || saved.interval == 0) return invalid();
     CollisionWorld world;
     world.interval = saved.interval;
+    world.map_bounds = map_bounds;
     if (saved.has_layer) {
         const auto index = dynamic_layer_index(saved.footprint.layer);
         if (!index) return invalid();

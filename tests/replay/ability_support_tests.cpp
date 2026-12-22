@@ -535,12 +535,15 @@ void test_passive_damage_aura() {
                 tactical::DamagePayload{units(400), tactical::hull_target}))), "WSH-09: the lowest-health victim is pre-damaged");
             const eawr::platform::ThreadWorkerAdapter executor(workers);
             std::vector<std::string> hashes;
-            std::size_t pulses_on_3 = 0, pulses_on_6 = 0;
+            std::size_t pulses_on_3 = 0, pulses_on_6 = 0, sourced = 0;
             for (std::uint64_t tick = 0; tick <= 61; ++tick) {
                 const auto stepped = session.step(executor); expect(static_cast<bool>(stepped), "WSH-09: aura tick advances");
                 if (!stepped) break;
                 hashes.push_back(stepped.value().state_sha256);
                 for (const auto& event : stepped.value().snapshot->combat_events()) {
+                    if (event.kind == tactical::CombatEventKind::sourced_damage)
+                        sourced += event.shooter == 1 && (event.target == 3 || event.target == 6) && event.origin.x.raw() > 0
+                            && event.outcome == tactical::sourced_damage_tracked ? 1U : 100U;
                     if (event.kind != tactical::CombatEventKind::heal_pulse) continue;
                     expect(event.shooter == 1 && event.target != 1 && event.target != 2 && event.target != 4 && event.target != 5 && event.target != 7,
                         "WSH-09: only enemies inside the range and filter are pulsed");
@@ -552,6 +555,7 @@ void test_passive_damage_aura() {
             const auto hull = [&](const eawr::sim::EntityId id) { return session.durability_state(id)->hull.raw(); };
             expect(single_target ? pulses_on_3 + pulses_on_6 == 5 : pulses_on_3 == 5 && pulses_on_6 == 5,
                 "WSH-09: the aura pulses on its interval, five times in 62 ticks at 15");
+            expect(sourced == pulses_on_3 + pulses_on_6, "WTA-31: each damaging pulse reports the aura's owner as its source");
             expect(hull(2) == units(1000).raw() && hull(4) == units(1000).raw() && hull(5) == units(1000).raw()
                 && hull(7) == units(1000).raw(), "WSH-09: friendly, allied, filtered and out-of-range units are untouched");
             if (single_target) {

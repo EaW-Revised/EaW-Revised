@@ -119,6 +119,28 @@ core::Result<gc::NestedCreationSetup> prepare_initial_nested_creation(const Star
     });
 }
 
+void omit_unusable_templates(gc::NestedCreationSetup& creation, std::set<gc::TypeId>& omitted) {
+    auto& nested_types = creation.types;
+    for (const auto& row : nested_types) if (row.role == gc::NestedCreationRole::company) {
+        const auto transport = std::lower_bound(nested_types.begin(), nested_types.end(), row.transport,
+            [](const auto& type, auto id) { return type.type < id; });
+        if (transport == nested_types.end() || transport->type != row.transport || transport->role != gc::NestedCreationRole::transport)
+            omitted.insert(row.type);
+    }
+    const auto squadron = creation.squadron_type;
+    if (std::none_of(nested_types.begin(), nested_types.end(), [&](const auto& row) { return row.type == squadron; }))
+        for (const auto& row : nested_types) if (row.role == gc::NestedCreationRole::squadron)
+            omitted.insert(row.type);
+    std::map<gc::TypeId, std::vector<gc::TypeId>> parents;
+    for (const auto& row : nested_types) for (auto member : row.members) parents[member].push_back(row.type);
+    std::vector<gc::TypeId> pending(omitted.begin(), omitted.end());
+    for (std::size_t i = 0; i < pending.size(); ++i) for (auto parent : parents[pending[i]])
+        if (omitted.insert(parent).second) pending.push_back(parent);
+    for (auto& row : nested_types) if (omitted.contains(row.type)) {
+        row.role = gc::NestedCreationRole::other; row.members.clear(); row.transport = 0;
+    }
+}
+
 core::Result<InitialCampaignRelations> prepare_initial_campaign_relations(
     const data::galactic::GalacticData& data, std::span<const CampaignPlayerBinding> players) {
     InitialCampaignRelations result;

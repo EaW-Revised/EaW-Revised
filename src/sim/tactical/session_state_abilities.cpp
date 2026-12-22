@@ -103,6 +103,12 @@ void TacticalSession::Impl::append_canonical_story_state(std::vector<std::uint8_
         for (const auto& row : story_world.teams) { sim::detail::append_u32(bytes, row.player); sim::detail::append_u32(bytes, row.team); }
         // OA-05: only a battle that holds its opening arrival adds the release flag.
         if (setup.opening_arrival && setup.opening_arrival->held) sim::detail::append_u32(bytes, story_world.opening_released ? 1U : 0U);
+        // Only a battle whose plot holds a reinforcement block or switched the fog off adds them.
+        if (!story_world.reinforcement_blocked.empty() || story_world.fog_off) {
+            sim::detail::append_u32(bytes, story_world.fog_off ? 1U : 0U);
+            sim::detail::append_u64(bytes, story_world.reinforcement_blocked.size());
+            for (const auto player : story_world.reinforcement_blocked) sim::detail::append_u32(bytes, player);
+        }
 }
 
 void TacticalSession::Impl::append_canonical_abilities_state(std::vector<std::uint8_t>& bytes, const std::span<const LiveUnit> units, const CanonicalCounts* counts, const std::span<const std::vector<std::uint8_t>> encoded) const {

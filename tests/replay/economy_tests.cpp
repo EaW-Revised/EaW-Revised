@@ -892,9 +892,22 @@ void test_controller_output_attribution() {
             if (reserves) {
                 expect(root(500) && root(500)->controller_seat.value == 1 && root(500)->owner == human,
                     "P4: gifted arriving reserve keeps its persistent faction and receiving controller");
+                // EX-63: the arrival holds its passengers where the carrier came in; otherwise they are the reserve's.
+                auto arrived = root(501) ? root(501)->contained : std::vector<tactical::CarriedObject>{};
+                const auto unhold = [](auto&& self, std::vector<tactical::CarriedObject>& objects) -> bool {
+                    bool held = true;
+                    for (auto& object : objects) { held = held && object.held_at.has_value(); object.held_at.reset(); held = self(self, object.members) && held; }
+                    return held;
+                };
+                const bool all_held = unhold(unhold, arrived);
                 expect(root(501) && root(501)->controller_seat.value == humans && root(501)->owner == human
-                    && root(501)->contained == start.campaign->reserves.back().contained,
+                    && all_held && arrived == start.campaign->reserves.back().contained,
                     "P4: same-batch called hero is giftable with stable identity and nested passengers");
+                const auto held = world.save_checkpoint_state();
+                expect(held && held.value().size() >= 4
+                        && ((static_cast<std::uint32_t>(held.value()[0]) | static_cast<std::uint32_t>(held.value()[1]) << 8U
+                            | static_cast<std::uint32_t>(held.value()[2]) << 16U | static_cast<std::uint32_t>(held.value()[3]) << 24U) - 38U) >= 8192U,
+                    "EX-63: a battle holding arrived passengers selects the +8192 child-state domain");
             }
             for (const auto& group : world.squadrons()) {
                 const auto* container = root(group.container);
@@ -1256,6 +1269,7 @@ int main(const int argc, char** argv) {
     test_live_paused_frame_reinforcement();
     test_paused_frame_widens_drop_area();
     test_paused_frame_reveal_follows_story_ally();
+    test_story_reinforcement_block();
     test_arrival_widens_drop_area();
     test_pending_victory_reinforcement();
     test_arrival_lane_sweep();

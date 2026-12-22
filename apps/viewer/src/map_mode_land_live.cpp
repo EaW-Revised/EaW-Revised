@@ -471,6 +471,9 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
             if (const auto* tint = live_session->pad_tint(instance.entity_id))
                 row << '[' << (*tint)[0] << ',' << (*tint)[1] << ',' << (*tint)[2] << ']';
             else row << "null";
+            row << ",\"crest\":\"" << live_session->pad_crest(instance.entity_id) << '"';
+            if (const auto slot = live_session->model_slot(instance.entity_id))
+                row << ",\"crest_pose\":\"" << land_population->capture_point_state(*slot) << '"';
             row << ",\"position\":[" << static_cast<double>(instance.fixed_transform.rows[0][3].raw()) / sim::math::Fixed::scale
                 << ',' << static_cast<double>(instance.fixed_transform.rows[1][3].raw()) / sim::math::Fixed::scale << "]}";
             land_pad_trace.push_back(row.str());

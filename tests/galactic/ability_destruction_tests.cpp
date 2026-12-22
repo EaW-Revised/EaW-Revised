@@ -128,7 +128,7 @@ void contested(const eawr::sim::PartitionExecutor& pool, std::vector<std::string
         std::sort(removed.begin(), removed.end()); removed.erase(std::unique(removed.begin(), removed.end()), removed.end());
         return world.apply_battle_losses(removed);
     });
-    take(world.set_destruction_contested_check(bearer(config), false));
+    take(world.set_script_contested_check(bearer(config), false)); // GA-06: as a script sets it
     take(world.submit({{0, {2}, 1}, gc::ExecutePreparedAbility{direct(config)}}));
     hashes.push_back(take(world.step(pool)).state_hash.get());
     expect(world.snapshot()->control()->planets[0].destroyed, "the disabled contested-space bracket admits the same command");

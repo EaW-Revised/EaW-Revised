@@ -56,7 +56,7 @@ constexpr bool instant(const Kind kind) noexcept {
     case Kind::area_effect_convert: case Kind::berserker: case Kind::force_sight: case Kind::saber_throw:
     case Kind::force_confuse: case Kind::jet_pack: case Kind::flame_thrower: case Kind::sticky_bomb:
     case Kind::untargeted_sticky_bomb: case Kind::harmonic_bomb: case Kind::place_remote_bomb:
-    case Kind::detonate_remote_bomb: case Kind::cluster_bomb: case Kind::targeted_invulnerability:
+    case Kind::detonate_remote_bomb: case Kind::cluster_bomb: case Kind::targeted_invulnerability: case Kind::fow_reveal_ping:
     case Kind::targeted_hack: case Kind::targeted_repair: case Kind::deploy_troopers: case Kind::drain_life:
     case Kind::stun: case Kind::tactical_bribe:
         return true;

@@ -762,6 +762,18 @@ int main() {
     expect(ui::capture_hologram_fill(0.25, false) == 0.25 && ui::capture_hologram_fill(0.25, true) == 0.75
         && ui::capture_hologram_fill(0.0, false) == 0.0 && ui::capture_hologram_fill(0.0, true) == 1.0,
         "#9390: the capture hologram fill follows the transition and ends at 0 owned, 1 neutral");
+    // WBP-55: rest, claim by 2, held while contested, taken; then neutralised (the old owner's variant).
+    constexpr std::uint32_t neutral = 0;
+    ui::CapturePointClip clip;
+    const auto step = [&](std::uint32_t owner, std::uint32_t target, double progress) {
+        ui::update_capture_point_clip(clip, owner, target, neutral, progress);
+        return std::pair{clip.transition, clip.faction_of};
+    };
+    expect(step(neutral, neutral, 0.0) == std::pair{false, neutral} && step(neutral, 2, 0.1) == std::pair{true, 2U}
+        && step(neutral, 3, 0.2) == std::pair{true, 2U} && step(2, 2, 0.0) == std::pair{false, 2U}
+        && step(2, neutral, 0.1) == std::pair{true, 2U} && step(neutral, 3, 0.1) == std::pair{true, 3U}
+        && step(neutral, 3, 0.0) == std::pair{false, neutral},
+        "WBP-55: a capture point's clip follows its owner and the faction taking it");
     expect(ui::pad_time_progress(50, 0, 100) == 0.5 && ui::construction_alternate(0.1, 3) == 3
         && ui::construction_alternate(0.8, 3) == 1, "WBP-17/37: hull regression is separate from elapsed time");
     const auto pad = ui::layout_pad_buttons(menu(), credits(550), 100, 100);

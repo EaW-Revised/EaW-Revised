@@ -18,7 +18,7 @@ class FieldCompletenessTests(unittest.TestCase):
                              ("LandMovingSquad", "collision_class"), ("LandMovingSquad", "jiggle"),
                              ("LandMovingSquad", "generic_team"),
                              ("LandMovingSquad", "straggler_wait_remaining"),
-                             ("LandMovingMember", "straggler_best_lag"),
+                             ("LandMovingMember", "straggler_best_lag"), ("LandMovingMember", "walker"),
                              ("LandContact", "retry_remaining")):
             with self.subTest(owner=owner, field=field):
                 block = re.search(r"template <> struct Fields<" + owner + r"> \{.*?\n\};", wire, re.S).group()

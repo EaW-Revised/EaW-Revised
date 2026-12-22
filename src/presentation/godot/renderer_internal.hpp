@@ -4,6 +4,7 @@
 #include "eawr/presentation/skin_pose.hpp"
 #include "eawr/presentation/render_churn.hpp"
 #include "eawr/presentation/hull_batching.hpp"
+#include "eawr/presentation/space/view_cull.hpp"
 
 #include "diagnostic_buffer.hpp"
 #include "fog_adapter.hpp"
@@ -25,6 +26,7 @@
 #include "model_recipe.hpp"
 #include "texture_recipe.hpp"
 #include "texture_census.hpp"
+#include "texture_stream.hpp"
 #include "resource_residency.hpp"
 #include "upload_winding.hpp"
 #include "distance_band.hpp"
@@ -75,6 +77,11 @@ using namespace godot;
 
 // Private declarations shared by the Godot renderer implementation files.
 namespace eawr::presentation::godot_backend {
+
+[[nodiscard]] inline bool& texture_stream_enabled() {
+    static bool enabled = true;
+    return enabled;
+}
 
 [[nodiscard]] std::string utf8(const String& value);
 [[nodiscard]] Transform3D transform_from(const std::array<float, 16>& matrix);
@@ -673,11 +680,13 @@ private:
         std::uint32_t capacity{}, members{};
         std::uint64_t surfaces{};
         bool casts{true}, dirty{};
+        std::uint64_t cull_serial{~std::uint64_t{0}};  // the view_serial_ this group was last uploaded for
+        std::uint32_t drawn{};                          // members in the last upload (all of them with culling off)
         std::array<float, 4> local_sphere{};          // rest-pose centre xyz + radius
         std::vector<float> transforms;                // capacity * 12, row-major 3x4 per slot
         std::vector<std::array<float, 4>> spheres;    // per-slot world bounding sphere
     };
-    struct BatchCounters final { std::uint64_t flushes{}, uploads{}, audits{}, repairs{}, key_builds{}; };
+    struct BatchCounters final { std::uint64_t flushes{}, uploads{}, audits{}, repairs{}, key_builds{}, slots_seen{}, slots_drawn{}; };
     [[nodiscard]] bool batch_active() const noexcept;
     void batch_mark(sim::EntityId entity);
     void batch_mark_asset(sim::AssetId asset);
@@ -700,6 +709,10 @@ private:
     std::vector<sim::EntityId> batch_dirty_;
     std::uint64_t batch_serial_{};
     mutable BatchCounters batch_counters_;
+    // The camera as set_camera last saw it, for the group upload's view cull; view_serial_ moves whenever it changes.
+    std::optional<space::ViewCull> view_cull_;
+    std::array<float, 11> view_numbers_{};
+    std::uint64_t view_serial_{};
 
     using InstanceMap = std::unordered_map<sim::EntityId, Instance>;
     InstanceMap::iterator remove_instance(RenderingServer* rendering, const InstanceMap::iterator instance);
@@ -850,6 +863,23 @@ private:
         bool rebuild_failed{};  // the engine refused a rebuild; not retried
     };
     std::map<std::pair<std::uint64_t, std::uint64_t>, PooledTexture> texture_pool_;
+    // Texture stream (--eawr-texture-stream): unit uploads leave their textures out; two workers make them once a
+    // drawn instance, or the viewer's look-ahead, asks, and the frame thread installs them. A drawn instance in the
+    // camera's view never waits longer than this submit: what is not ready is made or awaited here.
+    using Stream = detail::TextureStream<PooledTexture, std::function<std::optional<PooledTexture>()>>;
+    [[nodiscard]] static std::optional<PooledTexture> make_pooled(RenderingServer& rendering,
+        const assets::Texture& source, const detail::GpuItem& item, std::uint32_t drop);
+    void commit_pooled(RenderingServer& rendering, PooledTexture pooled);
+    [[nodiscard]] static Stream::Job stream_job(RenderingServer& rendering, const detail::TextureRecipe& recipe);
+    void stream_request(RenderingServer& rendering, const Resource& resource, bool urgent);
+    void stream_install(RenderingServer& rendering, sim::AssetId asset);
+    void stream_service(RenderingServer& rendering, std::uint64_t tick);
+    std::set<sim::AssetId> stream_pending_;
+    std::unique_ptr<Stream> stream_;
+    std::optional<space::ViewCull> stream_wide_; // twice the view: its textures go ahead in the queue
+    bool stream_uploads_{};                      // the caller's uploads are units drawn through submit
+    std::uint64_t stream_frames_{}, stream_requested_{}, stream_installed_{}, stream_misses_{}, stream_over16_{};
+    double stream_miss_ms_{}, stream_worst_ms_{};
     std::uint64_t unshared_textures_{};
     std::optional<GodotRenderer::LightingState> lighting_;
     std::optional<std::array<float, 3>> ambient_;
@@ -885,6 +915,8 @@ private:
         }
     } proxy_;
     std::unordered_map<sim::EntityId, PendingPose> skin_poses_;
+    // Immutable palettes shared by the entities whose first pose has the same bytes; values only, nothing keyed by address.
+    SkinPoseIntern<Transform3D> skin_intern_;
     std::vector<std::uint8_t> skin_changes_;
     SkinPoseWork skin_work_{};
     SkinWriteCensus skin_census_{};

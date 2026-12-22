@@ -133,6 +133,25 @@ int main() {
         check(cache.live_pages() == 1, "only the usable page is cached");
     }
 
+    {   // A source stamp finds the live page without the stored bytes, and only while somebody holds it.
+        Cache cache;
+        const detail::AtlasStampKey stamp{"data/art/textures/skin.tga", "m", "l", "C:/mod/skin.tga", 64, 5, 0, 64};
+        check(!cache.find(stamp), "nothing remembered: no page");
+        auto page = cache.acquire(key_of(stored_page("data/art/textures/skin.tga", "m", "l")), [] { return Page(1); });
+        cache.remember(stamp, page);
+        check(cache.find(stamp) == page, "remembered stamp: the live page");
+        auto touched = stamp;
+        touched.container_mtime = 6;
+        auto other_layer = stamp;
+        other_layer.layer_id = "patch";
+        check(!cache.find(touched) && !cache.find(other_layer), "another file time or layer: no page");
+        page.reset();
+        check(!cache.find(stamp) && Page::alive == 0, "last user gone: the stamp holds nothing");
+        auto broken = cache.acquire(key_of(stored_page("broken.tga", "m", "l")), [] { return Page(2, false); });
+        cache.remember(stamp, broken);
+        check(!cache.find(stamp), "a failed decode is never remembered");
+    }
+
     check(Page::alive == 0, "nothing leaks at the end");
     if (failures == 0) std::cout << "shared_page_cache_tests: ok\n";
     return failures == 0 ? 0 : 1;

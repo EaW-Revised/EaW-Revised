@@ -120,6 +120,10 @@ which take priority over world meshes (WU-41, WU-23); cursors consume that resul
 - **CU-14** (CU-E6): while a story holds `LOCK_CONTROLS` the command bar's pointer is
   `POINTER_WAIT`, ahead of the hands (CU-13); the drag box and the camera grab keep theirs.
 
+- **CU-16** (LR8-20, CU-E4): over an own or allied community-property garrison host, with a selected squad it accepts
+  and room for one, the pointer is `POINTER_GARRISON_IN`; over the selected host that has occupants it is
+  `POINTER_GARRISON_OUT`. Aiming, placement, an armed mode, Ctrl and Alt keep their own pointers.
+
 ## Pointer size (project option)
 
 - **CU-15** (owner 2026-12-09, a project option, not a retail rule; retail has one fixed pointer size): Options >
