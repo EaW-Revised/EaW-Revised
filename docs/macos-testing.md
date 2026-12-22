@@ -148,6 +148,7 @@ The hosted job has no installed game data. It excludes the following CTest names
 - `galactic_solo_protection_sources_live_stock`
 - `galactic_space_corruption_mission_stock`
 - `galactic_space_entry_stand_ins_remake`
+- `galactic_start_owners_stock`
 - `galactic_steal_drop_stock`
 - `galactic_steal_offers_stock`
 - `galactic_story_battle_change_owner_stock`
@@ -223,6 +224,7 @@ The hosted job has no installed game data. It excludes the following CTest names
 - `net_galactic_lobby_untagged_story_raw`
 - `net_galactic_lobby_untagged_story_remake`
 - `net_saved_battle_prepare_installed_contracts`
+- `net_skirmish_prepared_ahead_installed_contracts`
 - `release_rules_whole_game_stock`
 - `shader_route_census_game_data`
 - `shader_route_corpus_game_data`

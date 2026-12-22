@@ -1233,6 +1233,7 @@ struct PopulationStorage {
     std::vector<int> live_mesh_names_, live_script_hidden_meshes_;
     std::vector<std::optional<int>> land_clips_, land_idle_, land_clip_bindings_, live_clip_bindings_;
     std::map<std::size_t, int> land_treads_;
+    std::map<std::size_t, std::string> land_clip_stems_;
     std::vector<std::vector<int>> hull_surface_assets_, contact_bones_, hardpoint_states_;
     std::vector<std::map<std::uint32_t, int>> hardpoint_turret_bindings_;
     std::vector<std::map<std::uint32_t, int>> parent_hardpoint_turret_bindings_;

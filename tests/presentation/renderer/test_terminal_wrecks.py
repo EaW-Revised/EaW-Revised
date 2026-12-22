@@ -252,7 +252,8 @@ struct SpacePopulation {
 };
 using BattleScene = SpacePopulation;
 struct LiveSessionView {
-    struct DeathClone { std::size_t ship{}; bool remove_upon_death{}, infantry_copy{}; };
+    struct DeathClone { std::size_t ship{}; bool remove_upon_death{}, infantry_copy{}; std::string clip; };
+    struct { bool land{}; } options_;
     struct ActiveClone { sim::EntityId unit{}, death_tick{}; BattleScene::LivePose pose{};
         std::optional<std::uint64_t> hidden_since{}; std::vector<animation::BonePose> last_stance{}; };
     std::map<sim::EntityId, DeathClone> death_clones_;
@@ -261,6 +262,7 @@ struct LiveSessionView {
     double presented_tick_{};
     std::string json(const char* text) { return text; }
     void retire_clones(BattleScene&, GodotRenderer&) {}
+    void record_death_sounds(ActiveClone&, const std::string&, const animation::ClipPosition&) {}
     std::optional<animation::DeathFrame> clone_death_frame(const DeathClone&, const animation::Player*, std::uint64_t tick) {
         return animation::DeathFrame{{tick,1}, tick == 0 ? 1.0F : 0.0F};
     }
