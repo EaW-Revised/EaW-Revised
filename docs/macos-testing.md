@@ -14,11 +14,15 @@ A release's download (`eaw-revised-<version>-macos-arm64.zip`, [releasing.md](re
 
 The app is unsigned and has not been notarized. macOS may refuse to open it; use the macOS security controls for an app you have chosen to trust. Do not treat this preview as a signed release. The zip carries the player's own steps beside the app ([readme-macos-app.md](../tools/release/readme-macos-app.md)).
 
-The packager refuses a launcher, mods service, load check or viewer extension that is not arm64, loads a library from outside the system (a Homebrew libc++, say) or needs a macOS newer than 14.0, so build them with `/usr/bin/clang` and `-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0`.
+The packager refuses a launcher, mods service, load check or viewer extension that is not arm64, loads a library from outside the system (a Homebrew libc++, say) or needs a macOS newer than 14.0, so build them with `/usr/bin/clang` and `-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0`. It packs only the viewer project's committed files, the two its build adds (`common/`) and this platform's extension, so it needs a git checkout. These rules are in `tools/release/macos_app.py`.
 
 An app packaged with `--movie-decoder` plays the game's movies (logos, holograms, story movies) with the [movie decoder](../third_party/ffmpeg/README.md): its four libraries are in `Contents/Resources/project/bin` beside the viewer's own, the FFmpeg licences, build commands and source offer under `Contents/Resources/licenses/ffmpeg` and FFmpeg's source archive under `Contents/Resources/sources`. Without it the app plays only movies converted before. The log line `EAWR movies:` names the decoder's version, or why it is missing. Like the viewer's library and the engine, the decoder libraries carry only the ad hoc signature of the linker, which the packager checks; a downloaded app needs the same security step as above for all of them. The CI artifact has no movie decoder.
 
 Check that the front end opens, locates the game data, presents readable text, accepts mouse and keyboard input, and can enter and leave a small battle. Record the CI run, macOS version, Mac model, installation path arrangement, reproduction steps and any log or crash report. Do not attach retail assets. The CI packaging step checks the pinned engine hash and runs a headless project import and smoke; it does not verify graphics, audio, input, Finder launch, installation, performance, signing, notarization, or real gameplay. Report those separately from the headless result.
+
+## One macOS port
+
+Decided 2026-12-22: the macOS port is starlarkus's, in this repository and in the launcher's. The native launcher shares its launch flow with Linux (`apps/launcher/src/posix_platform.cpp`, with `macos_os.cpp` beside `linux_os.cpp`), Revised Launcher runs on macOS, and `tools/release/package_release.py` is the only packager of the app. The public repository had a second launcher port and packager by molosat. The port took over from it the checks of what a player's Mac can load, the committed-files rule, the entry script that works through a link, the player's Gatekeeper steps and mod notes, and the tests of those rules.
 
 ## Tests excluded from hosted macOS CI
 

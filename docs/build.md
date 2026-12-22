@@ -186,33 +186,6 @@ out/build/macos-app/apps/mods_service/eawr_mods_service` adds Revised Launcher; 
 `--movie-decoder <folder>` (with `--launcher`) adds the [movie decoder](../third_party/ffmpeg/README.md), built on the Mac with
 `python3 tools/ffmpeg_package/package.py --build <folder> --platform macos-arm64`.
 
-### macOS player app
-
-The player app, `EAW Revised.app`, is packed by `tools/release/macos_app.py` ([releasing](releasing.md#what-a-release-contains)).
-Its launcher, mods service and load check must not come from the build above: that build links Homebrew's libc++, which
-a player's Mac does not have. Build those three with Apple's clang and the system libc++, the way the viewer is built
-(the packager refuses any binary that loads a library from outside the system, or needs a macOS newer than 14.0):
-
-```sh
-cmake --fresh -S . -B out/build/macos-player -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
-  -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DEAWR_WARNINGS_AS_ERRORS=ON &&
-  cmake --build out/build/macos-player --target eawr_launcher eawr_mods_service eawr_loadcheck
-```
-
-Then, with the viewer extension built and the patched engine fetched as above:
-
-```sh
-python3 tools/release/macos_app.py --godot <godot> --eawr out/build/macos-player/apps/launcher/eawr \
-  --mods-service out/build/macos-player/apps/mods_service/eawr_mods_service \
-  --revised-layer <layer> --version <version> --out out/release
-```
-
-`--allow-missing-revised-layer` packs a test app without the Revised layer; a layer that is given must match
-`tools/release/revised-layer-manifest.json` exactly. The pinned mod manager is downloaded with `gh` unless
-`--launcher-artifact` names a local copy. The mods service, load check and viewer extension must be built from the
-packaged commit with no uncommitted changes (`--expect-identity <commit>`, default git HEAD), and only the viewer
-project's committed files ship, so local replays and scene dumps stay behind.
-
 The game files must be the Windows release: on a Mac, Steam only installs a game's Mac build. Download the Windows
 depots of app 32470 (Empire at War Gold Pack) with a Steam depot tool, for example SteamRE's DepotDownloader with
 `-app 32470 -os windows`.

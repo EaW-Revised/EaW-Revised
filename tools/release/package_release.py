@@ -52,6 +52,7 @@ import symbol_store  # noqa: E402
 sys.path.insert(0, str(ROOT / "tools" / "release"))
 import godot_linux_import  # noqa: E402
 import launcher_artifact  # noqa: E402
+import macos_app  # noqa: E402
 import update_manifest  # noqa: E402
 from shader_runtime_package import package as shader_runtime_package  # noqa: E402
 from ffmpeg_package import package as movie_decoder_package  # noqa: E402
@@ -556,41 +557,7 @@ def require_code_signatures(libraries: list[Path]) -> None:
             raise ValueError(f"{library.name} has no valid code signature: {(check.stdout + check.stderr).strip()}")
 
 
-# A player's Mac has only these libraries: a Homebrew libc++, as the root test build links (docs/build.md), is not there.
-MACOS_SYSTEM_LIBRARY_PREFIXES = ("/usr/lib/", "/System/Library/")
-# LSMinimumSystemVersion of the app, and the deployment target its programs are built with.
-MACOS_MINIMUM_VERSION = "14.0"
 MACOS_PLAYER_README = ROOT / "tools/release/readme-macos-app.md"
-
-
-def require_portable_macos_binaries(binaries: list[Path]) -> None:
-    """Refuse a program or library that a player's Mac cannot load: not built for Apple Silicon, loading a library from
-    outside the system, or needing a newer macOS than the app says."""
-    def tool(*command: str) -> str:
-        result = subprocess.run(list(command), capture_output=True, text=True, check=False)
-        if result.returncode != 0:
-            raise ValueError(f"{command[0]} failed on {Path(command[-1]).name}: {result.stderr.strip()}")
-        return result.stdout
-
-    def numbers(version: str) -> tuple[int, ...]:
-        return tuple(int(part) for part in version.split("."))
-
-    for binary in binaries:
-        architectures = tool("lipo", "-archs", str(binary)).split()
-        if "arm64" not in architectures:
-            raise ValueError(f"{binary.name} is built for {' '.join(architectures) or 'nothing'}, not arm64")
-        # The first line names the file; a library then lists its own install name among what it loads.
-        linked = [line.split(" (compatibility")[0].strip() for line in tool("otool", "-L", str(binary)).splitlines()[1:]
-                  if line.startswith(("\t", " "))]
-        foreign = [name for name in linked if not name.startswith(MACOS_SYSTEM_LIBRARY_PREFIXES)
-                   and name not in (f"@rpath/{binary.name}", f"@loader_path/{binary.name}")]
-        if foreign:
-            raise ValueError(f"{binary.name} loads {', '.join(foreign)}, which a player's Mac does not have: build it with "
-                             "Apple's compiler (/usr/bin/clang), not Homebrew's")
-        floors = re.findall(r"^\s*minos (\S+)$", tool("otool", "-l", str(binary)), re.MULTILINE)
-        if not floors or any(numbers(floor) > numbers(MACOS_MINIMUM_VERSION) for floor in floors):
-            raise ValueError(f"{binary.name} needs macOS {', '.join(floors) or 'unknown'}, newer than {MACOS_MINIMUM_VERSION}: "
-                             f"build it with -DCMAKE_OSX_DEPLOYMENT_TARGET={MACOS_MINIMUM_VERSION}")
 
 
 def package_macos_app(version: str, out: Path, godot: Path, expect_identity: Optional[str] = None,
@@ -632,7 +599,7 @@ def package_macos_app(version: str, out: Path, godot: Path, expect_identity: Opt
     programs_built = [extension, launcher]
     if with_mods_manager:
         programs_built += [mods_service, mods_service and launcher_artifact.load_check_helper(mods_service)]
-    require_portable_macos_binaries([path for path in programs_built if path is not None])
+    macos_app.require_portable_binaries([path for path in programs_built if path is not None])
     verify_kit_label(read_kit_label(), [(path, False) for path in programs_built if path is not None])
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="eawr-macos-") as temporary:
@@ -646,15 +613,10 @@ def package_macos_app(version: str, out: Path, godot: Path, expect_identity: Opt
         project = resources / "project"
         macos.mkdir(parents=True)
         project.mkdir(parents=True)
-        for path in sorted(VIEWER_PROJECT.rglob("*")):
-            relative = path.relative_to(VIEWER_PROJECT)
-            if not path.is_file() or ".godot" in relative.parts:
-                continue
-            if relative.parts[0] == "bin" and path.name != extension.name:
-                continue
+        for relative in macos_app.project_files(VIEWER_PROJECT, extension):
             target = project / relative
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, target)
+            shutil.copyfile(VIEWER_PROJECT / relative, target)
         engine = macos / "godot"
         shutil.copyfile(godot, engine)
         engine.chmod(0o755)
@@ -688,22 +650,13 @@ exec "$here/godot" --path "$project" -- --eawr-game-root "$root" --eawr-front-en
             launcher_artifact.install_manager(resources, mods_service, manager_artifact, launcher_pin)
             programs |= {resources / "eawr_mods_service", resources / "eawr_loadcheck"}
             own_images = {resources / name for name in pinned_launcher_files(manager_artifact)}
-            # As the AppImage: the app opens Revised Launcher, and --play starts the game directly.
             start_script = macos / "start"
-            start_script.write_text("""#!/bin/sh
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-if [ "${1:-}" = --play ]; then shift; exec "$here/EAWR" "$@"; fi
-exec "$here/EAWR" --mods "$@"
-""", encoding="utf-8", newline="\n")
+            start_script.write_text(macos_app.START_SCRIPT, encoding="utf-8", newline="\n")
             programs.add(start_script)
         for program in programs:
             program.chmod(0o755)
         with (app / "Contents" / "Info.plist").open("wb") as stream:
-            plistlib.dump({"CFBundleExecutable": "start" if with_mods_manager else "EAWR", "CFBundleIdentifier": "org.eawrevised.preview",
-                            "CFBundleName": "EAWR", "CFBundlePackageType": "APPL",
-                            "CFBundleShortVersionString": version.removeprefix("v"), "LSMinimumSystemVersion": MACOS_MINIMUM_VERSION,
-                            # The entry may be a shell script, which names no architecture: without this macOS can ask for Rosetta.
-                            "LSArchitecturePriority": ["arm64"]}, stream)
+            plistlib.dump(macos_app.info_plist(version, "start" if with_mods_manager else "EAWR"), stream)
         for name in DOCS:
             shutil.copyfile(ROOT / name, resources / name)
         # The app ships the patched engine, so it carries the same pinned licences/ set as every other player.
@@ -727,10 +680,7 @@ exec "$here/EAWR" --mods "$@"
             raise RuntimeError(f"macOS headless smoke failed (exit {smoke.returncode}): {output[-2000:]}")
         shutil.rmtree(project / ".godot" / "editor", ignore_errors=True)
         reject_payload_leftovers(app)
-        forbidden = [p for p in app.rglob("*") if p.is_file() and p.suffix.lower() in FORBIDDEN_PLAYER_SUFFIXES
-                     and p not in own_images]
-        if forbidden:
-            raise ValueError(f"macOS app contains forbidden payload: {forbidden[0].name}")
+        macos_app.reject_game_files(app, FORBIDDEN_PLAYER_SUFFIXES, own_images)
         stem = archive_stem(version, "macos-arm64")
         archive_path = out / (f"{stem}.zip" if public else f"{stem}-preview.zip")
         top = f"{stem}/" if public else ""
