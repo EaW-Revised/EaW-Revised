@@ -616,7 +616,9 @@ void TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
     const auto switch_unit = [&](LiveUnit& unit, const std::size_t squad_index, const std::vector<EntityId>* team_check,
         const bool independent = false) -> Outcome {
         const auto* profile = unit.abilities ? abilities.find(unit.state.type_id) : nullptr;
-        const auto index = profile ? ability_slot(*profile, kind) : std::nullopt;
+        // A missing slot is past every list (an optional here trips gcc 14 -Wmaybe-uninitialized).
+        constexpr auto no_slot = static_cast<std::size_t>(-1);
+        const auto index = profile ? ability_slot(*profile, kind).value_or(no_slot) : no_slot;
         const auto occupied = [&](EntityId object) {
             return std::any_of(land->ongoing_effects.begin(), land->ongoing_effects.end(), [&](const auto& entry) {
                 const auto* theft = std::get_if<session_detail::LandVehicleTheft>(&entry);
@@ -625,9 +627,9 @@ void TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
         };
         if (occupied(unit.state.entity_id) != (kind == AbilityKind::eject_vehicle_thief)) return {Why::admit_refused};
         // WLAB-02: a kind outside 1 to 75, and a unit without the ability, are refused.
-        if (!index || ability_vocabulary_index(kind) == 0) return {Why::not_held, AbilityRefusal::none};
-        const auto& ability = profile->abilities[*index];
-        auto& slot = unit.abilities->slots[*index];
+        if (index == no_slot || ability_vocabulary_index(kind) == 0) return {Why::not_held, AbilityRefusal::none};
+        const auto& ability = profile->abilities[index];
+        auto& slot = unit.abilities->slots[index];
         const bool cloak = kind == AbilityKind::stealth || kind == AbilityKind::force_cloak;
         if ((cloak || kind == AbilityKind::power_to_weapons) && targeted) return {Why::bad_target, AbilityRefusal::none};
         if (independent && kind == AbilityKind::deploy && payload->action == AbilityAction::activate
