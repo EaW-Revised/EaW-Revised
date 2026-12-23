@@ -97,6 +97,10 @@ add_test(
 # The release packager (tools/release, docs/releasing.md) on a stand-in build tree.
 
 
+add_test(
+    NAME ci_macos_app
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_macos_app.py"
+)
 
 
 add_test(
@@ -107,10 +111,6 @@ add_test(
 add_test(
     NAME ci_linux_appimage_recovery
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_linux_appimage_recovery.py"
-)
-add_test(
-    NAME ci_macos_app
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_macos_app.py"
 )
 add_test(
     NAME ci_release_version
