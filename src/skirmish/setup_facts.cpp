@@ -12,7 +12,7 @@ namespace {
 
 constexpr std::uint8_t header_format = 2;
 constexpr std::uint8_t entry_format = 1;
-constexpr std::string_view context_tag = "eawr-setup-facts-context/v1";
+constexpr std::string_view context_tag = "eawr-setup-facts-context/v2";
 
 // Little-endian writer/reader for the two records. A reader never trusts a length: it stops at the end of the span.
 static_assert(sizeof(assets::Vec2f) == 8 && std::is_trivially_copyable_v<assets::Vec2f>, "start positions are stored as raw point bytes");

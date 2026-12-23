@@ -336,6 +336,15 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
             }
         session_dirty(); return;
     }
+    if (const auto* kick = std::get_if<SeatKick>(&command.payload)) {
+        if (!issuer || issuer->kind != SeatKind::human) return reject(GalacticRejectReason::not_authorized);
+        if (!issuer->active) return reject(GalacticRejectReason::inactive_seat);
+        const auto target = std::find_if(seats.begin(), seats.end(), [&](const Seat& row) { return row.seat_id == kick->seat; });
+        if (target == seats.end() || target->kind != SeatKind::human || target->active)
+            return reject(GalacticRejectReason::unknown_subject);
+        event.kind = GalacticEventKind::seat_removed; event.subject = kick->seat.value;
+        events.push_back(event); return;
+    }
     if (std::holds_alternative<SeatLeave>(command.payload) || std::holds_alternative<SeatRejoin>(command.payload)) {
         if (!seat_control || !issuer || issuer->kind != SeatKind::human)
             return reject(GalacticRejectReason::not_authorized);

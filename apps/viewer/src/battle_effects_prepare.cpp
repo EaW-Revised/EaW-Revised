@@ -398,13 +398,16 @@ void BattleEffects::prepare_unit_looks(const units::UnitTables& tables, const si
             }
         }
         for (const units::Ability& ability : type.abilities) {
-            if (tactical::ability_kind(ability.type) != tactical::AbilityKind::barrage
-                || ability.projectile_override.empty() || profile == nullptr) continue;
+            const auto kind = tactical::ability_kind(ability.type);
+            const bool focus = kind == tactical::AbilityKind::maximum_firepower;
+            if ((!focus && kind != tactical::AbilityKind::barrage) || ability.projectile_override.empty() || !profile) continue;
+            auto& overrides = focus ? looks.maximum_firepower_weapons : looks.barrage_weapons;
             for (const tactical::WeaponProfile& weapon : profile->weapons) {
-                if (!weapon.barrage_shot) continue;
+                const auto& shot = focus ? weapon.maximum_firepower_shot : weapon.barrage_shot;
+                if (!shot) continue;
                 ProjectileLook look = look_of(ability.projectile_override);
-                look.step_length = static_cast<double>(to_float(weapon.barrage_shot->speed));
-                looks.barrage_weapons.emplace(weapon.hardpoint, std::move(look));
+                look.step_length = static_cast<double>(to_float(shot->speed));
+                overrides.emplace(weapon.hardpoint, std::move(look));
             }
         }
         if (auto object = catalog_->resolve(type.id, data::Category::game_object)) {
@@ -596,7 +599,7 @@ void BattleEffects::for_each_prewarm_reference(const std::function<void(const st
     for (const auto& entry : types_) {
         const auto& looks = entry.second;
         std::vector<const std::map<std::uint32_t, ProjectileLook>*> modes{&looks.weapons, &looks.ability_weapons,
-                &looks.barrage_weapons, &looks.charged_weapons};
+                &looks.barrage_weapons, &looks.maximum_firepower_weapons, &looks.charged_weapons};
         for (const auto& [holder, weapons] : looks.lucky_weapons) modes.push_back(&weapons);
         for (const auto* weapons : modes) {
             for (const auto& weapon : *weapons) {

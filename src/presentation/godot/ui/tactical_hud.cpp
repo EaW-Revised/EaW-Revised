@@ -58,6 +58,15 @@ void TacticalHud::play_story_movie(const vfs::Vfs& filesystem, const std::string
         state_->command_bar_movie.play(filesystem, movie, loop, *state_->movie_bone, *state_->hud, std::move(decoder_factory),
             std::move(failure_sink));
 }
+void TacticalHud::advisor_message(const std::string_view key) { state_->advisor.urgent(localized_text(key, key)); }
+bool TacticalHud::service_advisor(const double seconds, const double seconds_per_character) {
+    auto& state = *state_;
+    if (!state.hud) return false;
+    // WGUI-68/70: no popup while the HUD is away or a cinematic holds the screen; an open encyclopedia covers it.
+    const bool open = state.hud->is_visible_in_tree() && !state.bands.wanted();
+    return state.advisor.service(seconds, seconds_per_character, open, state.cards && state.cards->encyclopedia_open(),
+        state.hud->space(), state.hud->placement());
+}
 void TacticalHud::stop_story_movie() { state_->command_bar_movie.stop(); }
 void TacticalHud::service_command_bar_movie(const bool speech_present, const bool paused) {
     if (state_->hud) state_->command_bar_movie.service(speech_present, paused, state_->hud->placement());
@@ -74,6 +83,7 @@ std::string TacticalHud::localized_text(std::string_view key, std::string_view f
 }
 
 void TacticalHud::set_time_handlers(TimeHandlers handlers) { state_->time_handlers = std::move(handlers); }
+void TacticalHud::set_click_listener(std::function<void(const std::string&)> listener) { state_->click_listener = std::move(listener); }
 void TacticalHud::set_movie_handler(std::function<void()> handler) { state_->movie_handler = std::move(handler); }
 void TacticalHud::set_options_handler(std::function<void()> handler) { state_->options_handler = std::move(handler); }
 void TacticalHud::set_beacon_handler(std::function<void()> handler) { state_->beacon_handler = std::move(handler); }

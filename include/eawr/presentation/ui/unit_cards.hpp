@@ -94,6 +94,7 @@ struct UnitCard {
     std::int32_t health_level{}; // bars of a card that is not stacked
     std::optional<double> shield;
     std::optional<double> energy{};
+    bool passenger{};
 };
 
 struct CardBorder {

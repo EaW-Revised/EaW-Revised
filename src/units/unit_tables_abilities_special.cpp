@@ -209,15 +209,18 @@ void Loader::load_special_stealth(UnitType& unit, sim::tactical::SpecialAbilityP
     const auto special_kind = special.kind;
     if (special_kind == sim::tactical::SpecialAbilityKind::stealth) {
         // WST-12: the cloak's presentation, its fade time and end colour.
-        const auto transition = child_text("Stealth_Transition_Time");
+        const bool force = iequals(child_text.node.name, "Force_Cloak_Ability");
+        const auto time_tag = force ? "Force_Cloak_Transition_In_Secs" : "Stealth_Transition_Time";
+        const auto colour_tag = force ? "Force_Cloak_Color" : "Stealth_Color";
+        const auto transition = child_text(time_tag);
         if (!transition.empty()) {
-            const auto parsed = real(unit.id, "Stealth_Transition_Time", transition);
+            const auto parsed = real(unit.id, time_tag, transition);
             if (parsed && parsed->raw() >= 0) special.stealth_transition = *parsed;
-            else report_.note(unit.id, "Stealth_Transition_Time", transition, "negative fade time: the cloak keeps its default");
+            else report_.note(unit.id, time_tag, transition, "negative fade time: the cloak keeps its default");
         }
-        const auto colour = tokens(child_text("Stealth_Color"));
+        const auto colour = tokens(child_text(colour_tag));
         for (std::size_t channel = 0; channel < colour.size() && channel < special.stealth_colour.size(); ++channel) {
-            const auto parsed = real(unit.id, "Stealth_Color", colour[channel]).value_or(Fixed{});
+            const auto parsed = real(unit.id, colour_tag, colour[channel]).value_or(Fixed{});
             special.stealth_colour[channel] = static_cast<std::uint8_t>(
                 std::clamp<std::int64_t>(parsed.raw() / Fixed::scale, 0, 255));
         }

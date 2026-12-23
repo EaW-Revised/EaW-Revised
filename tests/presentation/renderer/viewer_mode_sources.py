@@ -406,3 +406,10 @@ def viewer_build_source() -> str:
                       lambda match: expand(lists[match[1]]), contents)
 
     return expand(text)
+
+
+def slot_reuse_classes() -> str:
+    """The launch slot index and release walk, for harnesses that compile the slot functions against stand-ins."""
+    header = (SRC / "live_tick_reuse.hpp").read_text(encoding="utf-8")
+    start = header.index("// Lookups over the launch slot list")
+    return header[start:header.index("// One value per standing unit")]

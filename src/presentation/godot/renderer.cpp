@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include "eawr/presentation/godot/renderer.hpp"
 #include "eawr/assets/geometry_stripped.hpp"
 
@@ -154,6 +157,10 @@ GodotRenderer::Impl::~Impl() {
     disable_fog();
     RenderingServer* rendering = RenderingServer::get_singleton();
     if (!rendering) return;
+    if (stream_) {
+        for (const PooledTexture& unused : stream_->stop()) rendering->free_rid(unused.rid);
+        stream_.reset();
+    }
     batch_shutdown(*rendering);
     for (const auto& [unit, quad] : diagnostic_quads_) {
         static_cast<void>(unit);
@@ -299,6 +306,7 @@ void GodotRenderer::Impl::set_scene_bloom(const std::optional<lighting::bloom::S
 void GodotRenderer::Impl::set_lighting(const GodotRenderer::LightingState& lighting) {
     RenderingServer* rendering = RenderingServer::get_singleton();
     if (!rendering || !scenario_.is_valid()) return;
+    ++view_serial_; // the groups' shadow sweep follows the light
     // RenderingServer cannot restore an unset light parameter. Replace a
     // previously tuned light when a later scene requests the defaults.
     if (lighting_ && ((lighting_->shadow_bias && !lighting.shadow_bias)
@@ -378,6 +386,7 @@ void GodotRenderer::Impl::set_lighting(const GodotRenderer::LightingState& light
     Transform3D transform;
     transform = transform.looking_at(travel, up);
     rendering->instance_set_transform(sun_instance_, transform);
+    ++view_serial_; // the groups' shadow sweep follows the light
 }
 
 void GodotRenderer::Impl::set_shadows_enabled(const bool enabled) {
@@ -419,6 +428,25 @@ void GodotRenderer::Impl::set_camera(const FixedCamera& authored_camera) {
     rendering->camera_set_transform(camera_, camera_transform);
     if (attach_scene_) particle_culling::set_camera(scenario_, camera);
     view_transform_ = camera_transform;
+    // The hull groups' upload culls members against this camera (renderer_batching.cpp). The aspect is the larger of the
+    // authored one and the window's, and ViewCull widens the frustum, so a stretched or resized window stays covered.
+    {
+        float aspect = static_cast<float>(camera.width) / static_cast<float>(std::max<std::uint32_t>(camera.height, 1U));
+        if (const auto* viewport = owner_.get_viewport(); viewport != nullptr) {
+            const Vector2 size = viewport->get_visible_rect().size;
+            if (size.y > 0.0F) aspect = std::max(aspect, static_cast<float>(size.x / size.y));
+        }
+        const std::array<float, 11> numbers{camera.eye[0], camera.eye[1], camera.eye[2], camera.target[0], camera.target[1],
+            camera.target[2], camera.up[0], camera.up[1], camera.up[2], camera.vertical_fov_degrees, aspect};
+        if (!view_cull_ || numbers != view_numbers_) {
+            view_numbers_ = numbers;
+            view_cull_.emplace(camera.eye, camera.target, camera.up,
+                std::tan(camera.vertical_fov_degrees * 0.5F * 0.017453292519943295F), aspect);
+            stream_wide_.emplace(camera.eye, camera.target, camera.up,
+                2.0F * std::tan(camera.vertical_fov_degrees * 0.5F * 0.017453292519943295F), aspect);
+            ++view_serial_;
+        }
+    }
     if (render_categories::ablation != "off") {
         distance_band::cameras().insert_or_assign(scenario_.get_id(), camera);
         update_diagnostic_instances(*rendering);
@@ -609,6 +637,16 @@ core::Result<void> GodotRenderer::register_prepared_texture_array(
 std::size_t GodotRenderer::shared_texture_count() const noexcept { return impl_->shared_texture_count(); }
 
 void GodotRenderer::set_texture_sharing(const bool enabled) noexcept { detail::texture_sharing() = enabled; }
+void GodotRenderer::set_texture_stream(const bool enabled) noexcept { texture_stream_enabled() = enabled; }
+void GodotRenderer::stream_uploads(const bool units) noexcept { impl_->stream_uploads_ = units; }
+void GodotRenderer::prefetch_textures(const std::span<const sim::AssetId> assets) {
+    auto* rendering = RenderingServer::get_singleton();
+    if (!rendering || !texture_stream_enabled()) return;
+    for (const sim::AssetId asset : assets) {
+        if (!impl_->stream_pending_.contains(asset)) continue;
+        impl_->stream_request(*rendering, impl_->resources_.at(asset), false);
+    }
+}
 
 void GodotRenderer::set_device_memory_override(const std::uint64_t bytes) { detail::texture_budget().set_override(bytes); }
 

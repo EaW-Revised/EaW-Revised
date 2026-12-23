@@ -154,10 +154,20 @@ std::shared_ptr<GalacticLaunch> TcpLanMatch::take_galactic_launch() {
     options.adaptive_timing = online_options_.has_value();
     std::vector<net::PeerIndex> native_peers;
     for (const auto& seat : launch->roster.seats) native_peers.push_back(seat.peer);
-    if (mesh_repair_auth_)
+    if (mesh_repair_auth_) {
         options.recovery_peer_released = [this, native_peers](net::PeerIndex peer) {
             return peer < native_peers.size() && io_->transport.tcp->seat_released(native_peers[peer]);
         };
+        options.recovery_peer_attached = [this, native_peers](net::PeerIndex peer) {
+            return peer < native_peers.size() && io_->transport.tcp->seat_attached(native_peers[peer]);
+        };
+        // #11147: only a relay room can deny an identity, and only its host; three or more seats share the mesh that
+        // gives a seated player up. A refused send is made again when that player shows up in the room.
+        if (online_options_ && native_peers.size() >= 3 && lobby_stream_->self() == 0)
+            options.kick_seat = [this, native_peers](net::PeerIndex peer) {
+                if (peer < native_peers.size()) static_cast<void>(io_->transport.tcp->kick_seat(native_peers[peer]));
+            };
+    }
     options.quarantine_recovery_peer = [this, native_peers](net::PeerIndex peer) {
         if (peer < native_peers.size()) static_cast<void>(io_->transport.tcp->close_peer(native_peers[peer]));
     };

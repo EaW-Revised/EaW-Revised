@@ -17,6 +17,9 @@ namespace eawr::skirmish::detail {
     const SkirmishStart& start, const StartInputs& inputs, const units::UnitTables& tables,
     const LandStartBindings& bindings, std::span<const units::UnitType> placed_menus);
 
+void bind_land_command_sources(sim::tactical::EconomyRules& rules, const sim::tactical::TacticalSetup& setup,
+    std::span<const units::UnitTables* const> tables);
+
 // WRB-05. Only a single exact switch can proceed to physical binding.
 inline bool land_reflector_upgrade(const units::UnitType& type) {
     const auto& p = type.production;

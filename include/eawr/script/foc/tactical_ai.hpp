@@ -167,6 +167,7 @@ struct AiType {
     // Get_Bone_Position: the model's skeleton bones (rest pose) in the unit's frame (scaled and turned), skeleton order.
     std::vector<std::pair<std::string, sim::math::Vec3>> bones;
     std::optional<std::array<sim::math::Vec3, 2>> proximity_bounds;
+    bool proximity_candidate{true}; // L-32a: Collidable_By_Projectile_Living; without it no box query collects the object
     std::uint64_t category_bits{};    // CategoryMask in GameObjectCategoryType bits
     std::uint64_t property_bits{};    // Property_Flags in GameObjectPropertiesType bits
     std::vector<std::string> abilities; // upper-case ability types

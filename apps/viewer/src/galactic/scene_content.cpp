@@ -58,11 +58,14 @@ public:
         for (const std::string& layer : effective.value().chain) {
             if (const auto* definition = catalog.find(layer, category)) layers_.push_back(definition);
         }
+        effective_ = std::move(effective).value();
     }
     explicit Fields(const data::XmlNode& node) {
         own_.root = node;
         layers_.push_back(&own_);
     }
+    // The merged object this reader was built from; null for a plain node and for a name that does not resolve.
+    [[nodiscard]] const data::EffectiveObject* effective() const { return effective_ ? &*effective_ : nullptr; }
     [[nodiscard]] const data::XmlNode* node(std::string_view tag) const { return data::retail::single(layers_, tag); }
     [[nodiscard]] std::vector<const data::XmlNode*> list(std::string_view tag, data::retail::ListRule rule) const {
         return data::retail::list(layers_, tag, rule);
@@ -94,6 +97,7 @@ public:
 private:
     data::Definition own_;
     std::vector<const data::Definition*> layers_;
+    std::optional<data::EffectiveObject> effective_;
 };
 
 [[nodiscard]] std::string model_path(const std::string& name) {
@@ -177,6 +181,13 @@ std::map<std::string, ProductionArt> load_production_art(
         if (const auto* row = fields.node("GUI_Row"))
             if (const auto value = data::retail::leading_number(row->raw_text))
                 art.gui_row = value->value.trunc_to_integer();
+        if (const auto* effective = fields.effective()) {
+            auto& tags = art.kept_tags.emplace();
+            if (const auto* value = effective->value("Score_Cost_Credits")) tags.score_cost = value->value.raw_text;
+            if (const auto* value = effective->value("Is_Named_Hero")) tags.named_hero = value->value.raw_text;
+            if (const auto* value = effective->value("Hyperspace_Fleet_Reveal_Range"))
+                tags.fleet_reveal_range = std::make_shared<const data::XmlNode>(value->value);
+        }
         result.emplace(definition.id, std::move(art));
     }
     return result;

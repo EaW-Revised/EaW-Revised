@@ -146,6 +146,7 @@ struct MapMode::State final {
     bool story_controls_locked{};
     std::unique_ptr<BattleStoryText> battle_story_text; // a story battle's objectives and screen text (WST-47/48)
     std::optional<viewer::galactic::StoryTextColours> story_text_colours; // WGP-208, read once from the game constants
+    std::optional<double> advisor_character_seconds; // WGUI-68, read once; negative: no advisor popup
     std::optional<float> story_text_reveal_rate; // WGP-197, read with the colours
     // BHR-06: the battle scripts' radar blips by name, each at its point or on its object, pulsing from when it was added.
     struct ScriptBlip final { double x{}, y{}; sim::EntityId object{}; double added{}; };

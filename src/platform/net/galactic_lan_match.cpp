@@ -6,6 +6,7 @@
 
 #include "eawr/net/desync_monitor.hpp"
 #include "eawr/net/galactic_adapter.hpp"
+#include "eawr/net/gns_transport.hpp"
 #include "eawr/net/lobby_session.hpp"
 #include "eawr/net/match_chat_hub.hpp"
 #include "eawr/sim/galactic/debug_console.hpp"
@@ -23,6 +24,7 @@
 #include <deque>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <sstream>
 
 namespace eawr::presentation::godot_backend {
@@ -220,6 +222,11 @@ public:
     void configure_recovery_restore(net::GalacticRecoveryWorker::Restore restore) { options_.recovery_restore = std::move(restore); }
 
     std::shared_ptr<net::MatchChatHub> chat_hub() const { const std::lock_guard lock(chat_mutex_); return chat_; }
+    void keep_seats_open() noexcept { keep_open_pressed_.store(true, std::memory_order_release); }
+    void remove_player(const sim::SeatId seat) {
+        const std::lock_guard lock(mutex_);
+        if (!session_ended_ && remove_pressed_.size() < net::max_match_seats) remove_pressed_.push_back(seat);
+    }
     [[nodiscard]] sim::SeatId local_seat() const {
         return transport_.self() < options_.seats.size() ? options_.seats[transport_.self()].seat : sim::SeatId{};
     }
@@ -259,6 +266,7 @@ public:
             if (auto opened = open(context); !opened) return end_with_failure(opened.error());
         }
         attach_recovery_receiver(); recovery_now_ = now;
+        retire_removed();
         chat_service(nullptr, now);
         const bool private_candidate = recovery_incident_ && (transport_.self() == recovery_incident_->target
             || recovery_incident_->local_published || recovery_incident_->commit_seen);
@@ -279,6 +287,7 @@ public:
         if (failed_) {
             if (!recovery_listening_) { refuse_deferred(context, *failed_); return Tick::failure(*failed_); }
             if (!recovery_quarantined_) repair_links(now);
+            if (repair_removed_) return end_removed();
             refuse_all("match_failed_recovery_pending");
             return Tick::success(std::nullopt);
         }
@@ -400,6 +409,7 @@ public:
             submit(context, platform::LiveGameOrder{local_seat(), payload, {}});
         });
         for (const auto& order : orders) submit(context, order);
+        service_removals(context, now);
         // The engine-side source (GC AI) is borrowed for this call only: it runs inside the gated step on every peer.
         if (context.command_source)
             adapter_->set_engine_source([&context](const campaign::GameSession&, std::uint64_t tick) {
@@ -414,6 +424,8 @@ public:
         const auto step_begun = std::chrono::steady_clock::now();
         const auto step_cpu = core::perf_diag::thread_cpu_now();
         if (phase_counters_) step_phases_ = gc_profile::snapshot();
+        // #11147: the press is for the players the dialog showed as lost; nothing is lost any more, nothing happens.
+        if (keep_open_pressed_.exchange(false, std::memory_order_acq_rel)) session_->release_mesh_seats(keep_open_seats_);
         auto pumped = session_->pump(now);
         adapter_->set_engine_source({});
         if (phase_counters_)
@@ -425,6 +437,7 @@ public:
         // Preserve the old core's D5/mesh decision before arming any replacement
         // connection: repair must not turn a conclusive close into a new grace.
         if (!recovery_split_) repair_links(now);
+        if (repair_removed_) return end_removed();
         if (!pumped) return end_with_failure(pumped.error());
         observe_network(context.advance_allowed, pumped.value().completed.has_value(), now);
         std::optional<campaign::GameTick> tick;
@@ -466,6 +479,7 @@ public:
             }
             if (tick->galaxy != clock_snapshot_) for (const auto& event : tick->galaxy->events()) {
                 using Kind = galactic::GalacticEventKind;
+                if (event.kind == Kind::seat_removed) note_removed(sim::SeatId{static_cast<std::uint32_t>(event.subject)});
                 std::string action;
                 if (event.kind == Kind::galaxy_paused) action = "paused";
                 else if (event.kind == Kind::galaxy_resumed) action = "resumed";
@@ -630,18 +644,27 @@ public:
     // every repair_cycle_ms while a link stays down, until the room has held the seat for repair_hold_ms. The credentials, and so
     // the epoch both ends of a pair prove with, stay the same: only the repair stretch is new. When the room says it no longer
     // holds this seat the returner learns it (seat_released) and stops asking. An attempt that failed for the network (this PC is
-    // still offline) is tried again sooner, with a pause that doubles from a sixth of the cycle up to the cycle.
+    // still offline) is tried again sooner: every sixth of the cycle while the others may still keep the player (see below), then
+    // with a pause that doubles up to the cycle.
     void repair_links(std::uint64_t now) {
         if (!options_.repair_recovery_links || repair_held_) return;
         static_cast<void>(options_.repair_recovery_links());
         if (!options_.restart_recovery_repair) return;
         const auto count = transport_.peer_count();
         if (repair_peer_open_.size() != count) repair_peer_open_.assign(count, true);
-        bool dropped = false, down = false;
+        if (repair_peer_attached_.size() != count) repair_peer_attached_.assign(count, true);
+        bool dropped = false, down = false, returned = false;
         for (net::PeerIndex peer = 0; peer < count; ++peer) {
             if (peer == transport_.self()) continue;
             const bool open = transport_.link(peer) == net::LinkState::open;
-            if (!open && options_.recovery_peer_released && options_.recovery_peer_released(peer)) {
+            if (options_.recovery_peer_attached) {
+                const bool attached = options_.recovery_peer_attached(peer);
+                returned = returned || (!open && attached && !repair_peer_attached_[peer]);
+                repair_peer_attached_[peer] = attached;
+            }
+            const bool gone = peer < options_.seats.size() && std::find(view_.removed_by_host.begin(), view_.removed_by_host.end(),
+                options_.seats[peer].seat) != view_.removed_by_host.end();
+            if (!open && (gone || (options_.recovery_peer_released && options_.recovery_peer_released(peer)))) {
                 repair_peer_open_[peer] = false; // the room let the seat go: the match removes it, nothing is left to repair
                 continue;
             }
@@ -651,7 +674,9 @@ public:
         const bool pressed = std::exchange(repair_attempt_pressed_, false);
         if (!down) { repair_down_since_ms_.reset(); repair_failures_ = 0; repair_network_failed_ = false; return; }
         if (repair_seat_released_) return;
-        if (dropped || !repair_down_since_ms_) {
+        // #11147: a player who comes back after the attempts ended gets a new stretch of them: a given-up pair ignores dials.
+        returned = returned && repair_down_since_ms_ && now >= *repair_down_since_ms_ + options_.repair_hold_ms;
+        if (dropped || returned || !repair_down_since_ms_) {
             repair_down_since_ms_ = now; repair_last_attempt_ms_.reset(); repair_failures_ = 0; repair_network_failed_ = false;
         }
         bool attempt_failed = false;
@@ -659,14 +684,18 @@ public:
             const auto refusal = options_.recovery_repair_refusal();
             if (net::gns_repair_ends_seat(refusal)) {
                 repair_seat_released_ = true; // the room ended this seat's hold: nothing is left to repair
+                repair_removed_ = refusal == net::gns_repair_seat_removed;
                 rejoin_wanted_ = false;
                 return;
             }
             attempt_failed = refusal != 0;
         }
         repair_network_failed_ = repair_network_failed_ || attempt_failed;
-        const auto pause = attempt_failed
-            ? std::min(options_.repair_cycle_ms, (options_.repair_cycle_ms / 6) << std::min(repair_failures_, 3U)) : options_.repair_cycle_ms;
+        // #11147: the pause stays short for as long as the others may still keep the player (the 60 s window of the loss): a
+        // network that is back in time must be tried in time.
+        const bool may_be_kept = now < *repair_down_since_ms_ + 2 * options_.repair_cycle_ms;
+        const auto pause = !attempt_failed ? options_.repair_cycle_ms
+            : std::min(options_.repair_cycle_ms, (options_.repair_cycle_ms / 6) << (may_be_kept ? 0U : std::min(repair_failures_, 3U)));
         const bool cycle = repair_last_attempt_ms_ && now >= *repair_last_attempt_ms_ + pause
             && now < *repair_down_since_ms_ + options_.repair_hold_ms;
         if (!(dropped || pressed || !repair_last_attempt_ms_ || cycle)) return;
@@ -906,6 +935,7 @@ private:
         gate_.monitor = monitor_;
         net::GalacticAdapterOptions adapter_options;
         adapter_options.clock_policy = options_.clock_policy;
+        adapter_options.host_seat = options_.seats.front().seat;
         owned_adapter_.emplace(context.game, context.executor, adapter_options);
         adapter_ = &*owned_adapter_;
         if (!context.game.network_resume_state().empty()) {
@@ -919,6 +949,7 @@ private:
         session_options.final_tick_count = options_.final_tick_count;
         session_options.completeness_timeout_ms = options_.completeness_timeout_ms;
         session_options.unconfirmed_departure = net::UnconfirmedDeparture::continue_alone; // D5 configured fallback; D8 no rejoin
+        session_options.mesh = options_.mesh;
         if (options_.adaptive_timing) {
             session_options.non_lan = true;
             session_options.adaptive_timing = net::AdaptiveTiming{.host = 0, .broadband = true, .rtt_ms = options_.adaptive_rtt_ms, .hold_on_expiry = true};
@@ -984,6 +1015,79 @@ private:
         for (const auto& order : held) context.refuse(order, error);
     }
 
+    // #11147: the relay or the host's report says this player was removed: the match is over for them, with no Rejoin.
+    Tick end_removed() {
+        if (rejoin_waiting_) { rejoin_waiting_->set_value(net::GalacticRecoveryRefusal::unavailable); rejoin_waiting_.reset(); }
+        rejoin_wanted_ = false; rejoin_started_ms_ = 0;
+        auto ended = end_with_failure(make_diagnostic(net::mesh_errors::kicked, "You were removed from this game."));
+        const std::lock_guard lock(mutex_);
+        view_.rejoin = {};
+        return ended;
+    }
+
+    // The host's removals: Kick / Remove presses, the relay's denial and the one agreed command per removed seat. Simulation
+    // thread, before the pump.
+    void service_removals(platform::LiveGameStepContext& context, const std::uint64_t now) {
+        std::vector<sim::SeatId> pressed;
+        { const std::lock_guard lock(mutex_); pressed.swap(remove_pressed_); }
+        if (!options_.kick_seat || transport_.self() != 0) return;
+        const auto listed = [](const std::vector<sim::SeatId>& seats, const sim::SeatId seat) {
+            return std::find(seats.begin(), seats.end(), seat) != seats.end();
+        };
+        for (const auto seat : pressed)
+            if (const auto peer = peer_of(seat); peer && *peer != 0 && !kicked_.contains(*peer)) wanted_.try_emplace(*peer, false);
+        for (auto it = wanted_.begin(); it != wanted_.end();) {
+            const auto peer = it->first;
+            // A press during the player's return waits for it: the removal then takes the seat the return leaves them with.
+            if (returning(peer)) { it->second = true; ++it; continue; }
+            if (!listed(view_.departed, options_.seats[peer].seat)) {
+                if (!session_->mesh_can_eject(peer)) {
+                    if (it->second) ++it; // waited for the return: asked again until the others can settle it
+                    else it = wanted_.erase(it);
+                    continue;
+                }
+                session_->eject_mesh_seats(net::mesh_seat(peer));
+            }
+            kicked_[peer] = {now, false};
+            options_.kick_seat(peer);
+            it = wanted_.erase(it);
+        }
+        for (auto it = kicked_.begin(); it != kicked_.end();) {
+            const auto peer = it->first;
+            auto& kick = it->second;
+            // A denial that was lost with the host's room connection is made again when the player shows up there.
+            if (now >= kick.sent_ms + 1000 && options_.recovery_peer_attached && options_.recovery_peer_attached(peer)) {
+                kick.sent_ms = now;
+                options_.kick_seat(peer);
+            }
+            const auto seat = options_.seats[peer].seat;
+            if (!listed(view_.departed, seat) && !listed(view_.removed_by_host, seat) && !returning(peer)) {
+                // Seated again although the command was sent: a return got in first and the command was refused for a seated
+                // player. The removal is made again, from the start.
+                if (kick.announced) { wanted_.try_emplace(peer, true); it = kicked_.erase(it); continue; }
+                // A core that a return replaced meanwhile no longer holds the host's word.
+                if (session_->mesh_can_eject(peer)) session_->eject_mesh_seats(net::mesh_seat(peer));
+            }
+            // The command follows the seat's departure, and waits out a save barrier like any order.
+            if (!kick.announced && listed(view_.departed, seat)) {
+                kick.announced = true;
+                submit(context, platform::LiveGameOrder{local_seat(), galactic::SeatKick{seat}, {}});
+            }
+            ++it;
+        }
+    }
+
+    // #11147: one removed seat, from the departure that ejected it or the host's agreed command. Under the view mutex.
+    void note_removed(const sim::SeatId seat) {
+        if (std::find(view_.removed_by_host.begin(), view_.removed_by_host.end(), seat) != view_.removed_by_host.end()) return;
+        view_.removed_by_host.push_back(seat);
+    }
+    [[nodiscard]] std::optional<net::PeerIndex> peer_of(const sim::SeatId seat) const {
+        for (net::PeerIndex peer = 0; peer < options_.seats.size(); ++peer)
+            if (options_.seats[peer].seat == seat) return peer;
+        return std::nullopt;
+    }
+
     Tick end_with_failure(core::Diagnostic error) {
         failed_ = error;
         const std::lock_guard lock(mutex_);
@@ -991,7 +1095,9 @@ private:
         view_.phase = GalacticLanPhase::ended;
         view_.diagnostic_code = error.code;
         view_.message = error.message;
-        if (error.code == net::session_errors::stalled) view_.reason = GalacticLanReason::stalled;
+        const bool removed = error.code == net::mesh_errors::kicked;
+        if (removed) { view_.reason = GalacticLanReason::removed; recovery_listening_ = false; }
+        else if (error.code == net::session_errors::stalled) view_.reason = GalacticLanReason::stalled;
         else if (error.code == net::session_errors::link_closed || error.code == net::departure_errors::timeout)
             view_.reason = GalacticLanReason::link_lost;
         else view_.reason = GalacticLanReason::failed;
@@ -1143,6 +1249,7 @@ private:
         const PauseNoticePublication publish_pause(view_, pause_notice_revision_);
         view_.completed_tick = adapter_->completed_tick();
         view_.recovery_refusal = recovery_refusal_;
+        view_.may_remove = options_.kick_seat && transport_.self() == 0;
         view_.recovery_anchor = recovery_log_ && recovery_log_->frontier().epoch && !recovery_split_
             ? std::optional{recovery_log_->frontier()} : std::nullopt;
         const auto& game = adapter_->game();
@@ -1158,6 +1265,8 @@ private:
             if (event.reason == net::DepartureReason::quit) recovery_quit_seats_.push_back(event.key.seat);
             view_.departed.push_back(event.key.seat);
             chat_departed(event.key.seat);
+            for (net::PeerIndex peer = 0; peer < options_.seats.size(); ++peer)
+                if (options_.seats[peer].seat == event.key.seat && (session_->mesh_ejected() & net::mesh_seat(peer))) note_removed(event.key.seat);
             (event.reason == net::DepartureReason::quit ? view_.departed_quit : view_.departed_lost).push_back(event.key.seat);
             if (event.key.seat == local_seat()) {
                 view_.phase = GalacticLanPhase::ended;
@@ -1203,12 +1312,67 @@ private:
         for (net::PeerIndex peer = 0; peer < transport_.peer_count(); ++peer)
             if (peer != transport_.self() && !departed_peer(peer) && transport_.link(peer) == net::LinkState::connecting) connected = false;
         view_.waiting_for.clear();
+        publish_disconnect(pumped, due, now, departed_peer);
         if (!connected) view_.phase = GalacticLanPhase::connecting;
         else if (!wait_peers_.empty() && now >= wait_since_ && now - wait_since_ > options_.waiting_notice_ms) {
             view_.phase = GalacticLanPhase::waiting_for_peer;
             view_.waiting_for = wait_peers_;
         } else if (!view_.departed.empty()) view_.phase = GalacticLanPhase::departed;
         else view_.phase = GalacticLanPhase::running;
+    }
+
+    // #11147: the disconnect dialog's facts and the players' choice on it. Simulation thread, under the view mutex. The wait is
+    // counted from the last completed tick here: the session starts its own wait again while a pair-loss incident runs.
+    template <class Departed>
+    void publish_disconnect(const net::PumpResult& pumped, bool due, std::uint64_t now, const Departed& departed_peer) {
+        // What the match waits for: an input batch (the session's list, read while the cadence gate is open), a hash, or a lost
+        // player. The session does not always list a lost player (a pending timing vote or departure agreement stops it first).
+        auto waiting = wait_peers_;
+        const bool batch_wait = !waiting.empty();
+        if (!batch_wait) waiting = monitor_->waiting_for_peers();
+        const auto mesh = session_->mesh_wait_status();
+        if (lost_since_.size() != transport_.peer_count()) lost_since_.assign(transport_.peer_count(), std::nullopt);
+        GalacticLanDisconnect facts;
+        bool any_down = false;
+        for (net::PeerIndex peer = 0; peer < transport_.peer_count(); ++peer) {
+            if (peer == transport_.self() || departed_peer(peer)) { lost_since_[peer].reset(); continue; }
+            GalacticLanPeerWait row;
+            row.peer = peer;
+            // A pair that is down holds the match while a pair-loss incident runs, also when others still reach the player (one
+            // broken pair): it is waited for, but only a player nobody reaches is lost.
+            row.down = transport_.link(peer) != net::LinkState::open;
+            row.lost = row.down && (!mesh || (mesh->missing & net::mesh_seat(peer)) != 0);
+            if (!row.lost) lost_since_[peer].reset();
+            else if (!lost_since_[peer]) lost_since_[peer] = now;
+            if (row.lost) row.lost_ms = now - *lost_since_[peer];
+            any_down = any_down || row.down;
+            facts.peers.push_back(row);
+        }
+        const bool anyone = !waiting.empty() || any_down;
+        if (pumped.completed || (due && !anyone)) stall_since_.reset();
+        else if (anyone && !stall_since_) stall_since_ = batch_wait ? std::min(wait_since_, now) : now;
+        if (stall_since_) facts.waited_ms = now - *stall_since_;
+        for (auto& row : facts.peers) {
+            row.waited = stall_since_.has_value()
+                && (row.down || std::find(waiting.begin(), waiting.end(), row.peer) != waiting.end());
+            if (row.waited || row.down) {
+                const auto heard = session_->last_heard_ms(row.peer);
+                const auto since = heard != 0 ? heard : stall_since_.value_or(now);
+                row.silent_ms = now > since ? now - since : 0;
+            }
+            row.can_kick = view_.may_remove && (row.waited || row.lost) && !kicked_.contains(row.peer) && !wanted_.contains(row.peer)
+                && session_->mesh_can_eject(row.peer);
+        }
+        facts.removing = (mesh && mesh->ejected != 0) || !wanted_.empty()
+            || std::any_of(kicked_.begin(), kicked_.end(), [](const auto& row) { return !row.second.announced; });
+        // The online room's agreement is what can give a seat up: only a seat nobody reaches, and only while the others are a
+        // majority (never a silent player whose link is open, and never one side of a single broken pair).
+        const bool choosable = mesh && session_->mesh_gives_seats_up() && mesh->majority && mesh->missing != 0;
+        if (choosable && mesh->remaining) facts.remaining_ms = static_cast<std::uint64_t>(mesh->remaining->count());
+        facts.keeping_open = mesh && mesh->released != 0;
+        facts.can_keep_open = choosable && !facts.keeping_open;
+        keep_open_seats_ = facts.can_keep_open ? mesh->missing : net::MeshSeats{};
+        view_.disconnect = std::move(facts);
     }
 
     struct RecoveryQuery {
@@ -1235,7 +1399,7 @@ private:
     std::atomic<bool> acceptance_drop_{}, repair_held_{};
     std::optional<std::promise<net::GalacticRecoveryRefusal>> rejoin_press_, rejoin_waiting_;
     // Hot join PR E: the repair attempts of one loss (simulation thread only).
-    std::vector<bool> repair_peer_open_;
+    std::vector<bool> repair_peer_open_, repair_peer_attached_;
     std::optional<std::uint64_t> repair_down_since_ms_, repair_last_attempt_ms_;
     bool repair_attempt_pressed_{}, repair_seat_released_{}, repair_network_failed_{};
     unsigned repair_failures_{};
@@ -1321,6 +1485,18 @@ private:
     mutable std::mutex chat_mutex_; // guards the one assignment of chat_ against chat_hub() readers
     std::vector<net::PeerIndex> wait_peers_;
     std::uint64_t wait_since_{};
+    // #11147: the disconnect dialog (simulation thread), and the press from the UI thread.
+    std::optional<std::uint64_t> stall_since_;
+    std::vector<std::optional<std::uint64_t>> lost_since_;
+    net::MeshSeats keep_open_seats_{};
+    std::atomic<bool> keep_open_pressed_{};
+    // #11147: the host's removals. remove_pressed_ is guarded by mutex_, the rest belongs to the simulation thread.
+    struct Kick { std::uint64_t sent_ms{}; bool announced{}; };
+    std::vector<sim::SeatId> remove_pressed_;
+    std::map<net::PeerIndex, Kick> kicked_;
+    std::map<net::PeerIndex, bool> wanted_; // presses not acted on yet; true once one had to wait for a return
+    std::size_t retired_{}; // entries of view_.removed_by_host whose pair is retired
+    bool repair_removed_{}; // the room refused this player's return: the host removed them
 };
 
 GalacticLanMatch::GalacticLanMatch(net::MessageTransport& transport, GalacticLanOptions options)
@@ -1357,6 +1533,9 @@ std::future<core::Result<net::GalacticRecoveryPackage>> GalacticLanMatch::recove
     net::PeerIndex peer, net::GalacticRecoveryRequest request) {
     return state_->recovery_package(peer, std::move(request));
 }
+void GalacticLanMatch::keep_seats_open() { state_->keep_seats_open(); }
+void GalacticLanMatch::remove_player(const sim::SeatId seat) { state_->remove_player(seat); }
+
 std::future<net::GalacticRecoveryRefusal> GalacticLanMatch::request_recovery(net::PeerIndex source) {
     return state_->request_recovery(source);
 }

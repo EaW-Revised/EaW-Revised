@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -53,6 +54,9 @@ public:
     [[nodiscard]] core::Result<void> speech_finished(std::uint64_t line);
     // WST-122: the player's Escape during the battle's cinematic; the script hears Story_Handle_Esc at the next story service.
     void escape();
+    // WST-37: a battle player's click on a HUD control; that player's STORY_CLICK_GUI events hear it at the next story
+    // service. It is saved until then, so a save taken while the battle is paused keeps it.
+    void click(sim::tactical::PlayerId player, std::string_view component);
 
     struct State;
 private:

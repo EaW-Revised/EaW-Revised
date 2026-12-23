@@ -171,7 +171,10 @@ class ResourceChurnReport(unittest.TestCase):
         renderer = read("src/presentation/godot/renderer_instances.cpp")
         binding = renderer.split("GodotRenderer::Impl::set_skin_pose", 1)[1].split(
             "GodotRenderer::Impl::set_light_scale", 1)[0]
-        self.assertIn("cache_skin_pose(skin_poses_, entity_id, asset_id, bones", binding)
+        # The first pose is shared; every later one goes through the entity's own retained buffers.
+        self.assertIn("retain_skin_pose(skin_poses_, skin_intern_, entity_id, asset_id, bones", binding)
+        retain = read("include/eawr/presentation/skin_pose.hpp").split("bool retain_skin_pose(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("cache_skin_pose(poses, entity, asset, bones", retain)
         self.assertNotIn("PendingPose pose", binding)
         self.assertNotIn("std::move(pose)", binding)
         refresh = renderer.split("void GodotRenderer::Impl::refresh_billboards", 1)[1].split(

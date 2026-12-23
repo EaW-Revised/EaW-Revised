@@ -445,8 +445,10 @@ void Engine::remove_member(TaskForce& taskforce, sim::EntityId unit) {
 }
 
 // DT-01, DT-02: every 30 frames each damaged object's attackers lose (maximum hull + maximum
-// shield) x AI_SpaceThreatDecayStep (engine default 1, FoC data 0.05) of threat and leave at 0; each hit
-// adds its projectile's damage to the attacker's threat (a craft's hit counts for its squadron).
+// shield) x AI_SpaceThreatDecayStep (engine default 1, FoC data 0.05) of threat and leave at 0. A hit,
+// by a projectile or (WTA-31) any other sourced route, adds the hull and shield it took to its attacker's
+// threat (a craft's hit counts for its squadron), only on a DAMAGE_TRACKING victim and from an attacker
+// whose type passes the filter.
 void Engine::track_damage(const World& world) {
     const auto native_record_write = native_record_scope();
     native_records_changed(0, {25, 26});
@@ -476,7 +478,8 @@ void Engine::track_damage(const World& world) {
     }
     last_hits_.clear();
     for (const tactical::CombatEvent& event : world.combat_events()) {
-        if (event.kind != tactical::CombatEventKind::projectile_hit) continue;
+        const bool sourced = event.kind == tactical::CombatEventKind::sourced_damage;
+        if (event.kind != tactical::CombatEventKind::projectile_hit && !sourced) continue;
         const ViewUnit* shooter = view.find(event.shooter);
         const ViewUnit* victim = view.find(event.target);
         if (shooter == nullptr || victim == nullptr) continue;
@@ -486,12 +489,11 @@ void Engine::track_damage(const World& world) {
         const sim::EntityId aimed = attacking != nullptr && attacking->attack_target != 0 ? attacking->attack_target : shooter->attack_target;
         const bool deliberate = aimed == victim->id || (victim->craft && aimed == victim->squadron);
         last_hits_.try_emplace(victim->id, attacker, deliberate);
-        Real damage = real(1);
-        if (const AiType* type = host_->type(shooter->type)) {
-            if (const auto found = type->weapon_damage.find(event.weapon); found != type->weapon_damage.end()) damage = found->second;
-        }
+        const bool tracked = sourced ? (event.outcome & tactical::sourced_damage_tracked) != 0U : event.threat_tracked;
+        const auto lost = sourced ? event.origin.x : event.threat_lost;
+        if (!victim->damage_tracking || !tracked || lost.raw() <= 0) continue;
         Real& threat = threats_[event.target][attacker];
-        threat = to_single(threat + damage);
+        threat = to_single(threat + fixed(lost));
     }
 }
 

@@ -68,6 +68,7 @@ struct FogFlash {
     PlayerId to{};
     math::Vec3 position{};
     math::Fixed radius{};
+    bool whole_grid{}; // WLAB-57: a Force Sight pulse touches every cell for its owner.
 };
 
 // One reveal command of the tick: a whole-map reveal or its restore (V-20), or, when `handle` is nonzero, a script's local
@@ -136,11 +137,17 @@ public:
     [[nodiscard]] std::span<const std::uint8_t> values(std::size_t player_index) const;
     // Immutable presentation rows: retaining them never copies cell bytes.
     [[nodiscard]] std::vector<std::shared_ptr<const std::vector<std::uint8_t>>> value_rows(std::size_t player_index) const;
+    // The rows a screen draws (world fog, minimap, deploy overlay, point queries): value_rows, or every cell lit while
+    // the fog is switched off (WST-42), with the same buffers from tick to tick.
+    [[nodiscard]] std::vector<std::shared_ptr<const std::vector<std::uint8_t>>> presented_rows(std::size_t player_index) const;
     // Deterministic work counter, excluding pointer metadata and canonical serialization.
     [[nodiscard]] std::size_t copied_grid_bytes() const noexcept { return copied_grid_bytes_; }
     [[nodiscard]] const FogRules& rules() const noexcept { return rules_; }
     // V-20: whether the player's whole map is revealed (reveal_all, until restore_fog).
-    [[nodiscard]] bool fully_revealed(PlayerId player) const noexcept { return full_reveals_.contains(player); }
+    [[nodiscard]] bool fully_revealed(PlayerId player) const noexcept { return switched_off_ || full_reveals_.contains(player); }
+    // WST-42 (story ENABLE_FOW 0): while off, nothing is fogged for any player; the grids are still marked underneath and
+    // show again as they then stand. Not part of the grid state: the story world saves and hashes the switch.
+    void set_switched_off(bool off) noexcept { switched_off_ = off; }
     // V-25: the script reveals that hold cells, by handle.
     [[nodiscard]] std::size_t local_reveal_count() const noexcept { return local_reveals_.size(); }
     // Hashed state: every anchor in ascending ID, then every player's values.
@@ -180,8 +187,10 @@ private:
     mutable std::vector<std::shared_ptr<const std::vector<std::uint8_t>>> flat_values_;
     std::size_t copied_grid_bytes_{};
     std::set<PlayerId> full_reveals_; // V-20; canonical only when nonempty
+    bool switched_off_{};
     std::map<std::uint64_t, LocalReveal> local_reveals_; // V-25, by handle; canonical only when nonempty
     std::shared_ptr<const std::vector<std::uint8_t>> dense_;
+    std::shared_ptr<const std::vector<std::uint8_t>> lit_row_; // presented_rows while switched off
 };
 
 } // namespace eawr::sim::tactical

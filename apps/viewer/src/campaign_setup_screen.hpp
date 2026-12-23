@@ -10,13 +10,13 @@
 // Not a Node: the front end owns it, shows and hides its frame and polls it once per frame, as it
 // does for its menu dialogs.
 
+#include "galaxy_preview.hpp"
 #include "ui/dialog_builder.hpp"
 
 #include "eawr/data/galactic/galactic_data.hpp"
 #include "eawr/presentation/ui/campaign_setup.hpp"
 
 #include <godot_cpp/classes/control.hpp>
-#include <godot_cpp/classes/texture_rect.hpp>
 
 #include <memory>
 #include <optional>
@@ -106,11 +106,8 @@ private:
     godot::Control* official_{};
     godot::Control* custom_{};
     godot::Control* radios_[3]{};
-    godot::Control* preview_{};
-    godot::TextureRect* preview_image_{};
-    godot::Control* preview_blips_{};
-    std::string preview_set_;
-    std::vector<std::string> blip_names_;
+    GalaxyPreview preview_;
+    std::string preview_campaign_; // the campaign the preview draws, for the report line
     std::optional<presentation::ui::CampaignStartRequest> pending_;
     // The control states read last frame, to find a change a click made.
     int shown_row_{-2};

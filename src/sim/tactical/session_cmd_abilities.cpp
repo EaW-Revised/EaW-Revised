@@ -649,7 +649,7 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_buzz_dro
         const auto target = team.target;
         const auto hardpoint = team.target_hardpoint;
         const auto formation = team.formation;
-        apply_squadron_order(team, MovePayload{point}, source.state.position, squadron_table);
+        apply_squadron_order(team, MovePayload{point}, source.state.position, squadron_table, phase.impl_->map_box);
         team.target = target;
         team.target_hardpoint = hardpoint;
         // FS-23: the special point does not replace the ordinary attack target.
@@ -914,7 +914,8 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_ordinary
                     if (team.attack_path && !team.attack_path->stack.empty()
                         && !team.attack_path->stack.back().nodes.empty())
                         destination = team.attack_path->stack.back().nodes.back();
-                    apply_squadron_order(team, MovePayload{destination}, container.state.position, squadron_table);
+                    apply_squadron_order(team, MovePayload{destination}, container.state.position, squadron_table,
+                        phase.impl_->map_box);
                     container.state.order = order_for(MovePayload{destination}, command_tick);
                 }
                 if (preserve_escort) {

@@ -9,14 +9,14 @@ or appends its output to content identity.
 | Input | Application | Source |
 |---|---|---|
 | `Max_Speed`, `Object_Max_Speed_Multiplier_Land` | Member and team maximum speed, multiplied by the domain-selected scalar and 30 logical frames per second. For land containers, the instance cap is the minimum of type cap and successfully created member base speeds before this common multiplier. Raw team data stays intact. | BF-2 domain selection; LC-06/14; shared MV-01 units |
-| `OverrideAcceleration`, `OverrideDeceleration` | Separate physical rates, multiplied by the same scalar and the square of the logical frame rate. An absent or negative override uses raw maximum speed. | MV-01 shared accessor fallback; LR3-14; LR13-23/25; LSL-09 |
+| `OverrideAcceleration`, `OverrideDeceleration` | Separate physical rates, multiplied by the same scalar and the square of the logical frame rate. An absent or negative override uses raw maximum speed. A transition walker with a usable start clip derives acceleration from that clip instead. | MV-01 shared accessor fallback; LR3-14; LR13-23/25; LSL-09 |
 | `Max_Rate_Of_Turn` | Degrees per frame become turns per second after the speed scalar and logical frame rate, then division by 360. Absent is the type default 2.3; zero never turns. | Shared MV-01 units; LR13-23; LSL-02/03 |
 | `Custom_Soft_Footprint_Radius`, `Land_Model_Name`, `Scale_Factor` | A positive authored custom radius, or otherwise the maximum collision-bound XY half extent, multiplied by the scale's magnitude (absent scale 1.0). Missing model geometry with no positive radius refuses the binding. This supplies WLPA-06/14's soft footprint, not a guessed unit-class radius. | WLPA-06/14; shared AV-05 geometry; LSL-02/04/10 |
 | `Min_Speed_Fraction_For_Turn`, `Close_Enough_Angle_For_Move_Start` | The fraction is carried clamped to 0..1 (absent or negative: 0, never stop to turn); the angle is degrees over 360 as turns, and an absent or non-positive value is the game constant, stock 180 degrees (hard-coded: the constants file is not read yet). Land movement reads both (WLPA-90/91). | WLPA-90/91 |
 | `FormationSpacing` | Absent spacing contributes zero additional spacing. Member hard extents remain in landing slots; absent hard geometry retains a named refusal instead of borrowing the soft radius; the first member's spacing is kept separately from team-type and per-member spacing. Session placement applies the code factor 20 once. | LC-79/80; WLPA-24/27 |
 | `MovementClass`, `MovementClassType/*` | Memberships are loaded from the engine's movement-class table through the VFS winner. Each named admitted passability resolves through the explicit raw-bit input; their union is the class mask. Member aliases differing only in case retain exact lookup names. | WLPA-01..11 |
 | `UnitCollisionClass` | The authored name decodes against the engine-fixed set of eleven class names (absent = None; an unknown name refuses the member). The decoded class is copied onto the member locomotion profile, and its ordering rank still resolves through an explicit independent input and is copied into the live member. It never supplies terrain bits. | WLPA-35, WLPA-73..75; LR3-10 |
-| `Walk_Transition`, `Movement_Animation_Speed`, the `MOVESTART` clip | Selects the live member's start/stop transition mode. The loader reads the member model's first `MOVESTART` clip (frame count, frame rate); the adapter turns it into the profile's start wait in whole logical frames (frame count minus 2 frames at the clip rate times `Max_Speed / Movement_Animation_Speed`, rounded up, one short), so the walk starts when the clip is almost finished (a model with no clip has none to wait for). The stop transition completion remains an authoritative external gate. | LR13-17/18 |
+| `Walk_Transition`, `Movement_Animation_Speed`, the `MOVESTART` clip | Selects the live member's start/stop transition mode. The loader reads the member model's first `MOVESTART` clip (frame count, frame rate); the adapter turns it into the profile's start animation duration in whole logical frames (frame count minus 2 frames at the clip rate times `Max_Speed / Movement_Animation_Speed`, rounded up, one short), so the state changes to moving when the clip is almost finished. A walker accelerates during the clip as described in [land local movement](land-local-movement.md). Models with an authored stride and end clips use the saved stop clock. Other profiles retain their external stop gate. | LR13-17/18 |
 
 These rules reuse the cited behaviour and research rows; they do not establish a
 new retail timing or raw enum assignment. The engine table path is a schema
@@ -71,12 +71,43 @@ rotate a hull bone. Both declare `IDLE`, so [idle playback](../asset-formats.md#
 restarts the finished clip even with `Loop_Idle_Anim_00` off. The viewer keeps
 this clock when a missing movement clip falls back to idle.
 
-The stock Snowspeeder has no corresponding idle clip. Ordinary flight needs
-a separate movement state. Under LR6-14 and LR6-18, the stopped handler does
-no movement work, while exhausting the last path enters no-path flight at
-the stored speed. Which state a new arrival or an explicit Stop enters is
-unverified. `Min_Speed` applies to a qualified formation override. It does
-not establish initial speed. Explicit circling (LR6-20) and strike path-end
+The stock Snowspeeder has no corresponding idle clip. Its idle motion is
+movement (legacy EAWR-10877):
+
+- LR6-21. A `FLYING_LOCOMOTOR` member whose move has ended (arrival or Stop) keeps
+  flying at `Min_Speed`, turning at `Max_Rate_Of_Turn`, around its place in the
+  squad. Beyond a keyed radius (45 to 85 world units) it turns toward that point,
+  at a keyed offset of up to 50 degrees; inside it flies straight. Both values
+  are redrawn every 128 logical frames. The draw uses only the object identity
+  and the movement tick, so checkpoints need no new field.
+- A member that has had no order stays where it arrived, on the ground. From
+  its first order it climbs to its LR6-15 height, at most 0.75 world units a
+  frame and easing in over 44 frames, and stays airborne.
+- LR6-22. The viewer banks a flyer into its turns: five degrees per degree
+  turned in a frame, up to `Bank_Turn_Angle`, changing by at most
+  `Max_Rate_Of_Roll`. The factor is the strike aircraft's (LR6-09) and the
+  direction the space ships' (BK-02); the recording shows a modest bank but
+  settles neither. The bank does not move the simulation.
+- LR6-18. A flyer with a living attack target in its squad's reach runs at it
+  instead of loitering: it turns toward the target, holds its heading inside
+  0.3 x `Strafe_Distance` (300 when omitted) plus the target's soft radius, and
+  turns back once past. Not covered: the climb by `Prepare_Strafe_Height`, the
+  speed of the run (ours keeps `Min_Speed`) and a target out of reach, which
+  stays retained as for other land squads.
+- SND-46. The original locomotor starts `SFXEvent_Ambient_Moving` on a new path,
+  independently of the periodic moving service. In a Naboo recording a single
+  speeder played both authored fly-by samples repeatedly as it turned back
+  toward its destination, even after arrival. The other two remained grounded.
+  The viewer uses the start of a move and each turn through 90 degrees from
+  the incoming course in LR6-21 flight as the corresponding leg starts. This is
+  an approximation because our loiter has no discrete path trackers. Each
+  event follows the craft with its own 3D settings. The ambient timer still
+  requires movement remaining on an order.
+- The loiter radius and offset and the climb are fits to one recording, not the
+  original's rule. The altitude forecast and formation members of a generic
+  team are not covered.
+
+Explicit circling (LR6-20) and strike path-end
 removal (LR6-11) have separate admission rules.
 
 Session creation measures WLPA-30's ideal rear extent from member slots in the

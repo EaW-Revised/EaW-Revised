@@ -243,7 +243,11 @@ void proof() {
         std::vector<std::string> hashes{loaded.step(executor).value().state_hash.get()};
         const auto units = loaded.units();
         const auto root = std::find_if(units.begin(), units.end(), [](const auto& unit) { return unit.entity_id == 79; });
-        expect(root != units.end() && root->purchase_type == skirmish::type_id("Ship") && root->contained == std::vector<tactical::CarriedObject>{cargo},
+        // EX-63: the arrival holds the passengers, the company member with them, where the transport comes in.
+        auto held_cargo = cargo;
+        if (root != units.end() && root->contained.size() == 1) held_cargo.held_at = held_cargo.members[0].held_at = root->contained[0].held_at;
+        expect(root != units.end() && root->purchase_type == skirmish::type_id("Ship") && held_cargo.held_at
+                && root->contained == std::vector<tactical::CarriedObject>{held_cargo},
             "loaded transport preserves original purchase identity and recursive persistent passengers");
         expect(loaded.next_entity_id() == *loaded_entry.conflict.tactical.first_free_entity_id, "persistent passengers consume no replacement IDs");
         const auto identity = checkpoint::tactical_identities(loaded_entry.conflict.tactical.content_identity);

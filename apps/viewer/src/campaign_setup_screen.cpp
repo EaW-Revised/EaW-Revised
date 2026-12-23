@@ -2,6 +2,7 @@
 #include "campaign_setup_screen.hpp"
 #include "eawr/core/text.hpp"
 
+#include "settings_store.hpp"
 #include "ui/kit.hpp"
 #include "ui/theme_builder.hpp"
 
@@ -12,9 +13,6 @@
 #include "eawr/data/ui/text_database.hpp"
 #include "eawr/presentation/ui/faction_display.hpp"
 
-#include <godot_cpp/classes/color_rect.hpp>
-#include <godot_cpp/classes/image.hpp>
-#include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/item_list.hpp>
 #include <godot_cpp/classes/option_button.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
@@ -38,44 +36,10 @@ std::string trim(std::string_view value) {
     return core::trim(value, core::xml_whitespace);
 }
 
-// WGP-73: the preview's backdrop is the shared galactic backdrop texture; a texture reference is
-// looked up as a .tga or a .dds of its stem (as the menu overlay's is).
-constexpr std::string_view preview_backdrop = "galactic_back";
-// WGP-73: the radar's world window the blips are normalised against (x by 440, y by 520).
-constexpr double blip_x_origin = 220.0, blip_x_span = 440.0, blip_y_origin = 260.0, blip_y_span = 520.0;
-constexpr float blip_size = 4.0F;
-
 // The text database writes a line break inside a description as the two characters backslash and n.
 std::string with_line_breaks(std::string value) {
     for (std::size_t at = 0; (at = value.find("\\n", at)) != std::string::npos; ++at) value.replace(at, 2, "\n");
     return value;
-}
-
-std::string localized_key(const data::Catalog& catalog, const std::string_view name, const data::Category category,
-                          const std::string_view tag) {
-    auto resolved = catalog.resolve(name, category);
-    if (!resolved) return {};
-    const auto* field = resolved.value().value(tag);
-    return field != nullptr ? trim(field->value.raw_text) : std::string{};
-}
-
-// "r, g, b, a" as the Color tag writes it, 0..255.
-std::optional<Color> parse_colour(const std::string_view raw) {
-    std::array<float, 4> parts{0.0F, 0.0F, 0.0F, 255.0F};
-    std::size_t count = 0;
-    std::size_t at = 0;
-    while (at <= raw.size() && count < parts.size()) {
-        const auto comma = raw.find(',', at);
-        const std::string token = trim(raw.substr(at, comma == std::string_view::npos ? std::string_view::npos : comma - at));
-        float value{};
-        const auto parsed = eawr::core::from_chars(token.data(), token.data() + token.size(), value);
-        if (token.empty() || parsed.ec != std::errc{}) return std::nullopt;
-        parts[count++] = value;
-        if (comma == std::string_view::npos) break;
-        at = comma + 1;
-    }
-    if (count < 3) return std::nullopt;
-    return Color(parts[0] / 255.0F, parts[1] / 255.0F, parts[2] / 255.0F, parts[3] / 255.0F);
 }
 
 } // namespace
@@ -248,44 +212,13 @@ bool CampaignSetupScreen::build(Control& root, const Resources& resources, const
     }
 
     // The preview fills the dialog's image slot (the builder leaves the slot's rectangle).
-    if (const BuiltGadget* image = [&]() -> const BuiltGadget* {
-            for (const BuiltGadget& item : built_->gadgets) if (item.id == "IDC_IMAGE") return &item;
-            return nullptr; }()) {
-        const float x = static_cast<float>(image->rect.x), y = static_cast<float>(image->rect.y);
-        const float w = static_cast<float>(image->rect.width), h = static_cast<float>(image->rect.height);
-        auto* frame = memnew(EawrUiFrame);
-        frame->set_name("EawrCampaignPreviewFrame");
-        frame->set_small(true);
-        frame->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-        frame->set_position(Vector2(x, y));
-        frame->set_size(Vector2(w, h));
-        frame->hide();
-        root.add_child(frame);
-        preview_ = frame;
-        preview_image_ = memnew(TextureRect);
-        preview_image_->set_name("EawrCampaignPreview");
-        preview_image_->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
-        preview_image_->set_stretch_mode(TextureRect::STRETCH_SCALE);
-        preview_image_->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-        preview_image_->set_position(Vector2(2, 2));
-        preview_image_->set_size(Vector2(std::max(0.0F, w - 4.0F), std::max(0.0F, h - 4.0F)));
-        frame->add_child(preview_image_);
-        preview_blips_ = memnew(Control);
-        preview_blips_->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-        preview_blips_->set_position(preview_image_->get_position());
-        preview_blips_->set_size(preview_image_->get_size());
-        frame->add_child(preview_blips_);
-        std::string stem(preview_backdrop);
-        for (const char* extension : {".tga", ".dds"}) {
-            auto texture = assets::load_texture(*resources_.filesystem, "data/art/textures/" + stem + extension);
-            if (!texture) continue;
-            std::string problem;
-            Ref<Image> picture = texture_image(texture.value(), problem);
-            if (picture.is_valid()) {
-                preview_image_->set_texture(ImageTexture::create_from_image(picture));
-                break;
-            }
-        }
+    for (const BuiltGadget& item : built_->gadgets) {
+        if (item.id != "IDC_IMAGE") continue;
+        preview_.build(root,
+            Rect2(static_cast<float>(item.rect.x), static_cast<float>(item.rect.y),
+                  static_cast<float>(item.rect.width), static_cast<float>(item.rect.height)),
+            GalaxyPreview::Resources{resources_.filesystem, resources_.catalog, &*tables_});
+        break;
     }
 
     rebuild_model_rows();
@@ -324,18 +257,18 @@ void CampaignSetupScreen::open() {
     // WGP-40/66: nothing selected, normal difficulty; the first faction (DEV-52).
     model_->reset();
     pending_.reset();
-    preview_set_.clear();
+    preview_.show_campaign({});
     rebuild_model_rows();
     opened_ = true;
     if (built_) built_->frame->show();
-    if (preview_ != nullptr) preview_->show();
+    preview_.set_visible(true);
     refresh();
 }
 
 void CampaignSetupScreen::close() {
     opened_ = false;
     if (built_) built_->frame->hide();
-    if (preview_ != nullptr) preview_->hide();
+    preview_.set_visible(false);
     if (advanced_) advanced_->frame->hide();
     if (model_) model_->close_options(false);
 }
@@ -383,47 +316,22 @@ void CampaignSetupScreen::refresh() {
     refresh_preview();
 }
 
-// WGP-73: the backdrop with a blip at each planet of the selected campaign's authored locations.
+// WGP-73: the galaxy of the selected campaign.
 void CampaignSetupScreen::refresh_preview() {
-    if (preview_blips_ == nullptr || !tables_) return;
-    std::string wanted;
-    if (const auto* row = model_->selected()) wanted = model_->campaigns()[row->campaign].name;
-    if (wanted == preview_set_ && !wanted.empty()) return;
-    preview_set_ = wanted;
-    while (preview_blips_->get_child_count() > 0) {
-        Node* child = preview_blips_->get_child(0);
-        preview_blips_->remove_child(child);
-        memdelete(child);
+    const auto* row = model_->selected();
+    if (!row) {
+        preview_campaign_.clear();
+        preview_.show_campaign({});
+        return;
     }
-    if (wanted.empty()) return;
-    const data::galactic::Campaign* campaign = tables_->campaign(wanted);
-    if (campaign == nullptr) return;
-    // The neutral faction's colour; without one the blips are a plain grey.
-    Color colour(0.7F, 0.7F, 0.7F, 1.0F);
-    for (const data::galactic::Faction& faction : tables_->factions) {
-        if (!faction.is_neutral.value_or(false)) continue;
-        const std::string raw = localized_key(*resources_.catalog, faction.name, data::Category::faction, "Color");
-        if (const auto parsed = parse_colour(raw)) colour = *parsed;
-        break;
-    }
-    const Vector2 size = preview_blips_->get_size();
-    const auto number = [](const sim::math::Fixed value) {
-        return static_cast<double>(value.raw()) / static_cast<double>(sim::math::Fixed::scale);
-    };
-    for (const std::string& name : campaign->planets) {
-        const data::galactic::Planet* planet = tables_->planet(name);
-        if (planet == nullptr || !planet->galactic_position) continue;
-        const double nx = std::clamp((number(planet->galactic_position->x) + blip_x_origin) / blip_x_span, 0.0, 1.0);
-        const double ny = std::clamp((number(planet->galactic_position->y) + blip_y_origin) / blip_y_span, 0.0, 1.0);
-        auto* blip = memnew(ColorRect);
-        blip->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-        blip->set_color(colour);
-        blip->set_size(Vector2(blip_size, blip_size));
-        // The radar's Y runs the other way, and each icon is centred on its point.
-        blip->set_position(Vector2(static_cast<float>(nx) * size.x - blip_size * 0.5F,
-                                   static_cast<float>(1.0 - ny) * size.y - blip_size * 0.5F));
-        preview_blips_->add_child(blip);
-    }
+    std::string_view faction;
+    if (const auto at = model_->selected_faction(); at && *at < model_->factions().size()) faction = model_->factions()[*at].name;
+    const auto* saved = ActiveSettings::get();
+    // The entry Start would play for the chosen side; the listed row's own entry until a side fits (WGP-29).
+    const auto* played = model_->variant();
+    preview_campaign_ = played ? played->name : model_->campaigns()[row->campaign].name;
+    preview_.show_campaign(preview_campaign_, faction,
+        saved && saved->gameplay.simplified_faction_colours);
 }
 
 CampaignSetupScreen::Action CampaignSetupScreen::poll() {
@@ -481,7 +389,7 @@ CampaignSetupScreen::Action CampaignSetupScreen::poll() {
         options->set_pressed_no_signal(false);
         if (advanced_ && model_->open_options()) {
             built_->frame->hide();
-            if (preview_) preview_->hide();
+            preview_.set_visible(false);
             advanced_->frame->show(); refresh_options();
             return Action::none;
         }
@@ -525,6 +433,7 @@ std::string CampaignSetupScreen::summary() const {
     out += "; difficulty " + std::string(model::to_string(model_->difficulty()));
     out += std::string("; start ") + (model_->can_start() ? "enabled" : "disabled");
     out += std::string("; options ") + (model_->options_available() ? "enabled" : "disabled");
+    out += "; preview " + (preview_campaign_.empty() ? std::string("none") : preview_campaign_);
     return out;
 }
 
@@ -557,7 +466,7 @@ void CampaignSetupScreen::finish_options(const bool accept) {
     model_->close_options(accept);
     if (advanced_) advanced_->frame->hide();
     built_->frame->show();
-    if (preview_) preview_->show();
+    preview_.set_visible(true);
     refresh();
 }
 bool CampaignSetupScreen::cancel_options() {

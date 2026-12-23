@@ -217,6 +217,15 @@ static int mode_ineligible_upgrades() {
         + "<Laser_Defense_Ability Name=\"Not_A_Block\"/></Abilities></GroundVehicle>"
           "<GroundStructure Name=\"Probe_Structure\"><Abilities SubObjectList=\"Yes\">"
         + plate("Sealed", "") + "</Abilities></GroundStructure>"
+          R"(<GroundInfantry Name="Probe_Guard"><Tactical_Health>30</Tactical_Health><Abilities SubObjectList="Yes">
+          <Redirect_Blaster_Ability Name="Return"><Activation_Style>Take_Damage</Activation_Style>
+          <Redirect_Chance>1</Redirect_Chance><Reaction_Arc_In_Degrees>180</Reaction_Arc_In_Degrees>
+          <Applicable_Unit_Categories>ProbeCategory</Applicable_Unit_Categories></Redirect_Blaster_Ability>
+          <Absorb_Blaster_Ability Name="Recover"><Activation_Style>Take_Damage</Activation_Style>
+          <Initially_Enabled>Yes</Initially_Enabled><Absorb_Chance>1</Absorb_Chance>
+          <Damage_Absorb_Amount>3</Damage_Absorb_Amount><Applicable_Unit_Types>Probe_Member</Applicable_Unit_Types>
+          </Absorb_Blaster_Ability><Absorb_Blaster_Ability Name="Wrong"><Activation_Style>User_Input</Activation_Style>
+          </Absorb_Blaster_Ability></Abilities></GroundInfantry>)"
           "<UpgradeObject Name=\"Vehicle_Upgrade\"><Behavior>DUMMY_UPGRADE</Behavior>"
           "<Build_Limit_Current_For_All_Allies>1</Build_Limit_Current_For_All_Allies>"
           "<Tactical_Production_Queue>Tactical_Upgrades</Tactical_Production_Queue><Abilities SubObjectList=\"Yes\">"
@@ -357,7 +366,7 @@ static int mode_ineligible_upgrades() {
     for (auto& unit : ground.value().units) if (unit.id == "Probe_Armor" && !unit.production.combat_bonuses.empty())
         unit.production.combat_bonuses.front().percentages[4] = Fixed::from_raw(Fixed::scale / 2);
     expect(eawr::units::content_identity(ground.value()) != identity, "land research defense changes content identity");
-    input.types = {"Probe_Vehicle", "Probe_Structure", "Vehicle_Upgrade", "Ambiguous_Switch"};
+    input.types = {"Probe_Guard", "Probe_Vehicle", "Probe_Structure", "Vehicle_Upgrade", "Ambiguous_Switch"};
     for (const auto domain : {t::BattleDomain::space, t::BattleDomain::land}) for (bool campaign : {false, true}) {
         input.domain = domain;
         input.campaign_scene = campaign;
@@ -385,6 +394,18 @@ static int mode_ineligible_upgrades() {
             && redirect_count(*vehicle) == (active ? 1 : 0)
             && card->production.ability_enables.size() == (active ? 1U : 0U),
             "only standalone land retains the passive vehicle handler and its switch");
+        if (domain == t::BattleDomain::land) {
+            const auto passive = eawr::units::land_ability_table(rows, eawr::units::ContentErrors::strict);
+            const auto* guard = passive ? passive.value().find(sk::type_id("Probe_Guard")) : nullptr;
+            expect(guard && guard->abilities.empty() && guard->special.size() == 2
+                && guard->special[0].kind == t::SpecialAbilityKind::redirect_blaster
+                && guard->special[0].filter.applicable_categories == 8
+                && guard->special[0].redirect_chance == Fixed::from_raw(Fixed::scale)
+                && guard->special[1].kind == t::SpecialAbilityKind::absorb_blaster
+                && guard->special[1].absorb_amount == Fixed::from_raw(3 * Fixed::scale)
+                && guard->special[1].filter.applicable_types == std::vector<t::TypeId>{sk::type_id("Probe_Member")},
+                "land impact handlers retain XML order and shooter filters without creating buttons in either mode");
+        }
         if (!active) continue;
         const auto* ambiguous = rows.find("Ambiguous_Switch");
         expect(ambiguous && ambiguous->production.ability_enables.empty(), "a contradictory switch is never partly applied");

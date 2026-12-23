@@ -101,6 +101,16 @@ struct CombatUnit {
     [[nodiscard]] std::optional<math::Fixed> attack_distance() const noexcept {
         return ability_attack_range ? ability_attack_range : profile ? profile->max_attack_distance : std::nullopt;
     }
+    // WFR-01: 1 + the unit's fire-range bonus, kept apart from `fire_range`, which also carries the land garrison factor.
+    math::Fixed range_bonus{math::Fixed::from_raw(math::Fixed::scale)};
+    // A-07/T-05/WFR-01: the targeting attack range, the attack distance x (1 + the fire-range bonus). The order's
+    // approach distance (OR-03) and the movement readers take the bare attack distance.
+    [[nodiscard]] std::optional<math::Fixed> targeting_range() const noexcept {
+        const auto base = attack_distance();
+        if (!base || range_bonus.raw() == math::Fixed::scale) return base;
+        math::Fixed scaled;
+        return math::try_multiply(*base, range_bonus, scaled) ? std::optional<math::Fixed>{scaled} : base;
+    }
     std::optional<ChargedBlastState> charged_blast{};
     math::Fixed blast_damage_multiplier{math::Fixed::from_raw(math::Fixed::scale)};
     std::optional<math::Fixed> corrupt_inaccuracy{};
@@ -120,11 +130,19 @@ struct CombatUnit {
     std::uint32_t ion_target_hardpoint{no_hardpoint};
     bool in_limbo{}; // WAD-11: hidden hyperspace arrivals are absent from blast admission
     bool fires_from_garrison{}; // LG-MUZZLE: a contained land member uses the host origin.
-    // T-08: a space object without a motion profile, other than a star base (those have no ship-level targeting).
-    // The Eclipse and Death Star II have speed and turn values, so they have a motion profile and are not covered yet.
+    // T-08: a space object with no locomotor state: no space locomotor, no tactical super weapon behaviour, not a
+    // craft, and not a star base (those have no ship-level targeting). A speed and a turn rate alone don't count.
     bool immobile{};
+    // T-10: a space ship (a motion profile, not a squadron's craft, not immobile), and whether it is in a movement
+    // formation (every ship but a script-created one before its first order).
+    bool ship{};
+    bool ship_formation{};
     bool in_nebula{};
+    const CombatUnit* barrage_point{}; // WLAB-35, transient marker owned by the land combat step
+    std::optional<bool> allow_target_diminishing_firepower{};
+    bool alternate_projectile{}; // WLAB-19/71, object weapon only
     EntityId barrage_target{};
+    EntityId maximum_firepower_target{};
     std::optional<math::Fixed> fixed_inaccuracy{};
     math::Fixed object_fire_rate{math::Fixed::from_raw(math::Fixed::scale)};
     bool target_prepared{};       // WSQ-42/43: member targeting has already run before team sharing
@@ -310,9 +328,14 @@ struct FormationAttackContext {
 // destroyed, else null (also for no_hardpoint and a target without a combat profile).
 [[nodiscard]] const TargetHardpoint* standing_hardpoint(const CombatUnit& target, std::uint32_t index);
 
+// As standing_hardpoint, targetable or not (the hardpoint an object without a locomotor keeps, T-09).
+[[nodiscard]] const TargetHardpoint* surviving_hardpoint(const CombatUnit& target, std::uint32_t index);
+
 // AT-10 / OR-03: range includes the target's loaded dimensions. Hardpoint aim uses
 // the soft radius; centre aim uses the hard extent along the incoming bearing.
 [[nodiscard]] math::Fixed target_soft_radius(const MotionTable* motion, const CombatUnit& target) noexcept;
+// A-07 / AT-10: the single-axis hard extents (X along bow/stern, Y across) the targeting range tests read.
+[[nodiscard]] std::pair<math::Fixed, math::Fixed> targeting_extents(const TargetFootprint& footprint) noexcept;
 // WWP-21: the soft radius of a unit of `type_id` outside a formation, from the same tables the
 // combat world reads (squadron craft and team containers included).
 [[nodiscard]] math::Fixed type_soft_radius(const CombatTable& table, const MotionTable* motion, TypeId type_id) noexcept;

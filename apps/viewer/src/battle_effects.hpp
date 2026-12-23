@@ -305,6 +305,7 @@ private:
         std::map<sim::tactical::TypeId, std::map<std::uint32_t, ProjectileLook>> lucky_weapons;
         // WAD-38: BARRAGE retains its own override beside ordinary and ion shots.
         std::map<std::uint32_t, ProjectileLook> barrage_weapons;
+        std::map<std::uint32_t, ProjectileLook> maximum_firepower_weapons;
         std::map<std::uint32_t, ProjectileLook> charged_weapons;
         std::string death_explosion;                     // Death_Explosions
         std::string spin_explosion;                      // Spin_Away_On_Death_Explosion (#447)

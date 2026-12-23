@@ -345,6 +345,13 @@ core::Result<Ledger> fiscal(Ledger l, Amount actual_credits, Amount income, Amou
     l.last_interval = seconds;
     l.last_service_income = a.quotient(income, seconds); // WGA-293
     const auto funding = distribute(l, income, a, true);
+    // WGA-24: the cycle rebuilds each category total from what is spendable plus what its goals still hold, so money a
+    // flush took out of the spendable amount leaves the category and is redistributed with the credit residual below.
+    for (auto& [id, c] : l.categories) {
+        c.cash = c.available_cash;
+        for (const auto& [gid, g] : l.goals) { (void)gid; if (g.category == id) c.cash = a.plus(c.cash, a.plus(g.accumulated, g.capital)); }
+        for (const auto& [gid, g] : l.dead_goals) { (void)gid; if (g.category == id) c.cash = a.plus(c.cash, a.plus(g.accumulated, g.capital)); }
+    }
     for (auto& [id, c] : l.categories) {
         Amount reserved{};
         for (const auto& [gid, g] : l.goals) { (void)gid; if (g.category == id) reserved = a.plus(reserved, g.reserved_income); }

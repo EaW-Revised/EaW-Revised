@@ -18,6 +18,8 @@
 #include "skirmish_save_hints.hpp"
 #include "battle_content.hpp" // include-guard: keep -- preflight accesses the mounted filesystem and catalog
 #include "skirmish_prepare.hpp"
+#include "skirmish_early_prepare.hpp"
+#include "lobby_early_prepare.hpp"
 #include "eawr/checkpoint/checkpoint.hpp"
 #include "eawr/platform/saved_games.hpp"
 #include "eawr/platform/live_ai.hpp"
@@ -175,7 +177,7 @@ void ViewerHost::start_skirmish_battle() {
         .borrowed_battle = {}, .borrowed_feed = {}, .lan = skirmish_setup_->lan_match(), .replay_input = {},
         .battle_save_input = {}, .battle_save_camera = {},
         .battle_load = [this](const presentation::ui::SavedGameRequest& request) { return queue_saved_battle(request); },
-        .attract = {}});
+        .attract = {}, .early_skirmish = std::exchange(pending_early_skirmish_, nullptr)});
     skirmish_preparing_land_ = land;
     skirmish_preparing_ = true;
     map_mode_->begin_ready(*skirmish_battle_host_);
@@ -203,7 +205,7 @@ void ViewerHost::fail_skirmish_start() {
 }
 
 std::string ViewerHost::queue_saved_battle(const presentation::ui::SavedGameRequest& request) {
-    cancel_solo_preparation();
+    cancel_early_preparations();
     // A save load is a battle load: its phases are reported like a Start press (origin start_pressed), from the
     // activation of the save to the first drawn frame after the first battle step.
     const bool measured = !startup_trace.pending() && (!options_->report_path.empty() || options_->startup_metrics);
@@ -324,6 +326,7 @@ void ViewerHost::start_saved_battle() {
 }
 
 void ViewerHost::start_replay_battle(const UiGalleryMode::ReplayRequest& request, const bool interactive) {
+    cancel_early_preparations();
     // A recording without a map record is a legacy fixture; those were all recorded on this map.
     const std::string map_path = request.map.empty() ? "data/art/maps/_mp_space_coruscant.ted" : request.map;
     const auto beside = [](const std::filesystem::path& path, const char* suffix) {
@@ -535,7 +538,10 @@ void ViewerHost::_process(const double delta) {
             stop(*exit_code);
             return;
         }
-        if (front_end_->owns_frame()) return;
+        if (front_end_->owns_frame()) {
+            cancel_skirmish_preparation(); // only the skirmish setup screen offers it
+            return;
+        }
     }
     if (map_mode_) {
         process_battle_frame(delta);
@@ -676,7 +682,7 @@ void ViewerHost::process_battle_setup_frame() {
     }
     if (auto lan = skirmish_setup_->lan_match()) {
         if (auto launch = lan->take_galactic_launch()) {
-            cancel_solo_preparation();
+            cancel_early_preparations();
             GalacticMode::Options campaign_options;
             viewer::galactic::apply_lobby_launch(campaign_options, std::move(launch));
             campaign_options.game_root = options_->game_root;
@@ -710,6 +716,19 @@ void ViewerHost::process_battle_setup_frame() {
         }
     }
     if (auto selected = skirmish_setup_->take_start()) {
+        // The early preparation of exactly this start: the lobby's own for a LAN/online match, else the setup screen's.
+        pending_early_skirmish_.reset();
+        if (const auto lan = skirmish_setup_->lan_match(); lan && skirmish_setup_->content()) {
+            auto request = skirmish_early_request(skirmish_setup_->content(), *selected);
+            request.multiplayer = true;
+            pending_early_skirmish_ = take_lobby_preparation(*lan, request);
+        }
+        if (skirmish_preparation_) {
+            if (!skirmish_setup_->lan_match() && skirmish_setup_->content())
+                pending_early_skirmish_ = skirmish_preparation_->hand_over(skirmish_early_request(
+                    skirmish_setup_->content(), *selected));
+            else skirmish_preparation_->release();
+        }
         skirmish_setup_->hide();
         skirmish_battle_host_ = memnew(Node3D);
         add_child(skirmish_battle_host_);
@@ -717,7 +736,9 @@ void ViewerHost::process_battle_setup_frame() {
         // BLD-01: a player's battle always loads behind the screen; a setup test only when it waits for Begin.
         if (!options_->skirmish_setup_test || options_->live_begin == "manual") open_skirmish_loading();
         if (skirmish_loading_ == nullptr) start_skirmish_battle();
+        return;
     }
+    offer_skirmish_preparation();
 }
 
 void ViewerHost::process_camera_exercise_frame(const double delta) {

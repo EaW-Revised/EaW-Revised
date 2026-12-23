@@ -104,9 +104,14 @@ records what the engine runs today and the decisions it makes while rules are op
   the original counts them; an unpause never takes a pending battle's or an open battle summary's level. The player's play
   button ends a story pause too. In multiplayer no movie end is sent, so a chain that pauses and waits for a movie stays
   paused until a player resumes.
+- **Camera (WST-76).** `POSITION_CAMERA` (object, x,y,z offset), `SELECT_PLANET` (planet) and `ZOOM_OUT` are local screen
+  requests, never saved or hashed, for the plot owner's seat, or the local screen when no human holds that seat. The viewer moves
+  the galaxy camera (only x and y of the offset), selects the planet through the ordinary selection, or zooms out. An empty
+  `POSITION_CAMERA` object uses the event's `Reward_Position` (the origin without one). Not handled: objects that are no planet,
+  `SCROLL_CAMERA`, `ZOOM_IN`.
 - **Not applied, declined by name.** `SET_HEALTH`,
   `CHANGE_OWNER`, `FORCE_RESPAWN`, `STATISTIC_CHANGE`, the
-  victory movie, camera, dialog and sound rewards, `ENABLE_GALACTIC_REVEAL`, `SET_PLANET_VISIBILITY_LEVEL` and every other type outside the list above: the record is published
+  victory movie, other camera, dialog and sound rewards, `ENABLE_GALACTIC_REVEAL`, `SET_PLANET_VISIBILITY_LEVEL` and every other type outside the list above: the record is published
   with `refused: this reward type has no live owner yet`. A save taken while a tactical child is active keeps rewards queued
   in the engine only in memory (they are not saved); the stock plots queue none then.
 - **State.** The triggered state, the clocks and the flag table are saved in the campaign owner blob and are part of the session
@@ -292,7 +297,9 @@ to be an agreed tick. So the story keeps its own lines and the presentation repo
   mode's start, debug build). `STORY_LAND_TACTICAL` is still not evaluated.
 - **Planet selection (WST-38).** A human seat selecting a planet raises `STORY_SELECT_PLANET` (the viewer sends it on the GUI
   click command, only when a loaded plot has such an event). The original names no player, so every plot hears it; with
-  several human seats only the selecting seat's plots do.
+  several human seats only the selecting seat's plots do. A `SELECT_PLANET` reward selects through the same command bar call
+  in the original (debug build), so it raises the event too: the galaxy raises it once for every plot while running the reward,
+  and the viewer's scripted selection sends no click.
 - **Later evaluators.** The galactic event types of WST-31..39 not named above (accumulate, retreat and victory, zoom) are
   listed in `Engine::unavailable()` as "no evaluator yet".
 - **Lua.** `Lua_Script` names are stored with their sub-plot; the `Story_Event_Trigger` callback of WST-20 step 3 and the

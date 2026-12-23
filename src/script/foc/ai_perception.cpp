@@ -127,18 +127,32 @@ Real Engine::station_base_level(tactical::PlayerId id) const {
     }
     // Queries outside the ordered barrier retain live semantics. In particular,
     // a staged removal or content edit cannot leave a stale prepared answer.
-    const auto units = host_->world->units();
-    std::optional<Real> result;
-    for (const auto& owner : host_->world->players()) {
-        if (!host_->allied(id, owner.player_id)) continue;
-        for (const auto& unit : units) {
-            if (unit.owner != owner.player_id) continue;
-            const auto* type = host_->type(unit.type_id);
-            if (type && type->star_base && type->unit_ai && !type->capture_point)
-                result = station_level(*host_, *type, unit.entity_id);
-        }
+    // One walk: the answer is the last qualifying station (ascending entity ID) of the allied owner
+    // that comes last in player order, the same station the player-by-player loop assigns last.
+    const auto players = host_->world->players();
+    std::vector<std::pair<tactical::PlayerId, std::size_t>> ranks; // allied owner -> its last index in player order
+    for (std::size_t index = 0; index < players.size(); ++index) {
+        if (!host_->allied(id, players[index].player_id)) continue;
+        const auto found = std::find_if(ranks.begin(), ranks.end(),
+            [&](const auto& rank) { return rank.first == players[index].player_id; });
+        if (found == ranks.end()) ranks.emplace_back(players[index].player_id, index);
+        else found->second = index;
     }
-    return result.value_or(Real{});
+    if (ranks.empty()) return Real{};
+    const auto units = host_->world->unit_identities();
+    const AiType* last_type{};
+    sim::EntityId last_unit{};
+    std::size_t last_rank{};
+    for (const auto& unit : units) {
+        const auto rank = std::find_if(ranks.begin(), ranks.end(), [&](const auto& entry) { return entry.first == unit.owner; });
+        if (rank == ranks.end() || (last_type != nullptr && rank->second < last_rank)) continue;
+        const auto* type = host_->type(unit.type_id);
+        if (!type || !type->star_base || !type->unit_ai || type->capture_point) continue;
+        last_type = type;
+        last_unit = unit.entity_id;
+        last_rank = rank->second;
+    }
+    return last_type == nullptr ? Real{} : station_level(*host_, *last_type, last_unit);
 }
 
 // ---- Threat grid ----------------------------------------------------------------------------

@@ -121,6 +121,10 @@
     {
       "opcode": 69,
       "constant": "tray_refresh"
+    },
+    {
+      "opcode": 70,
+      "constant": "seat_kick"
     }
   ],
   "reserved": {

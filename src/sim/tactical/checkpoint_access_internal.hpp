@@ -216,6 +216,12 @@ struct Access {
                         || std::none_of(v.setup.players.begin(), v.setup.players.end(), [&](const auto& row) { return row.player_id == player; }))
                         throw Invalid("invalid story retreat block");
                 }
+                for (std::size_t index = 0; index < world.reinforcement_blocked.size(); ++index) {
+                    const auto player = world.reinforcement_blocked[index];
+                    if ((index != 0 && player <= world.reinforcement_blocked[index - 1])
+                        || std::none_of(v.setup.players.begin(), v.setup.players.end(), [&](const auto& row) { return row.player_id == player; }))
+                        throw Invalid("invalid story reinforcement block");
+                }
                 for (std::size_t index = 0; index < world.teams.size(); ++index) {
                     const auto& row = world.teams[index];
                     if ((index != 0 && row.player <= world.teams[index - 1].player)
@@ -228,6 +234,7 @@ struct Access {
         a(has_fog);
         if (has_fog != v.fog.has_value()) throw Invalid("fog binding disagrees with content");
         if (has_fog) fog(a, *v.fog);
+        if constexpr (A::reading) if (v.fog) v.fog->set_switched_off(v.story_world.fog_off); // WST-42
     }
 };
 

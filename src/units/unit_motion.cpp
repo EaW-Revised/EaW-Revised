@@ -125,8 +125,9 @@ Fixed motion_product(Fixed value, Fixed scale, const std::string& object, const 
 // AV-05 (research E71-15, E71-18, E71-19): the hard half extents are the custom extents when
 // both are set, else per axis the custom value or the model's collision half extent, times
 // Scale_Factor; the soft radius is Custom_Soft_Footprint_Radius, else Space_Obstacle_Radius,
-// else the larger collision half extent, times Scale_Factor.
-[[nodiscard]] std::optional<tactical::Footprint> footprint_of(const std::string& id, const std::string& layer_name,
+// else the larger collision half extent, times Scale_Factor. AT-10: the single-axis form takes the
+// model box's other axis (bow/stern from box Y, beam from box X) where a custom value is absent.
+[[nodiscard]] std::optional<detail::SpaceGeometry> footprint_of(const std::string& id, const std::string& layer_name,
     const std::optional<Fixed>& scale_factor, const SpaceFootprint& data, core::LoadNoteBuffer& load_notes) {
     const auto layer = space_layer(layer_name);
     const Fixed scale = scale_factor.value_or(Fixed::from_raw(Fixed::scale));
@@ -149,6 +150,7 @@ Fixed motion_product(Fixed value, Fixed scale, const std::string& object, const 
         && data.obstacle_radius == std::optional<Fixed>{Fixed{}};
     const Fixed box_x = scenery ? Fixed{} : data.collision_x.value_or(Fixed{});
     const Fixed box_y = scenery ? Fixed{} : data.collision_y.value_or(Fixed{});
+    const bool pair_ran = (positive(data.custom_hard_x) && positive(data.custom_hard_y)) || (!scenery && data.collision_x);
     if (positive(data.custom_hard_x) && positive(data.custom_hard_y)) {
         footprint.x_extent = times(*data.custom_hard_x, "Custom_Hard_XExtent");
         footprint.y_extent = times(*data.custom_hard_y, "Custom_Hard_YExtent");
@@ -192,7 +194,20 @@ Fixed motion_product(Fixed value, Fixed scale, const std::string& object, const 
     clamp(footprint.radius, 0, limit, "Custom_Soft_Footprint_Radius");
     clamp(footprint.obstacle_offset.x, -limit, limit, "Space_Obstacle_Offset");
     clamp(footprint.obstacle_offset.y, -limit, limit, "Space_Obstacle_Offset");
-    return footprint;
+    // Each single-axis value is a pair value already computed (and noted) when the two forms share it.
+    const auto single_axis = [&](const std::optional<Fixed>& custom, const Fixed shared_custom, const Fixed other_box,
+                                 const bool other_box_in_pair, const Fixed paired_other, const char* tag) {
+        Fixed value{};
+        if (positive(custom)) value = pair_ran ? shared_custom : times(*custom, tag);
+        else if (!scenery && data.collision_x) value = other_box_in_pair ? paired_other : times(other_box, "collision geometry");
+        return Fixed::from_raw(std::clamp<std::int64_t>(value.raw(), 0, limit));
+    };
+    detail::SpaceGeometry geometry{footprint, {}, {}};
+    geometry.bow_extent = single_axis(data.custom_hard_x, footprint.x_extent, box_y, !positive(data.custom_hard_y),
+        footprint.y_extent, "Custom_Hard_XExtent");
+    geometry.beam_extent = single_axis(data.custom_hard_y, footprint.y_extent, box_x, !positive(data.custom_hard_x),
+        footprint.x_extent, "Custom_Hard_YExtent");
+    return geometry;
 }
 
 void append_unit_motion_profiles(const UnitTables& tables, tactical::MotionTable& table,
@@ -286,6 +301,7 @@ std::optional<core::Diagnostic> append_avoidance_footprints(const UnitTables& ta
                 table.avoidance->pathfind_frame_delay = static_cast<std::uint32_t>(constant.value->trunc_to_integer());
             if (constant.tag == "SpaceStaticObstacleAvoidanceBonusDistance")
                 table.avoidance->static_obstacle_bonus = *constant.value;
+            if (constant.tag == "OffMapCostPenalty") table.avoidance->off_map_penalty = *constant.value;
         }
         const FootprintTypeSelection selection(tables);
         const auto note_loser = [&](const auto& type) {
@@ -312,16 +328,16 @@ std::optional<core::Diagnostic> append_avoidance_footprints(const UnitTables& ta
             if (const auto* unit = candidate.unit) {
                 if (unit->kind == UnitKind::squadron || unit->kind == UnitKind::craft || unit->planetary_weapon) continue;
                 if (space_layer(unit->movement.space_layer) == tactical::SpaceLayer::none) continue;
-                if (auto footprint = footprint_of(unit->id, unit->movement.space_layer, unit->scale_factor, unit->footprint, load_notes)) {
-                    footprint->asteroid_damage = unit->footprint.hazard.asteroid_damage;
-                    footprint->locomotor = unit->locomotion;
-                    table.footprints.push_back(*footprint);
+                if (auto geometry = footprint_of(unit->id, unit->movement.space_layer, unit->scale_factor, unit->footprint, load_notes)) {
+                    geometry->footprint.asteroid_damage = unit->footprint.hazard.asteroid_damage;
+                    geometry->footprint.locomotor = unit->locomotion;
+                    table.footprints.push_back(geometry->footprint);
                 }
             } else {
                 const auto& obstacle = *candidate.obstacle;
                 if (space_layer(obstacle.space_layer) == tactical::SpaceLayer::none) continue;
-                if (auto footprint = footprint_of(obstacle.id, obstacle.space_layer, obstacle.scale_factor, obstacle.footprint,
-                        load_notes)) table.footprints.push_back(*footprint);
+                if (auto geometry = footprint_of(obstacle.id, obstacle.space_layer, obstacle.scale_factor, obstacle.footprint,
+                        load_notes)) table.footprints.push_back(geometry->footprint);
             }
         }
     }
@@ -585,10 +601,10 @@ void append_spawner_motion_profiles(const UnitTables& tables, tactical::MotionTa
 
 } // namespace
 
-core::Result<tactical::Footprint> detail::space_footprint(const std::string& id,
+core::Result<detail::SpaceGeometry> detail::space_footprint(const std::string& id,
     const std::optional<Fixed>& scale_factor, const SpaceFootprint& data, core::LoadNoteBuffer& load_notes) {
-    const auto footprint = footprint_of(id, {}, scale_factor, data, load_notes);
-    return core::Result<tactical::Footprint>::success(*footprint);
+    const auto geometry = footprint_of(id, {}, scale_factor, data, load_notes);
+    return core::Result<detail::SpaceGeometry>::success(*geometry);
 }
 
 core::Result<tactical::MotionTable> motion_table(const UnitTables& tables, const SpawnPolicy& spawn_policy,

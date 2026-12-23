@@ -13,6 +13,7 @@
 #include "eawr/sim/tactical/durability.hpp"
 #include "eawr/sim/tactical/economy.hpp"
 #include "eawr/sim/tactical/fog_cells.hpp"
+#include "eawr/sim/tactical/land_garrison_pointer.hpp"
 #include "eawr/sim/tactical/motion.hpp"
 #include "eawr/sim/tactical/object_turn.hpp"
 #include "eawr/sim/tactical/replay.hpp"
@@ -117,6 +118,7 @@ struct TacticalTick {
 // (#72), services their hull and hardpoints, removes dead units, keeps each squadron's container
 // on its craft (#271), decides the battle's outcome (#77), and publishes per-player sensor
 // visibility.
+
 class TacticalSession final {
     friend struct checkpoint_detail::Access;
 public:
@@ -132,6 +134,10 @@ public:
     // or the host itself for a selected carrier/structure with residents available to unload.
     [[nodiscard]] std::vector<EntityId> land_garrison_units(PlayerId player, EntityId host,
         OrderKind order, std::span<const EntityId> selected) const;
+    // LR8-20: what a click on this host would do for the selection: entry (an own or allied host with room for one of
+    // the eligible entrants), release (the selected host has residents) or nothing. Read only.
+    [[nodiscard]] LandGarrisonPointer land_garrison_pointer(PlayerId player, EntityId host,
+        std::span<const EntityId> selected) const;
     [[nodiscard]] const LandOccupancy* land_occupancy() const noexcept;
     // LC-51, LR5-05..19: the companies of a land battle that are on their way down, ascending landing number (empty outside
     // land). `phase` is 0 waiting, 1 landing, 2 unloading, 3 departing; `phase_frame` the frame it began; `phase_length` the
@@ -352,6 +358,8 @@ public:
     [[nodiscard]] const std::optional<BattleOutcome>& outcome() const noexcept;
     // Live units in ascending ID; a unit leaves the list when its hull reaches zero.
     [[nodiscard]] std::vector<UnitState> units() const;
+    // The same units in the same order, as entity, type and owner only: no component gathering or state copies.
+    [[nodiscard]] std::vector<UnitIdentity> unit_identities() const;
     // Const completed-world read, safe during a worker phase with no world writes.
     // Copies only UnitState, without gathering unrelated service components.
     [[nodiscard]] std::optional<UnitState> unit_state(EntityId unit) const;

@@ -8,6 +8,7 @@
 #include "eawr/data/tag_trace.hpp"
 
 #include <algorithm>
+#include <set>
 #include <cassert>
 #include <limits>
 #include <optional>
@@ -282,14 +283,23 @@ core::Result<GalacticType> resolve_initial_galactic_type(const GalacticTypeTable
 }
 
 GalacticTypeTable galactic_type_table(const data::Catalog& catalog, const bool include_planets,
-    const std::span<const std::string> always_include) {
+    const std::span<const std::string> always_include, const bool only_included) {
     GalacticTypeTable table;
+    const auto folded = [](const std::string_view text) {
+        std::string result(text);
+        for (char& c : result)
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        return result;
+    };
+    std::set<std::string> wanted;
+    if (only_included) for (const auto& name : always_include) wanted.insert(folded(name));
     for (const auto& note : catalog.member_roster_notes())
         table.issues.push_back({IssueKind::dangling_reference, note.logical_path, note.line, note.owner, note.tag, {},
             note.tag + " slot " + std::to_string(note.slot) + " names " + note.name + ", which resolves to no object; the slot is skipped"});
     for (const auto& definition : catalog.definitions()) {
         if (definition.category != data::Category::game_object || !definition.active || !definition.namespace_winner
             || (!include_planets && equal(definition.type_name, "Planet"))) continue;
+        if (only_included && !wanted.contains(folded(definition.id))) continue;
         GalacticType type;
         type.name = definition.id;
         type.object_class = definition.type_name;

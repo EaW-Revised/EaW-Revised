@@ -62,6 +62,7 @@ struct Ability final {
     std::optional<Fixed> targeting_max_attack_distance; // WRA-03: active targeting reach
     std::optional<Fixed> damage_percent_when_activated; // WLAB-15: STIM_PACK's self-damage, a share of the maximum health
     bool market_purchase_required{}; // WGEP-145
+    std::optional<sim::tactical::ShieldFlareProfile> shield_flare{};
     bool operator==(const Ability&) const = default;
 };
 

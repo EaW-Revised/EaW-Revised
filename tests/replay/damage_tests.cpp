@@ -805,6 +805,7 @@ int main(int argc, char** argv) {
     test_object_burst_clock();
     test_aimed_routes();
     test_ordered_hardpoint_route();
+    test_hit_threat_amount();
     test_out_of_range_miss();
     test_range_boundary();
     test_path();
@@ -812,6 +813,7 @@ int main(int argc, char** argv) {
     test_broad_phase_sphere_reach();
     test_energy_weapon();
     test_recharge_phase();
+    test_overseer_regen_trace();
     test_missile_homing();
     test_missile_lock_loss();
     test_difficulty();

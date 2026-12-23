@@ -1,0 +1,470 @@
+#pragma once
+
+#include <set>
+#include "combat_internal.hpp"
+#include "session_impl.hpp"
+#include "session_land_hunt.hpp"
+#include "session_land_garrison.hpp"
+#include "session_land_formation.hpp"
+
+namespace eawr::sim::tactical {
+namespace session_detail {
+
+// Only a physically independent vehicle can change sides without transferring
+// unrelated troops. Both a hit on its hull and a hit on its command card work.
+struct VehicleTarget {
+    LiveUnit* body{};
+    LiveUnit* root{};
+    std::size_t squad{};
+};
+
+inline VehicleTarget vehicle_target(LandSession& land, std::vector<LiveUnit>& live, EntityId target) {
+    const auto squads = land.movement.squads();
+    const auto members = land.movement.members();
+    for (const auto& member : members) {
+        const auto root = squads[member.squad].object;
+        if (member.object != target && root != target) continue;
+        if (land.garrison_entries.contains(root) || std::count_if(members.begin(), members.end(),
+                [&](const auto& row) { return row.squad == member.squad; }) != 1) return {};
+        return {land_live_unit(live, member.object), land_live_unit(live, root), member.squad};
+    }
+    return {};
+}
+
+inline LiveUnit* control_root(LandSession& land, std::vector<LiveUnit>& live, EntityId id) {
+    for (const auto& member : land.movement.members())
+        if (member.object == id) return land_live_unit(live, land.movement.squads()[member.squad].object);
+    return land_live_unit(live, id);
+}
+
+// UNVERIFIED: refuse either squad while a thief is aboard. Changing just one
+// owner would split the occupant from the vehicle, including on delayed hits.
+inline bool control_occupied(LandSession& land, std::vector<LiveUnit>& live, const LiveUnit* root) {
+    for (const auto& effect : land.ongoing_effects) {
+        const auto* theft = std::get_if<LandVehicleTheft>(&effect);
+        if (theft && (control_root(land, live, theft->vehicle) == root || control_root(land, live, theft->thief) == root))
+            return true;
+    }
+    return false;
+}
+
+inline LiveUnit* hacker(LandSession& land, std::vector<LiveUnit>& live, EntityId root, TypeId type) {
+    for (const auto& member : land.movement.members()) {
+        if (land.movement.squads()[member.squad].object != root) continue;
+        auto* body = land_live_unit(live, member.object);
+        if (body && body->state.type_id == type) return body;
+    }
+    return nullptr;
+}
+
+inline bool control_range(const LiveUnit& source, const LiveUnit& target, math::Fixed low, math::Fixed high) {
+    math::Vec2 delta;
+    math::Fixed distance;
+    return math::try_subtract(source.state.position.x, target.state.position.x, delta.x)
+        && math::try_subtract(source.state.position.y, target.state.position.y, delta.y)
+        && math::try_length(delta, distance) && distance >= low && distance <= high;
+}
+
+inline math::Fixed bribe_price(const LandSession& land, const LiveUnit& root, const LiveUnit& body) {
+    const auto& prices = land.content.bribe_prices;
+    auto price = prices.find(root.state.type_id);
+    if (price == prices.end()) price = prices.find(body.state.type_id);
+    // LR11-30: land skirmish has no conflict-planet corruption data.
+    return price != prices.end() && price->second.raw() > math::Fixed::scale ? price->second : math::Fixed{};
+}
+
+} // namespace session_detail
+
+inline bool TacticalSession::Impl::land_control_admit(std::vector<LiveUnit>& live, const LiveUnit& source,
+    const AbilityPayload& use, std::uint64_t sequence) const {
+    if (use.ability == AbilityKind::force_confuse)
+        return land->content.confusion.contains(source.state.type_id);
+    if (use.ability == AbilityKind::cable_attack) {
+        const auto row = land->content.cables.find(source.state.type_id);
+        const auto target = session_detail::vehicle_target(*land, live, use.target);
+        if (row == land->content.cables.end() || use.position || !target.body || !target.root || !target.body->durability
+            || !players_hostile(snapshot_players, source.state.owner, target.body->state.owner)) return false;
+        const auto& rule = row->second;
+        if (!std::binary_search(rule.targets.begin(), rule.targets.end(), target.body->state.type_id)
+            || !session_detail::control_range(source, *target.body, rule.minimum, rule.maximum)) return false;
+        for (const auto& effect : land->ongoing_effects) {
+            const auto* cable = std::get_if<session_detail::LandCable>(&effect);
+            if (cable && (cable->caster == source.state.entity_id || cable->target == target.body->state.entity_id)) return false;
+        }
+        CombatRandom roll(setup.seed, completed_tick, source.state.entity_id, land_attack_activation_slot);
+        return roll.uniform(0, math::Fixed::scale - 1) < rule.chance.raw();
+    }
+    const auto& rules = land->content;
+    if (use.ability == AbilityKind::area_effect_convert)
+        return rules.conversion_blasts.contains(source.state.type_id);
+    if (use.ability == AbilityKind::targeted_hack || use.ability == AbilityKind::tactical_bribe) {
+        const auto* target = session_detail::land_live_unit(live, use.target);
+        if (!target || use.position || !players_hostile(snapshot_players, source.state.owner, target->state.owner)) return false;
+        const auto* root = session_detail::control_root(*land, live, use.target);
+        if (!root || session_detail::control_occupied(*land, live, root)) return false;
+        if (use.ability == AbilityKind::targeted_hack) {
+            const auto rule = rules.hacks.find(source.state.type_id);
+            if (rule == rules.hacks.end() || !std::binary_search(rule->second.targets.begin(), rule->second.targets.end(),
+                    target->state.type_id)) return false;
+            const auto* member = session_detail::hacker(*land, live, source.state.entity_id, rule->second.member);
+            if (!member || !session_detail::control_range(*member, *target, rule->second.minimum, rule->second.maximum))
+                return false;
+            return std::none_of(land->ongoing_effects.begin(), land->ongoing_effects.end(), [&](const auto& effect) {
+                const auto* hold = std::get_if<session_detail::LandHack>(&effect);
+                return hold && hold->root == source.state.entity_id;
+            });
+        }
+        const auto rule = rules.bribes.find(source.state.type_id);
+        if (rule == rules.bribes.end()
+            || !session_detail::control_range(source, *root, rule->second.first, rule->second.second)) return false;
+        const auto amount = session_detail::bribe_price(*land, *root, *target);
+        return amount.raw() > 0 && std::any_of(ledgers.begin(), ledgers.end(), [&](const auto& account) {
+            return account.player == source.state.owner && account.credits >= amount;
+        });
+    }
+    if (use.ability == AbilityKind::eject_vehicle_thief)
+        return !use.target && !use.position;
+    if (use.ability != AbilityKind::capture_vehicle) return true;
+    const auto found = land->content.vehicle_thieves.find(source.state.type_id);
+    if (!use.target || use.position || found == land->content.vehicle_thieves.end()
+        || (source.script_view && (source.script_view->hidden || source.script_view->unselectable))) return false;
+    const auto& rule = found->second;
+    const auto target = session_detail::vehicle_target(*land, live, use.target);
+    if (!target.body || !target.root || target.body->state.owner != target.root->state.owner
+        || !players_hostile(snapshot_players, source.state.owner, target.body->state.owner)
+        || !target.body->state.contained.empty() || !target.body->durability || target.body->durability->hull.raw() <= 0
+        || !std::binary_search(rule.targets.begin(), rule.targets.end(), target.body->state.type_id)) return false;
+    const auto clone = land->content.captured_vehicles.find(target.body->state.type_id);
+    if (clone == land->content.captured_vehicles.end()) return false;
+    const auto* replacement = abilities.find(clone->second);
+    if (!replacement || !ability_slot(*replacement, AbilityKind::eject_vehicle_thief)) return false;
+    for (const auto& effect : land->ongoing_effects) {
+        const auto* theft = std::get_if<session_detail::LandVehicleTheft>(&effect);
+        if (theft && theft->vehicle == target.body->state.entity_id) return false;
+    }
+    // WLAB-34: both endpoints are inclusive, measured to the soft footprint.
+    math::Vec2 delta;
+    math::Fixed distance, gap;
+    const auto& point = target.body->state.position;
+    if (!math::try_subtract(point.x, source.state.position.x, delta.x)
+        || !math::try_subtract(point.y, source.state.position.y, delta.y)
+        || !math::try_length(delta, distance)
+        || !math::try_subtract(distance, detail::type_soft_radius(combat, &motion, target.body->state.type_id), gap)
+        || gap < rule.minimum || gap > rule.maximum) return false;
+    CombatRandom roll(setup.seed ^ sequence, completed_tick, source.state.entity_id,
+        static_cast<std::uint32_t>(use.ability));
+    return roll.uniform(0, math::Fixed::scale - 1) < rule.chance.raw();
+}
+
+inline void TacticalSession::Impl::land_control_apply(std::vector<LiveUnit>& live, LiveUnit& source,
+    const AbilityPayload& use) {
+    if (use.ability == AbilityKind::cable_attack) {
+        const auto target = session_detail::vehicle_target(*land, live, use.target);
+        land->ongoing_effects.emplace_back(session_detail::LandCable{source.state.entity_id,
+            target.body->state.entity_id, target.root->state.entity_id, completed_tick, 0});
+        // LR11-24: preparation starts the recharge. The tow has its own lifecycle.
+        const auto& profile = *abilities.find(source.state.type_id);
+        const auto index = *ability_slot(profile, use.ability);
+        auto& slot = source.abilities->slots[index];
+        slot.active = false;
+        slot.expires_tick = 0;
+        slot.ready_tick = completed_tick + land_recharge(live, source, profile.abilities[index]);
+        return;
+    }
+    if (use.ability == AbilityKind::force_confuse) {
+        const auto& rule = land->content.confusion.at(source.state.type_id);
+        // UNVERIFIED WLAB-53: project the wave arrival from the leader's cast-time position.
+        std::vector<bool> visited(land->movement.squads().size());
+        for (const auto& member : land->movement.members()) {
+            if (visited[member.squad]) continue;
+            visited[member.squad] = true;
+            const auto* target = session_detail::land_live_unit(live, member.object);
+            if (!target || !players_hostile(snapshot_players, source.state.owner, target->state.owner)) continue;
+            const auto* profile = combat.find(target->state.type_id);
+            if (!(profile && (profile->category_bits & rule.categories))
+                && !std::binary_search(rule.targets.begin(), rule.targets.end(), target->state.type_id)) continue;
+            math::Vec2 delta;
+            math::Fixed distance, ratio;
+            if (!math::try_subtract(source.state.position.x, target->state.position.x, delta.x)
+                || !math::try_subtract(source.state.position.y, target->state.position.y, delta.y)
+                || !math::try_length(delta, distance) || distance > rule.maximum
+                || !math::try_divide(distance, rule.maximum, ratio)) continue;
+            const auto root = land->movement.squads()[member.squad].object;
+            const auto arrival = completed_tick + (static_cast<std::uint64_t>(ratio.raw()) * rule.travel
+                + math::Fixed::scale - 1) / math::Fixed::scale;
+            land->ongoing_effects.emplace_back(session_detail::LandConfusion{source.state.entity_id,
+                root, member.object, arrival, arrival + rule.duration, false});
+        }
+        return;
+    }
+    if (use.ability == AbilityKind::targeted_hack) {
+        const auto& rule = land->content.hacks.at(source.state.type_id);
+        const auto root = source.state.entity_id;
+        const auto* member = session_detail::hacker(*land, live, root, rule.member);
+        session_detail::release_land_formation_member(*land, root);
+        land->searches.erase(root);
+        const auto squads = land->movement.squads();
+        for (std::size_t i = 0; i < squads.size(); ++i)
+            if (squads[i].object == root) static_cast<void>(land->movement.drop_order(i));
+        land->ongoing_effects.emplace_back(session_detail::LandHack{root, member->state.entity_id, use.target,
+            completed_tick + rule.frames});
+        return;
+    }
+    if (use.ability == AbilityKind::tactical_bribe) {
+        const auto* target = session_detail::land_live_unit(live, use.target);
+        const auto* root = session_detail::control_root(*land, live, use.target);
+        const auto amount = session_detail::bribe_price(*land, *root, *target);
+        for (auto& account : ledgers) if (account.player == source.state.owner) {
+            account.credits = math::Fixed::from_raw(account.credits.raw() - amount.raw());
+            break;
+        }
+        clear_stealth(source);
+        land_transfer(live, source, use.target, true);
+        return;
+    }
+    if (use.ability == AbilityKind::area_effect_convert) {
+        // WLAB-25/27, LR11-14: resolve the caster-centred detonation in stable roster order.
+        const auto& blast = land->content.conversion_blasts.at(source.state.type_id);
+        for (const auto& target : live) {
+            if (!players_hostile(snapshot_players, source.state.owner, target.state.owner)) continue;
+            const auto* profile = combat.find(target.state.type_id);
+            if (!profile || !profile->living_projectile_collision || !(profile->category_bits & blast.categories)
+                || !session_detail::control_range(source, target, {}, blast.radius)) continue;
+            land_transfer(live, source, target.state.entity_id, true);
+        }
+        return;
+    }
+    if (use.ability != AbilityKind::capture_vehicle) return;
+    const auto target = session_detail::vehicle_target(*land, live, use.target);
+    auto& vehicle = *target.body;
+    const auto clone = land->content.captured_vehicles.at(vehicle.state.type_id);
+    const auto& profile = *abilities.find(clone);
+    const auto eject = *ability_slot(profile, AbilityKind::eject_vehicle_thief);
+    // UNVERIFIED WLAB-34: hand control over on capture. Keep the existing movement
+    // identity and footprint, replacing the type and switches in place.
+    session_detail::release_land_formation_member(*land, target.root->state.entity_id);
+    land->searches.erase(target.root->state.entity_id);
+    static_cast<void>(land->movement.drop_order(target.squad));
+    land->combat_state.targets.at(target.root->state.entity_id) = {};
+    const auto original = vehicle.state.type_id;
+    vehicle.state.type_id = clone;
+    land->ability_motion.erase(vehicle.state.entity_id);
+    for (auto* object : {target.root, target.body}) {
+        auto& state = object->state;
+        state.owner = source.state.owner;
+        state.controller_seat = source.state.controller_seat;
+        state.order = {};
+        auto& binding = land->bindings.at(state.entity_id);
+        binding.first = state.type_id;
+        binding.second = state.owner;
+        // A vehicle can already have changed sides before capture. Keep its
+        // purchased type for restore, but retire the previous owner's claim.
+        for (auto& entry : land->ongoing_effects) {
+            auto* prior = std::get_if<session_detail::LandConversion>(&entry);
+            if (prior && prior->object == state.entity_id) prior->owner = state.owner;
+        }
+    }
+    vehicle.abilities = initial_abilities(profile, abilities.autofire_default(source.state.owner));
+    vehicle.abilities->slots[eject].ready_tick = completed_tick + land_recharge(live, vehicle, profile.abilities[eject]);
+    auto view = source.script_view.value_or(ScriptViewState{});
+    view.hidden = view.unselectable = true;
+    source.script_view = view;
+    land->ongoing_effects.emplace_back(session_detail::LandVehicleTheft{
+        source.state.entity_id, vehicle.state.entity_id, original, completed_tick});
+}
+
+// Sparse ability commits run in command order. All members change ownership together.
+inline void TacticalSession::Impl::land_transfer(std::vector<LiveUnit>& live, const LiveUnit& source,
+    EntityId target, bool change_type) {
+    auto* root = session_detail::control_root(*land, live, target);
+    if (!root || !players_hostile(snapshot_players, source.state.owner, root->state.owner)
+        || session_detail::control_occupied(*land, live, root)) return;
+    const auto id = root->state.entity_id;
+    const auto transfer = [&](LiveUnit& object) {
+        auto& state = object.state;
+        if (state.owner == source.state.owner) return;
+        auto& binding = land->bindings.at(state.entity_id);
+        const auto original = state.type_id;
+        const auto replacement = land->content.conversion_replacements.find(original);
+        if (change_type && replacement != land->content.conversion_replacements.end()
+            && combat.find(replacement->second) && durability.find(replacement->second)) {
+            state.type_id = replacement->second;
+            const auto* profile = abilities.find(state.type_id);
+            object.abilities = profile ? std::optional(initial_abilities(*profile, abilities.autofire_default(source.state.owner)))
+                                       : std::nullopt;
+            land->ability_motion.erase(state.entity_id);
+        }
+        state.owner = source.state.owner;
+        state.controller_seat = source.state.controller_seat;
+        state.order = {};
+        if (object.combat) {
+            object.combat->attack_target = invalid_entity_id;
+            object.combat->direct = false;
+            for (auto& weapon : object.combat->weapons) weapon.opportunity.target = invalid_entity_id;
+        }
+        binding.first = state.type_id;
+        binding.second = state.owner;
+        if (auto entry = land->static_roots.find(state.entity_id); entry != land->static_roots.end())
+            entry->second.owner = state.owner;
+        if (!land->garrison_entries.empty()) {
+            PlayerCommand unload;
+            unload.units = {state.entity_id};
+            static_cast<void>(session_detail::admit_land_unload(*land, live, state.owner, unload,
+                LandUnloadPayload{invalid_entity_id, true}, snapshot_players, completed_tick));
+            session_detail::land_garrison_owner_changed(*land, live, state.entity_id, state.owner, snapshot_players, completed_tick);
+        }
+        for (auto& entry : land->ongoing_effects) {
+            auto* prior = std::get_if<session_detail::LandConversion>(&entry);
+            if (!prior || prior->object != state.entity_id) continue;
+            prior->owner = state.owner;
+            prior->started = completed_tick;
+            return;
+        }
+        land->ongoing_effects.emplace_back(session_detail::LandConversion{state.entity_id, original, state.owner, completed_tick});
+    };
+    session_detail::release_land_formation_member(*land, id);
+    land->searches.erase(id);
+    transfer(*root);
+    const auto squads = land->movement.squads();
+    for (std::size_t index = 0; index < squads.size(); ++index) {
+        if (squads[index].object != id) continue;
+        static_cast<void>(land->movement.drop_order(index));
+        land->combat_state.targets.at(id) = {};
+        for (const auto& member : land->movement.members()) {
+            if (member.squad != index) continue;
+            if (auto* body = session_detail::land_live_unit(live, member.object)) transfer(*body);
+        }
+        break;
+    }
+    // WLAB-67: a hacked child also transfers the pad which owns it.
+    if (!change_type) for (auto& [parent, site] : pads) {
+        if (site.constructed != id) continue;
+        if (auto* object = session_detail::land_live_unit(live, parent)) {
+            transfer(*object);
+            site.target = source.state.owner;
+            site.progress = {};
+        }
+    }
+}
+
+inline void TacticalSession::Impl::land_control_service(std::vector<LiveUnit>& live, std::vector<PlayerCommand>& damage) {
+    if (land->ongoing_effects.empty()) return;
+    using math::Fixed;
+    const auto now = completed_tick;
+    const auto squads = land->movement.squads();
+    const auto& terrain = land->occupancy.terrain();
+    const auto bounds = terrain.map_bounds().value_or(terrain.playable_bounds().value_or(LandBounds{
+        {}, {}, Fixed::from_raw(terrain.spacing().raw() * (terrain.width() - 1)),
+        Fixed::from_raw(terrain.spacing().raw() * (terrain.height() - 1))}));
+    // The path arena and order commits are shared. Visit only outstanding effects, in cast order.
+    std::set<EntityId> confused;
+    for (const auto& effect : land->ongoing_effects)
+        if (const auto* wave = std::get_if<session_detail::LandConfusion>(&effect);
+            wave && wave->applied && now < wave->finish) confused.insert(wave->root);
+    std::erase_if(land->ongoing_effects, [&](auto& entry) {
+        if (auto* wave = std::get_if<session_detail::LandConfusion>(&entry)) {
+            auto* root = session_detail::land_live_unit(live, wave->root);
+            if (!root || !session_detail::land_live_unit(live, wave->leader) || now >= wave->finish) return true;
+            if (wave->applied) return false;
+            if (land_force_disabled(wave->caster, now)) return true;
+            if (now < wave->arrival) return false;
+            if (!confused.insert(wave->root).second) return true;
+            const auto group = std::find_if(squads.begin(), squads.end(), [&](const auto& row) { return row.object == wave->root; });
+            if (group == squads.end()) return true;
+            CombatRandom random(setup.seed, now, wave->leader, land_confusion_destination_slot);
+            const auto draw = [&](Fixed low, Fixed high) {
+                Fixed width, offset, result;
+                const auto ratio = Fixed::from_raw(random.uniform(0, Fixed::scale));
+                if (!math::try_subtract(high, low, width) || !math::try_multiply(width, ratio, offset)
+                    || !math::try_add(low, offset, result)) return low;
+                return result;
+            };
+            auto request = land->requests.at(wave->root);
+            request.start = group->position;
+            request.end = {draw(bounds.min_x, bounds.max_x), draw(bounds.min_y, bounds.max_y)};
+            if (!session_detail::place_land_move(*land, request, group->generic_team, false)) return true;
+            session_detail::release_land_formation_member(*land, wave->root);
+            const auto index = static_cast<std::size_t>(group - squads.begin());
+            static_cast<void>(land->movement.drop_order(index));
+            static_cast<void>(land->movement.set_formation(index, 0, {}));
+            land->searches.erase(wave->root);
+            land->requests.at(wave->root) = request;
+            land->searches.emplace(wave->root, LandPathService::begin(land->occupancy, land->arena, request));
+            root->state.order = {};
+            root->state.order.kind = OrderKind::move;
+            root->state.order.issued_tick = now;
+            root->state.order.destination = {request.end.x, request.end.y, {}};
+            for (const auto& member : land->movement.members()) if (member.squad == index)
+                if (auto* child = session_detail::land_live_unit(live, member.object)) child->state.order = root->state.order;
+            wave->applied = true;
+            return false;
+        }
+        auto* cable = std::get_if<session_detail::LandCable>(&entry);
+        if (!cable) return false;
+        const auto* caster = session_detail::land_live_unit(live, cable->caster);
+        auto* target = session_detail::land_live_unit(live, cable->target);
+        if (!caster || !target || !target->durability) return true;
+        const auto row = land->content.cables.find(caster->state.type_id);
+        if (row == land->content.cables.end()) return true;
+        const auto& rule = row->second;
+        if (cable->release) return now >= cable->release;
+        if (rule.cancel_on_move && caster->state.order.issued_tick > cable->started
+            && caster->state.order.kind == OrderKind::move) return true;
+        // LR11-24: drop, pull, then strictly more than 30 receding steps.
+        // UNVERIFIED: one service per logical frame from preparation.
+        if (now - cable->started <= static_cast<std::uint64_t>(rule.drop) + rule.pull + 30) return false;
+        const auto body = session_detail::vehicle_target(*land, live, cable->target);
+        if (!body.body || !body.root) return true;
+        const auto& squad = squads[body.squad];
+        if (squad.speed.raw() <= 0 && squad.order != LandMoveOrder::following && !land->searches.contains(cable->root)) {
+            cable->release = now + std::max(70U, rule.duration);
+            return false;
+        }
+        PlayerCommand hit;
+        hit.key = {now, caster->state.owner, 0};
+        hit.units = {cable->target};
+        hit.payload = DamagePayload{target->durability->hull};
+        damage.push_back(std::move(hit));
+        return true;
+    });
+}
+
+inline void TacticalSession::Impl::land_complete_hacks(std::vector<LiveUnit>& live) {
+    std::vector<session_detail::LandHack> completed;
+    std::erase_if(land->ongoing_effects, [&](const auto& entry) {
+        const auto* hack = std::get_if<session_detail::LandHack>(&entry);
+        if (!hack) return false;
+        if (!session_detail::land_live_unit(live, hack->member) || !session_detail::land_live_unit(live, hack->target)) return true;
+        if (completed_tick < hack->finish) return false;
+        completed.push_back(*hack);
+        return true;
+    });
+    for (const auto& hack : completed)
+        if (const auto* actor = session_detail::land_live_unit(live, hack.member)) land_transfer(live, *actor, hack.target, false);
+}
+
+inline void TacticalSession::Impl::land_control_after_combat(std::vector<LiveUnit>& live) {
+    // UNVERIFIED WLAB-33: release on the host death commit, including manual ejection.
+    std::erase_if(land->ongoing_effects, [&](const auto& effect) {
+        const auto* theft = std::get_if<session_detail::LandVehicleTheft>(&effect);
+        if (!theft || session_detail::land_live_unit(live, theft->vehicle)) return false;
+        auto* thief = session_detail::land_live_unit(live, theft->thief);
+        if (!thief) return true;
+        if (thief->script_view) {
+            thief->script_view->hidden = thief->script_view->unselectable = false;
+            if (!thief->script_view->any()) thief->script_view.reset();
+        }
+        const auto* profile = abilities.find(thief->state.type_id);
+        const auto slot = profile ? ability_slot(*profile, AbilityKind::capture_vehicle) : std::nullopt;
+        if (slot && thief->abilities) {
+            const auto& ability = profile->abilities[*slot];
+            auto& capture = thief->abilities->slots[*slot];
+            static_cast<void>(deactivate_ability(ability, capture, completed_tick));
+            // WLAB-33 overrides the ordinary untimed modal switch (AB-12).
+            capture.ready_tick = completed_tick + land_recharge(live, *thief, ability);
+        }
+        return true;
+    });
+}
+
+} // namespace eawr::sim::tactical

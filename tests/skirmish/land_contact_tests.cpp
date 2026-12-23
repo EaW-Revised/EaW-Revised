@@ -1590,6 +1590,13 @@ FormationOutcome rows_squad(const sim::PartitionExecutor& executor, bool restore
     LandMovement::Checkpoint saved;
     saved.contact_settings = {100000, 5, whole(2), whole(120)};
     add_rows_squad(saved, 1000, at(60, 100), {at(60, 100), at(300, 100), at(300, 300)}, whole(440));
+    auto stance = LandMovement::from_checkpoint(saved).value();
+    expect(stance.rebuild_rows(0, whole(2)) && stance.squads()[0].rear_extent == whole(10)
+        && stance.members()[0].slot == at(0, -12) && stance.members()[0].gap == whole(4)
+        && !stance.squads()[0].has_mapped, "WLAB-13 spread doubles only the base gap and invalidates the heading");
+    expect(stance.rebuild_rows(0, whole(1)) && stance.squads()[0].rear_extent == whole(6)
+        && stance.members()[0].slot == at(0, -8) && stance.squads()[0].order == LandMoveOrder::following,
+        "WLAB-12 cancelling spread restores compact rows without losing the route");
     return formation_run(executor, field, saved, 900, restore);
 }
 // T2: the same squad through a 140-unit gap in a two-cell wall.

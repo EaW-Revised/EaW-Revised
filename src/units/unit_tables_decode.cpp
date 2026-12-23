@@ -278,15 +278,15 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
         if (input_.domain == sim::tactical::BattleDomain::land && !iequals(unit.xml_type, "UpgradeObject")
             && land_ground_object(*object)) {
             load_land_body(*object, unit);
-            load_land_income_abilities(*object, unit); // LR4-15: authored land income streams.
-            if (!input_.campaign_scene && iequals(unit.xml_type, "GroundVehicle"))
-                load_land_reflectors(*object, unit);
+            load_land_nested_abilities(*object, unit);
+            load_land_reflectors(*object, unit);
             load_land_weapon_swap(*object, unit); // WLAB-71 (#3239): the nested permanent weapon swap
             // LE-LOADER: a build pad or a construction child also decodes its pad and menu rows.
             if (land_pad_object(*object)) load_land_pad(*object, unit);
             // LR4-01/06 (#6993): a completed structure that authors a production menu (a factory, a barracks) reads its menu rows,
             // so its companies are decoded with it and the economy can offer them.
             else if (!tokens(object->text("Tactical_Buildable_Objects_Multiplayer")).empty()) load_production(*object, unit);
+            load_land_placement_body(*object);
             object->note_duplicates(report_);
             tables_.units.push_back(std::move(unit));
             return;
@@ -602,6 +602,7 @@ ProjectileUse build_projectile_use(const UnitTables& tables) {
             use.fired.insert(ability.projectile_override);
         }
         if (unit.weapon) use.fired.insert(unit.weapon->projectile);
+        if (!unit.alternate_projectile.empty()) use.fired.insert(unit.alternate_projectile);
         for (const auto& point : unit.hardpoints) if (point.weapon) use.fired.insert(point.weapon->projectile);
     }
     return use;

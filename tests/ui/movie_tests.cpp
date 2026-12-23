@@ -162,6 +162,16 @@ void synthetic() {
     ui::StartupMovieSequence played{ui::skip_intros_requested(near_miss)};
     expect(played.current() == "Logo1", "without the flag the sequence still starts with Logo1");
 
+    // FES-16: a movie with no first picture is overdue after three seconds of frames; a shown one never is.
+    ui::StartupMovieWait silent;
+    int frames_until_overdue = 0;
+    while (frames_until_overdue < 1000 && !silent.overdue(0.25, false)) ++frames_until_overdue;
+    expect(frames_until_overdue == 11, "a movie without a picture is overdue in its third second");
+    silent.reset();
+    expect(!silent.overdue(20.0, false), "one long stall (the setup load) does not skip a movie");
+    silent.reset();
+    expect(!silent.overdue(2.9, true) && !silent.overdue(2.9, true), "a movie that has shown a picture is never overdue");
+
     test::ui::write_text(tree.root / "broken/xml/movies.xml", "<Movies><Movie Name=\"x\">");
     const std::array broken{vfs::MountSpec{"broken", tree.root / "broken", "data", {}}};
     auto malformed = vfs::Vfs::mount(broken);

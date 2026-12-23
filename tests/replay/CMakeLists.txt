@@ -166,7 +166,8 @@ add_test(NAME tactical_path_cost_contracts COMMAND tactical_path_cost_tests "${E
 # #344: group moves (FoC's space movement coordinator).
 add_executable(tactical_formation_tests formation_tests.cpp
     formation_slots_tests.cpp
-    formation_search_tests.cpp)
+    formation_search_tests.cpp
+    formation_bounds_tests.cpp)
 target_link_libraries(tactical_formation_tests PRIVATE eawr::sim eawr::platform)
 target_compile_features(tactical_formation_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(tactical_formation_tests)
@@ -267,6 +268,13 @@ target_link_libraries(live_save_tests PRIVATE eawr::checkpoint eawr::platform)
 target_compile_features(live_save_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(live_save_tests)
 add_test(NAME live_save_contracts COMMAND live_save_tests "${EAWR_REPLAY_FIXTURES}")
+# sim_headless --live-save-continue: the hash and section comparisons it reports.
+add_executable(sim_headless_save_compare_tests sim_headless_save_compare_tests.cpp)
+target_link_libraries(sim_headless_save_compare_tests PRIVATE eawr::checkpoint)
+target_include_directories(sim_headless_save_compare_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/sim_headless")
+target_compile_features(sim_headless_save_compare_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(sim_headless_save_compare_tests)
+add_test(NAME sim_headless_save_compare_contracts COMMAND sim_headless_save_compare_tests)
 add_test(
     NAME tactical_replay_oracle_fixtures
     COMMAND "${Python3_EXECUTABLE}" "${EAWR_REPLAY_FIXTURES}/generate_tactical_fixture.py" --check

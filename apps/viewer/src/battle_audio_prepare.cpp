@@ -332,6 +332,11 @@ void BattleAudio::prepare_music_and_faction_cues(const std::string_view local_fa
                 if (!cues.empty()) special_speech_[index] = std::move(cues);
             }
         }
+        // WGUI-66: a script's Game_Message plays the faction's urgent advisor cue.
+        if (const auto* field = faction.value().value("SFXEvent_HUD_Advisor_Urgent")) {
+            data::tag_trace::used(field->value);
+            advisor_urgent_ = event(trim(field->value.raw_text), std::string(local_faction));
+        }
         // SND-40: a faction WAV request, independent of production speech streams.
         if (const auto* field = faction.value().value("SFXEvent_Space_Base_Under_Attack_Announcement"); !options_.land && field) {
             data::tag_trace::used(field->value);
@@ -510,6 +515,16 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
             || std::any_of(behavior.space_behavior.begin(), behavior.space_behavior.end(), buzz_behavior);
         sounds.ambient_service = std::any_of(behavior.behavior.begin(), behavior.behavior.end(), ambient_behavior)
             || std::any_of(behavior.space_behavior.begin(), behavior.space_behavior.end(), ambient_behavior);
+        // SND-46 (#10877): a land flyer lists AMBIENT_SFX and its locomotor under LandBehavior (the stock speeder's
+        // flight sound is its ambient-moving fly-by; it authors no engine loop).
+        if (options_.land) {
+            const std::string land_behavior = tag(value, "LandBehavior");
+            if (core::to_lower(land_behavior).find("flying_locomotor") != std::string::npos) {
+                sounds.ambient_locomotor = true;
+                sounds.ambient_service = sounds.ambient_service
+                    || core::to_lower(land_behavior).find("ambient_sfx") != std::string::npos;
+            }
+        }
         sounds.base = std::any_of(behavior.behavior.begin(), behavior.behavior.end(), base_behavior)
             || std::any_of(behavior.space_behavior.begin(), behavior.space_behavior.end(), base_behavior);
         const auto selectable_behavior = [](const std::string& name) { return same(name, "SELECTABLE"); };
@@ -573,6 +588,35 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
             const auto* loop = event(tag(value, "SFXEvent_Ambient_Loop"), where);
             sounds.land_loop = audio::land_ambient_loop(loop, sounds.engine_idle, sounds.engine_moving);
         }
+        if (options_.land && !animation_sfx_.empty()) {
+            // The clips of this type's land model (or its animation override) name their sound rows.
+            const auto base_of = [](std::string name) {
+                name = lower(name);
+                if (const auto slash = name.rfind('/'); slash != std::string::npos) name.erase(0, slash + 1);
+                if (const auto dot = name.rfind('.'); dot != std::string::npos) name.erase(dot);
+                return name;
+            };
+            const auto override_name = tag(value, "Land_Model_Anim_Override_Name");
+            const auto model_base = base_of(override_name.empty() ? tag(value, "Land_Model_Name") : override_name);
+            for (const auto& [clip, rows] : animation_sfx_) {
+                if (!audio::animation_clip_of_model(clip, model_base)) continue;
+                for (const auto& row : rows) {
+                    const auto& key = row.key;
+                    if (!row.surface) {
+                        if (!animation_cues_.contains(key)) animation_cues_.emplace(key, event(row.name, where));
+                        continue;
+                    }
+                    if (surface_cues_.contains(key)) continue;
+                    SurfaceCues cues;
+                    if (const auto found = surface_sounds_.find(key); found != surface_sounds_.end()) {
+                        for (std::size_t surface = 0; surface < cues.by_surface.size(); ++surface)
+                            if (const auto* sound = audio::surface_sound_name(found->second, static_cast<std::int32_t>(surface)))
+                                cues.by_surface[surface] = event(*sound, where);
+                    }
+                    surface_cues_.emplace(key, cues);
+                }
+            }
+        }
         // SND-46: integer seconds, positive and ordered; defaults are five and ten seconds.
         if (sounds.ambient_moving) {
             const auto delays = audio::ambient_moving_delays(tag(value, "SFXEvent_Ambient_Moving_Min_Delay_Seconds"),
@@ -629,9 +673,8 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
                 if (!same(ability.name, "Unit_Ability")) continue;
                 const auto ability_name = child(ability, "Type");
                 if (same(ability_name, "EJECT_VEHICLE_THIEF")) sounds.vehicle_thief = true;
-                // WLAB-01: the space vocabulary omits the land card's Spread Out.
-                const auto kind = options_.land && tactical::land_ability_kind(ability_name) == tactical::AbilityKind::spread_out
-                    ? tactical::AbilityKind::spread_out : tactical::ability_kind(ability_name);
+                // WLAB-01: the two domains have different ability vocabularies.
+                const auto kind = options_.land ? tactical::land_ability_kind(ability_name) : tactical::ability_kind(ability_name);
                 if (kind == tactical::AbilityKind::none) continue;
                 sounds.ability_voices[kind] = {event(child(ability, "SFXEvent_GUI_Unit_Ability_Activated"), where),
                                                event(child(ability, "SFXEvent_GUI_Unit_Ability_Deactivated"), where)};
@@ -705,10 +748,12 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
             auto& plain = kind == tactical::ProjectileProfileKind::lucky_shot ? sounds.lucky_detonate[holder]
                 : kind == tactical::ProjectileProfileKind::ability ? sounds.ability_detonate
                 : kind == tactical::ProjectileProfileKind::barrage ? sounds.barrage_detonate
+                : kind == tactical::ProjectileProfileKind::maximum_firepower ? sounds.maximum_firepower_detonate
                 : kind == tactical::ProjectileProfileKind::charged_blast ? sounds.charged_detonate : sounds.detonate;
             auto& armor = kind == tactical::ProjectileProfileKind::lucky_shot ? sounds.lucky_detonate_armor[holder]
                 : kind == tactical::ProjectileProfileKind::ability ? sounds.ability_detonate_armor
                 : kind == tactical::ProjectileProfileKind::barrage ? sounds.barrage_detonate_armor
+                : kind == tactical::ProjectileProfileKind::maximum_firepower ? sounds.maximum_firepower_detonate_armor
                 : kind == tactical::ProjectileProfileKind::charged_blast ? sounds.charged_detonate_armor : sounds.detonate_armor;
             if (tables.domain == tactical::BattleDomain::land && kind == tactical::ProjectileProfileKind::ordinary)
                 sounds.land_projectiles.emplace(slot, battle::type_id(projectile));
@@ -762,6 +807,10 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
                 if (weapon.ability_shot) {
                     if (const auto override = ability_projectiles.find(type.id); override != ability_projectiles.end())
                         projectile_events(override->second, weapon.hardpoint, tactical::ProjectileProfileKind::ability);
+                }
+                if (weapon.maximum_firepower_shot) for (const units::Ability& ability : type.abilities) {
+                    if (tactical::ability_kind(ability.type) == tactical::AbilityKind::maximum_firepower && !ability.projectile_override.empty())
+                        projectile_events(ability.projectile_override, weapon.hardpoint, tactical::ProjectileProfileKind::maximum_firepower);
                 }
                 if (weapon.barrage_shot) for (const units::Ability& ability : type.abilities) {
                     if (tactical::ability_kind(ability.type) == tactical::AbilityKind::barrage && !ability.projectile_override.empty())
@@ -915,6 +964,35 @@ std::set<BattleAudio::LoadKey> BattleAudio::scan(const units::UnitTables& tables
     };
     prepare_event_registry();
     prepare_music_and_faction_cues(local_faction, event);
+    surface_sounds_.clear();
+    if (options_.land) {
+        // Walker footsteps, hydraulics and vehicle motors come from animation rows, not from unit tags.
+        if (const auto bytes = filesystem_->open("data/xml/animationsfxmaps.txt")) {
+            const auto& data = bytes.value();
+            std::size_t skipped = 0;
+            animation_sfx_ = audio::parse_animation_sfx_maps(
+                std::string_view(reinterpret_cast<const char*>(data.data()), data.size()), &skipped);
+            if (skipped) problems_.push_back("AnimationSFXMaps.txt: " + std::to_string(skipped) + " malformed rows skipped");
+        }
+        if (auto document = data::load_document(*filesystem_, "data/xml/surfacefx.xml")) {
+            for (const data::XmlNode& node : document.value().root.children) {
+                if (!same(node.name, "SurfaceFX")) continue;
+                std::string fx_name;
+                for (const auto& attribute : node.attributes) if (same(attribute.name, "Name")) fx_name = trim(attribute.value);
+                if (fx_name.empty()) continue;
+                auto& entry = surface_sounds_[audio::detail::animation_sfx_lower(fx_name)];
+                for (const data::XmlNode& row : node.children) {
+                    if (!same(row.name, "Surface_Settings")) continue;
+                    std::string surface;
+                    for (const auto& attribute : row.attributes) if (same(attribute.name, "Name")) surface = trim(attribute.value);
+                    auto sound = child(row, "SoundFX_Name");
+                    if (surface.empty() || sound.empty()) continue;
+                    if (same(sound, "NONE")) sound.clear(); // authored silence, not a missing row
+                    entry.by_surface.try_emplace(audio::detail::animation_sfx_lower(surface), sound);
+                }
+            }
+        }
+    }
     if (options_.land) {
         // BA-LA-01. Map markers are static world audio. All gameplay objects
         // need a visible snapshot body, even if they also occur in the TED.

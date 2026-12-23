@@ -452,6 +452,9 @@ public:
     // WST-121: the running story battle's own speech queue (the presentation plays it and reports each line with
     // StoryBattleSpeechDone); null without a story battle.
     [[nodiscard]] const sim::galactic::story::SpeechQueue* battle_story_speech() const noexcept;
+    // WST-37: the running story battle's own plot engine (its click listeners tell the battle HUD what to report); null
+    // without a story battle.
+    [[nodiscard]] const sim::galactic::story::Engine* battle_story_engine() const noexcept;
     // STORY_MOVE: the named-hero types, derived from the type table by set_story_identities on setup and again on load; never saved.
     [[nodiscard]] const std::set<sim::galactic::TypeId>& story_heroes() const noexcept;
     // WST-56: a Lua plot request (AI intervention plans) applied to the installed plot engine. It is observable

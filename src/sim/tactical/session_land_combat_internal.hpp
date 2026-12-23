@@ -14,6 +14,10 @@ inline constexpr bool land_share_leader_target = true;
 inline constexpr bool land_attack_chases = false; // Q3: no auto-move until the attack move branch is sourced
 inline constexpr bool land_free_occupancy_at_death = true; // Q4: corpse persistence is presentation only
 
+// LC-90: resolve a squad order to the physical body admitted for its leader.
+[[nodiscard]] const detail::CombatUnit* land_order_target(const detail::CombatWorld& world,
+    const detail::CombatUnit& leader, EntityId target);
+
 // LC-31: preview the deployed gun against the same physical target and published fog as combat.
 [[nodiscard]] bool land_deploy_attack(const detail::CombatWorld& world, EntityId member, EntityId target);
 

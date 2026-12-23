@@ -97,7 +97,7 @@
   longer see (the unit is fogged, or stealthed and the ship cannot target stealth): the order's
   point becomes the target's last observed position plus the ship's own place from the target, the
   offset its last mapping gave it (its attack slot, or where it stood when it was already in range;
-  zero for a unit without a space layer). When that point lies within 40 units (in the plane) of
+  zero for a unit without a space layer). When that point lies less than 40 units (in the plane, strictly) from
   the ship, the order becomes a move to where the ship stands and the ship drops its attack target;
   otherwise the formation re-plans toward the point. So a ship that loses sight of its target flies
   to its attack slot around where it last saw it and gives up there, and one already in its slot
@@ -262,7 +262,7 @@ Our code: `src/sim/tactical/motion.cpp` (the locomotor and the search), `session
 | WMV-06 | LZ rules, authored ship flight heights | same once authored ship flight heights merges |
 | WMV-10, WMV-11, WMV-19 | FM and OR rules | same |
 | WMV-12 | none for squadron escorts (FM-21: the carrier's exact position at `Max_Speed`) | **differs**, filed as squadron escort formation moves (legacy EAWR-692) |
-| WMV-13 | OR-08: the unit flies to its own place from its lost target's last observed position and drops the target within 40 units of it (`session_step_targets.cpp`). Project choices: the move there is planned at the order's next check (OR-06), and the offset is measured from the target's centre. A squadron's attack order: FO-03 ([space-fighters](../space-fighters.md)), with a zero offset and the test on its idle cell's point | same |
+| WMV-13 | OR-08: the unit flies to its own place from its lost target's last observed position and drops the target less than 40 units from it, exactly 40 not included (`session_step_targets.cpp`). Project choices: the move there is planned at the order's next check (OR-06), and the offset is measured from the target's centre. A squadron's attack order: FO-03 ([space-fighters](../space-fighters.md)), with a zero offset and the test on its idle cell's point | same |
 | WMV-14 | none | same for FoC's disabled default; enabled idle drift is not implemented |
 | WMV-15, WMV-16, WMV-17 | squadrons: the once-a-second check gives up a target the squadron may not divert for, and the squadron returns (space-fighters FT-08); scans and retaliation use the same range, with the extension from the remembered damage (WTA-30) | same, but: an attack-move on its way admits any target its craft find (FO-05), as the original does until it has diverted |
 | **WMV-18** | optional formation presence, base destination and completion history; member scans add allowance only when diversion is admitted | same for creation/presence and completed position bases; full destination stacks and attack-move tethers remain incomplete |

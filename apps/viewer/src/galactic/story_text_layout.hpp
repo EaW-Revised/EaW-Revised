@@ -74,6 +74,8 @@ private:
 struct StoryTextMetrics final {
     double line_height{}; // the tutorial text component's height: the distance between two rows
     double back_width{};  // the tutorial text backing component's width
+    // The tutorial text component's Text_Offset, y up: it moves every row's text from its place, not the panel.
+    double text_offset_x{}, text_offset_y{};
 };
 
 struct StoryTextPlacement final {
@@ -94,8 +96,8 @@ struct StoryTextPlacement final {
     constexpr double wrap_margin = 9.0, back_extra = 5.0; // reference units
     constexpr double back_shift = 3.0, back_pad = 4.0;    // screen pixels
     const double width_units = cinematic ? screen_width / scale : metrics.back_width;
-    out.left = std::round(inset * scale);
-    out.first_centre = std::floor(drop * scale) + 0.5;
+    out.left = std::round((inset + metrics.text_offset_x) * scale);
+    out.first_centre = std::floor(drop * scale) + 0.5 - metrics.text_offset_y * scale;
     out.step = metrics.line_height * scale;
     out.wrap = std::max(0.0, (width_units - wrap_margin) * scale);
     if (rows == 0) return out;

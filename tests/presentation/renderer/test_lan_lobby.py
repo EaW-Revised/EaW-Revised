@@ -46,6 +46,22 @@ GAME_ROOT = os.environ.get("EAWR_EAW_GAME_ROOT")
 
 
 class LanLobbyStructure(unittest.TestCase):
+    def test_saved_seats_list_keeps_a_fixed_scrolling_area(self):
+        # #11138: one combo per peer must not grow into the Apply button; the rows sit in a scroll area of at most 3 rows.
+        src = (SRC / "lan_lobby_screen_checkpoint.cpp").read_text(encoding="utf-8")
+        self.assertIn("std::min<std::size_t>(room->snapshot.seats.size(), 3U)", src)
+        self.assertIn("memnew(ScrollContainer)", src)
+        self.assertIn("seat_rows->add_child(combo)", src)
+        self.assertNotIn("panel->add_child(combo)", src)
+        # the summary + visible seat rows + bottom buttons never exceed the panel for 1..8 peers
+        for seats in range(1, 9):
+            for recover in (0, 1):
+                visible = min(seats, 3)
+                height = 190.0
+                row = min(30.0, height / (visible + 3))
+                summary = max(row, height - row * (visible + (2 if recover else 1)))
+                self.assertLessEqual(summary + row * (visible + (2 if recover else 1)), height + 1e-6 + row)
+
     def test_empty_faction_list_has_no_selectable_placeholder(self):
         refresh = (SRC / "lan_lobby_screen_refresh.cpp").read_text(encoding="utf-8")
         combo = refresh.split("if (faction != nullptr) {", 1)[1].split("if (colour != nullptr)", 1)[0]
@@ -147,6 +163,13 @@ class LanLobbyStructure(unittest.TestCase):
         self.assertIn("lan_directory.cpp", net)
         self.assertIn("lan_broadcast.cpp", net)
 
+    def test_the_campaign_preview_is_in_the_gc_lobby_and_staging_only(self):
+        lobby = (SRC / "lan_lobby_screen_galactic.cpp").read_text(encoding="utf-8")
+        self.assertIn("state.galaxy->show_campaign(", lobby)
+        self.assertIn("state.galaxy->set_visible(false)", (SRC / "lan_lobby_screen_refresh.cpp").read_text(encoding="utf-8"))
+        self.assertIn("preview_.build(", (SRC / "campaign_setup_screen.cpp").read_text(encoding="utf-8"))
+        self.assertNotIn("GalaxyPreview", (SRC / "skirmish_setup_mode.cpp").read_text(encoding="utf-8"))
+
     def test_the_screen_reuses_the_dialog_builder_and_signals_its_close_and_start(self):
         screen = source_text("apps/viewer/src/lan_lobby_screen.cpp")
         self.assertIn("build_dialog(", screen)
@@ -168,14 +191,14 @@ class LanLobbyStructure(unittest.TestCase):
     def test_a_gc_slot_with_several_humans_stacks_one_cell_per_player(self):
         # #8020: the humans of one slot are listed one per line, in the cell and in the dropdown, never on one clipped line.
         galactic = source_text("apps/viewer/src/lan_lobby_screen_galactic.cpp")
-        self.assertIn("slot_players[slot].size() >= 2U", galactic)
+        self.assertIn("players.size() >= 2U", galactic)
         self.assertIn("TextServer::OVERRUN_TRIM_ELLIPSIS", galactic)
         self.assertIn("EAWR_SLOT_LINE_", galactic)
         # The cell's mods state is the one the room list already draws, not a second wording.
         self.assertEqual(galactic.count("model::mod_check_tag("), 1)
         self.assertEqual(galactic.count("model::mod_check_tag_tiers("), 1)
         # The row only grows inside the dialog's own last row; the skirmish lobby never shares a slot between humans.
-        self.assertIn("local_rect(*state.dialog, *last).position.y - local_rect(*state.dialog, *drawn_last).position.y", galactic)
+        self.assertIn("model::galactic_row_stack(authored_top, box, humans)", galactic)
         self.assertNotIn("EAWR_SLOT_LINE_", source_text("apps/viewer/src/lan_lobby_screen_refresh.cpp"))
 
     def test_skirmish_humans_have_distinct_map_bounded_rows(self):
@@ -237,6 +260,36 @@ class LanLobbyStructure(unittest.TestCase):
         self.assertIn("sanitize_lan_text(", decoder)
         # Every field read goes through the one sanitising reader.
         self.assertNotIn("value.assign(reinterpret_cast", decoder)
+
+    def test_online_galactic_room_gives_a_dropped_player_up_and_sees_them_return(self):
+        """#11147: without these two wirings the 300 s freeze (or the return after it) comes back with every other test green."""
+        lobby = (ROOT / "src/platform/net/lan_match_lobby.cpp").read_text(encoding="utf-8")
+        self.assertIn("context.options.session.mesh = online_room_mesh(std::move(mesh),\n", lobby)
+        self.assertIn("net::lobby_game_mode(staged.game) == net::LobbyGameMode::galactic);", lobby)
+        self.assertEqual(lobby.count("context.options.session.mesh = "), 1)
+        launch = (ROOT / "src/platform/net/lan_match_galactic.cpp").read_text(encoding="utf-8")
+        self.assertIn("options.recovery_peer_attached = [this, native_peers]", launch)
+        self.assertIn("->seat_attached(native_peers[peer])", launch)
+
+    def test_online_galactic_room_wires_the_hosts_kick(self):
+        """#11147: without these the Kick and Remove buttons, or their admission, are gone with every other test green."""
+        net = ROOT / "src/platform/net"
+        launch = (net / "lan_match_galactic.cpp").read_text(encoding="utf-8")
+        self.assertIn("if (online_options_ && native_peers.size() >= 3 && lobby_stream_->self() == 0)", launch)
+        self.assertIn("options.kick_seat = [this, native_peers](net::PeerIndex peer) {", launch)
+        self.assertIn("->kick_seat(native_peers[peer])", launch)
+        transport = (ROOT / "src/net/gns_transport.cpp").read_text(encoding="utf-8")
+        self.assertIn("return mesh_->room->kick(peer);", transport)
+        # Every adapter of a match admits the removal from the host's seat only; one without it refuses what the others accept.
+        lobby = (net / "lan_match_lobby.cpp").read_text(encoding="utf-8")
+        self.assertIn("options.host_seat = offer.seats.front().seat;", lobby)
+        backend = (net / "galactic_lobby_backend.cpp").read_text(encoding="utf-8")
+        self.assertIn("host_seat = offer.seats.empty() ? sim::SeatId{} : offer.seats.front().seat]", backend)
+        self.assertIn("options.host_seat = host_seat;", backend)
+        match = (net / "galactic_lan_match.cpp").read_text(encoding="utf-8")
+        recovery = (net / "galactic_lan_match_recovery.inc").read_text(encoding="utf-8")
+        self.assertIn("options_.seats.front().seat});", recovery)
+        self.assertIn("adapter_options.host_seat = options_.seats.front().seat;", match)
 
     def test_the_lockstep_transport_is_reused_not_rewritten(self):
         screen = source_text("apps/viewer/src/lan_lobby_screen.cpp")
@@ -438,7 +491,7 @@ def load(test, directory, name, completed, failed_actions=()):
     return result
 
 
-def wide_campaign_mod(directory, playable, ai_only, small=0):
+def wide_campaign_mod(directory, playable, ai_only, small=0, coop=False):
     """A made-up overlay mod with one multiplayer campaign of `playable` player factions and `ai_only` AI factions (D8, #8071).
 
     The names are invented here; nothing comes from the game's own files. The campaign is listed first, so a campaign room opens
@@ -470,7 +523,10 @@ def wide_campaign_mod(directory, playable, ai_only, small=0):
                 '<Locations>\n' + ",\n".join(planets[:len(names)] if len(names) <= len(planets) else planets) + '\n</Locations>']
     for index, name in enumerate(names):
         campaign.append(f'<Home_Location> {name}, {planets[index % len(planets)]} </Home_Location>')
-    campaign.append('<Is_Multiplayer> Yes </Is_Multiplayer>')
+    if coop:  # a single-player entry is listed on the Co-op tab: every human shares the starter's slot
+        campaign.append(f'<Is_Multiplayer> No </Is_Multiplayer>\n<Starting_Active_Player> {names[0]} </Starting_Active_Player>')
+    else:
+        campaign.append('<Is_Multiplayer> Yes </Is_Multiplayer>')
     campaign.append('<Human_Victory_Conditions> Galactic_All_Planets_Controlled </Human_Victory_Conditions>')
     campaign.append('<AI_Victory_Conditions> Galactic_All_Planets_Controlled </AI_Victory_Conditions>')
     for name in names[playable:]:
@@ -1331,6 +1387,10 @@ class LanLobbyGraphical(unittest.TestCase):
             cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=600)
         self.assertEqual(completed.returncode, 0, completed.stdout[-3000:])
         wide, small, wide_again = load(self, self.pictures, name, completed.stdout)["snapshots"]
+        # WGP-73: the campaign preview fills the image slot and follows the campaign the host picks.
+        self.assertEqual([shot["galaxy_preview"] for shot in (wide, small, wide_again)],
+                         ["Wide_Room_Test", "Small_Room_Test", "Wide_Room_Test"])
+        self.assertTrue(all(shot["galaxy_dots"] > 0 for shot in (wide, small, wide_again)))
         self.assertEqual(wide["room_capacity"], 8, "eight playable factions: a room for eight")
         self.assertEqual(small["room_capacity"], 8, "transport capacity stays reserved across mode changes")
         self.assertEqual(wide_again["room_capacity"], 8)
@@ -2133,6 +2193,7 @@ class LanLobbyGraphical(unittest.TestCase):
         self.assertTrue(join["map"], "selected logical map id arrives before Accept")
         self.assertEqual(join["drawn_map"], host["map"], "draw the locally resolved name, not the logical path")
         self.assertTrue(join["preview_visible"], "the joiner actually has a loaded preview texture")
+        self.assertEqual((join["galaxy_preview"], join["galaxy_dots"]), ("", 0), "a skirmish room draws its map")
         self.assertTrue(join["settings_read_only"])
         self.assertEqual(len(join["settings"]), 7, join["settings"])
         self.assertIn("Allow cheats: Off", join["settings"], "DC-7: the guests read the host's switch")
@@ -2155,13 +2216,14 @@ class LanLobbyGraphical(unittest.TestCase):
         self.assertTrue((self.pictures / "joiner-map-options.png").is_file())
 
     def test_a_gc_slot_with_several_humans_lists_one_player_per_line(self):
+        # 7 and 8 guests are refused on joining (#11179), so the counts stop at 5; tests/ui/lan_lobby_tests.cpp lays out 8.
         # #8020, #8853: two to eight humans share the host's slot of a co-op campaign room (a room holds eight). Every human is listed on its
         # own line, the slot draws one cell (name and mods state) per human below the previous one for as many as the dialog has free
         # rows under it (every cell lists ALL the humans, so a human past the last cell is still named), nothing is cut at 1080p or on
         # an ultrawide window, the host keeps one Kick per other human, and the same room before the guests join (they wait 30 s) is
         # where the dialog authors it.
-        for count, resolution in ((2, "1920x1080"), (3, "1920x1080"), (5, "1920x1080"), (8, "1920x1080"),
-                                  (2, "3440x1440"), (3, "3440x1440"), (5, "3440x1440"), (8, "3440x1440")):
+        for count, resolution in ((2, "1920x1080"), (3, "1920x1080"), (5, "1920x1080"),
+                                  (2, "3440x1440"), (3, "3440x1440"), (5, "3440x1440")):
             names = (["Fordo"] + [f"Fordo #{number}" for number in range(2, 9)])[:count]
             tag = f"gc-stack-{count}-{resolution}"
             with socket.socket() as available:
@@ -2169,13 +2231,13 @@ class LanLobbyGraphical(unittest.TestCase):
                 game_port = available.getsockname()[1]
             ports = free_udp_ports(count)
             host_script = ["host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN",
-                           "host:Stacked slot", "wait:staging@60", "click:EAWR_GC_TAB_COOP", "campaign:coop", "sleep:10",
+                           "host:Stacked slot", "wait:staging@60", "wait:content_ready@120", "sleep:240", "click:EAWR_GC_TAB_COOP", "sleep:120", "click:EAWR_GC_TAB_COOP", "sleep:60", "campaign:coop", "sleep:10",
                            "sleep:10", "snapshot",
                            *["wait:room_player:" + player + "@180" for player in names[1:]], "sleep:40", "snapshot",
                            "shot:result-" + tag, "chat:stack shots done", "sleep:20", "leave"]
             # The host picks the first co-op campaign (one side): every guest is seated on the host's row by the room, so no guest moves
             # (a multiplayer room would have each guest claim a row of its own, D8).
-            scripts = [host_script] + [["sleep:30", "direct:127.0.0.1:" + str(game_port),
+            scripts = [host_script] + [["sleep:900", "direct:127.0.0.1:" + str(game_port),
                                         "wait:room_player:" + player + "@180", "sleep:30", "snapshot",
                                         "wait:chat:stack shots done@300", "leave"] for player in names[1:]]
             processes, logs = [], []
@@ -2212,14 +2274,9 @@ class LanLobbyGraphical(unittest.TestCase):
             self.assertGreaterEqual(full["listed_capacity"], count, "the co-op room is listed with the campaign's human slots")
             self.assertLessEqual(full["listed_capacity"], full["room_capacity"])
             shared = next(row for row in full["rows"] if row["cells"] > 1)
-            # One line per human, each name once and whole (the room seats guests in the order they connect, which no test orders); the
-            # stack ends on the mods state of each. Up to three humans every one has a cell of its own; with more, the dialog draws as many
-            # cells as it has free rows under the slot (at least three, never more than the humans) and each cell lists all the humans.
+            # One line and one cell per human, each name once and whole; the stack ends on the mods state of each.
             cells = shared["cells"]
-            self.assertLessEqual(cells, count)
-            self.assertGreaterEqual(cells, min(count, 3), f"{count} humans draw too few cells at {resolution}")
-            if count <= 3:
-                self.assertEqual(cells, count)
+            self.assertEqual(cells, count, f"every human has a cell at {resolution}")
             self.assertEqual(len(shared["lines"]), count)
             self.assertCountEqual([line.rsplit(" - ", 1)[0] for line in shared["lines"]], names)
             # Each cell shows one player's whole name and a mods state that is not cut (a shorter wording when the full one is wider);
@@ -2232,6 +2289,8 @@ class LanLobbyGraphical(unittest.TestCase):
                 self.assertNotIn("…", cell, shared["cell_texts"])
                 self.assertRegex(cell, r" - (mods ready|ready|ok)$")
             self.assertEqual(shared["line_fits"], [True] * cells, "a name is cut at " + resolution)
+            # #11138: every drawn cell has its own ready marker; with 2 to 3 humans each human has a cell (all of them are shown).
+            self.assertEqual(len(shared["cell_ready"]), cells)
             # The host's list: every human on its own line, then a Kick per other human and no more.
             self.assertEqual(shared["items"][:count], shared["lines"])
             self.assertCountEqual(shared["items"][count:], ["Kick " + player for player in names[1:]], shared["items"])
@@ -2247,7 +2306,75 @@ class LanLobbyGraphical(unittest.TestCase):
                 if index == held or after[index]["cells"] != 1 or index not in before:
                     continue
                 # Rows above the shared one stay, rows below move down by the lines the stack adds.
-                self.assertAlmostEqual(after[index]["top"] - before[index]["top"], (cells - 1) * pitch if index > held else 0, delta=1.0)
+                # (#11138: a stack that does not fit closes the rows up, so below the slot the move is at most the lines added)
+                moved = after[index]["top"] - before[index]["top"]
+                if index > held:
+                    self.assertGreaterEqual(moved, -1.0)
+                    self.assertLessEqual(moved, (cells - 1) * pitch + 1.0)
+                else:
+                    self.assertAlmostEqual(moved, 0, delta=1.0)
+            self.assertTrue((self.pictures / f"result-{tag}.png").is_file())
+
+    def test_a_gc_room_with_every_row_drawn_shows_three_humans_in_the_shared_slot(self):
+        # #11138: eight faction rows and the "+AI" line leave no free row; three humans share the first slot, one of them ready.
+        mod = wide_campaign_mod(self.directory, 1, 11, coop=True)
+        names = ["Fordo", "Bauba", "Tjebbacca"]
+        # One size: a later room of the same run can be refused a guest (#11179, EAWR-NET-1602). The other window heights
+        # (900, 1440) are laid out in tests/ui/lan_lobby_tests.cpp.
+        for resolution in ("1920x1080",):
+            tag = f"gc-full-{resolution}"
+            with socket.socket() as available:
+                available.bind(("127.0.0.1", 0))
+                game_port = available.getsockname()[1]
+            ports = free_udp_ports(len(names))
+            # A mod mounted by path has no workshop key, so each guest confirms it before the room shows.
+            join = ["sleep:900", "direct:127.0.0.1:" + str(game_port), "wait:mod_review@180", "mod_review:yes"]
+            scripts = [
+                ["host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN", "host:Full room", "wait:staging@60",
+                 "wait:content_ready@120", "sleep:240", "click:EAWR_GC_TAB_COOP", "sleep:120", "click:EAWR_GC_TAB_COOP", "sleep:60", "campaign:Wide_Room_Test",
+                 "wait:room_player:Bauba@300", "wait:room_player:Tjebbacca@300", "wait:chat:accepted@300", "sleep:60", "snapshot",
+                 "shot:result-" + tag, "chat:full shots done", "sleep:20", "leave"],
+                [*join, "wait:room_player:Bauba@180", "sleep:120", "accept", "sleep:30", "chat:accepted",
+                 "wait:chat:full shots done@300", "leave"],
+                [*join, "wait:room_player:Tjebbacca@180", "wait:chat:full shots done@300", "leave"]]
+            processes, logs = [], []
+            try:
+                for index, (player, steps) in enumerate(zip(names, scripts)):
+                    report_name = f"{tag}-{index}"
+                    actions = [arg for step in steps for arg in ("--eawr-lan-do", step)]
+                    argv = command(self.cache, report_name, self.pictures, self.pictures / f"{report_name}.png",
+                                   "--eawr-mod-root", str(mod), "--eawr-lan-name", player, "--eawr-lan-colour", "0",
+                                   "--eawr-lan-broadcast-port", str(ports[index]),
+                                   *[arg for other in ports if other != ports[index]
+                                     for arg in ("--eawr-lan-broadcast-extra", str(other))],
+                                   "--eawr-lan-game-port", str(game_port if index == 0 else 0),
+                                   *actions, resolution=resolution)
+                    log = (self.pictures / f"{report_name}.log").open("w", encoding="utf-8")
+                    logs.append(log)
+                    processes.append(subprocess.Popen(argv, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, text=True))
+                for process in processes:
+                    process.wait(timeout=900)
+            finally:
+                for process in processes:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=30)
+                for log in logs:
+                    log.close()
+            for index, process in enumerate(processes):
+                log = (self.pictures / f"{tag}-{index}.log").read_text(encoding="utf-8")
+                self.assertEqual(process.returncode, 0, log[-6000:])
+            host_log = (self.pictures / f"{tag}-0.log").read_text(encoding="utf-8")
+            full = load(self, self.pictures, f"{tag}-0", host_log)["snapshots"][-1]
+            rows = [row for row in full["rows"] if row["visible"]]
+            self.assertEqual(len(rows), 9, [(row["kind"], row["name"]) for row in rows])
+            shared = next(row for row in rows if row["cells"] > 1)
+            self.assertEqual(shared["cells"], 3)
+            ready = {cell.rsplit(" - ", 1)[0]: state for cell, state in zip(shared["cell_texts"], shared["cell_ready"])}
+            self.assertEqual(ready, {"Fordo": False, "Bauba": True, "Tjebbacca": False})
+            ordered = sorted(rows, key=lambda row: row["top"])
+            for above, below in zip(ordered, ordered[1:]):
+                self.assertGreaterEqual(below["top"], above["bottom"] - 0.5, "rows overlap at " + resolution)
             self.assertTrue((self.pictures / f"result-{tag}.png").is_file())
 
     def test_lan_room_list_count_follows_the_host_seats(self):

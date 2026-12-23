@@ -184,7 +184,7 @@ void BattleStoryText::service(godot::Node& host, const TacticalHud& hud, const d
         return;
     }
     const auto& look = *frame.look;
-    const viewer::galactic::StoryTextMetrics metrics{look.line_height, look.back_width};
+    const viewer::galactic::StoryTextMetrics metrics{look.line_height, look.back_width, look.text_offset_x, look.text_offset_y};
     const int pixels = std::max(1, presentation::ui::font_pixel_height(look.face.point_size, font_height));
     const auto wrap = viewer::galactic::story_text_placement(metrics, frame.space.scale, width, frame.cinematic, 0).wrap;
     std::vector<godot::Label*> placed;

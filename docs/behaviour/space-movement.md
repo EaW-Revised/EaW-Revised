@@ -201,6 +201,25 @@ destinations inside occupied space.
   retail arrival/interruption recording remains on the fidelity list; MV-41 is an explicit interim project
   decision rather than a claimed original-game fact. Moves without a final heading retain their existing
   planning, motion, hashes and replay bytes.
+- **MV-51** (debug build; data: the stock space maps' bounds records) Every move destination in a space battle is
+  held to the map's camera box in x and y and to -5000..5000 in z; the unit's position is never bounded. The camera
+  box is the one GS-10a names (`foc-tactical-ai.md`): the bounds record's own camera box, else its map box less 400
+  on each side in x and y. The debug build's space map load starts the map box at the cube of ±5000 and keeps it
+  unless the bounds record gives one, so a map without a map box in its record (no stock map) has ±4600; the AI
+  regions read the same box (GS-10a). It applies to every
+  order and every source alike (player, AI, script, abilities, destruction survivors): a move, an attack-move or
+  guard of a point, and an order aimed at a unit, whose point (the unit, its hardpoint, or where it was last seen)
+  is clamped, so a unit outside the box is followed only to the box edge. A group order clamps its point first and
+  spreads its members' slots around the clamped point; each member's own destination is clamped again when it
+  plans. Squadrons clamp the point they fly to, and an escort the unit's point it follows. A session built without
+  a map has no box and clamps nothing. The box is session content from the map, not replay or checkpoint data.
+- **MV-52** (debug build) A point is on the map when its x and y lie in the same camera box as MV-51, the low
+  edges included and the high edges not (x >= min and x < max, likewise y); height does not count. A destination
+  MV-51 holds to a high edge is therefore off the map, and one held to a low edge is on it. The path search
+  (AV-22), the open position search (AV-23), the slot walk (FM-05), the approach slots (OR-28) and the idle of a
+  craft without a team (squadrons WSQ-05) test points this way. A session without a map has no box, and every
+  point is on the map. A sliced search restored from a checkpoint takes the box from the session's map, not from
+  the checkpoint.
 
 ## Banking in turns
 
@@ -525,6 +544,18 @@ avoids other ships and static objects. Ships in other layers are invisible to it
   The hard extents are fields of the shared object type and read through one type-level accessor
   (debug build), so the ship, transport, station and buildable classes take this path: the synthetic
   loader test pins it for exactly those classes. The remaining space classes stay unqualified.
+  The debug build has two forms of the hard extents. The pair form above (both custom values when
+  both are set, else per axis the custom value or the box's half on the same axis: hard X from the
+  box's X half, the beam) is the footprint: the footprint box, the path finder and tracking
+  queries, the reinforcement sweep (WR-25, WR-26), hazard boxes, the fog multisample box (V-21),
+  team boxes and OR-03's approach distance read it. The single-axis form takes a missing custom
+  value from the box's other axis (hard X from the box's Y half, the length; hard Y from its X
+  half) and is read by the targeting range tests (A-07, AT-10, OR-04, the guard divert test) and
+  the beam range gate (WHE-58). With both custom values set the forms agree. Both are computed in
+  one place; the movement footprint holds the pair form, the combat type geometry both. Not
+  modelled: the debug build's other single-axis readers (formation radius and slot layout from
+  `Formation_Spacing`, the moving-versus-moving pass width and pass line, formation path
+  shortening, the path-around trim) have no counterpart in the remake.
 
 ### The search
 
@@ -625,6 +656,18 @@ avoids other ships and static objects. Ships in other layers are invisible to it
   within a rounding step of an obstacle's edge, or a ring whose 2π × radius / half extent lies
   within a rounding step of an integer, can therefore come out the other way. The plan's
   recorded target is the moved point.
+- **AV-22** (debug build: the step cost of the space path search; data: `OffMapCostPenalty`) A step whose end is off
+  the map (MV-52) is dropped when the search's start and destination are both on the map and either the step is
+  an end leg or its start lies farther from the search's start, in x and y, than the unit's soft radius times
+  `OccupationRadiusCoefficientSpace` plus the turn radius plus (maximum speed - start speed)² / (2 × acceleration)
+  plus 100. Otherwise its cost is multiplied by `OffMapCostPenalty` before the step factors of AV-12 and the
+  collision rule of AV-13. FoC authors 20; without the tag the debug build's initializer is 5 (debug build, the
+  game-constants reset). The original also drops every threat-aware step off the map; those steps are not
+  modelled (AV-U2). So a search near an edge keeps to the map once it is under way, and one that starts or ends
+  off it (a unit outside the box, or a destination MV-51 held to a high edge) may still cross it, at a higher cost.
+- **AV-23** (debug build: the free position search) A ring point off the map (MV-52) is skipped without a query.
+  A destination on a high edge (MV-51) therefore moves to the first open point of ring 1, 50 toward the unit in
+  FoC's data; one on a low edge stays where it is.
 
 Against the retail recordings (FoC debug build, fixed-force recorder, fog revealed, Coruscant):
 
@@ -656,10 +699,7 @@ Against the retail recordings (FoC debug build, fixed-force recorder, fog reveal
 - **AV-U3** (resolved by blocked move-target clipping, AV-19, and FM-05a) The nearest open position search runs for every
   space move and for the formation slot mapping (multi-select formation slots). Verified at runtime for single moves onto
   map objects (S-21); the slot mapping's calls have no recording (FM-U10).
-- **AV-U4** The map-edge rule (off-map steps cost 20 times more or are dropped) needs the map
-  bounds, which the session does not have; it is not modelled. For the same reason the
-  destination search (AV-19) does not drop points outside the map (FoC's
-  map-bounds test, E266-03), so a clipped point near a map edge can lie off the map.
+- **AV-U4** (resolved by AV-22 and AV-23) The map-edge rule of the path search and the open position search.
 - **AV-U5** Exhausted centre-path attempts retain the current point and stamp failure history
   (FC-68, debug build EFSW-06/07); they do not complete the formation. The shared planner
   distinguishes this outcome from the shorter-than-40-unit prelude, holds the unit at rest,
@@ -734,7 +774,8 @@ the ships of their layer that planned before them.
   A point is free when a square of half size the ship's radius, held there from the order's
   frame to frame 2^32, hits no tracked ship of its layer outside the group
   and no static object, and when no slot already mapped in the layer lies closer than the two
-  ships' radii (3D). When no point is free the ship takes the nearest open position to the
+  ships' radii (3D), and when the point is on the map (MV-52; debug build, the clear-position walk tests it after the
+  collision query). When no point is free the ship takes the nearest open position to the
   anchor (FM-05a). The slot has the target's height; the path keeps the ship's
   (MV-11). So each layer keeps its shape as seen from its centre, directions kept and spacing
   re-packed, and larger ships, with their larger radii, sit further out.
@@ -854,7 +895,7 @@ two Nebulon-Bs in a line.
   at the frame.
 - **FM-U2** (resolved by blocked move-target clipping, FM-05a) The nearest open position search moves a layer's first slot out
   of occupied space; no recording checks it yet (FM-U10).
-- **FM-U3** The map-bounds test of a slot is not applied (AV-U4).
+- **FM-U3** (resolved by FM-05 and AV-23) The map-bounds test of a slot.
 - **FM-U4** A moving ship whose current path ends before its planning frame stops there; FoC lets
   it continue its last motion at its walk speed until then (an idle destination, not modelled like
   U-04).

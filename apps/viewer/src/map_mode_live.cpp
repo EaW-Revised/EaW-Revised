@@ -7,6 +7,7 @@
 #include "battle_content.hpp"
 #include "map_mode.hpp"
 #include "map_mode_internal.hpp"
+#include "galactic/advisor_duration.hpp"
 #include "frame_diag.hpp"
 #include "debug_id_input.hpp"
 #include "perf_movers.hpp"
@@ -122,8 +123,8 @@ namespace {
 
 } // namespace
 
-void MapMode::stop_story_music() {
-    if (state_->battle_audio) state_->battle_audio->script_audio({0, "Stop_All_Music", {}});
+void MapMode::story_music(const char* call) {
+    if (state_->battle_audio) state_->battle_audio->script_audio({0, call, {}});
 }
 
 void MapMode::close_requested() {
@@ -1148,6 +1149,11 @@ std::optional<int> MapMode::process(const double delta) {
         for (const auto& call : state.live_session->take_presentation_calls()) {
             // OPC-18: a script's highlight marker (words: the object, 1 or 0, the height as raw fixed point).
             if (state.battle && state.battle->script_highlight(call)) continue;
+            // WGUI-115: a script's Game_Message is urgent advisor text.
+            if (call.name == "Game_Message") {
+                if (state.hud && !call.arguments.empty()) state.hud->advisor_message(call.arguments[0]);
+                continue;
+            }
             const auto raw = [](const std::string& word) {
                 return static_cast<double>(std::strtoll(word.c_str(), nullptr, 10)) / static_cast<double>(sim::math::Fixed::scale);
             };
@@ -1163,6 +1169,18 @@ std::optional<int> MapMode::process(const double delta) {
             && state.live_session->phase() != LiveSessionView::Phase::ready))) {
         state.battle_audio->add_script_sound_drops(state.live_session->take_sound_drops());
         for (const auto& call : state.live_session->take_sound_calls()) state.battle_audio->script_audio(call);
+    }
+    if (state.hud && state.live_session) {
+        if (!state.advisor_character_seconds) {
+            state.advisor_character_seconds = -1.0; // no popup without a valid GameConstants duration
+            if (state.filesystem)
+                if (const auto constants = data::load_document(*state.filesystem, "data/xml/gameconstants.xml"))
+                    for (const auto& child : constants.value().root.children)
+                        if (core::iequals(child.name, "Advisor_Hint_Duration"))
+                            state.advisor_character_seconds = viewer::galactic::advisor_hint_duration(child.raw_text).value_or(-1.0);
+        }
+        if (*state.advisor_character_seconds >= 0 && state.hud->service_advisor(delta, *state.advisor_character_seconds)
+            && state.battle_audio) state.battle_audio->advisor_urgent();
     }
     if (state.battle_story_text && state.perf_host && state.hud) {
         auto* hud = state.hud.get();

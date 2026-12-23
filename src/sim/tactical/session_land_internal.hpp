@@ -25,6 +25,11 @@ class LandSpawnFilter final : public LandPlacementFilter {
 public:
     struct Body { math::Vec2 position; math::Fixed radius; };
     std::vector<Body> bodies;
+    // LC-43 already checked the hard boxes of peers in the admitted layout. Their
+    // soft circles still block any fallback search away from an admitted slot.
+    std::vector<math::Vec2> unload_slots;
+    std::vector<Body> exact_peers;
+    std::optional<math::Vec2> admitted;
     math::Fixed radius;
     static bool overlaps(const Body& a, const Body& b) {
         math::Vec2 delta;
@@ -35,6 +40,10 @@ public:
             || distance < sum;
     }
     bool rejects(const math::Vec2 position) const override {
+        if (!admitted || position != *admitted) {
+            for (const auto& body : exact_peers)
+                if (overlaps({position, radius}, body)) return true;
+        }
         for (const auto& body : bodies)
             if (overlaps({position, radius}, body)) return true;
         return false;
@@ -48,6 +57,115 @@ namespace eawr::sim::tactical::session_detail {
 // Remake work policy, independent of machine speed and the retail graph's units.
 inline constexpr std::uint64_t land_session_path_budget = 4096;
 inline constexpr std::uint64_t land_session_path_slice = 256;
+
+// Section 27. Append alternatives only: the archive writes the variant index as the kind tag.
+// Each payload owns its fields and restore invariants. A death after ability service can leave
+// an id absent from the live roster until the next service.
+struct LandTelekinesis {
+    EntityId caster{}, target{};
+    std::uint64_t started{}, next_damage{};
+    [[nodiscard]] bool valid(std::uint64_t tick) const {
+        return caster != invalid_entity_id && target != invalid_entity_id && caster != target
+            && started <= tick && next_damage >= tick && next_damage > started;
+    }
+    friend bool operator==(const LandTelekinesis&, const LandTelekinesis&) = default;
+};
+struct LandWhirlwind {
+    EntityId caster{};
+    std::uint64_t started{};
+    std::vector<EntityId> damaged; // ascending, once per cast
+    [[nodiscard]] bool valid(std::uint64_t tick) const {
+        if (caster == invalid_entity_id || started > tick) return false;
+        EntityId previous{};
+        for (const auto id : damaged) {
+            if (id == invalid_entity_id || id == caster || id <= previous) return false;
+            previous = id;
+        }
+        return true;
+    }
+    friend bool operator==(const LandWhirlwind&, const LandWhirlwind&) = default;
+};
+struct LandStunWave {
+    LandWhirlwind wave;
+    [[nodiscard]] bool valid(std::uint64_t tick) const { return wave.valid(tick); }
+};
+struct LandStunned {
+    EntityId unit{};
+    std::uint64_t until{};
+    [[nodiscard]] bool valid(std::uint64_t tick) const { return unit && until >= tick; }
+};
+struct LandDrain {
+    LandWhirlwind victims; // cast tick and the fixed set gathered on activation
+    bool charged{};
+    [[nodiscard]] bool valid(std::uint64_t tick) const {
+        return victims.valid(tick) && !victims.damaged.empty();
+    }
+};
+// WLAB-33/34: the passenger is the individual thief, even when a company issued
+// the order. The captured vehicle owns its eject timer in the normal ability slot.
+struct LandVehicleTheft {
+    EntityId thief{}, vehicle{};
+    TypeId original{};
+    std::uint64_t started{};
+    [[nodiscard]] bool valid(std::uint64_t tick) const {
+        return thief != invalid_entity_id && vehicle != invalid_entity_id && thief != vehicle && original && started <= tick;
+    }
+    friend bool operator==(const LandVehicleTheft&, const LandVehicleTheft&) = default;
+};
+struct LandEarthquake {
+    LandTelekinesis channel;
+    [[nodiscard]] bool valid(std::uint64_t tick) const { return channel.valid(tick); }
+};
+struct LandMelee {
+    EntityId caster{}, target{};
+    std::uint32_t handler{};
+    std::uint64_t started{};
+    math::Fixed facing{};
+    bool attached{};
+    [[nodiscard]] bool valid(std::uint64_t tick) const {
+        return caster && target && caster != target && started <= tick;
+    }
+};
+// WLAB-67: lock the command root, but keep the individual animation owner.
+struct LandHack {
+    EntityId root{}, member{}, target{};
+    std::uint64_t finish{};
+    [[nodiscard]] bool valid(std::uint64_t tick) const {
+        return root && member && target && member != target && root != target && finish >= tick;
+    }
+    friend bool operator==(const LandHack&, const LandHack&) = default;
+};
+// A permanent ownership change outlives the source of the conversion.
+struct LandConversion {
+    EntityId object{};
+    TypeId original{};
+    PlayerId owner{};
+    std::uint64_t started{};
+    [[nodiscard]] bool valid(std::uint64_t tick) const { return object && original && started <= tick; }
+    friend bool operator==(const LandConversion&, const LandConversion&) = default;
+};
+// LR11-20: one delayed confusion per candidate team, with an independent end frame.
+struct LandConfusion {
+    EntityId caster{}, root{}, leader{};
+    std::uint64_t arrival{}, finish{};
+    bool applied{};
+    [[nodiscard]] bool valid(std::uint64_t tick) const {
+        return caster && root && leader && caster != leader && arrival < finish && finish >= tick
+            && (applied ? arrival < tick : arrival >= tick);
+    }
+    friend bool operator==(const LandConfusion&, const LandConfusion&) = default;
+};
+// LR11-24: the counters count handler steps, not elapsed seconds.
+struct LandCable {
+    EntityId caster{}, target{}, root{};
+    std::uint64_t started{}, release{};
+    [[nodiscard]] bool valid(std::uint64_t tick) const {
+        return caster && target && root && caster != target && started <= tick && (!release || release >= tick);
+    }
+    friend bool operator==(const LandCable&, const LandCable&) = default;
+};
+using LandOngoingEffect = std::variant<LandTelekinesis, LandWhirlwind, LandStunWave, LandStunned, LandDrain, LandVehicleTheft,
+    LandEarthquake, LandMelee, LandHack, LandConversion, LandConfusion, LandCable>;
 
 struct LandCombatState {
     std::map<EntityId, std::pair<EntityId, std::uint64_t>> targets;
@@ -230,8 +348,8 @@ struct LandDirectCount {
     }
 };
 
-// Keep the type/owner pair interface for movement and combat. Only a verified
-// command object carries a slot, so losing its last member can retire it once.
+// Keep the type/owner pair interface for movement and combat. Direct wrappers
+// and every console-created body and wrapper retire their correction once.
 struct LandObjectBinding {
     TypeId first;
     PlayerId second;
@@ -338,6 +456,22 @@ struct LandSession final {
     // ascending unit id. Saved state (section 18). An entry older than the window is dropped when the scan runs, so the map
     // holds only units that are Force disabled now or were on the previous tick.
     std::map<EntityId, std::uint64_t> force_disable_stamps;
+    std::vector<LandOngoingEffect> ongoing_effects; // activation order
+    [[nodiscard]] bool held_by_attack(EntityId id) const {
+        for (const auto& effect : ongoing_effects) {
+            if (const auto* strike = std::get_if<LandMelee>(&effect);
+                strike && (strike->caster == id || (strike->attached && strike->target == id))) return true;
+            if (const auto* quake = std::get_if<LandEarthquake>(&effect); quake && quake->channel.caster == id) return true;
+            if (const auto* stun = std::get_if<LandStunned>(&effect); stun && stun->unit == id) return true;
+            if (const auto* drain = std::get_if<LandDrain>(&effect); drain && !drain->charged && drain->victims.caster == id) return true;
+            if (const auto* hold = std::get_if<LandTelekinesis>(&effect);
+                hold && (hold->target == id || hold->caster == id)) return true;
+        }
+        return false;
+    }
+    struct AttackHit { EntityId target{}; PlayerId owner{}; math::Fixed amount{}; };
+    std::vector<std::pair<EntityId, EntityId>> lightning; // command to same-tick impact
+    std::vector<AttackHit> attack_hits; // transient, drained by the same tick's impact journal
     // WLAB-16/17 (#3239): the non-default ability motion records, ascending unit id. Saved state (section 19). A record is
     // erased when it returns to the default (undeploy); a dead unit's record stays (nothing reads it).
     std::map<EntityId, LandAbilityMotion> ability_motion;
@@ -352,7 +486,7 @@ struct LandSession final {
     }
     std::map<EntityId, LandObjectBinding> bindings; // derived, never archived
     std::vector<LandDirectCount> direct_counts;
-    void lose_direct_wrapper(EntityId id, std::uint64_t completed) {
+    void retire_production_exclusion(EntityId id, std::uint64_t completed) {
         const auto found = bindings.find(id);
         if (found == bindings.end() || found->second.direct_slot == LandObjectBinding::no_slot) return;
         auto& total = direct_counts[found->second.direct_slot];
@@ -374,16 +508,20 @@ struct LandSession final {
     // Retained canonical-encoding scratch, never state: per-partition record bytes (worker phase) and the
     // previous tail size. Cleared and refilled every tick; capacity persists so the tick does not allocate.
     using EncodedParts = std::array<std::vector<std::uint8_t>, tick_partition_count>;
-    EncodedParts occupation_parts, squad_parts, member_parts, contact_parts, unit_parts;
+    EncodedParts occupation_parts, squad_parts, member_parts, walker_parts, contact_parts, unit_parts;
     // Pure-query scratch, one retained crossing buffer per projectile partition.
     std::array<std::vector<math::Fixed>, tick_partition_count> projectile_crossings;
     math::Fixed target_query_margin{}; // derived once from immutable combat geometry
     // Derived from immutable bindings, including on restore. No per-tick orientation history.
-    struct MemberClearance { math::Fixed height, length, width; bool from_water, flying; };
+    struct MemberClearance { math::Fixed height, length, width; bool from_water, flying; math::Fixed loiter, strafe; };
     [[nodiscard]] bool pose_deployment(UnitState& state, const LandMovingMember& member) const;
-    [[nodiscard]] bool pose_member(UnitState& state, const LandMovingMember& member, bool grounded) const;
+    [[nodiscard]] bool pose_member(UnitState& state, const LandMovingMember& member, bool grounded,
+        const math::Vec3* flight_origin = nullptr) const;
     std::map<TypeId, MemberClearance> member_clearance;
     std::vector<EntityId> ground_transfers; // scratch, sorted before partitioned publication
+    bool loiters{};                         // #10877: a company has a flyer with a loiter speed
+    std::vector<math::Fixed> loiter_steps;  // scratch, one per movement member
+    std::vector<std::optional<LandAttackRun>> attack_runs; // scratch, LR6-18, parallel to loiter_steps
     std::size_t canonical_size_hint{};
     explicit LandSession(LandSessionContent source, LandOccupancy field)
         : content(std::move(source)), occupancy(std::move(field)) {
@@ -398,7 +536,10 @@ struct LandSession final {
                 const bool flying = core::iequals(members[i].locomotor, "FLYING_LOCOMOTOR");
                 if (!flying && !core::iequals(members[i].locomotor, "WALK_LOCOMOTOR")) continue;
                 member_clearance.emplace(binding.members[i].type,
-                    MemberClearance{height, length, width, !flying && rows[i].clearance_from_water, flying});
+                    MemberClearance{height, length, width, !flying && rows[i].clearance_from_water, flying,
+                        flying ? rows[i].loiter_speed.value_or(math::Fixed{}) : math::Fixed{},
+                        rows[i].strafe_distance.value_or(math::Fixed{})});
+                loiters = loiters || (flying && rows[i].loiter_speed && rows[i].loiter_speed->raw() > 0);
             }
         }
     }
@@ -409,7 +550,8 @@ struct LandSession final {
 // body, so a squad can walk onto it and use it. A root the death commit erased, or a pad whose building is gone, is not one, so
 // it leaves discovery and the swept pair guard on the next movement step, and the retained rows that name it resolve at the
 // next contact service. False when a pose is out of range.
-[[nodiscard]] bool land_refresh_pads(LandSession& land, const std::map<EntityId, PadState>& pad_states);
+[[nodiscard]] bool land_refresh_pads(LandSession& land, const std::map<EntityId, PadState>& pad_states,
+    std::span<const LiveUnit> live);
 
 // WLAB-16 (#7084, land_jump.cpp): whether a member of the movement squad `squad` is jumping (waiting for the lift-off with a
 // flight row, flying or coming down). Such a squad takes no order until it has landed.

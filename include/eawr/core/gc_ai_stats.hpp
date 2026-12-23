@@ -36,6 +36,10 @@ namespace eawr::gc_profile {
 enum class Copy : std::size_t {
     view_fleets, view_actors, view_detached, view_economy, view_control, view_production, view_observer, view_originals,
     view_blockers, view_victory, view_events, view_observations, view_income, view_assemble,
+    // Inside view_income: the incremental basis projection, and the income order reconcile.
+    view_income_basis, view_income_order,
+    // A shadow purchase's private gather of the income sources (the copy of the income schema and the projection).
+    shadow_purchase_income,
     lane_refresh_population, lane_refresh_invasions, lane_refresh_income_edges, lane_refresh_production_players, lane_refresh_base_credits,
     shadow_base_income, shadow_income_edges, shadow_graph,
     count
@@ -44,6 +48,7 @@ inline constexpr std::size_t copy_count = static_cast<std::size_t>(Copy::count);
 inline constexpr std::array<std::string_view, copy_count> copy_names{
     "view_fleets", "view_actors", "view_detached", "view_economy", "view_control", "view_production", "view_observer", "view_originals",
     "view_blockers", "view_victory", "view_events", "view_observations", "view_income", "view_assemble",
+    "view_income_basis", "view_income_order", "shadow_purchase_income",
     "lane_refresh_population", "lane_refresh_invasions", "lane_refresh_income_edges", "lane_refresh_production_players", "lane_refresh_base_credits",
     "shadow_base_income", "shadow_income_edges", "shadow_graph"};
 struct CopyValues { std::uint64_t calls{}, rows{}, bytes{}, ns{}; };
@@ -131,6 +136,7 @@ public:
         const std::lock_guard lock(mutex_);
         open_.clear(); open_phase_ = {};
         open_steps_ = 0; open_step_makespan_ns_ = {};
+        step_mark_ = std::chrono::steady_clock::now(); open_longest_step_ = {};
     }
     // One AI step (one virtual tick of the window: the services of every faction, the ordered merge and the tail) ended.
     // The factions' chain time since the previous step boundary is that step's per-faction time: the makespan of those chains on 4 and 8
@@ -140,13 +146,21 @@ public:
         if (!enabled.load(std::memory_order_relaxed)) return;
         const std::lock_guard lock(mutex_);
         std::vector<std::uint64_t> durations;
+        StepSample step;
         for (auto& [player, window] : open_) {
             const auto now = window.total_ns + window.pump_ns;
             const auto took = now - window.step_base_ns;
             window.step_base_ns = now;
             if (took) durations.push_back(took);
+            step.chains_ns += took;
+            if (took > step.largest_ns) { step.largest_ns = took; step.largest_player = player; }
         }
         ++open_steps_;
+        const auto mark = std::chrono::steady_clock::now();
+        step.ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(mark - step_mark_).count());
+        step.index = open_steps_;
+        step_mark_ = mark;
+        if (step.ns > open_longest_step_.ns) open_longest_step_ = step;
         if (!durations.empty())
             for (std::size_t k = 0; k < step_bound_threads.size(); ++k) open_step_makespan_ns_[k] += makespan(durations, step_bound_threads[k]);
     }
@@ -208,6 +222,7 @@ public:
             durations.push_back(chain_ns);
         }
         faction_sum_ns_ += sum; faction_largest_ns_ += largest; lua_sum_ns_ += lua_sum;
+        if (body_ns > longest_window_.body_ns) longest_window_ = {body_ns, sum, open_steps_, windows_, open_longest_step_};
         if (sum) {
             keep(largest_share_, static_cast<double>(largest) / static_cast<double>(sum));
             keep(lua_share_, static_cast<double>(lua_sum) / static_cast<double>(sum));
@@ -334,6 +349,16 @@ public:
                  << "; factions with at least 10% of the window's chain time p50 " << fixed(percentile(busy_factions_, 0.5)) << " min " << fixed(percentile(busy_factions_, 0.0))
                  << " max " << fixed(percentile(busy_factions_, 1.0));
             lines.push_back(busy.str());
+            if (longest_window_.body_ns) {
+                const auto ms = [](std::uint64_t ns) { return static_cast<double>(ns) / 1.0e6; };
+                const auto& window = longest_window_;
+                TextLine longest;
+                longest << "ai-longest-window: window " << window.window << " body " << ms(window.body_ns) << " ms, " << window.steps
+                        << " steps, faction chains " << ms(window.chains_ns) << " ms; its longest step " << window.step.index << ": "
+                        << ms(window.step.ns) << " ms, chains " << ms(window.step.chains_ns) << " ms, largest faction "
+                        << window.step.largest_player << " " << ms(window.step.largest_ns) << " ms";
+                lines.push_back(longest.str());
+            }
             TextLine line;
             line << "ai-step-bound: forking the factions at every AI step (" << fixed(percentile(steps_, 0.5)) << " steps per window p50) vs once per window; serial share of the body"
                  << " (body minus all chain time) p50 " << fixed(percentile(serial_share_, 0.5) * 100.0) << "% p99 " << fixed(percentile(serial_share_, 0.99) * 100.0) << "%;";
@@ -416,6 +441,7 @@ public:
         for (std::size_t k = 0; k < step_bound_threads.size(); ++k) { window_gain_[k].clear(); step_gain_[k].clear(); step_kept_[k].clear(); }
         step_body_sum_ns_ = window_fork_ns_ = step_fork_ns_ = {};
         open_steps_ = 0; open_step_makespan_ns_ = {};
+        open_longest_step_ = {}; longest_window_ = {};
         lua_sum_ns_ = bound_sum_ns_ = 0; bound_makespan_ns_ = {}; resident_delta_ = private_delta_ = 0;
         available_sum_ns_ = available_ticks_ = window_ticks_ = 0;
         windows_ = lane_windows_ = retried_ = joins_ = joins_waited_ = wait_sum_ns_ = wait_max_ns_ = 0;
@@ -503,6 +529,12 @@ private:
     // The open window's steps (virtual ticks closed by step_end) and the sum over the steps of each step's makespan (per column of step_bound_threads).
     std::uint64_t open_steps_{};
     std::array<std::uint64_t, 3> open_step_makespan_ns_{};
+    // The longest step of the open window, and the longest window seen with its longest step (wall time, chain time).
+    struct StepSample { std::uint64_t ns{}, chains_ns{}, largest_ns{}, largest_player{}, index{}; };
+    struct WindowSample { std::uint64_t body_ns{}, chains_ns{}, steps{}, window{}; StepSample step; };
+    std::chrono::steady_clock::time_point step_mark_{};
+    StepSample open_longest_step_;
+    WindowSample longest_window_;
     // Per finished window: factions with chain time, factions with at least a tenth of the window's chain time, the serial share of the
     // body, the steps; and per column the body gain with one fork per window and with one per step, and what the per-step fork keeps of
     // the per-window fork's saved time. The *_ns_ sums are over the windows that had steps.

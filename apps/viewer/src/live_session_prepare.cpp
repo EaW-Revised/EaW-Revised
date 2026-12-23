@@ -14,6 +14,7 @@
 
 #include "battle_source_internal.hpp"
 #include "battle_source_draw.hpp"
+#include "eawr/presentation/live/land_console.hpp"
 #include "eawr/presentation/live/live_units.hpp"
 #include "eawr/presentation/ui/beacon_placement.hpp"
 #include "eawr/presentation/ui/production.hpp"
@@ -210,20 +211,13 @@ void LiveSessionView::prepare_console_names(const vfs::Vfs& filesystem, const da
     console_words_.passive = data::ui::to_utf8(lookup.text("TEXT_EAWR_CONSOLE_ROLE_PASSIVE"));
     console_words_.team = data::ui::to_utf8(lookup.text("TEXT_EAWR_CONSOLE_ROLE_TEAM"));
     console_words_.credits = data::ui::to_utf8(lookup.text("TEXT_EAWR_CONSOLE_CREDITS_WORD"));
-    const auto trimmed = [](std::string_view text) {
-        const auto first = text.find_first_not_of(" \t\r\n");
-        return first == std::string_view::npos ? std::string_view{} : text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
+    const auto read_name = [&](const std::string& id) {
+        auto text = live::console_type_label(catalog, lookup, id);
+        if (!text.empty()) console_type_display_.emplace(id, std::move(text));
     };
-    if (tables_) for (const auto& type : tables_->units) {
-        const auto resolved = catalog.resolve(type.id, data::Category::game_object);
-        if (!resolved) continue;
-        const auto* field = resolved.value().value("Text_ID");
-        if (field == nullptr) continue;
-        const auto key = trimmed(field->value.raw_text);
-        if (key.empty() || !lookup.contains(key)) continue;
-        auto text = data::ui::to_utf8(lookup.text(key));
-        if (text.find_first_not_of(" \t\r\n") != std::string::npos) console_type_display_.emplace(type.id, std::move(text));
-    }
+    if (tables_) for (const auto& type : tables_->units) read_name(type.id);
+    // A land company names the command. Its physical members have separate unit rows.
+    if (land_content_) for (const auto& binding : land_content_->land.companies) read_name(binding.company.id);
     if (setup_) for (const auto& player : setup_->players) {
         const auto faction = player_faction(player.player_id);
         if (faction.empty()) continue;

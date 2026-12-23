@@ -90,7 +90,7 @@ core::Result<PlanetGraph> PlanetGraph::build(const std::span<const Planet> plane
             return invalid<PlanetGraph>("graph duplicate route endpoints are unverified");
         graph.largest_factor_ = std::max(*graph.largest_factor_, route.hs_speed_factor);
     }
-    // Setup-only serial pair enumeration, outside the tick; ascending IDs and edges (WGM-16).
+    // Setup-only serial pair enumeration, outside the tick; nodes ascend by ID, each connection list runs newest planet first (WGM-16).
     for (std::size_t i = 0; i < graph.nodes_.size(); ++i) {
         for (std::size_t j = i + 1; j < graph.nodes_.size(); ++j) {
             ++graph.work_.pairs_tested;
@@ -108,6 +108,9 @@ core::Result<PlanetGraph> PlanetGraph::build(const std::span<const Planet> plane
             graph.work_.directed_edges += 2;
         }
     }
+    // WGM-16: the engine takes its planet objects newest first and appends each connection to both ends,
+    // so every list runs from the last-created planet to the first. Identities follow creation order.
+    for (auto& node : graph.nodes_) std::reverse(node.edges.begin(), node.edges.end());
     return core::Result<PlanetGraph>::success(std::move(graph));
 }
 const GraphNode* PlanetGraph::node(const PlanetId id) const noexcept {

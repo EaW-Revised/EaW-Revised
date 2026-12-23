@@ -46,11 +46,14 @@ func _process(_delta):
     if HOST and not applied:
         for node in root.find_children("*", "", true, false):
             if node is BaseButton and node.is_visible_in_tree() and not node.disabled:
-                # The checkpoint panel holds its summary, one saved-seat combo per peer, and Apply.
+                # The checkpoint panel holds its summary, the saved-seat combos (one per peer, in CheckpointSeatScroll), and Apply.
                 var seat_combos = 0
                 var summaries = 0
                 for sibling in node.get_parent().get_children():
                     seat_combos += int(sibling.get_class() == "EawrUiCombo")
+                    if sibling.name == "CheckpointSeatScroll":  # #11138: the seat combos scroll inside this container
+                        for row in sibling.get_child(0).get_children():
+                            seat_combos += int(row.get_class() == "EawrUiCombo")
                     summaries += int(sibling.name == "CheckpointSummary")
                 if node.get_class() == "EawrUiButton" and seat_combos == COMBOS and summaries == 1:
                     applied = true

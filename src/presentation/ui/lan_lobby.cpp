@@ -495,6 +495,39 @@ std::size_t staging_row_count(const std::span<const std::string> gadget_ids) {
     return count;
 }
 
+GalacticRowStack galactic_row_stack(const std::span<const float> authored_top, const float box,
+                                    const std::span<const std::size_t> humans) {
+    GalacticRowStack stack;
+    const std::size_t places = std::min(humans.size(), authored_top.size());
+    std::size_t units = 0;
+    for (std::size_t place = 0; place < places; ++place) {
+        stack.cells.push_back(std::max<std::size_t>(1U, humans[place]));
+        units += stack.cells.back();
+    }
+    const bool fits = units <= authored_top.size();
+    if (authored_top.size() >= 2U) stack.step = authored_top[1] - authored_top[0];
+    float height = box;
+    if (!fits && units >= 2U) {
+        // A gap of a twenty-fifth of the step stays between two boxes at every window height.
+        constexpr float fill = 0.96F;
+        const float band = authored_top.back() + box - authored_top.front(); // nothing is drawn under the last row
+        float step = (band - box) / static_cast<float>(units - 1U);
+        if (step * fill < box) {
+            step = band / (static_cast<float>(units - 1U) + fill);
+            height = step * fill;
+        }
+        stack.step = step;
+    }
+    if (box > 0.0F) stack.scale = height / box;
+    std::size_t used = 0;
+    for (std::size_t place = 0; place < places; ++place) {
+        // While everything fits, rows keep the dialog's own places (they are not evenly spaced).
+        stack.top.push_back(fits ? authored_top[used] : authored_top.front() + static_cast<float>(used) * stack.step);
+        used += stack.cells[place];
+    }
+    return stack;
+}
+
 std::optional<std::size_t> galactic_row_at(const std::span<const std::size_t> order, const std::size_t slot) noexcept {
     if (slot >= order.size()) return std::nullopt;
     return order[slot];

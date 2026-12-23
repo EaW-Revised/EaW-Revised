@@ -44,6 +44,10 @@ std::string_view battle_cursor(const CursorInput& input) noexcept {
     }
     if (input.placing) return input.placement_valid ? "POINTER_REINFORCEMENTS_LANDING_POINT" : "POINTER_CANT_MOVE";
     if (input.repair) return "POINTER_REPAIR_HARDPOINT";
+    if (!input.ctrl && !input.alt && input.mode == OrderMode::none) {
+        if (input.garrison_out) return "POINTER_GARRISON_OUT";
+        if (input.garrison_in) return "POINTER_GARRISON_IN";
+    }
     if (input.own_selection && input.hostile) return "POINTER_ATTACK";
     if ((input.selectable || input.movable_selection) && (input.mode == OrderMode::guard || (input.ctrl && input.alt)))
         return "POINTER_GUARD";

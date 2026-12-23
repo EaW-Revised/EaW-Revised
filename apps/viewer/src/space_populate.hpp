@@ -36,6 +36,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <tuple>
 #include <vector>
 
 namespace eawr::battle { struct BattleStart; }
@@ -156,6 +157,7 @@ public:
     // classification of the ships (model decode, scene build, the textures each drawn surface asks for) and a session-long
     // scene::TexturePrefetch decodes those textures; append_live_ships then takes them while a ticket is in use.
     [[nodiscard]] std::uint64_t arrival_ahead_begin(const vfs::Vfs& filesystem, std::span<const Options::PlacedShip> ships) override;
+    void prefetch_textures(GodotRenderer& renderer, const std::set<std::string>& objects) const override;
     [[nodiscard]] AheadState arrival_ahead_poll(std::uint64_t ticket) override;
     void arrival_ahead_use(std::uint64_t ticket, bool on) override;
     void arrival_ahead_release(std::uint64_t ticket) override;
@@ -205,8 +207,14 @@ public:
     // #81: the clip a live ship with PlacedShip::clip bound at compose; null
     // when it has none or it did not bind (the report says why).
     [[nodiscard]] const animation::Player* live_clip(std::size_t ship, bool alternate = false) const noexcept override;
+    [[nodiscard]] std::optional<animation::ClipPosition> capture_point_clip(std::size_t ship, bool transition,
+        std::string_view faction, std::uint32_t pick, double tick) override;
+    [[nodiscard]] std::string capture_point_state(std::size_t ship) const override;
+    // WBP-55: a capture point's clips show and hide its model proxies, so its emitters run on them.
+    [[nodiscard]] bool live_capture_point(std::size_t ship) const noexcept { return capture_clips_.contains(ship); }
     [[nodiscard]] const animation::Player* live_build_clip(std::size_t ship) const noexcept;
     [[nodiscard]] const animation::Player* land_clip(std::size_t ship, std::size_t type) const noexcept override;
+    [[nodiscard]] const std::string* land_clip_stem(std::size_t ship, std::size_t type) const noexcept override;
     [[nodiscard]] std::span<const animation::BonePose> land_death_source(sim::EntityId entity,
         std::size_t ship, std::size_t type, std::size_t clone) const noexcept override;
     [[nodiscard]] std::optional<animation::ClipPosition> land_idle_position(std::size_t ship, std::uint64_t tick) const noexcept override;
@@ -532,6 +540,8 @@ private:
     void rebuild_piece_index();
     void append_piece_index(std::size_t first_piece, std::size_t first_clip);
     void refresh_instances(const particles::StepExecutor* workers = nullptr);
+    // Fills frame_pieces_ with the pieces the shown ships and the map own (PopulationIndex::gather).
+    void gather_frame_pieces();
     [[nodiscard]] std::size_t hidden_decals(std::size_t decision) const;
 
     Options options_;
@@ -560,6 +570,7 @@ private:
     std::vector<std::uint8_t> compose_errors_;
     std::vector<std::uint8_t> piece_visibility_;
     std::vector<std::uint8_t> piece_counts_;
+    std::vector<std::size_t> frame_pieces_;
     std::vector<sim::RenderInstance> instances_;
     struct FogPiece {
         sim::EntityId source{};
@@ -653,6 +664,9 @@ private:
     // Idle clips bound once per (model, clip) for the population's life, like clips_ they index.
     struct IdleClipBinding final { std::optional<std::size_t> clip; std::string status; };
     std::map<std::pair<std::string, std::string>, IdleClipBinding> idle_clip_bindings_;
+    // Live clips (a ship's own clip, a land unit's clips) bound once per (model path, clip path, rate rule), like the idle ones.
+    struct LiveClipBinding final { std::optional<std::size_t> clip; std::string status; };
+    std::map<std::tuple<std::string, std::string, bool>, LiveClipBinding> live_clip_bindings_;
     // Each attached model owns its own skeleton; hardpoint indices follow HardPoints.
     space::ComposeSlotPages<std::map<std::uint32_t, TurretBinding>> hardpoint_turret_bindings_;
     space::ComposeSlotPages<std::optional<TurretBinding>> parent_hardpoint_turret_bindings_;
@@ -714,6 +728,17 @@ private:
     std::vector<std::array<std::optional<std::size_t>, 119>> land_clips_;
     std::vector<std::optional<IdlePlacement>> land_idle_;
     std::map<std::pair<std::string, std::string>, std::size_t> land_clip_bindings_;
+    std::map<std::size_t, std::string> land_clip_stems_; // clip index -> lowercase .ala stem, node-stable
+    // WBP-55: the faction clips of each capture point ship, by variant (null: that one did not bind).
+    struct CapturePointClips final {
+        std::vector<std::pair<std::string, std::uint32_t>> factions; // Faction_Anim_Subindex rows
+        std::vector<std::shared_ptr<const animation::Player>> idle, transition;
+        std::shared_ptr<const animation::Player> current;
+        double since{}; // the tick the current clip started
+    };
+    std::map<std::size_t, CapturePointClips> capture_clips_;
+    bool bind_capture_point_clips(ComposeContext& context, std::size_t ship, const scene::Placement& placement,
+        const assets::Model& model);
     std::vector<LiveClipInstance> live_clip_instances_;
     struct HeldClip {
         animation::ClipPosition position;

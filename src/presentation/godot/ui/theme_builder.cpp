@@ -166,8 +166,8 @@ namespace {
 
 // One engine image per atlas file (#8579): the first screen decodes it, later screens of the same file (same
 // source, layer and stored bytes, so another mod's page never matches) share it without decoding it again.
-[[nodiscard]] std::shared_ptr<const UiTextures::SharedPage> shared_page(const assets::EncodedMegaTextureAtlas& stored,
-                                                                        bool& built) {
+[[nodiscard]] std::shared_ptr<const UiTextures::SharedPage> decoded_page(const assets::EncodedMegaTextureAtlas& stored,
+                                                                         bool& built) {
     const detail::AtlasPageKey key = detail::atlas_page_key(stored.page_source, stored.page_bytes);
     return page_cache().acquire(key, [&] {
         built = true;
@@ -185,23 +185,52 @@ namespace {
     });
 }
 
+// The page `read_atlas` found already held, else the decode (or byte-key hit) of the bytes it read.
+[[nodiscard]] std::shared_ptr<const UiTextures::SharedPage> shared_page(const UiTextures::StoredAtlas& stored,
+                                                                        bool& built) {
+    if (stored.held) return stored.held;
+    auto page = decoded_page(stored.atlas, built);
+    if (stored.stamp) page_cache().remember(*stored.stamp, page);
+    return page;
+}
+
 } // namespace
 
+core::Result<UiTextures::StoredAtlas> UiTextures::read_atlas(const vfs::Vfs& filesystem, const std::string_view mtd_path) {
+    struct Lookup final {
+        const vfs::Vfs& filesystem;
+        std::optional<detail::AtlasStampKey> stamp;
+        std::shared_ptr<const SharedPage> held;
+    } lookup{filesystem, {}, {}};
+    auto atlas = assets::read_mega_texture_atlas(filesystem, mtd_path, [](const vfs::AssetRecord& record, void* context) {
+        Lookup& found = *static_cast<Lookup*>(context);
+        const auto source = found.filesystem.source_stamp(record);
+        if (!source) return false; // a preparation view: read and hash as ever
+        found.stamp = detail::AtlasStampKey{record.canonical_path, record.source_id, record.layer_id, source->container,
+            source->container_size, source->container_mtime, source->entry_offset, record.size};
+        found.held = page_cache().find(*found.stamp);
+        return found.held != nullptr;
+    }, &lookup);
+    if (!atlas) return core::Result<StoredAtlas>::failure(atlas.error());
+    return core::Result<StoredAtlas>::success(
+        StoredAtlas{std::move(atlas.value()), std::move(lookup.stamp), std::move(lookup.held)});
+}
+
 core::Result<UiTextures::Loaded> UiTextures::load_atlas(const vfs::Vfs& filesystem, const std::string_view mtd_path) {
-    auto stored = assets::read_mega_texture_atlas(filesystem, mtd_path);
+    auto stored = read_atlas(filesystem, mtd_path);
     if (!stored) return core::Result<Loaded>::failure(stored.error());
     return load_atlas(filesystem, mtd_path, std::move(stored.value()));
 }
 
 core::Result<UiTextures::Loaded> UiTextures::load_atlas(const vfs::Vfs& filesystem, const std::string_view mtd_path,
-                                                       assets::EncodedMegaTextureAtlas stored) {
+                                                       StoredAtlas stored) {
     bool built = false;
     std::shared_ptr<const SharedPage> page = shared_page(stored, built);
     if (page->decode_error) return core::Result<Loaded>::failure(*page->decode_error);
-    const std::string page_path = stored.page_source.logical_path;
+    const std::string page_path = stored.atlas.page_source.logical_path;
     // The stored bytes are no longer needed: the page is decoded or shared.
-    stored.page_bytes = std::vector<std::byte>();
-    auto bound = assets::bind_mega_texture(std::move(stored.directory), page->header);
+    stored.atlas.page_bytes = std::vector<std::byte>();
+    auto bound = assets::bind_mega_texture(std::move(stored.atlas.directory), page->header);
     if (!bound) return core::Result<Loaded>::failure(bound.error());
     std::unique_ptr<UiTextures> textures(new UiTextures(page, filesystem, page_path));
     textures->mtd_path_ = std::string(mtd_path);
@@ -243,7 +272,7 @@ bool UiTextures::reload_page() {
     // #8590: the page was released for a running campaign; read it again (from the shared cache when another screen
     // holds it, else from the data).
     const auto began = std::chrono::steady_clock::now();
-    auto stored = assets::read_mega_texture_atlas(filesystem_, mtd_path_);
+    auto stored = read_atlas(filesystem_, mtd_path_);
     if (!stored) {
         problems_.push_back(mtd_path_ + ": " + core::format_diagnostic(stored.error()));
         page_failure_ = problems_.back(); // not asked for again

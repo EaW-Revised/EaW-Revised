@@ -281,6 +281,12 @@ public:
     // Off: every texture upload creates its own GPU copy (the footprint
     // before content sharing), for measurement only. On by default.
     static void set_texture_sharing(bool enabled) noexcept;
+    // --eawr-texture-stream: unit textures are made off the frame thread, ahead of their first draw.
+    static void set_texture_stream(bool enabled) noexcept;
+    // While set, uploads are units drawn through submit, whose textures may be streamed.
+    void stream_uploads(bool units) noexcept;
+    // Look-ahead: start the streamed textures of assets that will be drawn soon.
+    void prefetch_textures(std::span<const sim::AssetId> assets);
     // GM-04: take the budget from `bytes` of device memory instead of the device's own figure
     // (a forced small budget for tests and small-card checks); 0 goes back to the device's.
     static void set_device_memory_override(std::uint64_t bytes);

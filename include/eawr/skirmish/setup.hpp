@@ -42,6 +42,12 @@ struct SetupMap final {
     bool pending{};
 };
 
+// WSS-10: the map's preview picture, in the order retail prefers: a texture file named after the map, else the map's
+// embedded preview. `take_embedded_preview` keeps the latter from a decoded map; `attach_preview_file` asks the view
+// for the former (never stored with the entry) and drops the embedded bytes when it finds one.
+void take_embedded_preview(SetupMap& entry, const assets::Map& map);
+void attach_preview_file(const vfs::Vfs& filesystem, SetupMap& entry);
+
 // Decodes one pending entry in place; an entry that is not pending is left as it is. Caller thread only.
 class SetupMapResolver {
 public:

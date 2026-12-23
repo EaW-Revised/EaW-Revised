@@ -839,6 +839,44 @@ void status_chat_throttle() {
         "a countdown in a connection line does not post per second either");
 }
 
+// #11138: 8 faction rows and the "+AI" line use all 9 row places of the dialog; every human of a shared slot still gets a
+// cell of its own, no two cells overlap and nothing is drawn under the dialog's last row, at any window height. The authored
+// geometry is 33 units between rows (not exactly even) with 25 unit boxes on a 768 unit high screen.
+void galactic_row_stack() {
+    const std::vector<float> units{0.0F, 33.0F, 67.0F, 99.0F, 132.0F, 165.0F, 198.0F, 231.0F, 264.0F};
+    for (const float height : {900.0F, 1080.0F, 1440.0F}) { // 1920x1080 and 3440x1440 are wider than 4:3: the height scales
+        const float scale = height / 768.0F;
+        std::vector<float> top;
+        for (const float y : units) top.push_back(160.0F + y * scale);
+        const float box = 25.0F * scale;
+        const float bottom = top.back() + box;
+        // One shared slot of 3 or of 8 humans, and two shared slots.
+        const std::vector<std::vector<std::size_t>> rooms{{3, 1, 1, 1, 1, 1, 1, 1, 1}, {8, 1, 1, 1, 1, 1, 1, 1, 1},
+            {1, 1, 1, 3, 1, 1, 1, 2, 1}, {4, 4, 0, 0, 0, 0, 0, 0, 0}};
+        for (const auto& humans : rooms) {
+            const auto stack = ui::galactic_row_stack(top, box, humans);
+            expect(stack.cells.size() == 9U && stack.top.size() == 9U, "every row place is laid out");
+            float end = 0.0F;
+            for (std::size_t row = 0; row < stack.cells.size(); ++row) {
+                expect(stack.cells[row] == std::max<std::size_t>(1U, humans[row]), "every human has a cell");
+                expect(stack.top[row] >= end - 0.01F, "no row overlaps the one above");
+                for (std::size_t cell = 1; cell < stack.cells[row]; ++cell)
+                    expect(stack.step >= box * stack.scale, "no cell overlaps the one above");
+                end = stack.top[row] + static_cast<float>(stack.cells[row] - 1U) * stack.step + box * stack.scale;
+            }
+            expect(end <= bottom + 0.01F, "nothing is drawn under the last row");
+            expect(stack.scale > 0.6F && stack.scale <= 1.0F, "rows never shrink further than 16 places need");
+        }
+        expect(ui::galactic_row_stack(top, box, std::vector<std::size_t>{3, 1, 1, 1, 1, 1, 1, 1, 1}).scale == 1.0F,
+               "three humans fit without shrinking");
+        // Rooms that fit keep the dialog's own places and size.
+        const auto plain = ui::galactic_row_stack(top, box, std::vector<std::size_t>{1, 1, 1});
+        expect(plain.scale == 1.0F && plain.top == std::vector<float>(top.begin(), top.begin() + 3), "an unshared room is as authored");
+        const auto roomy = ui::galactic_row_stack(top, box, std::vector<std::size_t>{3, 1, 1});
+        expect(roomy.scale == 1.0F && roomy.top[1] == top[3] && roomy.top[2] == top[4], "rows under a stack move to authored places");
+    }
+}
+
 int main() {
     expect(eawr::viewer::campaign_in_tab(false, false) && !eawr::viewer::campaign_in_tab(true, false)
         && eawr::viewer::campaign_in_tab(true, true) && !eawr::viewer::campaign_in_tab(false, true),
@@ -890,6 +928,7 @@ int main() {
     human_team_choices();
     staging_rows();
     galactic_row_order();
+    galactic_row_stack();
     galactic_rows_for_every_faction();
     start_checks();
     start_enabled();

@@ -36,6 +36,7 @@ namespace live_session { struct PreparedBattle; }
 
 struct BattleContent;
 struct SavedBattlePreparation;
+struct SkirmishHandoff;
 class EawrLoadingScreen;
 class GodotShaderCache;
 class LanMatch;
@@ -62,7 +63,7 @@ public:
     [[nodiscard]] bool campaign_briefing(std::string_view event_name);
     // WST-48: a story's command-bar movie (the speaker's hologram) in the battle HUD's movie slot, and its stop.
     void play_story_movie(std::string_view movie, bool loop);
-    void stop_story_music(); // OPC-22: a galactic story script stops the battle's music
+    void story_music(const char* call); // OPC-22/23: a galactic story script stops or resumes the battle's music
     void stop_story_movie();
     [[nodiscard]] bool command_bar_movie_playing() const;
     [[nodiscard]] bool battlecam_active() const;
@@ -227,6 +228,8 @@ public:
             std::vector<std::pair<std::uint32_t, std::string>> ai;
         };
         std::optional<Attract> attract;
+        // The setup screen's early preparation of this battle's first load stages (skirmish_early_prepare.hpp), if any.
+        std::shared_ptr<SkirmishHandoff> early_skirmish{};
     };
 
     explicit MapMode(Options options);
@@ -278,6 +281,8 @@ public:
     // plays its lines and hands each finished one to `report`; Escape during the story cinematic calls `escape` (and opens no
     // menu). A parent without a story leaves them unset.
     struct StoryHooks {
+        // WST-37: a left click on a command-bar control; the battle's story plot hears it when one of its events names it.
+        std::function<void(const std::string&)> click;
         std::function<std::shared_ptr<const platform::LiveBattleStorySpeech>()> speech;
         std::function<void(sim::EntityId conflict, std::uint64_t line)> report;
         std::function<void()> escape;

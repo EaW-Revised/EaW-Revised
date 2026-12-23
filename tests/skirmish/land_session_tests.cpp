@@ -1,5 +1,6 @@
 #include "eawr/checkpoint/skirmish.hpp"
 #include "eawr/checkpoint/tactical.hpp"
+#include "eawr/core/object_type_crc.hpp"
 #include "eawr/core/tick_profile.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/platform/live_session.hpp"
@@ -9,6 +10,7 @@
 #include "eawr/presentation/ui/battle_results.hpp"
 #include "eawr/presentation/ui/command_sink.hpp"
 #include "eawr/presentation/ui/pads.hpp"
+#include "eawr/sim/tactical/land_abilities.hpp"
 #include "eawr/skirmish/land_fog.hpp"
 #include "eawr/skirmish/land_terrain.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -743,15 +745,15 @@ void contracts() {
     const auto* section = parsed.find(checkpoint::SectionId::land_state);
     expect(section && section->version == checkpoint::land_state_section_version && !section->required,
         "land services use the optional allocated section");
-    for (const bool embedded : {false, true}) {
+    for (const auto prior_version : {24, 27}) for (const bool embedded : {false, true}) {
         auto prior = parsed;
         for (auto& row : prior.sections) if (row.id == static_cast<std::uint16_t>(checkpoint::SectionId::land_state)) {
-            if (embedded) row.bytes.at(2) = 24;
-            else row.version = 24;
+            if (embedded) row.bytes.at(2) = static_cast<std::uint8_t>(prior_version);
+            else row.version = static_cast<std::uint16_t>(prior_version);
         }
         expect(!checkpoint::load_tactical_checkpoint(take(checkpoint::write_checkpoint(prior)),
             checkpoint::tactical_identities(initial.content_identity), factory(tables), serial),
-            "LC-71 both the outer and embedded versions refuse land v24");
+            "LC-71 both the outer and embedded versions refuse land v24 and v27");
     }
 
     auto missing = parsed;
@@ -928,6 +930,28 @@ ReorderResult reorder_while_walking(const sim::PartitionExecutor& executor, bool
 
 void reorder_contracts() {
     const sim::InlineExecutor serial;
+    for (const bool independent_hull : {false, true}) {
+        auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
+        auto tables = content(field.terrain, 1);
+        auto& company = tables.land.companies.front();
+        company.company.members.front().create_team = false;
+        company.company.members.front().kind = units::LandObjectKind::vehicle;
+        auto& profile = company.members.front().locomotion;
+        if (independent_hull) {
+            profile.secondary_angle = Fixed::from_ratio(1, 4).value();
+            profile.secondary_min = profile.secondary_max = profile.secondary_in_place = Fixed::from_ratio(1, 2).value();
+        }
+        auto session = take(TacticalSession::create(setup(), tables));
+        must(session.submit({{0, 1, 1}, {1}, MovePayload{{whole(620), whole(180), {}}}}));
+        must(session.submit({{60, 1, 2}, {1}, MovePayload{{whole(60), whole(180), {}}}}));
+        for (int tick = 0; tick < 60; ++tick) take(session.step(serial));
+        const auto before = session.land_movement()->members().front();
+        expect(before.speed > Fixed{} && before.position.x > whole(60), "vehicle is moving before reversal");
+        take(session.step(serial));
+        const auto& after = session.land_movement()->members().front();
+        expect(after.hull_facing() != before.hull_facing() && after.position.x <= before.position.x,
+            "WLPA-88 a lone vehicle responds on the reversal tick without walking to the old anchor");
+    }
     for (const auto turn_rate : {whole(2), Fixed::from_ratio(1, 10).value()}) {
         const bool smooth = turn_rate >= whole(1);
         const auto baseline = reorder_while_walking(serial, false, turn_rate);
@@ -972,11 +996,16 @@ std::map<sim::EntityId, LandSearch::Checkpoint> archived_land_searches(const Tac
     std::uint64_t next_landing{};
     std::map<sim::EntityId, session_detail::LandWalkingFormation> walking_formations; // version 15
     std::map<sim::EntityId, session_detail::LandGarrisonEntry> garrison_entries; // version 16: the garrison records follow the walking formations
-    std::map<sim::EntityId, std::uint64_t> force_disable_stamps; // version 18: the Force disabling stamps follow the garrison records
+    std::vector<session_detail::LandOngoingEffect> ongoing_effects;
+    std::map<sim::EntityId, std::uint64_t> force_disable_stamps;
     std::map<sim::EntityId, session_detail::LandAbilityMotion> ability_motion; // version 19: the ability motion records follow the stamps (version 20: each ends with the projectile index)
     std::optional<session_detail::LandDominationHold> domination;
     in(id, version, terrain, clear_bit, domination, occupancy, movement, requests, combat, dynamic_children, formations, landings, landed,
-        next_landing, walking_formations, garrison_entries, force_disable_stamps, ability_motion);
+        next_landing, walking_formations, garrison_entries, ongoing_effects);
+    for (auto& member : movement.members) in(member.walker);
+    for (auto& [object, entry] : garrison_entries)
+        if (entry.detached) for (auto& member : entry.detached->members) in(member.walker);
+    in(force_disable_stamps, ability_motion);
     std::map<sim::EntityId, LandSearch::Checkpoint> searches;
     const auto count = in.count();
     for (std::uint64_t i = 0; i < count; ++i) {
@@ -1651,6 +1680,60 @@ TacticalSession start_pad_battle(const EconomyCase& input) {
     return session;
 }
 
+void hacked_pad_checkpoints(EconomyCase input) {
+    const sim::InlineExecutor serial;
+    input.content.land.ability_effects = make_land_ability_effects();
+    input.content.land.hacks[11] = {12, 1, {}, whole(1000), {turret_type}};
+    AbilityProfile hack;
+    hack.kind = AbilityKind::targeted_hack;
+    hack.team = true;
+    hack.recharge_frames = 10;
+    UnitAbilityProfile team;
+    team.type_id = 11;
+    team.abilities = {hack};
+    input.content.abilities.profiles = {team};
+    input.setup.units.front().position = {whole(370), whole(190), {}};
+    auto& point = input.content.economy.pads.capture.front();
+    point.transition_seconds = whole(1);
+    const auto restore = [&](const TacticalSession& session, const char* message) {
+        const auto bytes = checkpoint_bytes(session);
+        const auto loaded = checkpoint::load_tactical_checkpoint(bytes, checkpoint::tactical_identities(input.setup.content_identity),
+            factory(input.content), serial);
+        if (!loaded) std::cerr << message << ": " << loaded.error().message << '\n';
+        expect(loaded && checkpoint_bytes(loaded.value().session) == bytes, message);
+    };
+    for (const bool linked : {false, true}) {
+        point.destroy_when_child_dies = linked;
+        auto session = start_pad_battle(input);
+        while (session.completed_tick() < 31) take(session.step(serial));
+        const auto child = session.pads().at(5).constructed;
+        testing::require(child && session.unit_state(child), "the hack fixture completed its turret");
+        must(session.submit({{31, 2, 1}, {3}, AbilityPayload{AbilityKind::targeted_hack, AbilityAction::activate, child}}));
+        take(session.step(serial));
+        take(session.step(serial));
+        expect(session.unit_state(5)->owner == 2 && session.unit_state(child)->owner == 2,
+            "the hack transfers the turret and its pad");
+        restore(session, "the hacked turret and pad restore before any further changes");
+        must(session.submit({{33, 2, 2}, {child}, DamagePayload{whole(600)}}));
+        take(session.step(serial));
+        expect(!session.unit_state(child), "the hacked turret was destroyed");
+        if (linked) {
+            expect(!session.unit_state(5), "the linked hacked pad dies during economy");
+            restore(session, "the checkpoint immediately after linked pad death restores");
+            continue;
+        }
+        expect(session.unit_state(5)->owner == 3, "the lost turret returns its hacked pad to neutral");
+        restore(session, "the neutral pad restores after turret loss");
+        for (int i = 0; i < 90 && session.unit_state(5)->owner != 1; ++i) take(session.step(serial));
+        expect(session.unit_state(5)->owner == 1, "the nearby first squad recaptures the empty pad");
+        restore(session, "the recaptured pad restores with its new owner");
+        must(session.submit({{session.completed_tick(), 1, 2}, {5}, ScriptChangeOwnerPayload{3}}));
+        take(session.step(serial));
+        expect(session.unit_state(5)->owner == 3, "the script transfers the formerly hacked pad");
+        restore(session, "the script-transferred pad restores with its new owner");
+    }
+}
+
 // WBP-27/28: combat kills the turret first. Only the linked pad can die later in economy.
 void turret_loss_contract(const EconomyCase& input, const bool destroy_pad) {
     const sim::InlineExecutor serial;
@@ -1897,6 +1980,290 @@ struct LandConsole final : presentation::console::SequenceSource {
         must(scheduler.issue_debug(std::move(result.commands)));
     }
 };
+
+// RCC-031: one typed catalog and one allocator serve both kinds of placement.
+void land_console_pair(EconomyCase input) {
+    const sim::InlineExecutor serial;
+    auto& rules = input.content;
+    auto& land = rules.land;
+    land.occupations.front().primary_cells.clear(); // an empty pad is walkable
+    land.reinforcement.enabled = true;
+    land.reinforcement.use_points = false;
+    land.reinforcement.base_capacity = 3;
+    land.reinforcement.caps = {{1, 3}, {2, 3}};
+    auto mounted = land.companies.front();
+    mounted.type = 60;
+    mounted.company.id = "Officer_Team";
+    mounted.company.population_value = 1;
+    auto& hero = mounted.company.members.front();
+    hero.type = "Officer";
+    hero.kind = units::LandObjectKind::hero;
+    hero.named_hero = true;
+    hero.create_team = false;
+    hero.unique_ground_unit = "Officer_Walker";
+    const TypeId rider = core::object_type_crc(hero.type);
+    const TypeId walker = core::object_type_crc(hero.unique_ground_unit);
+    mounted.members.front().type = walker;
+    land.companies.push_back(mounted);
+    // Include all four types in the production census, even the non-spatial rider.
+    auto gated = rules.economy.menus[1].options.front();
+    gated.type = 51;
+    gated.requirements.prerequisites = {turret_type, mounted.type, walker, rider};
+    std::sort(gated.requirements.prerequisites.begin(), gated.requirements.prerequisites.end());
+    rules.economy.menus[1].options.push_back(gated);
+    UpgradeProfile profile;
+    profile.type = gated.type;
+    rules.economy.upgrades.push_back(profile);
+    const auto pad = input.setup.units.at(4).position;
+    const sim::math::Vec3 clear_ground{whole(500), whole(400), {}};
+    for (const auto alias : {mounted.type, walker, rider}) {
+        auto ambiguous = rules.economy;
+        ambiguous.pads.construction.front().constructed = alias;
+        auto health = rules.durability;
+        health.profiles.back().type_id = alias;
+        auto unambiguous = land;
+        unambiguous.companies.pop_back();
+        expect(land_console_structure(unambiguous, ambiguous, health, rules.abilities, pad_type, 1, alias) != nullptr,
+            "the same completed type is otherwise admitted on this pad");
+        expect(!land_console_company(land, mounted, ambiguous)
+            && !land_console_structure(land, ambiguous, health, rules.abilities, pad_type, 1, alias),
+            "a completed type cannot double as the company, vehicle or passenger");
+    }
+
+    {
+        auto fogged = rules;
+        const auto& terrain = *rules.land_terrain;
+        fogged.fog = take(skirmish::land_fog_rules(terrain.width(), terrain.height(), terrain.spacing(),
+            terrain.spacing(), whole(6)));
+        SensorProfile sensor;
+        sensor.type_id = 12;
+        sensor.reveal_range = whole(100);
+        fogged.sensors.push_back(sensor);
+        auto game = take(TacticalSession::create(input.setup, fogged));
+        const sim::math::Vec3 hidden{whole(310), whole(100), {}};
+        expect(take(game.reinforcement_point(2, mounted.type, hidden))
+            && !take(game.reinforcement_point(1, mounted.type, hidden)), "only the requested owner can see this point");
+        LandConsole console;
+        console.facts.types = {{mounted.type, mounted.company.id, true, true, {}}};
+        console.facts.cursor = hidden;
+        console.issue("su Officer_Team 1 p2");
+        must(game.submit(console.scheduler.take(0).at(0)));
+        expect(count_events(take(game.step(serial)), EventKind::order_rejected) == 1 && game.script_references().empty(),
+            "a different owner cannot lend the issuer sight");
+    }
+
+    for (const bool site_first : {false, true}) {
+        LandConsole console;
+        console.facts.types = {{turret_type, "Completed_Tower", true, true, {}}, {mounted.type, mounted.company.id, true, true, {}}};
+        console.facts.cursor = pad;
+        console.issue(site_first ? "su Completed_Tower" : "su Officer_Team");
+        console.issue(site_first ? "su Officer_Team" : "su Completed_Tower");
+        console.facts.cursor = clear_ground;
+        console.issue("su Officer_Team");
+        auto orders = console.scheduler.take(0);
+        auto game = take(TacticalSession::create(input.setup, rules));
+        const auto first = game.next_entity_id();
+        for (const auto& order : orders) must(game.submit(order));
+        must(game.submit({{0, 1, 10}, {6}, BuyPayload{upgrade_type}}));
+        const auto step = take(game.step(serial));
+        const auto log = game.debug_use_records(0);
+        testing::require(log.size() == 3 && log[0].accepted && !log[1].accepted && log[2].accepted
+            && count_events(step, EventKind::order_rejected) == 1, "the first occupant blocks the second in either order");
+        const auto team = first + (site_first ? 1U : 3U);
+        const auto vehicle = game.unit_state(team + 1);
+        const auto& state = checkpoint_detail::Access::state_for_testing(game);
+        const auto ref = console_spawn_reference(orders.at(2).key.sequence);
+        const auto refs = game.script_references();
+        expect(game.next_entity_id() == team + 3 && vehicle && vehicle->type_id == walker
+            && vehicle->contained.size() == 1 && vehicle->contained.front().entity_id == team + 2
+            && vehicle->contained.front().type_id == rider && !game.unit_state(team + 2)
+            && !state.land->bindings.contains(team + 2) && !state.shares.contains(team + 2)
+            && state.shares.contains(team + 1) && state.shares.size() == (site_first ? 1U : 2U)
+            && refs.size() == (site_first ? 3U : 4U) && refs[refs.size() - 2] == std::pair{ref, team + 1}
+            && refs.back() == std::pair{ref + 1, team}, "the passenger consumes an id but no share or script reference");
+        expect(game.pads().at(5).constructed == (site_first ? first : 0)
+            && !game.production_counts(1, turret_type).current_player && !game.production_counts(1, mounted.type).current_player
+            && !game.production_counts(1, walker).current_player && !game.production_counts(1, rider).current_player
+            && game.ledgers()[0].queues[1].size() == 1 && game.ledgers()[0].queues[1].front().type == upgrade_type
+            && game.ledgers()[0].credits == whole(801), "only the ordinary upgrade enters the queue and costs credits");
+        if (!site_first) {
+            // Move only the first order off the pad. The next free id must
+            // skip the nested rider before the structure takes its slot.
+            auto separate = take(TacticalSession::create(input.setup, rules));
+            std::get<ScriptCreateObjectPayload>(orders.front().payload).position = clear_ground;
+            must(separate.submit(orders.front()));
+            must(separate.submit(orders.at(1)));
+            const auto placed = take(separate.step(serial));
+            expect(!count_events(placed, EventKind::order_rejected) && !separate.unit_state(first + 2)
+                && separate.pads().at(5).constructed == first + 3 && separate.next_entity_id() == first + 4
+                && separate.script_references().size() == 3, "a following pad result cannot reuse the rider id");
+            continue;
+        }
+        auto reused = orders.front();
+        reused.key.tick = 1;
+        auto& payload = std::get<ScriptCreateObjectPayload>(reused.payload);
+        payload.type = mounted.type;
+        payload.position = {whole(600), whole(400), {}};
+        must(game.submit(reused));
+        expect(count_events(take(game.step(serial)), EventKind::order_rejected) == 1
+            && game.next_entity_id() == team + 3 && game.script_references() == refs,
+            "a later company cannot claim a pad's block even on clear ground");
+        const auto saved = checkpoint_bytes(game);
+        auto loaded = take(checkpoint::load_tactical_checkpoint(saved, checkpoint::tactical_identities(input.setup.content_identity),
+            factory(rules), serial));
+        expect(!loaded.work.resimulated_ticks && checkpoint_bytes(loaded.session) == saved
+            && !loaded.session.production_counts(1, turret_type).current_player
+            && !loaded.session.production_counts(1, mounted.type).current_player
+            && !loaded.session.pad_sale_allowed(1, first), "both live exclusions survive direct recovery and refused reuse");
+        auto swapped = game.record();
+        std::swap(std::get<ScriptCreateObjectPayload>(swapped.commands.at(0).payload).type,
+            std::get<ScriptCreateObjectPayload>(swapped.commands.at(2).payload).type);
+        auto mismatched = take(TacticalSession::from_replay(swapped, rules));
+        must(mismatched.load_checkpoint_state(take(game.save_checkpoint_state())));
+        expect(!mismatched.load_land_checkpoint_state(take(game.save_land_checkpoint_state())),
+            "a structure and a mounted company cannot exchange creation blocks on recovery");
+        auto replay = take(TacticalSession::from_replay(take(parse_replay(take(write_replay(game.record())))), rules));
+        test_support::ReverseOrderExecutor reverse(4);
+        while (replay.completed_tick() < game.completed_tick()) take(replay.step(reverse));
+        expect(checkpoint_bytes(replay) == saved, "mixed console orders and a normal queue replay together");
+    }
+}
+
+void land_console_site(EconomyCase input) {
+    const sim::InlineExecutor serial;
+    input.setup.debug_permitted = true;
+    auto& rules = input.content;
+    rules.land.pad_bodies.push_back({pad_type, whole(10), whole(10), units::LandCollisionGroup::build_pad});
+    rules.economy.pad_sales = {{turret_type, Fixed::from_ratio(1, 2).value()}};
+    rules.economy.pads.capture.front().attachment.x = whole(2);
+    auto producer = rules.economy.menus.back();
+    producer.station = turret_type;
+    rules.economy.menus.push_back(producer);
+    land_console_pair(input);
+    const auto& pad = input.setup.units.at(4);
+    LandConsole console;
+    console.facts.types = {{turret_type, "Completed_Tower", true, true, {}}};
+    console.facts.cursor = pad.position;
+    console.issue("su Completed_Tower");
+    const auto spawn = console.scheduler.take(0).at(0);
+    const auto& create = std::get<ScriptCreateObjectPayload>(spawn.payload);
+    const auto refused = [&](const EconomyCase& scene, ScriptCreateObjectPayload request) {
+        auto session = take(TacticalSession::create(scene.setup, scene.content));
+        const auto cursor = session.next_entity_id();
+        auto order = spawn;
+        order.payload = request;
+        must(session.submit(order));
+        const auto step = take(session.step(serial));
+        expect(count_events(step, EventKind::order_rejected) == 1 && session.next_entity_id() == cursor
+            && !session.pads().at(5).constructed && session.construction().empty(), "a refused site reserves nothing");
+    };
+    auto wrong = create;
+    wrong.type = site_type;
+    refused(input, wrong);
+    wrong = create;
+    wrong.position.x = whole(50);
+    refused(input, wrong);
+    wrong = create;
+    wrong.owner = 2;
+    refused(input, wrong);
+    auto unavailable = input;
+    unavailable.content.economy.menus.front().options.front().available = false;
+    refused(unavailable, create);
+    auto open = input;
+    open.content.land.pad_bodies.clear();
+    refused(open, create);
+    auto blocked = input;
+    blocked.content.economy.pads.capture.front().radius = whole(160);
+    refused(blocked, create);
+    auto occupied = input;
+    occupied.content.land.occupations.front().primary_cells.clear();
+    occupied.setup.units.front().position = pad.position;
+    refused(occupied, create);
+    auto income = input;
+    auto stream = income.content.economy.income.front();
+    stream.source = turret_type;
+    income.content.economy.income.push_back(stream);
+    refused(income, create);
+    auto fogged_site = input;
+    const auto& terrain = *rules.land_terrain;
+    fogged_site.content.fog = take(skirmish::land_fog_rules(terrain.width(), terrain.height(), terrain.spacing(),
+        terrain.spacing(), whole(6)));
+    SensorProfile sensor;
+    sensor.type_id = 12;
+    sensor.reveal_range = whole(10);
+    fogged_site.content.sensors.push_back(sensor);
+    refused(fogged_site, create);
+    // An earlier human pad order still owns the delayed build pass.
+    auto paid = take(TacticalSession::create(input.setup, rules));
+    auto later = spawn;
+    later.key.sequence = 2;
+    std::get<ScriptCreateObjectPayload>(later.payload).identity = console_spawn_reference(2);
+    must(paid.submit({{0, 1, 1}, {5}, PadBuildPayload{site_type}}));
+    must(paid.submit(later));
+    const auto paid_step = take(paid.step(serial));
+    expect(count_events(paid_step, EventKind::order_rejected) == 1 && paid.pads().at(5).under_construction
+        && !paid.pads().at(5).constructed && paid.ledgers()[0].credits == whole(901), "the paid order keeps its site and charge");
+
+    auto session = take(TacticalSession::create(input.setup, rules));
+    const auto child = session.next_entity_id();
+    must(session.submit(spawn));
+    must(session.submit(later));
+    const auto step = take(session.step(serial));
+    const auto& state = checkpoint_detail::Access::state_for_testing(session);
+    const auto unit = session.unit_state(child);
+    testing::require(unit && unit->owner == 1 && unit->type_id == turret_type && !unit->purchase_token
+        && unit->position.x == take(sim::math::add(pad.position.x, whole(2))) && unit->position.z == Fixed::from_raw(Fixed::scale / 10)
+        && session.pads().at(5).constructed == child && session.next_entity_id() == child + 1,
+        "one real completed structure at the pad attachment");
+    expect(count_events(step, EventKind::order_rejected) == 1 && !count_events(step, EventKind::pad_construction_completed)
+        && session.ledgers()[0].credits == whole(1001) && session.construction().empty()
+        && !session.production_counts(1, turret_type).current_player && !session.build_allowed(1, child, upgrade_type)
+        && !session.pad_sale_allowed(1, child) && !state.shares.contains(child) && !state.land->requests.contains(child)
+        && state.land->dynamic_children.size() == 1 && state.land->dynamic_children.front() == child
+        && std::any_of(step.snapshot->instances().begin(), step.snapshot->instances().end(), [&](const auto& instance) {
+            return instance.entity_id == child && instance.script_identity == create.identity;
+        }), "no purchase, second occupant, mobile wrapper, sale, seller or prerequisite credit");
+    const auto saved = checkpoint_bytes(session);
+    const auto ids = checkpoint::tactical_identities(input.setup.content_identity);
+    auto recovered = take(checkpoint::load_tactical_checkpoint(saved, ids, factory(rules), serial));
+    expect(!recovered.work.resimulated_ticks && checkpoint_bytes(recovered.session) == saved
+        && !recovered.session.production_counts(1, turret_type).current_player
+        && !recovered.session.pad_sale_allowed(1, child), "the linked console child restores with its exclusions");
+    for (auto* game : {&session, &recovered.session}) {
+        must(game->submit({{1, 1, 3}, {child}, PadSellPayload{}}));
+        const auto sale = take(game->step(serial));
+        expect(count_events(sale, EventKind::order_rejected) == 1 && !count_events(sale, EventKind::pad_structure_sold)
+            && game->ledgers()[0].credits == whole(1002) && game->land_movement()->pads().size() == 1,
+            "sale cannot turn a debug child into credits or release its collision body");
+    }
+    expect(checkpoint_bytes(session) == checkpoint_bytes(recovered.session), "live and restored pad service agree");
+    for (unsigned i = 0; i < 260 && session.unit_state(child); ++i) take(session.step(serial));
+    expect(!session.unit_state(child) && !session.pads().at(5).constructed && session.unit_state(5)->owner == 3
+        && session.pads().at(5).cooldown_until > session.completed_tick() && state.land->dynamic_children.empty(),
+        "combat removes the child, releases the pad and starts its normal cooldown");
+    test_support::ReverseOrderExecutor reverse(4);
+    const auto log = take(parse_replay(take(write_replay(session.record()))));
+    auto replay = take(TacticalSession::from_replay(log, rules));
+    while (replay.completed_tick() < log.final_tick_count) take(replay.step(reverse));
+    expect(checkpoint_bytes(replay) == checkpoint_bytes(session), "reverse partition replay includes site creation and loss");
+
+    auto exposed = battle_case(rules.land_terrain, 1, true);
+    exposed.setup.debug_permitted = true;
+    exposed.content.land.pad_bodies = rules.land.pad_bodies;
+    auto parent_loss = take(TacticalSession::create(exposed.setup, exposed.content));
+    must(parent_loss.submit(spawn));
+    take(parent_loss.step(serial));
+    const auto linked = parent_loss.pads().at(5).constructed;
+    testing::require(linked != 0, "the vulnerable pad carries its console structure");
+    for (unsigned i = 0; i < 260 && parent_loss.unit_state(5); ++i) take(parent_loss.step(serial));
+    const auto& removed = checkpoint_detail::Access::state_for_testing(parent_loss);
+    expect(!parent_loss.unit_state(5) && !parent_loss.unit_state(linked) && !parent_loss.pads().contains(5)
+        && !removed.land->bindings.contains(linked) && removed.land->dynamic_children.empty(),
+        "parent destruction also removes the attached debug structure");
+    const auto after_loss = checkpoint_bytes(parent_loss);
+    auto resumed = take(checkpoint::load_tactical_checkpoint(after_loss, ids, factory(exposed.content), serial));
+    expect(checkpoint_bytes(resumed.session) == after_loss, "no stale child link survives parent loss");
+}
 
 void land_switch_orders(EconomyCase input) {
     input.setup.debug_permitted = true;
@@ -2723,6 +3090,7 @@ void capture_research(EconomyCase input) {
 
 void economy_contracts() {
     auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
+    land_console_site(battle_case(field.terrain, 1, false));
     const auto input = economy_case(field.terrain, 15, 9, 15);
     for (const auto scenario : {HostSale::approaching, HostSale::inside, HostSale::locked, HostSale::mixed, HostSale::blocked})
         sold_garrison_contract(input, scenario);
@@ -2731,6 +3099,7 @@ void economy_contracts() {
     land_console_tech(input);
     land_switch_orders(input);
     capture_research(input);
+    hacked_pad_checkpoints(input);
     auto prebuilt = input;
     prebuilt.content.land.pad_bodies.push_back({pad_type, whole(10), whole(10), units::LandCollisionGroup::build_pad});
     prebuilt.content.land.initial_pad_children.emplace_back(5, 6);

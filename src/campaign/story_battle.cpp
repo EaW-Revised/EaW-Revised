@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cstdlib>
 #include <optional>
 #include <set>
 #include <span>
@@ -60,6 +61,7 @@ struct StoryBattleRuntime::State {
     std::string module;     // the story script's logical path; empty when no sub-plot names one
     bool victory_noticed{}; // WST-115: the decided battle was told to the plot (saved)
     bool escape_pending{};  // WST-122: the player's Escape, delivered to the script at the next story service
+    std::vector<std::pair<tt::PlayerId, std::string>> clicks; // WST-37: not yet told to the plot (saved)
     // This tick's battle commands and presentation, made before the service and appended after it.
     std::vector<auth::ScriptCommand> commands;
     std::vector<std::pair<tt::PlayerId, std::string>> switching; // WGS-136: SWITCH_CONTROL rewards not handed to the AI yet
@@ -162,6 +164,21 @@ core::Result<void> apply_rewards(RuntimeState& state, const unsigned depth) {
             const auto flag = integer(token(record, 1));
             if (!player || !flag) continue;
             state.world(tt::StoryCommand::retreat, *player, *flag != 0);
+        } else if (type == "DISABLE_REINFORCEMENTS") { // WST-43: 1 flag (0 allows, else blocks), 2 faction, none = every player
+            const auto flag = token(record, 0);
+            if (flag.empty()) continue;
+            const bool blocked = std::atoi(flag.c_str()) != 0;
+            const auto faction = token(record, 1);
+            if (faction.empty()) {
+                if (state.battle) for (const auto& player : state.battle->players())
+                    state.world(tt::StoryCommand::reinforcements, player.player_id, blocked);
+            } else if (const auto player = state.player_of(faction)) {
+                state.world(tt::StoryCommand::reinforcements, *player, blocked);
+            } else {
+                state.note("DISABLE_REINFORCEMENTS names no faction of this battle: " + faction);
+            }
+        } else if (type == "ENABLE_FOW") { // WST-42: empty or 0 switches the battle's fog off for everyone
+            state.world(tt::StoryCommand::fog, 0, std::atoi(token(record, 0).c_str()) == 0);
         } else if (type == "MULTIMEDIA" || type == "SPEECH" || type == "SCREEN_TEXT" || type == "ADD_OBJECTIVE"
             || type == "REMOVE_OBJECTIVE" || type == "OBJECTIVE_COMPLETE" || type == "OBJECTIVE_FAILED"
             || type == "COMMANDBAR_MOVIE" || type == "STOP_COMMANDBAR_MOVIE" || type == "HIDE_AUTORESOLVE" || type == "SET_ADVISOR") {
@@ -225,7 +242,9 @@ public:
             const auto& story = state_->engine->state();
             out(std::string(save_tag), inner.value(), story, story.edits, story.ai_flags, story.counters, story.speech,
                 story.ability_locks, story.retreat_blocked, state_->victory_noticed);
-            if (!state_->switched.empty()) out(state_->switched);
+            // Optional tails, in this order: a later one writes the earlier ones too.
+            if (!state_->switched.empty() || !state_->clicks.empty()) out(state_->switched);
+            if (!state_->clicks.empty()) out(state_->clicks);
             return Result::success(std::move(out.bytes));
         } catch (const std::exception& error) { return Result::failure(problem(error.what())); }
     }
@@ -234,7 +253,7 @@ public:
         std::optional<std::vector<std::uint8_t>> inner;
         st::State story;
         bool noticed{};
-        std::vector<std::pair<tt::PlayerId, std::string>> switched;
+        std::vector<std::pair<tt::PlayerId, std::string>> switched, clicks;
         try {
             using namespace sim::galactic::checkpoint_detail;
             Reader in(bytes);
@@ -243,6 +262,7 @@ public:
             if (tag != save_tag) return core::Result<void>::failure(problem("the saved battle is not a story battle of this build"));
             in(inner, story, story.edits, story.ai_flags, story.counters, story.speech, story.ability_locks, story.retreat_blocked, noticed);
             if (in.remaining()) in(switched);
+            if (in.remaining()) in(clicks);
             if (in.remaining()) return core::Result<void>::failure(problem("trailing bytes in the saved story battle"));
         } catch (const std::exception& error) { return core::Result<void>::failure(problem(error.what())); }
         if (inner) if (auto restored = inner_->restore_native(*inner, world, scripts); !restored) return restored;
@@ -251,6 +271,7 @@ public:
         for (const auto& [player, type] : switched)
             if (!inner_->admit_battle_ai(player, type)) return core::Result<void>::failure(problem("the saved AI control switch cannot be applied"));
         state_->switched = std::move(switched);
+        state_->clicks = std::move(clicks);
         return core::Result<void>::success();
     }
 
@@ -409,6 +430,9 @@ private:
         const bool escape = std::exchange(state.escape_pending, false);
         if (scripted && escape)
             if (auto posted = post_call(scripts, sequence, "Story_Handle_Esc"); !posted) return posted;
+        for (auto& [player, component] : std::exchange(state.clicks, {})) // WST-37
+            if (auto told = engine.notify(player, st::TextNotice{st::Text::click_gui, std::move(component), std::nullopt}); !told)
+                return told;
         if (auto delivered = deliver(engine.take_script_calls()); !delivered) return delivered;
         if (scripted) if (auto pumped = pump_story(world, scripts, sequence); !pumped) return pumped;
         auto time = Fixed::from_ratio(static_cast<std::int64_t>(world.completed_tick()), 30);
@@ -493,6 +517,10 @@ core::Result<void> StoryBattleRuntime::speech_finished(const std::uint64_t line)
 
 void StoryBattleRuntime::escape() { state_->escape_pending = true; }
 
+void StoryBattleRuntime::click(const tt::PlayerId player, const std::string_view component) {
+    state_->clicks.emplace_back(player, std::string(component));
+}
+
 core::Result<std::shared_ptr<auth::ScriptEngine>> StoryBattleRuntime::wrap(auth::ScriptedTacticalSession& session,
     std::shared_ptr<auth::ScriptEngine> inner) {
     using Result = core::Result<std::shared_ptr<auth::ScriptEngine>>;
@@ -505,7 +533,7 @@ core::Result<std::shared_ptr<auth::ScriptEngine>> StoryBattleRuntime::wrap(auth:
             return exact ? std::optional<std::int64_t>(exact.value()) : std::nullopt;
         };
         const auto issuer = value(0), action = value(1), player = value(2), flag = value(3);
-        if (!issuer || !action || !player || !flag || *issuer <= 0 || *action < 1 || *action > 6 || *player < 0)
+        if (!issuer || !action || !player || !flag || *issuer <= 0 || *action < 1 || *action > static_cast<std::int64_t>(tt::StoryCommand::fog) || *player < 0)
             return core::Result<auth::TacticalOrder>::failure(problem("invalid story world command"));
         tt::ScriptStoryPayload story{static_cast<tt::StoryCommand>(*action), static_cast<tt::PlayerId>(*player), *flag != 0, 0, {}};
         if (story.action == tt::StoryCommand::ability_lock) {

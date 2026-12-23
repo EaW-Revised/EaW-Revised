@@ -83,6 +83,16 @@ void MpRosterBoard::hide() {
     drawn_.clear(); // the next show redraws
 }
 
+std::optional<std::int64_t> MpRosterBoard::take_action() {
+    if (!visible()) return std::nullopt;
+    for (auto& row : rows_) {
+        if (!row.action || !row.action->is_pressed()) continue;
+        row.action->set_pressed_no_signal(false);
+        if (row.action->is_visible()) return row.action_id;
+    }
+    return std::nullopt;
+}
+
 void MpRosterBoard::show(const Show& request) {
     if (!request.parent || !layout_ || !fonts_) return;
     const auto& layout = *layout_;
@@ -176,9 +186,13 @@ void MpRosterBoard::show(const Show& request) {
     const bool any_colour = std::any_of(lines.begin(), lines.begin() + static_cast<std::ptrdiff_t>(shown_rows),
         [](const auto& line) { return line.colour.has_value(); });
     const float chip_width = any_colour ? row_height + column_gap : 0.0F;
+    float action_width = 0;
+    for (std::size_t index = 0; index < shown_rows; ++index)
+        if (!lines[index].action.empty()) action_width = std::max(action_width, measure(lines[index].action) + row_height * 1.5F);
+    if (action_width > 0) action_width += column_gap;
     const float header_width = header_text_.font.is_valid()
         ? header_text_.font->get_string_size(request.header, HORIZONTAL_ALIGNMENT_LEFT, -1, header_text_.size).x : 0.0F;
-    const float width = std::min(viewport.x, std::max(inner_width + chip_width, header_width) + padding * 2.0F);
+    const float width = std::min(viewport.x, std::max(inner_width + chip_width + action_width, header_width) + padding * 2.0F);
     const Vector2 size(width, padding * 2.0F + header_height + static_cast<float>(shown_rows) * (row_height + gap));
 
     if (!group_) {
@@ -253,8 +267,8 @@ void MpRosterBoard::show(const Show& request) {
         for (auto& column : row.columns) column = make_text_cell(group_);
         rows_.push_back(row);
     }
-    if (inner_width > inner - chip_width && inner_width > 0) {
-        const float factor = std::max(0.0F, inner - chip_width) / inner_width;
+    if (inner_width > inner - chip_width - action_width && inner_width > 0) {
+        const float factor = std::max(0.0F, inner - chip_width - action_width) / inner_width;
         for (auto& column_width : column_widths) column_width *= factor;
     }
     struct Measure final : roster::TextMeasure {
@@ -273,6 +287,7 @@ void MpRosterBoard::show(const Show& request) {
         if (index >= shown_rows) {
             for (auto* cell : cells.columns) if (cell->is_visible()) cell->hide();
             cells.chip->hide();
+            if (cells.action) cells.action->hide();
             continue;
         }
         const float top = padding + header_height + gap + static_cast<float>(index) * (row_height + gap);
@@ -286,6 +301,25 @@ void MpRosterBoard::show(const Show& request) {
             cells.chip->set_size({row_height, row_height});
             cells.chip->show();
         } else cells.chip->hide();
+        if (line.action.empty() || !request.action_theme.is_valid()) {
+            if (cells.action) cells.action->hide();
+        } else {
+            if (!cells.action) {
+                cells.action = memnew(EawrUiButton);
+                cells.action->set_name("EawrMpRosterAction");
+                cells.action->set_fit_to_rect(true);
+                cells.action->set_toggle_mode(true);
+                group_->add_child(cells.action);
+            }
+            group_->set_theme(request.action_theme);
+            group_->set_theme_type_variation("EawrUi");
+            cells.action_id = line.action_id;
+            cells.action->set_text(String::utf8(line.action.c_str()));
+            cells.action->set_pressed_no_signal(false);
+            cells.action->set_position({size.x - padding - action_width + column_gap, top});
+            cells.action->set_size({action_width - column_gap, row_height + gap});
+            cells.action->show();
+        }
         float x = left + chip_width;
         for (std::size_t column = 0; column < 5; ++column) {
             auto* cell = cells.columns[column];

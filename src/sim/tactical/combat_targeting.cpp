@@ -168,6 +168,10 @@ template <typename Extents>
 
 } // namespace
 
+std::pair<math::Fixed, math::Fixed> targeting_extents(const TargetFootprint& footprint) noexcept {
+    return {footprint.bow_extent.value_or(footprint.x_extent), footprint.beam_extent.value_or(footprint.y_extent)};
+}
+
 math::Fixed target_soft_radius(const MotionTable* motion, const CombatUnit& target) noexcept {
     if (target.formation_footprint) return target.formation_footprint->radius;
     return type_radius(target.footprint, motion, target.type_id, target.profile);
@@ -232,18 +236,20 @@ core::Result<math::Fixed> target_attack_distance(const MotionTable* motion, cons
     auto extension = target_soft_radius(motion, target);
     if (!hardpoint_aim) {
         const auto* footprint = motion != nullptr ? motion->footprint(target.type_id) : nullptr;
+        // AT-10: the single-axis hard extents: X along bow/stern, Y across. A model box's Y half is the ship's length.
         math::Fixed x{}, y{};
         const auto* geometry = target.formation_footprint ? &*target.formation_footprint : target.footprint;
         if (geometry != nullptr) {
-            x = geometry->x_extent;
-            y = geometry->y_extent;
+            const auto extents = targeting_extents(*geometry);
+            x = extents.first;
+            y = extents.second;
         } else if (footprint != nullptr) {
             x = footprint->x_extent;
             y = footprint->y_extent;
         } else if (target.profile != nullptr && target.profile->collision) {
             const auto& box = *target.profile->collision;
-            x = math::Fixed::from_raw((box.max.x.raw() - box.min.x.raw()) / 2);
-            y = math::Fixed::from_raw((box.max.y.raw() - box.min.y.raw()) / 2);
+            x = math::Fixed::from_raw((box.max.y.raw() - box.min.y.raw()) / 2);
+            y = math::Fixed::from_raw((box.max.x.raw() - box.min.x.raw()) / 2);
         }
         const auto dx = calc.sub(target.position.x, from.x);
         const auto dy = calc.sub(target.position.y, from.y);
@@ -252,7 +258,10 @@ core::Result<math::Fixed> target_attack_distance(const MotionTable* motion, cons
         if (fx.raw() == 0 && fy.raw() == 0) fx = math::Fixed::from_raw(one_raw);
         auto cosine = math::Fixed{};
         const auto length = calc.length(dx, dy);
-        if (length.raw() != 0) cosine = calc.div(calc.dot(dx, dy, fx, fy), calc.mul(length, calc.length(fx, fy)));
+        // A-07: a shooter on the target, or a target pointing almost straight up or down, can leave the product below
+        // one raw unit; it then measures at the beam.
+        const auto denominator = calc.mul(length, calc.length(fx, fy));
+        if (denominator.raw() != 0) cosine = calc.div(calc.dot(dx, dy, fx, fy), denominator);
         // AT-10: a centre aim uses the target's X extent along its bow/stern, Y at its beam.
         extension = calc.abs(cosine).raw() > one_raw * 7071 / 10000 ? x : y;
     }
@@ -424,7 +433,7 @@ core::Result<bool> formation_can_attack(const CombatWorld& world, const CombatUn
     const math::Vec3 edge{calc.add(anchor.x, calc.mul(direction.value().x, divert)),
         calc.add(anchor.y, calc.mul(direction.value().y, divert)), anchor.z};
     if (!calc.ok()) return core::Result<bool>::failure(calc.error("formation attack admission"));
-    auto reach = target_attack_distance(world.motion, target, edge, *leader->attack_distance(), false);
+    auto reach = target_attack_distance(world.motion, target, edge, *leader->targeting_range(), false);
     if (!reach) return core::Result<bool>::failure(reach.error());
     return core::Result<bool>::success(within_range(edge, target.position, reach.value(), RangeMetric::planar));
 }
@@ -437,7 +446,7 @@ core::Result<void> finish_squadron_target(const CombatWorld& world, const Combat
     bool in_reach = false;
     if (target != nullptr && unit.profile != nullptr && unit.attack_distance()) {
         // WDF-14: reach reads the held container's position and extent, not an aimed member.
-        auto reach = target_attack_distance(world.motion, *target, unit.position, *unit.attack_distance(), false);
+        auto reach = target_attack_distance(world.motion, *target, unit.position, *unit.targeting_range(), false);
         if (!reach) return core::Result<void>::failure(reach.error());
         in_reach = within_range(unit.position, target->position, reach.value(), RangeMetric::planar);
     }
@@ -479,13 +488,14 @@ void UnitCombat::point_object_turret_target(const BattleDomain domain) {
         turret.ready = false;
         // An inactive body turret must not reject the target of an active mount.
         if (!unit_.deployment_allows(weapon)) { turret.target = invalid_entity_id; continue; }
-        const auto* target = world_.resolve_target(world_.find(state_.attack_target), unit_.position);
-        if (!target || !hostile(*target)) { turret.target = invalid_entity_id; continue; }
+        const auto* target = unit_.barrage_point ? unit_.barrage_point
+            : world_.resolve_target(world_.find(state_.attack_target), unit_.position);
+        if (!target || (!unit_.barrage_point && !hostile(*target))) { turret.target = invalid_entity_id; continue; }
         turret.target = target->id;
         // FC-60: retained range loss holds the last pose; only target clear starts FC-61 idle.
         if (!unit_.attack_distance()) continue;
         const auto reach = take(target_attack_distance(world_.motion, *target, unit_.position,
-            *unit_.attack_distance(), has_aim_hardpoint(*target)));
+            *unit_.targeting_range(), has_aim_hardpoint(*target)));
         if (!within_range(unit_.position, target->position, reach, RangeMetric::planar)) continue;
         if (domain == BattleDomain::land
                 ? strictly_within_range(unit_.position, target->position, profile_.min_attack_distance, RangeMetric::planar)
@@ -504,12 +514,12 @@ void UnitCombat::point_object_turret_target(const BattleDomain domain) {
 }
 
 [[nodiscard]] math::Fixed UnitCombat::member_attack_reach(const CombatUnit& target, const math::Vec3& from) {
-    return take(target_attack_distance(world_.motion, target, from, *unit_.attack_distance(), false));
+    return take(target_attack_distance(world_.motion, target, from, *unit_.targeting_range(), false));
 }
 
 [[nodiscard]] bool UnitCombat::in_attack_range(const CombatUnit& target) {
         if (!unit_.attack_distance()) return false;
-        if (within_range(unit_.position, target.position, *unit_.attack_distance(), RangeMetric::planar)) return true;
+        if (within_range(unit_.position, target.position, *unit_.targeting_range(), RangeMetric::planar)) return true;
         return within_range(unit_.position, target.position, member_attack_reach(target, unit_.position), RangeMetric::planar);
     }
 
@@ -561,7 +571,7 @@ void UnitCombat::point_object_turret_target(const BattleDomain domain) {
             && formation_context_->present && formation_context_->allows_divert) {
             result.suitable = take(formation_can_attack(world_, target, scan_divert_, *diversion_anchor_, *formation_context_));
         } else if (!result.suitable && diversion_anchor_ && unit_.attack_distance() && formation_context_ == nullptr) {
-            const auto reach = take(math::add(*unit_.attack_distance(), scan_divert_));
+            const auto reach = take(math::add(*unit_.targeting_range(), scan_divert_));
             result.suitable = within_range(*diversion_anchor_, target.position, reach, RangeMetric::planar)
                 || within_range(*diversion_anchor_, target.position,
                     take(math::add(member_attack_reach(target, *diversion_anchor_), scan_divert_)), RangeMetric::planar);
@@ -640,9 +650,9 @@ core::Result<CombatState> UnitCombat::retaliation_state(const CombatUnit& attack
         CombatRandom random(world_.seed, world_.frame, unit_.id, ship_slot);
         state_.next_scan_frame = world_.frame + logical_frames_per_second
             + random.uniform(0, logical_frames_per_second / 2U);
-        if (!unit_.attack_distance() || unit_.attack_distance()->raw() <= 0) return {nullptr, std::nullopt};
+        if (!unit_.targeting_range() || unit_.targeting_range()->raw() <= 0) return {nullptr, std::nullopt};
         // WSQ-42: a member's formation contributes the diversion allowance to its own scan.
-        const auto range = take(math::add(*unit_.attack_distance(), scan_divert_));
+        const auto range = take(math::add(*unit_.targeting_range(), scan_divert_));
         if (error_) return {nullptr, std::nullopt};
         const auto count = world_.players.size();
         auto index = static_cast<std::size_t>(random.uniform(0, static_cast<std::uint32_t>(count - 1U)));
@@ -726,7 +736,7 @@ bool UnitCombat::adopt_attack_target(const EntityId target, const std::uint32_t 
         ? ordered_aim_point(world_.table, &profile_, *base, unit_.position, hardpoint->hardpoint, unit_.priority_override)
         : base->position;
     const auto reach = take(target_attack_distance(world_.motion, *base, unit_.position,
-        *unit_.attack_distance(), hardpoint != nullptr));
+        *unit_.targeting_range(), hardpoint != nullptr));
     if (error_) return false;
     const bool too_close = profile_.min_attack_distance.raw() > 0 && within_range(unit_.position,
         point, math::Fixed::from_raw(profile_.min_attack_distance.raw() - 1), RangeMetric::planar);
@@ -734,11 +744,17 @@ bool UnitCombat::adopt_attack_target(const EntityId target, const std::uint32_t 
         state_.attack_target = base->id;
         state_.attack_hardpoint = hardpoint_index;
         state_.direct = true;
+        // T-10: the lock hands the target and the order's hardpoint to every weapon hardpoint.
+        if (unit_.ship) {
+            state_.handed_target = base->id;
+            state_.handed_hardpoint = hardpoint_index;
+        }
     }
     return true;
 }
 
 void UnitCombat::ship_target(const BattleDomain domain) {
+        domain_ = domain;
         // OR-12 (debug build): before its own choice, an unlocked ship locks the unit its order names as soon
         // as it can fire at it, as a squadron does its formation's (WSQ-41), even when it is marked against opportunity
         // fire (POF-02). The held-target checks below then apply to it. A failed range sum ends the step (run()).
@@ -790,6 +806,7 @@ void UnitCombat::ship_target(const BattleDomain domain) {
             if (found != nullptr) {
                 state_.attack_target = found->id;
                 state_.direct = false;
+                keep_scanned_hardpoint(*found);
             }
             return;
         }
@@ -811,6 +828,15 @@ void UnitCombat::ship_target(const BattleDomain domain) {
         }
         if (current_state.suitable && !better(*found, found_priority, current, current_state.priority)) return;
         state_.attack_target = found->id;
+        keep_scanned_hardpoint(*found);
+    }
+
+void UnitCombat::keep_scanned_hardpoint(const CombatUnit& found) {
+        // T-09/T-10: an object without a locomotor, or a ship, takes the target's best hardpoint when
+        // its scan takes the target, and keeps it (combat_fire run()).
+        if (!keeps_hardpoint()) return;
+        const auto* best = best_hardpoint(world_.table, &profile_, found, unit_.position, unit_.priority_override);
+        state_.attack_hardpoint = best != nullptr ? best->hardpoint : no_hardpoint;
     }
 
 } // namespace combat_detail

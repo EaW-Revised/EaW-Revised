@@ -363,6 +363,8 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
         data = json.loads(report.read_text(encoding="utf-8"))
         self.assertEqual(result.returncode, 0, data.get("failure") or log)
         self.assertTrue(capture.is_file(), log)
+        # #10764: a restyled button (the tray's handle) must not connect its hover signals again.
+        self.assertNotIn("is already connected", log)
         return data, log
 
     def test_the_open_tray_holds_the_pointer_over_the_planet_menu_behind_it(self):

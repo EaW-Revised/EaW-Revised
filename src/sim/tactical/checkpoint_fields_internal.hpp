@@ -100,7 +100,9 @@ template <> struct Fields<BuzzDroidState> {
 
 template <> struct Fields<CarriedObject> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.entity_id, v.type_id, v.parent, v.named_hero, v.generic_hero, v.limbo, v.model_visible, v.collidable, v.selected, v.movement_coordinated, v.combat_preserved, v.members);
+        a(v.entity_id, v.type_id, v.parent, v.named_hero, v.generic_hero, v.limbo, v.model_visible, v.collidable, v.selected, v.movement_coordinated, v.combat_preserved);
+        if (a.held_positions) a(v.held_at);
+        a(v.members);
     }
 };
 
@@ -113,6 +115,7 @@ template <> struct Fields<CombatCell> {
 template <> struct Fields<CombatState> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.attack_target, v.direct, v.attack_hardpoint, v.next_scan_frame, v.weapons);
+        if (a.fire_handoffs) a(v.handed_target, v.handed_hardpoint, v.formationless);
     }
 };
 
@@ -477,7 +480,7 @@ template <> struct Fields<TswWorld> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.victory_hold, v.planet_destroyed, v.destroyed_targets, v.deferred); }
 };
 template <> struct Fields<StoryWorld> {
-    template <class A, class T> static void apply(A& a, T& v) { a(v.victory_waits, v.deferred, v.retreat_blocked, v.teams); }
+    template <class A, class T> static void apply(A& a, T& v) { a(v.victory_waits, v.deferred, v.retreat_blocked, v.teams, v.reinforcement_blocked, v.fog_off); }
 };
 template <> struct Fields<StoryTeam> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.player, v.team); }

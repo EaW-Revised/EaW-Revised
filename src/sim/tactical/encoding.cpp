@@ -866,15 +866,16 @@ core::Result<void> validate_command_shape(
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
             std::string(context) + ": invalid stance change", logical_path));
     if (const auto* story = std::get_if<ScriptStoryPayload>(&command.payload);
-        story && (story->action < StoryCommand::victory_wait || story->action > StoryCommand::ability_lock
+        story && (story->action < StoryCommand::victory_wait || story->action > StoryCommand::fog
             || (story->action == StoryCommand::ability_lock
                 ? story->type == 0 || story->ability.empty() || story->ability.size() > 256
                 : story->type != 0 || !story->ability.empty())
             || ((story->action == StoryCommand::victory || story->action == StoryCommand::retreat
-                    || story->action == StoryCommand::ability_lock)
+                    || story->action == StoryCommand::ability_lock || story->action == StoryCommand::reinforcements)
                 && std::none_of(players.begin(), players.end(), [&](const Player& player) { return player.player_id == story->player; }))
             || ((story->action == StoryCommand::victory_wait || story->action == StoryCommand::victory_release
-                || story->action == StoryCommand::resume_arrival) && (story->player != 0 || story->flag))))
+                || story->action == StoryCommand::resume_arrival) && (story->player != 0 || story->flag))
+            || (story->action == StoryCommand::fog && story->player != 0)))
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
             std::string(context) + ": invalid story battle command", logical_path));
     if (const auto* cancel = std::get_if<CancelPayload>(&command.payload);

@@ -668,14 +668,7 @@ core::Result<void> plan_starting_placements(const auto* campaign, const Campaign
             // CGS-09: creation dispatches on the dummy behaviours; any other type is "unknown", returns null and the
             // pass goes on with the next record.
             const auto& behavior = original_types.find(key(record.type))->second->behavior;
-            const bool dispatched = std::any_of(behavior.begin(), behavior.end(), [](const auto& role) {
-                return role == "DUMMY_STAR_BASE" || role == "DUMMY_GROUND_BASE" || role == "DUMMY_GROUND_STRUCTURE"
-                    || role == "DUMMY_ORBITAL_STRUCTURE" || role == "DUMMY_GROUND_COMPANY"
-                    || role == "DUMMY_SPACE_FIGHTER_SQUADRON" || role == "DUMMY_STARSHIP";
-            });
-            // A type with no behaviour list at all is a placeholder, not an authored object; only a type that names
-            // behaviours and none of the creation ones is skipped.
-            if (!behavior.empty() && !dispatched) {
+            if (!campaign_behavior_creates(behavior)) {
                 unknown_record_type(campaign, diagnostics, "Starting_Forces", record.location, record.type + " (no creation behaviour, CGS-09)");
                 continue;
             }
@@ -1029,6 +1022,7 @@ core::Result<CampaignSetupPlan> plan_campaign_setup(const data::galactic::Galact
         auto& resolved = plan.bound_types_.types.back();
         if (!resolved.can_hyperspace_without_ability) resolved.can_hyperspace_without_ability = true;
     }
+    plan.bound_types_.rebuild_name_index(); // original_type() looks types up by name for every binding
     plan.type_bindings_ = options.types;
     std::set<gc::TypeId> referenced_types;
     std::map<std::string, gc::PlanetId> planets;
@@ -1060,6 +1054,16 @@ core::Result<CampaignSetupPlan> plan_campaign_setup(const data::galactic::Galact
     core::LoadNoteCollector load_collector; load_collector.merge(load_buffer);
     plan.load_notes_ = load_collector.snapshot();
     return core::Result<CampaignSetupPlan>::success(std::move(plan));
+}
+
+bool campaign_behavior_creates(const std::span<const std::string> behavior) {
+    // A type with no behaviour list at all is a placeholder, not an authored object; only a type that names behaviours
+    // and none of the creation ones is skipped.
+    return behavior.empty() || std::any_of(behavior.begin(), behavior.end(), [](const auto& role) {
+        return role == "DUMMY_STAR_BASE" || role == "DUMMY_GROUND_BASE" || role == "DUMMY_GROUND_STRUCTURE"
+            || role == "DUMMY_ORBITAL_STRUCTURE" || role == "DUMMY_GROUND_COMPANY"
+            || role == "DUMMY_SPACE_FIGHTER_SQUADRON" || role == "DUMMY_STARSHIP";
+    });
 }
 
 bool campaign_type_creatable(const units::GalacticTypeTable& types, const std::string_view name) {
@@ -1293,25 +1297,7 @@ core::Result<CampaignRoot> CampaignRoot::create(CampaignSetupPlan plan, const Ca
         }
         // Census and production share the same authored composites. Disable the
         // affected template and its ancestors, rather than inventing live children.
-        auto& nested_types = placement_context->production.nested_creation->types;
-        for (const auto& row : nested_types) if (row.role == gc::NestedCreationRole::company) {
-            const auto transport = std::lower_bound(nested_types.begin(), nested_types.end(), row.transport,
-                [](const auto& type, auto id) { return type.type < id; });
-            if (transport == nested_types.end() || transport->type != row.transport || transport->role != gc::NestedCreationRole::transport)
-                placement_context->omitted_templates.insert(row.type);
-        }
-        const auto squadron = placement_context->production.nested_creation->squadron_type;
-        if (std::none_of(nested_types.begin(), nested_types.end(), [&](const auto& row) { return row.type == squadron; }))
-            for (const auto& row : nested_types) if (row.role == gc::NestedCreationRole::squadron)
-                placement_context->omitted_templates.insert(row.type);
-        std::map<gc::TypeId, std::vector<gc::TypeId>> parents;
-        for (const auto& row : nested_types) for (auto member : row.members) parents[member].push_back(row.type);
-        std::vector<gc::TypeId> pending(placement_context->omitted_templates.begin(), placement_context->omitted_templates.end());
-        for (std::size_t i = 0; i < pending.size(); ++i) for (auto parent : parents[pending[i]])
-            if (placement_context->omitted_templates.insert(parent).second) pending.push_back(parent);
-        for (auto& row : nested_types) if (placement_context->omitted_templates.contains(row.type)) {
-            row.role = gc::NestedCreationRole::other; row.members.clear(); row.transport = 0;
-        }
+        omit_unusable_templates(*placement_context->production.nested_creation, placement_context->omitted_templates);
         normalize_campaign_offers(placement_context->production, load_buffer, plan.campaign_name());
         if (!placement_context->control.state.empty() || !placement_context->control.captured_types.empty()
             || !placement_context->control.absent_forces.empty() || !placement_context->movement.contents.empty()

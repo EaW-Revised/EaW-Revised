@@ -279,9 +279,14 @@ inline constexpr std::string_view mega_texture_rectangle = "EAWR-ASSET-0014";
     const vfs::Vfs& filesystem, std::string_view mtd_path, std::string_view entry);
 [[nodiscard]] core::Result<MegaTextureAtlas> load_mega_texture_atlas(
     const vfs::Vfs& filesystem, std::string_view mtd_path);
+// Asked about an atlas's chosen page file; true: the caller already holds its decoded page.
+using HavePage = bool (*)(const vfs::AssetRecord& page, void* context);
 // The same MTD and sibling-page selection as load_mega_texture_atlas(filesystem, mtd_path), stopping before the decode.
+// `have_page` (optional) is asked about the chosen page file before it is read; true leaves page_bytes empty, for a
+// caller that already holds the decoded page of that file.
 [[nodiscard]] core::Result<EncodedMegaTextureAtlas> read_mega_texture_atlas(
-    const vfs::Vfs& filesystem, std::string_view mtd_path);
+    const vfs::Vfs& filesystem, std::string_view mtd_path,
+    HavePage have_page = nullptr, void* context = nullptr);
 // Decodes the page file of read_mega_texture_atlas(); the bytes are not modified.
 [[nodiscard]] core::Result<Texture> decode_page(const EncodedMegaTextureAtlas& atlas);
 [[nodiscard]] core::Result<MegaTextureAtlas> load_mega_texture_atlas(

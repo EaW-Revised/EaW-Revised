@@ -1,6 +1,7 @@
 #pragma once
 
 #include "galactic_lan_match.hpp"
+#include "notice_text.hpp"
 #include "eawr/presentation/ui/match_chat_window.hpp"
 #include "eawr/sim/tactical/types.hpp"
 
@@ -127,6 +128,8 @@ private:
 struct LanRejoinScreen {
     bool shown{};
     bool button{};               // the Rejoin button is offered
+    bool quit{};                 // #11147: the dropped player may leave from this screen
+    bool lost{};                 // #11147: the player's own connection is gone; the dialog words name it (TEXT_EAWR_NET_YOU_LOST)
     std::string title, detail, timing;
     std::optional<double> progress; // 0..1 of the current stage, when it has a measure
 };
@@ -145,6 +148,7 @@ struct LanRejoinScreen {
     LanRejoinScreen screen;
     if (rejoin.stage != Stage::none) {
         screen.shown = true;
+        screen.quit = true;
         screen.title = "Rejoining the match";
         switch (rejoin.stage) {
         case Stage::waiting: screen.detail = "Reconnecting to the other players..."; break;
@@ -173,18 +177,17 @@ struct LanRejoinScreen {
     }
     if (view.phase == GalacticLanPhase::ended && rejoin.offered
         && (view.reason == GalacticLanReason::link_lost || view.reason == GalacticLanReason::stalled)) {
-        screen.shown = screen.button = true;
-        screen.title = "Connection lost";
+        screen.shown = screen.button = screen.quit = screen.lost = true;
         screen.detail = "The other players keep playing. Rejoin to return to the match, or quit.";
         return screen;
     }
     if (view.phase != GalacticLanPhase::ended && rejoin.offered) {
-        // Online: the match is still waiting for this player (the room holds the seat), so the entry is there before it ended.
-        screen.shown = screen.button = true;
-        screen.title = "Connection lost";
+        // Online: the player's own match has not given the others up yet, so the entry is there before it ended. It cannot
+        // know whether they still wait for it (#11147: they play on after about a minute), so it does not say so.
+        screen.shown = screen.button = screen.quit = screen.lost = true;
         screen.detail = rejoin.retrying
-            ? "Still trying to reconnect: your network is not back yet. The match is waiting for you."
-            : "The match is waiting for you. Rejoin to reconnect now, or wait for the connection to return.";
+            ? "Still trying to reconnect: your network is not back yet."
+            : "Rejoin to reconnect now, or wait for the connection to return.";
         return screen;
     }
     if (synced_recent && view.phase != GalacticLanPhase::ended && rejoin.synced_count) {
@@ -196,14 +199,22 @@ struct LanRejoinScreen {
     return screen;
 }
 
+// #11147: the words of a removal by the host (the text table's; the defaults are its built-in ones).
+struct LanRemovalWords {
+    std::string removed{"%s was removed"}, you_removed{"You were removed from this game"};
+};
 [[nodiscard]] inline std::string lan_notice(
-    const presentation::godot_backend::GalacticLanView& view, std::span<const LanPlayer> players) {
+    const presentation::godot_backend::GalacticLanView& view, std::span<const LanPlayer> players,
+    const std::vector<sim::SeatId>* departure_lines = nullptr, const LanRemovalWords& words = {},
+    const std::vector<sim::SeatId>* removal_lines = nullptr) {
     using namespace presentation::godot_backend;
     const auto seat_name = [&](sim::SeatId seat) {
         const auto at = std::find_if(players.begin(), players.end(), [&](const auto& p) { return p.seat == seat; });
         return at != players.end() && !at->player.empty() ? at->player : "Player " + std::to_string(seat.value);
     };
     if (view.phase == GalacticLanPhase::ended) {
+        // The removed player reads why, and no more: there is no way back.
+        if (view.reason == GalacticLanReason::removed) return words.you_removed;
         std::string reason;
         switch (view.reason) {
         case GalacticLanReason::completed: reason = "Galactic match completed."; break;
@@ -235,7 +246,22 @@ struct LanRejoinScreen {
             text += at != players.end() && !at->player.empty() ? at->player : "peer " + std::to_string(peer + 1);
         }
     }
+    const auto removed = [&](const sim::SeatId seat) {
+        return std::find(view.removed_by_host.begin(), view.removed_by_host.end(), seat) != view.removed_by_host.end();
+    };
+    // #11147: a seat the host removed says so instead of how it left.
+    for (const auto seat : view.removed_by_host) {
+        if (removal_lines && std::find(removal_lines->begin(), removal_lines->end(), seat) == removal_lines->end()) continue;
+        if (!text.empty()) text += '\n';
+        const std::string name = seat_name(seat);
+        text += expand_printf_notice(words.removed, std::span<const std::string>(&name, 1));
+        const auto at = std::find_if(players.begin(), players.end(), [&](const auto& p) { return p.seat == seat; });
+        if (at != players.end() && !at->departure_control.empty()) text += "; " + at->departure_control;
+    }
     for (const auto seat : view.departed) {
+        // #11148: the model lets a departure line expire (the model times them out); null shows all of them.
+        if (removed(seat)) continue;
+        if (departure_lines && std::find(departure_lines->begin(), departure_lines->end(), seat) == departure_lines->end()) continue;
         if (!text.empty()) text += '\n';
         // #8889: a deliberate leave says so at once; a closed link, a silent peer or a timeout says the connection was lost.
         const auto listed = [&](const std::vector<sim::SeatId>& seats) { return std::find(seats.begin(), seats.end(), seat) != seats.end(); };
@@ -244,11 +270,12 @@ struct LanRejoinScreen {
         if (at != players.end() && !at->departure_control.empty()) text += "; " + at->departure_control;
         else text += "; configured faction control takes over";
     }
-    if (!view.departed.empty()) {
+    if (!view.departed.empty() && (!departure_lines || !departure_lines->empty())) {
         if (players.size() == 2)
             text += "\nA two-player link split continues as separate campaigns. You can continue or quit.";
         // A player who lost the connection of a match of three or more can come back; a deliberate leave is final.
-        if (players.size() >= 3 && !view.departed_lost.empty()) text += "\nA player who lost the connection can rejoin.";
+        if (players.size() >= 3 && std::any_of(view.departed_lost.begin(), view.departed_lost.end(),
+                [&](const auto seat) { return !removed(seat); })) text += "\nA player who lost the connection can rejoin.";
     }
     return text;
 }
@@ -344,11 +371,29 @@ class LanNoticeModel final {
 public:
     static constexpr std::uint64_t clock_notice_ms = 5000;
     static constexpr std::uint64_t refusal_notice_ms = 10000;
+    // #11148: the player-left notice is our own addition (retail has none): it expires like the other timed notices here.
+    static constexpr std::uint64_t departure_notice_ms = clock_notice_ms;
 
+    LanRemovalWords removal_words; // from the text table once it is loaded
     [[nodiscard]] std::string notice(const presentation::godot_backend::GalacticLanView& view,
         std::span<const LanPlayer> players, std::uint64_t now_ms) {
-        auto text = lan_notice(view, players);
-        if (view.phase == presentation::godot_backend::GalacticLanPhase::ended) return text;
+        if (view.phase == presentation::godot_backend::GalacticLanPhase::ended) return lan_notice(view, players, nullptr, removal_words);
+        // Each seat's departure line is shown from the moment this model first sees it departed, then expires.
+        std::erase_if(departed_since_, [&](const auto& row) {
+            return std::find(view.departed.begin(), view.departed.end(), row.first) == view.departed.end();
+        });
+        std::vector<sim::SeatId> departure_lines;
+        for (const auto seat : view.departed) {
+            const auto at = departed_since_.try_emplace(seat, now_ms).first;
+            if (now_ms < at->second || now_ms - at->second < departure_notice_ms) departure_lines.push_back(seat);
+        }
+        // #11147: a removal's line lives as long, from the moment this model first hears of it.
+        std::vector<sim::SeatId> removal_lines;
+        for (const auto seat : view.removed_by_host) {
+            const auto at = removed_since_.try_emplace(seat, now_ms).first;
+            if (now_ms < at->second || now_ms - at->second < departure_notice_ms) removal_lines.push_back(seat);
+        }
+        auto text = lan_notice(view, players, &departure_lines, removal_words, &removal_lines);
         // A refusal is shown when it changes, for a few seconds. The value the model first sees is the match's standing
         // state (no checkpoint at start), not an event, so it is not announced.
         if (!refusal_seen_) refusal_seen_ = view.recovery_refusal;
@@ -398,6 +443,7 @@ private:
     std::optional<std::string> refusal_seen_;
     std::optional<std::uint64_t> refusal_since_;
     std::map<sim::SeatId, Stamp> refusals_;
+    std::map<sim::SeatId, std::uint64_t> departed_since_, removed_since_;
 };
 
 } // namespace eawr::viewer::galactic

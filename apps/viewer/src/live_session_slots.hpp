@@ -102,6 +102,8 @@ struct ActiveClone final {
     std::optional<std::uint64_t> hidden_since;
     // Frozen once before the live slot can be rebound. Released when the blend ends.
     std::vector<animation::BonePose> last_stance{};
+    // The death clip position sound rows were last read at, in land clip subdivisions; -1 before the first.
+    std::int64_t sound_position{-1};
 };
 
 struct SFoil final {

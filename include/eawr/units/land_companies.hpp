@@ -5,6 +5,7 @@
 #include "eawr/units/unit_tables_galactic.hpp"
 #include "eawr/core/text.hpp"
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -169,11 +170,18 @@ struct LandLocomotionData final {
     bool start_clip_read{};
     std::uint32_t start_clip_frames{};
     Fixed start_clip_fps{};
+    // LR13-18: MOVE followed by the contiguous MOVE_END variants. Counts exclude the duplicate terminal pose.
+    std::array<std::uint32_t, 5> stride_frames{};
+    std::array<Fixed, 5> stride_fps{};
     // Ordinary land member clearance in world units. Secondary jump and landing transport heights are separate.
     std::optional<Fixed> clearance;
     // LR13-12: authored sampling spans, converted to world units by the land binding.
     std::optional<Fixed> overall_length, overall_width;
     bool clearance_from_water{}; // LR13-12/13: bound walk class admits Water
+    // #10877: a flying locomotor's Min_Speed in world units per logical frame, its speed while it loiters.
+    std::optional<Fixed> loiter_speed;
+    // LR6-18: its authored Strafe_Distance, the reach of an attack run.
+    std::optional<Fixed> strafe_distance;
     bool operator==(const LandLocomotionData&) const = default;
 };
 
@@ -192,7 +200,7 @@ struct LandLandingData final {
     bool present{};                  // the company authors a Company_Transport_Unit that resolved
     std::string type;                // object id of the landing transport (variant, else the transport)
     std::string model;               // its Land_Model_Name path (presentation)
-    Fixed hover_offset{};            // Hover_Offset
+    Fixed hover_offset{};            // LR5-03 clearance plus LZ-01 layer adjustment
     bool use_bounds_z{true};         // Use_Transported_Object_Bounds_For_Landing_Z (retail default true)
     bool valid_target{true};         // Is_Valid_Target (WCC-25). Landing protection is independent of this flag.
     Fixed half_x{}, half_y{};        // the model's collision half extents: the box the landing-overlap gate tests (LR5-07)
@@ -233,7 +241,17 @@ struct LandCompany final {
     std::vector<LandGarrisonData> member_garrisons; // same order as members
     // WLAB-01, WLAB-03 (#3238): the Unit_Abilities_Data of the company object and of its team container, authored order.
     // The container is the object a SPREAD_OUT or a team ability acts on; a kind both author takes the container's row.
+    std::optional<Fixed> team_bribe_cost;
+    struct Hack {
+        std::string member;
+        std::uint32_t frames{};
+        Fixed minimum{}, maximum{};
+        std::vector<std::string> targets;
+        bool operator==(const Hack&) const = default;
+    };
+    std::optional<Hack> hack;
     std::vector<Ability> abilities, team_abilities;
+    std::vector<sim::tactical::SpecialAbilityProfile> team_special_abilities;
     std::vector<std::string> team_categories{}; // WLAB-03: the container's own CategoryMask
     bool operator==(const LandCompany&) const = default;
 };

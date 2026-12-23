@@ -401,7 +401,11 @@ audio::Start BattleAudio::start_sample(const audio::EventQueue::Sample& cue) {
         && attached && hidden ? 0.0
         : audio::speech_sfx_gain(start.volume, speech_stream_.active(), gui_dialog_);
     if (gain < start.volume) ++ducked_starts_;
-    if (reason.starts_with("land_") && land_sfx_rows_.size() < log_limit) {
+    // Footsteps outnumber every other land cue by far: they have their own bound, so they cannot crowd the log.
+    const bool animation = reason.starts_with("land_animation_");
+    if (reason.starts_with("land_")
+        && (animation ? land_animation_logged_ : land_sfx_rows_.size() - land_animation_logged_) < log_limit) {
+        if (animation) ++land_animation_logged_;
         land_sfx_rows_.push_back({reason, sfx->name, start.sample, presented_tick_, gain, start.pitch, position, attached, sfx->localized});
     }
     if ((reason == "script_sfx" || reason == "authored_chain" || reason.starts_with("ability_") || reason.starts_with("battle_") || reason.starts_with("economy_") || reason.starts_with("tsw_")
@@ -1589,6 +1593,10 @@ void BattleAudio::voice_ability(const LiveSessionView::AbilityClick& click, cons
     }
 }
 
+void BattleAudio::advisor_urgent() {
+    if (!released_ && advisor_urgent_) play(advisor_urgent_, std::nullopt, false, "advisor_urgent");
+}
+
 void BattleAudio::retreat_refused(const tactical::RetreatRefusal refusal) {
     // RP-05: the local faction's reason cue, else its generic not-allowed cue.
     const auto name = ui::retreat_refusal_cue(refusal, retreat_faction(local_faction_));
@@ -2192,7 +2200,13 @@ void BattleAudio::present_land_sfx(const LiveSessionView& live, const std::vecto
     const auto& latest = *frame.latest;
     const auto now = latest.completed_tick();
     auto delivered = land_sfx_through_.value_or(0);
-    if (!audio::advance_land_sfx(land_sfx_through_, now, live.time().paused())) return;
+    // Clip playback samples the presented tick, often one behind the latest snapshot.
+    const auto previous_delivery = land_flyby_through_;
+    if (!audio::advance_land_sfx(land_sfx_through_, now, live.time().paused())) {
+        if (live.time().paused()) land_flyby_through_ = now;
+        return;
+    }
+    land_flyby_through_ = static_cast<std::uint64_t>(std::max(0.0, frame.presented_tick));
     const auto local = live.local_player();
     const auto bit = audio::land_listener_bit(latest, local);
     const auto snapshot = [&](const std::uint64_t tick) {
@@ -2279,7 +2293,11 @@ void BattleAudio::present_land_sfx(const LiveSessionView& live, const std::vecto
         for (const auto& event : reached->events) {
             const bool died = event.kind == tactical::EventKind::unit_destroyed;
             if (!died && event.kind != tactical::EventKind::hardpoint_destroyed) continue;
-            if (died) last_seen_.erase(event.unit);
+            if (died) {
+                last_seen_.erase(event.unit);
+                // Death clip rows follow the listener's view of the body before the kill (BA-16's gate).
+                if (body(event.unit)) death_heard_.insert(event.unit);
+            }
             if (live.squadron_members().contains(event.unit)) continue;
             const auto* unit = body(event.unit);
             if (!unit) continue;
@@ -2308,10 +2326,30 @@ void BattleAudio::present_land_sfx(const LiveSessionView& live, const std::vecto
     for (const auto& unit : latest.instances()) {
         if (!audio::land_sound_visible(&unit, bit)) continue;
         const auto* sounds = type_of(unit.type_id);
-        if (!sounds || (!sounds->engine_idle && !sounds->engine_moving)) continue;
+        if (!sounds) continue;
         const auto id = unit.entity_id;
+        // AnimationSFXMaps.txt rows the member's clip passed since the last delivery (footsteps, hydraulics).
+        if (!animation_sfx_.empty()) {
+            const auto spans = live.land_clip_spans_after(id, previous_delivery);
+            if (!spans.empty() && !silent(id)) {
+                const auto at = live.unit_frame(id);
+                if (at) {
+                    const auto& rows = unit.fixed_transform.rows;
+                    const auto terrain = live.land_terrain();
+                    for (const auto& item : spans)
+                        present_animation_sounds(id, *item.clip, item.span, at->position, terrain.get(), rows[0][3], rows[1][3]);
+                }
+            }
+        }
+        // Locomotor starts are independent of the ambient service's random deadline.
+        const auto flybys = sounds->ambient_moving && !cinematic_focus_wanted_
+            ? live.land_flybys_after(id, previous_delivery) : 0;
+        if (!flybys && !sounds->engine_idle && !sounds->engine_moving) continue;
         const auto pose = live.unit_frame(id);
         if (!pose || silent(id)) continue;
+        for (std::size_t i = 0; i < flybys; ++i)
+            play(sounds->ambient_moving, pose->position, false, "ambient_moving", sim::invalid_entity_id, id);
+        if (!sounds->engine_idle && !sounds->engine_moving) continue;
         ++engine_visits_;
         auto& state = land_loops_[id];
         state.tick = now;
@@ -2329,6 +2367,50 @@ void BattleAudio::present_land_sfx(const LiveSessionView& live, const std::vecto
     engine_retired_ += std::erase_if(land_loops_, [now](const auto& item) { return item.second.tick != now; });
     engine_peak_ = std::max<std::uint64_t>(engine_peak_, land_loops_.size());
     turret_loops(latest, live.snapshot_index().visible(), &live);
+    if (!animation_sfx_.empty()) present_death_clip_sounds(live);
+    // advance_land_sfx already gates this periodic service to one pass per new snapshot.
+    ambient_moving(latest, live, live.snapshot_index().visible());
+}
+
+void BattleAudio::present_animation_sounds(const sim::EntityId attached, const std::string& clip,
+                                           const audio::AnimationClipSpan span, const audio::Vec3& at,
+                                           const sim::tactical::LandTerrain* terrain, const sim::math::Fixed ground_x,
+                                           const sim::math::Fixed ground_y) {
+    const auto rows = animation_sfx_.find(clip);
+    if (rows == animation_sfx_.end()) return;
+    std::optional<std::size_t> surface; // looked up once, and only when a footstep is crossed
+    audio::animation_sfx_crossed(rows->second, span, presentation::animation::land_clip_subdivisions, [&](const audio::AnimationSfxRow& row) {
+        const audio::SfxEvent* cue = nullptr;
+        if (row.surface) {
+            const auto found = surface_cues_.find(row.key);
+            if (found == surface_cues_.end()) return;
+            if (!surface) {
+                const auto material = terrain ? terrain->surface_at(ground_x, ground_y) : std::nullopt;
+                surface = material && *material >= 0 && static_cast<std::size_t>(*material) < audio::surface_names.size()
+                    ? static_cast<std::size_t>(*material) : 0U;
+            }
+            cue = found->second.by_surface[*surface];
+        } else {
+            const auto found = animation_cues_.find(row.key);
+            if (found != animation_cues_.end()) cue = found->second;
+        }
+        if (!cue || cue->play_count == -1) return;
+        ++animation_sounds_played_;
+        ++animation_clips_played_[clip];
+        play(cue, at, false, row.surface ? "land_animation_surface" : "land_animation_sound", sim::invalid_entity_id, attached);
+    });
+}
+
+void BattleAudio::present_death_clip_sounds(const LiveSessionView& live) {
+    for (const auto& item : live.death_clip_spans_after(death_clip_heard_)) {
+        death_clip_heard_ = item.sequence;
+        // Only a death the listener could have seen is heard; the clone may draw through a reveal.
+        if (!death_heard_.contains(item.unit)) continue;
+        // The body is gone from the session, so the sound stays where the clone stands.
+        const audio::Vec3 at = vec(item.position);
+        present_animation_sounds(sim::invalid_entity_id, *item.clip, item.span, at, live.land_terrain().get(),
+            item.position.x, item.position.y);
+    }
 }
 
 void BattleAudio::present_combat_audio(const LiveSessionView& live, const LiveSessionView::BattleFrame& battle, const sim::tactical::PlayerId local, const std::vector<BattleEffects::TerminalSound>& terminal_sounds) {
@@ -2462,12 +2544,14 @@ void BattleAudio::present_combat_audio(const LiveSessionView& live, const LiveSe
                 ? (lucky_plain == type->second.lucky_detonate.end() ? empty : lucky_plain->second)
                 : kind == tactical::ProjectileProfileKind::ability ? type->second.ability_detonate
                 : kind == tactical::ProjectileProfileKind::barrage ? type->second.barrage_detonate
+                : kind == tactical::ProjectileProfileKind::maximum_firepower ? type->second.maximum_firepower_detonate
                 : kind == tactical::ProjectileProfileKind::charged_blast && type->second.charged_detonate.contains(event.weapon)
                     ? type->second.charged_detonate : type->second.detonate;
             const auto& armor_detonations = kind == tactical::ProjectileProfileKind::lucky_shot
                 ? (lucky_armor == type->second.lucky_detonate_armor.end() ? empty : lucky_armor->second)
                 : kind == tactical::ProjectileProfileKind::ability ? type->second.ability_detonate_armor
                 : kind == tactical::ProjectileProfileKind::barrage ? type->second.barrage_detonate_armor
+                : kind == tactical::ProjectileProfileKind::maximum_firepower ? type->second.maximum_firepower_detonate_armor
                 : kind == tactical::ProjectileProfileKind::charged_blast && type->second.charged_detonate_armor.contains(event.weapon)
                     ? type->second.charged_detonate_armor : type->second.detonate_armor;
             if ((event.outcome & tactical::hit_outcome_armor_reduced) != 0U) {

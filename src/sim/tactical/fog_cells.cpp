@@ -231,6 +231,7 @@ FogCells::FogCells(const FogRules& rules, const std::span<const Player> players)
         }
     }
     dense_ = std::move(dense);
+    lit_row_ = std::make_shared<const std::vector<std::uint8_t>>(rules.cells_wide, held_value);
 }
 
 core::Result<void> FogCells::advance(const std::uint64_t tick, const bool service,
@@ -375,6 +376,13 @@ core::Result<void> FogCells::advance(const std::uint64_t tick, const bool servic
         if (to == players_.end()) {
             continue;
         }
+        if (flash.whole_grid) {
+            auto& spans = flash_cells.emplace_back(FlashCell{static_cast<std::size_t>(to - players_.begin()), {}}).spans;
+            spans.reserve(rules_.cells_tall);
+            for (std::uint32_t row = 0; row < rules_.cells_tall; ++row)
+                spans.push_back({static_cast<std::int32_t>(row), 0, static_cast<std::int32_t>(rules_.cells_wide - 1)});
+            continue;
+        }
         flash_cells.push_back(FlashCell{static_cast<std::size_t>(to - players_.begin()), circle(
             clamp_cell(cells_from(rules_.map_left.raw(), flash.position.x.raw(), rules_.cell_size.raw()), rules_.cells_wide),
             clamp_cell(cells_from(flash.position.y.raw(), rules_.map_top.raw(), rules_.cell_size.raw()), rules_.cells_tall),
@@ -494,7 +502,7 @@ bool point_revealed(const FogRules& rules, const Rows& rows, const math::Vec3& p
 
 bool FogCells::revealed(const std::size_t player_index, const math::Vec3& position) const noexcept {
     if (player_index < players_.size() && full_reveals_.contains(players_[player_index].player_id)) return true; // V-20
-    return point_revealed(rules_, values_[player_index], position);
+    return switched_off_ || point_revealed(rules_, values_[player_index], position);
 }
 
 bool fog_point_revealed(const FogRules& rules,
@@ -635,6 +643,11 @@ std::span<const std::uint8_t> FogCells::values(const std::size_t player_index) c
 
 std::vector<std::shared_ptr<const std::vector<std::uint8_t>>> FogCells::value_rows(const std::size_t player_index) const {
     return {values_[player_index].begin(), values_[player_index].end()};
+}
+
+std::vector<std::shared_ptr<const std::vector<std::uint8_t>>> FogCells::presented_rows(const std::size_t player_index) const {
+    if (switched_off_) return std::vector<std::shared_ptr<const std::vector<std::uint8_t>>>(values_[player_index].size(), lit_row_);
+    return value_rows(player_index);
 }
 
 void FogCells::append_state(std::vector<std::uint8_t>& bytes) const {

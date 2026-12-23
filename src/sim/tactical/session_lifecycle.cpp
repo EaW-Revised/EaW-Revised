@@ -154,7 +154,7 @@ TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const S
                 bonus_categories.push_back(special.concentrate_stacking_category);
         }
         for (const auto& profile : combat.profiles) for (const auto& weapon : profile.weapons)
-            for (const auto* shot : {&weapon.shot, &weapon.ability_shot, &weapon.barrage_shot})
+            for (const auto* shot : {&weapon.shot, &weapon.ability_shot, &weapon.barrage_shot, &weapon.maximum_firepower_shot})
                 if (*shot && (*shot)->combat_mod.enabled) bonus_categories.push_back((*shot)->combat_mod.key);
         std::sort(types.begin(), types.end());
         for (const auto& profile : abilities.profiles) for (const auto& ability : profile.abilities)
@@ -324,7 +324,7 @@ TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const S
                 rebuild(live, false);
             }
         }
-        if (!economy.command_bonuses.empty()) {
+        if (source.domain != BattleDomain::land && !economy.command_bonuses.empty()) {
             auto ledger = update_command_ledger(live, 0, InlineExecutor{});
             if (!ledger) initialization_error = ledger.error();
             else {
@@ -343,7 +343,9 @@ TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const S
             const auto field = SensorField::build(source.players, source.units, sensors, {}, command_ledger.reveal_multipliers,
                 squadrons).value();
             fog.emplace(*fog_rules, source.players);
-            static_cast<void>(fog->advance(0, false, revealers(field, source.units), InlineExecutor{}));
+            // Land's expanded units and commanders will seed their own first circles.
+            if (source.domain != BattleDomain::land || !tracks_player_reveal())
+                static_cast<void>(fog->advance(0, false, revealers(field, source.units), InlineExecutor{}));
             if (tracks_player_reveal()) last_fog_multipliers=fog_multipliers(command_ledger);
         }
         // OA-03: after the tick-zero fog, so each arriving object has marked its circle where it will stand.
@@ -686,7 +688,7 @@ core::Result<TacticalSession> TacticalSession::create(const TacticalSetup& setup
             pad->second.constructed = child;
         }
         // Initial children decide which pads are occupied before the first order can place a formation.
-        if (!session_detail::land_refresh_pads(*impl->land, impl->pads))
+        if (!session_detail::land_refresh_pads(*impl->land, impl->pads, {}))
             return core::Result<TacticalSession>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,
                 "land pad body is outside the supported range"));
         return core::Result<TacticalSession>::success(TacticalSession(std::move(impl)));

@@ -147,6 +147,7 @@ int main() {
     test_launch_idle();
     test_worker_equality();
     test_squadron_orders();
+    test_squadron_move_bounds();
     test_squadron_attack_move();
     test_squadron_hunt();
     test_squadron_negative_leash();
@@ -183,6 +184,7 @@ int main() {
     test_attract_pool_return();
     test_lost_target_order_ends();
     test_lost_target_flights_repeat();
+    test_lost_target_exactly_40();
     test_lost_target_seen_again();
     test_lost_target_in_combat();
     test_own_target_lost_from_sight();

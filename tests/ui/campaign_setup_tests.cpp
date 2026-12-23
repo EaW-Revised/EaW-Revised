@@ -3,6 +3,7 @@
 // options button are available and what Start asks the host for. Engine-free; the facts are synthetic, so a mod's names stand for the stock ones.
 
 #include "eawr/presentation/ui/campaign_setup.hpp"
+#include "eawr/presentation/ui/galaxy_extents.hpp"
 #include "ui_test_support.hpp"
 
 #include <algorithm>
@@ -376,6 +377,25 @@ void tutorial_picker() {
 }
 } // namespace
 
+// WGP-73 with WGUI-177: the preview window keeps its authored size for planets inside it and grows, per axis with a
+// 5 % margin, to hold planets outside it, so none of them is squashed onto an edge.
+void preview_fits_the_galaxy() {
+    namespace ui = eawr::presentation::ui;
+    using Points = std::vector<std::pair<float, float>>;
+    const auto fit = [](const Points& points) {
+        return ui::fit_galaxy_extents(ui::campaign_preview_extents, points,
+            [](const std::pair<float, float>& point) { return point; });
+    };
+    const auto inside = fit({{100.0F, -200.0F}, {-220.0F, 260.0F}});
+    expect(inside.x == 220.0F && inside.y == 260.0F, "planets inside the window leave it as authored");
+    const auto wide = fit({{-570.0F, 10.0F}, {100.0F, 0.0F}});
+    expect(wide.x == 570.0F / 0.95F && wide.y == 260.0F, "one axis grows with the margin, the other is kept");
+    const auto unit = ui::galaxy_window_point(wide, {-570.0F, 10.0F});
+    expect(unit.first > 0.02F && unit.first < 0.03F, "the farthest planet keeps a margin from the edge");
+    const auto top = ui::galaxy_window_point(ui::campaign_preview_extents, {0.0F, 260.0F});
+    expect(top.first == 0.5F && top.second == 0.0F, "the galaxy's Y runs up the picture");
+}
+
 int main() {
     listing();
     factions_and_start();
@@ -385,6 +405,7 @@ int main() {
     difficulty_and_options();
     technology_options();
     tutorial_picker();
+    preview_fits_the_galaxy();
     if (eawr::test::ui::failures() != 0) {
         std::cerr << eawr::test::ui::failures() << " campaign setup contract(s) failed\n";
         return 1;

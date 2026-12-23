@@ -185,6 +185,9 @@ public:
     [[nodiscard]] core::Result<void> set_ability_lifecycle(EntityId, bool enabled, bool cancelled, AbilityKind = AbilityKind::black_market);
     // WGCH-58/160: the authored script bracket (Set_Check_Contested_Space) as a journaled trusted write; true arms the check.
     [[nodiscard]] core::Result<void> set_destruction_contested_check(EntityId actor, bool enabled);
+    // GA-06: the flag as a script sets it, on any object. Only a destruction actor's execution reads it (WGCH-158), so on
+    // another object nothing is kept or journaled.
+    [[nodiscard]] core::Result<void> set_script_contested_check(EntityId actor, bool enabled);
     struct AbilityWork {
         std::uint64_t preparations{}, executions{}, registered_types{}, publications{};
         friend bool operator==(const AbilityWork&, const AbilityWork&) = default;

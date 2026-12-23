@@ -186,6 +186,7 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_surface(
         profile.emplace(core::load_profile::Phase::surface_renderer_upload);
         std::optional<core::load_profile::DetailModelScope> upload_timer;
         upload_timer.emplace(model_path, core::load_profile::ModelField::upload);
+        renderer.stream_uploads(true);
         const auto uploaded = (options_.reject_upload_for_test && upload_failures_.empty())
                 || test_rejects_model(options_.reject_upload_model_for_test, model_path)
             ? core::Result<void>::failure({.code = "EAWR-SPACE-POPULATE-TEST",
@@ -194,6 +195,7 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_surface(
                 ModelUpload{loaded.value(),
                     ModelSurface{mesh_index, submesh_index, force_visible}},
                 texture, material, family_textures);
+        renderer.stream_uploads(false);
         upload_timer.reset();
         if (!uploaded) {
             reject_upload(identity + " shader " + submesh.shader + ": "
@@ -411,9 +413,11 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_shell(
             if (binding == "BaseTexture") base = std::move(decoded.value());
             else extra.push_back({std::string(binding), std::move(decoded.value())});
         }
+        renderer.stream_uploads(true);
         const auto uploaded = renderer.upload(next_asset,
             ModelUpload{loaded.value(),
                 ModelSurface{mesh_index, submesh_index, true}}, *base, material, extra);
+        renderer.stream_uploads(false);
         if (!uploaded) {
             status = "upload_failed: " + core::format_diagnostic(uploaded.error());
             return std::nullopt;

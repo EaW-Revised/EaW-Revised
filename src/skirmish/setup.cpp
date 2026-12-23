@@ -51,6 +51,22 @@ core::Result<void> detail::validate_legacy_setup(const std::span<const LobbySlot
     return core::Result<void>::success();
 }
 
+void take_embedded_preview(SetupMap& entry, const assets::Map& map) {
+    for (const auto& chunk : map.chunks) {
+        if (chunk.id == 19 && !chunk.group) { entry.embedded_preview = chunk.payload; break; }
+    }
+}
+
+void attach_preview_file(const vfs::Vfs& filesystem, SetupMap& entry) {
+    const auto slash = entry.path.rfind('/');
+    const std::string stem = entry.path.substr(slash + 1, entry.path.size() - slash - 5);
+    for (const auto suffix : {".tga", ".dds"}) {
+        const auto path = "data/art/textures/" + stem + suffix;
+        if (filesystem.stat(path)) { entry.preview_path = path; break; }
+    }
+    if (!entry.preview_path.empty()) entry.embedded_preview.clear();
+}
+
 std::vector<SetupFaction> setup_factions(const data::Catalog& catalog) {
     std::vector<SetupFaction> result;
     for (const std::string& name : scene::faction_order(catalog)) {
@@ -179,11 +195,9 @@ core::Result<std::vector<SetupMap>> setup_maps(const vfs::Vfs& filesystem, const
                 entry.display_name = entry.name;
                 entry.name = "(" + std::to_string(*entry.metadata.capacity) + ") " + entry.name;
             }
-            // The embedded preview is kept here whatever the view holds; finish_preview drops it when a texture file
-            // of the map's name exists (so a stored entry is complete and the view is asked every time).
-            for (const auto& chunk : map.chunks) {
-                if (chunk.id == 19 && !chunk.group) { entry.embedded_preview = chunk.payload; break; }
-            }
+            // The embedded preview is kept here whatever the view holds; attach_preview_file drops it when a texture
+            // file of the map's name exists (so a stored entry is complete and the view is asked every time).
+            take_embedded_preview(entry, map);
         }
         auto placements = detail::inspect_setup_placements(map, bytes, entry.path, catalog, checks);
         if (!placements) entry.unavailable = placements.error().message;
@@ -230,16 +244,6 @@ core::Result<std::vector<SetupMap>> setup_maps(const vfs::Vfs& filesystem, const
                 entry.unavailable = "This map has missing or malformed authored start positions.";
         }
         return entry;
-    };
-    // The preview file is looked up in the view for every list, stored entry or not.
-    const auto finish_preview = [&](SetupMap& entry) {
-        const auto slash = entry.path.rfind('/');
-        const std::string stem = entry.path.substr(slash + 1, entry.path.size() - slash - 5);
-        for (const auto suffix : {".tga", ".dds"}) {
-            const auto path = "data/art/textures/" + stem + suffix;
-            if (filesystem.stat(path)) { entry.preview_path = path; break; }
-        }
-        if (!entry.preview_path.empty()) entry.embedded_preview.clear();
     };
     // Header and finished-entry facts persist between launches when a store is given (setup_facts.hpp); the context
     // fingerprint is computed once, here, so a list served from the store pays one pass over the view and no decode.
@@ -303,7 +307,7 @@ core::Result<std::vector<SetupMap>> setup_maps(const vfs::Vfs& filesystem, const
                 if (const auto body = facts->lookup(setup_facts_space_kind, facts_context, record.canonical_path, *stamp)) {
                     if (auto stored = decode_setup_entry(*body); stored && stored->path == record.canonical_path
                         && stored->domain == sim::tactical::BattleDomain::space) {
-                        finish_preview(*stored);
+                        attach_preview_file(filesystem, *stored);
                         candidates[index] = std::move(*stored);
                         return;
                     }
@@ -319,7 +323,7 @@ core::Result<std::vector<SetupMap>> setup_maps(const vfs::Vfs& filesystem, const
             auto entry = build_entry(record, map.value(), bytes->value());
             if (stamp && !facts_context.empty())
                 facts->put(setup_facts_space_kind, facts_context, record.canonical_path, *stamp, encode_setup_entry(entry));
-            finish_preview(entry);
+            attach_preview_file(filesystem, entry);
             candidates[index] = std::move(entry);
         });
     }();

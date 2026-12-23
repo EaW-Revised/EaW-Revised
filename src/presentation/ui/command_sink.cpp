@@ -234,20 +234,29 @@ core::Result<tactical::CommandPayload> command_payload(const TacticalIntent& int
             }
             tactical::AbilityPayload payload{intent.unit_ability, intent.ability_action};
             // WHE-61, WAB-70: WEAKEN_ENEMY and BUZZ_DROIDS switch on at the clicked world point.
-            if ((intent.unit_ability == tactical::AbilityKind::weaken_enemy
+            if ((intent.unit_ability == tactical::AbilityKind::jet_pack
+                    || intent.unit_ability == tactical::AbilityKind::weaken_enemy
                     || intent.unit_ability == tactical::AbilityKind::fow_reveal_ping
                     || intent.unit_ability == tactical::AbilityKind::buzz_droids
                     || intent.unit_ability == tactical::AbilityKind::corrupt_systems)
                 && intent.ability_action == tactical::AbilityAction::activate) payload.position = intent.destination;
             // AB-61, WHE-24/57: targeted activations carry the world click's object identity.
-            if ((intent.unit_ability == tactical::AbilityKind::ion_cannon_shot
+            if ((intent.unit_ability == tactical::AbilityKind::maximum_firepower
+                || intent.unit_ability == tactical::AbilityKind::force_lightning
+                || intent.unit_ability == tactical::AbilityKind::force_telekinesis
+                || intent.unit_ability == tactical::AbilityKind::ion_cannon_shot
                 || intent.unit_ability == tactical::AbilityKind::concentrate_fire
                 || intent.unit_ability == tactical::AbilityKind::energy_weapon
                 || intent.unit_ability == tactical::AbilityKind::tractor_beam
                 || intent.unit_ability == tactical::AbilityKind::leech_shields
                 || intent.unit_ability == tactical::AbilityKind::super_laser
                 || intent.unit_ability == tactical::AbilityKind::lucky_shot
-                || intent.unit_ability == tactical::AbilityKind::targeted_invulnerability)
+                || intent.unit_ability == tactical::AbilityKind::tactical_bribe
+                || intent.unit_ability == tactical::AbilityKind::targeted_hack
+                || intent.unit_ability == tactical::AbilityKind::cable_attack
+                || intent.unit_ability == tactical::AbilityKind::capture_vehicle
+                || intent.unit_ability == tactical::AbilityKind::targeted_invulnerability
+                || intent.unit_ability == tactical::AbilityKind::targeted_repair)
                 && intent.ability_action == tactical::AbilityAction::activate) {
                 if (intent.target == sim::invalid_entity_id) {
                     return Payload::failure(failure(diagnostic_codes::invalid_intent, "this ability needs a target unit"));

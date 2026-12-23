@@ -387,9 +387,11 @@ void TacticalSession::Impl::retain_path_failure(LiveUnit& unit, const math::Vec3
             previous ? previous->order : CommandKey{}, previous ? previous->rank : 0U, false, frame};
     }
 
-core::Result<bool> TacticalSession::Impl::plan_path_within(LiveUnit& unit, const math::Vec3 target, const std::uint64_t start,
+core::Result<bool> TacticalSession::Impl::plan_path_within(LiveUnit& unit, const math::Vec3 requested, const std::uint64_t start,
     const CollisionWorld* world, const std::optional<math::Fixed> max_speed, PathSearchStats* const stats,
     const std::optional<std::uint64_t> budget) const {
+        // MV-51: every space move, from any order or source, ends inside the map's move bounds.
+        const auto target = clamp_move_destination(requested, map_box);
         // WIN-02, WMS-02: attack/guard/formation replans share the same deployment lock.
         if (unit.abilities && ability_movement_disabled(*abilities.find(unit.state.type_id), *unit.abilities)) {
             unit.motion = MotionState{};
@@ -415,11 +417,12 @@ core::Result<bool> TacticalSession::Impl::plan_path_within(LiveUnit& unit, const
             // hazard; filtering still tests the original point order endpoint.
             const auto& order = unit.state.order;
             // OR-29: a detour's point is a point endpoint too.
-            const std::optional<math::Vec3> filter_destination = order.detour ? order.detour
+            const std::optional<math::Vec3> filter_destination = order.detour
+                ? std::optional<math::Vec3>{clamp_move_destination(*order.detour, map_box)}
                 : order.kind == OrderKind::move
                 || ((order.kind == OrderKind::attack_move || order.kind == OrderKind::guard)
                     && order.target == invalid_entity_id)
-                ? std::optional<math::Vec3>{order.destination} : std::nullopt;
+                ? std::optional<math::Vec3>{clamp_move_destination(order.destination, map_box)} : std::nullopt;
             if (budget) {
                 bool exhausted = false;
                 auto within = SpacePathService::plan_within(motion, in.limits, *footprint, *world, unit.state.entity_id, start,
@@ -454,9 +457,10 @@ core::Result<bool> TacticalSession::Impl::plan_path_within(LiveUnit& unit, const
         return core::Result<bool>::success(true);
     }
 
-core::Result<TacticalSession::Impl::SlicedSearch> TacticalSession::Impl::start_sliced(const LiveUnit& unit, const math::Vec3 target,
+core::Result<TacticalSession::Impl::SlicedSearch> TacticalSession::Impl::start_sliced(const LiveUnit& unit, const math::Vec3 requested,
     const std::optional<math::Fixed> max_speed, const std::uint64_t now, const std::uint64_t frame,
     const CollisionWorld& world) const {
+        const auto target = clamp_move_destination(requested, map_box); // MV-51
         // The movement phase of each tick up to `frame` advances the unit along its plan.
         LiveUnit ahead = unit;
         // MV-41: this predicts the retained path while the replacement search waits.
@@ -472,11 +476,12 @@ core::Result<TacticalSession::Impl::SlicedSearch> TacticalSession::Impl::start_s
         const auto& in = inputs.value();
         const auto* footprint = tracked_footprint(motion, unit.state.type_id);
         const auto& order = unit.state.order;
-        const std::optional<math::Vec3> filter_destination = order.detour ? order.detour  // OR-29
+        const std::optional<math::Vec3> filter_destination = order.detour  // OR-29
+            ? std::optional<math::Vec3>{clamp_move_destination(*order.detour, map_box)}
             : order.kind == OrderKind::move
             || ((order.kind == OrderKind::attack_move || order.kind == OrderKind::guard)
                 && order.target == invalid_entity_id)
-            ? std::optional<math::Vec3>{order.destination} : std::nullopt;
+            ? std::optional<math::Vec3>{clamp_move_destination(order.destination, map_box)} : std::nullopt;
         auto search = SpacePathService::begin(motion, in.limits, *footprint, world, unit.state.entity_id, frame, in.position, in.yaw,
             in.speed, target, order.through_hazards, filter_destination);
         return core::Result<SlicedSearch>::success(SlicedSearch{std::move(search), frame, target, max_speed, in, std::nullopt});
@@ -505,6 +510,14 @@ bool TacticalSession::Impl::approach_due(const LiveUnit& unit, const std::uint64
         return approach_target(unit) != invalid_entity_id && tick > issued
             && (tick - issued) % motion.rules.reevaluation_frames == 0;
     }
+
+std::optional<math::Fixed> TacticalSession::Impl::targeting_range(const LiveUnit& unit) const noexcept {
+    const auto base = attack_distance(unit);
+    if (!base || unit.upgrade_bonuses[6].raw() == 0) return base;
+    math::Fixed scaled;
+    return math::try_multiply(*base, math::Fixed::from_raw(math::Fixed::scale + unit.upgrade_bonuses[6].raw()), scaled)
+        ? std::optional<math::Fixed>{scaled} : base;
+}
 
 math::Fixed TacticalSession::Impl::approach_range(const LiveUnit& unit, const bool guard,
     const detail::CombatUnit* target) const noexcept {
@@ -626,7 +639,7 @@ core::Result<std::optional<TacticalSession::Impl::ApproachPlan>> TacticalSession
         auto reach = core::Result<math::Fixed>::success(range);
         if (!guard && target_view != nullptr) {
             reach = detail::target_attack_distance(&motion, *target_view, unit.state.position,
-                attack_distance(unit).value_or(math::Fixed{}),
+                targeting_range(unit).value_or(math::Fixed{}),
                 detail::has_aim_hardpoint(*target_view));
         }
         if (!reach) return Checked::failure(reach.error());

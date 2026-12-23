@@ -411,6 +411,7 @@ function EaWR_Stage_Reset()
 	d.icon_units = nil
 	d.attack_at = nil
 	d.ship = nil
+	d.sr = nil
 	d.subject = nil
 	d.tag = nil
 	d.turn = nil
@@ -2091,6 +2092,171 @@ function EaWR_Stage_Bolts()
 	d.line = "FX bolts north " .. EaWR_Stage_Seconds(d.phase_start)
 end
 
+-- Overseer shield regeneration: a probe ship with the Overseer's numbers (EAWR_SHIELDREGEN_PROBE, built into the
+-- session mod: 6000 shield, refresh 1500, a 2.0 s recharge interval, a big energy pool) takes a burst of hits and
+-- is then left alone. Every service (1/30 s) the line gives the shield and hull fractions and the seconds since the
+-- last hit, so a recording of the battle shows the delay to the first regeneration, the tick interval and the tick
+-- size. Cases alternate: a burst that leaves shield (3000 of 6000) and one that depletes it.
+-- Line: "SR c<case> <wait|burst|rest> +<s since the last hit> S<shield fraction> H<hull fraction> t<game s>".
+function EaWR_Stage_Shield_Regen()
+	local d = EaWR_Stage
+	d.service_rate = 1 / 30
+	d.post_every = 1
+	if d.err then return end
+	if EaWR_Stage_Now() - d.phase_start < d.start_wait then return end
+	local localp = Find_Player("local")
+	if not EaWR_Stage_Valid(d.ship) then
+		local units = Spawn_Unit(Find_Object_Type("EAWR_SHIELDREGEN_PROBE"), Create_Position(-2200, 1500, 0), localp)
+		if not units or not EaWR_Stage_Valid(units[1]) then error("probe ship spawn failed") end
+		d.ship = units[1]
+		d.sr = {case = 0, hits = 0, last_hit = nil, next_hit = nil, phase = "wait", phase_at = EaWR_Stage_Now()}
+		if d.ship.Prevent_Opportunity_Fire(true) == false then error("probe fire suppression refused") end
+		EaWR_Stage_Camera(d.ship, true)
+	end
+	local s = d.sr
+	local now = EaWR_Stage_Now()
+	EaWR_Stage_Camera(d.ship, false)
+	local hit_amounts = {600, 600, 600, 600, 600, 1500, 1500, 1500, 1500, 1500}
+	local hit_count = 5
+	if s.phase == "wait" and now - s.phase_at >= 3 then
+		s.case = s.case + 1
+		s.depleting = not s.depleting
+		s.hits = 0
+		s.phase = "burst"
+		s.phase_at = now
+	end
+	if s.phase == "burst" and (not s.next_hit or now >= s.next_hit) then
+		local amount = hit_amounts[s.hits + 1 + (s.depleting and 5 or 0)]
+		if not EaWR_Stage_Call("hit", function() return d.ship.Take_Damage(amount) end) then return end
+		s.hits = s.hits + 1
+		s.last_hit = now
+		s.next_hit = now + 0.1
+		if s.hits >= hit_count then
+			s.phase = "rest"
+			s.phase_at = now
+		end
+	end
+	if s.phase == "rest" and now - s.phase_at >= 14 then
+		s.phase = "wait"
+		s.phase_at = now
+		s.next_hit = nil
+	end
+	local shield = 0
+	local ok, value = pcall(function() return d.ship.Get_Shield() end)
+	if ok and type(value) == "number" then shield = value end
+	local hull = EaWR_Stage_Hull(d.ship) or 0
+	local since = s.last_hit and (now - s.last_hit) or 0
+	d.line = string.format("SR c%d %s +%.2f S%.4f H%.4f t%.2f", s.case, s.phase, since, shield, hull, now)
+end
+
+-- Shield regeneration under real weapon fire, with the mod chain's real Overseer type. Enemy shooters attack it in
+-- windows (sustained, short bursts with gaps, stop); a fresh ship for every weapon set, held at full health by
+-- Set_Cannot_Be_Killed, with its own fire suppressed. Every service gives a line "SF <set> <step> <fire|quiet>
+-- +<s in the step> S<shield fraction> H<hull fraction> n<shooters alive> t<game s>".
+-- Sets: turbolaser (Victory_Destroyer), laser (TIE_Fighter_Squadron), torpedo (TIE_Bomber_Squadron),
+-- ion (Y-Wing_Squadron), heavy (three Victory_Destroyer: empties the shield and keeps firing into the wait).
+function EaWR_Stage_Shield_Fire_Sets()
+	return {
+		{"turbo", "Victory_Destroyer", 1},
+		{"laser", "TIE_Fighter_Squadron", 3},
+		{"torpedo", "TIE_Bomber_Squadron", 3},
+		{"ion", "Y-Wing_Squadron", 3},
+		{"heavy", "Victory_Destroyer", 3},
+	}
+end
+
+function EaWR_Stage_Shield_Fire_Shooting(on)
+	local d = EaWR_Stage
+	for i = 1, table.getn(d.victims) do
+		local shooter = d.victims[i]
+		if EaWR_Stage_Valid(shooter) then
+			if on then
+				pcall(function() shooter.Prevent_Opportunity_Fire(false) end)
+				pcall(function() shooter.Attack_Target(d.ship) end)
+			else
+				pcall(function() shooter.Prevent_Opportunity_Fire(true) end)
+				pcall(function() shooter.Stop() end)
+			end
+		end
+	end
+end
+
+function EaWR_Stage_Shield_Fire()
+	local d = EaWR_Stage
+	d.service_rate = 1 / 30
+	d.post_every = 1
+	if d.err then return end
+	if EaWR_Stage_Now() - d.phase_start < d.start_wait then return end
+	local localp, enemy = EaWR_Stage_Players()
+	if not localp or not enemy then error("shield fire players unavailable") end
+	-- {length in seconds, firing}
+	local plan = {{6, false}, {20, true}, {10, false}, {2, true}, {1, false}, {2, true}, {3, false},
+		{2, true}, {6, false}, {2, true}, {12, false}}
+	local sets = EaWR_Stage_Shield_Fire_Sets()
+	local s = d.sr
+	if not s then
+		s = {set = 1, step = 0, step_at = EaWR_Stage_Now(), step_end = EaWR_Stage_Now()}
+		d.sr = s
+	end
+	local now = EaWR_Stage_Now()
+	if s.set > table.getn(sets) then
+		d.line = "SF done t" .. string.format("%.2f", now)
+		return
+	end
+	local set = sets[s.set]
+	if s.step == 0 then
+		local units = Spawn_Unit(Find_Object_Type("Commerce_Guild_Light_Cruiser_CIS"), Create_Position(-2200, 1500, 0), localp)
+		if not units or not EaWR_Stage_Valid(units[1]) then error("overseer spawn failed") end
+		d.ship = units[1]
+		if d.ship.Prevent_Opportunity_Fire(true) == false then error("overseer fire suppression refused") end
+		pcall(function() d.ship.Set_Cannot_Be_Killed(true) end)
+		d.victims = {}
+		for i = 1, set[3] do
+			local shooters = Spawn_Unit(Find_Object_Type(set[2]), Create_Position(-2200 + 250 * (i - 2), 2900, 0), enemy)
+			if not shooters or not EaWR_Stage_Valid(shooters[1]) then error("shooter spawn failed " .. set[2]) end
+			table.insert(d.victims, shooters[1])
+		end
+		EaWR_Stage_Shield_Fire_Shooting(false)
+		EaWR_Stage_Camera(d.ship, true)
+		s.step = 1
+		s.step_at = now
+		s.step_end = now + plan[1][1]
+	elseif now >= s.step_end then
+		s.step = s.step + 1
+		if s.step > table.getn(plan) then
+			EaWR_Stage_Dispose(d.victims)
+			EaWR_Stage_Dispose({d.ship})
+			d.victims = {}
+			d.ship = nil
+			s.set = s.set + 1
+			s.step = 0
+			return
+		end
+		s.step_at = now
+		s.step_end = now + plan[s.step][1]
+		EaWR_Stage_Shield_Fire_Shooting(plan[s.step][2])
+	elseif plan[s.step][2] then
+		-- Keep the attack order alive: a fighter run ends and needs ordering again.
+		s.reorder = (s.reorder or 0) + 1
+		if s.reorder >= 45 then
+			s.reorder = 0
+			EaWR_Stage_Shield_Fire_Shooting(true)
+		end
+	end
+	if s.step == 0 then return end
+	EaWR_Stage_Camera(d.ship, false)
+	local shield = -1
+	local ok, value = pcall(function() return d.ship.Get_Shield() end)
+	if ok and type(value) == "number" then shield = value end
+	local hull = EaWR_Stage_Hull(d.ship) or -1
+	local alive = 0
+	for i = 1, table.getn(d.victims) do
+		if EaWR_Stage_Valid(d.victims[i]) then alive = alive + 1 end
+	end
+	d.line = string.format("SF %s %d %s +%.2f S%.4f H%.4f n%d t%.2f", set[1], s.step,
+		plan[s.step][2] and "fire" or "quiet", now - s.step_at, shield, hull, alive, now)
+end
+
 function EaWR_Stage_Service()
 	local d = EaWR_Stage
 	d.service = d.service + 1
@@ -2264,6 +2430,10 @@ function EaWR_Stage_Step()
 		EaWR_Stage_Backdrop()
 	elseif d.scenario == "bolts" then
 		EaWR_Stage_Bolts()
+	elseif d.scenario == "shieldfire" then
+		EaWR_Stage_Shield_Fire()
+	elseif d.scenario == "shieldregen" then
+		EaWR_Stage_Shield_Regen()
 	elseif d.scenario == "shieldgen" then
 		EaWR_Stage_Shield_Generator()
 	elseif d.scenario == "aiturn" then

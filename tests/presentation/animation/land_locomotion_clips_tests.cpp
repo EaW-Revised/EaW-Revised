@@ -101,19 +101,28 @@ int main() {
         if (select_land_clip(cover).kind != LandClip::idle) return 102;
         cover.has_crouch_idle = true;
         cover.has_crouch = false;
+        cover.active = LandClip::idle;
+        cover.idle_walk_blend = 0.375F;
+        cover.crouch_idle_walk_blend = 0.25F;
         const auto resting = select_land_clip(cover, false);
         if (resting.kind != LandClip::crouch_idle || !resting.loop || resting.rate != 1) return 103;
+        if (resting.blend_seconds != 0.25F) return 108;
         cover.active = resting.kind;
+        if (select_land_clip(cover).blend_seconds != 0) return 109;
+        cover.spread_out = false;
+        const auto rise = select_land_clip(cover);
+        if (rise.kind != LandClip::idle || rise.blend_seconds != 0.375F) return 110;
+        cover.spread_out = true;
         cover.has_crouch = true;
         cover.motion = LandMotion::moving;
         cover.speed = 0.3F;
-        cover.crouch_idle_walk_blend = 0.25F;
         const auto stride = select_land_clip(cover);
         if (stride.kind != LandClip::crouch || stride.blend_seconds != 0.25F) return 104;
         cover.active = stride.kind;
         cover.motion = LandMotion::stopping;
         cover.speed = 0;
-        if (select_land_clip(cover).kind != LandClip::crouch_idle) return 105;
+        const auto settled = select_land_clip(cover);
+        if (settled.kind != LandClip::crouch_idle || settled.blend_seconds != 0.25F) return 105;
         cover.motion = LandMotion::stopped;
         cover.has_attack = true;
         cover.ticks_since_shot = 0;
@@ -133,12 +142,64 @@ int main() {
     if (select_land_clip(input).kind != LandClip::move) return 4;
     if (land_bike_roll(34, 2, 35, LandClip::turn_right) != 35) return 5;
     if (land_bike_roll(1, 2, 35, LandClip::move) != 0) return 6;
+    // LR6-22: into the turn (left is negative), rate limited, clamped by the authored angle, level again when straight.
+    if (land_flyer_roll(0, 4.5F, 20, 5) != -4.5F || land_flyer_roll(-18, 4.5F, 20, 5) != -20
+        || land_flyer_roll(0, 4.5F, 20, -0.5F) != 2.5F || land_flyer_roll(3, 4.5F, 20, 0) != 0) return 23;
     input = {}; input.motion = LandMotion::turning; input.has_turn = true; input.pre_turn = true;
     input.heading_degrees = -30; input.stopped_turn_rate = 7.5F; input.rotation_speed = 2.5F;
     const auto turn = select_land_clip(input);
     if (turn.kind != LandClip::turn_left_half || turn.rate != 3 || turn.loop) return 9;
     input.turn_phase = LandTurnPhase::end; input.heading_degrees = 10; input.active = LandClip::turn_left_half;
     if (select_land_clip(input).kind != LandClip::turn_left_end) return 10;
+    // WLAN-04..06. Feed the committed clip back into each order, including
+    // the second tick of the ending and a new order during a step.
+    for (const bool left : {false, true}) {
+        LandClipInputs walker;
+        walker.pre_turn = walker.has_turn = walker.walk_transition = true;
+        walker.maximum_speed = walker.move_speed = 1;
+        const auto step = [&](const LandClip expected) {
+            const auto next = select_land_clip(walker);
+            walker.active = next.kind;
+            return next.kind == expected;
+        };
+        if (!step(LandClip::idle)) return 108;
+        walker.motion = LandMotion::turning;
+        walker.turn_phase = land_turn_phase(LandTurnPhase::main, false, true, false, walker.motion, 0);
+        const float sign = left ? -1.0F : 1.0F;
+        walker.heading_degrees = sign * 90;
+        if (!step(left ? LandClip::turn_left_begin : LandClip::turn_right_begin)) return 109;
+        walker.heading_degrees = 0;
+        if (!step(left ? LandClip::turn_left_begin : LandClip::turn_right_begin)) return 118;
+        walker.turn_phase = land_turn_phase(walker.turn_phase, true, true, true, walker.motion, 0);
+        const auto full = left ? LandClip::turn_left : LandClip::turn_right;
+        for (const float angle : {90.0F, 44.0F, 21.0F}) {
+            walker.heading_degrees = sign * angle;
+            if (!step(full)) return 110;
+        }
+        walker.turn_finished = true;
+        if (!step(left ? LandClip::turn_left_quarter : LandClip::turn_right_quarter)) return 111;
+        walker.turn_finished = false;
+        walker.heading_degrees = -sign * 30;
+        if (!step(left ? LandClip::turn_right_half : LandClip::turn_left_half)) return 112;
+        walker.turn_phase = land_turn_phase(walker.turn_phase, true, false, false, LandMotion::stopped, 0);
+        walker.heading_degrees = 0;
+        const auto end = left ? LandClip::turn_right_end : LandClip::turn_left_end;
+        if (!step(end) || !step(end)) return 113;
+        walker.motion = LandMotion::starting;
+        walker.turn_phase = land_turn_phase(LandTurnPhase::begin, true, false, false, walker.motion, 0);
+        if (walker.turn_phase != LandTurnPhase::main) return 119;
+        if (!step(LandClip::start)) return 114;
+        walker.motion = LandMotion::moving;
+        walker.speed = 1;
+        if (land_turn_phase(LandTurnPhase::end, false, false, false, walker.motion, walker.speed)
+            != LandTurnPhase::main) return 120;
+        if (!step(LandClip::move)) return 115;
+        walker.heading_degrees = -90;
+        if (!step(LandClip::move)) return 116;
+        walker.motion = LandMotion::stopping;
+        walker.speed = 0;
+        if (!step(LandClip::idle)) return 117;
+    }
     input = {}; input.motion = LandMotion::stopping; input.walk_transition = true;
     input.stop_clip_count = 4; input.cycle_phase = 0.6F;
     // The pending stop gate leaves the published state at stopping. The renderer
@@ -169,11 +230,21 @@ int main() {
     input.turn_fraction = 0;
     input.stop_point = true;
     if (select_land_clip(input).stop_index != 2) return 11;
+    input.stop_variant = 2;
+    const auto committed = select_land_clip(input);
+    if (committed.kind != LandClip::stop || committed.stop_index != 1 || committed.loop) return 81;
+    input.cycle_phase = 0;
+    if (select_land_clip(input).stop_index != 1) return 82;
     input = {}; input.motion = LandMotion::starting; input.walk_transition = true;
     input.maximum_speed = 1.2F; input.move_speed = 0.8F;
     const auto start = select_land_clip(input);
     if (start.kind != LandClip::start || std::abs(start.rate - 1.5F) > 0.0001F || start.loop || start.blend_seconds != 0.2F
         || start.start_frame != LandStartFrame::zero) return 13;
+    input.motion = LandMotion::stopped; input.active = LandClip::stop; input.aligning_start = true;
+    if (select_land_clip(input, false).kind != LandClip::start) return 121;
+    if (select_land_clip(input, true).kind == LandClip::start) return 123;
+    input.aligning_start = false;
+    if (select_land_clip(input).kind != LandClip::idle) return 122;
     input.motion = LandMotion::moving; input.speed = input.maximum_speed;
     const auto walk_transition = select_land_clip(input);
     if (walk_transition.kind != LandClip::move || walk_transition.blend_seconds != 0

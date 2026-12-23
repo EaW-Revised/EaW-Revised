@@ -2,6 +2,7 @@
 
 #include "session_land_internal.hpp"
 
+#include <optional>
 #include <vector>
 
 // The land session's garrison service (docs/behaviour/walks/land-combat.md, G-01..G-09): the order admission here, the named
@@ -13,9 +14,9 @@ namespace eawr::sim::tactical::session_detail {
 [[nodiscard]] LiveUnit* land_live_unit(std::vector<LiveUnit>& live, EntityId id) noexcept;
 [[nodiscard]] const LiveUnit* land_live_unit(const std::vector<LiveUnit>& live, EntityId id) noexcept;
 
-// G-04: stop pending entries that lose common ownership before the transfer tick is published.
+// G-04: stop pending entries whose two sides are no longer own or allied, before the transfer tick is published.
 void land_garrison_owner_changed(LandSession& land, std::vector<LiveUnit>& live, EntityId object, PlayerId owner,
-    std::uint64_t tick);
+    std::span<const SnapshotPlayer> players, std::uint64_t tick);
 
 // LC-101 (G-06): whether the occupants of the entry's host keep targeting and weapons. A structure keeps them; a transport
 // disables them. A host that is a static root of the land session is a structure.
@@ -40,12 +41,19 @@ void land_garrison_restore_occupants(LandSession& land, std::vector<LiveUnit>& r
 // G-02: the entrants of a garrison order that the host accepts. Each accepted entrant gets an entry in the moving phase (slots
 // are not tested here and pending entrants reserve none, G-03); a transport host is stopped (G-04). The caller turns the order
 // into a move of the accepted squads to the host.
+// The world point an entrant of this entry walks to: its entrance bone, or the host centre without one.
+[[nodiscard]] std::optional<math::Vec2> land_garrison_entrance(const LandSession& land, const std::vector<LiveUnit>& live,
+    const LandGarrisonEntry& entry);
 [[nodiscard]] std::vector<EntityId> admit_land_garrison(LandSession& land, std::vector<LiveUnit>& live, PlayerId issuer,
-    const PlayerCommand& command, const LandGarrisonPayload& payload, std::uint64_t tick, bool& refused_spawn);
+    const PlayerCommand& command, const LandGarrisonPayload& payload, std::span<const SnapshotPlayer> players,
+    std::uint64_t tick, bool& refused_spawn);
 
-// G-07: the occupants of the named host (all of them, or one) that leave. They wait for the host to stand still. Returns how
-// many were accepted.
+// Whether the player's squad is inside under this record.
+[[nodiscard]] bool land_garrison_occupies(const LandGarrisonEntry& entry, PlayerId player);
+// G-07: the occupants of the named host (all of them, or one) that leave. They wait for the host to stand still. An ally of the
+// host's owner releases only their own (LR8-18). Returns how many were accepted.
 [[nodiscard]] std::size_t admit_land_unload(LandSession& land, std::vector<LiveUnit>& live, PlayerId issuer,
-    const PlayerCommand& command, const LandUnloadPayload& payload, std::uint64_t tick);
+    const PlayerCommand& command, const LandUnloadPayload& payload, std::span<const SnapshotPlayer> players,
+    std::uint64_t tick);
 
 } // namespace eawr::sim::tactical::session_detail

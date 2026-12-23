@@ -947,6 +947,73 @@ void test_aimed_routes() {
     expect(!tactical::validate_combat(table), "DG-39: a route beyond the hardpoint limit is refused");
 }
 
+// DT-01: a projectile hit carries the hull and shield the victim lost to it, and whether the shooter's type is a valid
+// target collidable by living projectiles. Shots routed onto the corvette's one hardpoint take nothing from its hull, so
+// they carry nothing; the hull cap (HS-02) lowers the hull without a hit; the shot that destroys the hardpoint destroys
+// the corvette (HD-21) and carries the hull that was left. On the shielded frigate a hardpoint hit carries the shield it took.
+void test_hit_threat_amount() {
+    const auto make = [](const tactical::TypeId victim, const bool tracked) {
+        auto table = combat();
+        table.profiles[0].living_projectile_collision = tracked;
+        auto& profile = table.profiles[victim == corvette_type ? 2 : 1];
+        profile.meshes = {tactical::collision_mesh(plate(18, 9), tactical::no_hardpoint, tactical::no_hardpoint, false),
+            tactical::collision_mesh(plate(10, 4), 0, 0, false)};
+        profile.mesh_bounds = tactical::CollisionBox{at(10, -9, -9), at(18, 9, 9)};
+        profile.aimed_routes = {0};
+        auto health = durability();
+        health.profiles[2].destroyed_with_hardpoints = true;
+        auto created = tactical::TacticalSession::create(
+            setup({unit(1, shooter_type, 1, at(0, 0)), unit(2, victim, 2, at(300, 0), true)}), sensors(), health, {},
+            std::nullopt, table);
+        expect(static_cast<bool>(created), "DT-01: threat amount session is created");
+        return std::move(created).value();
+    };
+    for (const bool tracked : {true, false}) {
+        auto value = make(corvette_type, tracked);
+        std::size_t empty_hits = 0, booked_hits = 0, flags = 0;
+        Fixed booked{}, hull_before_kill{};
+        bool killed = false;
+        for (int tick = 0; tick < 400 && !killed; ++tick) {
+            const auto before = value.durability_state(2);
+            const auto stepped = value.step(eawr::sim::InlineExecutor{});
+            expect(static_cast<bool>(stepped), "DT-01: threat amount session steps");
+            if (!stepped) return;
+            for (const auto& event : stepped.value().snapshot->combat_events()) {
+                if (event.kind != tactical::CombatEventKind::projectile_hit || event.target != 2) continue;
+                flags += event.threat_tracked == tracked ? 1 : 0;
+                if (event.threat_lost.raw() == 0) { ++empty_hits; continue; }
+                ++booked_hits;
+                booked = event.threat_lost;
+                if (before) hull_before_kill = before->hull;
+            }
+            const auto after = value.durability_state(2);
+            killed = !after || after->hull.raw() <= 0;
+        }
+        expect(killed && empty_hits >= 2 && booked_hits == 1,
+            "DT-01: hardpoint-only hits carry nothing and only the hit that destroys the last hardpoint carries an amount");
+        expect(booked.raw() > 0 && booked <= hull_before_kill && booked < units(300),
+            "DT-01: the destroying hit carries the hull left after the HS-02 cap, at most what was left");
+        expect(flags == empty_hits + booked_hits, "DT-01: every hit carries the shooter type's attacker filter");
+    }
+    auto shielded = make(frigate_type, true);
+    bool checked = false;
+    for (int tick = 0; tick < 200 && !checked; ++tick) {
+        const auto before = shielded.durability_state(2);
+        const auto stepped = shielded.step(eawr::sim::InlineExecutor{});
+        if (!stepped || !before) break;
+        for (const auto& event : stepped.value().snapshot->combat_events()) {
+            if (event.kind != tactical::CombatEventKind::projectile_hit || event.target != 2) continue;
+            const auto after = shielded.durability_state(2);
+            expect(after && before->shields.raw() > 0 && after->hull == before->hull && event.threat_lost.raw() > 0
+                    && event.threat_lost.raw() <= before->shields.raw() - after->shields.raw() + units(10).raw(),
+                "DT-01: a hardpoint hit carries the shield it took, not the hull it left alone");
+            checked = true;
+            break;
+        }
+    }
+    expect(checked, "DT-01: the frigate takes a hardpoint hit with its shield up");
+}
+
 // #531 (space-orders OR-20, OR-25) with #669 (DG-39): a player's attack on one hardpoint takes the
 // aimed route. The corvette gets a second hardpoint (1, local x 5, behind hardpoint 0 and off its
 // axis), each routed to itself; the hull plate (local x 18) stands in front of both. Unordered, the
@@ -1155,6 +1222,14 @@ void test_range_boundary() {
         const auto beam = d::target_attack_distance(nullptr, world.units[2], at(0, -100), units(1000), false);
         expect(bow && beam && bow.value() == units(1013) && beam.value() == units(1024),
             "A-07: explicitly supplied specialized geometry uses its ideal hard extents");
+        // A-07: a shooter one raw unit from a target whose bow points almost straight up: the bearing and the facing
+        // are both below fixed-point resolution, and it measures at the beam.
+        auto upright = world.units[2];
+        upright.transform.rows[0][0] = Fixed::from_raw(1);
+        upright.transform.rows[1][0] = Fixed{};
+        const auto touching = d::target_attack_distance(nullptr, upright,
+            math::Vec3{Fixed::from_raw(upright.position.x.raw() + 1), upright.position.y, upright.position.z}, units(1000), false);
+        expect(touching && touching.value() == units(1024), "A-07: a degenerate bearing measures at the beam");
         const auto extended = d::projectile_target_radius(world, shooter, &world.units[1]);
         expect(extended && extended.value() == math::add(units(7), shape.value().radius).value(), "WWP-27: formed team uses its hard radius");
         content.profiles[0].max_attack_distance = units(51);

@@ -477,6 +477,7 @@ core::Result<void> Engine::Impl::reward(std::size_t s, std::size_t e, int depth)
     record.remove_after_viewed = !def.authored_tag_present.value_or(!def.tag.empty());
     if (rewarded) {
         record.reward_type = def.reward_type; record.reward_params = def.reward_params; record.reward_list = def.reward_list;
+        record.reward_position = def.reward_position;
         if (tactical_reward_type(def.reward_type)) record.refusal = std::string(land_battle_refusal);
     }
     const auto at = queue.size();

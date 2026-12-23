@@ -399,6 +399,8 @@ core::Result<void> Tick::land_economy(std::vector<LiveUnit>& live, const std::ve
             if (!present(id)) removed.push_back(id);
         }
         for (const auto id : removed) {
+            // Parent loss can remove a completed child without a separate combat death.
+            land.retire_production_exclusion(id, impl_->completed_tick);
             land.static_roots.erase(id);
             land.bindings.erase(id);
             std::erase(land.dynamic_children, id);

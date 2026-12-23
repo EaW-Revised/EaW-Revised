@@ -66,6 +66,7 @@ struct EventDef {
     std::array<std::vector<std::string>, token_slots_event> params;
     std::array<std::vector<std::string>, token_slots_reward> reward_params;
     std::vector<std::string> reward_list;
+    std::vector<std::string> reward_position; // WST-76: the event's Reward_Position tokens (x, y, z); empty is the origin
     std::vector<std::vector<std::string>> prereqs; // groups: AND inside, OR between (WST-06)
     std::string branch;
     bool perpetual{}, multiplayer{};
@@ -213,6 +214,7 @@ struct Triggered {
     std::string subplot, event, reward_type;
     std::array<std::vector<std::string>, token_slots_reward> reward_params;
     std::vector<std::string> reward_list;
+    std::vector<std::string> reward_position; // WST-76
     std::string dialog, tag, variable;
     std::vector<std::string> dialog_text; // WST-56 extra dialog arguments set by Lua; no presentation consumer yet
     std::int64_t chapter{};

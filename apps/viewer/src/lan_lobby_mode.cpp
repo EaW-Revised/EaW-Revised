@@ -78,6 +78,7 @@ constexpr double default_wait_seconds = 60.0;
            << ", \"drawn_map\": " << json(shot.drawn_map) << ", \"settings\": " << strings_json(shot.settings)
            << ", \"disabled_maps\": " << strings_json(shot.disabled_maps)
            << ", \"campaigns\": " << strings_json(shot.campaigns) << ", \"campaign_description\": " << json(shot.campaign_description)
+           << ", \"galaxy_preview\": " << json(shot.galaxy_preview) << ", \"galaxy_dots\": " << shot.galaxy_dots
            << ", \"preview_visible\": " << (shot.preview_visible ? "true" : "false")
            << ", \"settings_read_only\": " << (shot.settings_read_only ? "true" : "false")
            << ", \"status\": " << json(shot.status) << ", \"start\": {\"caption\": " << json(shot.start_caption)
@@ -117,8 +118,10 @@ constexpr double default_wait_seconds = 60.0;
                << ", \"enabled\": " << (row.enabled ? "true" : "false") << ", \"visible\": "
                << (row.visible ? "true" : "false") << ", \"name_width\": " << row.name_width
                << ", \"name_authored_width\": " << row.name_authored_width << ", \"cells\": " << row.cells
-               << ", \"top\": " << row.top << ", \"lines\": " << strings_json(row.lines) << ", \"items\": " << strings_json(row.items) << ", \"cell_texts\": " << strings_json(row.cell_texts) << ", \"line_fits\": [";
+               << ", \"top\": " << row.top << ", \"bottom\": " << row.bottom << ", \"lines\": " << strings_json(row.lines) << ", \"items\": " << strings_json(row.items) << ", \"cell_texts\": " << strings_json(row.cell_texts) << ", \"line_fits\": [";
         for (std::size_t fit = 0; fit < row.line_fits.size(); ++fit) output << (fit ? ", " : "") << (row.line_fits[fit] ? "true" : "false");
+        output << "], \"cell_ready\": [";
+        for (std::size_t cell = 0; cell < row.cell_ready.size(); ++cell) output << (cell ? ", " : "") << (row.cell_ready[cell] ? "true" : "false");
         output << "]}";
     }
     output << "], \"options_error\": " << json(shot.options_error) << ", \"lobby_layer\": " << shot.lobby_layer

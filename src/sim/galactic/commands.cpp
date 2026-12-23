@@ -90,6 +90,7 @@ CommandLayer layer_of(const CommandPayload& payload) noexcept {
                           [](const StoryEscape&) { return CommandLayer::session; },
                           [](const StoryLandMissionBegin&) { return CommandLayer::session; },
                           [](const TrayRefresh&) { return CommandLayer::session; },
+                          [](const SeatKick&) { return CommandLayer::session; },
                           [](const ProductionCommand&) { return CommandLayer::galactic; },
                           [](const SellObject&) { return CommandLayer::galactic; },
                           [](const ObserverCommand&) { return CommandLayer::galactic; },
@@ -152,6 +153,7 @@ std::uint16_t opcode_of(const CommandPayload& payload) noexcept {
                           [](const StoryEscape&) { return session_opcodes::story_escape; },
                           [](const StoryLandMissionBegin&) { return session_opcodes::story_land_mission_begin; },
                           [](const TrayRefresh&) { return session_opcodes::tray_refresh; },
+                          [](const SeatKick&) { return session_opcodes::seat_kick; },
                           [](const ProductionCommand&) { return galactic_opcodes::production; },
                           [](const SellObject&) { return galactic_opcodes::sell_object; },
                           [](const ObserverCommand&) { return galactic_opcodes::observer_intelligence; },
@@ -211,6 +213,7 @@ std::vector<std::uint8_t> encode_payload(const CommandPayload& payload) {
                    [&](const StoryEscape& command) { detail::put_u64(bytes, command.conflict); },
                    [&](const StoryLandMissionBegin& command) { detail::put_u64(bytes, command.request); },
                    [](const TrayRefresh&) {},
+                   [&](const SeatKick& command) { detail::put_u32(bytes, command.seat.value); },
                    [&](const GuiClick& command) {
                        if (command.component.empty() || command.component.size() > max_gui_component_name) return;
                        for (const unsigned char c : command.component) if (c <= 0x20 || c >= 0x7F) return;
@@ -380,6 +383,11 @@ std::optional<CommandPayload> decode_payload(
         if (opcode == session_opcodes::story_land_mission_begin) {
             StoryLandMissionBegin command;
             if (!reader.read_u64(command.request) || !command.request || reader.remaining()) return std::nullopt;
+            return CommandPayload{command};
+        }
+        if (opcode == session_opcodes::seat_kick) {
+            SeatKick command;
+            if (!reader.read_u32(command.seat.value) || command.seat.value == 0 || reader.remaining()) return std::nullopt;
             return CommandPayload{command};
         }
         if (opcode == session_opcodes::tray_refresh) {

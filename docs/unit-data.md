@@ -368,7 +368,12 @@ When footprint type CRCs collide, the earliest global definition wins; map-only
 obstacles sort after global definitions, with map order breaking ties. The losing
 definition produces a load note and consumers use the same winner.
 
-On the FoC data (half extents X by Y, then the radius): Corellian corvette 17.76 Ã— 41.82
+The combat table's type geometry also carries the single-axis form the targeting range tests read
+([space weapon fire](behaviour/space-weapon-fire.md) A-07): a missing custom value takes the box's
+other axis, so a model-box ship's hard X is its length half (Nebulon-B 109.95) and its hard Y its beam
+half (23.48).
+
+On the FoC data (pair form, half extents X by Y, then the radius): Corellian corvette 17.76 Ã— 41.82
 (41.82), Tartan cruiser 23.75 Ã— 49.93 (49.93), Nebulon-B 23.48 Ã— 109.95 (109.95), Acclamator
 83.05 Ã— 148.38 (148.38); obstacle radii: the Rebel and Empire star bases 300 and 250,
 `Mineral_Extractor_Pad` 206.25, `Defense_Satellite_Laser_Pad` 100, `N_Gravity_Well_Station`

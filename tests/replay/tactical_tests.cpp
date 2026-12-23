@@ -1129,21 +1129,25 @@ void test_story_battle() {
     auto& session = created.value();
     for (const auto& command : {story(tactical::StoryCommand::victory_wait, 0, false, 0, 0),
              story(tactical::StoryCommand::victory_wait, 0, false, 0, 1), story(tactical::StoryCommand::victory_release, 0, false, 0, 2),
-             story(tactical::StoryCommand::retreat, 2, true, 0, 3)})
+             story(tactical::StoryCommand::retreat, 2, true, 0, 3), story(tactical::StoryCommand::reinforcements, 2, true, 0, 4),
+             story(tactical::StoryCommand::fog, 0, true, 0, 5)})
         expect(static_cast<bool>(session.submit(command)), "story commands submit");
     expect(static_cast<bool>(session.step(executor)), "the story tick steps");
     expect(session.story_world().victory_waits == 1 && session.story_world().retreat_blocked == std::vector<tactical::PlayerId>{2},
         "WGS-18/32: waits add and release in command order; DISABLE_RETREAT blocks its player");
+    expect(session.story_world().reinforcement_blocked == std::vector<tactical::PlayerId>{2} && session.story_world().fog_off,
+        "WST-42/43: the reinforcement block and the fog switch are story world state");
+    expect(!session.submit(story(tactical::StoryCommand::fog, 1, true, 1, 5)), "WST-42: the fog switch names no player");
     const auto saved = session.save_checkpoint_state();
     expect(static_cast<bool>(saved), "the story battle saves");
-    expect(static_cast<bool>(session.submit(story(tactical::StoryCommand::victory, 1, true, 1, 5))), "the story victory submits");
+    expect(static_cast<bool>(session.submit(story(tactical::StoryCommand::victory, 1, true, 1, 6))), "the story victory submits");
     const auto decided = session.step(executor);
     const auto& outcome = session.snapshot()->outcome();
     expect(decided && outcome && outcome->condition == tactical::VictoryCondition::story_forced && outcome->winner == 1
             && outcome->decided_tick == 1 && outcome->end_tick == 1 + tactical::story_quiet_victory_frames
             && session.story_world().victory_waits == 0,
         "WGS-130: VICTORY clears the waits and decides the battle after 1 s with its text suppressed");
-    expect(static_cast<bool>(session.submit(story(tactical::StoryCommand::victory, 2, false, 2, 6))) && session.step(executor)
+    expect(static_cast<bool>(session.submit(story(tactical::StoryCommand::victory, 2, false, 2, 7))) && session.step(executor)
             && session.snapshot()->outcome()->winner == 1,
         "WGS-30: the first pending result stands");
     if (saved) {

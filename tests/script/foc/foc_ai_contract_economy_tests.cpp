@@ -219,6 +219,120 @@ void shared_station_perception() {
 }
 
 
+// The live BaseLevel read walks the unit identities once; it must name the same station as the player-by-player loop over
+// units(): the last qualifying station (ascending ID) of the allied owner last in player order, with ties between allies,
+// capture points, non-UnitAI stations, empty teams, creations, owner changes and removals.
+void station_level_single_walk_random() {
+    namespace tactical = eawr::sim::tactical;
+    std::uint64_t state = 0x9E3779B97F4A7C15ull;
+    const auto next = [&](std::uint64_t bound) {
+        state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+        return state % bound;
+    };
+    std::size_t compared = 0, nonzero = 0;
+    for (int round = 0; round < 60; ++round) {
+        World world;
+        auto& types = world.host->setup.content.types;
+        for (tactical::TypeId id = 2; id <= 7; ++id) {
+            auto type = types.front();
+            type.type_id = id;
+            type.name = "STATION_" + std::to_string(id);
+            type.star_base = next(10) < 7;
+            type.unit_ai = next(10) < 8;
+            type.capture_point = next(10) < 2;
+            type.base_level = static_cast<std::uint32_t>(1 + next(9));
+            types.push_back(type);
+        }
+        world.host->types.clear();
+        for (const auto& type : types) world.host->types.emplace(type.type_id, &type);
+        const std::size_t count = 2 + next(7);
+        std::vector<tactical::PlayerId> ids;
+        for (tactical::PlayerId id = 1; ids.size() < count; ++id) if (next(3) != 0) ids.push_back(id);
+        tactical::TacticalSetup setup;
+        tactical::EconomyRules economy;
+        world.view->players.clear();
+        for (std::size_t index = 0; index < ids.size(); ++index) {
+            const auto team = static_cast<tactical::TeamId>(next(3));
+            setup.players.push_back({ids[index], team, 1, tactical::player_flag_commandable});
+            world.view->players.push_back(foc::detail::ViewPlayer{ids[index], team, index});
+            economy.players.push_back({ids[index], {}, 20});
+        }
+        for (auto& player : economy.players) { player.start_tech = 1; player.max_tech = 5; }
+        std::vector<eawr::sim::EntityId> units;
+        const auto last_id = static_cast<eawr::sim::EntityId>(10 + 3 * next(8));
+        for (eawr::sim::EntityId id = 10; id < last_id; id += static_cast<eawr::sim::EntityId>(1 + next(3))) {
+            setup.units.push_back({id, static_cast<tactical::TypeId>(1 + next(7)), ids[next(ids.size())], {}});
+            units.push_back(id);
+        }
+        auto session = tactical::TacticalSession::create(setup, {}, {}, {}, std::nullopt, {}, {}, {}, economy);
+        expect(static_cast<bool>(session), "station single walk: random session builds");
+        if (!session) return;
+        world.host->world = &session.value();
+        world.host->snapshot = session.value().snapshot();
+        const ai::ConverterFunction converters = [](std::string_view, std::string_view) -> std::optional<Real> {
+            return std::nullopt;
+        };
+        auto equations = ai::EquationSet::parse({{"team.xml", "<Root><Level>Variable_Self.BaseLevel</Level></Root>"}}, converters);
+        if (!equations) { expect(false, "station single walk: equation parses"); return; }
+        ai::AiData data;
+        data.equations = std::move(equations).value();
+        ai::Engine engine(world.host, std::move(data), {});
+        const eawr::platform::ThreadWorkerAdapter executor(1 + static_cast<unsigned>(next(8)));
+        // The player-by-player loop the single walk replaces, kept here as the reference.
+        const auto reference = [&](tactical::PlayerId player) {
+            std::optional<Real> result;
+            const auto live = session.value().units();
+            for (const auto& owner : session.value().players()) {
+                if (!world.host->allied(player, owner.player_id)) continue;
+                for (const auto& unit : live) {
+                    if (unit.owner != owner.player_id) continue;
+                    const auto* type = world.host->type(unit.type_id);
+                    if (type && type->star_base && type->unit_ai && !type->capture_point)
+                        result = ai::real(static_cast<std::int64_t>(type->base_level));
+                }
+            }
+            return result.value_or(Real{});
+        };
+        std::uint32_t sequence = 0;
+        for (int change = 0; change < 5; ++change) {
+            const auto states = session.value().units();
+            std::vector<tactical::UnitIdentity> projected;
+            for (const auto& unit : states) projected.push_back({unit.entity_id, unit.type_id, unit.owner});
+            expect(session.value().unit_identities() == projected,
+                "unit identities: the same units, order, types and owners as units()");
+            for (const auto player : ids) {
+                const auto expected = reference(player);
+                expect(engine.evaluate("Level", player, nullptr) == expected,
+                    "station single walk: live BaseLevel equals the player-by-player loop");
+                expect(ai::EngineContractAccess::prepared_station_level(engine, player, executor) == expected,
+                    "station single walk: prepared BaseLevel equals the player-by-player loop");
+                ++compared;
+                if (expected != Real{}) ++nonzero;
+            }
+            const auto kind = next(3);
+            if (kind == 0 && !units.empty()) {
+                const auto victim = next(units.size());
+                expect(static_cast<bool>(session.value().stage_remove(units[victim])), "station single walk: staged removal");
+                units.erase(units.begin() + static_cast<std::ptrdiff_t>(victim));
+            } else if (kind == 1) {
+                const auto born = session.value().stage_spawn(
+                    {0, static_cast<tactical::TypeId>(2 + next(6)), ids[next(ids.size())], {}, eawr::sim::math::identity_quat(), {}});
+                expect(static_cast<bool>(born), "station single walk: staged creation");
+                if (born) units.push_back(born.value());
+            } else if (!states.empty()) {
+                const auto& unit = states[next(states.size())];
+                const auto frame = session.value().completed_tick();
+                expect(static_cast<bool>(session.value().submit({{frame, unit.owner, sequence++}, {unit.entity_id},
+                    tactical::ScriptChangeOwnerPayload{ids[next(ids.size())]}})), "station single walk: owner change submits");
+                expect(static_cast<bool>(session.value().step(executor)), "station single walk: owner change commits");
+                world.host->snapshot = session.value().snapshot();
+            }
+        }
+    }
+    expect(compared > 500 && nonzero > 100, "station single walk: the random cases reach many nonzero station levels");
+}
+
+
 void campaign_defender_fallback() {
     for (const auto workers : {1U, 2U, 4U, 8U}) {
         World world;

@@ -49,7 +49,9 @@ class Directory;
 struct RoomOptions {
     std::chrono::milliseconds session_lifetime{7200000}, max_session_lifetime{86400000}, renewal_window{600000};
     std::chrono::milliseconds reservation_timeout{30000}; // unattached directory reservation
-    std::chrono::milliseconds hold_timeout{300000};       // held seat after Lock before it is marked left
+    // How long a started room with nobody attached waits for a held seat before the seat is left and the room ends. While
+    // anybody is attached a held seat does not expire (#11147).
+    std::chrono::milliseconds hold_timeout{300000};
     std::chrono::milliseconds credential_wait{6000};      // attach/renew waits this long for a TURN provider
     std::size_t operations_per_member{480}, bytes_per_member{2 * 1024 * 1024};
     std::size_t reservations_per_room{2}, unpaired_per_prefix{2}, failed_guesses{100};

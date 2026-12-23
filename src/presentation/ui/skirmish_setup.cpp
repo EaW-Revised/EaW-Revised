@@ -190,6 +190,13 @@ std::string_view setup_preview_faction(const std::span<const SetupRow> occupied,
     return faction ? std::string_view(*faction) : std::string_view{};
 }
 
+PreviewFraction setup_preview_position(const bool corner_origin, const float x, const float y,
+                                       const float width, const float height) noexcept {
+    const float origin = corner_origin ? 0.0F : 0.5F;
+    const auto place = [](const float fraction) { return 0.05F + 0.9F * std::clamp(fraction, 0.0F, 1.0F); };
+    return {place(origin + x / width), place(1.0F - (origin + y / height))};
+}
+
 SetupBlocker setup_blocker(const std::span<const SetupRow> occupied) {
     if (occupied.size() < 2U) return SetupBlocker::too_few_players;
     std::map<std::uint32_t, std::set<std::string>> factions;

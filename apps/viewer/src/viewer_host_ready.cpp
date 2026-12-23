@@ -1,3 +1,4 @@
+#include "gpu_reset.hpp"
 #include "viewer_profile_arguments.hpp"
 #include "viewer_mounted_mods.hpp"
 #include "engine_guard_startup.hpp"
@@ -20,6 +21,7 @@
 #include "tooltip_theme.hpp"
 #include "galactic/gc_setup_memory.hpp"
 #include "galactic/solo_preparation.hpp"
+#include "skirmish_early_prepare.hpp"
 #include "eawr/presentation/render_categories.hpp"
 #include "eawr/presentation/hull_batching.hpp"
 #include "eawr/presentation/diagnostic_switches.hpp"
@@ -198,6 +200,7 @@ void ViewerHost::apply_window_icon() {
 // Exceptions must not escape a GDExtension callback into the engine.
 void ViewerHost::_ready() try {
     if (!apply_engine_guard(*this)) return;  // engine guard (owner rule 11-03): engine_guard_startup.hpp
+    install_gpu_reset_logger();
 #ifdef _WIN32
     pump_startup_messages();
     UtilityFunctions::print("EAWR startup window pump: ready");
@@ -282,6 +285,8 @@ void ViewerHost::_ready() try {
     }
     // Instanced submission of identical rest-pose hull pieces is on unless the launch asks for it off.
     hull_batching::enabled = hull_batching::launch_state(arguments.has(hull_batching::off_argument));
+    hull_batching::cull = !arguments.has(hull_batching::no_cull_argument);
+    hull_batching::cull_sweep = !arguments.has(hull_batching::no_sweep_argument);
     UtilityFunctions::print(String("EAWR instanced hulls: ") + hull_batching::state_name(hull_batching::enabled));
     render_categories::enabled = arguments.has("--eawr-render-counters") || render_categories::ablation != "off";
     if (render_categories::enabled) RenderingServer::get_singleton()->connect("frame_post_draw",
@@ -617,6 +622,57 @@ void ViewerHost::cancel_solo_preparation() {
     if (solo_preparation_) solo_preparation_->release();
 }
 
+void ViewerHost::cancel_early_preparations() {
+    cancel_solo_preparation();
+    cancel_skirmish_preparation();
+}
+
+void ViewerHost::cancel_skirmish_preparation() {
+    if (skirmish_preparation_) skirmish_preparation_->release();
+}
+
+namespace {
+// The inputs the early preparation leaves at their defaults: the battle never takes it with one of them, so none is made.
+bool skirmish_early_allowed() {
+    static const bool allowed = [] {
+        const auto arguments = viewer_profile_arguments();
+        for (const char* name : {"--eawr-skirmish-destroyed-planet", "--eawr-skirmish-tsw-conflict", "--eawr-skirmish-credits"})
+            if (arguments.has(name)) return false;
+        return true;
+    }();
+    return allowed;
+}
+} // namespace
+
+// The model budget Start's load would apply, option included (the last one wins, as in the battle's own parse).
+std::uint64_t skirmish_early_model_budget() {
+    static const std::uint64_t budget = [] {
+        const auto arguments = viewer_profile_arguments();
+        std::optional<std::uint64_t> override_bytes;
+        for (int64_t index = 0; index + 1 < arguments.size(); ++index) {
+            if (arguments[index] != godot::String("--eawr-model-cache-load-budget")) continue;
+            override_bytes = viewer::parse_model_cache_load_budget(
+                std::string_view(godot::String(arguments[++index]).utf8().get_data()));
+        }
+        return viewer::battle_model_load_budget(override_bytes);
+    }();
+    return budget;
+}
+
+void ViewerHost::offer_skirmish_preparation() {
+    if (!skirmish_preparation_ || !skirmish_setup_) return;
+    auto options = skirmish_early_allowed() && options_->cache_content && !skirmish_setup_->lan_match()
+        ? skirmish_setup_->previewed_start() : std::nullopt;
+    const auto content = skirmish_setup_->content();
+    if (!options || !content) {
+        skirmish_preparation_->release();
+        return;
+    }
+    auto request = skirmish_early_request(content, std::move(*options));
+    request.model_load_budget = skirmish_early_model_budget();
+    skirmish_preparation_->offer(std::move(request));
+}
+
 void ViewerHost::ready_battle_setup() {
     if (!skirmish_setup_) {
         skirmish_setup_ = std::make_unique<SkirmishSetupMode>(SkirmishSetupMode::Options{
@@ -624,6 +680,7 @@ void ViewerHost::ready_battle_setup() {
             options_->profile, options_->cache_shaders, false, false});
         MenuTimeline::mark("setup_construct");
     }
+    if (!skirmish_preparation_) skirmish_preparation_ = std::make_shared<SkirmishPreparation>();
     if (!skirmish_setup_->ready(*this)) {
         status_message_ = skirmish_setup_->failure();
         static_cast<void>(write_report("failed"));
@@ -643,6 +700,7 @@ void ViewerHost::ready_battle_setup() {
         const auto preparation = solo_preparation_;
         const auto start_galactic = [this](GalacticMode::Options campaign_options) {
             // Only the campaign screen's Start takes the early preparation (in ready()); a saved game cancels it.
+            cancel_skirmish_preparation();
             if (!campaign_options.prepared_campaign) cancel_solo_preparation();
             register_gc_setup_memory(skirmish_setup_->content());
             campaign_options.game_root = options_->game_root;

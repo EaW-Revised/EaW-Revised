@@ -73,14 +73,17 @@ Existing starts continue to apply SK-01 to SK-24 and SC-01/SC-02.
   capacity; absent names use the map stem. Equal displayed names sort by
   logical path as a deterministic project tie rule pending SS-U2.
 - **R-SETUP-03:** The preview first resolves the map stem as an installed
-  texture, then uses embedded top-level TED chunk 19, then the generic space
-  texture. All art and fonts come from the player's installation and existing
+  texture, then uses embedded top-level TED chunk 19, then the generic space or
+  land texture. All art and fonts come from the player's installation and existing
   UI skin/font loaders. No retail art or extracted fonts ship in the package.
   Authored top-level start positions are decoded independently of player
   capacity. Team selection admits compatible station/spawn teams only within
-  that authored range. Numbered preview icons use centred space coordinates
-  divided by map dimensions with preview Y pointing down (WSS-10). A project
-  inset keeps labels readable near the preview border.
+  that authored range. Numbered preview icons use map coordinates divided by
+  map dimensions with preview Y pointing down (WSS-10, WSS-63). A space map's
+  start positions are measured from the map's centre; a land map's from its
+  lower left corner (map data: the stock land starts are all positive and
+  inside the declared size), so land divides by the size without the centre
+  offset. The map spans the middle nine tenths of the picture.
   Legacy or malformed start metadata produces a diagnostic instead of a
   guessed start count; legacy support remains outside the stock release gate.
   WSS-20/21 offers the nine authored multiplayer colours in selector order.

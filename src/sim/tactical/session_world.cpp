@@ -251,7 +251,12 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
                 entry.durability = unit.durability ? &*unit.durability : nullptr;
                 entry.combat = unit.combat ? &*unit.combat : nullptr;
                 entry.immobile = setup.domain == BattleDomain::space && entry.profile != nullptr && !entry.profile->star_base
-                    && motion.find(state.type_id) == nullptr && !motion.squadrons.find_craft(state.type_id);
+                    && !entry.profile->tactical_super_weapon && !motion.space_locomotor(state.type_id)
+                    && !motion.squadrons.find_craft(state.type_id);
+                entry.ship = setup.domain == BattleDomain::space && entry.profile != nullptr && !entry.immobile
+                    && motion.find(state.type_id) != nullptr && !motion.squadrons.find_craft(state.type_id);
+                entry.ship_formation = entry.ship
+                    && !(unit.combat && unit.combat->formationless && state.order.kind == OrderKind::none);
                 // A-04: only a unit at rest turns toward its target.
                 entry.can_turn = unit.motion && unit.motion->kind == MotionKind::none && !unit.formation
                     && motion.find(state.type_id) != nullptr;
@@ -288,9 +293,11 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
                 // WTA-21: a Set_Targeting_Priorities index the table does not hold (a hand-edited checkpoint) is ignored.
                 if (unit.script_view && unit.script_view->targeting_set && *unit.script_view->targeting_set < combat.priority_sets.size())
                     entry.priority_override = unit.script_view->targeting_set;
-                // WFR-01: a hardpoint weapon's fire range grows by the summed category winners.
-                if (unit.upgrade_bonuses[6].raw() != 0)
+                // WFR-01: the fire range and the targeting range grow by the summed category winners.
+                if (unit.upgrade_bonuses[6].raw() != 0) {
                     entry.fire_range = math::Fixed::from_raw(math::Fixed::scale + unit.upgrade_bonuses[6].raw());
+                    entry.range_bonus = entry.fire_range;
+                }
                 entry.scatter_radius = ability_factor(unit, AbilityModifier::scatter_radius);
                 if (unit.corrupt) entry.corrupt_inaccuracy = unit.corrupt->inaccuracy;
                 entry.in_nebula = unit.nebula && unit.nebula->present;
@@ -321,6 +328,8 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
                         const auto mode = mode_slot(profile, listed);
                         if (!mode || !unit.abilities->slots[*mode].active) continue;
                         entry.mode_ability[listed] = profile.abilities[*mode].kind;
+                        if (land && profile.abilities[*mode].modifiers.allow_target_diminishing_firepower)
+                            entry.allow_target_diminishing_firepower = profile.abilities[*mode].modifiers.allow_target_diminishing_firepower;
                         if (profile.abilities[*mode].modifiers.weapons_enabled == false) entry.weapons_enabled = false;
                     }
                     if (const auto rocket = ability_slot(profile, AbilityKind::rocket_attack))

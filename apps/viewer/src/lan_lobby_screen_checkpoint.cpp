@@ -3,6 +3,7 @@
 #include "checkpoint_lobby_model.hpp"
 #include "coop_campaign_tab.hpp"
 #include "saved_games.hpp"
+#include <godot_cpp/classes/scroll_container.hpp>
 #include "eawr/presentation/ui/message_box.hpp"
 #include "viewer_mounted_mods.hpp"
 #include "eawr/core/gc_load_trace.hpp"
@@ -630,10 +631,12 @@ void EawrLanLobby::apply_checkpoint_selection() {
     (void)impl.checkpoint_prepare.submit(request, configured->snapshot, std::chrono::steady_clock::now(),
         [backend = impl.galactic_backend, snapshot = configured->snapshot,
         roster, bindings = impl.checkpoint_bindings, bytes = impl.checkpoint_bytes,
+        display = GalacticLobbyBackend::DisplayText{impl.checkpoint_description, impl.checkpoint_date},   // #11140: the guests keep the early offer
         epoch = impl.galactic_backend->selection_epoch() + 1](const std::atomic<bool>& cancel) mutable {
         // #8912: the offer goes out as soon as the saved game's identity is known, so the other players restore while this host does.
         return backend->prepare_checkpoint(snapshot, std::move(roster), std::move(bindings), std::move(bytes), epoch, &cancel,
-            [backend](GalacticLobbyBackend::EarlyOffer offer) { backend->stage_early_offer(std::move(offer)); });
+            [backend](GalacticLobbyBackend::EarlyOffer offer) { backend->stage_early_offer(std::move(offer)); },
+            std::move(display));
     }, &GalacticLobbyBackend::same_checkpoint_room);
     impl.rows_signature.clear(); impl.checkpoint_signature.clear();
 }
@@ -891,8 +894,10 @@ void EawrLanLobby::refresh_checkpoint_staging() {
             while (panel->get_child_count()) { auto* child = panel->get_child(0); panel->remove_child(child); memdelete(child); }
             auto* summary = memnew(EawrUiList);
             summary->set_name("CheckpointSummary");
-            const float row_height = std::min(30.0F, rect.size.y / static_cast<float>(room->snapshot.seats.size() + 3U));
-            const float summary_height = impl.host ? std::max(row_height, rect.size.y - row_height * static_cast<float>(room->snapshot.seats.size() + (recover_offered ? 2U : 1U))) : rect.size.y;
+            // #11138: the seat rows keep a fixed area (at most 3 rows) and scroll; the summary above and the buttons below never move or overlap.
+            const std::size_t visible_rows = std::min<std::size_t>(room->snapshot.seats.size(), 3U);
+            const float row_height = std::min(30.0F, rect.size.y / static_cast<float>(visible_rows + 3U));
+            const float summary_height = impl.host ? std::max(row_height, rect.size.y - row_height * static_cast<float>(visible_rows + (recover_offered ? 2U : 1U))) : rect.size.y;
             summary->set_size(Vector2(rect.size.x, summary_height)); panel->add_child(summary);
             impl.checkpoint_status_signature.clear();
             if (impl.host) {
@@ -900,10 +905,19 @@ void EawrLanLobby::refresh_checkpoint_staging() {
                 const auto active_humans = humans.size();
                 for (const auto& seat : viewer::checkpoint_departed(roster)) humans.push_back(seat); // #7876
                 const auto joins = join_choices(*impl.galactic_backend, roster);
+                auto* seat_scroll = memnew(ScrollContainer);
+                seat_scroll->set_name("CheckpointSeatScroll");
+                seat_scroll->set_horizontal_scroll_mode(ScrollContainer::SCROLL_MODE_DISABLED);
+                seat_scroll->set_position(Vector2(0, summary_height));
+                seat_scroll->set_size(Vector2(rect.size.x, row_height * static_cast<float>(visible_rows)));
+                panel->add_child(seat_scroll);
+                auto* seat_rows = memnew(Control);
+                seat_rows->set_custom_minimum_size(Vector2(rect.size.x, row_height * static_cast<float>(room->snapshot.seats.size())));
+                seat_scroll->add_child(seat_rows);
                 for (std::size_t i = 0; i < room->snapshot.seats.size(); ++i) {
                     auto* combo = memnew(EawrUiCombo); combo->set_fit_to_longest_item(false); combo->set_clip_text(true);
-                    combo->set_position(Vector2(0, summary_height + row_height * static_cast<float>(i)));
-                    combo->set_size(Vector2(rect.size.x, row_height)); panel->add_child(combo);
+                    combo->set_position(Vector2(0, row_height * static_cast<float>(i)));
+                    combo->set_size(Vector2(rect.size.x, row_height)); seat_rows->add_child(combo);
                     for (std::size_t j = 0; j < humans.size(); ++j) {
                         const auto& saved = humans[j];
                         const auto player = std::find_if(roster.players.begin(), roster.players.end(), [&](const auto& row) { return row.player == saved.player; });

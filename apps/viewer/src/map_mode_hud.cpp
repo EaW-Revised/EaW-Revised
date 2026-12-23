@@ -554,6 +554,7 @@ bool MapMode::State::finish_build_hud(Node3D& host) {
         // BE-06: LAN currently has no replay-permission setting; assume allowed.
         hud->set_replay_writer(live->multiplayer(), [live](std::string& error) { return live->finished_replay_bytes(error); },
             [live](std::string& error) { return live->finished_session_replay_bytes(error); });
+        hud->set_click_listener([this](const std::string& control) { if (story_hooks.click) story_hooks.click(control); });
         hud->set_movie_handler([this] { if (space) set_movie_mode(true); });
         // TOGGLE_INTERFACE (owner 12-02): a battle starts with the interface shown; the switch hides the command bar and the radar in
         // a space and a land battle alike, and the battle's end shows it again (~State).
@@ -866,7 +867,56 @@ void MapMode::State::sync_cards() {
         }
     } else {
         production_menu_cache.close();
-        hud->set_unit_cards(battle->card_layout(), battle->card_units());
+        // Passenger cards are draw-only. Never add a hidden entrant to the
+        // input selection, ability groups or the orderable card list.
+        const auto* snapshot = live_session ? live_session->battle_frame().latest.get() : nullptr;
+        const auto selected = battle->card_units();
+        if (snapshot && !snapshot->land_passengers().empty() && selected.size() == 1
+            && hud->unit_cards() && live_session->tables()) {
+            fill_type_names();
+            auto layout = battle->card_layout();
+            std::vector<ui::CardUnit> display(selected.begin(), selected.end());
+            const auto& roots = live_session->squadron_of();
+            const auto* durability = live_session->world_durability();
+            for (const auto& passenger : snapshot->land_passengers()) {
+                const auto root = roots.find(passenger.host);
+                if (passenger.host != selected.front().id
+                    && (root == roots.end() || root->second != selected.front().id)) continue;
+                if (!live_session->can_control(selected.front().id)) continue;
+                const auto slot = layout.borders.size() * 2;
+                if (slot >= hud->unit_cards()->slot_count()) break;
+                ui::CardUnit card;
+                card.id = passenger.entrant;
+                const auto company = minimap_land_companies.find(passenger.type);
+                if (company != minimap_land_companies.end()) {
+                    const auto& data = live_session->tables()->land_companies[company->second];
+                    card.type = data.team_type_authored && !data.team_type.empty() ? data.team_type
+                        : data.direct_object && !data.members.empty() ? data.members.front().type : data.id;
+                } else if (const auto name = minimap_type_names.find(passenger.type); name != minimap_type_names.end()) {
+                    card.type = name->second;
+                } else continue;
+                double total = 0.0;
+                std::size_t count = 0;
+                for (const auto& body : passenger.bodies) {
+                    const auto* profile = durability ? durability->find(body.type) : nullptr;
+                    if (!profile || profile->max_hull.raw() <= 0) continue;
+                    total += to_double(body.hull) / to_double(profile->max_hull);
+                    ++count;
+                }
+                if (count) card.health = total / static_cast<double>(count);
+                ui::UnitCard drawn;
+                drawn.slot = slot;
+                drawn.unit = display.size();
+                drawn.passenger = true;
+                drawn.health_level = ui::health_level(card.health, 10);
+                layout.cards.push_back(drawn);
+                layout.borders.push_back({slot / 2, ui::BorderPiece::full});
+                display.push_back(std::move(card));
+            }
+            hud->set_unit_cards(layout, display);
+        } else {
+            hud->set_unit_cards(battle->card_layout(), battle->card_units());
+        }
     }
     hud->set_ability_bar(battle->ability_bar());
     // #944 (WHE-44): the hero tray follows the snapshot; its icons are rebuilt only when the roster changed.

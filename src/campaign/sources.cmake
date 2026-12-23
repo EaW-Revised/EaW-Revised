@@ -36,6 +36,7 @@ set(EAWR_CAMPAIGN_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/story_plots.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/story_rewards_live.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/starting_forces.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/start_owners.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/synthetic.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/planet_economy.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/corruption_setup.cpp"

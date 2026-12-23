@@ -2,6 +2,7 @@
 #include "eawr/vfs/vfs.hpp"
 #include "../../support/self_test.hpp"
 #include "eawr/presentation/animation/animation.hpp"
+#include "eawr/presentation/animation/land_blend.hpp"
 #include "eawr/presentation/animation/player_share.hpp"
 #include "eawr/diagnostics/owner_census.hpp"
 
@@ -673,6 +674,63 @@ void test_sample_position() {
     const auto bind_only = playback::Player::create(model);
     expect(bind_only && bind_only.value().sample_position(0U, 30U), "a clipless player samples its bind pose");
 }
+void test_interrupted_land_blend() {
+    const auto model = rig({bone("root", -1), bone("hand", 0, 2.0F)});
+    const auto clip = with_still_hand(animation_data());
+    const auto bound = playback::Player::create(model, &clip);
+    expect(static_cast<bool>(bound), "stance rig binds");
+    if (!bound) return;
+    const auto& player = bound.value();
+    // Sample distinct, fixed poses on the same rig to isolate the discontinuity.
+    // The root translates 10 units across one frame, so even a full stance
+    // change over 15 ticks can move it by at most 10/15 units per tick.
+    constexpr std::uint64_t stand = 0, cover = playback::land_clip_subdivisions, step = cover * 3 / 4;
+    const auto run = [&](std::uint64_t start, std::uint64_t from, std::uint64_t to,
+                         std::uint64_t delay, std::uint64_t next, bool interrupt_again) {
+        playback::LandBlend blend;
+        playback::Pose pose, scratch;
+        auto current = from, outgoing = from;
+        const auto change = [&](std::uint64_t tick, std::uint64_t target) {
+            blend.begin(tick, 15, &player, current, &player, outgoing, scratch);
+            outgoing = current;
+            current = target;
+        };
+        const auto sample = [&](std::uint64_t tick, double fraction) {
+            const auto weight = blend.weight(tick, fraction);
+            const bool ok = weight > 0 ? blend.sample(player, current, &player, outgoing, weight, pose)
+                : static_cast<bool>(player.sample_position(current, playback::land_clip_subdivisions, pose));
+            expect(ok, "interrupted stance samples");
+            return ok ? pose.bones[1].local_asset[12] : -100.0F;
+        };
+        change(start, to);
+        float previous = sample(start, 0), max_delta = 0;
+        for (auto tick = start + 1; tick <= start + delay + 16; ++tick) {
+            const float edge = sample(tick - 1, 0.999);
+            if (tick == start + delay) {
+                // Negative control: the old switch started at the unblended
+                // target. Each sequence must expose that jump at this edge.
+                const auto old = player.sample_position(current, playback::land_clip_subdivisions);
+                expect(old && std::abs(old.value().bones[1].local_asset[12] - previous) > 10.0F / 15,
+                    "the discarded outgoing stance would exceed the per-frame limit");
+                change(tick, next);
+            }
+            if (interrupt_again && tick == start + delay + 1) change(tick, to);
+            const float now = sample(tick, 0);
+            expect(std::abs(now - edge) < 0.001F, "fractional pose joins the next committed frame");
+            const float delta = std::abs(now - previous);
+            if (delta > max_delta) max_delta = delta;
+            previous = now;
+        }
+        expect(max_delta <= 10.0F / 15 + 0.0001F, "redirecting a stance never skips a frame of motion");
+        const auto target = interrupt_again ? to : next;
+        expect(close(previous, 10.0F * static_cast<float>(target) / static_cast<float>(cover)),
+            "redirected blend reaches its destination");
+    };
+    run(112, stand, cover, 3, step, true); // 1737: starts stepping at 115 and stops at 116
+    run(112, stand, cover, 3, stand, false); // cancel while lowering
+    run(187, cover, stand, 1, step, false); // 1733: return step at 188
+}
+
 void test_clip_blend() {
     assets::Model model = rig({bone("root", -1), bone("hand", 0, 2.0F)});
     const auto clip = with_still_hand(animation_data());
@@ -811,6 +869,7 @@ int main() {
     }
     test_sample_position();
     test_clip_blend();
+    test_interrupted_land_blend();
     test_channel_elision();
     test_rigid_vertex_to_bind();
     test_rigid_instance_routes();

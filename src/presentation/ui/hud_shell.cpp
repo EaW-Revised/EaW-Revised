@@ -432,6 +432,10 @@ HudShell hud_shell(const data::ui::ShellAnchors& shell, const data::ui::CommandB
         }
     }
     // HCB-46/63: retain the independent authored super-laser switch and recharge bar.
+    if (const auto* anchor = shell.find("pb_switch")) {
+        if (const auto* component = catalog.find("pb_switch"))
+            out.bombardment_switch = shell_button(*anchor, *component);
+    }
     if (const auto* anchor = shell.find("sl_switch")) {
         if (const auto* component = catalog.find("sl_switch")) {
             HudAbilityButton laser;

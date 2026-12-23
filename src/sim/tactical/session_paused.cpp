@@ -282,7 +282,7 @@ void TacticalSession::Impl::publish_paused_frame(const std::vector<LiveUnit>& li
         economy_views(ledgers, shares), pad_views(), quits, losses, productions, manual_clock_views(), economy_cues,
         ability_spawns, retreat_views(), garrison_timer_views(), beacons, setup.controllers, std::move(tsw_rows),
         std::vector<SnapshotPredictedPath>{previous->predicted_paths().begin(), previous->predicted_paths().end()},
-        scan_debug_use());
+        scan_debug_use(), land_passenger_views());
 }
 
 core::Result<bool> TacticalSession::reinforce_in_paused_frame(const PlayerCommand& command) {

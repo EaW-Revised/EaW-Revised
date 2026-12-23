@@ -7,7 +7,7 @@
 #include <vector>
 
 // A story battle's own world state (WST-45, WGS-18/32/130): the victory waits the battle's story plot holds, the victory
-// tests held while it waits, and the players whose retreat the plot has blocked. Only a battle whose setup carries a story
+// tests held while it waits, the players whose retreat or reinforcement the plot has blocked, and its fog switch. Only a battle whose setup carries a story
 // has it; it is saved and hashed with the world then, and absent otherwise (every other battle keeps its bytes and hashes).
 namespace eawr::sim::tactical {
 
@@ -33,6 +33,8 @@ struct StoryWorld {
     std::vector<PlayerId> retreat_blocked;    // ascending
     std::vector<StoryTeam> teams;             // TL-24: players off their battle-start team, ascending player
     bool opening_released{};                  // OA-05: the script released the held opening arrival
+    std::vector<PlayerId> reinforcement_blocked{}; // WST-43 DISABLE_REINFORCEMENTS, ascending
+    bool fog_off{};                                // WST-42 ENABLE_FOW 0: nothing is fogged for anyone
     friend bool operator==(const StoryWorld&, const StoryWorld&) = default;
 };
 

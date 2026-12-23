@@ -38,6 +38,10 @@ namespace eawr::sim::tactical::detail {
 // WMV-13: a unit's place from the unit its order names, and that place from another position of it.
 [[nodiscard]] core::Result<math::Vec3> place_offset(const math::Vec3& place, const math::Vec3& target);
 [[nodiscard]] core::Result<math::Vec3> offset_place(const math::Vec3& target, const math::Vec3& offset);
+// WMV-13, FO-03: an order on a lost target ends where the unit stands strictly less than 40 units from its place, in the
+// plane (debug build, code constant; ships and squadrons alike).
+inline constexpr std::int64_t lost_sight_reach = 40;
+[[nodiscard]] bool lost_target_reached(const math::Vec3& at, const math::Vec3& place) noexcept;
 
 // OR-28: try the nominal slot, then alternate five-degree offsets about the target.
 // The per-unit coordinator uses a quarter turn on either side; group layout remains OR-U1 (#6278).

@@ -85,6 +85,8 @@ std::uint8_t context_filter(Calc& calc, Work& work, Boxes& boxes, const Collisio
             const Fixed reach = calc.mul(calc.add(calc.mul(calc.add(c, whole(1)), quarter), half), radius);
             const Vec2 point{calc.add(destination.x, calc.mul(direction.x, reach)),
                 calc.add(destination.y, calc.mul(direction.y, reach))};
+            // AV-23: a point off the map is skipped without a query.
+            if (!on_map(point.x, point.y, world.map_bounds)) continue;
             if (open(point) && calc.ok()) return point;
         }
         // With no direction every later point is the destination again: FoC queries it for

@@ -82,7 +82,9 @@ inline constexpr std::uint16_t child_state_section_version = 12; // Combined cam
 // Version 24 (LR5-11, coordinator-reserved): each counted unload group takes its size from its first authored entry.
 // Version 25 (LC-71, coordinator-reserved): optional Domination recipient and remaining services after clear_bit.
 // Version 26 (WLPA-102): hover hull heading and independent turning coefficients.
-inline constexpr std::uint16_t land_state_section_version = 26;
+// Version 27 (WLAB-44..46): tagged ongoing land effects in activation order.
+// Version 28 (LR13-18): authored walker stride, stop selection and playback cursor.
+inline constexpr std::uint16_t land_state_section_version = 28;
 // Section 22 (DC-4 #8372): u32 tag 1, u64 command count, u64 first tick, u64 last tick, u32 last inner opcode. Written only by a
 // battle that used debug commands, so a clean save has no such section; a load checks it against the battle's own log.
 inline constexpr std::uint16_t battle_debug_section_version = 1;

@@ -106,6 +106,7 @@ struct AvoidanceRules {
     // HC-01: absent GameConstants values initialized by the debug build.
     std::uint32_t pathfind_frame_delay{2};
     math::Fixed static_obstacle_bonus{math::Fixed::from_raw(50 * math::Fixed::scale)};
+    math::Fixed off_map_penalty{math::Fixed::from_raw(5 * math::Fixed::scale)}; // AV-22
     friend constexpr bool operator==(const AvoidanceRules&, const AvoidanceRules&) noexcept = default;
 };
 
@@ -126,6 +127,8 @@ struct MotionTable {
     bool prediction_paths{};
     std::vector<TypeId> hyperspace_cancel_types{}; // TL-17: fighter and simple space locomotors, sorted
     [[nodiscard]] const MotionProfile* find(TypeId type_id) const noexcept;
+    // A simple space or fighter locomotor (TL-17's list). A speed and a turn rate alone give a motion profile without one.
+    [[nodiscard]] bool space_locomotor(TypeId type_id) const noexcept;
     [[nodiscard]] const Footprint* footprint(TypeId type_id) const noexcept;
     friend bool operator==(const MotionTable&, const MotionTable&) = default;
 };

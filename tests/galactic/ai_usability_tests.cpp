@@ -659,8 +659,8 @@ std::string contracts(unsigned workers, bool fog) {
         for (const auto& row : first.goal_reach) if (row.source == target && row.policy == policy) return row.production_sites.get();
         return std::vector<gc::PlanetId>{};
     };
-    expect(sites("Friendly_Only", 2).empty() && sites("Enemy_Destination", 2) == std::vector<gc::PlanetId>{1}, "hostile target picks first strictly largest adjacent allied component");
-    expect(sites("Single_Hop_Disconnected", 2) == std::vector<gc::PlanetId>({1, 3, 5}), "single-hop policy unions reachable adjacent components");
+    expect(sites("Friendly_Only", 2).empty() && sites("Enemy_Destination", 2) == std::vector<gc::PlanetId>{3}, "hostile target picks first strictly largest adjacent allied component");
+    expect(sites("Single_Hop_Disconnected", 2) == std::vector<gc::PlanetId>({3, 5, 1}), "single-hop policy unions reachable adjacent components");
     expect(first.island_paths.size() == 5 && first.island_paths[1].least_force && first.island_paths[3].least_force
         && first.island_paths[1].largest, "WGA-260..262 qualified chain connectors and largest pair");
     expect(first.island_sizes.size() == 1 && first.island_sizes[0].player == 1 && first.island_sizes[0].largest == 1
@@ -1302,8 +1302,8 @@ std::string equal_connecting_routes(unsigned workers) {
                 [&](const auto& row) { return row.player == 1 && row.planet == id; });
             return at != output.island_paths.end() && at->largest;
         };
-        // Start 1 enqueues equal-priority 2/3/4. Dead-end 2 expands first;
-        // root replacement then extracts 4 before 3, reaching allied goal 5.
+        // Start 1 enqueues equal-priority 4/3/2 (newest first). Node 4 expands first;
+        // it reaches allied goal 5 before 3 does.
         // The former tuple queue selected 3 instead (WGA-321/324/327/328).
         expect(largest(4) && !largest(2) && !largest(3),
             "WGA-327 equal-cost diamond selects heap-last bridge 4 rather than ascending-ID bridge 3");

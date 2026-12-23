@@ -976,6 +976,22 @@ std::shared_ptr<Host> make_tactical_host() {
     void EngineContractAccess::threat(Engine& engine, sim::EntityId victim, sim::EntityId attacker, std::int64_t amount) {
         engine.threats_[victim][attacker] = Real(static_cast<int>(amount));
     }
+    void EngineContractAccess::track_damage(Engine& engine, const World& world, std::int64_t frame) {
+        engine.frame_ = frame;
+        engine.track_damage(world);
+    }
+    std::optional<std::pair<sim::EntityId, bool>> EngineContractAccess::last_hit(const Engine& engine, sim::EntityId victim) {
+        const auto found = engine.last_hits_.find(victim);
+        if (found == engine.last_hits_.end()) return std::nullopt;
+        return found->second;
+    }
+    std::optional<Real> EngineContractAccess::threat_of(const Engine& engine, sim::EntityId victim, sim::EntityId attacker) {
+        const auto found = engine.threats_.find(victim);
+        if (found == engine.threats_.end()) return std::nullopt;
+        const auto entry = found->second.find(attacker);
+        if (entry == found->second.end()) return std::nullopt;
+        return entry->second;
+    }
 }
 
 namespace foc_contract {
@@ -2473,6 +2489,8 @@ int main(int argc, char** argv) {
         slave_i_contracts();
         sundered_contracts();
         missile_shield_contracts();
+        sourced_damage_tracking();
+        projectile_threat_checkpoint();
         std::cout << "Object script contracts: " << failures << " failures\n";
         return failures == 0 ? 0 : 1;
     }
@@ -2520,7 +2538,7 @@ int main(int argc, char** argv) {
         else if (mode == "--spending-wallet") spending_wallet_reservations();
         else if (mode == "--spending-pad-refunds") spending_pad_refunds();
         else if (mode == "--pad-built-structure") pad_built_structure_joins_no_taskforce();
-        else if (mode == "--reachable-target") { reachable_target_contract(); find_target_reach_contract(); retail_soft_error_contract(); }
+        else if (mode == "--reachable-target") { reachable_target_contract(); find_target_reach_contract(); retail_soft_error_contract(); script_error_thread_contract(); }
         else if (mode == "--installed-galactic-freestore") installed_galactic_freestore();
         else if (mode == "--installed-tsw-plan") installed_stock_fire_death_star();
         else if (mode == "--script-evaluators") script_evaluator_contracts();
@@ -2636,10 +2654,12 @@ int main(int argc, char** argv) {
     target_choice();
     reachable_target_contract();
     retail_soft_error_contract();
+    script_error_thread_contract();
     find_target_reach_contract();
     threat_decay_constant();
     faction_controller_inventory();
     proximity_contracts();
+    proximity_carried_contracts();
     reveal_all_contracts();
     local_reveal_contracts();
     letter_box_contracts();
@@ -2654,6 +2674,7 @@ int main(int argc, char** argv) {
     normalised_force_parameters();
     station_barrier_expiry();
     shared_station_perception();
+    station_level_single_walk_random();
     tactical_activation_estimate();
     production_lifecycle();
     spending_pad_states();

@@ -564,6 +564,16 @@ std::size_t count_code(const auth::ServiceReport& report, std::string_view code)
     for (const auto& row : report.diagnostics) if (row.code == code) ++n;
     return n;
 }
+// L-61: a script error of the original. `call` runs twice, then the thread yields and runs it a third time: each of the first two
+// is reported (the thread runs on past the first), and the script ends with that pass, so the third never runs.
+std::string script_error_pass(const std::string& setup, const std::string& call) {
+    return "function main()\n" + setup + "\n    " + call + "\n    " + call + "\n    coroutine.yield(true)\n    " + call + "\nend\n";
+}
+bool ends_after_its_pass(const Scripted& run) {
+    const auto& removed = run.first.removed_instances;
+    return count_code(run.first, auth::codes::invalid_request) == 2 && count_code(run.first, auth::codes::script_error) == 0
+        && std::find(removed.begin(), removed.end(), run.instance) != removed.end();
+}
 
 // #7073 (FS-44, WGS-140): the authored scoring module's Base_Definitions runs once, first, in an instance of its own; what it sets through
 // GlobalValue.Set is what a plot's script reads from its first line on (a chunk's load, its Base_Definitions, its main). Synthetic names only.
@@ -1629,15 +1639,20 @@ end
     expect(owners(run, "Both") == "C" && owners(run, "NoMatch").empty(),
         "player and type combine; a property nothing carries answers an empty table");
 
-    // RS-01: an unrecognized filter warns and answers nil, so the calling thread continues.
-    auto bad = run_scripted(root, "find_all_bad", "function main() if Find_All_Objects_Of_Type(\"No_Such_Name\") ~= nil or Find_All_Objects_Of_Type() ~= nil then error('expected nil') end Continued = true end\n", false, 4242, executor, players,
-        [&] { return published; });
-    bool refused = false, missing = false;
-    for (const auto& diagnostic : bad.first.diagnostics) {
-        refused = refused || diagnostic.message.find("FindAllObjectsOfType -- unknown filter parameter 1.") != std::string::npos;
-        missing = missing || diagnostic.message.find("FindAllObjectsOfType -- Expected a filter parameter.") != std::string::npos;
+    // RS-01, L-61: an unrecognized or missing filter is a script error that answers nil; the thread runs on past the first call
+    // (both are reported in one pass) and the script then ends before the call after its yield.
+    int bad_case = 0;
+    for (const auto& [call, text] : {std::pair{"Find_All_Objects_Of_Type(\"No_Such_Name\")", "FindAllObjectsOfType -- unknown filter parameter 1."},
+             std::pair{"Find_All_Objects_Of_Type(Find_Player(\"Copper\"), \"No_Such_Name\")", "FindAllObjectsOfType -- unknown filter parameter 2."},
+             std::pair{"Find_All_Objects_Of_Type()", "FindAllObjectsOfType -- Expected a filter parameter."}}) {
+        auto bad = run_scripted(root, "find_all_bad_" + std::to_string(bad_case++),
+            script_error_pass("", "if " + std::string(call) + " ~= nil then error('expected nil') end"), false, 4242, executor, players,
+            [&] { return published; });
+        const auto named = std::count_if(bad.first.diagnostics.begin(), bad.first.diagnostics.end(), [&](const auto& diagnostic) {
+            return diagnostic.code == auth::codes::invalid_request && diagnostic.message.find(text) != std::string::npos;
+        });
+        expect(named == 2 && ends_after_its_pass(bad), std::string(call) + ": a script error that answers nil and ends the script (L-61)");
     }
-    expect(refused && missing && flag_global(bad, "Continued"), "invalid filters warn, answer nil, and the script continues");
 
     // No vocabulary: the call keeps its named unbound fault, as before.
     cpn::GalacticStoryPlayers bare = players; bare.object_query_catalog.reset();
@@ -2737,6 +2752,16 @@ end
             "OPC-22 Stop_All_Music is bound for galactic story scripts");
     }
 
+    // OPC-23: Resume_Mode_Based_Music likewise. A mod's victory script calls it right before it raises the victory event.
+    {
+        auto run = run_spawn(root, "resume_music",
+            "function main() Resume_Mode_Based_Music() Resume_Mode_Based_Music(1) Done = true end", nullptr);
+        const auto resumes = std::count_if(run.first.commands.begin(), run.first.commands.end(),
+            [](const auto& command) { return command.verb == cpn::verb_resume_mode_music; });
+        expect(flag_global(run, "Done") && resumes == 1 && count_code(run.first, auth::codes::script_warning) == 1,
+            "OPC-23 Resume_Mode_Based_Music is bound for galactic story scripts");
+    }
+
     // Spawn_Unit + Prevent_AI_Usage: the native action sees (player, planet, type); the script gets a one-element table.
     const std::string good = R"LUA(
 function main()
@@ -3029,6 +3054,7 @@ function main()
     OwnerId = owner.Get_ID()
     Game_Message("TEXT_STORY_PROBE")
     ParticleAttached = pcall(planets[1].Attach_Particle_Effect, "Probe_Ship")
+    ContestedRefused = not pcall(planets[1].Set_Check_Contested_Space) and not pcall(planets[1].Set_Check_Contested_Space, 1)
     BadMessageFails = not pcall(Game_Message)
     PlanetFrigate = planets[1].Is_Category("Frigate") and not planets[1].Is_Category("Corvette")
     ShipCorvette = ship.Is_Category("Corvette")
@@ -3043,7 +3069,6 @@ function main()
     ScoringType = ship.Get_Game_Scoring_Type() == ship.Get_Type() and planets[1].Get_Game_Scoring_Type() == planets[1].Get_Type()
     EventAlert = Script.Debug_Should_Issue_Event_Alert()
     BaseLevels = Find_Object_Type("Probe_Ship").Get_Base_Level() == 2 and Find_Object_Type("Probe_Planet").Get_Base_Level() == 0
-    OwnerArgFails = not pcall(planets[1].Change_Owner)
     ShipLocationIsFirst = ship.Get_Planet_Location() == planets[1]
     PlanetLocationNone = planets[1].Get_Planet_Location() == nil
     ShipOwnerIndigo = ship.Get_Owner() == Find_Player("Indigo")
@@ -3089,6 +3114,10 @@ end
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
         const eawr::platform::ThreadWorkerAdapter executor(workers);
         auto run = run_scripted(root, "reads_" + std::to_string(workers), body, false, 4242, executor, players, [&] { return published; });
+        expect(ends_after_its_pass(run_scripted(root, "owner_count_" + std::to_string(workers),
+                   script_error_pass("    local planet = FindPlanet(\"Probe_Planet\")", "planet.Change_Owner()"), false, 4242, executor,
+                   players, [&] { return published; })),
+            "Change_Owner checks its argument count first (TL-12), a script error that ends the script (L-61)");
         // GA-15: a unit of the completed world is invalid as soon as this step despawns it (a mod's transfer loop relies on it).
         auto removal_log = std::make_shared<SpawnLog>();
         for (const auto& actor : published->actor_records()) if (actor.original_type == 70) removal_log->first_object = actor.id;
@@ -3107,6 +3136,7 @@ end
         expect(text_of(run, "PlanetTypeName") == "PROBE_PLANET" && flag_global(run, "PlanetTypeIsLookup") && text_of(run, "ShipTypeName") == "PROBE_SHIP",
             "Get_Type answers a planet's original type and a unit's, the wrapper Find_Object_Type returns, and its Get_Name the stored upper-case type name (WGA-312, RGC-30)");
         expect(flag_global(run, "ParticleAttached"), "the story host binds Attach_Particle_Effect on a planet (GOL-21)");
+        expect(flag_global(run, "ContestedRefused"), "GA-06 Set_Check_Contested_Space takes exactly one Boolean");
         std::size_t particles = 0;
         for (const auto& command : run.first.presentation) {
             if (command.verb != cpn::verb_particle_attach) continue;
@@ -3115,6 +3145,11 @@ end
             if (object && *object == std::to_string(ids.front()) && type && *type == "PROBE_SHIP") ++particles;
         }
         expect(particles == 1, "and publishes that planet and the particle type for the galaxy map, as presentation only (GOL-21)");
+        std::size_t messages = 0;
+        for (const auto& command : run.first.presentation)
+            if (command.verb == cpn::verb_game_message && command.arguments.size() == 1
+                    && std::get<std::string>(command.arguments[0].data) == "TEXT_STORY_PROBE") ++messages;
+        expect(messages == 1, "Game_Message publishes its text key for the advisor, as presentation only (WGUI-115)");
         expect(flag_global(run, "PlanetFrigate"), "planet Is_Category uses its authored type mask");
         expect(flag_global(run, "ShipCorvette") && flag_global(run, "ShipUnion") && flag_global(run, "ShipNotFrigate")
                 && flag_global(run, "UnknownCategoryFails"),
@@ -3131,7 +3166,6 @@ end
         expect(flag_global(run, "ScoringType"), "Get_Game_Scoring_Type answers a galactic object's original type (WGP-117)");
         expect(!flag_global(run, "EventAlert"), "the event pump's debug question answers false");
         expect(flag_global(run, "BaseLevels"), "Type.Get_Base_Level answers the authored level, 0 without one (SSU-01)");
-        expect(flag_global(run, "OwnerArgFails"), "Change_Owner checks its argument count first (TL-12)");
         expect(flag_global(run, "ObjectsValid"), "a live unit, a passenger and a planet are valid objects (GA-15)");
         expect(flag_global(run, "ParentChain"),
             "a passenger's parent is its carrier, a unit nothing holds is parented to its planet, a planet has no parent (GA-16)");
@@ -3462,11 +3496,6 @@ function main()
     EndedActive = Create_Thread.Is_Thread_Active(id)
     BadTypeFails = not pcall(Create_Thread.Is_Thread_Active, "x")
     BadCountFails = not pcall(Create_Thread.Is_Thread_Active, 1, 2)
-    local a1 = Find_First_Object("Unit_A1")
-    local a2 = Find_First_Object("Unit_A2")
-    NotTableFails = not pcall(Assemble_Fleet, a1)
-    EmptyFails = not pcall(Assemble_Fleet, {})
-    CountFails = not pcall(Assemble_Fleet, {a1}, {a2})
     Done = true
 end
 )LUA";
@@ -3478,8 +3507,13 @@ end
         expect(flag_global(run, "IsActive") && !flag_global(run, "BeyondActive") && !flag_global(run, "NegativeActive")
             && flag_global(run, "EndedActive") && flag_global(run, "BadTypeFails") && flag_global(run, "BadCountFails"),
             "Is_Thread_Active is false below zero and at or beyond the slots ever created, true in range even after the thread ended (L-50)");
-        expect(flag_global(run, "NotTableFails") && flag_global(run, "EmptyFails") && flag_global(run, "CountFails"),
-            "a non-table, an empty table and a wrong parameter count are script errors");
+        int bad_case = 0;
+        for (const char* call : {"Assemble_Fleet(a1)", "Assemble_Fleet({})", "Assemble_Fleet({a1}, {a2})"}) {
+            expect(ends_after_its_pass(run_scripted(root, "assemble_error_" + std::to_string(bad_case++) + "_" + std::to_string(workers),
+                       script_error_pass("    local a1 = Find_First_Object(\"Unit_A1\")\n    local a2 = Find_First_Object(\"Unit_A2\")", call),
+                       false, 4242, executor, players, [&] { return published; })),
+                std::string(call) + ": a non-table, an empty table and a wrong parameter count are script errors that end the script (L-61)");
+        }
         const auto hash = take(run.scripts.state_hash());
         if (reference.empty()) reference = hash;
         expect(hash == reference, "thread and fleet answers agree across worker counts");
@@ -3601,14 +3635,17 @@ function main()
     while not block.IsFinished() do Polls = Polls + 1 end
     SameFleet = block.Result() == fleet
     fleet.Invade()
-    InvadeCountFails = not pcall(fleet.Invade, 1)
     Done = true
 end
 )LUA";
     auto log = std::make_shared<SpawnLog>(); log->move_polls = 3;
     auto run = run_spawn(root, "moves", body, log);
-    expect(run.first.diagnostics.empty() && flag_global(run, "Done") && integer_global(run, "Polls") == 3 && flag_global(run, "SameFleet")
-        && flag_global(run, "InvadeCountFails"), "Move_To's block polls the world until it finishes and answers the fleet");
+    expect(run.first.diagnostics.empty() && flag_global(run, "Done") && integer_global(run, "Polls") == 3 && flag_global(run, "SameFleet"),
+        "Move_To's block polls the world until it finishes and answers the fleet");
+    expect(ends_after_its_pass(run_spawn(root, "invade_count", script_error_pass(
+               "    local fleet = Spawn_Unit(Find_Object_Type(\"Hero_Probe\"), FindPlanet(\"Planet_Probe\"), Find_Player(\"Copper\"))[1]",
+               "fleet.Invade(1)"), std::make_shared<SpawnLog>())),
+        "Invade takes no argument: a script error that ends the script (L-61)");
     expect(log->actions == (std::vector<std::string>{"galactic.spawn_unit:2/1:1/9:3/70", "galactic.story_move:1/500:1/9",
         "galactic.story_move_poll:22/500", "galactic.story_move_poll:22/500", "galactic.story_move_poll:22/500",
         "galactic.story_move_poll:22/500", "galactic.story_invade:1/500"}),

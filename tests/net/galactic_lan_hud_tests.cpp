@@ -1,3 +1,4 @@
+#include "galactic_lan_disconnect.hpp"
 #include "galactic_lan_hud.hpp"
 #include "galactic_lan_roster.hpp"
 #include "eawr/platform/live_game_lockstep.hpp"
@@ -12,6 +13,8 @@
 #include <new>
 #include <optional>
 #include <iostream>
+#include <map>
+#include <string_view>
 #include <stdexcept>
 
 // Count heap work independently of the notice and meter implementation.
@@ -122,6 +125,28 @@ void clock_policy() {
     for (int i = 0; i < 100; ++i)
         expect(unrestricted.admit_speed({2}, 0) && unrestricted.admit_pause({2}, 0), "named policy is reversible");
     expect(unrestricted.history().empty() && unrestricted.toggles().empty(), "unrestricted policy has no hidden history");
+}
+void departure_notice_expires() {
+    namespace hud = eawr::viewer::galactic;
+    namespace lan = eawr::presentation::godot_backend;
+    // #11148: the survivors' departure notice is an event message and expires (5 s like the other timed notices; retail has no such notice), the standing state does not.
+    const std::vector<hud::LanPlayer> players{
+        {0, {1}, "Leia", "Rebel", "remaining players control the faction"},
+        {1, {2}, "Piett", "Empire", "remaining players control the faction"},
+        {2, {3}, "Bauba", "Hutt", "remaining players control the faction"}};
+    lan::GalacticLanView view;
+    view.phase = lan::GalacticLanPhase::running;
+    view.departed = {{3}}; view.departed_lost = {{3}};
+    hud::LanNoticeModel model;
+    const auto first = model.notice(view, players, 1000);
+    expect(first.find("Bauba lost connection") != std::string::npos && first.find("can rejoin") != std::string::npos, "the departure is announced");
+    expect(model.notice(view, players, 5999).find("lost connection") != std::string::npos, "it stays under 5 s");
+    expect(model.notice(view, players, 6000).empty(), "it expires after 5 s while the seat stays departed");
+    expect(model.notice(view, players, 900000).empty(), "and does not come back");
+    view.departed.clear(); view.departed_lost.clear();
+    expect(model.notice(view, players, 900100).empty(), "nothing once the seat is back");
+    view.departed = {{3}}; view.departed_lost = {{3}};
+    expect(model.notice(view, players, 900200).find("lost connection") != std::string::npos, "a new departure gets its own lifetime");
 }
 void transient_clock_notices() {
     namespace hud = eawr::viewer::galactic;
@@ -423,7 +448,8 @@ void players_list() {
     gv::LanRosterWords words;
     words.you = "You"; words.host = "Host"; words.waiting = "Waiting"; words.left_quit = "Left the game"; words.left_lost = "Lost connection";
     words.left = "Left"; words.ai = "AI"; words.computer = "Computer"; words.player = "Player"; words.team = "Team";
-    expect(gv::lan_roster_word_keys.size() == 10 && gv::lan_roster_words([](std::string_view) { return std::string(); }).you == "TEXT_EAWR_ROSTER_YOU",
+    words.seat_free = "Seat free"; words.last_played = "last played by"; words.remove = "Remove %s";
+    expect(gv::lan_roster_word_keys.size() == 13 && gv::lan_roster_words([](std::string_view) { return std::string(); }).you == "TEXT_EAWR_ROSTER_YOU",
         "a word the table lacks shows as its key");
     lan::GalacticLanView view;
     view.phase = lan::GalacticLanPhase::running;
@@ -568,6 +594,13 @@ void players_list() {
     rows = gv::lan_roster_rows(seats, players, view, SeatId{2}, faction_of, words);
     expect(rows[1].state == gv::LanRosterState::waiting && gv::lan_roster_status_text(rows[1], words) == "You, Waiting", "waiting is named");
     expect(rows[2].state == gv::LanRosterState::left_quit && gv::lan_roster_status_text(rows[2], words) == "Left the game", "a deliberate leave");
+    // #11147: a departed human's row says the seat is free and who had it, on the galaxy list and on the battle list.
+    expect(rows[2].free_label == "Seat free - Rebel (last played by Guest C)" && rows[1].free_label.empty(), "the free seat's words");
+    expect(gv::battle_roster_rows(rows)[2].name == rows[2].free_label && gv::battle_roster_rows(rows)[1].name == "Guest B",
+        "the battle list shows the free seat too");
+    const auto board = gv::lan_roster_board_rows(rows, words);
+    expect(std::count_if(board.begin(), board.end(), [&](const auto& line) { return line.columns[1] == rows[2].free_label && line.wide; }) == 1,
+        "the board writes it once, across the name and faction columns");
     view.departed_quit.clear(); view.departed_lost = {SeatId{3}};
     rows = gv::lan_roster_rows(seats, players, view, SeatId{2}, faction_of, words);
     expect(rows[2].state == gv::LanRosterState::left_lost && gv::lan_roster_status_text(rows[2], words) == "Lost connection", "a lost connection");
@@ -740,15 +773,16 @@ void rejoin_screen() {
     // The player lost the connection: the entry names the choice and offers the button.
     view.phase = lan::GalacticLanPhase::ended; view.reason = lan::GalacticLanReason::link_lost; view.rejoin.offered = true;
     auto entry = hud::lan_rejoin_screen(view, three, false);
-    expect(entry.shown && entry.button && entry.title == "Connection lost" && !entry.progress, "the lost connection offers the Rejoin button");
+    expect(entry.shown && entry.button && entry.lost && entry.quit && !entry.progress, "the lost connection offers the Rejoin button");
     expect(entry.detail.find("Rejoin") != std::string::npos, "the entry explains the choice");
     expect(hud::lan_notice(view, three).find("Rejoin is disabled") == std::string::npos, "no stale text on a lost connection");
-    // Online (hot join PR E): the match still waits for the player (the room holds the seat), so the entry is there before it ended;
+    // Online (hot join PR E): the player's own match has not given the others up yet, so the entry is there before it ended;
     // a press while the player's own repair runs shows the progress, not the entry.
     auto waiting_online = lan::GalacticLanView{}; waiting_online.phase = lan::GalacticLanPhase::waiting_for_peer; waiting_online.rejoin.offered = true;
     const auto early = hud::lan_rejoin_screen(waiting_online, three, false);
-    expect(early.shown && early.button && early.title == "Connection lost" && early.detail.find("waiting for you") != std::string::npos,
-        "a match that still waits for the player offers the Rejoin button before it ended");
+    expect(early.shown && early.button && early.lost && early.detail.find("Rejoin to reconnect now") != std::string::npos
+        && early.detail.find("waiting for you") == std::string::npos,
+        "the Rejoin button is offered before the match ended, without claiming the others still wait");
     waiting_online.rejoin.retrying = true;
     const auto retrying = hud::lan_rejoin_screen(waiting_online, three, false);
     expect(retrying.button && retrying.detail.find("Still trying") != std::string::npos,
@@ -799,8 +833,164 @@ void rejoin_screen() {
     expect(hud::lan_notice(view, three).find("can rejoin") == std::string::npos, "a deliberate leave is final");
 }
 
+// #11147: the disconnect dialog: retail's popup after more than 3000 ms (WGUI-154), buttons 3000 ms after it opened
+// (WGUI-156), bars over 15 s (WGUI-155), and our 60 s countdown.
+// #11147: the host's Kick on the dialog, Remove on a free seat's row and what everybody reads afterwards.
+void host_removal() {
+    namespace lan = eawr::presentation::godot_backend;
+    namespace hud = eawr::viewer::galactic;
+    using eawr::sim::SeatId;
+    const std::vector<hud::LanPlayer> players{{0, SeatId{1}, "Vader", "Empire", ""}, {1, SeatId{2}, "Piett", "Empire", ""},
+        {2, SeatId{3}, "Tarkin", "Empire", "the computer takes over"}};
+    auto words = hud::lan_disconnect_words([](std::string_view) { return std::string(); });
+    expect(words.kick == "TEXT_EAWR_NET_KICK", "the Kick word comes from the text table");
+    words.waiting_for = "Waiting for %s"; words.kick = "Kick"; words.kick_named = "Kick %s"; words.removing = "Removing...";
+    words.player = "Player";
+    lan::GalacticLanView view;
+    view.phase = lan::GalacticLanPhase::waiting_for_peer;
+    view.disconnect.waited_ms = 4'000;
+    view.disconnect.peers = {{1, false, false, 0}, {2, true, false, 4'000}};
+    hud::LanDisconnectModel model;
+    auto dialog = model.update(view, players, words, 1'000);
+    expect(dialog.shown && !dialog.kick_peer, "no Kick button without the host's right");
+    view.disconnect.peers[1].can_kick = true;
+    dialog = model.update(view, players, words, 4'000);
+    expect(dialog.kick_peer == std::optional<eawr::net::PeerIndex>{2} && dialog.kick_caption == "Kick" && !dialog.kick_enabled,
+        "the host's Kick is greyed for 3 s after the dialog opened");
+    dialog = model.update(view, players, words, 4'001);
+    expect(dialog.kick_enabled && dialog.quit_enabled, "then it works");
+    view.disconnect.peers[0].waited = true;
+    expect(model.update(view, players, words, 4'002).kick_caption == "Kick Tarkin", "with two waited players the button names whom");
+    view.disconnect.removing = true;
+    dialog = model.update(view, players, words, 4'003);
+    expect(dialog.countdown == "Removing..." && !dialog.kick_enabled, "a removal under way cannot be pressed again");
+
+    // The notice: who was removed, instead of a lost connection, and it expires like the other departure lines.
+    lan::GalacticLanView after;
+    after.phase = lan::GalacticLanPhase::departed;
+    after.departed = {SeatId{3}}; after.departed_lost = {SeatId{3}}; after.removed_by_host = {SeatId{3}};
+    const auto text = hud::lan_notice(after, players);
+    expect(text == "Tarkin was removed; the computer takes over", "others read that the player was removed");
+    hud::LanNoticeModel notices;
+    expect(notices.notice(after, players, 100) == text, "the removal line shows");
+    expect(notices.notice(after, players, 100 + hud::LanNoticeModel::departure_notice_ms).empty(), "and expires");
+    // A player who had quit long ago and is removed later gets the line too.
+    lan::GalacticLanView later;
+    later.phase = lan::GalacticLanPhase::departed;
+    later.departed = {SeatId{3}}; later.departed_quit = {SeatId{3}};
+    hud::LanNoticeModel free_seat;
+    static_cast<void>(free_seat.notice(later, players, 100));
+    later.removed_by_host = {SeatId{3}};
+    expect(free_seat.notice(later, players, 60'000) == "Tarkin was removed; the computer takes over", "a later removal is said when it happens");
+    // The removed player.
+    lan::GalacticLanView out;
+    out.phase = lan::GalacticLanPhase::ended; out.reason = lan::GalacticLanReason::removed; out.message = "diagnostic";
+    expect(hud::lan_notice(out, players) == "You were removed from this game", "the removed player reads why");
+    expect(!hud::lan_rejoin_screen(out, players, false).shown, "and is offered no Rejoin");
+
+    // The free seat's Remove button: only the host's view, only once, never for the host's own row.
+    using eawr::sim::galactic::Seat;
+    const auto seat = [](std::uint32_t id, std::uint32_t slot, bool active) {
+        Seat row; row.seat_id = SeatId{id}; row.player = 1; row.kind = eawr::sim::SeatKind::human; row.lobby_slot = slot; row.active = active;
+        return row;
+    };
+    const std::vector<Seat> seats{seat(1, 0, true), seat(2, 1, true), seat(3, 2, false)};
+    const auto faction_of = [](eawr::sim::galactic::PlayerId) -> std::optional<hud::LanRosterFaction> {
+        return hud::LanRosterFaction{"Empire", {1, 2, 3}};
+    };
+    hud::LanRosterWords roster;
+    roster.seat_free = "Seat free"; roster.last_played = "last played by"; roster.remove = "Remove %s";
+    lan::GalacticLanView list;
+    list.phase = lan::GalacticLanPhase::departed;
+    list.departed = {SeatId{3}};
+    const auto actions = [&](const lan::GalacticLanView& shown, const SeatId local) {
+        std::vector<std::pair<std::string, std::int64_t>> found;
+        for (const auto& line : hud::lan_roster_board_rows(hud::lan_roster_rows(seats, players, shown, local, faction_of, roster), roster))
+            if (!line.action.empty()) found.emplace_back(line.action, line.action_id);
+        return found;
+    };
+    expect(actions(list, SeatId{2}).empty(), "a guest has no Remove button");
+    list.may_remove = true;
+    expect(actions(list, SeatId{1}) == std::vector<std::pair<std::string, std::int64_t>>{{"Remove Tarkin", 3}}, "the host may remove the free seat's player");
+    list.removed_by_host = {SeatId{3}};
+    expect(actions(list, SeatId{1}).empty(), "once");
+}
+
+void disconnect_dialog() {
+    namespace hud = eawr::viewer::galactic;
+    namespace lan = eawr::presentation::godot_backend;
+    const std::vector<hud::LanPlayer> players{
+        {0, {2}, "Leia", "Rebel", ""}, {1, {7}, "Piett", "Empire", ""}, {2, {9}, "Tarkin", "Empire", ""}};
+    // The words come from the text table (spelled here as the built-in table has them).
+    const std::map<std::string_view, std::string> table{{"TEXT_EAWR_NET_WAITING_FOR", "Waiting for %s"},
+        {"TEXT_EAWR_NET_LOST_CONNECTION", "%s lost connection (%s ago)"}, {"TEXT_EAWR_NET_NOT_RESPONDING", "%s is not responding (%s ago)"},
+        {"TEXT_EAWR_NET_TIME_WAITED", "Time waited: %s"}, {"TEXT_EAWR_NET_GAME_CONTINUES", "Game continues in %s"},
+        {"TEXT_EAWR_NET_KEEPING_OPEN", "Keeping the seat open: agreeing with the other players..."}};
+    const auto words = hud::lan_disconnect_words([&](const std::string_view key) {
+        const auto at = table.find(key);
+        return at != table.end() ? at->second : std::string();
+    });
+    expect(words.quit == "TEXT_EAWR_NET_QUIT", "a word the table lacks shows as its key");
+    lan::GalacticLanView view;
+    view.phase = lan::GalacticLanPhase::waiting_for_peer;
+    view.disconnect.peers = {{1, false, false, 0}, {2, true, false, 2999}};
+    view.disconnect.waited_ms = 2999;
+    hud::LanDisconnectModel model;
+    expect(!model.update(view, players, words, 10'000).shown, "no popup at 2999 ms");
+    view.disconnect.waited_ms = 3000;
+    expect(!model.update(view, players, words, 10'001).shown, "no popup at exactly 3000 ms: strictly more");
+    view.disconnect.waited_ms = 3001;
+    auto dialog = model.update(view, players, words, 10'002);
+    expect(dialog.shown && dialog.title == "Waiting for Tarkin" && dialog.detail.empty() && dialog.countdown.empty(),
+        "the popup names the waited player at 3001 ms; a stalled player is not called dropped");
+    expect(dialog.timing == "Time waited: 3 s" && !dialog.keep_open_shown && !dialog.quit_enabled, "time waited, Quit greyed");
+    expect(dialog.players.size() == 2 && dialog.players[0].name == "Piett" && dialog.players[0].bar == 1.0 && !dialog.players[0].waited
+        && dialog.players[1].waited && dialog.players[1].bar > 0.79 && dialog.players[1].bar < 0.81, "every remote player has a bar");
+    view.disconnect.waited_ms = 6002;
+    expect(!model.update(view, players, words, 13'002).quit_enabled, "buttons stay greyed at exactly 3000 ms after the dialog opened");
+    expect(model.update(view, players, words, 13'003).quit_enabled, "buttons work after 3000 ms");
+    // The turns arrive: the dialog closes by itself, and the next one greys its buttons again.
+    auto running = view; running.disconnect = {}; running.phase = lan::GalacticLanPhase::running;
+    expect(!model.update(running, players, words, 14'000).shown, "turns close the dialog");
+    expect(!model.update(view, players, words, 15'000).quit_enabled, "a new dialog has its own button delay");
+    // Dropped: the link is lost, the countdown runs and Keep open is offered.
+    view.disconnect.peers = {{1, false, false, 0}, {2, true, true, 20'000, 5'000}};
+    view.disconnect.waited_ms = 20'000; view.disconnect.remaining_ms = 55'000;
+    view.disconnect.can_keep_open = true;
+    dialog = model.update(view, players, words, 16'000);
+    expect(dialog.detail == "Tarkin lost connection (5 s ago)" && dialog.countdown == "Game continues in 55 s" && dialog.players[1].bar == 0.0,
+        "who dropped, how long ago and the countdown");
+    expect(dialog.keep_open_shown && !dialog.keep_open_enabled, "Keep the seat open is greyed with the other buttons");
+    dialog = model.update(view, players, words, 18'001);
+    expect(dialog.keep_open_enabled && dialog.quit_enabled, "then it works");
+    view.disconnect.remaining_ms = 1;
+    expect(model.update(view, players, words, 18'002).countdown == "Game continues in 1 s", "a started second counts");
+    view.disconnect.keeping_open = true; view.disconnect.can_keep_open = false;
+    dialog = model.update(view, players, words, 18'003);
+    expect(dialog.countdown.find("Keeping the seat open") == 0 && dialog.keep_open_shown && !dialog.keep_open_enabled,
+        "the choice shows at once and cannot be made twice");
+    // Silent for 30 s with the link still open.
+    view.disconnect.keeping_open = false; view.disconnect.remaining_ms.reset();
+    view.disconnect.peers = {{2, true, false, 30'000}};
+    expect(model.update(view, players, words, 18'004).detail == "Tarkin is not responding (30 s ago)", "not responding");
+    // The player who lost their own connection has their own screen.
+    view.rejoin.offered = true;
+    expect(!model.update(view, players, words, 18'005).shown, "no waiting dialog beside the player's own screen");
+    view.rejoin.offered = false; view.phase = lan::GalacticLanPhase::ended;
+    expect(!model.update(view, players, words, 18'006).shown, "none after the match ended");
+    // The dialog's chat: the newest player lines, oldest first.
+    eawr::net::ChatSnapshot chat;
+    chat.seats = {{"Leia", 0}, {"Piett", 1}};
+    for (std::uint64_t index = 0; index < 4; ++index) {
+        eawr::net::ChatLine line; line.sequence = index + 1; line.sender = static_cast<eawr::net::PeerIndex>(index % 2);
+        line.text = "line " + std::to_string(index); chat.lines.push_back(line);
+    }
+    eawr::net::ChatLine system; system.system = true; chat.lines.push_back(system);
+    expect(hud::lan_disconnect_chat(chat, 2, "Player") == "Leia: line 2\nPiett: line 3", "the newest lines");
+}
+
 int main() {
-    try { rejoin_screen(); notices(); transient_clock_notices(); clock_policy(); waiting_threshold(); shared_speed(); fixed_pace_storage(); cached_pause_notice(); battle_speed_notice(); players_list(); players_list_grouping(); }
+    try { rejoin_screen(); notices(); departure_notice_expires(); transient_clock_notices(); clock_policy(); waiting_threshold(); shared_speed(); fixed_pace_storage(); cached_pause_notice(); battle_speed_notice(); players_list(); players_list_grouping(); disconnect_dialog(); host_removal(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return 0;
 }

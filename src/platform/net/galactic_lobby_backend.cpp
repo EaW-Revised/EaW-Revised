@@ -1,5 +1,6 @@
 #include "galactic_lobby_backend.hpp"
 #include "eawr/vfs/vfs.hpp"
+#include "eawr/net/lan_directory.hpp"
 
 #include "eawr/platform/agreed_campaign.hpp"
 #include "eawr/platform/campaign_service_configuration.hpp"
@@ -990,7 +991,8 @@ net::GalacticRecoveryWorker::Restore GalacticLobbyBackend::recovery_factory(cons
         for (const auto& seat : missing_human_seats(*prepared->resume, offer.seats)) extras.push_back({seat.player, seat.seat_id, false, true});
     // Capture immutable plan/content closures, never the live agreement/session.
     return [restore = local_.restore_session, plan = prepared->plan, difficulty = payload.value().roster.difficulty,
-        workers, clock_policy, extras = std::move(extras), initial_tick = payload.value().initial_tick](const net::GalacticRecoveryPackage& package) -> core::Result<std::unique_ptr<net::SessionAdapter>> {
+        workers, clock_policy, extras = std::move(extras), initial_tick = payload.value().initial_tick,
+        host_seat = offer.seats.empty() ? sim::SeatId{} : offer.seats.front().seat](const net::GalacticRecoveryPackage& package) -> core::Result<std::unique_ptr<net::SessionAdapter>> {
         if (!package.bytes) return resume_refusal<std::unique_ptr<net::SessionAdapter>>("checkpoint_unavailable");
         auto restored = restore(*plan, difficulty, *package.bytes);
         if (!restored) return core::Result<std::unique_ptr<net::SessionAdapter>>::failure(restored.error());
@@ -1001,7 +1003,7 @@ net::GalacticRecoveryWorker::Restore GalacticLobbyBackend::recovery_factory(cons
             if (auto admitted = campaign::admit_mp_extra_seats(*owner.session, extras); !admitted)
                 return core::Result<std::unique_ptr<net::SessionAdapter>>::failure(admitted.error());
         auto executor = std::make_shared<platform::ThreadWorkerAdapter>(workers);
-        net::GalacticAdapterOptions options; options.clock_policy = clock_policy;
+        net::GalacticAdapterOptions options; options.clock_policy = clock_policy; options.host_seat = host_seat;
         auto adapter = net::GalacticSessionAdapter::owned(std::move(owner.session), std::move(executor), options,
             std::move(owner.runtime_services));
         if (!adapter) return core::Result<std::unique_ptr<net::SessionAdapter>>::failure(adapter.error());
@@ -1017,7 +1019,7 @@ std::map<sim::SeatId, std::uint64_t> GalacticLobbyBackend::producer_sequences() 
 core::Result<GalacticLobbyBackend::PreparedCheckpoint> GalacticLobbyBackend::prepare_checkpoint(const net::LobbySnapshot& snapshot,
     sim::galactic::MpRoster roster, std::vector<net::SetupSeat> bindings,
     std::shared_ptr<const std::vector<std::uint8_t>> bytes, std::uint64_t epoch, const std::atomic<bool>* cancel,
-    OfferSink on_offer) const {
+    OfferSink on_offer, DisplayText display) const {
     // The host's Cancel restore stops the work at these phase boundaries: before parsing, after parsing, after the metadata, after the
     // restore itself (restore_mp_agreement also checks between its own phases), and before the offer is built (#7858).
     const auto stopped = [cancel] { return cancel && cancel->load(std::memory_order_acquire); };
@@ -1089,6 +1091,8 @@ core::Result<GalacticLobbyBackend::PreparedCheckpoint> GalacticLobbyBackend::pre
         if (!planned) return core::Result<PreparedCheckpoint>::failure(planned.error());
         auto manifest = build_manifest(planned.value());
         if (!manifest) return core::Result<PreparedCheckpoint>::failure(manifest.error());
+        manifest.value().description = net::sanitize_lan_menu_text(display.description, net::save_description_limit);
+        manifest.value().date = net::sanitize_lan_menu_text(display.date, net::save_date_limit);
         early = manifest.value();
         on_offer(EarlyOffer{std::move(manifest).value(), snapshot, bytes});
         if (stopped()) return cancelled();
@@ -1105,6 +1109,8 @@ core::Result<GalacticLobbyBackend::PreparedCheckpoint> GalacticLobbyBackend::pre
     auto built = build_manifest(*agreement);
     if (!built) return core::Result<PreparedCheckpoint>::failure(built.error());
     auto manifest = std::move(built).value();
+    manifest.description = net::sanitize_lan_menu_text(display.description, net::save_description_limit);
+    manifest.date = net::sanitize_lan_menu_text(display.date, net::save_date_limit);
     if (auto open = bound_seats_open(*agreement, manifest.offer.seats); !open) return core::Result<PreparedCheckpoint>::failure(open.error());
     // The early offer was only a plan: the restore has to give exactly what the guests were told.
     if (early && (!same_preparation_inputs(early->offer, manifest.offer) || sim::describe_mismatch(early->offer.identity, manifest.offer.identity)))

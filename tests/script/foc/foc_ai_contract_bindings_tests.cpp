@@ -4126,8 +4126,9 @@ void mod_ai_calls() {
             "RGC-112/125: invalid filters and unavailable cost metadata report a Lua error");
         if (std::string_view(query) == "InvalidQuery" && report && !report.value().diagnostics.empty())
             expect(report.value().diagnostics.front().message == "FindAllObjectsOfType -- unknown filter parameter 1."
-                && report.value().diagnostics.front().code == auth::codes::script_warning,
-                "RGC-112/RS-01: rejected filters identify the argument position in the original's text");
+                && report.value().diagnostics.front().code == auth::codes::invalid_request
+                && report.value().removed_instances == std::vector<std::uint64_t>{invalid_instance - 1},
+                "RGC-112/RS-01, L-61: rejected filters identify the argument position in the original's text and end the script");
         if (report && !report.value().diagnostics.empty()) {
             const std::string_view late_filter = std::string_view(query) == "LateCategoryAllQuery" ? "unknown filter parameter 2."
                 : std::string_view(query) == "LatePropertyAllQuery" ? "unknown filter parameter 2." : "";
@@ -5086,9 +5087,10 @@ void region_targets_camera_box() {
         expect(fallback.cell_bounds && same(*fallback.cell_bounds, box(-5600, 5600, 5600, -5600)),
             "GS-10a: without a camera box the regions cover the bounds record's map box less 400");
         inputs.map_bounds = {};
+        inputs.map_extents = std::pair<std::uint32_t, std::uint32_t>{0x464b2000U, 0x464b2000U}; // 13000 x 13000
         const auto declared = skirmish::ai_setup(skirmish::SkirmishStart{}, inputs, eawr::units::UnitTables{});
         expect(declared.cell_bounds && same(*declared.cell_bounds, box(-4600, 4600, 4600, -4600)),
-            "GS-10a: without a bounds record the regions cover the declared extents less 400");
+            "GS-10a: without a bounds record the regions cover the cube of 5000 less 400, not the declared extents");
         inputs.map_extents.reset();
         expect(!skirmish::ai_setup(skirmish::SkirmishStart{}, inputs, eawr::units::UnitTables{}).cell_bounds,
             "GS-10a: no map box, no region box");
@@ -5318,8 +5320,9 @@ void plan_requires_production_sources() {
 void optional_taskforce_startup() {
     // An empty escort's authored exit must not end a selected main force's live plan.
     // Required forces still start when empty, so their authored failure is preserved.
+    // Scenario 3 (L-61): a script error in the escort's thread lets the thread run on to its yield, then ends the plan.
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
-        for (const int scenario : {0, 1, 2}) {
+        for (const int scenario : {0, 1, 2, 3}) {
             for (const auto source : std::array<std::uint8_t, 3>{0, 1, 2}) {
                 World world;
                 ai::PlanDef definition;
@@ -5334,7 +5337,8 @@ void optional_taskforce_startup() {
                 const std::string script = "function Base_Definitions() end\n"
                     "function MainForce_Thread() while true do Probe('main') coroutine.yield(true) end end\n"
                     "function EscortForce_Thread() Probe('escort') "
-                    + std::string(scenario == 0 ? "" : "_ScriptExit() coroutine.yield(false) ")
+                    + std::string(scenario == 0 ? "" : scenario == 3 ? "Find_Player() Probe('after') coroutine.yield(true) "
+                        : "_ScriptExit() coroutine.yield(false) ")
                     + "while true do coroutine.yield(true) end end\n";
                 expect(manifest.add(definition.module, script).has_value(), "PL-40: startup fixture module loads");
                 auth::SessionConfig config;
@@ -5346,11 +5350,16 @@ void optional_taskforce_startup() {
                     context.issue_command("probe", args);
                     return eawr::core::Result<auth::ValueList>::success({});
                 }).has_value(), "PL-40: startup observer registers");
+                if (scenario == 3) {
+                    std::vector<eawr::core::Diagnostic> errors;
+                    foc::tactical_ai_detail::register_globals(scripts.value(), world.host, errors);
+                    expect(errors.empty(), "L-61: the plan bindings register");
+                }
                 auto& player = ai::EngineContractAccess::add_player(engine, 1);
                 ai::Goal goal;
                 goal.id = 1;
                 goal.potential.emplace();
-                const std::size_t selected = scenario == 0 ? 2U : 1U;
+                const std::size_t selected = scenario == 0 || scenario == 3 ? 2U : 1U;
                 for (std::size_t index = 0; index < selected; ++index) {
                     goal.potential->units.push_back(1);
                     goal.potential->freestore.push_back(10 + index);
@@ -5366,7 +5375,7 @@ void optional_taskforce_startup() {
                 const auto& records = engine.records();
                 expect(std::count_if(records.begin(), records.end(), [](const auto& row) {
                     return row.event == "empty_taskforce" && row.plan == "Startup" && row.detail == "EscortForce";
-                }) == (scenario == 0 ? 0 : 1), "PL-40: an empty attached taskforce is reported once");
+                }) == (scenario == 0 || scenario == 3 ? 0 : 1), "PL-40: an empty attached taskforce is reported once");
                 for (const auto& event : ai::EngineContractAccess::attachment_events(engine)) {
                     expect(scripts.value().submit_event(event).has_value(), "PL-40: ordinary attachment event submits");
                 }
@@ -5392,6 +5401,10 @@ void optional_taskforce_startup() {
                     expect(observed == std::vector<std::string>{"main", "main", "main"} && removed.empty()
                         && plan != nullptr && !plan->exited && escort && escort.value() && std::holds_alternative<std::monostate>(escort.value()->data),
                         "PL-40: empty optional escort has no global or thread and the main plan keeps running");
+                } else if (scenario == 3) {
+                    expect(observed == std::vector<std::string>{"main", "escort", "after"}
+                        && removed == std::vector<std::uint64_t>{ai::first_plan_instance} && plan != nullptr && plan->exited,
+                        "L-61: the escort's thread runs on past its script error, then the plan's script ends and the plan finishes");
                 } else if (scenario == 0) {
                     expect(observed == std::vector<std::string>{"main", "escort", "main", "main"} && removed.empty()
                         && plan != nullptr && !plan->exited,
@@ -5771,14 +5784,14 @@ void reachable_target_contract() {
 }
 
 
-// RS-01: argument and lookup errors the original logs and answers nil from. The binding reports the original's
-// text as a nonfatal warning, answers nil and the Lua function runs on to its next line (the RaW BurnUnits
-// sequence: FindTarget with an undefined name, Find_Nearest with "SpaceStructure | Capital", then the plain
-// Find_Nearest that gives the plan its target).
+// RS-01, L-61: argument and lookup errors the original logs and answers nil from. The binding reports the original's
+// text, answers nil and the Lua function runs on to its end (the RaW BurnUnits sequence: FindTarget with an undefined
+// name, Find_Nearest with "SpaceStructure | Capital", then the plain Find_Nearest that gives the plan its target); the
+// script then ends with the service.
 void retail_soft_error_contract() {
     const auto count_warning = [](const auth::ServiceReport& report, const std::string& text) {
         return std::count_if(report.diagnostics.begin(), report.diagnostics.end(), [&](const auto& diagnostic) {
-            return diagnostic.code == auth::codes::script_warning && diagnostic.message == text;
+            return diagnostic.code == auth::codes::invalid_request && diagnostic.message == text;
         });
     };
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
@@ -5823,7 +5836,9 @@ void retail_soft_error_contract() {
             " unknown_faction = Find_Player('Zzz_Faction')\n"
             " bad_filter = Find_All_Objects_Of_Type('Zzz_Filter')\n"
             " no_filter = Find_All_Objects_Of_Type()\n"
-            " reached = true\n"
+            " Probe(first == nil and second == nil and bogus == nil and wrong_kind == nil and no_first == nil and no_force == nil\n"
+            "  and wrong_force == nil and no_name == nil and wrong_name == nil and unknown_faction == nil and bad_filter == nil\n"
+            "  and no_filter == nil, third, known ~= nil, accepted)\n"
             "end\n").has_value(), "RS-01: module loads");
         auth::SessionConfig config;
         config.tick_duration = {1, 30};
@@ -5832,6 +5847,10 @@ void retail_soft_error_contract() {
         std::vector<eawr::core::Diagnostic> errors;
         // register_globals installs the plan bindings (FindTarget, Find_Player, ...) as well.
         foc::tactical_ai_detail::register_globals(scripts.value(), world.host, errors);
+        expect(scripts.value().register_binding("Probe", [](auth::BindingContext& context, const auth::ValueList& args) {
+            context.issue_command("probe", args);
+            return eawr::core::Result<auth::ValueList>::success({});
+        }).has_value(), "RS-01: observer registers");
         expect(errors.empty() && scripts.value().create_instance(1, "SOFT.LUA").has_value(), "RS-01: bindings register");
         auth::ScriptEvent event;
         event.key = {1, auth::first_simulation_producer, 1, 0};
@@ -5863,28 +5882,98 @@ void retail_soft_error_contract() {
         expect(count_warning(answered, "FindAllObjectsOfType -- Expected a filter parameter.") == 1,
             "RS-01: Find_All_Objects_Of_Type without a filter logs the original's text");
         expect(answered.diagnostics.size() == 11, "RS-01: the accepted mask, the valid FindTarget and an unknown faction log nothing else");
-        const auto is_nil = [&](const char* name) {
-            const auto value = scripts.value().read_global(1, name);
-            return value && value.value() && std::holds_alternative<std::monostate>(value.value()->data);
-        };
-        for (const char* name : {"first", "second", "bogus", "wrong_kind", "no_first", "no_force", "wrong_force", "no_name", "wrong_name",
-                                 "unknown_faction", "bad_filter", "no_filter"})
-            expect(is_nil(name), std::string("RS-01: the failing call answers nil: ") + name);
-        // The handle is copied out: read_global answers a temporary, so a pointer into it would dangle.
-        const auto handle_of = [&](const char* name) -> std::optional<auth::Handle> {
-            const auto value = scripts.value().read_global(1, name);
-            const auth::Handle* found = value && value.value() ? std::get_if<auth::Handle>(&value.value()->data) : nullptr;
-            return found != nullptr ? std::optional<auth::Handle>(*found) : std::nullopt;
-        };
-        const auto fallback = handle_of("third");
-        expect(fallback && fallback->id == 11,
+        expect(answered.removed_instances == std::vector<std::uint64_t>{1}, "L-61: the script ends with the service of its errors");
+        const auto probe = std::find_if(answered.commands.begin(), answered.commands.end(), [](const auto& command) {
+            return command.verb == "probe";
+        });
+        expect(probe != answered.commands.end() && probe->arguments.size() == 4, "RS-01: the Lua function runs on past every failed call");
+        if (probe == answered.commands.end() || probe->arguments.size() != 4) return;
+        const auto* all_nil = std::get_if<bool>(&probe->arguments[0].data);
+        expect(all_nil != nullptr && *all_nil, "RS-01: every failing call answers nil");
+        const auto* fallback = std::get_if<auth::Handle>(&probe->arguments[1].data);
+        expect(fallback != nullptr && fallback->id == 11,
             "RS-01: the plain Find_Nearest after the failed ones still answers the target (BurnUnits third fallback)");
-        expect(handle_of("known").has_value(), "RS-01: a defined perception still answers");
-        const auto kept = handle_of("accepted");
-        expect(kept && kept->id == 11, "RS-01: a stock category mask is accepted");
-        const auto reached = scripts.value().read_global(1, "reached");
-        expect(reached && reached.value() && std::holds_alternative<bool>(reached.value()->data)
-            && std::get<bool>(reached.value()->data), "RS-01: the Lua function runs on past every failed call");
+        const auto* known = std::get_if<bool>(&probe->arguments[2].data);
+        expect(known != nullptr && *known, "RS-01: a defined perception still answers");
+        const auto* kept = std::get_if<auth::Handle>(&probe->arguments[3].data);
+        expect(kept != nullptr && kept->id == 11, "RS-01: a stock category mask is accepted");
+    }
+}
+
+
+// L-61: a script error lets the calling thread run on to its yield, pumps no other thread of the script after it and ends
+// the script. A report of something the project does not host (EAWR-SCRIPT-0216: Lock_Current_Orders where no AI player
+// runs) and a Lua runtime error (only the failing thread ends) leave the script running. Set_Importance's count and type
+// errors are script errors (MAT-23); on a dead object it checks only the count.
+void script_error_thread_contract() {
+    struct Case {
+        const char* name;
+        const char* failing;
+        std::vector<std::string> probes;
+        bool removed;
+        std::size_t unhosted = 0;
+    };
+    const std::vector<std::string> ran_on{"a1", "a2", "b1", "a3", "b1", "b1"};
+    const std::vector<Case> cases{
+        {"a script error", "Find_Player()", {"a1", "a2"}, true},
+        {"an unhosted call", "unit.Lock_Current_Orders()", ran_on, false, 1},
+        {"a Lua runtime error", "missing_function()", {"b1", "b1", "b1"}, false},
+        {"Set_Importance with no argument", "unit.Set_Importance()", {"a1", "a2"}, true},
+        {"Set_Importance with two arguments", "unit.Set_Importance(1, 2)", {"a1", "a2"}, true},
+        {"Set_Importance with a string", "unit.Set_Importance('high')", {"a1", "a2"}, true},
+        {"Set_Importance with a number", "unit.Set_Importance(2)", ran_on, false},
+        {"Set_Importance with a string on a dead object", "gone.Set_Importance('high')", ran_on, false},
+        {"Set_Importance with no argument on a dead object", "gone.Set_Importance()", {"a1", "a2"}, true},
+    };
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        for (const Case& item : cases) {
+            World world;
+            auth::ModuleManifest modules;
+            expect(modules.add("ERR.LUA",
+                "function Setup(object, dead) unit = object gone = dead Create_Thread('A') Create_Thread('B') end\n"
+                "function A() Probe('a1') " + std::string(item.failing) + " Probe('a2') coroutine.yield(true) Probe('a3') end\n"
+                "function B() while true do Probe('b1') coroutine.yield(true) end end\n").has_value(), "L-61: module loads");
+            auth::SessionConfig config;
+            config.tick_duration = {1, 30};
+            auto scripts = auth::ScriptScheduler::create(config, std::move(modules));
+            if (!scripts) { expect(false, "L-61: scheduler starts"); return; }
+            std::vector<eawr::core::Diagnostic> errors;
+            foc::tactical_ai_detail::register_globals(scripts.value(), world.host, errors);
+            foc::tactical_ai_detail::register_methods(scripts.value(), world.host, errors);
+            expect(scripts.value().register_binding("Probe", [](auth::BindingContext& context, const auth::ValueList& args) {
+                context.issue_command("probe", args);
+                return eawr::core::Result<auth::ValueList>::success({});
+            }).has_value(), "L-61: observer registers");
+            expect(errors.empty() && scripts.value().create_instance(1, "ERR.LUA").has_value(), "L-61: bindings register");
+            auth::ScriptEvent event;
+            event.key = {1, auth::first_simulation_producer, 1, 0};
+            event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Setup";
+            event.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 10}}, auth::Value{auth::Handle{foc::handle_game_object, 999}}};
+            expect(scripts.value().submit_event(std::move(event)).has_value(), "L-61: setup queues");
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            std::vector<std::string> probes;
+            std::vector<std::uint64_t> removed;
+            std::vector<std::string> codes;
+            for (int tick = 0; tick < 3; ++tick) {
+                const auto report = scripts.value().service(executor);
+                expect(static_cast<bool>(report), "L-61: the service completes");
+                if (!report) return;
+                for (const auto& command : report.value().commands) {
+                    const auto* text = command.verb == "probe" && command.arguments.size() == 1
+                        ? std::get_if<std::string>(&command.arguments.front().data) : nullptr;
+                    if (text != nullptr) probes.push_back(*text);
+                }
+                for (const auto& diagnostic : report.value().diagnostics) codes.push_back(diagnostic.code);
+                removed.insert(removed.end(), report.value().removed_instances.begin(), report.value().removed_instances.end());
+            }
+            const std::string label = std::string("L-61: ") + item.name;
+            expect(probes == item.probes, label + ": the threads' output\n" + [&] {
+                std::string joined; for (const auto& probe : probes) joined += probe + " "; return joined; }());
+            expect((removed == std::vector<std::uint64_t>{1}) == item.removed, label + (item.removed ? " ends the script" : " keeps the script"));
+            expect(std::count(codes.begin(), codes.end(), std::string(auth::codes::invalid_request)) == (item.removed ? 1 : 0)
+                && static_cast<std::size_t>(std::count(codes.begin(), codes.end(), std::string(auth::codes::unsupported_api))) == item.unhosted,
+                label + ": its report");
+        }
     }
 }
 

@@ -558,6 +558,9 @@ struct FrontEndMode::State final {
     std::string startup_stats_name;
     std::uint64_t startup_last_usec{}, startup_longest_usec{};
     double startup_longest_preload{};
+    // FES-16: skips a decoded movie that never shows a picture; when it started, for the first-picture log line.
+    data::ui::StartupMovieWait startup_wait;
+    std::uint64_t startup_opened_usec{};
     // When no decoder plays the movie (HMV-03), the movie cache's converted entry plays instead, silently.
     VideoStreamPlayer* startup_cached{};
     [[nodiscard]] bool startup_play_cached(std::string_view name);
@@ -784,6 +787,8 @@ void FrontEndMode::State::startup_next() {
             return decoder(std::move(bytes), std::move(cancelled));
         }, std::move(ahead));
         startup_stats_name = std::string(name);
+        startup_wait.reset();
+        startup_opened_usec = Time::get_singleton()->get_ticks_usec();
         return;
     }
     startup_finish();
@@ -853,8 +858,20 @@ void FrontEndMode::State::startup_process(const double delta) {
         else startup_texture->update(image);
         startup_held = {}; startup_has_held = false;
         // The sound starts with the first picture.
-        if (++startup_frames == 1 && startup_audio) startup_audio->start();
+        if (++startup_frames == 1) {
+            if (startup_audio) startup_audio->start();
+            UtilityFunctions::print("EAWR startup movie first picture: ", text(startup_sequence.current()), " after_ms=",
+                static_cast<int64_t>((Time::get_singleton()->get_ticks_usec() - startup_opened_usec) / 1000));
+        }
         if (startup_frames == startup_total && startup_audio) startup_audio->last_frame_shown();
+    }
+    // FES-16: a decoder that delivers nothing and reports nothing must not hold the menu; handled as a failed decode.
+    if (startup_wait.overdue(delta, startup_frames != 0)) {
+        UtilityFunctions::printerr("EAWR startup movie showed no picture in time and is skipped: ",
+                                   text(startup_sequence.current()));
+        if (startup_play_cached(startup_sequence.current())) { startup_worker.reset(); return; }
+        startup_sequence.advance(); startup_next();
+        return;
     }
     if (startup_total != 0 && startup_frames == startup_total
         && movie_audio::finished(clock, startup_numerator, startup_denominator, startup_total)
@@ -1251,7 +1268,10 @@ void FrontEndMode::State::show_screen() {
         campaign_screen->close();
         if (options.campaign_previewed) options.campaign_previewed(std::nullopt);
     }
-    if (shown && *shown == model::FrontEndScreen::tutorial_picker && tutorial_screen) tutorial_screen->close();
+    if (shown && *shown == model::FrontEndScreen::tutorial_picker && tutorial_screen) {
+        tutorial_screen->close();
+        if (options.campaign_previewed) options.campaign_previewed(std::nullopt);
+    }
     if (shown && *shown == model::FrontEndScreen::story_selection && story_screen) story_screen->close();
     shown = screen;
     UtilityFunctions::print("EAWR front end screen: ", text(model::to_string(screen)));
@@ -1689,7 +1709,10 @@ std::optional<int> FrontEndMode::State::poll_tutorial() {
             start_campaign(*request, tutorial_screen->title_key().empty() ? std::string("TEXT_BUTTON_CUSTOM_CAMPAIGN")
                                                                           : tutorial_screen->title_key());
         break;
-    case CampaignSetupScreen::Action::none: break;
+    case CampaignSetupScreen::Action::none:
+        // Win 9: this list is prepared ahead like the staging screen's; a mod's conquest entries live here (TR).
+        if (options.campaign_previewed) options.campaign_previewed(tutorial_screen->selected_request());
+        break;
     }
     return std::nullopt;
 }

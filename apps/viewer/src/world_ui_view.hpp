@@ -363,6 +363,8 @@ private:
     ui::WorldUiSettings settings_;
     float identity_scale_{};
     std::string identity_blank_, identity_hover_, identity_selected_, identity_fallback_icon_, garrison_icon_;
+    std::string slot_empty_, slot_filled_;
+    float slot_scale_{1.0F};
     std::array<float, 2> identity_upper_offset_{};
     struct IdentityBar final {
         float scale{};

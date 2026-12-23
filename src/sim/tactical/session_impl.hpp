@@ -29,7 +29,14 @@
 
 namespace eawr::sim::tactical {
 
-namespace session_detail { struct CanonicalCounts; struct CanonicalEncoding; }
+namespace session_detail {
+struct CanonicalCounts;
+struct CanonicalEncoding;
+struct LandSession;
+// SND-46 (#10877): a land flyer with a move still under way. Its loiter after the move does not count, as in the
+// original. Presentation only: it feeds the published movement presence, never canonical state.
+[[nodiscard]] bool land_flyer_under_way(const LandSession& land, EntityId object, TypeId type);
+}
 
 using namespace session_detail;
 
@@ -76,6 +83,8 @@ inline constexpr std::uint64_t synthesised_command_bit = std::uint64_t{1} << 63;
     default: return std::nullopt;
     }
 }
+
+enum class LandCompanyPlacement { rollout, direct };
 
 // Base order preserves the original field construction and reverse destruction order.
 // Canonical state and checkpoints enumerate named fields, never object layout.
@@ -131,11 +140,25 @@ public:
     // WLAB-01..11, WLAB-77 (#3238, session_land_abilities.cpp): a land ability command, the per-tick expiry, and the Force
     // disabling window the enabled gate reads.
     void land_ability_command(std::vector<LiveUnit>& live, const PlayerCommand& command,
-        std::vector<core::Diagnostic>& diagnostics, bool objects_off);
-    void land_ability_service(std::vector<LiveUnit>& live);
+        std::vector<core::Diagnostic>& diagnostics, bool objects_off, std::vector<Projectile>& spawned);
+    void land_ability_service(std::vector<LiveUnit>& live, std::vector<EntityId>& flares);
+    [[nodiscard]] math::Fixed land_speed_bonus(const LiveUnit& unit) const;
+    [[nodiscard]] core::Result<void> refresh_land_bonus_speed(const std::vector<LiveUnit>& live, const PartitionExecutor& executor);
+    void refresh_land_mode(LiveUnit& unit, const std::vector<LiveUnit>& live);
+    [[nodiscard]] std::vector<PlayerId> land_channel_service(std::vector<LiveUnit>& live);
+    [[nodiscard]] core::Result<void> land_attack_service(std::vector<LiveUnit>& live, const PartitionExecutor& executor);
     [[nodiscard]] std::uint32_t land_recharge(const std::vector<LiveUnit>& live, const LiveUnit& unit,
         const AbilityProfile& ability) const;
+    [[nodiscard]] bool land_member_ready(const LiveUnit& unit, const UnitAbilityProfile& profile,
+        std::size_t index, std::uint64_t tick) const;
     [[nodiscard]] bool land_force_disabled(EntityId unit, std::uint64_t tick) const;
+    bool land_control_admit(std::vector<LiveUnit>& live, const LiveUnit& source, const AbilityPayload& use,
+        std::uint64_t sequence) const;
+    void land_control_apply(std::vector<LiveUnit>& live, LiveUnit& source, const AbilityPayload& use);
+    void land_transfer(std::vector<LiveUnit>& live, const LiveUnit& source, EntityId target, bool change_type);
+    void land_control_service(std::vector<LiveUnit>& live, std::vector<PlayerCommand>& damage);
+    void land_complete_hacks(std::vector<LiveUnit>& live);
+    void land_control_after_combat(std::vector<LiveUnit>& live);
     void land_force_disable_service(const std::vector<LiveUnit>& live);
     void land_weapon_swap_service(const std::vector<LiveUnit>& live); // WLAB-71 (#3239)
     void land_jump_service(std::vector<LiveUnit>& live);              // WLAB-16 (#7084, land_jump.cpp)
@@ -214,7 +237,7 @@ public:
     }
     [[nodiscard]] core::Result<CommandLedger> update_command_ledger(const std::vector<LiveUnit>& live,
         const EntityId first_new, const PartitionExecutor& executor,
-        const std::vector<PlayerEconomy>* staged_accounts = nullptr) const;
+        const std::vector<PlayerEconomy>* staged_accounts = nullptr, std::span<const EntityId> returning = {}) const;
     [[nodiscard]] CombatBonuses command_bonuses_for(const LiveUnit& unit, const CommandLedger& ledger,
         const std::vector<PlayerEconomy>& accounts, const std::map<EntityId, TypeId>& containers,
         const std::span<CombatBonuses> categories, const UnitStage* effect_world = nullptr,
@@ -267,6 +290,11 @@ public:
     void refresh_damage_modes(session_detail::LiveUnit& unit) const;
     [[nodiscard]] const BuzzDroidsProfile* buzz_profile(TypeId source) const;
     [[nodiscard]] const SpawnedAbilityProfile* spawn_profile(TypeId) const;
+    void construct_ability_projectiles(const session_detail::LiveUnit& source, AbilityKind kind,
+        const SpawnedAbilityProfile& spawn, const math::Vec3& position, EntityId original_target,
+        std::uint64_t tick, std::uint64_t& next, std::vector<Projectile>& output);
+    [[nodiscard]] core::Result<void> append_ability_revealers(std::vector<FogRevealer>& revealers,
+        const PartitionExecutor& executor) const;
     void service_combat_mods(const std::vector<LiveUnit>&, std::uint64_t);
     [[nodiscard]] core::Result<void> service_weaken(std::vector<LiveUnit>&, std::uint64_t, const PartitionExecutor&);
     [[nodiscard]] const SpecialAbilityProfile* beam_profile(const LiveUnit&, AbilityKind) const;
@@ -278,8 +306,6 @@ public:
     [[nodiscard]] AbilitySwitch lock_beam(LiveUnit&, EntityId target, AbilityKind, std::uint64_t) const;
     // WSPL-10: an ordered super laser's target is also the attack target of a ship without a space locomotor.
     void hold_laser_target(LiveUnit&, EntityId target) const;
-    // A simple space or fighter locomotor (TL-17's list). A speed and a turn rate alone give a motion profile without one.
-    [[nodiscard]] bool space_locomotor(TypeId) const;
     void release_beam(LiveUnit&, AbilityKind, std::uint64_t) const;
     // WHE-59: an energy beam locked without a chosen hardpoint aims at the target's nearest standing
     // targetable hardpoint (authored order on ties), else the hull (no_hardpoint).
@@ -339,6 +365,8 @@ public:
 
     // AB-20: the unit's multiplier of one kind from its active abilities; 1 without any.
     [[nodiscard]] std::optional<math::Fixed> attack_distance(const LiveUnit& unit) const noexcept;
+    // OR-04/WFR-01: attack_distance x (1 + the unit's fire-range bonus), the range the in-range tests read.
+    [[nodiscard]] std::optional<math::Fixed> targeting_range(const LiveUnit& unit) const noexcept;
     [[nodiscard]] math::Fixed ability_factor(const LiveUnit& unit, const AbilityModifier modifier) const;
 
     // AB-43: DEFEND switched on brings the unit's next shield and energy recharges forward to the
@@ -430,6 +458,7 @@ public:
 
     // #530: each ledger with its owner's population (PU-21) for presentation.
     [[nodiscard]] std::vector<PadView> pad_views() const;
+    [[nodiscard]] std::vector<LandPassengerView> land_passenger_views() const;
     [[nodiscard]] std::vector<GarrisonTimerView> garrison_timer_views() const;
     [[nodiscard]] std::vector<std::pair<PlayerId, ManualPlayerClock>> manual_clock_views() const {
         return {manual_clocks.begin(), manual_clocks.end()};
@@ -509,9 +538,11 @@ public:
     [[nodiscard]] PlayerEconomy* ledger_of(std::vector<PlayerEconomy>& staged_ledgers, const PlayerId id) const;
     // LC-42..51 (#5894), session_land.cpp and session_land_reinforce.cpp.
     // LC-43..45: every member position of the company laid out at `point` is placeable, enabled by an allied point and
-    // outside every enemy prevention radius; false is a refusal, an error is an arithmetic failure.
+    // outside every enemy prevention radius; false is a refusal, an error is an arithmetic failure. A console spawn
+    // uses direct placement: the original's spawnunit has no reinforcement zone, so only placement and fog are checked.
     [[nodiscard]] core::Result<bool> land_company_admission(const LandCompanyBinding& binding, PlayerId player,
-        const math::Vec3& point, math::Fixed yaw_degrees, const UnitStage& staged) const;
+        const math::Vec3& point, math::Fixed yaw_degrees, const UnitStage& staged,
+        LandCompanyPlacement placement = LandCompanyPlacement::rollout) const;
     // LC-48: the capacity the player's live objects (and, in multiplayer, its allies') add to the faction base.
     [[nodiscard]] std::int64_t land_capacity(PlayerId owner, const UnitStage* staged) const;
     // LC-46/47: the company cap of one player.
@@ -700,6 +731,7 @@ public:
         const detail::CombatUnit* target_view, const std::uint64_t frame) const;
 
     [[nodiscard]] std::vector<UnitState> sorted_units() const;
+    [[nodiscard]] std::vector<UnitIdentity> sorted_identities() const;
 
     void rebuild(const std::vector<LiveUnit>& units, const bool reverse);
 

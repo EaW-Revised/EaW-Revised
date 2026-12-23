@@ -147,6 +147,14 @@ void GalacticSession::Impl::execute_destruction(const GameCommand& command, cons
     settle(AbilityOutcome::purchased);
 }
 
+core::Result<void> GalacticSession::set_script_contested_check(const EntityId actor, const bool enabled) {
+    auto& impl = *impl_;
+    const auto* state = impl.ability_host ? find(impl.ability_host->actors, actor, [](const auto& a) { return a.actor; }) : nullptr;
+    const auto* profile = state ? find(impl.setup.ability_host->profiles, state->type, [](const auto& p) { return p.type; }) : nullptr;
+    if (!profile || !profile->destruction) return core::Result<void>::success();
+    return set_destruction_contested_check(actor, enabled);
+}
+
 core::Result<void> GalacticSession::set_destruction_contested_check(const EntityId actor, const bool enabled) {
     auto& impl = *impl_;
     auto* state = impl.ability_host ? find(impl.ability_host->actors, actor, [](const auto& a) { return a.actor; }) : nullptr;

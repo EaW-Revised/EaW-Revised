@@ -267,7 +267,7 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
         const auto capable = context.query_immediate("galactic.fleet_raid_capable", {handle(handle_game_object, force->galactic_fleet)});
         if (!capable) return capable;
         if (capable.value().size() != 1 || !std::get_if<bool>(&capable.value()[0].data)) return fail("Raid: capability reader did not answer");
-        if (!std::get<bool>(capable.value()[0].data)) return fail("Raid: TaskForce is not raid capable");
+        if (!std::get<bool>(capable.value()[0].data)) return script_error_exit(context, "Raid: TaskForce is not raid capable");
         if (arguments.size() < 2) return fail("Raid: no destination");
         std::optional<sim::EntityId> destination;
         if (const auto* target = target_of(*host, arguments[1])) destination = target->object;
@@ -288,7 +288,7 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
     method("Prepare_Ambush", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const ai::TaskForce* taskforce = taskforce_of(*host, arguments[0]);
         if (taskforce == nullptr) return none();
-        if (arguments.size() != 5) return fail("Prepare_Ambush -- Invalid number of parameters.  Expected 4");
+        if (arguments.size() != 5) return script_error_exit(context, "Prepare_Ambush -- Invalid number of parameters.  Expected 4");
         const ViewUnit* object = nullptr;
         if (const ai::Target* target = target_of(*host, arguments[1])) {
             if (target->object == 0) return fail("Prepare_Ambush -- AI targets must represent game objects");
@@ -313,9 +313,9 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
             return none();
         }
         const auto* distance = std::get_if<LuaNumber>(&arguments[3].data);
-        if (distance == nullptr || !(LuaNumber(0) < *distance)) return fail("Prepare_Ambush -- Parameter 3 is not a positive number.");
+        if (distance == nullptr || !(LuaNumber(0) < *distance)) return script_error_exit(context, "Prepare_Ambush -- Parameter 3 is not a positive number.");
         const auto* tolerance = std::get_if<LuaNumber>(&arguments[4].data);
-        if (tolerance == nullptr) return fail("Prepare_Ambush -- Parameter 4 is not a valid number.");
+        if (tolerance == nullptr) return script_error_exit(context, "Prepare_Ambush -- Parameter 4 is not a valid number.");
         const std::uint64_t sequence = context.command_sequence();
         stage(context, "ambush", {handle(ai::handle_taskforce, taskforce->id), handle(handle_game_object, object->id),
                                      number(LuaNumber(offset)), number(ai::to_single(*distance)), number(ai::to_single(*tolerance))});
@@ -428,19 +428,19 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
         }
         return one(list_of(std::move(units)));
     });
-    method("Get_Distance", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
+    method("Get_Distance", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const ai::TaskForce* taskforce = taskforce_of(*host, arguments[0]);
         if (taskforce == nullptr) return none();
-        if (arguments.size() != 2) return fail("Get_Distance -- Invalid number of parameters.  Expected 1");
+        if (arguments.size() != 2) return script_error_exit(context, "Get_Distance -- Invalid number of parameters.  Expected 1");
         const auto position = extract_position(*host, arguments[1]);
-        if (!position) return fail("Get_Distance -- could not extract a position from parameter 1.");
+        if (!position) return script_error_exit(context, "Get_Distance -- could not extract a position from parameter 1.");
         const auto length = distance(taskforce_position(*host, *taskforce), *position);
         if (!length) return fail("Get_Distance: distance out of range");
         return one(number(ai::to_single(numeric::from_fixed(*length))));
     });
     method("Set_Plan_Result", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (arguments.size() != 2 || !std::holds_alternative<bool>(arguments[1].data)) {
-            return fail("Set_Plan_Result - invalid type for parameter 1.  Expected boolean.");
+            return script_error_exit(context, "Set_Plan_Result - invalid type for parameter 1.  Expected boolean.");
         }
         stage(context, "result", {arguments[1]});
         return none();
@@ -456,9 +456,9 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
     // required (a wrong count or type is a script error); a TaskForce whose plan has no goal or potential plan only warns.
     method("Test_Target_Contrast", [](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (arguments.size() != 2)
-            return fail("Test_Target_Contrast - invalid number of parameters; expected 1, got " + std::to_string(arguments.size() - 1));
+            return script_error_exit(context, "Test_Target_Contrast - invalid number of parameters; expected 1, got " + std::to_string(arguments.size() - 1));
         if (!std::holds_alternative<bool>(arguments[1].data))
-            return fail("Test_Target_Contrast - invalid type for parameter 1.  Expected boolean.");
+            return script_error_exit(context, "Test_Target_Contrast - invalid type for parameter 1.  Expected boolean.");
         stage(context, "test_contrast", {arguments[1]});
         return none();
     });
@@ -583,7 +583,7 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
         const auto* name = as_text(arguments[1]);
         if (name == nullptr) return fail("Set_Targeting_Priorities expects a targeting set name");
         const auto set = host->setup.content.priority_sets.find(upper(*name));
-        if (set == host->setup.content.priority_sets.end()) return fail("Set_Targeting_Priorities -- unknown targeting priority set " + *name);
+        if (set == host->setup.content.priority_sets.end()) return script_error_exit(context, "Set_Targeting_Priorities -- unknown targeting priority set " + *name);
         std::string kind = "none", filter;
         if (arguments.size() == 3) {
             const auto* text = as_text(arguments[2]);
@@ -758,7 +758,7 @@ void register_targets(ScriptScheduler& scripts, const HostPtr& host, std::vector
 
 // DT-03 FindDeadlyEnemy(taskforce | object | AI target of an object).
 core::Result<ValueList> find_deadly_enemy(const Host& host, BindingContext& context, const ValueList& arguments) {
-    if (arguments.size() != 1 && arguments.size() != 3) return fail("FindDeadlyEnemy - invalid number of parameters.");
+    if (arguments.size() != 1 && arguments.size() != 3) return script_error_exit(context, "FindDeadlyEnemy - invalid number of parameters.");
     if (host.engine == nullptr) {
         context.report(authoritative::codes::unsupported_api, "FindDeadlyEnemy returned nil: the goal system is not hosted");
         return none();
@@ -771,7 +771,7 @@ core::Result<ValueList> find_deadly_enemy(const Host& host, BindingContext& cont
     } else if (const ViewUnit* unit = live_object(host, arguments[0])) {
         objects.push_back(unit->id);
     } else if (arguments.size() == 1) {
-        return fail("FindDeadlyEnemy - invalid type for parameter 1. Expected taskforce or AI ship target location.");
+        return script_error_exit(context, "FindDeadlyEnemy - invalid type for parameter 1. Expected taskforce or AI ship target location.");
     }
     const sim::EntityId enemy = host.engine->deadly_enemy(objects);
     if (enemy == 0) return none();
@@ -782,14 +782,14 @@ core::Result<ValueList> find_deadly_enemy(const Host& host, BindingContext& cont
 // object's reach (its Targeting_Max_Attack_Distance or its longest live weapon hardpoint),
 // clamped to the map.
 core::Result<ValueList> project_by_unit_range(const Host& host, BindingContext& context, const ValueList& arguments) {
-    if (arguments.size() != 2) return fail("Project_By_Unit_Range -- invalid number of parameters.  Expected 2");
+    if (arguments.size() != 2) return script_error_exit(context, "Project_By_Unit_Range -- invalid number of parameters.  Expected 2");
     if (as_handle(arguments[0], handle_game_object) == nullptr) {
-        return fail("Project_By_Unit_Range -- invalid type for parameter 1.  Expected game object.");
+        return script_error_exit(context, "Project_By_Unit_Range -- invalid type for parameter 1.  Expected game object.");
     }
     const ViewUnit* unit = live_object(host, arguments[0]);
     if (unit == nullptr) return none();
     const auto position = extract_position(host, arguments[1]);
-    if (!position) return fail("Project_By_Unit_Range -- unable to extract a position from parameter 2.");
+    if (!position) return script_error_exit(context, "Project_By_Unit_Range -- unable to extract a position from parameter 2.");
     const Real px = numeric::from_fixed(position->x), py = numeric::from_fixed(position->y), pz = numeric::from_fixed(position->z);
     const Real dx = px - numeric::from_fixed(unit->position.x);
     const Real dy = py - numeric::from_fixed(unit->position.y);
@@ -876,7 +876,7 @@ core::Result<ValueList> find_target(const Host& host, BindingContext& context, c
     }
     if ((reachable && (arguments.size() < 4 || arguments.size() > 7))
         || (!reachable && (arguments.size() < 4 || arguments.size() > 5)))
-        return fail("FindTarget -- invalid number of parameters");
+        return script_error_exit(context, "FindTarget -- invalid number of parameters");
     const ai::TaskForce* taskforce = reachable ? nullptr : taskforce_of(host, arguments[0]);
     tactical::PlayerId player{};
     if (taskforce != nullptr) {
@@ -885,16 +885,16 @@ core::Result<ValueList> find_target(const Host& host, BindingContext& context, c
         const Handle* owner = as_handle(arguments[0], handle_player);
         if (!owner || owner->id > std::numeric_limits<tactical::PlayerId>::max()) return fail("FindTarget -- invalid player");
         player = static_cast<tactical::PlayerId>(owner->id);
-    } else return soft_error(context, "FindTarget -- Parameter 1 is not a valid taskforce.");
+    } else return script_error_exit(context, "FindTarget -- Parameter 1 is not a valid taskforce.");
     const std::string* function = as_text(arguments[1]);
     const std::string* flag_text = as_text(arguments[2]);
     if (!function || !flag_text) return fail("FindTarget -- invalid function or application");
     std::set<std::string> flags;
     for (const std::string& name : ai::split_names(*flag_text, "|")) flags.insert(upper(name));
     const ai::Engine* engine = host.engine;
-    // RS-01 (debug build): an unknown perception name on the plain form is logged and answers nil, whatever the targets.
+    // RS-01, L-61 (debug build): an unknown perception name on the plain form is a script error, whatever the targets.
     if (!reachable && !engine->data().equations.find(*function))
-        return soft_error(context, "FindTarget -- unrecognized perception function " + *function + ".");
+        return script_error_exit(context, "FindTarget -- unrecognized perception function " + *function + ".");
     std::optional<TargetReach> reach;
     if (reachable) {
         const auto* text = as_text(arguments[3]);
@@ -1223,11 +1223,11 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
                     }
                 }
             }
-            // RS-01 (debug build): an unresolved filter is logged by position and the call answers nil.
-            return soft_error(context, "FindAllObjectsOfType -- unknown filter parameter " + std::to_string(filter_index) + ".");
+            // RS-01, L-61 (debug build): an unresolved filter is a script error, reported by position.
+            return script_error_exit(context, "FindAllObjectsOfType -- unknown filter parameter " + std::to_string(filter_index) + ".");
         }
         if (player == nullptr && !type && unrestricted(categories) && unrestricted(properties))
-            return soft_error(context, "FindAllObjectsOfType -- Expected a filter parameter.");
+            return script_error_exit(context, "FindAllObjectsOfType -- Expected a filter parameter.");
         // The scan visits every unit of the view whatever the filters keep, so it is charged by the units visited.
         context.charge_host_work(host->view->units.size());
         std::vector<Value> out;
@@ -1294,10 +1294,10 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
         return none();
     });
     add("Find_All_Objects_With_Hint", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
-        if (arguments.size() != 1) return fail("Find_All_Objects_With_Hint -- invalid number of parameters.  Expected 1, got "
+        if (arguments.size() != 1) return script_error_exit(context, "Find_All_Objects_With_Hint -- invalid number of parameters.  Expected 1, got "
             + std::to_string(arguments.size()) + ".");
         const std::string* hint = as_text(arguments[0]);
-        if (hint == nullptr) return fail("Find_All_Objects_With_Hint -- invalid type for parameter 1.  Expected string.");
+        if (hint == nullptr) return script_error_exit(context, "Find_All_Objects_With_Hint -- invalid type for parameter 1.  Expected string.");
         if (!host->setup.hint_objects_hosted)
             context.report(authoritative::codes::unsupported_api, "Find_All_Objects_With_Hint: map hint objects are not hosted; the answer covers only objects listed by the host");
         context.charge_host_work(host->setup.hint_objects.size());
@@ -1314,10 +1314,10 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
     // position as three raw fixed-point integers, the object ID or "-"); the viewer keeps the blips, outside the simulation state. A
     // galactic plan host has no battle radar: it checks the arguments and notes that nothing is drawn.
     add("Add_Radar_Blip", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
-        if (arguments.size() != 2) return fail("Add_Radar_Blip -- invalid number of parameters.  Expected 2, got "
+        if (arguments.size() != 2) return script_error_exit(context, "Add_Radar_Blip -- invalid number of parameters.  Expected 2, got "
             + std::to_string(arguments.size()) + ".");
         const auto position = extract_position(*host, arguments[0]);
-        if (!position) return fail("Add_Radar_Blip -- could not deduce a position from parameter 1.");
+        if (!position) return script_error_exit(context, "Add_Radar_Blip -- could not deduce a position from parameter 1.");
         const std::string* name = as_text(arguments[1]);
         if (name == nullptr) return fail("Add_Radar_Blip -- invalid type for parameter 2.  Expected string.");
         if (host->ai_world && host->ai_world->goal_mode() == "GALACTIC") {
@@ -1334,7 +1334,7 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
         return none();
     });
     add("Remove_Radar_Blip", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
-        if (arguments.size() != 1) return fail("Remove_Radar_Blip -- invalid number of parameters.  Expected 1, got "
+        if (arguments.size() != 1) return script_error_exit(context, "Remove_Radar_Blip -- invalid number of parameters.  Expected 1, got "
             + std::to_string(arguments.size()) + ".");
         const std::string* name = as_text(arguments[0]);
         if (name == nullptr) return fail("Remove_Radar_Blip -- invalid type for parameter 1.  Expected string.");
@@ -1346,13 +1346,13 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
         return none();
     });
     add("Find_Player", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
-        // RS-01 (debug build): a wrong argument count or type is logged and answers nil. An unknown faction name
-        // answers nil as well; the original also logs it, and the project does not, because the setup lists only
+        // RS-01, L-61 (debug build): a wrong argument count or type is a script error. An unknown faction name
+        // answers nil; the original also logs it, and the project does not, because the setup lists only
         // the match's factions and cannot tell an unknown name from an absent faction.
         if (arguments.size() != 1)
-            return soft_error(context, "Find_Player -- invalid number of parameters.  Expected 1, got " + std::to_string(arguments.size()) + ".");
+            return script_error_exit(context, "Find_Player -- invalid number of parameters.  Expected 1, got " + std::to_string(arguments.size()) + ".");
         const std::string* name = as_text(arguments[0]);
-        if (name == nullptr) return soft_error(context, "Find_Player -- invalid type for parameter 1.  Expected string.");
+        if (name == nullptr) return script_error_exit(context, "Find_Player -- invalid type for parameter 1.  Expected string.");
         const auto key = upper(*name);
         if (key == "LOCAL") {
             const auto local = host->setup.local_player;
@@ -1385,15 +1385,15 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
     add("Find_Nearest_Space_Field", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (host->setup.domain != sim::tactical::BattleDomain::space
             || (host->ai_world && host->ai_world->goal_mode() == "GALACTIC"))
-            return fail("Find_Nearest_Space_Field -- this function may only be used in space mode.");
+            return script_error_exit(context, "Find_Nearest_Space_Field -- this function may only be used in space mode.");
         if (arguments.empty() || arguments.size() > 2)
             return fail("Find_Nearest_Space_Field -- invalid number of parameters.  Expected 1 or 2, got " + std::to_string(arguments.size()) + ".");
         const auto source = extract_position(*host, arguments[0]);
-        if (!source) return fail("Find_Nearest_Space_Field -- could not deduce source position from parameter 1");
+        if (!source) return script_error_exit(context, "Find_Nearest_Space_Field -- could not deduce source position from parameter 1");
         std::uint8_t wanted = ai_space_field_asteroid | ai_space_field_ion_storm | ai_space_field_nebula;
         if (arguments.size() == 2) {
             const std::string* text = as_text(arguments[1]);
-            if (text == nullptr) return fail("Find_Nearest_Space_Field -- invalid type for parameter 2.  Expected string.");
+            if (text == nullptr) return script_error_exit(context, "Find_Nearest_Space_Field -- invalid type for parameter 2.  Expected string.");
             static const std::map<std::string, std::uint8_t> names{{"NONE", 0}, {"MOVING", 0}, {"STATIC", 0},
                 {"ASTEROID", ai_space_field_asteroid}, {"ION_STORM", ai_space_field_ion_storm}, {"NEBULA", ai_space_field_nebula},
                 {"ALL", ai_space_field_asteroid | ai_space_field_ion_storm | ai_space_field_nebula}};
@@ -1411,7 +1411,7 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
                 else if (ch != ' ' && ch != '\t') name.push_back(ch);
             }
             flush();
-            if (!valid) return fail("Find_Nearest_Space_Field -- unknown field type " + *text + ".");
+            if (!valid) return script_error_exit(context, "Find_Nearest_Space_Field -- unknown field type " + *text + ".");
         }
         // Retail walks the static-object layer only: the physical rows of the view (a hidden script-held row is no map object) whose
         // type is a field of the static layer (setup.space_field_kinds). The squared planar distance is compared in 128 bits, so
@@ -1444,8 +1444,8 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
     add("Get_Most_Defended_Position", [](BindingContext&, const ValueList&) { return none(); });
     // PL-45: the calling plan's other removable plans are abandoned (staged for the engine).
     add("Purge_Goals", [](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
-        if (arguments.size() != 1) return fail("Purge_Goals -- invalid number of parameters.  Expected 1");
-        if (as_handle(arguments[0], handle_player) == nullptr) return fail("Purge_Goals -- invalid type for parameter 1.  Expected a player.");
+        if (arguments.size() != 1) return script_error_exit(context, "Purge_Goals -- invalid number of parameters.  Expected 1");
+        if (as_handle(arguments[0], handle_player) == nullptr) return script_error_exit(context, "Purge_Goals -- invalid type for parameter 1.  Expected a player.");
         stage(context, "purge", {});
         return none();
     });

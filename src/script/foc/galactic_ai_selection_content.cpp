@@ -401,7 +401,13 @@ GalacticSelectionProvider stock_selection_provider(std::shared_ptr<const Galacti
         out->reachable = !target || !out->production_sites.empty();
         // WGA-254: the freestore marshaller initializes staging only for an
         // ordinary freestore-enabled plan. Missing staging falls back to target.
-        const auto stages = galactic_force_stages(plan, authored->second.forces, target, goal.reachability, out->production_sites);
+        std::vector<gc::PlanetId> stage_sites;
+        if (target && upper_case(goal.reachability) != "SINGLE_HOP_DISCONNECTED") {
+            auto listed = world->goal_sites(player, target, goal.reachability);
+            if (!listed) return Result::failure(unavailable("stock stage site list unavailable"));
+            stage_sites = std::move(*listed);
+        }
+        const auto stages = galactic_force_stages(plan, authored->second.forces, target, goal.reachability, stage_sites);
         if (!stages) { return Result::failure(stages.error()); }
         out->force_stages = stages.value();
         const gc::PlanetProduction* location{};

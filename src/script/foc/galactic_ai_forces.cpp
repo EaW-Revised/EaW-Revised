@@ -209,6 +209,16 @@ core::Result<void> GalacticWorld::prepare_forces(std::vector<PlanetRow>& rows,
     if (snapshot.control()) for (const auto& surface : snapshot.control()->planets) surfaces.emplace(surface.planet, &surface);
     std::map<sim::EntityId, const galactic::MovementContents*> contents;
     if (snapshot.movement()) for (const auto& payload : snapshot.movement()->contents) contents.emplace(payload.container, &payload);
+    // Both tables are sorted by id. Forces placed at campaign start keep their original only in the actor records;
+    // commissioned ones keep it in the commissioned originals, which take precedence over a carrier type.
+    const auto original_type = [&](const auto& force) {
+        for (const auto records : {snapshot.commissioned_originals(), snapshot.actor_records()}) {
+            const auto at = std::lower_bound(records.begin(), records.end(), force.id,
+                [](const auto& row, auto id) { return row.id < id; });
+            if (at != records.end() && at->id == force.id && at->original_type) return at->original_type;
+        }
+        return force.type;
+    };
     std::map<galactic::PlanetId, std::set<galactic::PlanetId>> direct_routes;
     if (!retained_nearby) for (const auto& route : snapshot.routes()) {
         direct_routes[route.from].insert(route.to); direct_routes[route.to].insert(route.from);
@@ -275,7 +285,9 @@ core::Result<void> GalacticWorld::prepare_forces(std::vector<PlanetRow>& rows,
                 }
             }
             if (const auto found = surfaces.find(row.planet.id); found != surfaces.end()) for (const auto& force : found->second->landed) {
-                append(row.ground, force.type, force.owner); row.ground_presence.push_back(force.owner); // WGA-184/186
+                // WGA-184: a landed transport counts its original company's metric, not the transport's own.
+                append(row.ground, original_type(force), force.owner);
+                row.ground_presence.push_back(force.owner); // WGA-186
                 if (const auto payload = contents.find(force.id); payload != contents.end())
                     for (const auto& child : payload->second->children) row.ground_units.push_back({force.owner, child.type});
                 else row.ground_units_available = false;

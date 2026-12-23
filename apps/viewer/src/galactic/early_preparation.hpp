@@ -2,9 +2,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <exception>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -100,6 +102,25 @@ public:
         return result;
     }
 
+    // A running or finished job handed over without waiting: the caller joins `result` where waiting is cheap (a load
+    // worker) and owns the stop flag. A job for another request is dropped (never waited for) and nothing is returned.
+    struct Handoff final {
+        std::shared_ptr<std::atomic<bool>> cancelled;
+        std::future<std::optional<Result>> result;
+    };
+    [[nodiscard]] std::optional<Handoff> take_running(const Request& request) {
+        wanted_.reset();
+        reap();
+        if (!job_) return std::nullopt;
+        if (!job_->request.same(request)) {
+            drop();
+            return std::nullopt;
+        }
+        Handoff handoff{job_->cancelled, std::move(job_->result)};
+        job_.reset();
+        return handoff;
+    }
+
     // No worker runs afterwards.
     void wait_idle() {
         release();
@@ -132,6 +153,55 @@ private:
     std::vector<Job> dropped_;
     std::optional<Request> wanted_;
     std::chrono::steady_clock::time_point wanted_since_{};
+};
+
+// Joins a handed-over job (EarlyPreparation::take_running) on a load worker. While it waits, a set `load_cancelled` is
+// forwarded to the job's own flag, so a dropped load never waits for the whole job.
+template<class Result>
+[[nodiscard]] std::optional<Result> join_forwarding_cancel(std::future<std::optional<Result>>& result,
+    std::atomic<bool>& job_cancelled, const std::atomic<bool>* load_cancelled) {
+    if (!result.valid()) return std::nullopt;
+    while (load_cancelled && result.wait_for(std::chrono::milliseconds(10)) != std::future_status::ready) {
+        if (load_cancelled->load()) job_cancelled.store(true);
+    }
+    return result.get();
+}
+
+// One finished result kept for the request it was made for (a multiplayer lobby's preparation, held until Start). Any
+// thread. A prepare takes a generation from begin(), which releases the previous result; drop() and take() end that
+// generation, so a prepare still running then keeps nothing. take() compares the request: a result for choices that
+// changed meanwhile is never given out.
+template<class Request, class Result>
+class HeldPreparation {
+public:
+    [[nodiscard]] std::uint64_t begin() {
+        const std::scoped_lock lock(mutex_);
+        held_.reset();
+        return generation_;
+    }
+    void keep(const std::uint64_t generation, Request request, Result result) {
+        const std::scoped_lock lock(mutex_);
+        if (generation == generation_) held_.emplace(std::move(request), std::move(result));
+    }
+    void drop() {
+        const std::scoped_lock lock(mutex_);
+        ++generation_;
+        held_.reset();
+    }
+    // The kept result for exactly this request; either way nothing is kept afterwards.
+    [[nodiscard]] std::optional<Result> take(const Request& request) {
+        const std::scoped_lock lock(mutex_);
+        ++generation_;
+        std::optional<Result> result;
+        if (held_ && held_->first.same(request)) result.emplace(std::move(held_->second));
+        held_.reset();
+        return result;
+    }
+
+private:
+    std::mutex mutex_;
+    std::uint64_t generation_{};
+    std::optional<std::pair<Request, Result>> held_;
 };
 
 } // namespace eawr::viewer::galactic

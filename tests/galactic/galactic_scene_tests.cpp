@@ -155,6 +155,11 @@ void production_names_localize_once(const data::Catalog& catalog) {
     assert(art.at("Crusader_Gunship").fleet_override_model.find("custom_fleet.alo") != std::string::npos);
     assert(inherited.fleet_override_model == art.at("Crusader_Gunship").fleet_override_model);
     assert(art.at("Modded_Ship").fleet_override_model.empty());
+    // The tags later load steps read come with the art, variant parents included.
+    assert(inherited.kept_tags && inherited.kept_tags->score_cost == "250" && inherited.kept_tags->named_hero == "Yes");
+    assert(inherited.kept_tags->fleet_reveal_range && inherited.kept_tags->fleet_reveal_range->raw_text == "300");
+    const auto& untagged = art.at("Modded_Ship").kept_tags;
+    assert(untagged && untagged->score_cost.empty() && untagged->named_hero.empty() && !untagged->fleet_reveal_range);
     // GBT-04, GBT-05: the facts the build tray groups by come with the production art.
     {
         const auto& ship = art.at("Mod_Tray_Ship");
@@ -215,7 +220,9 @@ void campaign_art_is_data_driven() {
       <SpaceUnit Name="Crusader_Gunship"><Icon_Name>i_gunship.tga</Icon_Name><Text_ID>TEXT_UNIT_GUNSHIP</Text_ID>
       <Encyclopedia_Text>TEXT_ENC_GUNSHIP_1, TEXT_ENC_MISSING TEXT_ENC_GUNSHIP_2</Encyclopedia_Text>
       <MP_Encyclopedia_Text>TEXT_ENC_MULTIPLAYER</MP_Encyclopedia_Text><Ranking_In_Category>90</Ranking_In_Category>
-      <Galactic_Fleet_Override_Model_Name> Custom_Fleet.alo </Galactic_Fleet_Override_Model_Name></SpaceUnit>
+      <Galactic_Fleet_Override_Model_Name> Custom_Fleet.alo </Galactic_Fleet_Override_Model_Name>
+      <Score_Cost_Credits>250</Score_Cost_Credits><Is_Named_Hero>Yes</Is_Named_Hero>
+      <Hyperspace_Fleet_Reveal_Range>300</Hyperspace_Fleet_Reveal_Range></SpaceUnit>
       <SpaceUnit Name="Modded_Ship"><Text_ID>TEXT_MISSING</Text_ID></SpaceUnit>
       <SpaceUnit Name="Mod_Tray_Ship"><CategoryMask>Frigate | AntiFighter</CategoryMask>
       <Behavior>DUMMY_STAR_BASE, SELECTABLE</Behavior></SpaceUnit>

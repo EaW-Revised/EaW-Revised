@@ -323,6 +323,9 @@ struct LiveBattleJoin {
 struct LiveBattleStorySpeech {
     sim::EntityId conflict{};
     sim::galactic::story::SpeechQueue queue;
+    // WST-37: the HUD controls the battle plot's STORY_CLICK_GUI events name (upper-cased, sorted), and their revision.
+    std::vector<std::string> click_listeners;
+    std::uint64_t click_revision{};
     friend bool operator==(const LiveBattleStorySpeech&, const LiveBattleStorySpeech&) = default;
 };
 

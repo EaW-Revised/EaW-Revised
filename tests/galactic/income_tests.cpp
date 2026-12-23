@@ -965,7 +965,7 @@ std::string planet_reduction_card(const gc::EconomicReduction& reduction, std::s
     // Preserve the profile's target binding through publication and admission.
     for (auto& planet : config.production->planets)
         for (auto& offer : planet.offers.mutable_rows()) offer.type = row.type;
-    for (auto& offer : config.income->offers) offer.type = row.type;
+    for (auto& offer : config.income->offers.mutable_rows()) offer.type = row.type;
     config.income->types[0].reductions = {row};
     config.income->sources[0].owner = config.planets[0].owner;
     config.observer.emplace(); auto& observer = *config.observer;
@@ -1065,7 +1065,7 @@ gc::GalacticSetup technology_setup(const gc::EconomicType& profile, gc::Producti
     }
     for (const auto& player : config.players) for (const auto& planet : config.planets)
         observer.records.push_back({player.player_id, planet.id, true, 0, 0, 0, {}});
-    std::sort(config.income->offers.begin(), config.income->offers.end(), [](const auto& a, const auto& b) {
+    std::sort(config.income->offers.mutable_rows().begin(), config.income->offers.mutable_rows().end(), [](const auto& a, const auto& b) {
         return std::pair{a.planet, a.type} < std::pair{b.planet, b.type};
     });
     return config;
@@ -1472,7 +1472,7 @@ void publication_cache() {
         structure.mining = gc::PlanetIncomeAbility{{}, f(5), f(1)};
         built_config.income->types.push_back(structure);
         for (auto& planet : built_config.production->planets) planet.offers[0].seconds = d("0.1");
-        for (auto& offer : built_config.income->offers) offer.seconds = d("0.1");
+        for (auto& offer : built_config.income->offers.mutable_rows()) offer.seconds = d("0.1");
         auto built = take(gc::GalacticSession::create(built_config));
         for (int tick = 0; tick < 3; ++tick) (void)take(built.step(pool)); // refresh base before the later source
         bool notified = false;
@@ -1783,8 +1783,8 @@ void malformed_service_restore() {
     income_case("no source, no planet", "blocker on an unknown planet is refused", [&](auto& t) { t->blockers = {{99, 1, 0, never}}; });
     income_case("reversed frame range", "blocker expiring before it began is refused", [](auto& t) { t->blockers = {{1, 1, 10, 5}}; });
     income_case("blocker expiry differs", "blocker rows with a stale expiry scalar are refused", [](auto& t) { t->blockers = {{1, 1, 0, 100}}; });
-    income_case("income profiles differ", "income profiles that differ from setup are refused", [](auto& t) { t->inputs.types.pop_back(); });
-    income_case("income offer basis differs", "income offer basis that differs from setup is refused", [](auto& t) { t->inputs.offers.pop_back(); });
+    income_case("income profiles differ", "income profiles that differ from setup are refused", [](auto& t) { t->inputs.types.mutable_rows().pop_back(); });
+    income_case("income offer basis differs", "income offer basis that differs from setup is refused", [](auto& t) { t->inputs.offers.mutable_rows().pop_back(); });
     income_case("income sources are unordered", "income sources out of order are refused", [](auto& t) {
         t->inputs.sources.push_back(t->inputs.sources.front()); });
     income_case("no identity, profile or owner", "income source with an unknown profile is refused", [](auto& t) {

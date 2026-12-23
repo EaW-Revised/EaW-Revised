@@ -180,6 +180,7 @@ public:
         bool pad{};
         double cooldown_progress{1.0};
         std::optional<double> energy{};
+        bool passenger{};
     };
 
     EawrUnitCards();
@@ -202,6 +203,7 @@ public:
 
     [[nodiscard]] std::size_t slot_count() const noexcept { return setup_.slots.size(); }
     // A slot's mesh on the screen (its hit rect), or nothing for an unknown slot.
+    [[nodiscard]] bool encyclopedia_open() const { return popup_.popup_rect_.has_area(); }
     [[nodiscard]] std::optional<godot::Rect2> slot_rect(std::size_t slot) const;
     [[nodiscard]] std::optional<std::size_t> slot_at(const godot::Vector2& point) const;
     // The "unit_cards" object of the HUD report.

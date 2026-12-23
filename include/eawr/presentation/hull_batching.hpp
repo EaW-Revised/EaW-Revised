@@ -20,6 +20,16 @@ inline constexpr const char* off_argument{"--eawr-no-instanced-hulls"};
 [[nodiscard]] constexpr bool launch_state(const bool off_requested) noexcept { return !off_requested; }
 [[nodiscard]] constexpr const char* state_name(const bool on) noexcept { return on ? "on" : "off"; }
 inline bool enabled{launch_state(false)};
+// A group is one multimesh, culled by one box around all its members, so every member runs the vertex stage in the colour
+// pass and in every shadow cascade whether or not it can reach the view. With culling on (default) each group is
+// uploaded with only the members whose bounding sphere, swept along the light for its shadow, meets the camera's
+// (widened) frustum. `--eawr-no-batch-cull` turns it off for A/B measurements and bisecting.
+inline constexpr const char* no_cull_argument{"--eawr-no-batch-cull"};
+inline bool cull{true};
+// Diagnostic negative control for the swept test: with this argument members are kept by their own sphere only, so a
+// ship just outside the view whose shadow falls into it is dropped and its shadow goes missing (the pictures then differ).
+inline constexpr const char* no_sweep_argument{"--eawr-batch-cull-no-sweep"};
+inline bool cull_sweep{true};
 
 // Everything that makes two pieces draw identically except their world transform.
 // The light and colour values are compared by bit pattern; the rest-pose test of the skin palette is approximate

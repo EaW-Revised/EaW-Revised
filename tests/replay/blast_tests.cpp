@@ -411,6 +411,11 @@ void test_session_determinism() {
                 const auto secondary = session.durability_state(3);
                 expect(secondary && secondary->hull == q(1000) && secondary->shields == q(850),
                     "WAD-03/24: absorbed primary still blasts secondary through ordinary shields");
+                const auto combat = stepped.value().snapshot->combat_events();
+                expect(std::count_if(combat.begin(), combat.end(), [&](const t::CombatEvent& area) {
+                    return area.kind == t::CombatEventKind::sourced_damage && area.target == 3 && area.shooter == event.shooter
+                        && area.origin.x == q(150) && area.outcome == t::sourced_damage_tracked; }) == 1,
+                    "WTA-31: the area hit reports the shooter as its source and the shield it took");
             }
         }
     }

@@ -679,6 +679,7 @@ struct EconomyView {
     bool special_weapons_enabled{}; // WSW-12/46: per player; manual hardpoint availability remains separate.
     math::Fixed campaign_extra_releases{};
     std::vector<ReserveView> reserves{}; // local-owner rows, in current pool order
+    bool reinforcement_blocked{};        // WST-43: the battle's story blocks this player's reinforcement
 };
 
 } // namespace eawr::sim::tactical

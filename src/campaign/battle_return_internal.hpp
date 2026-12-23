@@ -1,11 +1,15 @@
 #pragma once
 
+#include "eawr/battle/start.hpp"
 #include "eawr/campaign/conflict_policy.hpp"
+#include "eawr/campaign/tactical_return.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -29,6 +33,47 @@ namespace eawr::campaign {
         return fleet.owner == *player && fleet.orbit == planet && !fleet.motion.transit
             && std::any_of(fleet.members.begin(), fleet.members.end(), live);
     });
+}
+
+// A battle may hold players the galaxy does not: the battle map makes one for a faction that is no side of the conflict,
+// and a story plot's reward can name it (a VICTORY for that faction). The galaxy knows only its own players, so before it
+// takes the return each such id becomes the lowest galactic player of the same faction (`names` is every player's faction),
+// and a battle-only player's credit ledger is dropped: it has no galactic account. The map numbers its extra players
+// after the highest side id, so such an id can equal a galactic player of another faction: a battle player is that
+// galactic player only when their factions agree. This is our own id contract.
+inline void to_galactic_players(const sim::galactic::GalacticSnapshot& snapshot, const ConflictRecord& conflict,
+    const std::map<sim::galactic::PlayerId, std::string>& names, TacticalReturnPlan& plan) {
+    if (!snapshot.control()) return;
+    const auto& players = snapshot.control()->players;
+    const auto galactic = [&](const sim::galactic::PlayerId id) {
+        return std::any_of(players.begin(), players.end(), [&](const auto& row) { return row.player == id; });
+    };
+    const auto side_of = [&](const sim::galactic::PlayerId id) {
+        return std::find_if(conflict.tactical.players.begin(), conflict.tactical.players.end(),
+            [&](const auto& row) { return row.player_id == id; });
+    };
+    const auto own = [&](const sim::galactic::PlayerId id) {
+        if (!galactic(id)) return false;
+        const auto side = side_of(id);
+        const auto name = names.find(id);
+        return side == conflict.tactical.players.end() || name == names.end()
+            || battle::faction_id(name->second) == side->faction_id;
+    };
+    const auto map = [&](sim::galactic::PlayerId& id) {
+        if (!id || own(id)) return;
+        const auto side = side_of(id);
+        if (side == conflict.tactical.players.end()) return;
+        for (const auto& [player, faction] : names) // ascending: the lowest one
+            if (galactic(player) && battle::faction_id(faction) == side->faction_id) { id = player; return; }
+    };
+    auto& result = plan.result;
+    map(result.winner);
+    if (result.retreat_player) map(*result.retreat_player);
+    map(result.superweapon_killer);
+    for (auto& row : result.forces) map(row.final_blow_player);
+    for (auto& row : result.casualties) map(row.final_blow_player);
+    for (auto& row : plan.killers) map(row.killer);
+    std::erase_if(result.credits, [&](const auto& row) { return !own(row.player); });
 }
 
 // Both return paths supply their qualified station level and casualty list;

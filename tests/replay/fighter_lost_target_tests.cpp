@@ -187,6 +187,18 @@ void test_lost_target_flights_repeat() {
     }
 }
 
+void test_lost_target_exactly_40() {
+    // FO-03: the order ends only strictly under 40 units from the place; a cell point exactly 40 away keeps it.
+    const auto cell = cell_point(2000, 0);
+    for (const std::int64_t beside : {std::int64_t{40}, std::int64_t{39}}) {
+        const math::Vec3 place{cell.x, Fixed::from_raw(cell.y.raw() + beside * one), {}};
+        const std::string label = "OR-08, the cell point " + std::to_string(beside) + " units from the place";
+        const auto trace = checked({place, 40, {}, 1500, {}, Order::attack, at(9000, 0)}, label);
+        if (trace.container.size() != 1500) return;
+        expect(order_end(trace).has_value() == (beside < 40), label + (beside < 40 ? ": the order ends" : ": the order holds"));
+    }
+}
+
 void test_lost_target_seen_again() {
     const auto cell = cell_point(2000, 0);
     const math::Vec3 place{Fixed::from_raw(cell.x.raw() + 60 * one), Fixed::from_raw(cell.y.raw() + 45 * one), {}};

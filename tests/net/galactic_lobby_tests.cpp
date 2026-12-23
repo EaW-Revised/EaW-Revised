@@ -1666,7 +1666,7 @@ void restore_simultaneously(GcRoom& room, const Roster& roster, const Bindings& 
                 room.peers[0].backend->stage_early_offer(std::move(offer));
                 offered = true;
                 for (unsigned wait = 0; wait < 24000 && !guests_done; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            }));
+            }, viewer::GalacticLobbyBackend::DisplayText{"Fixture save", "2026-11-18"}));
     });
     const bool guests_restored = frames_until(room, [&] {
         for (unsigned peer = 1; peer < total; ++peer)
@@ -1679,6 +1679,11 @@ void restore_simultaneously(GcRoom& room, const Roster& roster, const Bindings& 
     host_restore.join();
     expect(offered && guests_restored, "the guests restored from the early offer while the host's own restore had not started");
     expect(!host_restored_meanwhile && !agreed_meanwhile, "the room is not agreed before the host has restored too");
+    for (unsigned peer = 1; peer < total; ++peer) {   // #11140: the guest keeps the early offer's manifest
+        const auto manifest = room.peers[peer].backend->checkpoint_manifest();
+        expect(manifest && manifest->description == "Fixture save" && manifest->date == "2026-11-18",
+            "a guest restored from the early offer shows the host's description and date");
+    }
     expect(prepared && static_cast<bool>(*prepared), "the host's restore reproduces the early offer exactly");
     require(room.peers[0].backend->commit_checkpoint(std::move(*prepared).value(), room.host().snapshot()));
     frames_until(room, [&] { return room.peers[0].backend->checkpoint_progress().agreed; });

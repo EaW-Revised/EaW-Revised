@@ -333,9 +333,22 @@ struct LanLobbyState {
 // Replaceable delivery policy; production LAN trusts its admitted plaintext streams.
 // Credentials stay outside setup, simulation, replay and presentation data.
 using LanCredentialProvider = std::function<core::Result<net::ReconnectTokens>(const net::SetupOffer&)>;
+// What the lobby's builder keeps from its own preparation for the battle started from this match. Opaque to the transport,
+// which only drops it when the room is left.
+class LanBattlePreparation {
+public:
+    virtual ~LanBattlePreparation() = default;
+    virtual void drop() noexcept = 0;
+};
 class LanMatch {
 public:
     virtual ~LanMatch() = default;
+    // Set with the lobby's builder, on the same thread.
+    void keep_battle_preparation(std::shared_ptr<LanBattlePreparation> value) { battle_preparation_ = std::move(value); }
+    [[nodiscard]] const std::shared_ptr<LanBattlePreparation>& battle_preparation() const noexcept { return battle_preparation_; }
+private:
+    std::shared_ptr<LanBattlePreparation> battle_preparation_;
+public:
     // Set before Host/Join; invoked on the current I/O owner, including the live worker.
     virtual void set_diagnostic_logger(std::function<void(std::string_view)>) {}
     // Names from the mounted catalog, used to resolve offered faction IDs.

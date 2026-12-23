@@ -209,7 +209,7 @@ core::Result<void> session_detail::Tick::CommandOrders::apply(
             live.abilities->pending_buzz_position.reset();
             live.abilities->pending_buzz_controller = {};
         }
-        apply_squadron_order(minds.at(mind->first), squadron_payload, live.state.position, squadron_table);
+        apply_squadron_order(minds.at(mind->first), squadron_payload, live.state.position, squadron_table, impl->map_box);
         if (mind->second.mode == SquadronMode::move && !std::holds_alternative<FacePayload>(command.payload)) {
             squadron_group.push_back(unit_id);
         }
@@ -274,7 +274,7 @@ core::Result<void> session_detail::Tick::CommandOrders::apply(
         auto reach = core::Result<math::Fixed>::success(range);
         if (!guard && target_view) {
             reach = detail::target_attack_distance(&impl->motion, *target_view, live.state.position,
-                impl->attack_distance(live).value_or(math::Fixed{}),
+                impl->targeting_range(live).value_or(math::Fixed{}),
                 detail::has_aim_hardpoint(*target_view));
         }
         if (!reach) return failed(reach.error());

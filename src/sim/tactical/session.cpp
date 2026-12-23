@@ -373,6 +373,10 @@ const BuildOption* TacticalSession::build_option(const PlayerId player, const En
     unit.state.entity_id = producer;
     unit.state.type_id = identity.type_id;
     unit.state.owner = identity.owner;
+    if (impl_->land && impl_->setup.debug_permitted) {
+        const auto* view = std::as_const(impl_->registry).try_get<ScriptView>(found->second);
+        if (view) unit.script_view = view->value;
+    }
     const auto pad = impl_->pads.find(producer);
     if (impl_->setup.domain == BattleDomain::land && !impl_->setup.campaign) {
         const auto* point = impl_->economy.pads.point(identity.type_id);
@@ -401,6 +405,10 @@ const LandSessionContent::BuilderSeller* TacticalSession::land_builder_seller(co
 bool TacticalSession::pad_sale_allowed(const PlayerId player, const EntityId child, const bool single_step) const {
     const auto found = impl_->handles.find(child);
     if (found == impl_->handles.end() || impl_->economy.player(player) == nullptr) return false;
+    if (impl_->land && impl_->setup.debug_permitted) {
+        const auto* view = std::as_const(impl_->registry).try_get<ScriptView>(found->second);
+        if (view && is_land_console_spawn(view->value.identity)) return false;
+    }
     const auto& identity = impl_->registry.get<Identity>(found->second);
     const auto parent = std::find_if(impl_->pads.begin(), impl_->pads.end(),
         [child](const auto& entry) { return entry.second.constructed == child; });
@@ -459,6 +467,7 @@ core::Result<bool> TacticalSession::reinforcement_point(const PlayerId player, c
 }
 const std::optional<BattleOutcome>& TacticalSession::outcome() const noexcept { return impl_->outcome; }
 std::vector<UnitState> TacticalSession::units() const { return impl_->sorted_units(); }
+std::vector<UnitIdentity> TacticalSession::unit_identities() const { return impl_->sorted_identities(); }
 std::optional<UnitState> TacticalSession::unit_state(const EntityId unit) const {
     const auto found = impl_->handles.find(unit);
     if (found == impl_->handles.end()) return std::nullopt;

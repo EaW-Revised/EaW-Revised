@@ -138,7 +138,7 @@ void wire_roundtrip_and_refusals() {
     const auto report = sample_report();
     constexpr auto everyone = seats_of({0, 1, 2, 3, 4, 5, 6, 7, 8});
     auto frame = require(net::encode_mesh_report(report, 4321, everyone));
-    expect(frame.size() == 63 && frame.front() == net::mesh_report_kind, "link report has a fixed 63-byte layout");
+    expect(frame.size() == 67 && frame.front() == net::mesh_report_kind, "link report has a fixed 67-byte layout");
     const auto decoded = require(net::decode_mesh_report(frame));
     expect(decoded.report == report && decoded.elapsed_ms == 4321 && decoded.active == everyone,
         "link report roundtrips with the sender's elapsed time and active set");
@@ -158,6 +158,12 @@ void wire_roundtrip_and_refusals() {
     bad = frame; bad[21] = 0x01; bad[22] = 0x00; // rows about seats the active mask lacks
     expect(!net::decode_mesh_report(bad), "a report whose rows leave its own active set is refused");
     expect(net::decode_mesh_report(frame).value().report.rtt_ms[8] == 83, "round trips survive the wire");
+    expect(net::decode_mesh_report(require(net::encode_mesh_report(report, 0, everyone, seats_of({3})))).value().released
+        == seats_of({3}), "the chosen seats survive the wire");
+    expect(!net::encode_mesh_report(report, 0, seats_of({0, 1, 2, 5, 8}), seats_of({4})), "a chosen seat outside the active set is refused");
+    expect(net::decode_mesh_report(require(net::encode_mesh_report(report, 0, everyone, 0, seats_of({3})))).value().ejected
+        == seats_of({3}), "the host's removed seats survive the wire");
+    expect(!net::encode_mesh_report(report, 0, seats_of({0, 1, 2, 5, 8}), 0, seats_of({4})), "a removed seat outside the active set is refused");
 
     const auto decision = sample_decision();
     auto proposal = require(net::encode_mesh_decision(net::mesh_proposal_kind, decision));
@@ -394,8 +400,237 @@ void removed_while_cut_off_learns_when_the_pairs_return() {
     expect(!rig.stopped[0] && !rig.stopped[1], "the survivors play on");
 }
 
+// #11147: with drop_after the majority gives a missing seat up although the room still holds it and no repair has reported
+// failed: it removes the seat at the window's deadline and plays on. The missing seat itself and an even split have no
+// majority and keep waiting. The seat that was given up is told when its pairs return.
+void dropped_seat_is_given_up_after_the_repair_time() {
+    const auto held_room = [](net::MeshIncidentOptions value) {
+        value.rounds = 1;
+        value.relay_failed = [](net::PeerIndex) { return false; }; // every new repair attempt takes the evidence back
+        value.relay_holds = [](net::PeerIndex) { return true; };   // the room never releases the seat
+        value.repair_open = [] { return true; };
+        return value;
+    };
+    auto dropping = held_room(options());
+    dropping.drop_after = std::chrono::seconds(2);
+    Rig rig(3, dropping);
+    // A silent peer: both ends still read the pairs open until the link watchdog closes them.
+    rig.network.go_silent(0, 2); rig.network.go_silent(1, 2);
+    rig.run(3'000);
+    expect(rig.results[0].empty() && rig.results[1].empty(), "a silent pair that still reads open starts no incident");
+    rig.network.cut(0, 2); rig.network.cut(1, 2);
+    rig.run(1'800);
+    expect(rig.count(Kind::departure) == 0 && rig.count(Kind::leave) == 0, "nobody is removed inside the repair time");
+    rig.run(12'000);
+    for (const unsigned seat : {0U, 1U})
+        expect(rig.results[seat].size() == 1 && rig.results[seat].front().kind == Kind::departure
+            && rig.results[seat].front().removed == seats_of({2}),
+            "seat " + std::to_string(seat) + " removes the held seat at the first window's deadline");
+    expect(rig.results[2].empty(), "the seat that dropped reaches nobody and goes on waiting");
+    rig.network.heal(0, 2); rig.network.heal(1, 2);
+    expect(rig.until([&] { return !rig.results[2].empty(); }, 5'000) && rig.results[2].front().kind == Kind::leave
+        && rig.results[2].front().code == net::mesh_errors::left, "the returner learns that it was removed");
+
+    Rig waiting(3, held_room(options()));
+    waiting.network.cut(0, 2); waiting.network.cut(1, 2);
+    waiting.run(60'000);
+    expect(waiting.count(Kind::departure) == 0 && waiting.results[0].empty() && waiting.results[1].empty(),
+        "without drop_after the survivors wait as long as the room holds the seat");
+
+    Rig back(3, dropping);
+    back.network.cut(0, 2); back.network.cut(1, 2);
+    back.run(1'000);
+    back.network.heal(0, 2); back.network.heal(1, 2);
+    expect(back.until([&] { return back.count(Kind::restored) == 3; }, 15'000) && back.count(Kind::departure) == 0,
+        "a seat that is back inside the repair time keeps its place");
+
+    Rig split(4, dropping);
+    for (const unsigned left : {0U, 1U}) for (const unsigned right : {2U, 3U}) split.network.cut(left, right);
+    split.run(60'000);
+    expect(split.count(Kind::departure) == 0, "an even split gives nobody up");
+
+    // One broken pair between two seats that both reach the third: both are reached by the majority, so neither is given up.
+    Rig broken(3, dropping);
+    broken.network.cut(0, 2);
+    broken.run(60'000);
+    expect(broken.count(Kind::departure) == 0 && broken.count(Kind::leave) == 0, "a seat that is still reached is not removed");
+
+    // A dropped player with one pair back (the other dials on its own timer) costs nobody their seat, the healthy one included.
+    Rig partly(3, dropping);
+    partly.network.cut(0, 1); partly.network.cut(2, 1);
+    partly.run(2'500); // past drop_after, before the survivors could decide
+    partly.network.heal(0, 1);
+    partly.run(30'000);
+    expect(partly.count(Kind::departure) == 0 && partly.count(Kind::leave) == 0,
+        "half-way back: neither the returner nor the seat it does not reach yet is removed");
+    partly.network.heal(2, 1);
+    expect(partly.until([&] { return partly.count(Kind::restored) == 3; }, 30'000) && partly.count(Kind::departure) == 0,
+        "the second pair completes the return");
+
+    // Each missing seat has its own time: a second loss late in the first one's window is not cut short by it.
+    Rig late(5, dropping);
+    late.network.isolate(4);
+    late.run(1'500);
+    late.network.isolate(3);
+    late.run(2'900); // 4.4 s after the first loss, 2.9 s after the second
+    for (const unsigned other : {0U, 1U, 2U}) late.network.heal(3, other);
+    late.run(20'000);
+    for (const unsigned seat : {0U, 1U, 2U})
+        expect(late.results[seat].size() == 1 && late.results[seat].front().kind == Kind::departure
+            && late.results[seat].front().removed == seats_of({4}),
+            "seat " + std::to_string(seat) + " gives up only the seat that stayed away");
+}
+
+// #11147: "Keep the seat open". The choice of one survivor reaches all of them and the seat is removed well before the window
+// ends; a choice that would leave no majority is ignored.
+void chosen_seat_is_removed_at_once() {
+    const auto held_room = [] {
+        auto value = options();
+        value.rounds = 1;
+        value.repair_grace = std::chrono::seconds(50);
+        value.drop_after = std::chrono::seconds(55);
+        value.relay_failed = [](net::PeerIndex) { return false; };
+        value.relay_holds = [](net::PeerIndex) { return true; };
+        value.repair_open = [] { return true; };
+        return value;
+    };
+    const auto removed_two = [](const Rig& rig, const unsigned seat) {
+        return rig.results[seat].size() == 1 && rig.results[seat].front().kind == Kind::departure
+            && rig.results[seat].front().removed == seats_of({2});
+    };
+    Rig rig(3, held_room());
+    rig.network.cut(0, 2); rig.network.cut(1, 2);
+    rig.run(10'000);
+    const auto status = rig.incidents[0]->wait_status(Time(static_cast<std::int64_t>(rig.now)));
+    expect(status && status->missing == seats_of({2}) && status->released == 0 && status->majority && status->remaining
+        && status->remaining->count() >= 49'000 && status->remaining->count() <= 51'000,
+        "the incident names the missing seat and the time left of the 60 s");
+    rig.incidents[1]->release(seats_of({2}));
+    rig.run(8'000);
+    for (const unsigned seat : {0U, 1U})
+        expect(removed_two(rig, seat), "seat " + std::to_string(seat) + " removes the chosen seat at once");
+
+    // A silent peer whose pairs still read open is still connected: no incident, and the choice removes nobody.
+    Rig silent(3, held_room());
+    silent.network.go_silent(0, 2); silent.network.go_silent(1, 2);
+    silent.run(5'000);
+    expect(!silent.incidents[0]->wait_status(Time(static_cast<std::int64_t>(silent.now))), "no incident on an open link");
+    silent.incidents[0]->release(seats_of({2}));
+    silent.run(8'000);
+    expect(silent.count(Kind::departure) == 0 && silent.count(Kind::leave) == 0, "an open link is not given up");
+
+    // One broken pair: the chooser cannot reach the seat, the others still can, so nobody is removed.
+    Rig partly(3, held_room());
+    partly.network.cut(1, 2);
+    partly.run(5'000);
+    const auto seen = partly.incidents[1]->wait_status(Time(static_cast<std::int64_t>(partly.now)));
+    expect(seen && seen->missing == 0, "a seat the others reach is not missing");
+    partly.incidents[1]->release(seats_of({2}));
+    partly.run(8'000);
+    expect(partly.count(Kind::departure) == 0 && partly.count(Kind::leave) == 0, "a seat the others reach is not removed");
+
+    // A player half way back (one of four still without the pair) keeps the seat, whoever chooses.
+    Rig returning(4, held_room());
+    returning.network.cut(0, 3); returning.network.cut(1, 3); returning.network.cut(2, 3);
+    returning.run(5'000);
+    returning.network.heal(0, 3);
+    returning.run(2'000);
+    for (const unsigned seat : {1U, 2U}) returning.incidents[seat]->release(seats_of({3}));
+    returning.run(8'000);
+    expect(returning.count(Kind::departure) == 0 && returning.count(Kind::leave) == 0, "a returning seat is not removed");
+
+    // Two of four gone: no majority, so neither the choice nor the window removes anybody.
+    Rig split(4, held_room());
+    for (const unsigned left : {0U, 1U}) for (const unsigned right : {2U, 3U}) split.network.cut(left, right);
+    split.run(5'000);
+    split.incidents[0]->release(seats_of({2, 3}));
+    split.run(10'000);
+    expect(split.count(Kind::departure) == 0 && split.count(Kind::leave) == 0, "no choice without a majority");
+
+    // Nobody chooses: the same seat goes when the 60 s window ends, not before.
+    Rig waited(3, held_room());
+    waited.network.cut(0, 2); waited.network.cut(1, 2);
+    waited.run(59'000);
+    expect(waited.count(Kind::departure) == 0, "nobody is removed before the window ends");
+    waited.run(3'000);
+    for (const unsigned seat : {0U, 1U})
+        expect(removed_two(waited, seat), "seat " + std::to_string(seat) + " removes the seat when the window ends");
+}
+
 // The returner's first reattachment fails because its network is still down (1519, not an answer of the room); a later one
 // succeeds. Its incident must not end in between: on the rig a Rejoin press 0.4 s before the network was back made it give up.
+// #11147: the host's Kick. It takes a seat that is still reached, every survivor settles it, the seat reads that it was removed,
+// and nobody but the host can do it.
+void host_removes_a_seat() {
+    const auto room = [] {
+        auto value = options();
+        value.rounds = 1;
+        value.repair_grace = std::chrono::seconds(50);
+        value.drop_after = std::chrono::seconds(55);
+        value.relay_failed = [](net::PeerIndex) { return false; };
+        value.relay_holds = [](net::PeerIndex) { return true; };
+        value.repair_open = [] { return true; };
+        return value;
+    };
+    const auto left_as = [](const Rig& rig, const unsigned seat) {
+        return rig.results[seat].size() == 1 && rig.results[seat].front().kind == Kind::leave ? rig.results[seat].front().code : std::string();
+    };
+    const auto removed = [](const Rig& rig, const unsigned seat, const unsigned gone) {
+        return rig.results[seat].size() == 1 && rig.results[seat].front().kind == Kind::departure
+            && rig.results[seat].front().removed == seats_of({gone});
+    };
+    for (const unsigned count : {3U, 4U, 9U}) {
+        const auto label = std::to_string(count) + " seats: ";
+        const unsigned target = count - 1;
+        Rig rig(count, room());
+        rig.run(2'000);
+        expect(rig.incidents[0]->can_eject(static_cast<net::PeerIndex>(target)) && !rig.incidents[1]->can_eject(static_cast<net::PeerIndex>(target))
+                && !rig.incidents[0]->can_eject(0), label + "only the host may remove, and never itself");
+        rig.incidents[0]->eject(seats_of({target}));
+        rig.run(8'000);
+        for (unsigned seat = 0; seat < target; ++seat)
+            expect(removed(rig, seat, target) && rig.incidents[seat]->ejected() == seats_of({target}),
+                label + "seat " + std::to_string(seat) + " removes the reached seat and knows the host did");
+        expect(left_as(rig, target) == net::mesh_errors::kicked, label + "the removed seat leaves as removed by the host");
+    }
+
+    Rig guest(3, room());
+    guest.run(2'000);
+    guest.incidents[1]->eject(seats_of({2}));
+    guest.run(8'000);
+    expect(guest.count(Kind::departure) == 0 && guest.count(Kind::leave) == 0, "a guest's removal does nothing");
+
+    // A forged report: a guest's own, well-formed, naming a seat as removed by it. It neither removes nor ends anybody.
+    Rig forged(3, room());
+    forged.run(2'000);
+    net::MeshLinkReport report;
+    report.incident = 1; report.revision = 1; report.open = seats_of({0, 2});
+    const auto frame = require(net::encode_mesh_report(report, 0, seats_of({0, 1, 2}), 0, seats_of({2})));
+    for (const net::PeerIndex to : {net::PeerIndex{0}, net::PeerIndex{2}}) expect(static_cast<bool>(forged.transports[1]->send(to, frame)), "sent");
+    forged.run(8'000);
+    for (unsigned seat = 0; seat < 3; ++seat) expect(forged.incidents[seat]->ejected() == 0, "a forged removal is not believed");
+    expect(forged.count(Kind::departure) == 0 && forged.count(Kind::leave) == 0, "and nobody is removed by it");
+
+    // A player who hangs (open links, nothing heard) is removed the same way; so is one nobody reaches.
+    for (const bool lost : {false, true}) {
+        Rig rig(3, room());
+        rig.run(2'000);
+        if (lost) { rig.network.cut(0, 2); rig.network.cut(1, 2); }
+        else { rig.network.go_silent(0, 2); rig.network.go_silent(1, 2); }
+        rig.run(2'000);
+        rig.incidents[0]->eject(seats_of({2}));
+        rig.run(8'000);
+        for (const unsigned seat : {0U, 1U})
+            expect(removed(rig, seat, 2), std::string(lost ? "a lost" : "a silent") + " seat is removed at the host's word");
+    }
+
+    // No majority without both of them: the host cannot remove one of three while another is lost.
+    Rig short_of(3, room());
+    short_of.network.cut(0, 1);
+    short_of.run(500);
+    expect(!short_of.incidents[0]->can_eject(2), "a removal that would leave no majority is not offered");
+}
+
 void returner_waits_out_a_failed_reattachment() {
     unsigned attempt_code = 1519;
     auto o = options(); o.rounds = 1;
@@ -879,6 +1114,9 @@ int main() {
         room_release_removes_the_seat();
         restoration_the_returner_never_agreed();
         removed_while_cut_off_learns_when_the_pairs_return();
+        dropped_seat_is_given_up_after_the_repair_time();
+        chosen_seat_is_removed_at_once();
+        host_removes_a_seat();
         returner_waits_out_a_failed_reattachment();
         returner_misses_the_restoration_confirmation();
         two_all_open_seats();

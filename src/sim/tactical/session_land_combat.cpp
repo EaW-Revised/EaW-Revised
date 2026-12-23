@@ -139,7 +139,8 @@ bool turret_only(const CombatProfile& profile) {
 // (the AI is tested too). It reads the published mask of the previous tick, the same view the shared weapon gates
 // read (visible_to_me), so a target no revealer of the owner covers is neither found nor kept nor fired at.
 bool land_fogged(const detail::CombatUnit& source, const detail::CombatUnit& target) noexcept {
-    return target.team != source.team && (target.visible_to & (std::uint64_t{1} << source.player_index)) == 0U;
+    return target.team != source.team && ((target.visible_to & (std::uint64_t{1} << source.player_index)) == 0U
+        || (target.stealth_invisible && (!source.profile || !source.profile->target_stealth)));
 }
 
 // LC-27/29/90: autonomous acquisition and retention share the weapon test. Until a chase is
@@ -225,6 +226,12 @@ LandScan land_scan(const detail::CombatWorld& world, const detail::CombatUnit& s
 }
 }
 
+const detail::CombatUnit* land_order_target(const detail::CombatWorld& world,
+    const detail::CombatUnit& leader, EntityId target) {
+    const auto* physical = world.resolve_target(world.find(target), leader.position);
+    return land_order_admitted(world, leader, physical) ? physical : nullptr;
+}
+
 bool land_deploy_attack(const detail::CombatWorld& world, EntityId member, EntityId target) {
     const auto* source = world.find(member);
     if (!source || !source->profile || !source->combat || !source->deployment) return false;
@@ -260,14 +267,30 @@ core::Result<void> Tick::land_object_commands(const std::vector<PlayerCommand>& 
     staging_->arrived_squadrons.emplace();
     PlanLanes lanes(*this);
     auto& targets = *tracked_->staged;
+    for (const auto& hit : land.attack_hits) {
+        const auto target = targets.find(hit.target);
+        if (target == targets.end() || !target->second.durability) continue;
+        const auto* health = impl_->health_profile(target->second);
+        if (!health) continue;
+        const DamagePayload damage{hit.amount};
+        const PlayerCommand source{{tick, hit.owner, 0}, {hit.target}, damage};
+        if (auto applied = lanes.scripted_damage(source, &damage, hit.target, health); !applied) return applied;
+    }
+    land.attack_hits.clear();
     for (const auto& command : object_commands) {
         for (const auto id : command.units) {
             const auto found = targets.find(id);
             if (const auto* damage = std::get_if<DamagePayload>(&command.payload)) {
                 const auto* health = found != targets.end() && found->second.durability
                     ? impl_->health_profile(found->second) : nullptr;
+                // WLAB-34: explicit damage bypasses projectile collision. A contained
+                // passenger has no separate damage target until the host releases it.
+                const bool passenger = std::any_of(land.ongoing_effects.begin(), land.ongoing_effects.end(), [&](const auto& effect) {
+                    const auto* theft = std::get_if<LandVehicleTheft>(&effect);
+                    return theft && theft->thief == id;
+                });
                 const auto reason = found == targets.end() ? RejectReason::unit_not_live
-                    : !health ? RejectReason::not_damageable
+                    : !health || passenger ? RejectReason::not_damageable
                     : !damage_target_valid(*health, damage->hardpoint) ? RejectReason::hardpoint_invalid : RejectReason::none;
                 impacts_->events->push_back(Event{tick, reason == RejectReason::none ? EventKind::order_accepted
                     : EventKind::order_rejected, command.key.player_id, command.key.sequence, id, OrderKind::damage, reason});
@@ -323,8 +346,8 @@ core::Result<void> Tick::land_object_commands(const std::vector<PlayerCommand>& 
 core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
     const std::vector<std::pair<EntityId, math::Vec3>>& starts,
     const std::vector<PlayerCommand>& object_commands, std::vector<EntityId>& unloaded,
-    std::vector<Event>& events, std::vector<CombatEvent>& combat_events) {
-    if (object_commands.empty() && impl_->combat.profiles.empty() && impl_->projectiles.empty()) return core::Result<void>::success();
+    std::vector<Event>& events, std::vector<CombatEvent>& combat_events, std::span<const EntityId> flares) {
+    if (object_commands.empty() && impl_->land->attack_hits.empty() && impl_->combat.profiles.empty() && impl_->projectiles.empty()) return core::Result<void>::success();
     auto& land = *impl_->land;
     gather_.emplace(); gather_->tick_work.emplace();
     auto& moving = gather_->moving.emplace(std::move(live));
@@ -334,6 +357,17 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
     auto& built = targets_->world.emplace(impl_->combat_world(moving, starts, tick, executor, cease_fire_));
     if (!built) return core::Result<void>::failure(built.error());
     auto& world = built.value();
+    // WLAB-34: a thief in a vehicle neither shoots nor intercepts projectiles.
+    for (const auto& effect : land.ongoing_effects) {
+        const auto* theft = std::get_if<LandVehicleTheft>(&effect);
+        if (!theft) continue;
+        const auto unit = std::lower_bound(world.units.begin(), world.units.end(), theft->thief,
+            [](const auto& row, EntityId id) { return row.id < id; });
+        if (unit != world.units.end() && unit->id == theft->thief) {
+            unit->in_limbo = true;
+            unit->hold_fire = true;
+        }
+    }
     arm_occupants(world, occupants, land.content.garrisoned_range_multiplier);
     // DG-30: projectile flight reads the persistent per-player collection, committed serially in ascending
     // ID from boxes the workers fill into their own slots. Land target scans use the spatial index
@@ -403,11 +437,12 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
                     // LC-90: an ordered target that is fogged for the owner is dropped like a held one (the retail
                     // service clears the held target on the fog test whether it was ordered or found); the order
                     // itself stays, so the squad scans as for a squad with no target.
-                    const auto* ordered = world.resolve_target(world.find(root->state.order.target), leader->position);
-                    if (land_order_admitted(world, *leader, ordered)) {
+                    if (const auto* ordered = land_order_target(world, *leader, root->state.order.target)) {
                         selected[i] = {ordered->id, held.second}; continue;
                     }
                 }
+                // WST-10: keep the scan deadline frozen while the leader is cloaked.
+                if (leader->stealth_on) { selected[i] = {invalid_entity_id, held.second}; continue; }
                 // A leader without combat state still scans from its profile (retail scans from the type alone): the
                 // comparator reads no weapon state, so an empty one stands in.
                 std::optional<CombatState> no_state;
@@ -470,8 +505,10 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
                 // unarmed victims and LC-101 shooter copies. Shared hits scale once at delivery.
                 auto& source = moving[i];
                 if (source.abilities) impl_->refresh_damage_modes(source);
-                if (!source.combat || world.units.empty()) continue;
+                if (!source.combat || world.units.empty() || land.held_by_attack(source.state.entity_id)) continue;
                 auto unit = world.units[i];
+                if (const auto mode = land.ability_motion.find(unit.id); mode != land.ability_motion.end())
+                    unit.alternate_projectile = mode->second.projectile == 1;
                 auto input = *source.combat;
                 const auto member = std::lower_bound(members.begin(), members.end(), unit.id,
                     [](const auto& row, EntityId id) { return row.object < id; });
@@ -497,6 +534,41 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
                     // priority/stickiness can pin a building to a target inside its minimum range.
                     unit.immobile = true;
                 }
+                std::optional<detail::CombatUnit> point;
+                if (source.abilities) {
+                    const auto* profile = impl_->abilities.find(source.state.type_id);
+                    const auto area = profile ? ability_slot(*profile, AbilityKind::barrage) : std::nullopt;
+                    if (area && source.abilities->slots[*area].active && source.abilities->slots[*area].position) {
+                        // WLAB-35: the slot owns the point. This stationary aim reference has no entity or collision.
+                        static const CombatProfile point_profile{};
+                        const auto& row = profile->abilities[*area];
+                        auto& marker = point.emplace();
+                        marker.profile = &point_profile;
+                        marker.type_id = row.barrage_target_type;
+                        marker.position = *source.abilities->slots[*area].position;
+                        if (!math::try_add(marker.position.z, row.target_z_offset, marker.position.z)) {
+                            errors[i] = detail::diagnostic(diagnostic_codes::worker_failure, "barrage point height overflow");
+                            continue;
+                        }
+                        for (std::size_t axis = 0; axis < 3; ++axis)
+                            marker.transform.rows[axis][axis] = Fixed::from_raw(Fixed::scale);
+                        marker.previous_position = marker.position;
+                        unit.barrage_point = &marker;
+                        unit.fixed_inaccuracy = row.fixed_inaccuracy;
+                    }
+                    const auto index = profile ? ability_slot(*profile, AbilityKind::maximum_firepower) : std::nullopt;
+                    if (index && source.abilities->slots[*index].active) {
+                        const auto* aim = world.resolve_target(world.find(source.abilities->slots[*index].target), unit.position);
+                        if (land_order_admitted(world, unit, aim)) {
+                            input.attack_target = aim->id;
+                            input.attack_hardpoint = no_hardpoint;
+                            input.direct = true;
+                            unit.target_prepared = true;
+                            unit.order_target = aim->id;
+                            unit.maximum_firepower_target = aim->id;
+                        }
+                    }
+                }
                 unit.combat = &input;
                 auto step = detail::step_combat(world, unit, BattleDomain::land);
                 if (!step) errors[i] = step.error();
@@ -511,6 +583,10 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
         if (errors[i]) return core::Result<void>::failure(*errors[i]);
         if (!shots[i]) continue;
         moving[i].combat = std::move(shots[i]->state);
+        if (moving[i].abilities && moving[i].abilities->stealth_on
+            && std::any_of(shots[i]->events.begin(), shots[i]->events.end(),
+                [](const auto& event) { return event.kind == CombatEventKind::weapon_fired; }))
+            impl_->clear_stealth(moving[i]);
         fired_events.insert(fired_events.end(), shots[i]->events.begin(), shots[i]->events.end());
         offsets.insert(offsets.end(), shots[i]->aim_offsets.begin(), shots[i]->aim_offsets.end());
         if (moving[i].durability && shots[i]->energy_spent > Fixed{})
@@ -531,8 +607,51 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
         core::tick_profile::Scope phase("land-impacts");
         if (auto hit = driver.impacts(); !hit) return hit;
     }
+    // WLAB-11, Shield Flare: sample the remaining shield fraction at discharge, then empty it.
+    // Only a due charge visits the world. The damage journal consumes recipients in entity order.
+    for (const auto id : flares) {
+        auto& recipients = *tracked_->staged;
+        const auto holder = recipients.find(id);
+        const auto* rules = flights_->damage_rules.value();
+        if (holder == recipients.end() || !holder->second.durability || !rules) continue;
+        auto& source = holder->second;
+        const auto* health = impl_->health_profile(source);
+        const auto* abilities = impl_->abilities.find(source.state.type_id);
+        const auto index = abilities ? ability_slot(*abilities, AbilityKind::shield_flare) : std::nullopt;
+        if (!health || !index || !abilities->abilities[*index].shield_flare || source.durability->shields.raw() <= 0) continue;
+        const auto& flare = *abilities->abilities[*index].shield_flare;
+        Fixed fraction, amount;
+        if (!math::try_divide(source.durability->shields, health->max_shields, fraction)
+            || !math::try_multiply(flare.max_damage, std::min(fraction, Fixed::from_raw(Fixed::scale)), amount))
+            return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::worker_failure, "invalid flare shield fraction"));
+        source.durability->shields = {};
+        std::vector<EntityId> targets(world.units.size());
+        const auto found = executor.execute_phase("land-shield-flare", tick_partition_count, [&](std::size_t partition) {
+            const auto range = partition_range(partition, world.units.size());
+            for (auto i = range.begin; i < range.end; ++i) {
+                const auto& victim = world.units[i];
+                if (victim.in_limbo || !victim.durability || !world.hostile(source.state.owner, victim.owner)) continue;
+                Fixed x, y, distance;
+                if (math::try_subtract(source.state.position.x, victim.position.x, x)
+                    && math::try_subtract(source.state.position.y, victim.position.y, y)
+                    && math::try_length(math::Vec2{x, y}, distance) && distance <= flare.radius)
+                    targets[i] = victim.id;
+            }
+        });
+        if (!found) return found;
+        for (const auto target : targets) {
+            if (target == invalid_entity_id) continue;
+            Hit hit;
+            hit.amount = amount;
+            hit.ability_damage = true;
+            hit.source = id;
+            if (auto applied = deliver_redirected_impact(target, hit, source.state.owner, id, recipients,
+                    *staging_->arrivals, *moved_->craft_defense, rules, *impacts_->events, *impacts_->killed); !applied)
+                return applied;
+        }
+    }
     // HD-30: append to the ordinary impact journal before land consumes its deaths.
-    if (!object_commands.empty()) {
+    if (!object_commands.empty() || !land.attack_hits.empty()) {
         if (auto applied = land_object_commands(object_commands); !applied) return applied;
     }
     // The shared journal already removed killed children. Land additionally owns their physical roster.
@@ -550,12 +669,20 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
                 const auto* view = handle == impl_->handles.end() ? nullptr : impl_->registry.try_get<ScriptView>(handle->second);
                 if (view && is_land_console_spawn(view->value.identity)) {
                     impl_->shares.erase(killed.entity_id);
+                    land.retire_production_exclusion(killed.entity_id, impl_->completed_tick);
                     land.bindings.erase(killed.entity_id);
                 }
             }
             removed = true;
         }
-        if (land.static_roots.erase(killed.entity_id)) removed = true;
+        if (land.static_roots.erase(killed.entity_id)) {
+            const auto binding = land.bindings.find(killed.entity_id);
+            if (binding != land.bindings.end() && binding->second.direct_slot != LandObjectBinding::no_slot) {
+                land.retire_production_exclusion(killed.entity_id, impl_->completed_tick);
+                land.bindings.erase(binding);
+            }
+            removed = true;
+        }
         // LC-55: a killed built child (site or turret) is no longer an economy-created object.
         std::erase(land.dynamic_children, killed.entity_id);
     }
@@ -568,7 +695,7 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
             track_victory_change(&root->second.state, nullptr, true);
             impacts_->events->push_back(Event{tick, EventKind::unit_destroyed, root->second.state.owner, 0, root->first});
             impl_->adjust_owned(root->second.state, false);
-            land.lose_direct_wrapper(root->first, impl_->completed_tick);
+            land.retire_production_exclusion(root->first, impl_->completed_tick);
             if (root->second.script_view && is_land_console_spawn(root->second.script_view->identity))
                 land.bindings.erase(root->first);
             staged.erase(root);

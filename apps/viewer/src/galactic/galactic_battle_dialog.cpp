@@ -60,22 +60,18 @@ bool GalacticMode::State::build_battle_dialog() {
             if (const auto* value = resolved.value().value(index == 0 ? "Space_Win_Image" : "Space_Lose_Image"))
                 pictures[index] = value->value.raw_text;
     }
-    // WBF-45/46: summary filtering and grouping read original type metadata.
-    // Catalog resolution and the validated numeric reader avoid a second
-    // tactical model/content load solely to draw loss rows.
-    if (audio_catalog) for (const auto& [name, art] : production_art) {
-        auto resolved = audio_catalog->resolve(name, data::Category::game_object);
-        if (!resolved) continue;
+    // WBF-45/46: summary filtering and grouping read original type metadata, which the
+    // art pass kept from its own resolve of each type.
+    for (const auto& [name, art] : production_art) {
+        if (!art.kept_tags) continue;
         galactic_view::CampaignResultType info;
         // The display name in `art.text` is not a key; resolve from the Text_ID.
         info.name = art.text_id.empty() ? name : battle_text(art.text_id);
         if (const auto* text = database->find(art.text_id)) info.lexical_name = text->value;
         else info.lexical_name = galactic_view::campaign_name_units(info.name);
-        if (const auto* value = resolved.value().value("Score_Cost_Credits"))
-            galactic_view::read_result_number(value->value.raw_text, info.score_cost);
+        galactic_view::read_result_number(art.kept_tags->score_cost, info.score_cost);
         info.scored = info.score_cost >= 1;
-        if (const auto* value = resolved.value().value("Is_Named_Hero"))
-            info.hero = data::retail::boolean(value->value.raw_text).value_or(false);
+        info.hero = data::retail::boolean(art.kept_tags->named_hero).value_or(false);
         battle_result_types.emplace(name, std::move(info));
         battle_tactical_types.emplace(battle::type_id(name), name);
     }

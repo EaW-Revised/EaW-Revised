@@ -542,6 +542,12 @@ void test_event_log_bounds_a_high_event_rate() {
     const tactical::TacticalSnapshot ordinary(1, {}, {}, {}, {hit});
     const tactical::TacticalSnapshot mixed(1, {}, {}, {}, {expiry, hit, expiry});
     expect(ordinary.sha256() == mixed.sha256(), "WAD-07: expiry events do not change mixed-event count or bytes");
+    tactical::CombatEvent sourced;
+    sourced.kind = tactical::CombatEventKind::sourced_damage;
+    sourced.shooter = 9; sourced.target = 123; sourced.origin.x = units(5);
+    expect(!LiveEventLog::presented(sourced), "WTA-31: a sourced damage report is for the AI, not the view");
+    const tactical::TacticalSnapshot reported(1, {}, {}, {}, {sourced});
+    expect(reported.sha256() != empty.sha256(), "WTA-31: a sourced damage report is canonical");
     LiveEventLog terminal_log({.ticks = 100, .bytes = 4096});
     terminal_log.record(expired);
     for (std::uint64_t tick = 2; tick <= 70; ++tick) terminal_log.record(tactical::TacticalSnapshot(tick, {}, {}, {}));
@@ -1346,6 +1352,42 @@ void test_shared_fog_history() {
         expect(initial && (*initial->values[256])[256] == 255, "a retained fog snapshot outlives history and stays immutable");
         session.stop();
     }
+}
+
+// WST-42: what the screen draws from. With the fog switched off every published row is lit and nothing is fogged, outside
+// the grid included; switched on again, the rows are the grid's own.
+void test_story_fog_switch_publishes_lit_rows() {
+    tactical::TacticalSetup setup;
+    setup.players = {{1, 1, 1, tactical::player_flag_commandable}};
+    setup.units = {{1, 1010, 1, at(0, 0, 0), math::identity_quat(), {}}};
+    setup.story = tactical::StoryBattleSetup{};
+    const std::vector<tactical::SensorProfile> sensors{{1010, units(1)}};
+    tactical::FogRules fog{units(-256), units(256), units(1), 512, 512, 1, 21};
+    auto started = LiveSession::start(setup, sensors, {}, {}, {},
+        {.workers = 2, .pacing = LiveSession::Pacing::driven, .fog_player = 1}, {}, fog);
+    expect(static_cast<bool>(started), "WST-42: the story battle's live session starts");
+    if (!started) return;
+    auto& session = *started.value();
+    const auto published = [&](std::uint64_t tick) {
+        session.advance_to(tick);
+        expect(session.wait_for(tick, std::chrono::seconds(20)), "WST-42: the tick completes");
+        return session.fog_at(tick);
+    };
+    const auto before = published(1);
+    expect(before && !before->revealed_all && (*before->values[0])[0] == 0, "WST-42: a far corner starts fogged");
+    session.submit({1, {}, tactical::ScriptStoryPayload{tactical::StoryCommand::fog, 0, true}, {}});
+    const auto off = published(3);
+    expect(off && off->revealed_all && off->values.size() == 512
+            && std::all_of(off->values.begin(), off->values.end(), [](const auto& row) {
+                return row->size() == 512 && std::all_of(row->begin(), row->end(), [](auto value) { return value == 255; });
+            }),
+        "WST-42: with the fog off every published cell is lit");
+    const auto later = published(4);
+    expect(off && later && later->values == off->values, "WST-42: the lit rows are the same buffers from tick to tick");
+    session.submit({1, {}, tactical::ScriptStoryPayload{tactical::StoryCommand::fog, 0, false}, {}});
+    const auto on = published(6);
+    expect(on && !on->revealed_all && (*on->values[0])[0] == 0, "WST-42: with the fog on again the grid's own rows are published");
+    session.stop();
 }
 
 void test_start_rejects_worker_counts() {
@@ -2285,6 +2327,7 @@ int main(const int argc, const char* const argv[]) {
     test_abandoned_staging_releases_live_callbacks();
     test_quit_publication_halts_the_live_thread();
     test_shared_fog_history();
+    test_story_fog_switch_publishes_lit_rows();
     test_victory_outcome();
     test_refused_cheat_stays_refused_after_the_history_moved_on();
     test_unit_loss_delivery_after_restart_and_catch_up();

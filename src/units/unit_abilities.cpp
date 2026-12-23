@@ -163,6 +163,36 @@ void apply_modifiers(tactical::AbilityProfile& entry, const Ability& ability) {
     }
 }
 
+tactical::SpawnedAbilityProfile projectile_ability_profile(const Projectile& projectile, const Ability& ability,
+    const tactical::AbilityKind kind, const std::uint32_t damage_type, core::LoadNoteBuffer* notes, const std::string& owner) {
+    tactical::SpawnedAbilityProfile spawned;
+    spawned.type = assets::object_type_crc(projectile.id);
+    spawned.damage = projectile.damage.value_or(Fixed{});
+    spawned.damage_type = damage_type;
+    spawned.blast = projectile.blast;
+    spawned.weaken = projectile.weaken;
+    spawned.invulnerability = projectile.invulnerability; // #10843
+    spawned.heal = projectile.heal;
+    if (!spawned.invulnerability.status_effect.empty())
+        spawned.invulnerability.status_type = assets::object_type_crc(spawned.invulnerability.status_effect);
+    if (!spawned.heal.status_effect.empty())
+        spawned.heal.status_type = assets::object_type_crc(spawned.heal.status_effect);
+    spawned.shield_damage = projectile.does_shield_damage;
+    spawned.hitpoint_damage = projectile.does_hitpoint_damage;
+    spawned.countdown_frames = frames(ability.bomb_countdown_seconds);
+    spawned.reach = ability.effective_radius.value_or(Fixed{});
+    spawned.z_offset = ability.target_position_z_offset.value_or(Fixed{});
+    if (kind == tactical::AbilityKind::cluster_bomb || kind == tactical::AbilityKind::fow_reveal_ping) {
+        spawned.speed = projectile.max_speed.value_or(Fixed{});
+        spawned.max_travel = detail::held_extent(projectile.max_flight_distance.value_or(Fixed{}), 65536, // U-10 bound
+            notes, owner, "Projectile_Max_Flight_Distance");
+        spawned.lifetime = projectile.max_lifetime;
+        spawned.reveal_range = projectile.reveal_range;
+        spawned.dense_reveal_multiplier = projectile.dense_reveal_multiplier;
+    }
+    return spawned;
+}
+
 } // namespace
 
 bool runs_defend_script(const UnitType& type) noexcept {
@@ -509,34 +539,11 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
                     }
                 } else {
                     const auto& projectile = tables.projectiles[projectile_index];
-                    tactical::SpawnedAbilityProfile spawned;
-                    spawned.type = assets::object_type_crc(projectile.id);
-                    spawned.damage = projectile.damage.value_or(Fixed{});
-                    spawned.damage_type = damage_types.damage(projectile.damage_type);
-                    spawned.blast = projectile.blast;
-                    spawned.weaken = projectile.weaken;
-                    spawned.invulnerability = projectile.invulnerability; // #10843
-                    spawned.heal = projectile.heal;
-                    if (!spawned.invulnerability.status_effect.empty())
-                        spawned.invulnerability.status_type = assets::object_type_crc(spawned.invulnerability.status_effect);
-                    if (!spawned.heal.status_effect.empty())
-                        spawned.heal.status_type = assets::object_type_crc(spawned.heal.status_effect);
-                    spawned.shield_damage = projectile.does_shield_damage;
-                    spawned.hitpoint_damage = projectile.does_hitpoint_damage;
-                    spawned.countdown_frames = frames(ability.bomb_countdown_seconds);
-                    spawned.reach = ability.effective_radius.value_or(Fixed{});
-                    spawned.z_offset = ability.target_position_z_offset.value_or(Fixed{});
-                    if (kind == tactical::AbilityKind::cluster_bomb || kind == tactical::AbilityKind::fow_reveal_ping) {
-                        spawned.speed = projectile.max_speed.value_or(Fixed{});
-                        spawned.max_travel = detail::held_extent(projectile.max_flight_distance.value_or(Fixed{}), 65536, // U-10 bound
-                            load_notes, unit.id, "Projectile_Max_Flight_Distance");
-                        spawned.lifetime = projectile.max_lifetime;
-                        // #5696: strict keeps the old 3600 s bound; a lenient load takes retail's unchecked lifetime.
-                        if (policy == ContentErrors::strict && spawned.lifetime && spawned.lifetime->raw() > 3600 * Fixed::scale)
-                            return failure(unit.id + " invalid spawned projectile flight or reveal range (Projectile_Max_Lifetime above 3600 s)");
-                        spawned.reveal_range = projectile.reveal_range;
-                        spawned.dense_reveal_multiplier = projectile.dense_reveal_multiplier;
-                    }
+                    auto spawned = projectile_ability_profile(projectile, ability, kind,
+                        damage_types.damage(projectile.damage_type), load_notes, unit.id);
+                    // #5696: strict keeps the old 3600 s bound for projectile abilities.
+                    if (policy == ContentErrors::strict && spawned.lifetime && spawned.lifetime->raw() > 3600 * Fixed::scale)
+                        return failure(unit.id + " invalid spawned projectile flight or reveal range (Projectile_Max_Lifetime above 3600 s)");
                     if (kind == tactical::AbilityKind::cluster_bomb) {
                         spawned.reach = {}; // WCB-03: Effective_Radius is not the launch ring
                         spawned.ring_count = unit.cluster_bomb->count;
@@ -759,13 +766,17 @@ core::Result<tactical::AbilityTable> land_ability_table(const UnitTables& tables
     using Result = core::Result<tactical::AbilityTable>;
     if (tables.domain != tactical::BattleDomain::land) return Result::failure(failure("land_ability_table needs a land unit table"));
     tactical::AbilityTable table;
+    const auto damage_types = damage_type_index(tables);
+    // WSH-09: the negative amount follows the damage-type table, just as in space.
+    table.passive_damage_type = damage_types.damage("Damage_Force_Corruption");
     const auto note = [&](std::string message) {
         if (skipped == nullptr) return;
         auto diagnostic = failure(std::move(message));
         diagnostic.severity = core::Severity::warning;
         skipped->push_back(std::move(diagnostic));
     };
-    const auto build = [&](const std::string& owner, const std::span<const Ability> rows) -> std::optional<tactical::UnitAbilityProfile> {
+    const auto build = [&](const std::string& owner, const std::span<const Ability> rows,
+                           std::span<const tactical::SpecialAbilityProfile> handlers = {}) -> std::optional<tactical::UnitAbilityProfile> {
         tactical::UnitAbilityProfile profile;
         profile.type_id = assets::object_type_crc(owner);
         const auto listed = list_entries(rows);
@@ -810,14 +821,78 @@ core::Result<tactical::AbilityTable> land_ability_table(const UnitTables& tables
             // WSD-01 (#5702): a positive sub-frame SELF_DESTRUCT expiration keeps one frame, as the space loader does.
             if (kind == tactical::AbilityKind::self_destruct && entry.expiration_frames == 0
                 && ability.expiration_seconds && ability.expiration_seconds->raw() > 0) entry.expiration_frames = 1;
+            if ((kind == tactical::AbilityKind::fow_reveal_ping || kind == tactical::AbilityKind::targeted_invulnerability)
+                && ability.spawned_projectile_index < tables.projectiles.size()) {
+                const auto& projectile = tables.projectiles[ability.spawned_projectile_index];
+                entry.spawned = projectile_ability_profile(projectile, ability, kind,
+                    damage_types.damage(projectile.damage_type), nullptr, owner);
+            }
             apply_modifiers(entry, ability);
             tactical::UnitAbilityProfile single;
             single.type_id = profile.type_id;
+            if (kind == tactical::AbilityKind::barrage) {
+                if (ability.projectile_index == no_index) continue;
+                entry.barrage_target_type = assets::object_type_crc("Dummy_Barrage_Target");
+                entry.fixed_inaccuracy = ability.fixed_inaccuracy;
+                entry.target_z_offset = ability.target_z_offset.value_or(Fixed{});
+            }
+            if (kind == tactical::AbilityKind::shield_flare) {
+                if (!ability.shield_flare) continue;
+                entry.shield_flare = ability.shield_flare;
+                entry.expiration_frames = std::max(1U, frames(ability.shield_flare->charge_seconds));
+                entry.recharge_at_activation = true;
+            }
+            if (kind == tactical::AbilityKind::maximum_firepower && !entry.gui_activated_ability_name.empty()) {
+                const auto handler = std::find_if(handlers.begin(), handlers.end(), [&](const auto& candidate) {
+                    return candidate.kind == tactical::SpecialAbilityKind::maximum_firepower
+                        && core::iequals(candidate.name, entry.gui_activated_ability_name);
+                });
+                if (handler == handlers.end() || handler->initially_enabled == false || handler->market_purchase_required
+                    || ability.projectile_index == no_index) continue;
+                single.special.push_back(*handler);
+            }
+            if (kind == tactical::AbilityKind::laser_defense) {
+                // WLAB-38, WLD-02: the named handler supplies the active window. Recharge overlaps it.
+                const auto handler = std::find_if(handlers.begin(), handlers.end(), [&](const auto& candidate) {
+                    return candidate.kind == tactical::SpecialAbilityKind::laser_defense
+                        && core::iequals(candidate.name, entry.gui_activated_ability_name);
+                });
+                if (handler == handlers.end() || handler->initially_enabled == false || handler->market_purchase_required) continue;
+                entry.gui_activated_ability_name = handler->name;
+                entry.expiration_frames = handler->defence_duration_frames;
+                entry.recharge_at_activation = true;
+                single.special.push_back(*handler);
+            }
+            if (kind == tactical::AbilityKind::missile_shield) {
+                if (!ability.effective_radius || ability.effective_radius->raw() <= 0 || !entry.expiration_frames) continue;
+                entry.effective_radius = *ability.effective_radius;
+            }
+            if (kind == tactical::AbilityKind::stealth || kind == tactical::AbilityKind::force_cloak) {
+                const auto handler = std::find_if(handlers.begin(), handlers.end(), [&](const auto& candidate) {
+                    return candidate.kind == tactical::SpecialAbilityKind::stealth
+                        && candidate.style == tactical::SpecialActivationStyle::user_input
+                        && core::iequals(candidate.name, entry.gui_activated_ability_name);
+                });
+                if (handler == handlers.end() || !expiration) continue;
+                entry.gui_activated_ability_name = handler->name;
+                entry.expiration_seconds = ability.expiration_seconds.value_or(Fixed{});
+                entry.nested_market_purchase_required = handler->market_purchase_required;
+                entry.nested_market_name = handler->name;
+                single.special.push_back(*handler);
+            }
             single.abilities.push_back(entry);
             if (auto valid = tactical::validate_ability_profile(single); !valid) {
                 note("unit '" + owner + "' ability " + std::string(tactical::to_string(kind))
                     + " needs data this build does not bind on land yet; the kind is not available: " + valid.error().message);
                 continue;
+            }
+            if (!single.special.empty()) {
+                for (const auto& constant : tables.constants.scalars)
+                    if (constant.tag == "Stealth_Detection_Time" && constant.value)
+                        profile.stealth_detection_frames = std::min(frames(constant.value), tactical::max_ability_frames);
+                if (std::none_of(profile.special.begin(), profile.special.end(), [&](const auto& old) {
+                        return old.kind == single.special.front().kind && old.name == single.special.front().name;
+                    })) profile.special.push_back(single.special.front());
             }
             profile.abilities.push_back(std::move(entry));
         }
@@ -827,18 +902,26 @@ core::Result<tactical::AbilityTable> land_ability_table(const UnitTables& tables
     };
     for (const auto& unit : tables.units) {
         if (unit.abilities.empty() && unit.special_abilities.empty() && !unit.force_sensitive) continue;
-        auto profile = build(unit.id, unit.abilities);
-        // WRB-02/05: a passive handler needs no command slot. Keep every other
-        // nested ability (including logical upgrade effects) out of land play.
-        if (!tables.campaign_scene && core::iequals(unit.xml_type, "GroundVehicle"))
-            for (const auto& handler : unit.special_abilities) {
-                if (handler.kind != tactical::SpecialAbilityKind::redirect_blaster || handler.initially_enabled != false) continue;
+        auto profile = build(unit.id, unit.abilities, unit.special_abilities);
+        // Passive impacts follow their own carrier rules. Healing and Sight require a skirmish body.
+        for (const auto& handler : unit.special_abilities) {
+            if (tactical::takes_blaster_damage(handler.kind)) {
+                if (handler.initially_enabled == false && (tables.campaign_scene || !core::iequals(unit.xml_type, "GroundVehicle")
+                    || handler.kind != tactical::SpecialAbilityKind::redirect_blaster)) continue;
                 if (profile && std::any_of(profile->abilities.begin(), profile->abilities.end(), [&](const auto& ability) {
                         return core::iequals(ability.gui_activated_ability_name, handler.name);
                     })) continue; // never satisfy WLAB-11 with an impact handler
-                if (!profile) profile.emplace().type_id = assets::object_type_crc(unit.id);
-                profile->special.push_back(handler);
+            } else {
+                if (tables.campaign_scene || unit.production.upgrade_object) continue;
+                const bool heals = handler.kind == tactical::SpecialAbilityKind::force_healing
+                    && tactical::automatic_ability_style(handler.style, tables.domain, true);
+                const bool sights = handler.kind == tactical::SpecialAbilityKind::force_sight && handler.land_channel
+                    && handler.land_channel->active_frames && handler.land_channel->windup_frames;
+                if (!heals && !sights) continue;
             }
+            if (!profile) profile.emplace().type_id = assets::object_type_crc(unit.id);
+            profile->special.push_back(handler);
+        }
         // LR11-04: even a candidate without abilities may be Force sensitive.
         if (!profile && !unit.force_sensitive) continue;
         if (!profile) profile.emplace().type_id = assets::object_type_crc(unit.id);
@@ -853,6 +936,23 @@ core::Result<tactical::AbilityTable> land_ability_table(const UnitTables& tables
         if (rows.empty()) continue;
         auto profile = build(company.id, rows);
         if (!profile) continue;
+        if (const auto repair = tactical::ability_slot(*profile, tactical::AbilityKind::targeted_repair)) {
+            const auto& name = profile->abilities[*repair].gui_activated_ability_name;
+            const auto handler = std::find_if(company.team_special_abilities.begin(), company.team_special_abilities.end(),
+                [&](const auto& special) { return special.kind == tactical::SpecialAbilityKind::repair && special.land_channel
+                    && core::iequals(special.name, name); });
+            if (handler != company.team_special_abilities.end()) {
+                const auto actor = std::find_if(tables.units.begin(), tables.units.end(), [&](const auto& member) {
+                    return member.land_repairing_frames
+                        && assets::object_type_crc(member.id) == handler->land_channel->team_member;
+                });
+                if (actor != tables.units.end()) {
+                    auto bound = *handler;
+                    bound.land_channel->windup_frames = actor->land_repairing_frames;
+                    profile->special.push_back(std::move(bound));
+                }
+            }
+        }
         // A company that is also a member body already has a profile of that type: the container's rows are the ones used.
         const auto existing = std::find_if(table.profiles.begin(), table.profiles.end(),
             [&](const auto& row) { return row.type_id == profile->type_id; });

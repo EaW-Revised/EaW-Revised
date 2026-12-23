@@ -1196,7 +1196,8 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
     // (the walk below would only stop what it does not run): skip it.
     visit_.clear();
     for (std::size_t index = 0; index < ships_.size(); ++index) {
-        if (land && !population.live_build_clip(index) && ships_[index].running.empty()) continue;
+        if (land && !population.live_build_clip(index) && !population.live_capture_point(index)
+            && ships_[index].running.empty()) continue;
         if (ships_[index].running.empty() && ships_[index].clone.empty()
             && !population.live_ship_emitter_visit(index)) continue;
         visit_.push_back(index);

@@ -68,6 +68,16 @@ void allocation() {
     l = must(f::begin_maintenance(l));
     expect(must(f::category_order(l)).front() == 1, "WGA-75 category share ordering");
 }
+void flush_release() {
+    auto l = seeded();
+    l.last_interval = n(10);
+    l = must(f::reserve(l, request(1, n(20))));
+    l = must(f::flush_category(l, 1));
+    l = must(f::fiscal(l, n(100), n(0), n(10)));
+    // Category 1's unheld 30 leaves it; the 20 its goal holds stays; that 30 is split by the equal shares.
+    expect(l.categories.at(1).cash == n(35) && l.categories.at(2).cash == n(65), "WGA-24 flushed money is redistributed at the fiscal cycle");
+    expect(l.categories.at(1).available_cash == n(15) && l.categories.at(2).available_cash == n(65), "WGA-24 flush keeps goal holdings");
+}
 void reservations() {
     auto l = seeded();
     l.last_interval = n(10);
@@ -327,7 +337,7 @@ void diagnostics() {
 }
 }
 int case_galactic_ai_funding_tests() {
-    try { allocation(); reservations(); spending(); fiscal_and_templates(); tactical(); diagnostics(); }
+    try { allocation(); flush_release(); reservations(); spending(); fiscal_and_templates(); tactical(); diagnostics(); }
     catch (const std::exception& e) { std::cerr << "Unexpected: " << e.what() << '\n'; return 1; }
     return failures == 0 ? 0 : 1;
 }

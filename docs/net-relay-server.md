@@ -526,9 +526,10 @@ refuses all of them.
   principal.
 * **Lock** is Start: pending reservations are dropped, nothing new may attach or
   reserve, and the directory hides the row (its heartbeat can no longer clear the
-  flag). From then on a lost member connection **holds** its seat for
-  `room_hold_timeout_ms` (default 5 minutes), then marks it left. A started room
-  with nobody attached or held ends.
+  flag). From then on a lost member connection **holds** its seat with no time
+  limit while any member is attached (legacy EAWR-11147). A started room with nobody
+  attached waits `room_hold_timeout_ms` (default 5 minutes) for a held seat, then
+  marks it left and ends.
 * **Reattach** (after Lock only) binds a new connection to a held seat when the
   member capability **and** identity match, issues fresh TURN credentials and
   revokes the replaced ones. A still-bound old connection (half open) is taken

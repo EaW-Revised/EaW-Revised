@@ -286,6 +286,7 @@ void test_priority_scan() {
     test_serial_attack_point_retarget();
     test_member_service_prefix();
     test_team_target_loss();
+    test_held_member_find();
     test_same_target_share_cell();
     test_direct_attack_approach();
     const auto run_case = [](std::vector<tactical::UnitState> enemies, const bool shaped = false, const bool custom = false) {
@@ -301,7 +302,8 @@ void test_priority_scan() {
         if (custom) table.footprints = {{frigate_type, tactical::SpaceLayer::frigate, units(5), units(5), units(5)}};
         auto guns = combat();
         if (shaped) for (auto& profile : guns.profiles) {
-            if (profile.type_id == frigate_type) profile.collision = tactical::CollisionBox{at(-80, -5, -5), at(80, 5, 5)};
+            // A long model: its length lies along model Y, the bow/stern axis (AT-10's single-axis X).
+            if (profile.type_id == frigate_type) profile.collision = tactical::CollisionBox{at(-5, -80, -5), at(5, 80, 5)};
         }
         auto created = tactical::TacticalSession::create(setup, sensors(), durability(), table, std::nullopt, guns);
         expect(static_cast<bool>(created), "C-05: the session builds");

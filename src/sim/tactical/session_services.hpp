@@ -7,8 +7,9 @@ namespace eawr::sim::tactical::session_detail {
 
 [[nodiscard]] std::string command_context(const CommandKey& key);
 
+// MV-51: a point the squadron flies to is held to `box`'s move bounds.
 void apply_squadron_order(SquadronState& state, const CommandPayload& payload, const math::Vec3& position,
-    const SquadronTable& table);
+    const SquadronTable& table, const MapBox& box = MapBox{});
 // FO-03: the squadron flies to where the target of its attack order was last seen. A buzz approach keeps its base
 // target as well, but under a move order (FS-23).
 [[nodiscard]] inline bool seeks_lost_target(const Order& order, const SquadronState& state) noexcept {

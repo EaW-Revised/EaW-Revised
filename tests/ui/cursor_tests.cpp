@@ -137,6 +137,16 @@ void states() {
     state.dragging = true;
     check("POINTER_DRAG_SELECT_MODE");
     state = {};
+    {
+        auto garrison = state;
+        garrison.garrison_in = true;
+        expect(ui::battle_cursor(garrison) == "POINTER_GARRISON_IN", "CU-16: entry pointer");
+        garrison.ctrl = true;
+        expect(ui::battle_cursor(garrison) != "POINTER_GARRISON_IN", "CU-16: a modifier keeps its own pointer");
+        garrison.ctrl = false;
+        garrison.garrison_out = true;
+        expect(ui::battle_cursor(garrison) == "POINTER_GARRISON_OUT", "CU-16: release pointer");
+    }
     state.repair = true;
     check("POINTER_REPAIR_HARDPOINT");
 }

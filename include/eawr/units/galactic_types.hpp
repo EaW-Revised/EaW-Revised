@@ -171,9 +171,9 @@ struct GalacticEconomicTable {
 // No tactical table construction, models, game constants or simulation side effects.
 // A type with none of the galactic tags the table tracks is left out. `always_include` names types a campaign
 // refers to (starting forces, special production): they resolve by name in FoC whatever tags they carry,
-// so they enter the table with the omission defaults.
+// so they enter the table with the omission defaults. With `only_included` the table holds those names alone.
 [[nodiscard]] GalacticTypeTable galactic_type_table(const data::Catalog& catalog, bool include_planets = false,
-    std::span<const std::string> always_include = {});
+    std::span<const std::string> always_include = {}, bool only_included = false);
 [[nodiscard]] std::array<std::uint8_t, 32> galactic_content_identity(const GalacticTypeTable& table);
 
 } // namespace eawr::units

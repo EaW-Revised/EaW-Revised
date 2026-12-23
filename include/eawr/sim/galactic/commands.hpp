@@ -58,6 +58,7 @@ inline constexpr std::uint16_t story_battle_speech_done = 66; // WST-121: a stor
 inline constexpr std::uint16_t story_escape = 67; // WST-122: Escape during a story battle's cinematic (next free after 65)
 inline constexpr std::uint16_t story_land_mission_begin = 68; // WST-123: Begin on a story land mission's banner (next free after 65)
 inline constexpr std::uint16_t tray_refresh = 69; // docs/ui/tray-lua-api.md: ask the seat's tray scripts to apply their choice again (SK allocation 12-10)
+inline constexpr std::uint16_t seat_kick = 70; // #11147: the host removed a departed player
 } // namespace session_opcodes
 
 // Galactic-layer opcodes, coordinator-reserved as one block: additions below, remaining IDs kept for the
@@ -116,6 +117,13 @@ struct BattleSummaryAcknowledge {
 // The envelope identifies the affected seat; no player may remove another seat.
 struct SeatLeave { friend bool operator==(const SeatLeave&, const SeatLeave&) = default; };
 struct SeatRejoin { friend bool operator==(const SeatRejoin&, const SeatRejoin&) = default; };
+// #11147 (project rule): the host removed the person who played `seat`, a departed human seat. The envelope is the host's own
+// seat; who the host is, is checked where the command is admitted from the network. It changes no state: the seat stays
+// free, and every peer learns of the removal at the same tick.
+struct SeatKick {
+    SeatId seat{};
+    friend constexpr bool operator==(const SeatKick&, const SeatKick&) noexcept = default;
+};
 // WGS-P10 (project rule, legacy #7869): a human seat that joins a loaded multiplayer save. Part of the load
 // prologue only (like PostLoadFixup), never admitted from a peer: the envelope's seat is the NEW seat id
 // (above every existing id), the payload names the faction it plays, its lobby slot and its human side.
@@ -468,7 +476,7 @@ using CommandPayload =
         PrepareBlackMarket, BuyBlackMarket, PrepareGalacticAbility, ExecutePreparedAbility, CancelGalacticAbility,
         LaunchFromSurface, LaunchFleet, TransferSurface, SetFleetPathfinder, TransferFleetMembers, BattleSummaryAcknowledge, InvasionAccept, DeployGroundAbility, SetGroundLayout, LandUnits, GuiClick, CorruptionDialogOpened, DebugConsoleCommand,
         StorySpeechDone, ConflictZoomDone, PendingBattleRetreat, StoryBattleSpeechDone, StoryEscape, StoryLandMissionBegin,
-        TrayRefresh>;
+        TrayRefresh, SeatKick>;
 
 struct CommandOrderKey {
     std::uint64_t tick{};

@@ -137,11 +137,14 @@ private:
     void load_special_corrupt(UnitType& unit, sim::tactical::SpecialAbilityProfile& special, const AbilityFields& child_text);
     void load_special_laser_defense(UnitType& unit, sim::tactical::SpecialAbilityProfile& special, const AbilityFields& child_text);
     void load_special_redirect(UnitType& unit, sim::tactical::SpecialAbilityProfile& special, const AbilityFields& child_text);
-    bool load_special_ability(UnitType& unit, const std::string& name, const AbilityFields& child_text);
+    bool load_special_ability(UnitType& unit, const std::string& name, const AbilityFields& child_text,
+        bool land_body = false);
     void load_bonus_abilities(Object& object, UnitType& unit, const std::string& name, const AbilityFields& child_text);
     void load_nested_abilities(Object& object, UnitType& unit);
-    void load_land_income_abilities(Object& object, UnitType& unit);
+    void load_land_nested_abilities(Object& object, UnitType& unit);
+    [[nodiscard]] std::uint32_t land_ability_clip_frames(const UnitType&, Object&, std::string_view clip) const;
     void load_land_reflectors(Object& object, UnitType& unit);
+    void load_land_attacks(Object& object, UnitType& unit);
     void load_land_weapon_swap(Object& object, UnitType& unit); // WLAB-71 (#3239)
 
     // #530 (docs/behaviour/space-purchasing.md PU-10 to PU-21, PU-31): what a station builds for
@@ -164,8 +167,9 @@ private:
 
     // L2a (#1450): a land company object into tables_.land_companies; land loads only.
     void load_land_company(Object& object, bool starting_unit = false);
+    void load_land_placement_body(Object& object); // #10887
     void name_land_release_roots();
-    LandLandingData land_landing(Object& company_object, const std::string& company_id);
+    LandLandingData land_landing(Object& company_object, const std::string& company_id, Object* cargo);
     void load_landing_target(Object& lander, LandLandingData& landing);
     void load_land_body(Object& object, UnitType& unit, bool landing_target);
     void load_land_company_production(Object& object, Production& production);

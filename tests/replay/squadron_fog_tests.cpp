@@ -810,6 +810,51 @@ void test_story_ally_shares_fog() {
     expect(restored.state_sha256() == session.state_sha256(), "V-04: the restored battle reaches the same world");
 }
 
+// WST-42 ENABLE_FOW in a story battle: off, nothing is fogged for any player; the switch is saved with the battle; on again,
+// the grids are as the revealers marked them.
+void test_story_fog_switch() {
+    tactical::TacticalSetup setup;
+    setup.seed = 405;
+    setup.players = {{1, 0, 1, tactical::player_flag_commandable}, {2, 1, 2, tactical::player_flag_commandable}};
+    setup.units = {unit(1, tartan_type, 1, at(0, 0)), unit(2, tartan_type, 2, at(-4000, 4000))};
+    setup.story = tactical::StoryBattleSetup{};
+    const eawr::sim::InlineExecutor executor;
+    const auto fog = [](bool off, std::uint64_t tick, std::uint64_t sequence) {
+        return tactical::PlayerCommand{{tick, 1, sequence}, {}, tactical::ScriptStoryPayload{tactical::StoryCommand::fog, 0, off}};
+    };
+    auto created = tactical::TacticalSession::create(setup, sensors(), durability(), {}, coruscant());
+    expect(static_cast<bool>(created), "WST-42: the story battle creates");
+    if (!created) return;
+    auto& session = created.value();
+    const auto step_to = [&](tactical::TacticalSession& battle, std::uint64_t tick) {
+        while (battle.completed_tick() < tick) if (!battle.step(executor)) { expect(false, "WST-42: the battle steps"); return; }
+    };
+    const auto sees_enemy = [](const tactical::TacticalSession& battle) {
+        for (const auto& instance : battle.snapshot()->instances())
+            if (instance.entity_id == 2) return (instance.visible_to & 1U) != 0;
+        return false;
+    };
+    step_to(session, 10);
+    expect(!sees_enemy(session) && !session.fog_cells()->revealed(0, at(-4000, 4000)), "WST-42: the enemy starts fogged");
+    expect(static_cast<bool>(session.submit(fog(true, 10, 0))), "WST-42: ENABLE_FOW 0 submits");
+    step_to(session, 12);
+    expect(sees_enemy(session) && session.fog_cells()->revealed(0, at(4000, -4000)) && session.fog_cells()->fully_revealed(1)
+            && session.fog_cells()->fully_revealed(2),
+        "WST-42: with the fog off nothing is fogged for any player");
+    const auto saved = session.save_checkpoint_state();
+    auto restored = std::move(tactical::TacticalSession::create(setup, sensors(), durability(), {}, coruscant())).value();
+    expect(saved && restored.load_checkpoint_state(saved.value()) && restored.state_sha256() == session.state_sha256()
+            && restored.fog_cells()->fully_revealed(1),
+        "WST-42: the switch is saved and restored with the battle");
+    for (auto* battle : {&session, &restored}) {
+        expect(static_cast<bool>(battle->submit(fog(false, 12, 1))), "WST-42: ENABLE_FOW 1 submits");
+        step_to(*battle, 14);
+    }
+    expect(!sees_enemy(session) && !session.fog_cells()->revealed(0, at(-4000, 4000)) && !session.fog_cells()->fully_revealed(1),
+        "WST-42: on again, the grids are as the revealers marked them");
+    expect(restored.state_sha256() == session.state_sha256(), "WST-42: the restored battle reaches the same world");
+}
+
 void test_dense_and_multisample() {
     const std::vector<tactical::Player> players{{rebel, 0, 1, tactical::player_flag_commandable},
         {empire, 1, 2, tactical::player_flag_commandable}};
@@ -920,6 +965,7 @@ int main() {
     test_reveal_owner_transfer();
     test_team_change_regroups_circles();
     test_story_ally_shares_fog();
+    test_story_fog_switch();
     test_dense_and_multisample();
     test_validation();
     test_replay();

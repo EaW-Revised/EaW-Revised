@@ -1,6 +1,7 @@
 #pragma once
 
 #include "space_populate.hpp"
+#include "land_point_models.hpp"
 #include "shader_activation_owner.hpp"
 #include "eawr/assets/assets.hpp"
 #include "eawr/scene/scene.hpp"
@@ -9,6 +10,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 // Private asset lookup helpers shared by the space population files.
 namespace eawr::presentation::godot_backend {
@@ -83,8 +85,10 @@ struct SpacePopulation::ComposeOwner final {
 // Shared by the initial debug ship and every prepared or appended live slot.
 [[nodiscard]] inline scene::SpacePlacementDecision classify_composed_unit(const scene::Placement& placement,
     const data::EffectiveObject& object, const scene::ObjectResolver& resolve, const bool ability_proxy_owner = false,
-    const float mesh_detail = 1.0F) {
-    return scene::classify_live_unit(placement, scene::live_unit_tags(object, resolve), ability_proxy_owner, mesh_detail);
+    const float mesh_detail = 1.0F, const assets::MapKind kind = assets::MapKind::space) {
+    auto tags = scene::live_unit_tags(object, resolve);
+    if (kind == assets::MapKind::land) tags = land_model_tags(placement, std::move(tags));
+    return scene::classify_live_unit(placement, std::move(tags), ability_proxy_owner, mesh_detail);
 }
 
 namespace space_populate_detail {

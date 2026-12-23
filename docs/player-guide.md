@@ -41,6 +41,8 @@ rendering on Ubuntu 24.04, not yet on a range of graphics cards. Reports from re
 - **Data:** the folder stays read-only-safe; settings, saves and the extracted fonts live under `~/.local/share/godot/app_userdata/`
   and the last run report under `~/.local/state/eaw-revised/`.
 - The launcher inside the AppImage updates the AppImage in place when a newer release is published.
+- **Wayland (GNOME and others):** the launcher starts the game with `MESA_VK_WSI_DEBUG=nowlts`. This setting stops a freeze of the
+  game's picture seen with Intel graphics (Mesa driver) on GNOME 50. If you set `MESA_VK_WSI_DEBUG` yourself, your value is used instead.
 
 ## Disc and GOG editions
 

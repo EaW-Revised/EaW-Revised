@@ -910,9 +910,18 @@ EawrLanLobby::Snapshot EawrLanLobby::snapshot() const {
                 for (int i = 0; i < list->get_item_count(); ++i) shot.campaigns.push_back(utf8(list->get_item_text(i)));
         }
     }
+    if (state_ && page_ == Page::staging && state_->dialog) {
+        if (auto* frame = Object::cast_to<Control>(state_->dialog->frame->find_child("EawrCampaignPreviewFrame", false, false));
+            frame != nullptr && frame->is_visible()) {
+            shot.galaxy_preview = state_->galaxy_campaign;
+            // The component's planet layer is its last child.
+            shot.galaxy_dots = static_cast<std::size_t>(frame->get_child(frame->get_child_count() - 1)->get_child_count());
+        }
+    }
     if (state_ && page_ == Page::staging && !impl.host) {
         if (const auto* name = EAWR_CONTROL(EawrUiLabel, "EAWR_JOINER_MAP_NAME")) shot.drawn_map = utf8(name->get_text());
-        shot.preview_visible = state_->preview && state_->preview->is_visible() && state_->preview->get_texture().is_valid();
+        shot.preview_visible = !shot.galaxy_preview.empty()
+            || (state_->preview && state_->preview->is_visible() && state_->preview->get_texture().is_valid());
         if (const auto* summary = EAWR_CONTROL(EawrUiList, "IDC_STAGING_MAP_LIST")) {
             shot.settings_read_only = summary->is_visible() && summary->get_item_count() > 0;
             for (int i = 0; i < summary->get_item_count(); ++i) {

@@ -4,9 +4,11 @@
 #include "eawr/presentation/skin_pose_profile.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <span>
 #include <memory>
 #include <unordered_map>
@@ -113,6 +115,112 @@ private:
     std::unordered_map<const animation::BonePose*, std::shared_ptr<const Palette>> palettes_;
 };
 
+// Content-keyed sharing of immutable palettes (#3858). Thousands of entities start from the same bind pose; each used to keep
+// its own palette and model-transform vectors (about 7 KB each). The key is the pose's bytes, not a pointer or an owner, so
+// nothing it names can go away or be reused under it: a hit means the bytes of every field the conversion reads are equal,
+// compared in full against the stored copy of those fields (the hash only picks the bucket). The table holds weak references;
+// a palette lives as long as an entity retains it, and its entry is swept once nobody does.
+template <typename Transform>
+class SkinPoseIntern final {
+public:
+    using Palette = SkinPosePalette<Transform>;
+    struct KeyBone final {
+        animation::Matrix skin{};
+        animation::Matrix model{};
+        bool visible{true};
+    };
+    using Hasher = std::uint64_t (*)(std::span<const KeyBone>);
+
+    explicit SkinPoseIntern(const Hasher hasher = &content_hash) : hasher_(hasher) {}
+
+    // Null for a pose with a non-finite matrix (nothing is retained then).
+    template <typename Convert>
+    [[nodiscard]] std::shared_ptr<const Palette> acquire(const std::span<const animation::BonePose> bones, Convert&& convert) {
+        if (!valid_skin_pose(bones)) return {};
+        scratch_.resize(bones.size());
+        for (std::size_t index = 0; index < bones.size(); ++index) {
+            scratch_[index].skin = bones[index].skin_asset;
+            scratch_[index].model = bones[index].model_asset;
+            scratch_[index].visible = bones[index].visible;
+        }
+        const std::uint64_t hash = hasher_(scratch_);
+        auto& bucket = buckets_[hash];
+        for (auto entry = bucket.begin(); entry != bucket.end();) {
+            const auto held = entry->lock();
+            if (!held) {
+                entry = bucket.erase(entry);
+                continue;
+            }
+            if (same(held->key, scratch_)) return std::shared_ptr<const Palette>(held, &held->palette);
+            ++entry;
+        }
+        auto next = std::make_shared<Keyed>();
+        store_skin_pose(bones, next->palette.palette, next->palette.model_transforms, convert);
+        next->key = scratch_;
+        bucket.push_back(next);
+        if (++inserted_ >= sweep_at_) sweep();
+        return std::shared_ptr<const Palette>(next, &next->palette);
+    }
+
+    // Entries whose palette nobody retains any more.
+    [[nodiscard]] std::size_t live() const {
+        std::size_t count = 0;
+        for (const auto& [hash, bucket] : buckets_)
+            for (const auto& entry : bucket) count += entry.expired() ? 0 : 1;
+        return count;
+    }
+    [[nodiscard]] std::size_t entries() const {
+        std::size_t count = 0;
+        for (const auto& [hash, bucket] : buckets_) count += bucket.size();
+        return count;
+    }
+
+private:
+    struct Keyed final {
+        Palette palette;
+        std::vector<KeyBone> key;
+    };
+    static bool same(const std::vector<KeyBone>& left, const std::vector<KeyBone>& right) {
+        if (left.size() != right.size()) return false;
+        // Bytes, not ==: -0 and +0 compare equal but convert to different uploads.
+        for (std::size_t index = 0; index < left.size(); ++index) {
+            using Bits = std::array<std::uint32_t, 16>;
+            if (std::bit_cast<Bits>(left[index].skin) != std::bit_cast<Bits>(right[index].skin)
+                || std::bit_cast<Bits>(left[index].model) != std::bit_cast<Bits>(right[index].model)
+                || left[index].visible != right[index].visible) return false;
+        }
+        return true;
+    }
+    static std::uint64_t content_hash(const std::span<const KeyBone> bones) {
+        std::uint64_t hash = 0xcbf29ce484222325ULL ^ bones.size();
+        const auto mix = [&hash](const float value) {
+            hash ^= std::bit_cast<std::uint32_t>(value);
+            hash *= 0x100000001b3ULL;
+            hash ^= hash >> 29;
+        };
+        for (const auto& bone : bones) {
+            for (const float value : bone.skin) mix(value);
+            for (const float value : bone.model) mix(value);
+            mix(bone.visible ? 1.0F : 0.0F);
+        }
+        return hash;
+    }
+    void sweep() {
+        for (auto bucket = buckets_.begin(); bucket != buckets_.end();) {
+            std::erase_if(bucket->second, [](const std::weak_ptr<Keyed>& entry) { return entry.expired(); });
+            bucket = bucket->second.empty() ? buckets_.erase(bucket) : std::next(bucket);
+        }
+        inserted_ = 0;
+        sweep_at_ = std::max<std::size_t>(4096, 2 * entries());
+    }
+
+    Hasher hasher_;
+    std::vector<KeyBone> scratch_;
+    std::unordered_map<std::uint64_t, std::vector<std::weak_ptr<Keyed>>> buckets_;
+    std::size_t inserted_{};
+    std::size_t sweep_at_{4096};
+};
+
 inline void skin_palette_changes(const std::span<const animation::Matrix> previous,
     const std::span<const animation::Matrix> next, std::vector<std::uint8_t>& changes, const bool force) {
     const bool replaced = force || previous.size() != next.size();
@@ -137,6 +245,26 @@ bool cache_skin_pose(Poses& poses, const Entity entity, const Asset asset,
     const bool replaced = pose.asset_id != asset;
     pose.asset_id = asset;
     store_skin_pose(bones, pose.palette, pose.model_transforms, std::forward<Convert>(convert), changes, replaced);
+    return true;
+}
+
+// The retention step of a renderer's unbatched pose set (#3858). An entity's first pose is retained shared: `prepared`
+// receives it and the caller's bind stores it. Every later pose is written into that entity's own buffers, so no other
+// entity can see the change. False for a non-finite pose, which retains nothing.
+template <typename Poses, typename Transform, typename Entity, typename Asset, typename Convert>
+[[nodiscard]] bool retain_skin_pose(Poses& poses, SkinPoseIntern<Transform>& intern, const Entity entity, const Asset asset,
+    const std::span<const animation::BonePose> bones, Convert&& convert,
+    std::shared_ptr<const SkinPosePalette<Transform>>& prepared, std::vector<std::uint8_t>* changes = nullptr) {
+    const auto retained = poses.find(entity);
+    if (retained == poses.end()) {
+        prepared = intern.acquire(bones, convert);
+        return static_cast<bool>(prepared);
+    }
+    // A live turret/clip may follow a shared pose. Compare against the palette actually submitted, preserving the
+    // ordinary retained buffers.
+    if (retained->second.prepared) retained->second.palette = retained->second.active_palette();
+    if (!cache_skin_pose(poses, entity, asset, bones, convert, changes)) return false;
+    poses.at(entity).prepared.reset();
     return true;
 }
 

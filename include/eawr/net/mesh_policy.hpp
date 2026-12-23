@@ -127,6 +127,10 @@ public:
     // closures to removed seats are excluded; losing a survivor fails closed.
     void pair_lost(PeerIndex a, PeerIndex b);
     void settled();
+    // The players chose to play on without these seats and nobody this seat hears reaches them (#11147, Keep the seat
+    // open): their reports no longer count, their departure may be proposed before the repair window is over, as long as no
+    // surviving seat reaches them, and it is confirmed once every other seat has pledged. Replaces the set of an earlier call.
+    void release(MeshSeats seats);
     MeshLossState state() const { return state_; }
     MeshLossState state(Time now) { advance(now); return state_; }
     // Use state(now) for polling; a bare state() read does not advance time.
@@ -138,7 +142,7 @@ private:
     Time monotonic(Time now);
     MeshSeats fresh_reports(Time now) const;
     PeerIndex self_{};
-    MeshSeats active_{}, received_{}, acknowledged_{};
+    MeshSeats active_{}, received_{}, acknowledged_{}, released_{};
     std::uint64_t incident_{};
     Time started_{}, changed_{}, deadline_{}, last_now_{};
     std::array<MeshLinkReport, max_match_seats> reports_{};

@@ -261,7 +261,7 @@ core::Result<void> validate_combat(const CombatTable& table) {
                     return invalid(name + "invalid manual turret of weapon " + std::to_string(weapon.hardpoint));
                 }
             }
-            std::vector<const std::optional<ShotProfile>*> shots{&weapon.shot, &weapon.ability_shot, &weapon.barrage_shot, &weapon.charged_shot};
+            std::vector<const std::optional<ShotProfile>*> shots{&weapon.shot, &weapon.ability_shot, &weapon.barrage_shot, &weapon.maximum_firepower_shot, &weapon.charged_shot};
             TypeId previous_holder{};
             for (const auto& override : weapon.lucky_shots) {
                 if (override.holder <= previous_holder || !override.shot) return invalid(name + "invalid holder projectile override");
@@ -471,6 +471,7 @@ std::string_view to_string(const CombatEventKind kind) noexcept {
     case CombatEventKind::point_defence_zap: return "point_defence_zap";
     case CombatEventKind::heal_pulse: return "heal_pulse";
     case CombatEventKind::combat_modifier_applied: return "combat_modifier_applied";
+    case CombatEventKind::sourced_damage: return "sourced_damage";
     }
     return "unknown";
 }
@@ -581,6 +582,14 @@ void append_combat(std::vector<std::uint8_t>& bytes, const CombatState& state) {
         if (state.weapons[slot].next_muzzle == 0) continue;
         sim::detail::append_u32(bytes, static_cast<std::uint32_t>(slot + 1));
         sim::detail::append_u32(bytes, state.weapons[slot].next_muzzle);
+    }
+    // T-10: a weapon handoff or a missing formation follows a zero (never a muzzle pair's first
+    // word), so a unit without either hashes as before.
+    if (state.handed_target != invalid_entity_id || state.handed_hardpoint != no_hardpoint || state.formationless) {
+        sim::detail::append_u32(bytes, 0U);
+        sim::detail::append_u64(bytes, state.handed_target);
+        sim::detail::append_u32(bytes, state.handed_hardpoint == no_hardpoint ? 0U : state.handed_hardpoint + 1U);
+        sim::detail::append_u32(bytes, state.formationless ? 1U : 0U);
     }
 }
 

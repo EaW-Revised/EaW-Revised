@@ -249,6 +249,12 @@ public:
     [[nodiscard]] std::string_view command_bar_movie_speech() const;
     void write_command_bar_movie_report(std::ostream&) const;
     [[nodiscard]] std::string localized_text(std::string_view key, std::string_view fallback) const;
+    // WGUI-115: queues a script's Game_Message as urgent advisor text: the key's localized text, or the key itself when the text
+    // files have no entry for it.
+    void advisor_message(std::string_view key);
+    // Runs the advisor popup for one frame; true when a new line's popup opened, for its sound. `seconds_per_character` is
+    // GameConstants Advisor_Hint_Duration.
+    [[nodiscard]] bool service_advisor(double seconds, double seconds_per_character);
     // The host saw `event` reach the world (it passed the GUI and the policy).
     void world_input(const godot::Ref<godot::InputEvent>& event);
     // #425: the command bar's unit cards; null before build() or when the shell has no card slots.
@@ -269,6 +275,7 @@ public:
         bool outline{};
         double line_height{};
         double back_width{};
+        double text_offset_x{}, text_offset_y{}; // the text component's Text_Offset, y up
         godot::Ref<godot::Texture2D> back; // null: no blank texture; a plain dark panel stands in
         godot::Color back_colour{1, 1, 1, 1};
     };
@@ -368,6 +375,8 @@ public:
     void set_time_handlers(TimeHandlers handlers);
     void set_order_handler(std::function<void(std::string_view)> handler);
     void set_movie_handler(std::function<void()> handler);
+    // WST-37: told the authored name of each command-bar control the player clicks (the story plots listen by name).
+    void set_click_listener(std::function<void(const std::string&)> listener);
     // The options button (b_option_t, tooltip TEXT_BUTTON_MAIN_MENU): what a press does, the in-game menu.
     // Without a handler the press only counts.
     void set_options_handler(std::function<void()> handler);

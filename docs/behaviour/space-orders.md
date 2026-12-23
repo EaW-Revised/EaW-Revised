@@ -71,9 +71,14 @@ guard differ from a move only for craft.
   has approach distance zero.
 - **OR-04** (research E452-07, E452-11, E452-19) The unit is in range when its planar distance to
   the target's aim point is at most its attack distance plus the target extent, inclusive: A-04's test and aim point
-  (the target's live targetable hardpoint nearest the unit, else its position). A hardpoint aim
+  (the target's live targetable hardpoint nearest the unit, else its position). The attack distance here is the
+  targeting attack range, `Targeting_Max_Attack_Distance` x (1 + the unit's fire-range bonus) (WFR-01; debug build: the
+  formation's in-range, shortened-path and attack-move tests call the targeting own-reach test); OR-03's approach
+  distance takes the bare `Targeting_Max_Attack_Distance`. A hardpoint aim
   adds the soft radius. A centre aim adds the hard X extent when the absolute cosine of the
-  target's facing and incoming bearing exceeds 0.7071, otherwise its hard Y extent (AT-10).
+  target's facing and incoming bearing exceeds 0.7071, otherwise its hard Y extent (AT-10), in
+  their single-axis form: a model-box ship's length half bow-on, its beam half beam-on (A-07).
+  OR-03's approach distance reads the pair form (AV-05), as in the debug build.
   FoC also rejects a
   unit closer than `Targeting_Min_Attack_Distance`; no M2 ship authors it and it is not loaded.
 - **OR-05** (research E452-07, E452-08, E452-09) A mapping of a unit: when it is in range it holds,
@@ -94,7 +99,8 @@ guard differ from a move only for craft.
   nominal, +5, -5, through +90, -90 degrees, at most 37 candidate queries. An empty result
   retains the existing AV-19 planner fallback: a guard's range can be smaller than the hulls
   around it, leaving no open point on its ring. An open result keeps the approach destination
-  on the attack ring. Slot queries run in the existing per-layer search lanes,
+  on the attack ring. A clear candidate off the map (MV-52) is not taken, as the debug build's arc placement tests
+  each clear candidate on the map. Slot queries run in the existing per-layer search lanes,
   before an immediate or sliced path search, without changing planning barriers or cadence.
   This does not reproduce group arc layout or the smaller signed-ring fallback (OR-U1).
 - **OR-06** (research E452-10, E452-11, E452-22) The first mapping runs with the order and plans
@@ -147,7 +153,8 @@ guard differ from a move only for craft.
   owner last saw it plus the unit's own place from it: the offset of its approach slot from the
   predicted position it was mapped on (OR-05, OR-28), or of where the unit stood when the order
   found it in range. Each mapping sets that offset; the target moving in sight does not. Once the
-  unit's movement has ended within 40 units of that point in the plane, the order becomes a move to
+  unit's movement has ended less than 40 units from that point in the plane (a strict test: exactly 40 keeps
+  the order; debug build), the order becomes a move to
   where the unit stands and the unit drops its attack target. Further away it plans a move there.
   An order given on a target its owner does not see is mapped on where that target is, and that is
   also its first last seen position (debug build: the formation's record is empty on its first
@@ -277,7 +284,9 @@ Evidence tags HO-nn are opaque IDs from the FoC debug build; their map stays pri
   target's hardpoint as for any attack on the unit. FoC picks the standing hardpoint whose type has the
   attacker's lowest priority, the nearest on a tie, and the nearest one for an attacker with no
   priorities; the remake takes the nearest live targetable hardpoint from the shooter (W-rules,
-  OR-U7).
+  OR-U7). An object without a locomotor keeps the hardpoint it took with its scanned target
+  (space-weapon-fire T-09). A ship holds the pick and hands it to its weapon hardpoints, and picks
+  again through its formation when it is destroyed (space-weapon-fire T-10).
 - **OR-25** (research HO-07, HO-08, HO-09, HO-18) A weapon ordered at a hardpoint aims at that
   hardpoint's position and nowhere else: it fires only when the planar range reaches it and the shot's
   led point is inside its firing arc. A hardpoint no weapon can bear on is not fired at, and FoC
@@ -326,7 +335,8 @@ Evidence tags HO-nn are opaque IDs from the FoC debug build; their map stays pri
 - **C-08** (OR-20, OR-25) A shooter ordered to attack the hardpoint abeam on a target with three
   standing hardpoints fires every shot at that hardpoint, though the one amidships is nearer.
 - **C-09** (OR-23, OR-24) When the ordered hardpoint of C-08 is destroyed the shooter keeps its attack
-  on the unit and its shots go to the nearest standing hardpoint.
+  on the unit and its shots go to the nearest standing hardpoint (a ship: the one it then holds and
+  hands to its weapons, space-weapon-fire T-10).
 - **C-10** (OR-25) A hardpoint outside every weapon's firing arc is not fired at, and the shooter fires
   at no other hardpoint of that target.
 - **C-11** (OR-21) An attack naming a hardpoint the target's type lacks, or one already destroyed, is

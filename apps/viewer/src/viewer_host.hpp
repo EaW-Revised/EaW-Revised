@@ -193,6 +193,13 @@ private:
     // The campaign prepared ahead of Start (solo_preparation.hpp); every other start cancels it first.
     std::shared_ptr<class SoloPreparation> solo_preparation_;
     void cancel_solo_preparation();
+    void cancel_early_preparations(); // the campaign's and the skirmish's: every start but the two screens' own Start
+    // The single-player skirmish prepared ahead of Start (skirmish_early_prepare.hpp): offered every setup-screen frame, handed
+    // to the battle at Start; any other start, and any screen but the setup screen, cancels it.
+    std::shared_ptr<class SkirmishPreparation> skirmish_preparation_;
+    std::shared_ptr<struct SkirmishHandoff> pending_early_skirmish_;
+    void cancel_skirmish_preparation();
+    void offer_skirmish_preparation();
     bool saved_loading_prepared_{};
     bool saved_battle_from_front_end_{};
     // MNU-41: the Load Game page chose a recording; the replay mode takes the window over.

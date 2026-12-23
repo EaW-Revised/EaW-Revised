@@ -7,6 +7,7 @@
 #include "eawr/core/text.hpp"
 
 #include "eawr/presentation/ui/command_sink.hpp"
+#include "eawr/presentation/ui/land_spread.hpp"
 #include "eawr/presentation/ui/world_ui.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/skirmish/start.hpp"
@@ -452,7 +453,7 @@ void BattleInput::refresh_abilities(const LiveSessionView& live) {
     // RG-03: unsupported authored abilities retain their disabled button and a reason.
     for (auto& button : ability_bar_.buttons) {
         // AB-09: active plus blocked has neither a ready unit nor an all-active group.
-        if (live.options().land && (button.ability == ui::ability_index("HUNT") || button.ability == ui::ability_index("DEPLOY"))
+        if (live.options().land && ui::land_toggle_kind(button.ability) != sim::tactical::AbilityKind::none
             && (!ability_state_ || !ability_commands_ || !ui::ability_click(button, false, state))) button.disabled = true;
         for (const auto& unit : card_units_) {
             if (std::find(button.units.begin(), button.units.end(), unit.id) == button.units.end()) continue;
@@ -498,14 +499,13 @@ bool BattleInput::ability_click(const std::size_t index, const bool right, const
     // A refresh can move a different ability under a stale release.
     const auto manual_toggle = [&] {
         return live.options().land && index < ability_bar_.buttons.size()
-            && (ability_bar_.buttons[index].ability == ui::ability_index("HUNT")
-                || ability_bar_.buttons[index].ability == ui::ability_index("DEPLOY"))
+            && ui::land_toggle_kind(ability_bar_.buttons[index].ability) != sim::tactical::AbilityKind::none
             ? std::optional{ability_bar_.buttons[index].ability} : std::nullopt;
     };
     const auto manual = manual_toggle();
     refresh_cards(live);
     if (index >= ability_bar_.buttons.size() || manual != manual_toggle()) return false;
-    // Both land switches are manual. A refused press must leave other targeting intact.
+    // Land switches are manual. A refused press must leave other targeting intact.
     if (manual && (right || !ability_state_ || !ability_commands_ || ability_bar_.buttons[index].disabled)) return false;
     const ui::AbilityState& state = ability_state_ != nullptr ? *ability_state_ : ready_abilities_;
     const auto request = ui::ability_click(ability_bar_.buttons[index], right, state);

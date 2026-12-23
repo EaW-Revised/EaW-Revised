@@ -350,7 +350,7 @@ core::Result<ProductionOffer> prepared_production_offer(const ProductionOffer& o
     const IncomeSetup* sources, std::span<const Planet> owners, PlanetId planet, PlayerId player,
     const EconomyCorruptionState* corruption) {
     std::optional<std::vector<ProductionReductionSource>> reductions;
-    return prepare_offer(original, sources ? &sources->offers : nullptr, [&](bool price) {
+    return prepare_offer(original, sources ? &sources->offers.rows() : nullptr, [&](bool price) {
         if (!reductions) reductions = production_reduction_sources(*sources, owners);
         return income_production_multiplier(*reductions, planet, player, original.type, price);
     }, planet, player, corruption);
@@ -359,7 +359,7 @@ core::Result<ProductionOffer> prepared_production_offer(const ProductionOffer& o
 core::Result<ProductionOffer> prepared_production_offer(const ProductionOffer& original,
     const IncomeSetup* sources, std::span<const ProductionReductionSource> reductions, PlanetId planet, PlayerId player,
     const EconomyCorruptionState* corruption) {
-    return prepare_offer(original, sources ? &sources->offers : nullptr, [&](bool price) {
+    return prepare_offer(original, sources ? &sources->offers.rows() : nullptr, [&](bool price) {
         return income_production_multiplier(reductions, planet, player, original.type, price);
     }, planet, player, corruption);
 }
@@ -1545,7 +1545,7 @@ std::vector<ObservedProductionOffer> GalacticSession::Impl::observed_production_
         admitted.push_back({&planet, &*owner});
     }
     std::vector<std::vector<ObservedProductionOffer>> staged(admitted.size());
-    const OfferEvaluation evaluation{*production, *live.player, *live.account, fleet_inputs, sources ? &sources->offers : nullptr,
+    const OfferEvaluation evaluation{*production, *live.player, *live.account, fleet_inputs, sources ? &sources->offers.rows() : nullptr,
         std::span<const ProductionReductionSource>(inputs.reductions), economy_corruption ? &*economy_corruption : nullptr,
         setup.census ? &*total : nullptr, next_id, live_object_count, reservations, local};
     const auto evaluate = [&](const std::size_t index) {

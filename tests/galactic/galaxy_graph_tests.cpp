@@ -40,6 +40,15 @@ void paths() {
     expect(graph.work() == gc::GraphWork{10, 10}, "pair and directed-edge budgets");
     expect(graph.node(1)->edges.size() == 2 && graph.node(5)->edges.size() == 1, "inclusive proximity threshold and long trade route");
     expect(graph.node(5)->edges.front().cost == f(97), "WGM-17 route cost divides distance");
+    // WGM-16: the engine takes its planet objects newest first, so every connection list runs from the
+    // last-created planet to the first (identities follow creation order).
+    const auto neighbours = [&](const gc::PlanetId id) {
+        std::vector<gc::PlanetId> out;
+        for (const auto& edge : graph.node(id)->edges) out.push_back(edge.to);
+        return out;
+    };
+    expect(neighbours(1) == std::vector<gc::PlanetId>{3, 2} && neighbours(4) == std::vector<gc::PlanetId>{5, 3, 2},
+        "connections run from the newest planet to the oldest");
     auto path = gc::find_planet_path(graph, 1, 5, access).value();
     expect(path.planets == std::vector<gc::PlanetId>{1, 2, 4, 5} && path.cost == f(107), "equal alternatives retain ascending-ID predecessor");
     expect(path.work == gc::PathWork{4, 9}, "search deterministic work budget");
@@ -308,7 +317,7 @@ void persistence() {
     expect(original.state_sha256() != other.state_sha256(), "route factor participates in graph hash section");
     expect(original.snapshot()->sha256() != other.snapshot()->sha256(), "route factor participates in snapshot bytes");
     expect(original.snapshot()->routes()[0].hs_speed_factor == f(3), "snapshot retains authored factor");
-    expect(original.graph() && original.graph()->node(2)->edges.back().cost == f(30), "session builds authoritative graph");
+    expect(original.graph() && original.graph()->node(2)->edges.front().cost == f(30), "session builds authoritative graph");
     std::vector<std::string> reference;
     for (const auto workers : {1U, 2U, 4U, 8U}) {
         eawr::platform::ThreadWorkerAdapter executor(workers);

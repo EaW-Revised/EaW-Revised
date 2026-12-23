@@ -36,7 +36,7 @@ void build_command_buttons(HudState& state, const vfs::Vfs& filesystem, EawrTact
         const Ref<Texture2D> normal = texture("normal", look.normal);
         state.options_button->setup_art({.normal = normal, .hover = texture("mouse_over", look.mouse_over),
             .pressed = texture("pressed", look.pressed), .disabled = texture("disabled", look.disabled), .portrait = {}, .overlays = {}});
-        state.options_button->set_action([&state] { if (state.options_handler) state.options_handler(); });
+        state.options_button->set_action([&state] { if (state.options_handler) state.options_handler(); state.clicked("b_option_t"); });
         setup.options_quad = quad(look, normal);
         setup.options_hit = look.rect;
     }
@@ -47,7 +47,7 @@ void build_command_buttons(HudState& state, const vfs::Vfs& filesystem, EawrTact
         std::string origin;
         const auto icon = button_texture(look.name, look.normal, origin);
         layered_button(control, look, icon);
-        control->set_action([&state] { if (state.beacon_handler) state.beacon_handler(); });
+        control->set_action([&state] { if (state.beacon_handler) state.beacon_handler(); state.clicked("b_special_weapon2"); });
         control->set_special_disabled(true);
         state.beacon_button = control;
         setup.time_buttons.push_back({control, quad(look, icon), look.rect});
@@ -69,7 +69,7 @@ void build_command_buttons(HudState& state, const vfs::Vfs& filesystem, EawrTact
             .pressed = button_texture(look.name, look.pressed, origin),
             .disabled = button_texture(look.name, look.disabled, origin), .portrait = {}, .overlays = {}});
         control->set_disabled(!state.movie_height.has_value());
-        control->set_action([&state] { if (state.movie_handler) state.movie_handler(); });
+        control->set_action([&state] { if (state.movie_handler) state.movie_handler(); state.clicked("b_camera_t"); });
         state.movie_button = control;
         setup.time_buttons.push_back({control, quad(look, normal), look.rect});
     }
@@ -93,7 +93,7 @@ void build_command_buttons(HudState& state, const vfs::Vfs& filesystem, EawrTact
             control->setup_art({.normal = texture, .hover = art("mouse_over", button.mouse_over), .pressed = art("pressed", button.pressed),
                 .disabled = art("disabled", button.disabled), .portrait = {}, .overlays = {}});
             control->set_disabled(true);
-            control->set_action([&state] { if (state.story_arc_handler) state.story_arc_handler(); });
+            control->set_action([&state] { if (state.story_arc_handler) state.story_arc_handler(); state.clicked("b_story_arc_t"); });
             state.story_arc_button = control;
             setup.time_buttons.push_back({control, rect, button.rect});
             continue;
@@ -124,6 +124,7 @@ void build_command_buttons(HudState& state, const vfs::Vfs& filesystem, EawrTact
         control->set_action([&state, pause] {
             const auto& handler = pause ? state.time_handlers.pause : state.time_handlers.fast_forward;
             if (handler) handler();
+            state.clicked(pause ? "b_play_pause_t" : "b_fast_forward_t");
         });
         (pause ? state.pause_button : state.fast_forward_button) = control;
         setup.time_buttons.push_back({control, rect, button.rect});
@@ -140,7 +141,7 @@ void build_command_buttons(HudState& state, const vfs::Vfs& filesystem, EawrTact
         const auto icon = button_texture(button.name, button.normal, origin);
         const auto rect = quad(button, icon);
         layered_button(control, button, icon);
-        control->set_action([&state, name] { if (state.order_handler) state.order_handler(name); });
+        control->set_action([&state, name, authored = button.name] { if (state.order_handler) state.order_handler(name); state.clicked(authored); });
         state.order_buttons.emplace(name, control);
         setup.time_buttons.push_back({control, rect, button.rect});
     }
@@ -157,7 +158,7 @@ void build_command_buttons(HudState& state, const vfs::Vfs& filesystem, EawrTact
         // WSW-28: the state art overlays the faction icon, as in the ability bar.
         layered_button(control, button, icon);
         control->set_special_disabled(true);
-        control->set_action([&state] { if (state.special_handler) state.special_handler(); });
+        control->set_action([&state] { if (state.special_handler) state.special_handler(); state.clicked("b_special_weapon"); });
         state.special_button = control;
         auto* dial = memnew(EawrSpecialWeaponDial);
         dial->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
@@ -200,6 +201,33 @@ void build_command_buttons(HudState& state, const vfs::Vfs& filesystem, EawrTact
     }
     // HCB-46/63: the ordinary switch panel, with an independent card-slot version
     // when the planet-destruction lever is present. Neither depends on selection.
+    // The land skirmish panel keeps the uncharged bombardment art even
+    // without an orbital source. It offers no targeting action.
+    if (state.options.land_radar && state.shell.bombardment_switch) {
+        const auto& look = *state.shell.bombardment_switch;
+        std::string origin;
+        const auto icon = button_texture(look.name, look.normal, origin);
+        auto* control = memnew(EawrHudButton);
+        control->set_name("pb_switch");
+        layered_button(control, look, icon);
+        control->set_special_disabled(true);
+        const auto panel = quad(look, icon);
+        setup.time_buttons.push_back({control, panel, look.rect});
+        // The land panel occupies the first two-card column on the stock shell.
+        // Keep logical slot zero, its border and ability controls aligned for
+        // both selection and production. Leave a separate mod panel alone.
+        auto& slots = state.shell.card_slots;
+        if (icon.is_valid() && slots.size() >= 2) {
+            const auto centre = slots.front().card.origin;
+            if (centre.x >= panel.x && centre.x < panel.right() && centre.y >= panel.y && centre.y < panel.top()) {
+                slots.erase(slots.begin(), slots.begin() + 2);
+                auto& borders = state.shell.card_borders;
+                if (!borders.empty()) borders.erase(borders.begin());
+                auto& buttons = state.shell.ability_buttons;
+                if (buttons.size() >= 2) buttons.erase(buttons.begin(), buttons.begin() + 2);
+            }
+        }
+    }
     if (state.shell.superlaser_switch) {
         auto look = state.shell.superlaser_switch->button;
         look.rect.y += 8.0F; // HCB-63: ordinary panel translation in shell units
@@ -567,6 +595,9 @@ void build_story_text_look(HudState& state, const data::ui::CommandBarCatalog& c
     look.outline = text->flag(data::ui::Field::text_outline);
     look.line_height = line->y;
     look.back_width = panel->x;
+    const auto offset = text->vec2(data::ui::Field::text_offset).value_or(data::ui::Vec2{});
+    look.text_offset_x = offset.x;
+    look.text_offset_y = offset.y;
     if (const auto name = backing->text(data::ui::Field::blank_texture_name); !name.empty())
         look.back = state.command_texture(std::string(name), "story text backing", true);
     const auto tint = backing->color(data::ui::Field::color).value_or(data::ui::Rgba8{255, 255, 255, 255});
@@ -645,7 +676,7 @@ struct OverlayBuild final {
 struct DialogAhead final {
     std::optional<data::ui::DialogCatalog> catalog;
     std::string catalog_failure;
-    std::optional<assets::EncodedMegaTextureAtlas> atlas; // empty: the first half reads it itself (and reports why it fails)
+    std::optional<UiTextures::StoredAtlas> atlas; // empty: the first half reads it itself (and reports why it fails)
 };
 
 // The skin's atlas file; the read-ahead and the build name it the same way.
@@ -659,7 +690,7 @@ DialogAhead read_dialog_ahead(const vfs::Vfs& filesystem) {
         return ahead;
     }
     ahead.catalog.emplace(std::move(dialogs).value());
-    if (auto stored = assets::read_mega_texture_atlas(filesystem, dialog_atlas_path(ahead.catalog->skin.texture_file)))
+    if (auto stored = UiTextures::read_atlas(filesystem, dialog_atlas_path(ahead.catalog->skin.texture_file)))
         ahead.atlas.emplace(std::move(stored).value());
     return ahead;
 }
@@ -1058,13 +1089,13 @@ TacticalHud::BuildTask TacticalHud::build_task(const vfs::Vfs& filesystem, const
             dialog_job = {}; // no worker: the overlay's first half reads it itself
         }
     }
-    std::future<core::Result<assets::EncodedMegaTextureAtlas>> atlas_job;
+    std::future<core::Result<UiTextures::StoredAtlas>> atlas_job;
     bool background_atlas = incremental;
     if (background_atlas) {
         const auto path = state.atlas_path;
         try {
             atlas_job = std::async(std::launch::async, [&filesystem, path] {
-                return assets::read_mega_texture_atlas(filesystem, path);
+                return UiTextures::read_atlas(filesystem, path);
             });
         } catch (const std::exception&) {
             background_atlas = false;
@@ -1279,6 +1310,8 @@ TacticalHud::BuildTask TacticalHud::build_task(const vfs::Vfs& filesystem, const
     }
     build_story_text_look(state, catalog);
     build_objective_panel_look(state, catalog);
+    if (state.fonts) state.advisor.build(*state.hud, catalog,
+        [&state](const std::string& name) { return state.command_texture(name, "advisor popup"); }, *state.fonts, state.options.language);
     co_yield BuildTask::Yield{false, __LINE__};
     build_deathstar_readout(state, layer, button_texture);
     if (state.options.probe) state.hud->set_probe([&state] { state.run_probe(); });

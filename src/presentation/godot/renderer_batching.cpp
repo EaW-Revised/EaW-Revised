@@ -2,7 +2,9 @@
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <unordered_set>
 
@@ -268,18 +270,55 @@ void GodotRenderer::Impl::batch_update(RenderingServer& rendering, const bool ad
             + std::to_string(batch_registry_.member_total());
         godot::UtilityFunctions::print(godot::String::utf8(message.c_str()));
     }
+    if (advance && batch_serial_ % 1200 == 0 && batch_counters_.slots_seen != 0) {
+        const auto message = std::string("EAWR instanced hulls: view cull ") + (hull_batching::cull ? "on" : "off") + ", uploaded "
+            + std::to_string(batch_counters_.slots_drawn) + " of " + std::to_string(batch_counters_.slots_seen) + " member slots in "
+            + std::to_string(batch_counters_.uploads) + " group uploads";
+        godot::UtilityFunctions::print(godot::String::utf8(message.c_str()));
+    }
+    // The shadow sweep: the direction the sun's light travels, long enough to reach the frustum from anywhere on the map.
+    std::array<float, 3> sweep{};
+    if (lighting_ && lighting_->shadows && hull_batching::cull_sweep) {
+        const auto& toward = lighting_->toward_light;
+        const float length = std::sqrt(toward[0] * toward[0] + toward[1] * toward[1] + toward[2] * toward[2]);
+        if (length > 0.0F) {
+            const float reach = 1.0e5F + 4.0F * lighting_->shadow_max_distance;
+            for (int axis = 0; axis < 3; ++axis) sweep[axis] = -toward[axis] / length * reach;
+        }
+    }
+    const bool cull = hull_batching::cull && view_cull_.has_value();
     for (auto& [id, group] : batch_groups_) {
         static_cast<void>(id);
-        if (!group.dirty) continue;
+        // A group is uploaded again when a member moved or joined, or when the view or the light changed.
+        const bool view_changed = cull && group.cull_serial != view_serial_;
+        if (!group.dirty && !view_changed) continue;
         group.dirty = false;
+        group.cull_serial = view_serial_;
         ++batch_counters_.flushes;
         PackedFloat32Array buffer;
         buffer.resize(static_cast<int64_t>(group.capacity) * 12);
-        std::memcpy(buffer.ptrw(), group.transforms.data(), group.transforms.size() * sizeof(float));
-        rendering.multimesh_set_buffer(group.multimesh, buffer);
-        rendering.multimesh_set_visible_instances(group.multimesh, static_cast<int32_t>(group.members));
-        if (group.members) {
-            Vector3 low(1e30F, 1e30F, 1e30F), high(-1e30F, -1e30F, -1e30F);
+        float* const out = buffer.ptrw();
+        Vector3 low(1e30F, 1e30F, 1e30F), high(-1e30F, -1e30F, -1e30F);
+        std::uint32_t drawn = 0;
+        if (cull) {
+            // Only the members whose sphere (swept along the light when the group casts) reaches the widened frustum are
+            // uploaded: the others cannot show a pixel of themselves or of their shadow, and the group's own box shrinks
+            // to the ones drawn, so the engine culls it per cascade with the right size.
+            const std::array<float, 3> group_sweep = group.casts ? sweep : std::array<float, 3>{};
+            for (std::uint32_t slot = 0; slot < group.members; ++slot) {
+                const auto& sphere = group.spheres[slot];
+                if (!view_cull_->visible({sphere[0], sphere[1], sphere[2]}, sphere[3], group_sweep)) continue;
+                std::memcpy(out + static_cast<std::size_t>(drawn) * 12, group.transforms.data() + static_cast<std::size_t>(slot) * 12,
+                    12 * sizeof(float));
+                low = Vector3(std::min<real_t>(low.x, sphere[0] - sphere[3]), std::min<real_t>(low.y, sphere[1] - sphere[3]),
+                    std::min<real_t>(low.z, sphere[2] - sphere[3]));
+                high = Vector3(std::max<real_t>(high.x, sphere[0] + sphere[3]), std::max<real_t>(high.y, sphere[1] + sphere[3]),
+                    std::max<real_t>(high.z, sphere[2] + sphere[3]));
+                ++drawn;
+            }
+        } else {
+            std::memcpy(out, group.transforms.data(), group.transforms.size() * sizeof(float));
+            drawn = group.members;
             for (std::uint32_t slot = 0; slot < group.members; ++slot) {
                 const auto& sphere = group.spheres[slot];
                 low = Vector3(std::min<real_t>(low.x, sphere[0] - sphere[3]), std::min<real_t>(low.y, sphere[1] - sphere[3]),
@@ -287,8 +326,13 @@ void GodotRenderer::Impl::batch_update(RenderingServer& rendering, const bool ad
                 high = Vector3(std::max<real_t>(high.x, sphere[0] + sphere[3]), std::max<real_t>(high.y, sphere[1] + sphere[3]),
                     std::max<real_t>(high.z, sphere[2] + sphere[3]));
             }
-            rendering.multimesh_set_custom_aabb(group.multimesh, AABB(low, high - low));
         }
+        batch_counters_.slots_seen += group.members;
+        batch_counters_.slots_drawn += drawn;
+        group.drawn = drawn;
+        rendering.multimesh_set_buffer(group.multimesh, buffer);
+        rendering.multimesh_set_visible_instances(group.multimesh, static_cast<int32_t>(drawn));
+        if (drawn) rendering.multimesh_set_custom_aabb(group.multimesh, AABB(low, high - low));
         ++batch_counters_.uploads;
     }
 }

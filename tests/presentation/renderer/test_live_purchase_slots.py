@@ -249,7 +249,7 @@ struct LiveSessionView {
     std::vector<ActiveClone> active_clones_, retiring_clones_;
     std::set<sim::EntityId> terminal_source_leases_;
     std::size_t slots_released_{};
-    void release_dead_slots(const tactical::TacticalSnapshot& latest);
+    void release_dead_slots(const std::shared_ptr<const tactical::TacticalSnapshot>& latest);
 ''')
     harness += fixture.extract_function(fixture.source_text('apps/viewer/src/live_session_fighters.cpp'),
                                        'void LiveSessionView::release_dead_slots(')
@@ -282,7 +282,7 @@ int main() {
         view.active_clones_.push_back({entity});
     }
     // No living ships remain, but the actual release path must preserve all six active wreck bindings.
-    const tactical::TacticalSnapshot empty;
+    const auto empty = std::make_shared<const tactical::TacticalSnapshot>();
     view.release_dead_slots(empty);
     if (view.slots_released_ != 0 || view.launched_ship_of_entity_.size() != 6) return 12;
     int missing = 0;
@@ -322,7 +322,7 @@ int main() {
     const auto first = view.ship_of(1000, skirmish::type_id("Corvette"), 1);
     if (!first) return 1;
     view.active_clones_.push_back({1000});
-    const tactical::TacticalSnapshot empty;
+    const auto empty = std::make_shared<const tactical::TacticalSnapshot>();
     view.release_dead_slots(empty);
     if (!view.launch_slots_[0].bound || view.slots_released_) return 2;
     // Ordinary finite expiry leaves both clone lists. Its purchase
@@ -590,7 +590,7 @@ int main() {
         if (storage != view.placed_ships_.data()) return 7;
         // An active death clone keeps its slot; after finite expiry all slots return.
         view.active_clones_.push_back({1000});
-        const tactical::TacticalSnapshot empty;
+        const auto empty = std::make_shared<const tactical::TacticalSnapshot>();
         view.release_dead_slots(empty);
         if (view.launched_ship_of_entity_.size() != 1 || view.slots_released_ != count - 1) return 8;
         view.active_clones_.clear();

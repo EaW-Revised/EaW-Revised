@@ -25,6 +25,7 @@ LockstepSession::LockstepSession(SessionAdapter& adapter, MessageTransport& tran
     }
     last_sent_batch_.resize(seats_.size());
     busy_heard_.resize(seats_.size());
+    heard_ms_.resize(seats_.size());
     input_receipts_.resize(seats_.size());
     if (options_.mesh)
         mesh_ = std::make_unique<MeshIncident>(transport, static_cast<MeshSeats>((1U << seats_.size()) - 1U), *options_.mesh);

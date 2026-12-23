@@ -14,8 +14,9 @@ struct SpacePathBackend final {
 
     template <class... Args>
     [[nodiscard]] static Search begin(Args&&... args) { return Search(std::forward<Args>(args)...); }
-    [[nodiscard]] static auto restore(const MotionTable& table, const Checkpoint& checkpoint) {
-        return Search::from_checkpoint(table, checkpoint);
+    [[nodiscard]] static auto restore(const MotionTable& table, const Checkpoint& checkpoint,
+        const std::optional<MoveBounds>& map_bounds = std::nullopt) {
+        return Search::from_checkpoint(table, checkpoint, map_bounds);
     }
     template <class... Args>
     [[nodiscard]] static auto plan(Args&&... args) { return plan_space_move(std::forward<Args>(args)...); }

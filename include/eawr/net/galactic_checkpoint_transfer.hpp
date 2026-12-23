@@ -112,6 +112,9 @@ public:
     // string that carries the caller's millisecond clock as now=. It never carries payload bytes, addresses or hashes.
     using Trace = std::function<void(std::string_view event, const std::string& detail)>;
     void set_trace(Trace);
+    // The transport is about to go away: puts its links' rate bounds back and forgets it. The transfer itself goes on; a later
+    // pump pins the links of the transport it is given. Must be called before a pumped transport dies (#11139).
+    void detach(MessageTransport&);
     void cancel(MessageTransport&, std::string reason);
     // Explicit New Campaign only; stale epoch high-water mark survives. A link still pinned to a transfer rate is put back
     // to the transport's own bounds first (the transport that pinned it must still be alive; every in-tree owner resets

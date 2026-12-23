@@ -1103,7 +1103,8 @@ public:
                 for (std::size_t player = 0; player < session_->battle()->players().size(); ++player) {
                     const auto owner = session_->battle()->players()[player].player_id;
                     battle_fog_[owner].push_back(std::make_shared<const LiveFog>(LiveFog{
-                        frame_.battle->completed_tick(), cells->rules(), owner, cells->value_rows(player)}));
+                        frame_.battle->completed_tick(), cells->rules(), owner, cells->presented_rows(player),
+                        cells->fully_revealed(owner)}));
                 }
         }
         if (const auto progress = session_->auto_resolve_progress()) publish_progress(frame_, *progress);
@@ -1530,9 +1531,13 @@ public:
         // WST-121: the running story battle's own queue, published beside the galactic one with the battle it belongs to.
         const auto* battle = session_ ? session_->battle_story_speech() : nullptr;
         const auto* conflict = session_ ? session_->conflict() : nullptr;
+        const auto* plots = battle ? session_->battle_story_engine() : nullptr;
+        const auto clicks = plots ? plots->click_listener_revision() : 0;
         if (!battle || !conflict) battle_story_speech_.reset();
-        else if (!battle_story_speech_ || battle_story_speech_->conflict != conflict->id || battle_story_speech_->queue != *battle)
-            battle_story_speech_ = std::make_shared<const LiveBattleStorySpeech>(LiveBattleStorySpeech{conflict->id, *battle});
+        else if (!battle_story_speech_ || battle_story_speech_->conflict != conflict->id || battle_story_speech_->queue != *battle
+            || battle_story_speech_->click_revision != clicks)
+            battle_story_speech_ = std::make_shared<const LiveBattleStorySpeech>(LiveBattleStorySpeech{conflict->id, *battle,
+                plots ? plots->click_listeners() : std::vector<std::string>{}, clicks});
         // WST-123: the land mission waiting for its Begin.
         const auto* land = session_ ? session_->pending_land_mission() : nullptr;
         if (!land) pending_land_mission_.reset();
@@ -1657,7 +1662,8 @@ public:
                     for (std::size_t player = 0; player < world->players().size(); ++player) {
                         const auto owner = world->players()[player].player_id;
                         battle_fog_[owner].push_back(std::make_shared<const LiveFog>(LiveFog{
-                            snapshot->completed_tick(), cells->rules(), owner, cells->value_rows(player)}));
+                            snapshot->completed_tick(), cells->rules(), owner, cells->presented_rows(player),
+                            cells->fully_revealed(owner)}));
                         if (battle_fog_[owner].size() > 64) battle_fog_[owner].pop_front();
                     }
                 }
@@ -1964,7 +1970,8 @@ public:
             for (std::size_t player = 0; player < world->players().size(); ++player) {
                 const auto owner = world->players()[player].player_id;
                 fogs.emplace_back(owner, std::make_shared<const LiveFog>(LiveFog{
-                    snapshot->completed_tick(), cells->rules(), owner, cells->value_rows(player)}));
+                    snapshot->completed_tick(), cells->rules(), owner, cells->presented_rows(player),
+                    cells->fully_revealed(owner)}));
             }
         }
         const std::lock_guard lock(mutex_);
@@ -3736,7 +3743,9 @@ LiveStoryPresentations LiveGameSession::story_presentation_after(const std::uint
     const std::lock_guard lock(impl_->mutex_);
     const auto view = impl_->view_frames_.find(seat);
     if (view == impl_->view_frames_.end() || !view->second.latest) return impl_->story_feed_.after(cursor, std::nullopt);
-    return impl_->story_feed_.after(cursor, view->second.latest->view_player());
+    std::set<galactic::story::Player> humans;
+    for (const auto& [seat_id, frame] : impl_->view_frames_) if (frame.latest) humans.insert(frame.latest->view_player());
+    return impl_->story_feed_.after(cursor, view->second.latest->view_player(), humans);
 }
 LiveParticleAttaches LiveGameSession::particle_attaches_after(const std::uint64_t cursor) const {
     const std::lock_guard lock(impl_->mutex_);

@@ -272,6 +272,20 @@ when the kit holds it, and the release checks fail a Windows player kit without 
   kill-on-close on Windows). It is held at a pipe until the launcher has published it, as the Windows launcher starts
   it suspended. The manager's request folder is watched with inotify and the child's exit with a pidfd. An extra game
   instance gets `XDG_DATA_HOME` (Godot's `user://` on Linux) where Windows sets `APPDATA`.
+- **Wayland**: when `WAYLAND_DISPLAY` is set (Godot then opens a Wayland window) and the player has not set
+  `MESA_VK_WSI_DEBUG`, `eawr` sets `MESA_VK_WSI_DEBUG=nowlts` for its children (the game, Revised Launcher) and says so in
+  `launcher.log`. It turns off Mesa's Wayland commit timing and keeps FIFO presentation (vsync). Evidence, Fedora 44 laptop
+  (Intel Iris Xe, Mesa 26.2.3, GNOME 50 / mutter 50.5), 2026-12-15/18: with commit timing the game's window froze after about
+  4 minutes of a LAN battle; the render thread waited forever in the Vulkan image acquire for an explicit-sync release
+  that never came, while the simulation and network went on. In a private headless mutter 50.5 on the same machine, the
+  same battle hung within its first minute in 6 of 6 runs (Separate and Safe render thread). The Wayland protocol trace showed
+  mutter stop sending presentation feedback, buffer releases and frame callbacks after commits that carried a commit-timer
+  timestamp (about one refresh after the last presented frame) and a FIFO barrier; a second window that made mutter repaint
+  let the held frames through, so the compositor does not schedule its own repaint for them. With `nowlts` (Separate and Safe)
+  and with MAILBOX the same runs finished, at a steady 60 fps on a 60 Hz output.
+  The variable only reaches Mesa's Wayland swapchain: X11 (Xwayland) and other Vulkan drivers ignore it. Any value the player
+  sets, an empty one included (`MESA_VK_WSI_DEBUG= ./<AppImage>`), is passed on unchanged. An engine started directly, not
+  through `eawr`, does not get it. Checked by `launcher_linux_wayland_present`.
 - **Not yet on Linux**: the frozen-window watchdog (Force close) and the desktop shortcut of Revised Launcher.
 
 `tools/release/linux_appimage.py` packs a Linux x64 player with `eawr`, the pinned manager and the Linux mods service into

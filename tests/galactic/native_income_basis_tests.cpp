@@ -110,7 +110,10 @@ int main() {
     for (std::uint64_t id = 1; id <= id_pool; id += 3) world.actors[id] = random_actor(random, id);
     world.flatten();
     auto previous = sd::project_native_income_basis(world.state(), nullptr, nullptr, executor);
-    std::size_t income_moves = 0, source_moves = 0, shared_rounds = 0;
+    std::size_t income_moves = 0, source_moves = 0, shared_rounds = 0, settled_rounds = 0, order_moves = 0;
+    // The modifier order a chain of views carries: each view starts from the order its predecessor published.
+    std::vector<gc::IncomeModifierIdentity> chain_order;
+    std::shared_ptr<const gc::IncomeOrderMemo> memo;
     constexpr int rounds = 600;
     for (int round = 0; round < rounds; ++round) {
         std::vector<std::uint64_t> fleet_keys, detached_keys, actor_keys, landed_keys, production_keys;
@@ -163,12 +166,28 @@ int main() {
         check(incremental->income.has_value() && incremental->income == whole->income, "per-planet totals equal the whole projection" + at);
         check(incremental->income == legacy, "per-planet totals equal the legacy projection" + at);
         if (!edits) { check(incremental == previous, "an unedited view keeps the previous basis" + at); ++shared_rounds; }
+        { // the remembered order equals a fresh reconcile of the same start, and a settled order reconciles to itself
+            const sd::IncomeSourceTables tables{world.schema.types, world.schema.planets, *incremental->sources, world.income.withdrawn};
+            auto fresh = chain_order;
+            const bool changed = sd::reconcile_income_order(fresh, world.income.gambling, tables, world.planets);
+            auto again = fresh;
+            check(!sd::reconcile_income_order(again, world.income.gambling, tables, world.planets) && again == fresh, "a reconciled order is a fixed point" + at);
+            if (memo && memo->sources == incremental->sources && memo->to == chain_order) {
+                check(!changed && fresh == memo->to, "a settled order needs no reconcile" + at);
+                ++settled_rounds;
+            } else {
+                memo = std::make_shared<const gc::IncomeOrderMemo>(gc::IncomeOrderMemo{incremental->sources, fresh});
+            }
+            if (fresh != chain_order) ++order_moves;
+            chain_order = fresh;
+        }
         if (incremental->income != previous->income) ++income_moves;
         if (*incremental->sources != *previous->sources) ++source_moves;
         previous = incremental;
     }
     check(source_moves > 40 && income_moves > 20, "the walk moves the resolved sources and the totals (" + std::to_string(source_moves) + ", " + std::to_string(income_moves) + ")");
     check(shared_rounds > 40, "unedited rounds ran");
+    check(settled_rounds > 100 && order_moves > 10, "the order walk settles and moves (" + std::to_string(settled_rounds) + ", " + std::to_string(order_moves) + ")");
 
     // WGEP-170: a planet ability change invalidates the resolved source even if its landed roster is unchanged.
     {
@@ -187,6 +206,20 @@ int main() {
             "reactivation restores the incremental planet source");
         check(sd::project_native_income_basis(sample.state(), restored, &delta, executor) == restored,
             "an unchanged control row retains the income basis");
+    }
+
+    // An AI view copies the income state to publish a reordered modifier list, many times a second: the copy shares the type
+    // and offer tables (copying them was most of a busy galaxy's view cost), and writing one copy leaves the other alone.
+    {
+        gc::IncomeState state;
+        state.inputs.types = make_world().schema.types;
+        state.inputs.offers = {{1, 2, f(3), f(4)}};
+        auto copy = state;
+        check(copy.inputs.types.shares_storage_with(state.inputs.types) && copy.inputs.offers.shares_storage_with(state.inputs.offers),
+            "a copied income state shares the setup tables");
+        copy.inputs.offers.front().price = f(5);
+        check(!copy.inputs.offers.shares_storage_with(state.inputs.offers) && state.inputs.offers.rows().front().price == f(3),
+            "writing a copy leaves the original");
     }
 
     // Negative control: an edit the view forgets to report leaves the incremental basis behind the whole projection.

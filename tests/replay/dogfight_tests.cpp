@@ -309,31 +309,37 @@ void test_refused_member_find() {
 }
 
 void test_solo_fighter() {
-    // WHE-SQ-02: the hero is one real craft, not a ship or an extra invisible container.
+    // WHE-SQ-02: the hero is one real craft, not a ship or an extra invisible container. Against squadron 20, which
+    // dogfights squadron 10 on its player's order (so 20 does not turn on it), the solo fighter joins that cell and chases
+    // (FD-06). Against a team-less craft it makes attack runs: no cell, no chase (FA-06, WSQ-20).
     for (const bool enemy_solo : {false, true}) {
         auto fixture = trio_fight();
-        fixture.setup.units.erase(fixture.setup.units.begin(), fixture.setup.units.begin() + 4);
-        fixture.setup.units.insert(fixture.setup.units.begin(), unit(30, craft_type, empire, at(-350, 0)));
-        fixture.setup.squadrons.erase(fixture.setup.squadrons.begin());
+        const auto start = enemy_solo ? at(-350, 0) : at(-450, 0);
+        fixture.setup.units.push_back(unit(30, craft_type, empire, start));
         fixture.motion.squadrons.squadrons.insert(fixture.motion.squadrons.squadrons.begin(),
             {craft_type, {craft_type}, {at(0, 0)}, units(1000), units(200), units(300), units(20)});
         if (enemy_solo) {
-            fixture.setup.units.resize(2);
-            fixture.setup.units[1] = unit(20, craft_type, rebel, at(350, 0), 180);
+            fixture.setup.units = {unit(20, craft_type, rebel, at(350, 0), 180), unit(30, craft_type, empire, start)};
             fixture.setup.squadrons.clear();
+            for (auto& order : fixture.orders) if (order.unit == 10) order.unit = 30;
+        } else {
+            // A direct order keeps squadron 20 on squadron 10, so their cell holds while the solo fighter joins it.
+            fixture.orders.push_back({rebel, 20, tactical::AttackPayload{10}});
+            fixture.orders.push_back({empire, 30, tactical::AttackPayload{20}});
         }
-        // FS-18/20: create the tested solo craft after the opposing group so
-        // this remains a chaser control, rather than only a chased reservation.
-        std::sort(fixture.setup.units.begin(), fixture.setup.units.end(), [](const auto& left, const auto& right) {
-            return left.entity_id < right.entity_id;
-        });
-        for (auto& order : fixture.orders) if (order.unit == 10) order.unit = 30;
+        // FS-18/20: the tested solo craft is created after the opposing group, so this remains a chaser control
+        // rather than only a chased reservation. Squadron 10's craft pair with all of squadron 20's on entering the cell
+        // and reserve them for ten seconds (FD-06: 300 frames); the solo fighter, last created and so first in the
+        // pairing rank (FD-25), takes one when that reservation runs out: the squadron case runs it on top of the frames
+        // the fight needs to start.
+        constexpr int reservation = 10 * 30;
+        const int ticks = enemy_solo ? 360 : 360 + reservation;
         bool moved = false;
         bool cell = false;
         bool chase = false;
-        const auto hashes = run(fixture, 1, 360, [&](const auto& session, const auto& tick) {
+        const auto hashes = run(fixture, 1, ticks, [&](const auto& session, const auto& tick) {
             const auto position = position_of(*tick.snapshot, 30);
-            moved = moved || (position && *position != at(-350, 0));
+            moved = moved || (position && *position != start);
             expect(session.units().size() == fixture.setup.units.size(),
                 "WHE-SQ-02: solo flight creates no extra entity");
             const auto flight = session.craft_state(30);
@@ -341,15 +347,23 @@ void test_solo_fighter() {
             for (const auto& target : tick.snapshot->squadron_targets())
                 if (target.squadron == 30) cell = cell || target.recorded;
         });
-        expect(moved && cell && chase, "WHE-SQ-02: solo fighter moves, joins fighter combat and chases");
-        expect_workers(fixture, 360, hashes, "WHE-SQ-02 solo fighter");
+        if (enemy_solo) {
+            // FA-06: a team-less target is no squadron: the solo fighter makes attack runs, with no cell or chase.
+            expect(moved && !cell && !chase, "FA-06/WHE-SQ-02: a solo fighter attacking a team-less craft makes runs");
+        } else {
+            expect(moved, "WHE-SQ-02: the solo fighter moves");
+            expect(cell, "WHE-SQ-02: the solo fighter joins the squadrons' combat cell");
+            expect(chase, "WHE-SQ-02/FD-06: the solo fighter chases in the cell");
+        }
+        expect_workers(fixture, ticks, hashes, "WHE-SQ-02 solo fighter");
     }
 }
 
 // WSQ-15, WWP-21 (#739): the strafe reach adds the target's soft radius as the combat world gives
 // it: a lone fighter its type's radius, a team container in a formation its ideal team box's.
-// Squadron 10 records the WU-25a cell (FD-02) on the first frame its leader starts within
-// Strafe_Distance (200) plus that radius of the target (unit 20), in the plane.
+// Squadron 10 reaches it on the first frame its leader starts within Strafe_Distance (200) plus
+// that radius of the target (unit 20), in the plane: it records the WU-25a cell there (FD-02) for
+// a team, and ends its approach (FC-74) without a cell for a team-less craft (FA-06).
 void test_reach_soft_radius() {
     for (const bool team : {false, true}) {
         auto fixture = trio_fight();
@@ -373,9 +387,12 @@ void test_reach_soft_radius() {
         bool target_formed = false;
         std::optional<double> reached;
         bool formed_then = false;
+        bool cell = false;
         const auto hashes = run(fixture, 1, 200, [&](const auto& session, const auto& tick) {
             const auto state = session.squadron_state(10);
-            if (!reached && state && state->cell && leader && target) {
+            cell = cell || (state && state->cell);
+            const bool reach = state && (team ? state->cell.has_value() : !state->approach && state->target == 20);
+            if (!reached && reach && leader && target) {
                 const double x = as_double(leader->x) - as_double(target->x);
                 const double y = as_double(leader->y) - as_double(target->y);
                 reached = std::sqrt(x * x + y * y);
@@ -388,11 +405,78 @@ void test_reach_soft_radius() {
         });
         const std::string label = team ? "formed team" : "lone fighter";
         if (team) expect(formed_then, "WWP-21: squadron 20 is in a formation when squadron 10 reaches it");
+        else expect(!cell, "FA-06: no combat cell against a team-less craft");
         expect(reached && *reached <= 200.0 + radius + 0.001 && *reached > 200.0 + radius - 12.0,
             "WSQ-15: the " + label + " target's soft radius widens the strafe reach (cell recorded at "
                 + (reached ? std::to_string(*reached) : std::string{"never"}) + ", reach "
                 + std::to_string(200.0 + radius) + ")");
         expect_workers(fixture, 200, hashes, "WSQ-15 " + label + " target reach");
+    }
+}
+
+// FA-06, WSQ-15, WSQ-18, WSQ-20 (debug build: directed combat dogfights only a target with a team; the acquisition
+// pairing needs one too): squadron 10 attacks unit 20, one craft of a type with the fighter locomotor that is its own
+// whole squadron. Without Create_Team it has no team: squadron 10 records no cell and pairs no chase; its leader runs
+// at the craft (the approach ends within the strafe reach), passes it, and while the craft is within Strafe_Distance
+// (200) but outside 45 degrees of its nose it flies on without turning toward it (FA-03). With Create_Team it is a team
+// of one (WSQ-05a), which squadron 10 dogfights in a cell.
+void test_lone_craft_runs() {
+    for (const bool creates_team : {false, true}) {
+        auto fixture = trio_fight();
+        fixture.setup.units.resize(5);
+        fixture.setup.units[4] = unit(20, craft_type, rebel, at(350, 0), 180);
+        fixture.setup.squadrons.resize(1);
+        fixture.motion.squadrons.squadrons.insert(fixture.motion.squadrons.squadrons.begin(),
+            {craft_type, {craft_type}, {at(0, 0)}, units(1000), units(200), units(300), units(20)});
+        fixture.motion.squadrons.squadrons.front().creates_team = creates_team;
+        bool cell = false;
+        bool chase = false;
+        bool approach_ended = false;
+        bool passed = false;
+        bool first_pass_over = false;
+        std::optional<double> pass_yaw;
+        int flown_on = 0;
+        double turned = 0.0;
+        const auto hashes = run(fixture, 1, 300, [&](const auto& session, const auto& tick) {
+            const auto state = session.squadron_state(10);
+            cell = cell || (state && state->cell);
+            for (const EntityId member : {EntityId{11}, EntityId{12}, EntityId{13}}) {
+                const auto flight = session.craft_state(member);
+                chase = chase || (flight && flight->chase != eawr::sim::invalid_entity_id);
+            }
+            approach_ended = approach_ended || (state && state->target == 20 && !state->approach);
+            const auto leader = position_of(*tick.snapshot, 11);
+            const auto target = position_of(*tick.snapshot, 20);
+            const auto flight = session.craft_state(11);
+            if (!leader || !target || !flight) return;
+            const double x = as_double(target->x) - as_double(leader->x);
+            const double y = as_double(target->y) - as_double(leader->y);
+            const double yaw = as_double(flight->yaw);
+            if (approach_ended && std::sqrt(x * x + y * y) < 50.0) passed = true;
+            if (!passed || first_pass_over) return;
+            double off = std::fmod(std::atan2(y, x) * 180.0 / 3.14159265358979 - yaw, 360.0);
+            if (off > 180.0) off -= 360.0;
+            if (off < -180.0) off += 360.0;
+            if (std::sqrt(x * x + y * y) >= 200.0 || std::abs(off) <= 45.0) {
+                first_pass_over = pass_yaw.has_value();
+                return;
+            }
+            if (!pass_yaw) pass_yaw = yaw;
+            ++flown_on;
+            turned = std::max(turned, std::abs(yaw - *pass_yaw));
+        });
+        const std::string label = creates_team ? "team of one" : "team-less craft";
+        if (creates_team) {
+            expect(cell, "WSQ-05a/FD-01: a team of one is dogfought in a cell");
+        } else {
+            expect(!cell, "FA-06: a team-less craft is no squadron: no combat cell");
+            expect(!chase, "WSQ-20: acquiring a team-less craft pairs no chase");
+            expect(approach_ended && passed, "FA-06/WSQ-18: the leader runs at the team-less craft and passes it");
+            expect(flown_on >= 10 && turned < 1.0,
+                "FA-03/WSQ-18: inside the reach, with the craft outside its nose cone, the leader flies on ("
+                    + std::to_string(flown_on) + " frames, turned " + std::to_string(turned) + " degrees)");
+        }
+        expect_workers(fixture, 300, hashes, "FA-06 " + label);
     }
 }
 
@@ -565,10 +649,13 @@ int main(const int argc, char** argv) {
     test_solo_group_move();
     test_group_move_lanes();
     test_solo_team_idle();
+    test_teamless_idle_off_map();
     test_refused_member_find();
     test_solo_fighter();
     test_survivor_formation_slots();
     test_reach_soft_radius();
+    test_lone_craft_runs();
+    test_order_clears_member_targets();
     test_container_facing();
     test_member_move();
     test_nebula_survivor();

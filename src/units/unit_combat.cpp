@@ -119,6 +119,12 @@ Fixed held_extent(const Fixed value, const std::int64_t limit, core::LoadNoteBuf
 
 namespace {
 
+[[nodiscard]] tactical::TargetFootprint target_footprint(const detail::SpaceGeometry& geometry) {
+    const auto& footprint = geometry.footprint;
+    return {footprint.type_id, footprint.radius, footprint.x_extent, footprint.y_extent, geometry.bow_extent,
+        geometry.beam_extent};
+}
+
 // SKI-08 (SKP-03): retail reads these seconds as unchecked floats, so a lenient load clamps what whole() refuses: a
 // negative or unrepresentable product reads as 0 and a product above `limit` as `limit`, and the clamp is named.
 [[nodiscard]] std::uint32_t whole_clamped(const Fixed value, const std::int64_t factor, const std::uint32_t limit,
@@ -490,9 +496,14 @@ void apply_hardpoint_weapon_limits(core::Result<tactical::WeaponProfile>& entry,
     entry.value().requires_manual_target = hardpoint.requires_manual_target;
 }
 
+struct ModeProjectiles {
+    std::optional<std::uint32_t> barrage;
+    std::optional<std::uint32_t> firepower;
+};
+
 std::optional<core::Diagnostic> append_hardpoint_combat_profiles(const UnitType& unit, tactical::CombatProfile& profile,
     const PointPlacement& place, const WeaponProfileBuilder& weapon_profile, const ShotProfileBuilder& shot_profile,
-    const ProjectilePower& projectile_power, const Fixed& power_sum, const std::optional<std::uint32_t>& barrage_projectile,
+    const ProjectilePower& projectile_power, const Fixed& power_sum, const ModeProjectiles& modes,
     const std::map<std::size_t, std::uint32_t>::iterator& override_projectile,
     const std::map<std::size_t, std::uint32_t>& ion_override, std::vector<core::Diagnostic>* notes,
     core::LoadNoteBuffer* load_notes, const bool lenient) {
@@ -632,12 +643,19 @@ std::optional<core::Diagnostic> append_hardpoint_combat_profiles(const UnitType&
             if (!charged_shot) { shot_refused = true; return charged_shot.error(); }
             entry.value().charged_shot = std::move(charged_shot).value();
         }
-        if (barrage_projectile) {
+        if (modes.barrage) {
             auto swapped = weapon;
-            swapped.projectile_index = *barrage_projectile;
+            swapped.projectile_index = *modes.barrage;
             auto barrage_shot = shot_profile(swapped, true);
             if (!barrage_shot) { shot_refused = true; return barrage_shot.error(); }
             entry.value().barrage_shot = std::move(barrage_shot).value();
+        }
+        if (modes.firepower) {
+            auto swapped = weapon;
+            swapped.projectile_index = *modes.firepower;
+            auto maximum_firepower_shot = shot_profile(swapped, true);
+            if (!maximum_firepower_shot) { shot_refused = true; return maximum_firepower_shot.error(); }
+            entry.value().maximum_firepower_shot = std::move(maximum_firepower_shot).value();
         }
         if (override_projectile != ion_override.end()) {
             // The override keeps the hardpoint's damage type and range (DG-12, DG-23).
@@ -691,7 +709,7 @@ std::optional<core::Diagnostic> append_hardpoint_combat_profiles(const UnitType&
 
 std::optional<core::Diagnostic> append_object_combat_weapon(const UnitType& unit, tactical::CombatProfile& profile,
     const PointPlacement& place, const WeaponProfileBuilder& weapon_profile, const ShotProfileBuilder& shot_profile,
-    std::optional<std::uint32_t>& barrage_projectile, std::vector<core::Diagnostic>* const notes, const bool lenient) {
+    const ModeProjectiles& modes, std::vector<core::Diagnostic>* const notes, const bool lenient) {
     if (!unit.weapon) return std::nullopt;
     // SKP-01: on a lenient load an object weapon this build cannot carry is dropped and the type stays; a shot refusal
     // (ion stun) is not this policy's to degrade and still refuses the type.
@@ -762,6 +780,14 @@ std::optional<core::Diagnostic> append_object_combat_weapon(const UnitType& unit
         auto shot = shot_profile(*unit.weapon, false, unit.targeting_max_attack_distance);
         if (!shot) { shot_refused = true; return shot.error(); }
         entry.value().shot = std::move(shot).value();
+        // WLAB-19/71: the land object's second projectile uses the weapon's existing ability-shot binding.
+        if (land && unit.alternate_projectile_index != no_index) {
+            auto alternate = *unit.weapon;
+            alternate.projectile_index = unit.alternate_projectile_index;
+            auto held = shot_profile(alternate, false, unit.targeting_max_attack_distance);
+            if (!held) { shot_refused = true; return held.error(); }
+            entry.value().ability_shot = std::move(held).value();
+        }
         if (unit.planetary_weapon) {
             tactical::PlanetaryWeaponProfile special;
             special.index = unit.planetary_weapon->index;
@@ -789,12 +815,19 @@ std::optional<core::Diagnostic> append_object_combat_weapon(const UnitType& unit
             special.pulse_delay_frames = pulse.value();
             profile.planetary_weapon = special;
         }
-        if (barrage_projectile) {
+        if (modes.barrage) {
             auto swapped = *unit.weapon;
-            swapped.projectile_index = *barrage_projectile;
+            swapped.projectile_index = *modes.barrage;
             auto barrage_shot = shot_profile(swapped, false, unit.targeting_max_attack_distance);
             if (!barrage_shot) { shot_refused = true; return barrage_shot.error(); }
             entry.value().barrage_shot = std::move(barrage_shot).value();
+        }
+        if (modes.firepower) {
+            auto swapped = *unit.weapon;
+            swapped.projectile_index = *modes.firepower;
+            auto maximum_firepower_shot = shot_profile(swapped, false, unit.targeting_max_attack_distance);
+            if (!maximum_firepower_shot) { shot_refused = true; return maximum_firepower_shot.error(); }
+            entry.value().maximum_firepower_shot = std::move(maximum_firepower_shot).value();
         }
         for (const auto& bone : unit.muzzle_bones) {
             if (!bone.position) continue;
@@ -1407,18 +1440,18 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
             company.type_id = assets::object_type_crc(unit.id);
             company.category_bits = unit.category_bits;
             company.special_weapon = unit.special_weapon;
-            table.footprints.push_back({footprint.value().type_id, footprint.value().radius,
-                footprint.value().x_extent, footprint.value().y_extent});
+            table.footprints.push_back(target_footprint(footprint.value()));
             if (unit.unit_ai) table.unit_ai_types.push_back(assets::object_type_crc(unit.id));
             table.retaliation_team_types.push_back(std::move(company));
             return std::nullopt; // squadrons act through their craft (#75)
         }
         const auto override_projectile = ion_override.find(unit_index);
-        std::optional<std::uint32_t> barrage_projectile;
+        ModeProjectiles modes;
         for (const auto& ability : unit.abilities) {
-            if (same_name(ability.type, "BARRAGE") && ability.projectile_index != no_index) {
-                barrage_projectile = ability.projectile_index;
-            }
+            if (ability.projectile_index == no_index) continue;
+            if (same_name(ability.type, "BARRAGE")) modes.barrage = ability.projectile_index;
+            if (tables.domain == tactical::BattleDomain::land && same_name(ability.type, "MAXIMUM_FIREPOWER"))
+                modes.firepower = ability.projectile_index;
         }
         const auto scale = unit.scale_factor.value_or(Fixed::from_raw(Fixed::scale));
         // A model point in the unit's frame: scaled by Scale_Factor, then turned by FoC's fixed
@@ -1480,10 +1513,10 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
                 unit.id + " AI combat power: ", diagnostic_codes::combat, load_notes);
         }
         if (auto phase_error = append_hardpoint_combat_profiles(unit, profile, place, weapon_profile, shot_profile,
-                projectile_power, power_sum, barrage_projectile, override_projectile, ion_override, skipped, load_notes,
+                projectile_power, power_sum, modes, override_projectile, ion_override, skipped, load_notes,
                 lenient))
             return phase_error;
-        if (auto phase_error = append_object_combat_weapon(unit, profile, place, weapon_profile, shot_profile, barrage_projectile,
+        if (auto phase_error = append_object_combat_weapon(unit, profile, place, weapon_profile, shot_profile, modes,
                 skipped, lenient))
             return phase_error;
         if (auto phase_error = append_deploy_pose_table(unit, profile, place)) {
@@ -1513,8 +1546,7 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
                 policy == ContentErrors::skip_object && skipped != nullptr))
             return phase_error;
         clear_oversized_geometry(profile, unit.id);
-        table.footprints.push_back({footprint.value().type_id, footprint.value().radius,
-            footprint.value().x_extent, footprint.value().y_extent});
+        table.footprints.push_back(target_footprint(footprint.value()));
         if (unit.unit_ai) table.unit_ai_types.push_back(assets::object_type_crc(unit.id));
         set_index = std::move(unit_set_index);
         table.profiles.push_back(std::move(profile));

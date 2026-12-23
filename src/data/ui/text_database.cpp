@@ -498,6 +498,27 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_ROSTER_AI", u"AI"},
     {"TEXT_EAWR_ROSTER_COMPUTER", u"Computer"},
     {"TEXT_EAWR_ROSTER_PLAYER", u"Player"},
+    {"TEXT_EAWR_ROSTER_SEAT_FREE", u"Seat free"},
+    {"TEXT_EAWR_ROSTER_LAST_PLAYED", u"last played by"},
+    {"TEXT_EAWR_ROSTER_REMOVE", u"Remove %s"},
+    // #11147: the disconnect dialog and the dropped player's own screen; the original table has no such lines. `%s` is a name
+    // or a time.
+    {"TEXT_EAWR_NET_WAITING_FOR", u"Waiting for %s"},
+    {"TEXT_EAWR_NET_LOST_CONNECTION", u"%s lost connection (%s ago)"},
+    {"TEXT_EAWR_NET_NOT_RESPONDING", u"%s is not responding (%s ago)"},
+    {"TEXT_EAWR_NET_TIME_WAITED", u"Time waited: %s"},
+    {"TEXT_EAWR_NET_GAME_CONTINUES", u"Game continues in %s"},
+    {"TEXT_EAWR_NET_KEEPING_OPEN", u"Keeping the seat open: agreeing with the other players..."},
+    {"TEXT_EAWR_NET_KEEP_OPEN", u"Keep the seat open"},
+    {"TEXT_EAWR_NET_QUIT", u"Quit"},
+    {"TEXT_EAWR_NET_CHAT", u"Chat"},
+    {"TEXT_EAWR_NET_YOU_LOST", u"You lost connection"},
+    {"TEXT_EAWR_NET_REJOIN", u"Rejoin"},
+    {"TEXT_EAWR_NET_KICK", u"Kick"},
+    {"TEXT_EAWR_NET_KICK_NAMED", u"Kick %s"},
+    {"TEXT_EAWR_NET_REMOVING", u"Removing the player: agreeing with the others..."},
+    {"TEXT_EAWR_NET_REMOVED", u"%s was removed"},
+    {"TEXT_EAWR_NET_YOU_REMOVED", u"You were removed from this game"},
 });
 
 } // namespace

@@ -100,7 +100,9 @@ void StoryTextWidget::redraw(GalacticMode::State& state) {
     const auto back_size = backing ? backing->vec2(data::ui::Field::size) : std::nullopt;
     // Without the authored components there is no row height or width to lay the text out with: no rows are drawn.
     const bool rows_drawn = line_size && back_size && state.hud_fonts && space.scale > 0.0;
-    const viewer::galactic::StoryTextMetrics metrics{line_size ? line_size->y : 0.0, back_size ? back_size->x : 0.0};
+    const auto text_offset = text_style ? text_style->vec2(data::ui::Field::text_offset).value_or(data::ui::Vec2{}) : data::ui::Vec2{};
+    const viewer::galactic::StoryTextMetrics metrics{line_size ? line_size->y : 0.0, back_size ? back_size->x : 0.0,
+        text_offset.x, text_offset.y};
     // The signature of what would be drawn: the rows are rebuilt only when it changes.
     const std::string layout = std::to_string(width) + "x" + std::to_string(height) + (cinematic ? "c" : "");
     std::string signature = layout + ";";

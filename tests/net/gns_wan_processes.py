@@ -34,6 +34,9 @@ def main():
     parser.add_argument("--max-bulk-ms", type=int, default=0)
     # Measurement mode: lower/raise a live link's send-rate bounds and time one frame per step (prints STEP lines).
     parser.add_argument("--rate-probe", action="store_true")
+    # #11139: run a real checkpoint transfer (net_galactic_setup_tests --wan-save) of this many bytes through the shaper.
+    parser.add_argument("--save-bytes", type=int, default=0)
+    parser.add_argument("--max-save-ms", type=int, default=0)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     processes = []
@@ -44,7 +47,9 @@ def main():
 
     def start(name, role, port):
         command = [args.executable, "--wan-rate-probe" if args.rate_probe else "--wan", role, str(port), str(args.ticks)]
-        if args.bulk_bytes:
+        if args.save_bytes:
+            command = [args.executable, "--wan-save", role, str(port), str(args.save_bytes)]
+        elif args.bulk_bytes:
             command.append(str(args.bulk_bytes))
             if args.bulk_floor:
                 command.append(str(args.bulk_floor))
@@ -174,6 +179,16 @@ def main():
                 slow = {name: row["elapsed_ms"] for name, row in bulk.items() if row["elapsed_ms"] > args.max_bulk_ms}
                 if slow:
                     raise RuntimeError(f"WAN bulk transfer slower than {args.max_bulk_ms} ms: {slow}")
+            if args.save_bytes:
+                for name, lines in outputs.items():
+                    text = "".join(lines)
+                    save = re.search(r"^SAVE side=\S+ bytes=(\d+) elapsed_ms=(\d+) mb_per_s=(\S+)$", text, re.MULTILINE)
+                    first = re.search(r"^TRACE first-chunk .*controlled=(yes|no)", text, re.MULTILINE)
+                    print(f"SAVE-SUMMARY {name}: bytes={save[1]} elapsed_ms={save[2]} mb_per_s={save[3]} controlled={first[1] if first else 'n/a'}")
+                    if args.max_save_ms and int(save[2]) > args.max_save_ms:
+                        raise RuntimeError(f"WAN save transfer slower than {args.max_save_ms} ms on {name}: {save[2]} ms")
+                    if name == "host" and args.max_save_ms and not (first and first[1] == "yes"):
+                        raise RuntimeError("the save transfer pacer did not control the link (controlled=no)")
             if results["host"]["hash"] != results["client"]["hash"]:
                 raise RuntimeError("WAN canonical input hashes differ")
             return 0

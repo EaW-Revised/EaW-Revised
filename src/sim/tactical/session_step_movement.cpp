@@ -186,7 +186,7 @@ core::Result<void> session_detail::Tick::prepare_squadron_frames(detail::MapStag
                 const auto order = *state.group_order;
                 const auto* team = live_unit(moving, squadron.container);
                 const auto from = team != nullptr ? team->state.position : leader != nullptr ? leader->position : state.anchor;
-                if (!order.attack) apply_squadron_order(state, MovePayload{order.destination}, from, squadron_table);
+                if (!order.attack) apply_squadron_order(state, MovePayload{order.destination}, from, squadron_table, impl_->map_box);
                 else if (live_unit(moving, order.target) != nullptr)
                     apply_squadron_order(state, AttackPayload{order.target, order.hardpoint}, from, squadron_table);
                 else apply_squadron_order(state, StopPayload{}, from, squadron_table);
@@ -254,7 +254,8 @@ core::Result<void> session_detail::Tick::prepare_squadron_frames(detail::MapStag
                     && within_range(leader->position, carrier, idle_reach, RangeMetric::planar)) {
                     claim_idle(squadron.container, state, carrier);
                 }
-                if (!state.idle_cell) state.anchor = carrier;
+                // MV-51: a move to a unit is held to the move bounds like any other.
+                if (!state.idle_cell) state.anchor = clamp_move_destination(carrier, impl_->map_box);
                 // FM-20 (#6966): a guard order (not a launched escort, FM-21) flies the guarded unit's
                 // point at its own speed; the near zone is half the craft's attack distance, at most
                 // Space_Guard_Range, and caps the speed at twice the unit's maximum.
@@ -489,10 +490,14 @@ core::Result<void> session_detail::Tick::prepare_dogfight_cells(std::map<EntityI
         auto radius = target_soft_radius(attack_target, *target);
         if (!radius) return core::Result<void>::failure(radius.error());
         frame.target_radius = radius.value();
-        // #424 (project, unverified): a squadron's team container counts as craft (FA-06).
+        // FA-06, WSQ-18: only a team is fought as a squadron (dogfight, FD-01; #424, project: its container counts as
+        // craft). A craft without a team (WSQ-05: its own only member, no Create_Team) gets a ship's runs, as any
+        // other target does, also in a shared cell.
         const EntityId target_squadron = squadron_of(attack_target);
-        frame.target_craft = squadron_table.find_craft(target->state.type_id) != nullptr
-            || target_squadron != invalid_entity_id;
+        const auto theirs = target_squadron != invalid_entity_id ? minds.find(target_squadron) : minds.end();
+        const auto* their_profile = theirs != minds.end() ? squadron_table.find_squadron(theirs->second.squadron_type) : nullptr;
+        const bool teamless_target = their_profile != nullptr && their_profile->teamless();
+        frame.target_craft = target_squadron != invalid_entity_id && !teamless_target;
         // FA-01: whether the leader is within the strafe reach plus the target's radius (planar).
         bool in_reach = false;
         if (leader != nullptr) {
@@ -502,7 +507,6 @@ core::Result<void> session_detail::Tick::prepare_dogfight_cells(std::map<EntityI
         }
         // FD-01: a squadron fights a squadron in the combat grid while its leader is within reach or
         // while it records its target's cell; otherwise it leaves its cell (WU-25).
-        const auto theirs = target_squadron != invalid_entity_id ? minds.find(target_squadron) : minds.end();
         const bool sharing = theirs != minds.end() && state.cell && theirs->second.cell && *state.cell == *theirs->second.cell;
         // FC-74/FSC-74: range or a shared recorded cell clears all approach
         // trackers independently of geometrical segment completion.
@@ -517,7 +521,7 @@ core::Result<void> session_detail::Tick::prepare_dogfight_cells(std::map<EntityI
             frame.attack_lane = flight.value();
         }
 
-        if (theirs == minds.end() || leader == nullptr || (!sharing && !in_reach)) {
+        if (theirs == minds.end() || leader == nullptr || (!sharing && !in_reach) || teamless_target) {
             state.cell.reset();
             state.joined = false;
             continue;
@@ -964,10 +968,10 @@ core::Result<void> session_detail::Tick::movement() {
                 // WSQ-05: a solo craft (its own whole container) has no team parent. That idle service does not run while an order makes it
                 // escort a unit (a guard or attack-move, FM-28 included): it flies to the unit like a squadron.
                 // WSQ-05a: one that authors Create_Team has a team of one and idles as a squadron.
-                inputs.teamless = !frame.escorting && frame.profile != nullptr && !frame.profile->creates_team
-                    && frame.profile->members.size() == 1
-                    && frame.profile->members.front() == frame.profile->type_id;
-                inputs.idle_speed = impl_->motion.squadrons.space_idle_speed;
+                inputs.teamless = !frame.escorting && frame.profile != nullptr && frame.profile->teamless();
+                // WSQ-05: off the map (MV-52) a teamless craft idles toward a stop.
+                inputs.idle_speed = on_map(unit.state.position.x, unit.state.position.y, impl_->map_box.move_bounds)
+                    ? impl_->motion.squadrons.space_idle_speed : math::Fixed{};
                 inputs.guard = frame.guard;
                 inputs.speed_factor = math::multiply(impl_->ability_factor(unit, AbilityModifier::speed),
                     math::Fixed::from_raw(math::Fixed::scale + unit.upgrade_bonuses[5].raw())).value();

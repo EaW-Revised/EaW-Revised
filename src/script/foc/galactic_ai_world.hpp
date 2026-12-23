@@ -666,6 +666,10 @@ public:
     // nullopt: production-site relation not supplied; false: known nonmember.
     [[nodiscard]] std::optional<bool> goal_reachable(tactical::PlayerId, galactic::PlanetId,
         galactic::PlanetId, std::string_view) const;
+    // WGA-226/254/259: the target's retained production-site list in its published breadth-first order, which staging
+    // takes the first qualifying entry of. nullopt: relation not supplied.
+    [[nodiscard]] std::optional<std::vector<galactic::PlanetId>> goal_sites(tactical::PlayerId, galactic::PlanetId target,
+        std::string_view) const;
     // WGA-18 / GS-04: whether the owner has a stage location for a goal on this planet target under the policy: some
     // production site reaches it (SINGLE_HOP_DISCONNECTED stages at the target itself). nullopt: relation not supplied.
     [[nodiscard]] std::optional<bool> goal_target_staged(tactical::PlayerId, galactic::PlanetId, std::string_view) const;

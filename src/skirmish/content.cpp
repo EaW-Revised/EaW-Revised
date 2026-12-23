@@ -515,7 +515,45 @@ sim::tactical::MapBox map_box_of_extents(const std::optional<std::pair<std::uint
     return {sim::math::Fixed::from_raw(-(*width / 2)), sim::math::Fixed::from_raw(-(*height / 2))};
 }
 
-sim::tactical::MapBox map_box(const StartInputs& inputs) { return map_box_of_extents(inputs.map_extents); }
+namespace detail {
+
+std::optional<sim::tactical::MoveBounds> move_bounds_of(const MapBoundsBits& bounds) noexcept {
+    using sim::math::Fixed;
+    constexpr std::int64_t unit = std::int64_t{1} << Fixed::fractional_bits;
+    // A signed binary32 corner; zero (either sign) and subnormals are zero.
+    const auto signed_q24 = [](const std::uint32_t bits) -> std::optional<std::int64_t> {
+        if ((bits & 0x7F800000U) == 0U) return std::int64_t{0};
+        const auto magnitude = q24_from_binary32_bits(bits & 0x7FFFFFFFU);
+        if (!magnitude) return std::nullopt;
+        return (bits >> 31U) != 0U ? -*magnitude : *magnitude;
+    };
+    std::array<std::int64_t, 4> corners{-5000 * unit, -5000 * unit, 5000 * unit, 5000 * unit};
+    bool inset = true;
+    if (const auto camera = camera_box_bits(bounds)) {
+        for (std::size_t index = 0; index < corners.size(); ++index) {
+            const auto value = signed_q24(camera->corners[index]);
+            if (!value) return std::nullopt;
+            corners[index] = *value;
+        }
+        inset = camera->inset;
+    }
+    if (inset) {
+        corners[0] += 400 * unit;
+        corners[1] += 400 * unit;
+        corners[2] -= 400 * unit;
+        corners[3] -= 400 * unit;
+    }
+    return sim::tactical::MoveBounds{Fixed::from_raw(corners[0]), Fixed::from_raw(corners[1]),
+        Fixed::from_raw(corners[2]), Fixed::from_raw(corners[3])};
+}
+
+} // namespace detail
+
+sim::tactical::MapBox map_box(const StartInputs& inputs) {
+    auto box = map_box_of_extents(inputs.map_extents);
+    box.move_bounds = detail::move_bounds_of(inputs.map_bounds);
+    return box;
+}
 
 core::Result<SpaceFogContext> replay_fog_context(const sim::tactical::TacticalSetup& setup) {
     using ContextResult = core::Result<SpaceFogContext>;

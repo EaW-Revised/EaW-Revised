@@ -68,10 +68,14 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
                 return boolean(trim(field.raw_text)).has_value();
             return iequals(field.name, "Reinforcement_Deploy_Time_Multiplier") && number(field.raw_text).has_value();
         });
+    const bool land_commander = input_.domain == sim::tactical::BattleDomain::land
+        && !iequals(unit.xml_type, "UpgradeObject") && !has_behavior(object, "DUMMY_UPGRADE")
+        && (iequals(node.name, "Enhance_Defense_Ability") || iequals(node.name, "Battlefield_Modifier_Ability"))
+        && iequals(battlefield_style, "Ground_Automatic");
     const bool admitted = input_.campaign_scene
         ? (iequals(node.name, "Enhance_Defense_Ability") || iequals(node.name, "Battlefield_Modifier_Ability"))
             && iequals(battlefield_style, automatic_activation_name(input_.domain))
-        : (space_reveal || land_capture || land_deploy) && !battlefield_style.empty()
+        : (space_reveal || land_capture || land_deploy || land_commander) && !battlefield_style.empty()
             && sim::tactical::automatic_ability_style(battlefield_style, input_.domain, true);
     if (admitted) {
         BattlefieldBonus bonus; bonus.name = name;
@@ -133,8 +137,7 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
         : sim::tactical::SpecialActivationStyle::unspecified;
     if (iequals(node.name, "Combat_Bonus_Ability")
         && (iequals(child_text("Activation_Style"), automatic_activation_name(input_.domain))
-            || (input_.domain == sim::tactical::BattleDomain::space
-                && bonus_style == sim::tactical::SpecialActivationStyle::combat_automatic
+            || (bonus_style == sim::tactical::SpecialActivationStyle::combat_automatic
                 && sim::tactical::automatic_ability_style(bonus_style, input_.domain, !input_.campaign_scene)))) {
         CombatBonus bonus;
         bonus.name = name;

@@ -1410,4 +1410,52 @@ void test_guard_speed() {
 }
 
 
+// MV-51: the point a squadron flies to is held to the move bounds in x and y; it keeps its layer height.
+void test_squadron_move_bounds() {
+    const auto destinations = [](const tactical::MapBox& box) {
+        std::vector<std::optional<math::Vec3>> bases;
+        tactical::TacticalSetup setup;
+        setup.seed = seed;
+        setup.players = players();
+        setup.units = {unit(10, squadron_a, empire, at(0, 0)), unit(11, craft_type, empire, at(0, 0)),
+            unit(12, craft_type, empire, at(-10, 10))};
+        setup.squadrons = {{10, {11, 12}}};
+        auto table = motion();
+        table.squadrons.spawners.clear();
+        auto created = tactical::TacticalSession::create(setup, sensors(), durability(), table, std::nullopt, combat(),
+            tactical::VictoryRules{}, tactical::AbilityTable{}, tactical::EconomyRules{}, box);
+        expect(static_cast<bool>(created), "MV-51: the squadron session builds");
+        if (!created) return bases;
+        auto session = std::move(created).value();
+        expect(static_cast<bool>(session.submit({{5, empire, 1}, {10}, tactical::MovePayload{at(5000, 800, 40)}})),
+            "MV-51: the move submits");
+        expect(static_cast<bool>(session.submit({{20, empire, 2}, {10}, tactical::GuardPayload{at(-300, -9000), 0}})),
+            "MV-51: the guard of a point submits");
+        const eawr::platform::ThreadWorkerAdapter executor(1);
+        for (int tick = 0; tick < 30; ++tick) {
+            if (!session.step(executor)) {
+                expect(false, "MV-51: the squadron session steps");
+                return bases;
+            }
+            if (tick == 6 || tick == 21) {
+                const auto state = session.squadron_state(10);
+                bases.push_back(state && state->formation ? std::optional<math::Vec3>{state->formation->base_position}
+                                                          : std::nullopt);
+            }
+        }
+        return bases;
+    };
+    const tactical::MapBox box{units(-2400), units(-2400), tactical::MoveBounds{units(-2000), units(-2000), units(2000),
+        units(2000)}};
+    const auto held = destinations(box);
+    expect(held.size() == 2 && held[0] && held[0]->x == units(2000) && held[0]->y == units(800) && held[0]->z == Fixed{},
+        "MV-51: a squadron's move past the east edge ends on it at its layer height");
+    expect(held.size() == 2 && held[1] && held[1]->x == units(-300) && held[1]->y == units(-2000),
+        "MV-51: a squadron's guard of a point past the south edge holds the edge");
+    const auto open = destinations(tactical::MapBox{units(-2400), units(-2400)});
+    expect(open.size() == 2 && open[0] && open[0]->x == units(5000) && open[1] && open[1]->y == units(-9000),
+        "MV-51: without bounds the squadron keeps its points");
+}
+
+
 } // namespace fighter_test_support

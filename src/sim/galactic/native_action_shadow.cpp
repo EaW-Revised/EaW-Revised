@@ -293,17 +293,45 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::NativeActionShadow::Dat
             }
             const auto basis_state = make_state(fleets, detached, control, production, actors);
             const bool whole_state = full_income();
-            const auto basis = session_detail::project_native_income_basis(basis_state, whole_state ? nullptr : previous, whole_state ? nullptr : &delta, executor);
+            std::shared_ptr<const IncomeProjectionBasis> basis;
+            {
+                const gc_profile::CopyScope basis_scope(gc_profile::Copy::view_income_basis, previous && previous->sources ? previous->sources->size() : 0, sizeof(EconomicSource));
+                basis = session_detail::project_native_income_basis(basis_state, whole_state ? nullptr : previous, whole_state ? nullptr : &delta, executor);
+            }
             if (income && income_schema && basis->sources) {
                 income_order_projected = true;
-                auto projected = *income;
-                if (income_order_seed) projected.modifier_order = *income_order_seed;
-                const session_detail::IncomeSourceTables tables{income_schema->types, income_schema->planets, *basis->sources,
-                    projected.withdrawn};
-                // This copy belongs only to the staged view; authoritative history changes on live commits.
-                const bool changed = session_detail::reconcile_income_order(projected, tables, inherited->planets());
-                if (changed || projected.modifier_order != income->modifier_order)
+                const gc_profile::CopyScope order_scope(gc_profile::Copy::view_income_order, basis->sources->size(), sizeof(EconomicSource));
+                const auto& start = income_order_seed ? *income_order_seed : income->modifier_order;
+                // The order a view starts from is the order its predecessor published, which that view already reconciled
+                // against these very sources: reconciling it again changes nothing, so the basis remembers it.
+                const bool settled = basis->order && basis->order->sources == basis->sources && basis->order->to == start;
+                bool changed = false;
+                std::shared_ptr<const IncomeOrderMemo> memo = basis->order;
+                if (!settled) {
+                    auto order = start; // a copy of the order rows only; the income state is copied when the order publishes
+                    const session_detail::IncomeSourceTables tables{income_schema->types, income_schema->planets, *basis->sources,
+                        income->withdrawn};
+                    changed = session_detail::reconcile_income_order(order, income->gambling, tables, inherited->planets());
+                    auto remembered = std::make_shared<IncomeProjectionBasis>(*basis);
+                    remembered->order = memo = std::make_shared<const IncomeOrderMemo>(IncomeOrderMemo{basis->sources, std::move(order)});
+                    basis = std::move(remembered);
+                }
+                if (changed || memo->to != income->modifier_order) {
+                    // This copy belongs only to the staged view; authoritative history changes on live commits.
+                    auto projected = *income;
+                    projected.modifier_order = memo->to;
                     changes.income = std::move(projected);
+                }
+#ifdef EAWR_GALACTIC_TEST_HOOKS
+                { // the remembered order must equal a reconcile of the start order from scratch
+                    auto reference = start;
+                    const session_detail::IncomeSourceTables tables{income_schema->types, income_schema->planets, *basis->sources,
+                        income->withdrawn};
+                    const bool reference_changed = session_detail::reconcile_income_order(reference, income->gambling, tables, inherited->planets());
+                    if (reference != memo->to || (settled && reference_changed))
+                        throw std::logic_error("the remembered shadow income order differs from a fresh reconcile");
+                }
+#endif
             }
 #ifdef EAWR_GALACTIC_TEST_HOOKS
             { // the incremental projection must equal the legacy whole-state projection, sources and totals
@@ -1182,6 +1210,7 @@ core::Result<GalacticSession::NativeProductionReceipt> GalacticSession::NativeAc
     std::optional<IncomeSetup> sources;
     std::vector<session_detail::NativeIncomeSourceCandidate> candidates;
     if (current->income() && data_->income_schema) {
+        const gc_profile::CopyScope copy_scope(gc_profile::Copy::shadow_purchase_income, data_->income_schema->offers.size(), sizeof(IncomeSetup::OfferBasis));
         sources = *data_->income_schema;
         const auto detached = current->fleet_control() ? std::span<const DetachedUnit>(current->fleet_control()->detached_units) : std::span<const DetachedUnit>{};
         session_detail::project_native_income(*sources, *data_->income_schema, current->control() ? &*current->control() : nullptr,

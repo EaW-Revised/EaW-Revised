@@ -171,14 +171,21 @@ void SpacePopulation::append_piece_index(const std::size_t first_piece, const st
         });
 }
 
+void SpacePopulation::gather_frame_pieces() {
+    piece_index_.gather(pieces_.size(),
+        [this](const std::size_t ship) { return ship >= live_shown_.size() || live_shown_[ship]; }, frame_pieces_);
+}
+
 void SpacePopulation::refresh_instances(const particles::StepExecutor* workers) {
     FrameTimer timer(trace_frames_ ? &refresh_ms_ : nullptr);
     instances_.clear();
     std::uint64_t shells = 0;
     std::uint64_t cloaks = 0;
     attachment_marks_.clear();
+    gather_frame_pieces();
     if (!workers) {
-        for (const GatedInstance& piece : pieces_) {
+        for (const std::size_t index : frame_pieces_) {
+            const GatedInstance& piece = pieces_[index];
             if (piece.live && *piece.live < live_shown_.size() && !live_shown_[*piece.live]) continue;
             if (piece.live && piece.model_mesh && *piece.live < live_script_hidden_meshes_.size()
                 && live_script_hidden_meshes_[*piece.live].contains(*piece.model_mesh)) continue;
@@ -212,29 +219,29 @@ void SpacePopulation::refresh_instances(const particles::StepExecutor* workers) 
             instances_.push_back(piece.instance);
         }
     } else {
-        piece_counts_.assign(pieces_.size(), 0);
+        piece_counts_.assign(frame_pieces_.size(), 0);
         auto& counts = piece_counts_;
-        const auto visible = [&](const std::size_t index) {
-            const auto& piece = pieces_[index];
+        const auto visible = [&](const std::size_t slot) {
+            const auto& piece = pieces_[frame_pieces_[slot]];
             if (piece.live && *piece.live < live_shown_.size() && !live_shown_[*piece.live]) return false;
             if (piece.live && piece.model_mesh && *piece.live < live_script_hidden_meshes_.size()
                 && live_script_hidden_meshes_[*piece.live].contains(*piece.model_mesh)) return false;
             if (piece.live && piece.alternate && *piece.alternate != live_alternates_[*piece.live]) return false;
             if (piece.shield) {
                 if (!piece.live || *piece.live >= live_defend_.size() || !live_defend_[*piece.live]) return false;
-                counts[index] |= 1;
+                counts[slot] |= 1;
             }
             // WST-12: the cloak swaps the hull and hardpoints for the STEALTH sub-object.
             const bool cloaked = piece.live && *piece.live < live_stealth_.size() && live_stealth_[*piece.live];
             if (piece.cloak) {
                 if (!cloaked) return false;
-                counts[index] |= 2;
+                counts[slot] |= 2;
             }
             if (piece.cloak_hidden && cloaked) return false;
             if (piece.blast_charged) {
                 const auto& shown = *piece.blast_charged ? live_blast_charged_ : live_blast_charging_;
                 if (!piece.live || *piece.live >= shown.size() || !shown[*piece.live]) return false;
-                counts[index] |= *piece.blast_charged ? 4 : 8;
+                counts[slot] |= *piece.blast_charged ? 4 : 8;
             }
             if (piece.gate) {
                 const HardpointGate& gate = *piece.gate;
@@ -246,15 +253,15 @@ void SpacePopulation::refresh_instances(const particles::StepExecutor* workers) 
             }
             return true;
         };
-        if (!space::prepare_population_visibility(pieces_.size(), piece_visibility_, workers, visible))
-            static_cast<void>(space::prepare_population_visibility(pieces_.size(), piece_visibility_, nullptr, visible));
-        for (std::size_t index = 0; index < pieces_.size(); ++index) {
-            if (counts[index] & 1) ++shells;
-            if (counts[index] & 2) { ++shells; ++cloaks; }
-            if (counts[index] & 4) ++blast_meshes_shown_["charged"];
-            if (counts[index] & 8) ++blast_meshes_shown_["buildup"];
-            if (!piece_visibility_[index]) continue;
-            const auto& piece = pieces_[index];
+        if (!space::prepare_population_visibility(frame_pieces_.size(), piece_visibility_, workers, visible))
+            static_cast<void>(space::prepare_population_visibility(frame_pieces_.size(), piece_visibility_, nullptr, visible));
+        for (std::size_t slot = 0; slot < frame_pieces_.size(); ++slot) {
+            if (counts[slot] & 1) ++shells;
+            if (counts[slot] & 2) { ++shells; ++cloaks; }
+            if (counts[slot] & 4) ++blast_meshes_shown_["charged"];
+            if (counts[slot] & 8) ++blast_meshes_shown_["buildup"];
+            if (!piece_visibility_[slot]) continue;
+            const auto& piece = pieces_[frame_pieces_[slot]];
             if (piece.gate && piece.gate->art == HardpointGate::Art::attached_model)
                 attachment_marks_.mark(piece.gate->decision, piece.gate->hardpoint);
             instances_.push_back(piece.instance);

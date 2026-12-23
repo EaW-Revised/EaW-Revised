@@ -85,14 +85,16 @@ bool ability_targeted(const std::uint32_t ability) noexcept {
 }
 
 bool ability_targets_friendly(const std::uint32_t ability) noexcept {
-    return ability_name(ability) == "TARGETED_INVULNERABILITY";
+    const auto name = ability_name(ability);
+    return name == "TARGETED_INVULNERABILITY" || name == "TARGETED_REPAIR";
 }
 
 bool ability_target_admitted(const std::span<const sim::tactical::SpecialAbilityProfile> nested,
     const std::uint32_t ability, const sim::tactical::TypeId victim_type, const std::uint64_t victim_categories) noexcept {
     using Kind = sim::tactical::SpecialAbilityKind;
     Kind expected = Kind::none;
-    switch (sim::tactical::ability_kind(ability_name(ability))) {
+    if (ability_name(ability) == "MAXIMUM_FIREPOWER") expected = Kind::maximum_firepower;
+    else switch (sim::tactical::ability_kind(ability_name(ability))) {
     case sim::tactical::AbilityKind::energy_weapon: expected = Kind::energy_weapon; break;
     case sim::tactical::AbilityKind::tractor_beam: expected = Kind::tractor_beam; break;
     case sim::tactical::AbilityKind::leech_shields: expected = Kind::leech_shields; break;

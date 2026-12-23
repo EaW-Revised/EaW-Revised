@@ -14,7 +14,8 @@ Nonplanet galaxy art is already excluded by the validated loader. No stock table
 
 WGM-16 connects every unordered planet pair in both directions when its center distance is at
 most the authored movement limit or the pair has a named route. WGM-17 uses checked Q24 Euclidean
-distance, divided by the route's `HS_Speed_Factor` on named routes. This consumer does not use
+distance, divided by the route's `HS_Speed_Factor` on named routes. Each planet's connections run from
+the newest planet identity to the oldest (WGM-16). This consumer does not use
 `TradeRouteMovementFactor`, influence range, political/credit route gains or corruption travel
 speed: those belong to locomotion, political control and economy. Route line style and planet
 models remain presentation inputs. Missing positions/factors/constants and duplicate route pairs
@@ -40,14 +41,14 @@ The AI owner supplies its classification, usability and perception; this service
 the AI evaluator, diplomacy, visibility or story state. The path service returns an empty path for
 unreachable destinations and a one-planet path for identical valid endpoints (WGM-22).
 
-The remake uses Dijkstra priority `(accumulated Q24 cost, ascending planet ID)` with ascending-ID
-neighbors. Only strictly cheaper paths replace predecessors; stale heap entries are discarded.
+The remake uses Dijkstra priority `(accumulated Q24 cost, ascending planet ID)` and expands each
+connection list newest planet first (WGM-16). Only strictly cheaper paths replace predecessors; stale heap entries are discarded.
 This avoids a floating estimate and remains bounded by graph adjacency work for a static query.
 The largest route factor is retained as an optional for later AI estimate consumers (empty without named routes); it is not a second travel
 speed formula. WGM-17's original estimate is direct distance divided by the largest factor.
 This internal search choice preserves shortest costs, but equal-cost path parity is **unverified**:
 WGM-91 establishes the original strict total-cost heap behavior and planet enumeration, while its
-equivalence to remake ID order remains open. Ascending-ID ordering is the current plan's explicit
+equivalence to remake ID order remains open. The ascending-ID heap tie-break is the current plan's explicit
 deterministic policy, not a claim of original heap/FIFO parity. Tests pin expansion/edge counts
 and symmetric ties; fleet packing and retreat selection remain later lanes.
 

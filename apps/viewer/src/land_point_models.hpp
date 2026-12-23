@@ -29,11 +29,17 @@ enum class LandPointModel { none, capture, reinforcement };
     return stations;
 }
 
+// A live land capture or reinforcement point can be declared as a Marker and still own a world model.
+[[nodiscard]] inline scene::LiveUnitTags land_model_tags(const scene::Placement& placement, scene::LiveUnitTags tags) {
+    if (placement.capture_point || placement.reinforcement_point) tags.marker = false;
+    return tags;
+}
+
 // Match the live population's admission before retiring the static placement.
 [[nodiscard]] inline bool drawable_land_point(const scene::Placement& placement,
                                               const scene::LiveUnitTags& tags, float mesh_detail) {
     return (placement.composable() || (placement.particle_root && scene::drawable_projectile_effects(placement)))
-        && scene::classify_live_unit(placement, tags, false, mesh_detail).role == scene::SpaceRole::drawn;
+        && scene::classify_live_unit(placement, land_model_tags(placement, tags), false, mesh_detail).role == scene::SpaceRole::drawn;
 }
 
 } // namespace eawr::presentation::godot_backend

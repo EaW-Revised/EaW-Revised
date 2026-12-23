@@ -179,6 +179,11 @@ void BattleAudio::write_report(std::ostream& output) const {
            << ", \"cinematic_focus_active\": " << cinematic_focus_active
            << ", \"detached\": " << engine_detached_
            << ", \"turret_sources\": " << turret_states_.size() << ", \"turret_transitions\": " << turret_transitions_ << "}";
+    output << ", \"animation_sounds\": {\"rows\": " << animation_sfx_.size() << ", \"cues\": " << animation_cues_.size()
+           << ", \"surface_cues\": " << surface_cues_.size() << ", \"played\": " << animation_sounds_played_ << ", \"clips\": {";
+    for (auto item = animation_clips_played_.begin(); item != animation_clips_played_.end(); ++item)
+        output << (item == animation_clips_played_.begin() ? "" : ", ") << json(item->first) << ": " << item->second;
+    output << "}}";
     output << ", \"self_destruct_sound_stops\": " << self_destruct_sound_stops_;
     output << ", \"ambient\": {\"visits\": " << ambient_visits_
            << ", \"initialized\": " << ambient_initialized_ << ", \"retired\": " << ambient_retired_

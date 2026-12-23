@@ -91,6 +91,7 @@ enum class GalacticEventKind : std::uint8_t {
     planet_discovered = 33, // subject planet, value observer player
     intelligence_refreshed = 34, // subject planet, value observer player
     discovery_feedback = 35, // one per nonzero service pass with new discovery
+    seat_removed = 48, // #11147: the host removed a departed player; subject: that seat
 };
 
 enum class GalacticRejectReason : std::uint8_t {

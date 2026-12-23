@@ -547,7 +547,7 @@ private:
             return false;
         }
         if (frame_.target_craft) {
-            // FA-06: a craft target outside a squadron: the leader chases, the others form up.
+            // FA-06 (#424, project): a squadron target outside a dogfight: the leader chases, the others form up.
             if (leading()) {
                 head_for(target, profile_.max_speed, budget(), false);
             } else {

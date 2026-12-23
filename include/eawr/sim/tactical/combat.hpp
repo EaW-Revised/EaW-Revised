@@ -153,6 +153,7 @@ struct WeaponProfile {
     math::Fixed ai_combat_power{};
     bool special{}; // WAD-31/32: ordinary service, selected projectile required
     bool requires_manual_target{}; // WAD-39: manual consumer supplies a separate assignment
+    std::optional<ShotProfile> maximum_firepower_shot{}; // WLAB-37: active target only
     std::optional<ShotProfile> barrage_shot{}; // WAD-38: ordinary weapon inputs, overridden projectile
     std::optional<ShotProfile> charged_shot{}; // WAD-35: optional charged override, else ordinary shot
     math::Fixed min_range{}; // Fire_Min_Range_Distance, shared by automatic fire and manual admission (WWP-20)
@@ -496,12 +497,17 @@ struct PrioritySet {
     friend bool operator==(const PrioritySet&, const PrioritySet&) = default;
 };
 
-// WWP-21 / AV-05: type geometry, including craft and team types without a Space_Layer.
+// WWP-21 / AV-05: type geometry, including craft and team types without a Space_Layer. x_extent and y_extent are the
+// pair form of the hard extents (model box X and Y); bow_extent and beam_extent the single-axis form the targeting
+// range tests read (A-07, AT-10). A footprint without the single-axis form (built by hand, or a team box) uses its
+// pair for both: custom extents give the same values in both forms.
 struct TargetFootprint {
     TypeId type_id{};
     math::Fixed radius{};
     math::Fixed x_extent{};
     math::Fixed y_extent{};
+    std::optional<math::Fixed> bow_extent{};
+    std::optional<math::Fixed> beam_extent{};
     friend constexpr bool operator==(const TargetFootprint&, const TargetFootprint&) = default;
 };
 
@@ -701,6 +707,13 @@ struct CombatState {
     // named, else no_hardpoint. Cleared when the order ends, the target changes or it is destroyed.
     std::uint32_t attack_hardpoint{no_hardpoint};
     std::uint64_t next_scan_frame{};  // the ship-level scan waits until this frame
+    // T-10: the target and hardpoint a ship last handed to all its weapon hardpoints; zero and
+    // no_hardpoint for none. The target is dropped when it dies or leaves the session.
+    EntityId handed_target{};
+    std::uint32_t handed_hardpoint{no_hardpoint};
+    // T-10: a ship a script created (Spawn_Unit, Create_Generic_Object) has no movement formation
+    // until its first order.
+    bool formationless{};
     std::vector<WeaponState> weapons; // CombatProfile::weapons order
     friend bool operator==(const CombatState&, const CombatState&) = default;
 };
@@ -722,7 +735,14 @@ enum class CombatEventKind : std::uint8_t {
     // Projectile_Combat_Mod_*: `target` took a projectile combat modifier; `outcome` is the projectile type key
     // (its name CRC), `shooter` the shooter; presentation attaches the status particle. Presentation only.
     combat_modifier_applied = 7,
+    // WTA-31/DT-01: damage from a live source by any route other than a projectile hit (area, beam, buzz droid,
+    // passive pulse, redirected share, asteroid field). `shooter` is the source, `target` the victim, `origin.x`
+    // the hull plus shield it lost (at least zero), `outcome` the sourced_damage_* bits. Canonical.
+    sourced_damage = 8,
 };
+
+// A sourced_damage event's outcome: the source's type is a valid target collidable by living projectiles (DT-01).
+inline constexpr std::uint32_t sourced_damage_tracked = 1U;
 
 // Diagnostic terminal reasons, carried only by projectile_expired events.
 enum class ProjectileExpiryReason : std::uint32_t {
@@ -744,6 +764,7 @@ enum class ProjectileExpiryReason : std::uint32_t {
 inline constexpr std::uint32_t hit_outcome_shield_absorbed = 1U; // the shield took all of it
 // A weapon_fired event's outcome: the shot is the weapon's ability shot (#561, AB-66).
 inline constexpr std::uint32_t fired_ability_shot = 1U;
+inline constexpr std::uint32_t fired_maximum_firepower_shot = 16U;
 inline constexpr std::uint32_t fired_barrage_shot = 2U;
 inline constexpr std::uint32_t fired_lucky_shot = 8U; // WLK-02: projectile selection only.
 inline constexpr std::uint32_t fired_charged_shot = 4U; // coordinator-reserved, WAD-36
@@ -781,6 +802,10 @@ struct CombatEvent {
     bool facing_only{};
     // Presentation-only index in the resolved object-weapon muzzle list at the shot.
     std::optional<std::uint32_t> presentation_muzzle{};
+    // DT-01: a projectile_hit's hull plus shield the victim lost to it (at least zero), and whether the shooter's type
+    // passes the attacker filter. The AI books it as threat. Excluded from canonical event encoding.
+    math::Fixed threat_lost{};
+    bool threat_tracked{};
     friend constexpr bool operator==(const CombatEvent&, const CombatEvent&) noexcept = default;
 };
 

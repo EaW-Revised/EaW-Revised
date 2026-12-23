@@ -1,12 +1,15 @@
 #include "session_impl.hpp"
+#include "session_land_control.hpp"
 #include "session_land_formation.hpp"
 #include "session_land_garrison.hpp"
 #include "tactical_internal.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/core/tick_profile.hpp"
 #include "eawr/sim/tactical/land_abilities.hpp"
+#include "eawr/sim/math/trig.hpp"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <string>
 
@@ -92,6 +95,40 @@ std::optional<std::uint64_t> TacticalSession::land_force_disable_stamp(const Ent
     if (!impl_->land) return std::nullopt;
     const auto found = impl_->land->force_disable_stamps.find(unit);
     return found != impl_->land->force_disable_stamps.end() ? std::optional(found->second) : std::nullopt;
+}
+
+// Combine the XML mode with research before binding the derived movement cap.
+// No movement checkpoint field changes: restore uses the same slot and ledger.
+math::Fixed TacticalSession::Impl::land_speed_bonus(const LiveUnit& unit) const {
+    const auto bonus = unit.upgrade_bonuses[5];
+    const auto* profile = unit.abilities ? abilities.find(unit.state.type_id) : nullptr;
+    if (!profile) return bonus;
+    const auto on = [&](AbilityKind kind) {
+        const auto index = ability_slot(*profile, kind);
+        return index && *index < unit.abilities->slots.size() && unit.abilities->slots[*index].active;
+    };
+    if (!on(AbilityKind::power_to_weapons) && !on(AbilityKind::spread_out)) return bonus;
+    const auto one = math::Fixed::from_raw(math::Fixed::scale);
+    math::Fixed factor, product, delta;
+    if (!math::try_add(one, bonus, factor)
+        || !math::try_multiply(factor, ability_factor(unit, AbilityModifier::speed), product)
+        || !math::try_subtract(product, one, delta)) return bonus;
+    return delta;
+}
+
+void TacticalSession::Impl::refresh_land_mode(LiveUnit& unit, const std::vector<LiveUnit>& live) {
+    refresh_damage_modes(unit);
+    const auto members = land->movement.members();
+    const auto squads = land->movement.squads();
+    for (std::size_t i = 0; i < members.size(); ++i) {
+        const auto& member = members[i];
+        const auto& squad = squads[member.squad];
+        if (member.object != unit.state.entity_id && squad.object != unit.state.entity_id) continue;
+        const auto* body = session_detail::land_live_unit(live, member.object);
+        const auto* root = session_detail::land_live_unit(live, squad.object);
+        if (body && root) static_cast<void>(land->movement.set_speed_bonus(i, land_speed_bonus(*body), land_speed_bonus(*root)));
+        if (member.object == unit.state.entity_id) break;
+    }
 }
 
 // WLAB-12..15, 37: the inputs the active abilities of a unit supply to the land contexts (see the declaration). A container's
@@ -204,8 +241,12 @@ void TacticalSession::Impl::land_force_disable_service(const std::vector<LiveUni
     for (const auto& unit : live) {
         if (!unit.abilities) continue;
         const auto* profile = abilities.find(unit.state.type_id);
-        if (profile == nullptr || std::none_of(profile->abilities.begin(), profile->abilities.end(),
-                [](const auto& ability) { return ability_kind_flags(ability.kind).force_cancelled; })) continue;
+        if (profile == nullptr) continue;
+        const bool casts = std::any_of(profile->abilities.begin(), profile->abilities.end(),
+            [](const auto& ability) { return ability_kind_flags(ability.kind).force_cancelled; });
+        const bool heals = std::any_of(profile->special.begin(), profile->special.end(),
+            [](const auto& ability) { return ability.kind == SpecialAbilityKind::force_healing; });
+        if (!casts && !heals) continue;
         const auto& position = scan_position(unit);
         for (const auto& source : sources) {
             math::Fixed dx, dy, distance;
@@ -231,6 +272,8 @@ void TacticalSession::Impl::land_weapon_swap_service(const std::vector<LiveUnit>
         const auto row = std::lower_bound(rows.begin(), rows.end(), unit.state.type_id,
             [](const auto& entry, const TypeId type) { return entry.type < type; });
         if (row == rows.end() || row->type != unit.state.type_id || !row->permanent) continue;
+        if (!row->market_ability.empty() && setup.campaign && setup.campaign->market_abilities
+            && !market_ability_available(&*setup.campaign->market_abilities, unit.state.owner, true, row->market_ability)) continue;
         if (std::any_of(squads.begin(), squads.end(), [&](const auto& squad) { return squad.object == unit.state.entity_id; })) continue;
         const auto found = land->ability_motion.find(unit.state.entity_id);
         const std::uint8_t current = found != land->ability_motion.end() ? found->second.projectile : std::uint8_t{0};
@@ -243,9 +286,9 @@ void TacticalSession::Impl::land_weapon_swap_service(const std::vector<LiveUnit>
 
 namespace {
 
-// WLAB-20, WAB-04/05: release the shared order target as well as each gun's
+// WST-03, WLAB-20, WAB-04/05: release the shared order target as well as each gun's
 // opportunity. Switching on preserves an existing path, including a pending search.
-void switch_hunt_order(session_detail::LandSession& land, std::vector<LiveUnit>& live,
+void release_squad_target(session_detail::LandSession& land, std::vector<LiveUnit>& live,
     const std::size_t index, const bool on, const std::uint64_t tick) {
     const auto id = land.movement.squads()[index].object;
     auto* root = session_detail::land_live_unit(live, id);
@@ -300,6 +343,23 @@ void switch_hunt_order(session_detail::LandSession& land, std::vector<LiveUnit>&
 
 } // namespace
 
+// WLAB-03/06: publish the same activation gate that switch_unit checks at execution.
+// The card reads physical slots, but boarding belongs to their commanded squad.
+bool TacticalSession::Impl::land_member_ready(const LiveUnit& unit, const UnitAbilityProfile& profile,
+    const std::size_t index, const std::uint64_t tick) const {
+    const auto id = unit.state.entity_id;
+    auto entrant = id;
+    if (!land->garrison_entries.empty()) {
+        const auto members = land->movement.members();
+        const auto member = std::ranges::lower_bound(members, id, {}, &LandMovingMember::object);
+        if (member != members.end() && member->object == id)
+            entrant = land->movement.squads()[member->squad].object;
+    }
+    const auto input = gate_input(*land, land_force_disabled(id, tick), profile, *unit.abilities,
+        unit.abilities->slots[index], entrant, tick);
+    return land_ability_enabled(profile.abilities[index].kind, input, true, true) == AbilityRefusal::none;
+}
+
 // WAB-11 / WPR-22,51,57: commands and expiry precede combat and economy.
 // Sample the committed sources only when writing a deadline. Neither a later
 // purchase/loss nor a direct restore re-evaluates an outstanding countdown.
@@ -335,7 +395,7 @@ std::uint32_t TacticalSession::Impl::land_recharge(const std::vector<LiveUnit>& 
 
 // One ability command to its squads (WLAB-03). A refusal is a diagnostic per squad; the command stays in the replay record.
 void TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, const PlayerCommand& command,
-    std::vector<core::Diagnostic>& diagnostics, const bool objects_off) {
+    std::vector<core::Diagnostic>& diagnostics, const bool objects_off, std::vector<Projectile>& spawned) {
     // WLAB-77: a barrage order names a point; it routes as a point-targeted switch-on of the kind.
     AbilityPayload converted;
     const auto* payload = std::get_if<AbilityPayload>(&command.payload);
@@ -354,7 +414,9 @@ void TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
         Impl& session;
         std::vector<LiveUnit>& units;
         bool block_damage;
-        World(Impl& impl, std::vector<LiveUnit>& live, bool blocked) : session(impl), units(live), block_damage(blocked) {}
+        std::vector<Projectile>& pending;
+        World(Impl& impl, std::vector<LiveUnit>& live, bool blocked, std::vector<Projectile>& output)
+            : session(impl), units(live), block_damage(blocked), pending(output) {}
         // WLAB-16: the planar distance from the unit to the point.
         std::optional<math::Fixed> planar_distance(const EntityId id, const math::Vec3 point) const override {
             const auto* unit = session_detail::land_live_unit(units, id);
@@ -434,7 +496,118 @@ void TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
             unit->durability->hull = after;
             session.track_damage(*unit, before, unit->durability->shields);
         }
-    } world{*this, live, objects_off};
+        [[nodiscard]] std::optional<math::Vec3> projectile_position(const AbilityUse& use, const LiveUnit& source) const {
+            if (use.kind == AbilityKind::fow_reveal_ping && use.position && use.target == invalid_entity_id) {
+                auto point = *use.position;
+                if (point == math::Vec3{}) return source.state.position; // WFP-02: the zero point uses the caster
+                const auto height = session.land->occupancy.terrain().height_at(point.x, point.y);
+                if (!height) return std::nullopt;
+                point.z = *height;
+                return point;
+            }
+            if (use.kind == AbilityKind::targeted_invulnerability && use.target != invalid_entity_id && !use.position) {
+                const auto* target = session_detail::land_live_unit(units, use.target);
+                if (target && target->durability && target->durability->hull.raw() > 0
+                    && !session.land->garrison_hiding(use.target) && session.allied(source.state.owner, target->state.owner))
+                    return target->state.position;
+            }
+            return std::nullopt;
+        }
+        [[nodiscard]] bool can_spawn_projectile(const AbilityUse& use) const override {
+            const auto* source = session_detail::land_live_unit(units, use.unit);
+            return source && session.durability.damage && session.next_projectile != std::numeric_limits<std::uint64_t>::max()
+                && projectile_position(use, *source).has_value();
+        }
+        void spawn_projectile(const AbilityUse& use) override {
+            const auto* source = session_detail::land_live_unit(units, use.unit);
+            if (!source) return;
+            if (const auto position = projectile_position(use, *source))
+                session.construct_ability_projectiles(*source, use.kind, *use.ability->spawned, *position,
+                    use.target, use.tick, session.next_projectile, pending);
+        }
+        [[nodiscard]] std::optional<std::size_t> squad_of(const EntityId unit) const {
+            const auto& movement = session.land->movement;
+            const auto members = movement.members();
+            const auto member = std::lower_bound(members.begin(), members.end(), unit,
+                [](const auto& row, const EntityId id) { return row.object < id; });
+            if (member != members.end() && member->object == unit) return member->squad;
+            const auto squads = movement.squads();
+            const auto squad = std::find_if(squads.begin(), squads.end(), [unit](const auto& row) { return row.object == unit; });
+            if (squad == squads.end()) return std::nullopt;
+            return static_cast<std::size_t>(squad - squads.begin());
+        }
+        [[nodiscard]] const LiveUnit* channel_actor(const AbilityUse& use) const {
+            if (use.kind == AbilityKind::force_sight && use.target == invalid_entity_id && !use.position)
+                return session_detail::land_live_unit(units, use.unit);
+            if (use.kind != AbilityKind::targeted_repair || use.target == invalid_entity_id || use.position) return nullptr;
+            const auto squad = squad_of(use.unit);
+            if (!squad) return nullptr;
+            for (const auto& member : session.land->movement.members()) {
+                if (member.squad != *squad) continue;
+                const auto* actor = session_detail::land_live_unit(units, member.object);
+                if (actor && actor->state.type_id == use.handler->land_channel->team_member) return actor;
+            }
+            return nullptr;
+        }
+        [[nodiscard]] const LiveUnit* repair_target(const AbilityUse& use, const LiveUnit& actor) const {
+            const auto& channel = *use.handler->land_channel;
+            const auto check = [&](const EntityId id) -> const LiveUnit* {
+                const auto* target = session_detail::land_live_unit(units, id);
+                if (!target || !target->durability || target->durability->hull.raw() <= 0
+                    || session.land->garrison_hiding(id) || !session.allied(actor.state.owner, target->state.owner))
+                    return nullptr;
+                const auto* health = session.health_profile(*target);
+                const auto* fighting = session.combat.find(target->state.type_id);
+                if (!health || !fighting || target->durability->hull >= health->max_hull
+                    || !special_type_matches(use.handler->filter, target->state.type_id, fighting->category_bits)) return nullptr;
+                const auto distance = planar_distance(actor.state.entity_id, target->state.position);
+                return distance && *distance >= channel.min_range && *distance <= channel.max_range ? target : nullptr;
+            };
+            if (const auto* target = check(use.target)) return target;
+            if (const auto squad = squad_of(use.target); squad && session.land->movement.squads()[*squad].object == use.target)
+                for (const auto& member : session.land->movement.members()) if (member.squad == *squad)
+                    if (const auto* target = check(member.object)) return target;
+            return nullptr;
+        }
+        [[nodiscard]] bool can_start_channel(const AbilityUse& use) const override {
+            const auto expected = use.kind == AbilityKind::force_sight ? SpecialAbilityKind::force_sight : SpecialAbilityKind::repair;
+            if (use.handler->kind != expected) return false;
+            const auto* holder = session_detail::land_live_unit(units, use.unit);
+            if (!holder || !holder->abilities || !use.handler->land_channel->windup_frames
+                || std::any_of(holder->abilities->special.slots.begin(), holder->abilities->special.slots.end(),
+                    [](const auto& slot) { return slot.context.has_value(); })) return false;
+            const auto* actor = channel_actor(use);
+            if (!actor || (actor->durability && actor->durability->hull.raw() <= 0)
+                || session.land->garrison_hiding(actor->state.entity_id)) return false;
+            return use.kind == AbilityKind::force_sight || repair_target(use, *actor);
+        }
+        void start_channel(const AbilityUse& use) override {
+            auto* holder = session_detail::land_live_unit(units, use.unit);
+            const auto& profile = *session.abilities.find(holder->state.type_id);
+            const auto index = static_cast<std::size_t>(use.handler - profile.special.data());
+            const auto& actor = *channel_actor(use);
+            const auto* target = use.kind == AbilityKind::targeted_repair ? repair_target(use, actor) : nullptr;
+            auto& channel = holder->abilities->special.slots[index];
+            channel.context = SpecialActivationContext{actor.state.entity_id,
+                target ? target->state.entity_id : invalid_entity_id, SpecialAbilityMode::ground};
+            channel.enabled = false;
+            channel.next_service_frame = use.tick + use.handler->land_channel->windup_frames;
+            // WLAB-57: the recharge starts as the reveal begins, after the opening clip.
+            if (use.kind == AbilityKind::force_sight)
+                holder->abilities->slots[*ability_slot(profile, use.kind)].ready_tick += use.handler->land_channel->windup_frames;
+            if (const auto squad_index = squad_of(actor.state.entity_id)) {
+                auto& land = *session.land;
+                const auto root = land.movement.squads()[*squad_index].object;
+                session_detail::release_land_formation_member(land, root);
+                land.searches.erase(root);
+                static_cast<void>(land.movement.drop_order(*squad_index));
+                const Order stop{OrderKind::stop, use.tick};
+                if (auto* squad = session_detail::land_live_unit(units, root)) squad->state.order = stop;
+                for (const auto& member : land.movement.members()) if (member.squad == *squad_index)
+                    if (auto* body = session_detail::land_live_unit(units, member.object)) body->state.order = stop;
+            }
+        }
+    } world{*this, live, objects_off, spawned};
     const auto kind = payload->ability;
     const auto& flags = ability_kind_flags(kind);
     const bool targeted = payload->target != invalid_entity_id || payload->position.has_value();
@@ -443,11 +616,22 @@ void TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
     const auto switch_unit = [&](LiveUnit& unit, const std::size_t squad_index, const std::vector<EntityId>* team_check,
         const bool independent = false) -> Outcome {
         const auto* profile = unit.abilities ? abilities.find(unit.state.type_id) : nullptr;
-        const auto index = profile ? ability_slot(*profile, kind) : std::nullopt;
+        // A missing slot is past every list (an optional here trips gcc 14 -Wmaybe-uninitialized).
+        constexpr auto no_slot = static_cast<std::size_t>(-1);
+        const auto index = profile ? ability_slot(*profile, kind).value_or(no_slot) : no_slot;
+        const auto occupied = [&](EntityId object) {
+            return std::any_of(land->ongoing_effects.begin(), land->ongoing_effects.end(), [&](const auto& entry) {
+                const auto* theft = std::get_if<session_detail::LandVehicleTheft>(&entry);
+                return theft && (theft->thief == object || (kind == AbilityKind::eject_vehicle_thief && theft->vehicle == object));
+            });
+        };
+        if (occupied(unit.state.entity_id) != (kind == AbilityKind::eject_vehicle_thief)) return {Why::admit_refused};
         // WLAB-02: a kind outside 1 to 75, and a unit without the ability, are refused.
-        if (!index || ability_vocabulary_index(kind) == 0) return {Why::not_held, AbilityRefusal::none};
-        const auto& ability = profile->abilities[*index];
-        auto& slot = unit.abilities->slots[*index];
+        if (index == no_slot || ability_vocabulary_index(kind) == 0) return {Why::not_held, AbilityRefusal::none};
+        const auto& ability = profile->abilities[index];
+        auto& slot = unit.abilities->slots[index];
+        const bool cloak = kind == AbilityKind::stealth || kind == AbilityKind::force_cloak;
+        if ((cloak || kind == AbilityKind::power_to_weapons) && targeted) return {Why::bad_target, AbilityRefusal::none};
         if (independent && kind == AbilityKind::deploy && payload->action == AbilityAction::activate
             && land->content.fire_deployments.contains(unit.state.type_id)
             && !land->content.deployment_clip(unit.state.type_id, true)) return {Why::admit_refused, AbilityRefusal::none};
@@ -481,17 +665,22 @@ void TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
             if (!slot.active) return {Why::not_on, AbilityRefusal::none};
             const auto changed = deactivate_ability(ability, slot, tick, land_recharge(live, unit, ability));
             if (!changed.changed) return {Why::not_on, AbilityRefusal::none};
+            if (kind == AbilityKind::barrage) slot.position.reset();
+            if (kind == AbilityKind::maximum_firepower) slot.target = invalid_entity_id;
+            if (cloak) clear_stealth(unit);
+            if (kind == AbilityKind::power_to_weapons || kind == AbilityKind::spread_out) refresh_land_mode(unit, live);
             if (const auto* effect = effects ? effects->find(kind) : nullptr)
                 effect->switched(AbilityUse{unit.state.entity_id, kind, tick, payload->target, payload->position, nullptr, &ability, &world}, false);
             return {};
         }
         case AbilityAction::activate: break;
         }
-        // WLAB-02: a switch-on while the ability is on is refused. (The one exception, BARRAGE while its barrage area is
-        // active, needs a barrage area; the land session has none, so it never applies: DEV-15.)
+        // WLAB-02: a live slot cannot start a second countdown.
         if (slot.active) return {Why::already_on, AbilityRefusal::none};
         // WLAB-10: a kind with no unit-level branch fails a no-target switch; only a targeted order reaches its handler.
         if (flags.route == AbilityRoute::targeted_only && !targeted) return {Why::no_target_branch, AbilityRefusal::none};
+        if (kind == AbilityKind::maximum_firepower && !ability.gui_activated_ability_name.empty()
+            && payload->target == invalid_entity_id) return {Why::bad_target, AbilityRefusal::none};
         // WLAB-06, WLAB-07: the enabled gate, with its recursion over a team container's members.
         // Admission belongs to the commanded squad even when a member performs the switch.
         auto input = gate_input(*land, land_force_disabled(unit.state.entity_id, tick), *profile, *unit.abilities, slot,
@@ -523,17 +712,32 @@ void TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
             return {Why::gate, refusal};
         // WLAB-11: the kinds that look their nested handler up by GUI_Activated_Ability_Name and apply it with no target.
         const SpecialAbilityProfile* handler = nullptr;
-        if (flags.route == AbilityRoute::handler_by_name) {
+        const auto* effect = effects ? effects->find(kind) : nullptr;
+        const bool attack_kind = effect && effect->named_attack();
+        const auto* attack = attack_kind ? land->content.attack(unit.state.type_id, kind) : nullptr;
+        if (attack_kind) {
+            if (!attack || attack->name.empty() || !core::iequals(attack->name, ability.gui_activated_ability_name))
+                return {Why::no_handler, AbilityRefusal::none};
+            if (land->held_by_attack(unit.state.entity_id) || (!flags.targeted && targeted))
+                return {Why::admit_refused, AbilityRefusal::none};
+        } else if (kind == AbilityKind::shield_flare && ability.shield_flare) {
+            // WLAB-11: the loader bound the GUI name. Apply requires positive shields.
+            if (targeted || !unit.durability || unit.durability->shields.raw() <= 0)
+                return {Why::admit_refused, AbilityRefusal::none};
+        } else if (cloak || kind == AbilityKind::targeted_repair || (flags.route == AbilityRoute::handler_by_name
+            && !(kind == AbilityKind::force_confuse && land->content.confusion.contains(unit.state.type_id)))) {
             const auto found = std::find_if(profile->special.begin(), profile->special.end(),
                 [&](const auto& special) { return core::iequals(special.name, ability.gui_activated_ability_name); });
             if (ability.gui_activated_ability_name.empty() || found == profile->special.end()) return {Why::no_handler, AbilityRefusal::none};
+            if (cloak && (found->kind != SpecialAbilityKind::stealth || found->style != SpecialActivationStyle::user_input
+                || !ability.expiration_frames || !ordinary_handler_ready(unit, ability, named_ability_locks, SpecialAbilityKind::stealth)))
+                return {Why::no_handler, AbilityRefusal::none};
             handler = &*found;
         }
         // The effect of the kind. Without one the kind does nothing yet, so the switch fails closed.
-        const auto* effect = effects ? effects->find(kind) : nullptr;
         if (effect == nullptr) return {Why::no_effect, AbilityRefusal::none};
         // WLAB-77: a targeted order is range-checked through the ability's context, with the holder's weapon range.
-        if (targeted) {
+        if (targeted && !effect->controls_units()) {
             const auto rule = effect->target_rule();
             math::Vec3 aim = payload->position.value_or(math::Vec3{});
             if (payload->target != invalid_entity_id) {
@@ -542,6 +746,16 @@ void TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
                 const bool hostile = players_hostile(snapshot_players, unit.state.owner, target->state.owner);
                 if (!rule.object || (rule.relation == AbilityTargetRelation::hostile && !hostile)
                     || (rule.relation == AbilityTargetRelation::friendly && hostile)) return {Why::bad_target, AbilityRefusal::none};
+                if (kind == AbilityKind::maximum_firepower && !ability.gui_activated_ability_name.empty()) {
+                    const auto named = std::find_if(profile->special.begin(), profile->special.end(), [&](const auto& nested) {
+                        return nested.kind == SpecialAbilityKind::maximum_firepower
+                            && core::iequals(nested.name, ability.gui_activated_ability_name);
+                    });
+                    const auto* body = combat.find(target->state.type_id);
+                    if (named == profile->special.end() || !hostile || !body
+                        || !special_type_matches(named->filter, target->state.type_id, body->category_bits))
+                        return {Why::bad_target, AbilityRefusal::none};
+                }
                 aim = target->state.position;
             } else if (!rule.point) return {Why::bad_target, AbilityRefusal::none};
             math::Fixed dx, dy, distance;
@@ -550,17 +764,41 @@ void TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
             const auto* fighting = combat.find(unit.state.type_id);
             const auto weapon_max = fighting != nullptr && fighting->max_attack_distance ? *fighting->max_attack_distance
                                                                                          : math::Fixed::from_raw(std::numeric_limits<std::int64_t>::max());
-            switch (land_ability_range(effect->range(), true, distance, weapon_max)) {
+            switch (land_ability_range(attack ? attack->range : effect->range(), true, distance, weapon_max)) {
             case AbilityRange::in_range: break;
             case AbilityRange::too_far: return {Why::too_far, AbilityRefusal::none};
             case AbilityRange::too_close: return {Why::too_close, AbilityRefusal::none};
             }
         }
+        if (attack && kind == AbilityKind::force_lightning) {
+            const auto* victim = session_detail::land_live_unit(live, payload->target);
+            if (!victim || !victim->durability) return {Why::bad_target, AbilityRefusal::none};
+            const auto* target_profile = combat.find(victim->state.type_id);
+            if (!special_type_matches(attack->filter, victim->state.type_id, target_profile ? target_profile->category_bits : 0))
+                return {Why::bad_target, AbilityRefusal::none};
+        }
+        if (effect->controls_units() && !land_control_admit(live, unit, *payload, command.key.sequence)) return {Why::admit_refused};
+        if (attack && kind == AbilityKind::force_telekinesis) {
+            const auto* victim = session_detail::land_live_unit(live, payload->target);
+            const auto& eligible = land->content.telekinesis_targets;
+            if (!victim || !victim->durability || !attack->interval || land->held_by_attack(payload->target)
+                || !std::binary_search(eligible.begin(), eligible.end(), victim->state.type_id))
+                return {Why::bad_target, AbilityRefusal::none};
+            const auto* target_profile = combat.find(victim->state.type_id);
+            if (!special_type_matches(attack->filter, victim->state.type_id, target_profile ? target_profile->category_bits : 0))
+                return {Why::bad_target, AbilityRefusal::none};
+            CombatRandom roll(setup.seed, tick, unit.state.entity_id, land_attack_activation_slot);
+            if (roll.uniform(0, static_cast<std::uint32_t>(math::Fixed::scale - 1)) >= attack->chance.raw())
+                return {Why::admit_refused, AbilityRefusal::none};
+        }
         const AbilityUse use{unit.state.entity_id, kind, tick, payload->target, payload->position, handler, &ability, &world};
         if (!effect->admit(use)) return {Why::admit_refused, AbilityRefusal::none};
         // The shared timers (WAB-03, WAB-05): the countdown starts, and WLAB-05: an instant kind never stays on.
-        const AbilityGate gate;
+        const auto gate = cloak ? ability_gate(unit, tick) : AbilityGate{};
         if (!activate_ability(ability, slot, gate, tick).changed) return {Why::not_ready, AbilityRefusal::none};
+        if (kind == AbilityKind::barrage) slot.position = payload->position;
+        if (kind == AbilityKind::maximum_firepower) slot.target = payload->target;
+        if (ability.recharge_at_activation) slot.ready_tick = tick + land_recharge(live, unit, ability);
         switch (ability_timer(kind, ability.expiration_frames != 0)) {
         case AbilityTimer::none: break; // DEPLOY and SWAP_WEAPONS run no timer
         case AbilityTimer::expiration: break;
@@ -570,7 +808,27 @@ void TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
             slot.ready_tick = tick + land_recharge(live, unit, ability);
             break;
         }
+        if (attack && kind == AbilityKind::force_lightning)
+            land->lightning.emplace_back(unit.state.entity_id, payload->target);
+        if (effect->controls_units()) land_control_apply(live, unit, *payload);
+        if (attack && kind == AbilityKind::force_telekinesis)
+            land->ongoing_effects.emplace_back(session_detail::LandTelekinesis{
+                unit.state.entity_id, payload->target, tick, tick + attack->interval});
+        if (attack && kind == AbilityKind::force_whirlwind)
+            land->ongoing_effects.emplace_back(session_detail::LandWhirlwind{unit.state.entity_id, tick, {}});
+        if (attack && kind == AbilityKind::stun)
+            land->ongoing_effects.emplace_back(session_detail::LandStunWave{{unit.state.entity_id, tick, {}}});
+        if (attack && kind == AbilityKind::drain_life)
+            land->ongoing_effects.emplace_back(session_detail::LandDrain{{unit.state.entity_id, tick, {}}});
+        if (cloak) {
+            stealth_switched_on(unit, tick, kind == AbilityKind::stealth
+                ? stealth_duration_factor(unit.state.owner, ledgers) : math::Fixed::from_raw(math::Fixed::scale));
+            if (kind == AbilityKind::force_cloak) unit.abilities->stealth_end = 0;
+        }
         effect->switched(use, true);
+        // WLAB-29: starting the shield stops even a carrier that can move again immediately.
+        if (kind == AbilityKind::missile_shield) release_squad_target(*land, live, squad_index, false, tick);
+        if (kind == AbilityKind::power_to_weapons || kind == AbilityKind::spread_out) refresh_land_mode(unit, live);
         return {};
     };
 
@@ -599,21 +857,36 @@ void TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
             // fails the command. The container's own switch runs only for SPREAD_OUT; for every other kind the container only
             // reports that some member had the ability.
             bool any_held = false;
-            bool hunt_changed = false;
+            bool release_target = false;
             Outcome first_failure;
             const auto try_unit = [&](LiveUnit& target) {
                 const auto* target_profile = target.abilities ? abilities.find(target.state.type_id) : nullptr;
                 if (target_profile == nullptr || !ability_slot(*target_profile, kind)) return;
                 any_held = true;
                 const auto outcome = switch_unit(target, squad_index, nullptr, !squad->has_formation && !squad->generic_team);
-                if (kind == AbilityKind::hunt && outcome.ok()
-                    && (payload->action == AbilityAction::activate || payload->action == AbilityAction::deactivate))
-                    hunt_changed = true;
+                // Only a successful switch-on ends the previous attack for a cloak. A new
+                // explicit attack is legal even while the slot is still counting down.
+                const bool cloak = kind == AbilityKind::stealth || kind == AbilityKind::force_cloak;
+                if (outcome.ok() && ((payload->action == AbilityAction::activate && (cloak || kind == AbilityKind::hunt))
+                    || (payload->action == AbilityAction::deactivate && kind == AbilityKind::hunt)))
+                    release_target = true;
                 if (!outcome.ok() && first_failure.ok()) first_failure = outcome;
             };
             for (const auto member_id : members) try_unit(*session_detail::land_live_unit(live, member_id));
-            if (kind == AbilityKind::spread_out) try_unit(*unit);
-            if (hunt_changed) switch_hunt_order(*land, live, squad_index, payload->action == AbilityAction::activate, tick);
+            if (kind == AbilityKind::spread_out) {
+                const auto* profile = unit->abilities ? abilities.find(unit->state.type_id) : nullptr;
+                const auto index = profile ? ability_slot(*profile, kind) : std::nullopt;
+                const auto active = [&] {
+                    return index && *index < unit->abilities->slots.size() && unit->abilities->slots[*index].active;
+                };
+                const bool before = active();
+                try_unit(*unit);
+                if (before != active() && land->content.spread_out_spacing
+                    && !land->movement.rebuild_rows(squad_index, active() ? *land->content.spread_out_spacing
+                        : math::Fixed::from_raw(math::Fixed::scale)) && first_failure.ok())
+                    first_failure = {Why::admit_refused, AbilityRefusal::none};
+            }
+            if (release_target) release_squad_target(*land, live, squad_index, payload->action == AbilityAction::activate, tick);
             result = any_held ? first_failure : Outcome{Why::not_held, AbilityRefusal::none};
         }
         if (!result.ok())
@@ -622,10 +895,290 @@ void TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
     }
 }
 
+// WLAB-57/68: the held nested slot outlives the instant command. Its context names
+// the physical actor and target. The service frame first gates the animation and,
+// for Force Sight, then the end of the reveal.
+std::vector<PlayerId> TacticalSession::Impl::land_channel_service(std::vector<LiveUnit>& live) {
+    std::vector<PlayerId> reveals;
+    for (auto& holder : live) {
+        if (!holder.abilities) continue;
+        const auto* profile = abilities.find(holder.state.type_id);
+        if (!profile) continue;
+        for (std::size_t i = 0; i < profile->special.size(); ++i) {
+            const auto& handler = profile->special[i];
+            auto& channel = holder.abilities->special.slots[i];
+            if (!handler.land_channel || !channel.context) continue;
+            const auto* actor = session_detail::land_live_unit(live, channel.context->owner);
+            const bool sight = handler.kind == SpecialAbilityKind::force_sight;
+            const auto clear = [&] {
+                channel.context.reset();
+                channel.next_service_frame = 0;
+                channel.enabled = false;
+            };
+            const bool unavailable = !actor || actor->state.owner != holder.state.owner
+                || (actor->durability && actor->durability->hull.raw() <= 0)
+                || land->garrison_hiding(channel.context->owner);
+            const bool moving = !unavailable && actor->state.order.kind != OrderKind::stop
+                && actor->state.order.kind != OrderKind::none;
+            if (unavailable || moving || (sight && land_force_disabled(channel.context->owner, completed_tick))) {
+                if (sight && !channel.enabled)
+                    if (const auto slot = ability_slot(*profile, AbilityKind::force_sight))
+                        holder.abilities->slots[*slot].ready_tick = completed_tick;
+                clear();
+                continue;
+            }
+            if (sight) {
+                if (completed_tick >= channel.next_service_frame) {
+                    if (channel.enabled) {
+                        clear();
+                        continue;
+                    }
+                    channel.enabled = true;
+                    channel.next_service_frame = completed_tick + handler.land_channel->active_frames;
+                }
+                if (channel.enabled) reveals.push_back(holder.state.owner);
+            } else if (completed_tick >= channel.next_service_frame) {
+                auto* target = session_detail::land_live_unit(live, channel.context->target);
+                if (target && target->durability && target->durability->hull.raw() > 0
+                    && !land->garrison_hiding(target->state.entity_id) && allied(actor->state.owner, target->state.owner))
+                    if (const auto* health = health_profile(*target)) target->durability->hull = health->max_hull;
+                clear();
+            }
+        }
+    }
+    std::sort(reveals.begin(), reveals.end());
+    reveals.erase(std::unique(reveals.begin(), reveals.end()), reveals.end());
+    return reveals;
+}
+
+// Service in activation order. The hit list is consumed by land combat before the tick
+// commits, so a kill takes the same roster, garrison and occupancy path as other damage.
+core::Result<void> TacticalSession::Impl::land_attack_service(std::vector<LiveUnit>& live,
+    const PartitionExecutor& executor) {
+    using math::Fixed;
+    const auto tick = completed_tick;
+    auto& hits = land->attack_hits;
+    hits.clear();
+    auto result = core::Result<void>::success();
+    // WLAB-42/43: take current health, always including the commanded victim first.
+    // Secondary victims share one centre even when a closer chain would reach farther.
+    for (const auto& [caster, primary] : land->lightning) {
+        const auto* source = session_detail::land_live_unit(live, caster);
+        const auto* target = session_detail::land_live_unit(live, primary);
+        if (!source || !target || !target->durability) continue;
+        const auto* data = land->content.attack(source->state.type_id, AbilityKind::force_lightning);
+        if (!data) continue;
+        hits.push_back({primary, source->state.owner, target->durability->hull});
+        if (data->max_victims <= 1 || data->radius <= Fixed{}) continue;
+        std::array<std::vector<std::size_t>, tick_partition_count> candidates;
+        auto found = executor.execute_phase("land-lightning", tick_partition_count, [&](std::size_t part) {
+            const auto range = partition_range(part, live.size());
+            for (auto i = range.begin; i < range.end; ++i) {
+                const auto& unit = live[i];
+                if (!unit.durability || unit.state.entity_id == primary
+                    || !players_hostile(snapshot_players, source->state.owner, unit.state.owner)) continue;
+                const auto* profile = combat.find(unit.state.type_id);
+                if (!profile || !profile->living_projectile_collision
+                    || !special_type_matches(data->filter, unit.state.type_id, profile->category_bits)) continue;
+                Fixed dx, dy, distance;
+                if (math::try_subtract(unit.state.position.x, target->state.position.x, dx)
+                    && math::try_subtract(unit.state.position.y, target->state.position.y, dy)
+                    && math::try_length(math::Vec2{dx, dy}, distance) && distance <= data->radius)
+                    candidates[part].push_back(i);
+            }
+        });
+        if (!found) return found;
+        std::uint32_t count = 1;
+        for (const auto& player : setup.players) for (const auto& part : candidates) for (const auto i : part) {
+            if (count >= data->max_victims) break;
+            const auto& victim = live[i];
+            if (victim.state.owner != player.player_id) continue;
+            hits.push_back({victim.state.entity_id, source->state.owner, victim.durability->hull});
+            ++count;
+        }
+    }
+    land->lightning.clear();
+    std::map<EntityId, std::uint64_t> stuns;
+    std::erase_if(land->ongoing_effects, [&](session_detail::LandOngoingEffect& effect) {
+        if (!result) return false;
+        if (auto* strike = std::get_if<session_detail::LandMelee>(&effect)) {
+            auto* source = session_detail::land_live_unit(live, strike->caster);
+            if (!source) return true;
+            const auto group = land->content.attacks.find(source->state.type_id);
+            if (group == land->content.attacks.end() || strike->handler >= group->second.size()) return true;
+            const auto& data = group->second[strike->handler];
+            const auto elapsed = tick - strike->started;
+            const auto damage = [&](const LiveUnit& victim) {
+                const auto* health = health_profile(victim);
+                Fixed total, share, amount;
+                if (health && math::try_add(health->max_hull, health->max_shields, total)
+                    && math::try_multiply(total, data.percentage, share) && math::try_add(share, data.amount, amount)
+                    && amount > Fixed{}) hits.push_back({victim.state.entity_id, source->state.owner, amount});
+            };
+            if (data.style != LandAttackStyle::sweep) {
+                const auto* target = session_detail::land_live_unit(live, strike->target);
+                if (!target || !target->durability) return true;
+                strike->attached = data.style == LandAttackStyle::eat && elapsed >= data.attach_frame;
+                if (elapsed < data.damage_frame) return false;
+                damage(*target);
+                if (data.style == LandAttackStyle::eat && source->durability && data.heal_amount > Fixed{}) {
+                    const auto* health = health_profile(*source);
+                    Fixed healed;
+                    if (health && math::try_add(source->durability->hull, data.heal_amount, healed))
+                        source->durability->hull = std::min(healed, health->max_hull);
+                }
+                return true;
+            }
+            if (elapsed < data.damage_frame) return false;
+            const auto step = elapsed - data.damage_frame;
+            const auto duration = std::max(1U, data.travel);
+            if (step >= duration) return true;
+            const auto boundary = [&](std::uint64_t frame) {
+                Fixed width;
+                if (!math::try_multiply(data.arc_width, Fixed::from_ratio(static_cast<std::int64_t>(frame), duration).value(),
+                        width)) return std::int64_t{};
+                return width.raw() - data.arc_width.raw() / 2;
+            };
+            const auto low = boundary(step), high = boundary(step + 1);
+            // WLAB-48 gathers out to one and a half times the authored radius.
+            Fixed reach;
+            if (!math::try_add(data.arc_max, Fixed::from_raw(data.arc_max.raw() / 2), reach))
+                reach = Fixed::from_raw(std::numeric_limits<std::int64_t>::max());
+            std::array<std::vector<std::size_t>, tick_partition_count> selected;
+            result = executor.execute_phase("land-sweep", tick_partition_count, [&](std::size_t part) {
+                const auto range = partition_range(part, live.size());
+                for (auto i = range.begin; i < range.end; ++i) {
+                    const auto& unit = live[i];
+                    const auto* profile = combat.find(unit.state.type_id);
+                    if (!unit.durability || !profile || !players_hostile(snapshot_players, source->state.owner, unit.state.owner)
+                        || !special_type_matches(data.filter, unit.state.type_id, profile->category_bits)) continue;
+                    Fixed dx, dy, distance, delta;
+                    if (!math::try_subtract(unit.state.position.x, source->state.position.x, dx)
+                        || !math::try_subtract(unit.state.position.y, source->state.position.y, dy)
+                        || !math::try_length(math::Vec2{dx, dy}, distance) || distance < data.arc_min || distance > reach) continue;
+                    const auto bearing = math::atan2_turn(dy, dx);
+                    if (!bearing || !math::try_subtract(bearing.value(), strike->facing, delta)) continue;
+                    // Positive bearings are left of the caster. The first slice starts negative.
+                    const auto angle = math::wrap_turn(delta).raw() * (data.reverse_sweep ? 1 : -1);
+                    if (angle >= low && (angle < high || (step + 1 == duration && angle == high))) selected[part].push_back(i);
+                }
+            });
+            if (!result) return false;
+            for (const auto& part : selected) for (const auto index : part) damage(live[index]);
+            return step + 1 == duration;
+        }
+        auto* quake = std::get_if<session_detail::LandEarthquake>(&effect);
+        if (auto* hold = quake ? &quake->channel : std::get_if<session_detail::LandTelekinesis>(&effect)) {
+            const auto* source = session_detail::land_live_unit(live, hold->caster);
+            const auto* target = session_detail::land_live_unit(live, hold->target);
+            if (!source || !target || !target->durability) return true;
+            if (quake && (source->state.order.kind != OrderKind::attack || source->state.order.target != hold->target)) return true;
+            const auto* attack = land->content.attack(source->state.type_id, quake ? AbilityKind::none : AbilityKind::force_telekinesis);
+            if (!attack || !attack->interval) return true;
+            if (tick < hold->next_damage) return false;
+            const auto* profile = health_profile(*target);
+            Fixed total, share, amount;
+            if (!profile || !math::try_add(profile->max_hull, profile->max_shields, total)
+                || !math::try_multiply(total, attack->percentage, share)
+                || !math::try_add(share, attack->amount, amount) || amount <= Fixed{}) return true;
+            hits.push_back({hold->target, source->state.owner, amount});
+            hold->next_damage = tick + attack->interval;
+            return false;
+        }
+        if (const auto* stunned = std::get_if<session_detail::LandStunned>(&effect))
+            return tick >= stunned->until || !session_detail::land_live_unit(live, stunned->unit);
+        auto* stun = std::get_if<session_detail::LandStunWave>(&effect);
+        auto* drain = std::get_if<session_detail::LandDrain>(&effect);
+        auto* wave = stun ? &stun->wave : drain ? &drain->victims : std::get_if<session_detail::LandWhirlwind>(&effect);
+        if (!wave) return false;
+        auto* source = session_detail::land_live_unit(live, wave->caster);
+        if (!source) return true;
+        const auto kind = stun ? AbilityKind::stun : drain ? AbilityKind::drain_life : AbilityKind::force_whirlwind;
+        const bool charged = drain && drain->charged;
+        if (charged && source->state.order.kind != OrderKind::attack) return true;
+        const auto* attack = land->content.attack(source->state.type_id, kind, charged);
+        if (!attack || attack->radius <= Fixed{} || (!stun && attack->amount <= Fixed{})) return true;
+        const auto elapsed = tick - wave->started + 1;
+        Fixed radius = attack->radius;
+        if (elapsed < attack->travel && !math::try_multiply(attack->radius,
+                Fixed::from_ratio(static_cast<std::int64_t>(elapsed), attack->travel).value(), radius)) return true;
+        // A partition only reads the last wave front. Merge in roster order so worker
+        // scheduling cannot change the hit journal or the saved victim list.
+        std::array<std::vector<EntityId>, tick_partition_count> victims;
+        if (!drain || elapsed == 1) result = executor.execute_phase("land-attack-wave", tick_partition_count, [&](std::size_t part) {
+            const auto range = partition_range(part, live.size());
+            for (auto i = range.begin; i < range.end; ++i) {
+                const auto& unit = live[i];
+                const auto id = unit.state.entity_id;
+                if (!unit.durability || !players_hostile(snapshot_players, source->state.owner, unit.state.owner)
+                    || std::binary_search(wave->damaged.begin(), wave->damaged.end(), id)) continue;
+                if (stun && !std::binary_search(land->content.stunnable_types.begin(),
+                        land->content.stunnable_types.end(), unit.state.type_id)) continue;
+                const auto* profile = combat.find(unit.state.type_id);
+                if (!special_type_matches(attack->filter, unit.state.type_id, profile ? profile->category_bits : 0)) continue;
+                Fixed dx, dy, distance;
+                if (!math::try_subtract(unit.state.position.x, source->state.position.x, dx)
+                    || !math::try_subtract(unit.state.position.y, source->state.position.y, dy)
+                    || !math::try_length(math::Vec2{dx, dy}, distance) || distance > radius) continue;
+                victims[part].push_back(id);
+            }
+        });
+        if (!result) return false;
+        const auto previous = wave->damaged.size();
+        for (const auto& part : victims) for (const auto id : part) {
+            if (drain && attack->max_victims && wave->damaged.size() >= attack->max_victims) break;
+            if (stun) stuns[id] = tick + attack->duration;
+            else if (!drain) hits.push_back({id, source->state.owner, attack->amount});
+            wave->damaged.push_back(id);
+        }
+        if (drain) {
+            if (charged && elapsed == 1) std::sort(wave->damaged.begin(), wave->damaged.end());
+            // WLAB-55: a manual cast retains its initial victims. Later arrivals do not
+            // replace losses and only the charged attack form retests the radius.
+            const auto* health = attack->heal && source->durability ? health_profile(*source) : nullptr;
+            std::erase_if(wave->damaged, [&](EntityId id) {
+                const auto* victim = session_detail::land_live_unit(live, id);
+                if (!victim || !victim->durability) return true;
+                if (charged) {
+                    const auto* profile = combat.find(victim->state.type_id);
+                    Fixed dx, dy, distance, reach;
+                    if (!profile || !math::try_add(attack->radius, profile->model_collision_radius, reach)
+                        || !math::try_subtract(victim->state.position.x, source->state.position.x, dx)
+                        || !math::try_subtract(victim->state.position.y, source->state.position.y, dy)
+                        || !math::try_length(math::Vec2{dx, dy}, distance) || distance > reach) return true;
+                    if (elapsed <= attack->charge_frames) return false;
+                }
+                hits.push_back({id, source->state.owner, attack->amount});
+                if (health && source->durability->hull < health->max_hull) {
+                    Fixed healed;
+                    source->durability->hull = math::try_add(source->durability->hull, attack->amount, healed)
+                        ? std::min(healed, health->max_hull) : health->max_hull;
+                }
+                return false;
+            });
+            return wave->damaged.empty() || elapsed >= static_cast<std::uint64_t>(attack->duration) + attack->charge_frames;
+        }
+        std::inplace_merge(wave->damaged.begin(), wave->damaged.begin() + static_cast<std::ptrdiff_t>(previous),
+            wave->damaged.end());
+        return elapsed >= attack->travel;
+    });
+    if (!stuns.empty()) {
+        for (auto& effect : land->ongoing_effects) if (auto* active = std::get_if<session_detail::LandStunned>(&effect)) {
+            const auto found = stuns.find(active->unit);
+            if (found == stuns.end()) continue;
+            active->until = found->second;
+            stuns.erase(found);
+        }
+        for (const auto& [id, until] : stuns)
+            land->ongoing_effects.emplace_back(session_detail::LandStunned{id, until});
+    }
+    return result;
+}
+
 // WLAB-09, WAB-03: every tick, the abilities whose time limit is up end and start their recharge, in ascending unit id
 // (the roster is sorted). Each ending is announced to the kind's effect so it can undo what the switch-on did. Serial: the
 // work is one test per unit that holds an ability, and the effect calls are ordered side effects.
-void TacticalSession::Impl::land_ability_service(std::vector<LiveUnit>& live) {
+void TacticalSession::Impl::land_ability_service(std::vector<LiveUnit>& live, std::vector<EntityId>& flares) {
     const auto tick = completed_tick;
     const auto* effects = land->content.ability_effects.get();
     std::vector<std::uint8_t> was_active;
@@ -640,17 +1193,39 @@ void TacticalSession::Impl::land_ability_service(std::vector<LiveUnit>& live) {
             was_active[index] = state.slots[index].active ? 1 : 0;
             any = any || state.slots[index].active;
         }
+        if (state.stealth_on) {
+            const auto force = ability_slot(*profile, AbilityKind::force_cloak);
+            if (force && state.slots[*force].active && land_force_disabled(unit.state.entity_id, tick)) {
+                const auto& ability = profile->abilities[*force];
+                static_cast<void>(deactivate_ability(ability, state.slots[*force], tick, land_recharge(live, unit, ability)));
+                clear_stealth(unit);
+            } else if (state.stealth_end && tick >= state.stealth_end) clear_stealth(unit);
+            else detect_stealth(unit, live, tick);
+        }
         if (!any) return;
         const auto changed = expire_abilities(*profile, state, tick);
         if (!changed.changed) return;
         for (std::size_t index = 0; index < state.slots.size() && index < profile->abilities.size(); ++index) {
             if (!was_active[index] || state.slots[index].active) continue;
             const auto& ability = profile->abilities[index];
+            if (ability.kind == AbilityKind::shield_flare && ability.shield_flare) flares.push_back(unit.state.entity_id);
+            if (ability.kind == AbilityKind::barrage) state.slots[index].position.reset();
+            if (ability.kind == AbilityKind::maximum_firepower) state.slots[index].target = invalid_entity_id;
             if (!ability.recharge_at_activation)
                 state.slots[index].ready_tick = tick + land_recharge(live, unit, ability);
+            if ((ability.kind == AbilityKind::stealth || ability.kind == AbilityKind::force_cloak) && !state.stealth_end)
+                clear_stealth(unit);
+            if (ability.kind == AbilityKind::spread_out || ability.kind == AbilityKind::power_to_weapons)
+                refresh_land_mode(unit, live);
+            if (ability.kind == AbilityKind::spread_out && land->content.spread_out_spacing) {
+                const auto squads = land->movement.squads();
+                const auto squad = std::ranges::find(squads, unit.state.entity_id, &LandMovingSquad::object);
+                if (squad != squads.end()) static_cast<void>(land->movement.rebuild_rows(
+                    static_cast<std::size_t>(squad - squads.begin()), math::Fixed::from_raw(math::Fixed::scale)));
+            }
             if (ability.kind == AbilityKind::hunt) {
                 for (const auto& member : land->movement.members())
-                    if (member.object == unit.state.entity_id) switch_hunt_order(*land, live, member.squad, false, tick);
+                    if (member.object == unit.state.entity_id) release_squad_target(*land, live, member.squad, false, tick);
             }
             if (const auto* effect = effects ? effects->find(ability.kind) : nullptr)
                 effect->switched(AbilityUse{unit.state.entity_id, profile->abilities[index].kind, tick, invalid_entity_id,

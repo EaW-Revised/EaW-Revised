@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <utility>
 
 namespace eawr::net {
 namespace {
@@ -15,7 +16,7 @@ constexpr std::uint32_t max_elapsed_ms = 10U * 60U * 1000U;
 constexpr std::chrono::milliseconds extension_limit{max_elapsed_ms - 60'000};
 // A smoothed RTT above this is not a measurement of an interactive game link.
 constexpr std::uint32_t max_rtt_ms = mesh_rtt_unmeasured;
-constexpr std::size_t report_size = 1 + 8 + 8 + 2 + 2 + 2 + 4 + 4 * max_match_seats;
+constexpr std::size_t report_size = 1 + 8 + 8 + 2 + 2 + 2 + 2 + 2 + 4 + 4 * max_match_seats;
 
 core::Diagnostic diagnostic(std::string_view code, std::string message) {
     core::Diagnostic result;
@@ -78,14 +79,16 @@ std::uint32_t round_up_ms(std::chrono::microseconds value) {
 }
 } // namespace
 
-core::Result<Bytes> encode_mesh_report(const MeshLinkReport& report, std::uint32_t elapsed_ms, MeshSeats active) {
-    if (!valid_masks(report.open, report.relay_failed) || (active & ~all_seats) || ((report.open | report.relay_failed) & ~active)
+core::Result<Bytes> encode_mesh_report(const MeshLinkReport& report, std::uint32_t elapsed_ms, MeshSeats active, MeshSeats released,
+    MeshSeats ejected) {
+    if (!valid_masks(report.open, report.relay_failed) || (active & ~all_seats)
+        || ((report.open | report.relay_failed | released | ejected) & ~active)
         || elapsed_ms > max_elapsed_ms
         || std::any_of(report.rtt_ms.begin(), report.rtt_ms.end(), [](auto rtt) { return rtt > max_rtt_ms; }))
         return refused<Bytes>("invalid link report");
     Bytes frame{mesh_report_kind};
     put(frame, report.incident, 8); put(frame, report.revision, 8); put(frame, report.open, 2); put(frame, report.relay_failed, 2);
-    put(frame, active, 2); put(frame, elapsed_ms, 4);
+    put(frame, active, 2); put(frame, released, 2); put(frame, ejected, 2); put(frame, elapsed_ms, 4);
     for (const auto rtt : report.rtt_ms) put(frame, rtt, 4);
     return core::Result<Bytes>::success(std::move(frame));
 }
@@ -93,14 +96,17 @@ core::Result<MeshReportFrame> decode_mesh_report(std::span<const std::uint8_t> f
     if (frame.size() != report_size || frame.front() != mesh_report_kind) return refused<MeshReportFrame>("link report has an invalid size or kind");
     frame = frame.subspan(1);
     MeshReportFrame result;
-    std::uint64_t incident{}, revision{}, open{}, failed{}, active{}, elapsed{};
+    std::uint64_t incident{}, revision{}, open{}, failed{}, active{}, released{}, ejected{}, elapsed{};
     if (!get(frame, incident, 8) || !get(frame, revision, 8) || !get(frame, open, 2) || !get(frame, failed, 2) || !get(frame, active, 2)
-        || !get(frame, elapsed, 4) || !valid_masks(static_cast<MeshSeats>(open), static_cast<MeshSeats>(failed)) || (active & ~all_seats)
-        || ((open | failed) & ~active) || elapsed > max_elapsed_ms)
+        || !get(frame, released, 2) || !get(frame, ejected, 2) || !get(frame, elapsed, 4)
+        || !valid_masks(static_cast<MeshSeats>(open), static_cast<MeshSeats>(failed))
+        || (active & ~all_seats) || ((open | failed | released | ejected) & ~active) || elapsed > max_elapsed_ms)
         return refused<MeshReportFrame>("invalid link report");
     result.report.incident = incident; result.report.revision = revision;
     result.report.open = static_cast<MeshSeats>(open); result.report.relay_failed = static_cast<MeshSeats>(failed);
     result.elapsed_ms = static_cast<std::uint32_t>(elapsed); result.active = static_cast<MeshSeats>(active);
+    result.released = static_cast<MeshSeats>(released);
+    result.ejected = static_cast<MeshSeats>(ejected);
     for (auto& rtt : result.report.rtt_ms) {
         std::uint64_t value{};
         if (!get(frame, value, 4) || value > max_rtt_ms) return refused<MeshReportFrame>("invalid link report round trip");
@@ -222,6 +228,7 @@ void MeshIncident::set_active(MeshSeats active) {
     active_ = active;
     was_open_ &= active_;
     flapping_ &= active_;
+    chosen_ &= active_; let_go_ &= active_; out_ &= active_;
     for (PeerIndex seat = 0; seat < max_match_seats; ++seat) if (!(active_ & mesh_seat(seat))) heard_[seat].reset();
     if (std::popcount(active_) < 3) {
         phase_ = Phase::quiet; policy_.reset(); have_report_ = false;
@@ -233,13 +240,12 @@ void MeshIncident::set_active(MeshSeats active) {
 }
 
 MeshLinkReport MeshIncident::local_row(Time now) {
-    (void)now;
     MeshLinkReport row;
     row.incident = phase_ == Phase::quiet ? 0 : incident_;
     for (PeerIndex seat = 0; seat < max_match_seats; ++seat) {
         if (seat == self_ || !(active_ & mesh_seat(seat))) continue;
         const auto link = transport_->link(seat);
-        const bool held = phase_ != Phase::quiet && (flapping_ & mesh_seat(seat));
+        const bool held = phase_ != Phase::quiet && ((flapping_ | out_) & mesh_seat(seat));
         const bool unsendable = phase_ != Phase::quiet && (send_failed_ & mesh_seat(seat)) != 0;
         // Each end proves its own relay failure (design, section 3); a remote report never turns an open local link into a
         // failed one. A half-open pair therefore blocks the selection and fails closed at the agreed deadline (EAWR-NET-1780).
@@ -256,7 +262,38 @@ MeshLinkReport MeshIncident::local_row(Time now) {
             rtt = round_up_ms(stats->smoothed_rtt);
         row.rtt_ms[seat] = rtt ? std::min(*rtt, max_rtt_ms) : mesh_rtt_unmeasured;
     }
+    if (options_.drop_after && phase_ != Phase::quiet) give_up_missing(row, now);
+    // A seat the host removes is let go whatever still reaches it.
+    if (phase_ != Phase::quiet) let_go_ = static_cast<MeshSeats>(let_go_ | out_);
     return row;
+}
+
+// The wait for a missing seat (see drop_after). What the open peers reach counts as much as this seat's own pairs, and nothing
+// is given up before each of them has said what it reaches now: a pair that has just come back must be heard of first.
+void MeshIncident::give_up_missing(MeshLinkReport& row, Time now) {
+    MeshSeats reached = row.open;
+    bool heard_all = true;
+    for (PeerIndex seat = 0; seat < max_match_seats; ++seat) {
+        if (!(row.open & mesh_seat(seat))) continue;
+        const auto& heard = heard_[seat];
+        if (heard && heard->report.incident == incident_ && now - heard->at <= 3 * options_.report_interval)
+            reached = static_cast<MeshSeats>(reached | heard->report.open);
+        else heard_all = false;
+    }
+    // Only the side that can still decide gives a seat up.
+    const bool majority = 2 * (std::popcount(row.open) + 1) > std::popcount(active_);
+    let_go_ = 0;
+    for (PeerIndex seat = 0; seat < max_match_seats; ++seat) {
+        if (seat == self_ || !(active_ & mesh_seat(seat))) continue;
+        if (reached & mesh_seat(seat)) {
+            reached_[seat] = now;
+            chosen_ &= static_cast<MeshSeats>(~mesh_seat(seat)); // a seat somebody reaches is never given up
+        } else if (majority && heard_all) {
+            if (chosen_ & mesh_seat(seat)) let_go_ = static_cast<MeshSeats>(let_go_ | mesh_seat(seat));
+            if ((chosen_ & mesh_seat(seat)) || now - reached_[seat] >= *options_.drop_after)
+                row.relay_failed = static_cast<MeshSeats>(row.relay_failed | mesh_seat(seat));
+        }
+    }
 }
 
 core::Result<void> MeshIncident::send(PeerIndex to, const Bytes& frame) {
@@ -298,8 +335,64 @@ core::Result<void> MeshIncident::begin(Time now, Time elapsed) {
     phase_ = Phase::running;
     revision_ = 0; have_report_ = false; proposal_.reset(); frozen_.reset(); sent_confirmation_ = false; confirmed_ = false;
     send_failed_ = 0; extend_.reset(); release_round_ = {};
+    reached_.fill(base_);
+    chosen_ = 0; let_go_ = 0;
+    out_ = static_cast<MeshSeats>(ejected_ & active_);
     last_report_ = last_resend_ = Time{0};
     return core::Result<void>::success();
+}
+
+void MeshIncident::release(const MeshSeats seats) {
+    choice_ = static_cast<MeshSeats>(choice_ | (seats & active_ & ~mesh_seat(self_)));
+}
+
+void MeshIncident::take_release(const MeshSeats seats) {
+    const auto next = static_cast<MeshSeats>(chosen_ | (seats & active_ & ~mesh_seat(self_)));
+    if (2 * std::popcount(static_cast<MeshSeats>(active_ & ~next)) > std::popcount(active_)) chosen_ = next;
+}
+
+void MeshIncident::eject(const MeshSeats seats) {
+    if (self_ == options_.host && options_.drop_after) ejecting_ = static_cast<MeshSeats>(ejecting_ | (seats & active_));
+}
+
+void MeshIncident::take_eject(const MeshSeats seats) {
+    const auto next = static_cast<MeshSeats>(ejected_ | (seats & active_ & ~mesh_seat(options_.host)));
+    if (2 * std::popcount(static_cast<MeshSeats>(active_ & ~next)) > std::popcount(active_)) ejected_ = next;
+}
+
+bool MeshIncident::can_eject(const PeerIndex seat) const {
+    if (phase_ == Phase::left || !options_.drop_after || self_ != options_.host || seat >= max_match_seats || seat == self_
+        || !(active_ & mesh_seat(seat)) || (ejected_ & mesh_seat(seat)) || std::popcount(active_) < 3) return false;
+    // The seats that could not pledge: the ones being removed and the ones this seat cannot reach.
+    auto out = static_cast<MeshSeats>(ejected_ | mesh_seat(seat));
+    for (PeerIndex other = 0; other < max_match_seats; ++other)
+        if (other != self_ && (active_ & mesh_seat(other)) && transport_->link(other) != LinkState::open)
+            out = static_cast<MeshSeats>(out | mesh_seat(other));
+    return 2 * std::popcount(static_cast<MeshSeats>(active_ & ~out)) > std::popcount(active_);
+}
+
+std::optional<MeshWaitStatus> MeshIncident::wait_status(const Time now) const {
+    if (phase_ != Phase::running || !have_report_) return std::nullopt;
+    MeshSeats reached = mesh_seat(self_);
+    bool heard_all = true;
+    for (PeerIndex seat = 0; seat < max_match_seats; ++seat) {
+        if (seat == self_ || !(row_.open & mesh_seat(seat))) continue;
+        reached = static_cast<MeshSeats>(reached | mesh_seat(seat));
+        const auto& heard = heard_[seat];
+        if (heard && heard->report.incident == incident_ && now - heard->at <= 3 * options_.report_interval)
+            reached = static_cast<MeshSeats>(reached | heard->report.open);
+        else heard_all = false;
+    }
+    MeshWaitStatus status;
+    status.released = static_cast<MeshSeats>(let_go_ & ~out_);
+    status.ejected = out_;
+    status.missing = static_cast<MeshSeats>(active_ & ~reached);
+    status.elapsed = relative(now);
+    const auto end = round_offset_ + round_deadline();
+    status.remaining = end > status.elapsed ? end - status.elapsed : Time{0};
+    // Not known before every seat this one reaches has said what it reaches.
+    status.majority = heard_all && 2 * std::popcount(static_cast<MeshSeats>(active_ & ~status.missing)) > std::popcount(active_);
+    return status;
 }
 
 void MeshIncident::finish(MeshIncidentResult result) {
@@ -332,6 +425,14 @@ core::Result<void> MeshIncident::receive(const Received& frame, Time now) {
         if (!decoded) return core::Result<void>::failure(decoded.error());
         if (sender >= max_match_seats || sender == self_ || !(active_ & mesh_seat(sender))) return core::Result<void>::success();
         const auto& report = decoded.value().report;
+        // #11147: the host alone removes players, and only over its own authenticated pair.
+        if (sender == options_.host && options_.drop_after && report.incident != 0) {
+            if (decoded.value().ejected & mesh_seat(self_)) {
+                leave(mesh_errors::kicked, "You were removed from this game.");
+                return core::Result<void>::success();
+            }
+            take_eject(decoded.value().ejected);
+        }
         // A late duplicate of an older report of the same stream must not undo a newer one.
         const auto& known = heard_[sender];
         const bool newer = !known || (report.incident == 0 ? (known->report.incident != 0 || report.revision >= known->report.revision)
@@ -354,6 +455,14 @@ core::Result<void> MeshIncident::receive(const Received& frame, Time now) {
         if (phase_ == Phase::quiet) return core::Result<void>::success(); // fewer than three active seats
         const Time claimed = now - Time{decoded.value().elapsed_ms};
         if (claimed < base_) base_ = claimed; // the incident began earlier than this seat noticed
+        // The host's removal holds from this report on, unless a decision is already pending (it waits for the next one).
+        if (phase_ == Phase::running && policy_ && !proposal_ && !policy_->decision()) {
+            out_ = static_cast<MeshSeats>(ejected_ & active_);
+            let_go_ = static_cast<MeshSeats>(let_go_ | out_);
+        }
+        // A seat the players let go says nothing about the others any more.
+        if (!(let_go_ & mesh_seat(sender))) take_release(decoded.value().released);
+        policy_->release(let_go_);
         policy_->report(sender, report, policy_time(now));
         return core::Result<void>::success();
     }
@@ -413,13 +522,18 @@ core::Result<void> MeshIncident::service(Time now, bool receive_drained) {
         departed.last_sent = now > Time{0} ? now : Time{1};
         if (auto sent = broadcast(departed.seats, frame.value()); !sent) return sent;
     }
+    if (ejecting_) take_eject(std::exchange(ejecting_, MeshSeats{}));
     if (phase_ == Phase::quiet) {
+        // #11147: the host removing a player starts an incident by itself.
+        if (self_ == options_.host && (ejected_ & active_) && std::popcount(active_) >= 3)
+            if (auto begun = begin(now, Time{0}); !begun) return begun;
         // A closed stream is conclusive only after the available queue drained (an ordinary quit's batch may still be queued).
         if (receive_drained && std::popcount(active_) >= 3)
             for (PeerIndex seat = 0; seat < max_match_seats && phase_ == Phase::quiet; ++seat)
                 if (seat != self_ && (active_ & mesh_seat(seat)) && transport_->link(seat) == LinkState::closed)
                     if (auto begun = begin(now, Time{0}); !begun) return begun;
         if (phase_ == Phase::quiet) {
+            choice_ = 0;
             // Steady state: every seat gives the host its round trips (unsigned, non-authoritative) once a second.
             if (self_ != options_.host && (active_ & mesh_seat(options_.host)) && now - last_steady_ >= options_.report_interval) {
                 auto row = local_row(now);
@@ -436,6 +550,9 @@ core::Result<void> MeshIncident::service(Time now, bool receive_drained) {
         for (PeerIndex seat = 0; seat < max_match_seats; ++seat)
             if (seat != self_ && (active_ & mesh_seat(seat)) && !release_round_[seat] && options_.relay_released(seat))
                 release_round_[seat] = round_;
+    if (phase_ == Phase::running) take_release(std::exchange(choice_, MeshSeats{}));
+    else choice_ = 0;
+    if (phase_ == Phase::running && policy_ && !proposal_ && !policy_->decision()) out_ = static_cast<MeshSeats>(ejected_ & active_);
     const auto elapsed = relative(now);
     const auto rel = policy_time(now);
     auto row = local_row(now);
@@ -443,6 +560,7 @@ core::Result<void> MeshIncident::service(Time now, bool receive_drained) {
     if (changed) ++revision_;
     row.revision = revision_;
     row_ = row; have_report_ = true;
+    if (policy_) policy_->release(let_go_);
     if (phase_ == Phase::settling) {
         // A further pair loss between confirmed survivors, before their departures settle, fails closed.
         const auto& decision = policy_->decision();
@@ -452,7 +570,8 @@ core::Result<void> MeshIncident::service(Time now, bool receive_drained) {
     }
     policy_->report(self_, row_, rel);
     if (changed || now - last_report_ >= options_.report_interval) {
-        auto frame = encode_mesh_report(row_, static_cast<std::uint32_t>(std::min<std::int64_t>(elapsed.count(), max_elapsed_ms)), active_);
+        auto frame = encode_mesh_report(row_, static_cast<std::uint32_t>(std::min<std::int64_t>(elapsed.count(), max_elapsed_ms)), active_,
+            static_cast<MeshSeats>(chosen_ & active_), static_cast<MeshSeats>(self_ == options_.host ? out_ & active_ : 0));
         if (!frame) return core::Result<void>::failure(frame.error());
         last_report_ = now;
         if (auto sent = broadcast(active_, frame.value()); !sent) return sent;

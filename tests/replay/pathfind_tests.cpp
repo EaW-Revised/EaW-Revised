@@ -482,6 +482,58 @@ struct Run {
     return math::length(Vec2{math::subtract(a.x, b.x).value(), math::subtract(a.y, b.y).value()}).value();
 }
 
+// MV-52, AV-22, AV-23: the map's move bounds in the path search and the open position search.
+void test_map_edge() {
+    const auto table = foc_table();
+    const auto& rules = *table.avoidance;
+    const auto& footprint = *table.footprint(corvette_type);
+    const auto bounds = [](const std::int64_t min_x, const std::int64_t min_y, const std::int64_t max_x, const std::int64_t max_y) {
+        return tactical::MoveBounds{units(min_x), units(min_y), units(max_x), units(max_y)};
+    };
+    const auto box = bounds(-1000, -1000, 1000, 1000);
+    expect(tactical::on_map(units(-1000), units(-1000), box) && !tactical::on_map(units(1000), Fixed{}, box)
+            && !tactical::on_map(Fixed{}, units(1000), box) && tactical::on_map(units(1000), Fixed{}, std::nullopt),
+        "MV-52: the low edges are on the map, the high edges are not, and without bounds every point is");
+
+    // AV-23: a ring point off the map is skipped, so a destination on the high edge moves to ring 1 toward the unit.
+    auto world = empty_world();
+    world.map_bounds = box;
+    const auto search = [&](const tactical::CollisionWorld& in, const Vec2 position, const Vec2 destination) {
+        return tactical::nearest_open_position(rules, footprint, in, 1, 31, position, destination);
+    };
+    const auto east = search(world, at2(0, 0), at2(1000, 0));
+    expect(east && east.value() == at2(950, 0), "AV-23: the east edge is off the map: ring 1 at 50 toward the unit");
+    const auto west = search(world, at2(0, 0), at2(-1000, 0));
+    expect(west && west.value() == at2(-1000, 0), "AV-23: the west edge is on the map and kept");
+    const auto open = search(empty_world(), at2(0, 0), at2(1000, 0));
+    expect(open && open.value() == at2(1000, 0), "AV-23: without bounds the destination is kept");
+
+    // AV-22: a pad between start and target is flown round on one side. With the low side off the map the detour
+    // takes the high side, and the other way round: every node stays on the map either way.
+    const std::vector<tactical::TrackedLeaf> pad{pad_leaf(50, at2(-600, -1500))};
+    const auto detour = [&](const std::optional<tactical::MoveBounds>& edge) -> std::optional<std::pair<Fixed, Fixed>> {
+        auto bounded = empty_world(&pad);
+        bounded.map_bounds = edge;
+        const auto planned = tactical::plan_space_move(
+            table, corvette(), footprint, bounded, 1, 31, at(-1800, -1500, -20), Fixed{}, Fixed{}, at(0, -1500, 0));
+        expect(planned && planned.value().kind == tactical::MotionKind::path, "AV-22: the detour plans");
+        if (!planned || planned.value().kind != tactical::MotionKind::path) return std::nullopt;
+        Fixed low = units(100000), high = units(-100000);
+        for (const auto& node : planned.value().nodes) {
+            low = std::min(low, node.position.y);
+            high = std::max(high, node.position.y);
+        }
+        return std::pair{low, high};
+    };
+    const auto free_run = detour(std::nullopt);
+    const auto low_cut = detour(bounds(-5000, -1600, 5000, 5000));
+    const auto high_cut = detour(bounds(-5000, -5000, 5000, -1400));
+    expect(free_run && (free_run->first < units(-1600) || !(free_run->second < units(-1400))),
+        "AV-22: without bounds the detour leaves the band between -1600 and -1400");
+    expect(low_cut && !(low_cut->first < units(-1600)), "AV-22: with the low side off the map every node stays on it");
+    expect(high_cut && high_cut->second < units(-1400), "AV-22: with the high side off the map every node stays on it");
+}
+
 void test_session() {
     const auto replay = avoidance_replay();
     const auto reference = run(replay, 1, false);
@@ -1490,6 +1542,7 @@ int main(const int argc, char** argv) {
     test_open_space();
     test_static_layer();
     test_nearest_open();
+    test_map_edge();
     test_session();
     test_same_tick_destruction();
     test_clipped_fixture(fixtures, regenerate);

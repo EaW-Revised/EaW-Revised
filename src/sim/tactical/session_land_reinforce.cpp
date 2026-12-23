@@ -1,10 +1,12 @@
 #include "session_impl.hpp"
 #include "session_land_garrison.hpp"
 #include "session_land_direct.hpp"
+#include "session_land_sites.hpp"
 #include "pads_internal.hpp"
 #include "session_tick.hpp"
 #include "session_services.hpp"
 #include "tactical_internal.hpp"
+#include "eawr/core/object_type_crc.hpp"
 #include "eawr/core/tick_profile.hpp"
 #include "eawr/sim/math/trig.hpp"
 
@@ -163,49 +165,119 @@ core::Result<bool> TacticalSession::Impl::land_reinforcement_point(const PlayerI
     return land_company_admission(*binding, player, math::Vec3{point.x, point.y, Fixed{}}, account->reinforcement_yaw, staged);
 }
 
-// The typed console offers only whole mobile companies with an explicit population charge.
-// Garrison admission checks the instance's console identity. A purchased company of the
-// same type keeps its ordinary ability to enter a host.
+// RCC-031: use the same physical contract for completion and execution. Purchase
+// prerequisites, prices and limits belong to Buy, even for a unique hero.
 bool land_console_company(const LandSessionContent& land, const LandCompanyBinding& binding, const EconomyRules& economy) {
     const auto& company = binding.company;
-    if (!land.reinforcement.enabled || !binding.type || company.direct_object || !company.population_value.value_or(0)
+    if (!land.reinforcement.enabled || !binding.type
+        // #10887: a direct object is one body, under its own type or a placement alias.
+        || (company.direct_object && binding.members.size() != 1)
         || binding.members.empty() || binding.members.size() != company.members.size()
         || binding.members.size() >= script_reference_member_limit) return false;
-    // A direct creation must never bypass a limit or invalidate a queued purchase. There is
-    // no production completion to debit lifetime counts, so leave restricted types to production.
-    const auto& costs = company.production;
-    if (costs.lifetime_player || costs.current_player || costs.lifetime_allies || costs.current_allies
-        || !costs.prerequisites.empty()) return false;
     const auto restricted = [&](TypeId type) {
-        if (economy.disabled_types.contains(type) || economy.upgrade(type)) return true;
+        if (economy.disabled_types.contains(type) || economy.upgrade(type) || economy.pads.point(type)
+            || economy.pads.child(type) || land.reinforcement.point(type) || land.reinforcement.capacity(type)
+            || land.reinforcement.prevention(type)) return true;
+        // child() keys the unfinished offer. A completed id must not also
+        // select a company, a physical member or its contained passenger.
+        if (std::any_of(economy.pads.construction.begin(), economy.pads.construction.end(),
+                [type](const auto& row) { return row.constructed == type; })) return true;
         for (const auto& menu : economy.menus) {
             const auto* option = menu.find(type);
-            if (option && (!option->available || option->kind != BuildKind::unit || option->requirements != BuildRequirements{}))
-                return true;
+            if (option && (!option->available || option->kind != BuildKind::unit)) return true;
         }
         return false;
     };
     if (restricted(binding.type)) return false;
     for (std::size_t i = 0; i < binding.members.size(); ++i) {
         const auto& member = company.members[i];
-        if (!binding.members[i].type || restricted(binding.members[i].type) || member.named_hero || member.generic_hero
-            || (member.kind != units::LandObjectKind::vehicle && member.kind != units::LandObjectKind::infantry)) return false;
+        if (!binding.members[i].type || restricted(binding.members[i].type) || member.stay_in_transport
+            || member.kind == units::LandObjectKind::structure
+            || member.locomotor.empty() || member.movement_class.empty()) return false;
+        if (!member.unique_ground_unit.empty()
+            && (!session_detail::land_mounted_pair(binding, i) || restricted(core::object_type_crc(member.type))))
+            return false;
     }
     const auto plan = units::plan_land_company(company);
     return plan && plan->members.size() + (plan->forms_squads ? plan->squads.size() : plan->members.size())
         <= script_reference_member_limit;
 }
 
-// One typed debug command places one company. The normal landing checks and factory still apply,
-// but there is no purchase, transport, pool token or free-garrison handoff.
+const LandSessionContent::PadBodyBinding* land_console_structure(const LandSessionContent& land,
+    const EconomyRules& economy, const DurabilityTable& durability, const AbilityTable& abilities,
+    TypeId station, FactionId faction, TypeId type) {
+    const auto* pad = economy.pads.point(station);
+    const auto* menu = economy.menu(station, faction);
+    const auto* health = durability.find(type);
+    if (!type || !pad || !pad->build_pad || !menu || menu->station_producer || !health || health->max_hull.raw() <= 0
+        || std::find(land.static_objects.begin(), land.static_objects.end(), station) == land.static_objects.end()
+        || economy.campaign || economy.disabled_types.contains(station) || economy.disabled_types.contains(type)
+        || economy.pads.point(type) || economy.pads.child(type) || economy.upgrade(type) || company_binding(land, type)
+        || land.reinforcement.capacity(type) || land.reinforcement.point(type) || economy.stream(type)
+        || economy.pads.replacement(type) || economy.pads.replacement(station)) return nullptr;
+    for (const auto& binding : land.companies) {
+        for (const auto& body : binding.members) if (body.type == type) return nullptr;
+        for (const auto& member : binding.company.members)
+            if (!member.unique_ground_unit.empty() && core::object_type_crc(member.type) == type) return nullptr;
+    }
+    // No implicit default actions, garrison rewards or income from a debug creation.
+    const auto* actions = abilities.find(type);
+    if ((actions && (!actions->abilities.empty() || !actions->special.empty() || !actions->income_defaults.empty()
+            || actions->dispatch_defaults_to_members || !actions->default_member_abilities.empty()))
+        || std::any_of(land.starting_garrisons.begin(), land.starting_garrisons.end(),
+            [type](const auto& entry) { return entry.type == type; })) return nullptr;
+    const auto body = std::lower_bound(land.pad_bodies.begin(), land.pad_bodies.end(), station,
+        [](const auto& row, TypeId key) { return row.type < key; });
+    if (body == land.pad_bodies.end() || body->type != station) return nullptr;
+    for (const auto& option : menu->options) {
+        if (option.kind != BuildKind::structure || !option.available || economy.disabled_types.contains(option.type)) continue;
+        const auto* child = economy.pads.child(option.type);
+        const auto* site = durability.find(option.type);
+        if (child && child->constructed == type && child->seconds && site && site->max_hull.raw() > 0) return &*body;
+    }
+    return nullptr;
+}
+
+// The original places any structure as a single object. Ours leaves out those whose services a free-standing debug copy
+// would have to run: build pads, income, population or reinforcement points, commands and garrisons.
+const LandSessionContent::PadBodyBinding* land_console_freestanding(const LandSessionContent& land,
+    const EconomyRules& economy, const DurabilityTable& durability, const AbilityTable& abilities, TypeId type) {
+    const auto body = std::lower_bound(land.console_structures.begin(), land.console_structures.end(), type,
+        [](const auto& row, TypeId key) { return row.type < key; });
+    if (body == land.console_structures.end() || body->type != type) return nullptr;
+    const auto* health = durability.find(type);
+    // A producing structure has a menu row and is placed like any other; its console copy cannot produce.
+    const auto* point = economy.pads.point(type);
+    if (!health || health->max_hull.raw() <= 0 || economy.campaign || economy.disabled_types.contains(type)
+        || (point && point->build_pad) || economy.upgrade(type) || company_binding(land, type) || economy.stream(type)
+        || economy.pads.replacement(type) || land.reinforcement.capacity(type) || land.reinforcement.point(type)) return nullptr;
+    const auto* actions = abilities.find(type);
+    // new_unit initializes automatic healing. Zero range services only the structure itself.
+    const auto needs_service = [](const auto& handler) {
+        return handler.kind != SpecialAbilityKind::force_healing || handler.heal_range.raw() != 0
+            || handler.heal_amount.raw() < 0 || !automatic_ability_style(handler.style, BattleDomain::land, true);
+    };
+    if ((actions && (!actions->abilities.empty() || std::any_of(actions->special.begin(), actions->special.end(), needs_service)
+            || !actions->income_defaults.empty()
+            || actions->dispatch_defaults_to_members || !actions->default_member_abilities.empty()))
+        || std::any_of(land.starting_garrisons.begin(), land.starting_garrisons.end(),
+            [type](const auto& entry) { return entry.type == type; })) return nullptr;
+    return &*body;
+}
+
+// One typed debug command creates a single structure or places one company.
 RejectReason TacticalSession::Impl::execute_land_spawn(const PlayerCommand& command, UnitStage& staged,
     EconomyStage& stage, Event& event) {
     const auto& create = std::get<ScriptCreateObjectPayload>(command.payload);
     const auto* binding = company_binding(land->content, create.type);
     const auto* player = economy.player(create.owner);
-    if (!binding || !player || !land_console_company(land->content, *binding, economy)) return RejectReason::cannot_produce;
-    const auto population = *binding->company.population_value;
-    if (population > land_company_room(create.owner, stage.shares, &staged)) return RejectReason::no_population_room;
+    const auto* owner = player_of(create.owner);
+    const auto* issuer = player_of(command.key.player_id);
+    const auto account = economy.player_at(command.key.player_id, command.key.tick);
+    if (!player || !owner || !issuer || !owner->commandable() || !account || account->ai
+        || (binding && !land_console_company(land->content, *binding, economy))) return RejectReason::cannot_produce;
+    const auto population = binding ? binding->company.population_value.value_or(0) : 0;
+    if (binding && population > land_company_room(create.owner, stage.shares, &staged)) return RejectReason::no_population_room;
     // Undeployed groups do not yet occupy the map. Do not take their slots or their remaining unit budget.
     for (const auto& landing : land->landings)
         if (landing.phase_of() != session_detail::LandLandingPhase::departing) return RejectReason::arriving;
@@ -222,12 +294,126 @@ RejectReason TacticalSession::Impl::execute_land_spawn(const PlayerCommand& comm
             && unit.script_view->identity - create.identity < script_reference_member_limit))
             return RejectReason::cannot_produce;
     }
-    const auto rotation = yaw_rotation(player->reinforcement_yaw);
+    // The original's console faces what it places from the point toward the map origin, as Spawn_Unit does (SSU-06).
+    // Ours does so for single objects; a company keeps its owner's reinforcement facing.
+    const auto toward_origin = [&]() -> std::optional<Fixed> {
+        const auto turn = math::atan2_turn(Fixed::from_raw(-create.position.y.raw()), Fixed::from_raw(-create.position.x.raw()));
+        Fixed degrees{};
+        if (!turn || !math::try_multiply(turn.value(), Fixed::from_raw(360 * Fixed::scale), degrees)) return std::nullopt;
+        return degrees;
+    };
+    const auto visible = [&](const math::Vec3& position) {
+        return !fog || (fog->revealed(static_cast<std::size_t>(owner - setup.players.data()), position)
+            && (issuer == owner || fog->revealed(static_cast<std::size_t>(issuer - setup.players.data()), position)));
+    };
+    if (!visible(create.position)) return RejectReason::invalid_position;
+    const auto reserved = [&](EntityId id) {
+        return land->bindings.contains(id) || land->requests.contains(id) || land->combat_state.targets.contains(id)
+            || stage.shares.contains(id) || (!land->landed.empty() && id <= land->landed.back());
+    };
+    if (!binding) {
+        EntityId selected{};
+        UnitState entry;
+        for (const auto& [id, pad] : stage.pads) {
+            const auto parent = staged.find(id);
+            if (parent == staged.end() || !land->static_roots.contains(id)) continue;
+            const auto& root = parent->second.state;
+            const auto* body = land_console_structure(land->content, economy, durability, abilities,
+                root.type_id, owner->faction_id, create.type);
+            if (!body || root.owner != create.owner || (parent->second.durability && parent->second.durability->hull.raw() <= 0)
+                || !session_detail::land_site_intersects(root, *body, {create.position.x, create.position.y}).value_or(false))
+                continue;
+            if (selected || pad.contents_locked || pad.constructed || pad.under_construction || command.key.tick < pad.cooldown_until
+                || std::any_of(stage.pad_requests.begin(), stage.pad_requests.end(),
+                    [id](const auto& request) { return !request.units.empty() && request.units.front() == id; }))
+                return RejectReason::cannot_produce;
+            const auto position = session_detail::land_site_position(root, *economy.pads.point(root.type_id));
+            const auto& terrain = land->occupancy.terrain();
+            if (!position || !terrain.height_at(create.position.x, create.position.y) || !terrain.height_at(position->x, position->y)
+                || !visible(root.position) || !visible(*position)) return RejectReason::invalid_position;
+            // Apply the pad menu's proximity test to the same staged world.
+            std::vector<CaptureCandidate> candidates;
+            candidates.reserve(staged.size());
+            for (const auto& [object, candidate] : staged)
+                candidates.push_back({{object, candidate.state.owner, candidate.state.position},
+                    candidate.state.type_id, !stage.arrivals.contains(object)});
+            if (!pad_construction_allowed(*economy.pads.point(root.type_id), pad, create.owner, setup.players,
+                    candidates, economy.pads, id, root.position)) return RejectReason::invalid_position;
+            for (const auto& member : land->movement.members())
+                if (session_detail::land_site_intersects(root, *body, member.position, member.profile.radius).value_or(true))
+                    return RejectReason::invalid_position;
+            selected = id;
+            entry = UnitState{stage.next_id, create.type, create.owner, *position, root.rotation, {}};
+        }
+        const auto* open_ground = selected ? nullptr
+            : land_console_freestanding(land->content, economy, durability, abilities, create.type);
+        if (open_ground) {
+            const auto heading = toward_origin();
+            if (!heading) return RejectReason::invalid_position;
+            const auto rotation = yaw_rotation(*heading);
+            const auto ground = land->occupancy.terrain().height_at(create.position.x, create.position.y);
+            if (!rotation || !ground) return RejectReason::invalid_position;
+            entry = UnitState{stage.next_id, create.type, create.owner,
+                {create.position.x, create.position.y, *ground}, rotation.value(), {}};
+            // The original looks for free space nearby; ours refuses a blocked or occupied point. It places with no mover,
+            // and its cell test (debug build) then admits a cell only when its derived
+            // passability is within Clear: no movement class widens it, so cliffs, water and obstacles refuse.
+            const auto& terrain = land->occupancy.terrain();
+            const auto playable = terrain.playable_centre(create.position.x, create.position.y);
+            if ((playable && !*playable) || !session_detail::land_site_passable(entry, *open_ground, land->occupancy,
+                    land->content.clear_bit)) return RejectReason::invalid_position;
+            for (const auto& member : land->movement.members())
+                if (session_detail::land_site_intersects(entry, *open_ground, member.position, member.profile.radius)
+                        .value_or(true)) return RejectReason::invalid_position;
+            for (const auto& [id, root] : land->static_roots) {
+                if (staged.find(id) == staged.end()) continue;
+                const auto* other = session_detail::land_body_row(land->content, root.type_id);
+                const auto taken = other ? session_detail::land_sites_overlap(entry, *open_ground, root, *other)
+                    : session_detail::land_site_intersects(entry, *open_ground, {root.position.x, root.position.y});
+                if (taken.value_or(true)) return RejectReason::invalid_position;
+            }
+        }
+        if ((!selected && !open_ground) || !stage.next_id || stage.next_id >= script_creation_namespace - 1
+            || reserved(stage.next_id)
+            || !math::to_matrix(entry.rotation, entry.position)) return RejectReason::cannot_produce;
+        auto total = staged.size();
+        for (const auto& row : land->garrison_entries) total += row.second.hidden.size();
+        if (total >= max_units) return RejectReason::no_population_room;
+        if (!attribute_output(entry, command.issuing_seat)) return RejectReason::unit_not_controlled;
+        auto unit = new_unit(entry, command.key.tick);
+        if (!unit.durability) return RejectReason::cannot_produce;
+        unit.script_view.emplace().identity = create.identity;
+
+        // Same link as a completed paid child. Capture, collision and both death
+        // paths consume this link. No debit, production event or sale entitlement.
+        if (selected) {
+            stage.pad_stage.touch(selected);
+            auto& pad = stage.pads.at(selected);
+            pad.constructed = entry.entity_id;
+            pad.cooldown_start = pad.cooldown_until = 0;
+        }
+        land->bindings.emplace(entry.entity_id, std::pair{entry.type_id, entry.owner});
+        land->static_roots.emplace(entry.entity_id, entry);
+        land->dynamic_children.push_back(entry.entity_id);
+        session_detail::land_exclude_from_production(*land, *this, entry, true);
+        adjust_owned(entry, true);
+        staged.emplace(entry.entity_id, std::move(unit));
+        ++stage.next_id;
+        event.unit = entry.entity_id;
+        return RejectReason::none;
+    }
+    auto facing = player->reinforcement_yaw;
+    if (binding->company.direct_object) {
+        const auto heading = toward_origin();
+        if (!heading) return RejectReason::invalid_position;
+        facing = *heading;
+    }
+    const auto rotation = yaw_rotation(facing);
     if (!rotation) return RejectReason::invalid_position;
     const auto yaw = yaw_degrees(rotation.value());
     if (!yaw) return RejectReason::invalid_position;
     const math::Vec3 point{create.position.x, create.position.y, Fixed{}};
-    const auto admitted = land_company_admission(*binding, create.owner, point, yaw.value(), staged);
+    const auto admitted = land_company_admission(*binding, create.owner, point, yaw.value(), staged, LandCompanyPlacement::direct);
     if (!admitted || !admitted.value()) return RejectReason::invalid_position;
 
     auto cursor = stage.next_id;
@@ -244,22 +430,43 @@ RejectReason TacticalSession::Impl::execute_land_spawn(const PlayerCommand& comm
         || moving.members.size() != before + binding->members.size() || paths.empty()
         || added.size() != binding->members.size() + paths.size() || added.size() > script_reference_member_limit
         || cursor >= script_creation_namespace) return RejectReason::cannot_produce;
+    // Pad collision is refreshed at the next movement phase. A second debug
+    // order must already respect the pad a preceding creation occupied.
+    for (const auto& [id, pad] : stage.pads) {
+        if (!pad.constructed) continue;
+        const auto child = staged.find(pad.constructed);
+        if (child == staged.end() || !child->second.script_view || !is_land_console_spawn(child->second.script_view->identity))
+            continue;
+        const auto parent = staged.find(id);
+        if (parent == staged.end()) continue;
+        const auto& root = parent->second.state;
+        const auto& rows = land->content.pad_bodies;
+        const auto body = std::lower_bound(rows.begin(), rows.end(), root.type_id,
+            [](const auto& row, TypeId type) { return row.type < type; });
+        if (body == rows.end() || body->type != root.type_id) continue;
+        for (auto i = before; i < moving.members.size(); ++i)
+            if (session_detail::land_site_intersects(root, *body, moving.members[i].position, moving.members[i].profile.radius)
+                    .value_or(true)) return RejectReason::invalid_position;
+    }
     auto total = staged.size() + added.size();
     for (const auto& row : land->garrison_entries) total += row.second.hidden.size();
     if (total > max_units || land->landed.size() + added.size() > max_units) return RejectReason::no_population_room;
     std::sort(added.begin(), added.end(), [](const auto& a, const auto& b) { return a.state.entity_id < b.state.entity_id; });
     std::sort(moving.members.begin(), moving.members.end(), [](const auto& a, const auto& b) { return a.object < b.object; });
+    // The factory allocates a contiguous range including non-spatial passengers.
+    // No arrival, request or share may already own any part of that range.
+    for (auto id = stage.next_id; id < cursor; ++id)
+        if (reserved(id)) return RejectReason::cannot_produce;
     for (const auto& unit : added) {
-        const auto id = unit.state.entity_id;
-        if (land->bindings.contains(id) || land->requests.contains(id) || land->combat_state.targets.contains(id)
-            || stage.shares.contains(id) || (!land->landed.empty() && id <= land->landed.back())
-            || !math::to_matrix(unit.state.rotation, unit.state.position)) return RejectReason::cannot_produce;
+        if (!visible(unit.state.position)) return RejectReason::invalid_position;
+        if (!math::to_matrix(unit.state.rotation, unit.state.position)) return RejectReason::cannot_produce;
     }
     auto movement = LandMovement::from_checkpoint(std::move(moving), land->movement.pads());
     if (!movement) return RejectReason::cannot_produce;
 
     // No rejecting operations below. Keep the existing reference order (physical members, then
     // wrappers) independent of the order in which the factory emits its squads.
+    // A carried hero advances the factory cursor only. It has no reference or share.
     const auto share = population_share(population, static_cast<std::uint32_t>(binding->members.size()));
     land->movement = std::move(*movement);
     for (const auto& path : paths) {
@@ -272,8 +479,9 @@ RejectReason TacticalSession::Impl::execute_land_spawn(const PlayerCommand& comm
         const auto id = unit.state.entity_id;
         const bool wrapper = land->requests.contains(id);
         unit.script_view.emplace().identity = wrapper ? squad_reference++ : member_reference++;
-        if (!wrapper) stage.shares.emplace(id, PopulationShare{create.owner, share});
+        if (!wrapper && share > 0) stage.shares.emplace(id, PopulationShare{create.owner, share});
         land->bindings.emplace(id, std::pair{unit.state.type_id, create.owner});
+        session_detail::land_exclude_from_production(*land, *this, unit.state, true);
         land->landed.push_back(id);
         adjust_owned(unit.state, true);
         staged.emplace(id, std::move(unit));
@@ -302,6 +510,8 @@ core::Result<void> TacticalSession::Impl::execute_land_reinforcement(const Playe
     if (!rules.enabled || binding == nullptr || economy.disabled_types.contains(reinforce.type))
         return finish(RejectReason::cannot_produce);
     if (outcome) return finish(RejectReason::battle_decided);
+    if (std::binary_search(story_world.reinforcement_blocked.begin(), story_world.reinforcement_blocked.end(), issuer))
+        return finish(RejectReason::cannot_produce); // WST-43
     auto pooled = ledger.pool.end();
     if (reinforce.pool_token == 0) {
         pooled = std::find(ledger.pool.begin(), ledger.pool.end(), reinforce.type);
@@ -408,7 +618,8 @@ core::Result<void> session_detail::Tick::land_capture(std::vector<LiveUnit>& sur
             for (const auto& squad : impl_->land->movement.squads()) wrappers.push_back(squad.object);
             std::sort(wrappers.begin(), wrappers.end());
             for (const auto& unit : survivors)
-                if (!std::binary_search(wrappers.begin(), wrappers.end(), unit.state.entity_id))
+                if (!(unit.script_view && is_land_console_spawn(unit.script_view->identity))
+                    && !std::binary_search(wrappers.begin(), wrappers.end(), unit.state.entity_id))
                     bodies.push_back({SpaceBody{unit.state.entity_id, unit.state.owner, unit.state.position}, unit.state.type_id,
                         !unit.durability || unit.durability->hull.raw() > 0});
         }
@@ -540,7 +751,30 @@ core::Result<void> session_detail::Tick::land_reinforcements(std::vector<LiveUni
         EntityId direct_member{};
         std::vector<LiveUnit> added;
         LandSpawnFilter filter;
-        for (const auto& member : moving.members) filter.bodies.push_back({member.position, member.profile.radius});
+        if (transport) {
+            // LR5-11: slicing the binding for the timer must not restart its layout.
+            // Reconstruct from the saved pose so a restored hold uses the same slots.
+            const auto group = session_detail::land_unload_range(whole.company, transport->next_group);
+            const auto layout = land_company_placement_slots(whole, {position.x, position.y}, yaw);
+            if (!group || !layout || group->end > layout.value().size() || group->end - group->begin != part.members.size())
+                return Placement::success({"invalid unload layout", RejectReason::invalid_position, {}});
+            const auto& slots = layout.value();
+            for (auto i = group->begin; i < group->end; ++i) filter.unload_slots.push_back(slots[i].position);
+            for (const auto& member : moving.members) {
+                bool exact = false;
+                if (std::binary_search(transport->deployed.begin(), transport->deployed.end(), member.object)) {
+                    for (std::size_t i = 0; i < group->begin; ++i) {
+                        if (member.position == slots[i].position && member.source == whole.company.members[i]) {
+                            exact = true;
+                            break;
+                        }
+                    }
+                }
+                (exact ? filter.exact_peers : filter.bodies).push_back({member.position, member.profile.radius});
+            }
+        } else {
+            for (const auto& member : moving.members) filter.bodies.push_back({member.position, member.profile.radius});
+        }
         const char* failure = nullptr;
         RejectReason why = RejectReason::invalid_position;
         bool identity_exhausted = false;

@@ -164,6 +164,7 @@ int main(int argc, char** argv) {
     test_mixed_layers();
     test_slot_avoids_layer();
     test_first_slot_open_position();
+    test_slots_on_map();
     test_immobile_member_and_zero_time();
     test_group_session(trace);
     test_plan_searches_phase();
@@ -175,6 +176,7 @@ int main(int argc, char** argv) {
     test_block_slots();
     test_block_approach();
     test_published_plan();
+    test_move_bounds();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";
         return 1;

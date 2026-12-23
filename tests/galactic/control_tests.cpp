@@ -3348,6 +3348,8 @@ void world_script_activate_ability() {
     auto batch = take(host->capture());
     const auto nowhere = take(batch->apply("galactic.story_activate_ability", {object(999999)}));
     expect(nowhere.size() == 1 && std::get_if<std::string>(&nowhere[0].data), "an object that is nowhere is answered with a warning");
+    // GA-06: the contested-space flag on an object without a destruction ability keeps and journals nothing.
+    take(batch->apply("galactic.story_contested_check", {object(10), auth::Value{false}}));
     take(batch->apply("galactic.story_activate_ability", {object(10)}));
     take(batch->apply("galactic.story_activate_ability",
         {object(10), auth::Value{auth::Handle{eawr::script::foc::handle_type, type}}}));
@@ -3464,8 +3466,8 @@ void world_script_find_all_index_matches_full_view() {
     }
 }
 
-// #9050: a Lua binding error names the script and line. RS-01: an invalid object query warns and returns nil;
-// a subsequent Lua operation on that nil faults the thread rather than crashing the host or retiring the instance.
+// #9050: a Lua binding error names the script and line. RS-01, L-61: an invalid object query is a script error that answers nil;
+// the thread runs on, a later Lua operation on that nil faults it rather than crashing the host, and the script then ends.
 void world_script_error_names_script_and_line() {
     namespace auth = eawr::script::authoritative;
     namespace campaign = eawr::campaign;
@@ -3508,15 +3510,17 @@ Create_Thread('main')
     require(scripts.create_instance(8, "Missing_Dummy.lua"));
     options.time_tick = 2;
     const auto missing = take(scripts.service(executor, options));
-    const auto warning = std::count_if(missing.diagnostics.begin(), missing.diagnostics.end(), [](const auto& diagnostic) {
-        return diagnostic.code == auth::codes::script_warning
+    const auto reported = std::count_if(missing.diagnostics.begin(), missing.diagnostics.end(), [](const auto& diagnostic) {
+        return diagnostic.code == auth::codes::invalid_request
             && diagnostic.message.find("FindAllObjectsOfType -- unknown filter parameter 1.") != std::string::npos;
     });
     const auto failure = std::count_if(missing.diagnostics.begin(), missing.diagnostics.end(), [](const auto& diagnostic) {
-        return diagnostic.code != auth::codes::script_warning && diagnostic.message.find("MISSING_DUMMY.LUA:5") != std::string::npos;
+        return diagnostic.code != auth::codes::invalid_request && diagnostic.message.find("MISSING_DUMMY.LUA:5") != std::string::npos;
     });
-    expect(warning == 1 && failure == 1 && scripts.retired_instances().empty(),
-        "an invalid filter warns and answers nil; the subsequent pairs call ends the thread without retiring the instance");
+    const auto& removed = missing.removed_instances;
+    expect(reported == 1 && failure == 1 && scripts.retired_instances().empty()
+            && std::find(removed.begin(), removed.end(), 8) != removed.end(),
+        "an invalid filter is a script error that answers nil; the pairs call after it ends the thread, and the script ends (L-61)");
 }
 
 // #6704: a scripted Despawn runs the same removal commit as a battle casualty, at any barrier. Whatever it removes must leave
@@ -5347,12 +5351,12 @@ Create_Thread('main')
     require(scripts.create_instance(7, "Upgrade.lua"));
     auth::ServiceOptions options; options.time_tick = 1;
     const auto report = take(scripts.service(executor, options));
-    const auto messages = static_cast<std::size_t>(std::count_if(report.diagnostics.begin(), report.diagnostics.end(), [](const auto& row) {
-        return row.message.find("Game_Message presentation is unavailable") != std::string::npos;
-    }));
     const auto actors = world.snapshot()->actor_records();
-    expect(report.diagnostics.size() == messages && messages == 1,
-        "only the human seat reaches Game_Message (one call); Is_Human and Game_Message raise no unbound or script fault: "
+    expect(report.diagnostics.empty() && report.presentation.size() == 1
+            && report.presentation.front().verb == campaign::verb_game_message
+            && report.presentation.front().arguments.size() == 1
+            && std::get<std::string>(report.presentation.front().arguments.front().data) == "TEXT_BUILDING_ABORTED_MINING_COMPANY",
+        "only the human seat reaches Game_Message (one presentation request with its key); Is_Human and Game_Message raise no fault: "
             + std::to_string(report.diagnostics.size()) + " diagnostics");
     expect(std::none_of(actors.begin(), actors.end(), [](const auto& actor) { return actor.id == 20; }),
         "the upgrade script runs to its end and removes its spawner");
@@ -5416,8 +5420,8 @@ Create_Thread('main')
         require(scripts.create_instance(7, "Stance.lua"));
         auth::ServiceOptions options; options.time_tick = 1;
         const auto report = take(scripts.service(executor, options));
-        expect(std::any_of(report.diagnostics.begin(), report.diagnostics.end(), [](const auto& row) {
-            return row.message.find("Game_Message presentation is unavailable") != std::string::npos;
+        expect(std::any_of(report.presentation.begin(), report.presentation.end(), [](const auto& command) {
+            return command.verb == campaign::verb_game_message;
         }), "the stance script runs to its end");
         const auto read = [&](gc::PlayerId player, gc::PlayerId other) {
             return campaign::read_player_stance(*world.snapshot(), player, other).value();

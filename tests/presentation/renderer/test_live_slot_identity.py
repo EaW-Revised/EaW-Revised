@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tools'))
 from native_cpp_fixture import compile_fixture, select_toolchain
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from viewer_mode_sources import source_text  # noqa: E402
+from viewer_mode_sources import slot_reuse_classes, source_text  # noqa: E402
 
 
 def extract_function(source, signature):
@@ -107,6 +107,9 @@ struct TacticalSnapshot {
 }
 }
 namespace tactical = sim::tactical;
+namespace live {
+__SLOT_REUSE__
+}
 namespace units { enum class UnitKind { ship, squadron }; struct UnitType { UnitKind kind = UnitKind::ship; std::vector<int> members; }; }
 namespace live_session {
 struct SlotIdentity final { std::size_t ship{}; bool held{}; };
@@ -118,6 +121,8 @@ struct LiveSessionView {
     struct LaunchSlot { tactical::TypeId type{}; std::size_t ship{}; bool bound{}; std::optional<std::size_t> clone;
                         tactical::TypeId required_station{}; tactical::PlayerId station_owner{}; bool shadow_bound{}; };
     std::vector<LaunchSlot> launch_slots_;
+    live::LaunchSlotIndex slot_index_;
+    live::SlotRelease slot_release_;
     std::vector<DeathClone> launch_clones_;
     std::map<sim::EntityId, DeathClone> death_clones_;
     std::map<sim::EntityId, std::size_t> ship_of_entity_, launched_ship_of_entity_;
@@ -138,7 +143,7 @@ struct LiveSessionView {
     void note_slotless(sim::EntityId, tactical::TypeId, tactical::PlayerId) {}
     void note_growth_failed(const std::string&, sim::EntityId) {}
     LaunchSlot& bind_slot_identity(sim::EntityId entity, LaunchSlot& real, tactical::TypeId type, tactical::PlayerId owner);
-    void release_dead_slots(const tactical::TacticalSnapshot& latest);
+    void release_dead_slots(const std::shared_ptr<const tactical::TacticalSnapshot>& latest);
     std::optional<std::size_t> ship_of(sim::EntityId entity, tactical::TypeId type, tactical::PlayerId owner);
     bool takes_projectile_slot(std::size_t) const { return false; } // no projectile pool here
 };
@@ -159,9 +164,9 @@ LiveSessionView session(SpacePopulation& population, GodotRenderer& renderer) {
     view.arrival_slots_.renderer = &renderer;
     return view;
 }
-tactical::TacticalSnapshot standing(std::initializer_list<sim::EntityId> entities) {
-    tactical::TacticalSnapshot snapshot;
-    for (const auto entity : entities) snapshot.rows.push_back({entity});
+std::shared_ptr<const tactical::TacticalSnapshot> standing(std::initializer_list<sim::EntityId> entities) {
+    auto snapshot = std::make_shared<tactical::TacticalSnapshot>();
+    for (const auto entity : entities) snapshot->rows.push_back({entity});
     return snapshot;
 }
 // Units 1 (terminal source, slot 10) and 2 (slot 11) launch; 1 retires, so slot 10 is physically free but its
@@ -241,8 +246,10 @@ int main() {
         SpacePopulation population; auto view = session(population, renderer);
         if (view.ship_of(1, 7, 1) != 10) return 20;
         const auto* node = &view.slot_identity_of_entity_.at(1);
+        auto latest = standing({});
         for (int frame = 0; frame < 20; ++frame) {
-            view.release_dead_slots(standing({}));
+            if (frame % 4 == 0) latest = standing({});
+            view.release_dead_slots(latest);
             if (view.ship_of(1, 7, 1) != 10) return 21;
             if (&view.slot_identity_of_entity_.at(1) != node || view.slot_identity_of_entity_.size() != 1) return 22;
             if (view.shadow_held_ != 1 || view.slot_identity_of_entity_.at(1).ship != 10) return 23;
@@ -261,8 +268,10 @@ int main() {
         const int hashes = hash_calls, samples = population.samples_scheduled;
         if (hashes != before + 1 || samples != 1) return 26;  // the one rebind of slot 10 to identity 12
         const auto* node = &view.slot_identity_of_entity_.at(3);
+        auto latest = standing({2});
         for (int frame = 0; frame < 20; ++frame) {
-            view.release_dead_slots(standing({2}));
+            if (frame % 4 == 0) latest = standing({2});
+            view.release_dead_slots(latest);
             if (view.ship_of(3, 7, 1) != 10) return 27;
             if (&view.slot_identity_of_entity_.at(3) != node || view.slot_identity_of_entity_.size() != 3) return 28;
             if (view.slot_identity_of_entity_.at(3).ship != 12 || view.shadow_held_ != 3) return 29;
@@ -411,6 +420,7 @@ class LiveSlotIdentity(unittest.TestCase):
         source = source_text('apps/viewer/src/live_session_fighters.cpp')
         frame = source_text('apps/viewer/src/live_session_frame.cpp')
         text = (population_prefix() + HARNESS
+                .replace('__SLOT_REUSE__', slot_reuse_classes())
                 .replace('__VISIBLE_SHIP__', extract_function(frame, 'std::optional<std::size_t> visible_ship_at('))
                 .replace('__BIND_SLOT__', extract_function(source, 'LiveSessionView::LaunchSlot& LiveSessionView::bind_slot_identity('))
                 .replace('__RELEASE__', extract_function(source, 'void LiveSessionView::release_dead_slots('))

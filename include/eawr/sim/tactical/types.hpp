@@ -5,6 +5,7 @@
 #include "eawr/sim/tactical/retreat_action.hpp"
 #include "eawr/sim/math/geometry.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -79,13 +80,31 @@ struct Squadron {
 };
 
 
+// MV-51: the box a space battle bounds every move destination by in x and y (the map's camera box).
+struct MoveBounds {
+    math::Fixed min_x{};
+    math::Fixed min_y{};
+    math::Fixed max_x{};
+    math::Fixed max_y{};
+    friend constexpr bool operator==(const MoveBounds&, const MoveBounds&) noexcept = default;
+};
+
 // WDF-05 (WU-27): both fighter grids are laid over the space map's box from its low corner. The
 // session carries that corner; the default is the world origin (a session built without a map).
+// MV-51: a space battle on a map also carries its move bounds; a session built without a map has none.
 struct MapBox {
     math::Fixed min_x{};
     math::Fixed min_y{};
+    std::optional<MoveBounds> move_bounds{};
     friend constexpr bool operator==(const MapBox&, const MapBox&) noexcept = default;
 };
+
+// MV-51: a move destination held to the box in x and y and to -5000..5000 in z; unchanged without one.
+[[nodiscard]] math::Vec3 clamp_move_destination(const math::Vec3& point, const MapBox& box) noexcept;
+
+// MV-52: the original's on-map test: x and y inside the move bounds, the low edges included and the high edges not.
+// Without bounds every point is on the map.
+[[nodiscard]] bool on_map(math::Fixed x, math::Fixed y, const std::optional<MoveBounds>& bounds) noexcept;
 
 // WSS-27..30: the four applied match switches that bind replay purchase content.
 struct SkirmishMatchPolicy {
@@ -221,6 +240,9 @@ struct CarriedObject {
     bool limbo{true};
     bool model_visible{}, collidable{}, selected{}, movement_coordinated{};
     bool combat_preserved{};
+    // EX-63: where an object contained during the battle was held, its carrier's position then. Empty for an object the
+    // setup already holds: that one is held at its carrier's setup position.
+    std::optional<math::Vec3> held_at{};
     std::vector<CarriedObject> members;
     friend bool operator==(const CarriedObject&, const CarriedObject&) = default;
 };
@@ -243,6 +265,14 @@ struct UnitState {
     friend constexpr bool operator==(const UnitState&, const UnitState&) noexcept = default;
 };
 
+// The identity of a live unit as TacticalSession::units() reports it, without gathering its state.
+struct UnitIdentity {
+    EntityId entity_id{};
+    TypeId type_id{};
+    PlayerId owner{};
+    friend constexpr bool operator==(const UnitIdentity&, const UnitIdentity&) noexcept = default;
+};
+
 [[nodiscard]] constexpr TypeId purchase_identity(const UnitState& unit) noexcept {
     return unit.purchase_type != 0 ? unit.purchase_type : unit.type_id;
 }
@@ -261,6 +291,22 @@ struct UnitState {
     setup(setup, rider, carrier.entity_id);
     carrier.contained.push_back(rider);
     return true;
+}
+
+// EX-63: objects a carrier takes in during the battle are held where it stands; ones already held keep their place.
+inline void hold_contained_here(UnitState& carrier) {
+    const auto hold = [&](auto&& self, std::vector<CarriedObject>& objects) -> void {
+        for (auto& object : objects) {
+            if (!object.held_at) object.held_at = carrier.position;
+            self(self, object.members);
+        }
+    };
+    hold(hold, carrier.contained);
+}
+
+[[nodiscard]] inline bool holds_battle_position(const std::vector<CarriedObject>& objects) {
+    return std::any_of(objects.begin(), objects.end(),
+        [](const CarriedObject& object) { return object.held_at.has_value() || holds_battle_position(object.members); });
 }
 
 struct StopPayload {
@@ -844,8 +890,11 @@ struct BattleCheatPayload {
 // (DISABLE_RETREAT). No action lists units.
 // resume_arrival (OA-05, Lua Resume_Hyperspace_In) releases a held opening arrival. `ability_lock` (WST-41) locks (`flag`) or
 // unlocks `player`'s named `ability` of `type` (NEW_POWER_FOR_ALL, REMOVE_POWER_FROM_ALL), live units included.
+// `reinforcements` blocks (`flag`) or allows `player`'s reinforcement (DISABLE_REINFORCEMENTS); `fog` switches the battle's
+// fog of war off (`flag`) or on for everyone (ENABLE_FOW; no player).
 enum class StoryCommand : std::uint8_t {
-    victory_wait = 1, victory_release = 2, victory = 3, retreat = 4, resume_arrival = 5, ability_lock = 6,
+    victory_wait = 1, victory_release = 2, victory = 3, retreat = 4, resume_arrival = 5, ability_lock = 6, reinforcements = 7,
+    fog = 8,
 };
 struct ScriptStoryPayload {
     StoryCommand action{StoryCommand::victory_wait};

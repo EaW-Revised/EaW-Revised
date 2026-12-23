@@ -491,6 +491,10 @@ void EawrLanLobby::refresh_staging_roster(Impl& impl, PageState& state, Resource
                 kick->set_visible(shown && impl.host && remote);
                 kick->set_disabled(!room || room->snapshot.phase != net::LobbyPhase::staging);
             }
+            // #11138: a galactic room may have shrunk these rows for a shared slot; a skirmish row is drawn as authored.
+            for (const char* id : {"IDC_PLAYER_NAME_", "IDC_PLAYER_FACTION_", "IDC_PLAYER_TEAM_", "IDC_BUTTON_KICK_PLAYER"})
+                if (const auto found = state.controls.find(id + suffix); found != state.controls.end())
+                    found->second->set_scale(Vector2(1.0F, 1.0F));
             const auto icon = state.accept_icons.find("IDC_ACCEPT_PLAYER_" + suffix);
             if (icon != state.accept_icons.end()) {
                 icon->second->set_visible(shown && row.occupied());
@@ -520,6 +524,9 @@ void EawrLanLobby::refresh_staging_roster(Impl& impl, PageState& state, Resource
             static_cast<void>(publish_staging_selection());
         }
         // The preview follows the map.
+        if (state.galaxy) state.galaxy->set_visible(false);
+        if (state.preview) state.preview->set_visible(true);
+        state.galaxy_campaign.clear();
         if (map == nullptr) {
             impl.preview_path.clear();
             state.start_icons.clear();
@@ -539,7 +546,9 @@ void EawrLanLobby::refresh_staging_roster(Impl& impl, PageState& state, Resource
                 }
             }
             if (image.is_null()) {
-                if (auto texture = assets::load_texture(*resources.content->filesystem, "data/art/textures/generic_space.dds")) {
+                const bool land = map->domain == sim::tactical::BattleDomain::land;
+                const char* const generic = land ? "data/art/textures/generic_land.dds" : "data/art/textures/generic_space.dds";
+                if (auto texture = assets::load_texture(*resources.content->filesystem, generic)) {
                     image = texture_image(texture.value(), failure);
                 }
             }

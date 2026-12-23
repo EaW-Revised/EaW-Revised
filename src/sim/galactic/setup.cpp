@@ -355,6 +355,7 @@ std::string_view to_string(const GalacticEventKind kind) noexcept {
     case GalacticEventKind::planet_discovered: return "planet_discovered";
     case GalacticEventKind::intelligence_refreshed: return "intelligence_refreshed";
     case GalacticEventKind::discovery_feedback: return "discovery_feedback";
+    case GalacticEventKind::seat_removed: return "seat_removed";
     case GalacticEventKind::production_started: return "production_started";
     case GalacticEventKind::production_completed: return "production_completed";
     case GalacticEventKind::production_cancelled: return "production_cancelled";

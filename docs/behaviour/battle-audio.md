@@ -53,7 +53,21 @@ timing and mix relative to the original remain unverified.
   switch on horizontal displacement between consecutive body snapshots.
   Disabled engines stop both. `SFXEvent_Turret_Rotating_Loop` follows
   object-turret rotation (BA-89). The displacement test is a viewer rule.
-  Footstep animation markers and cinematic focus require separate triggers.
+  Cinematic focus requires a separate trigger.
+- Animation-driven sound (walker footsteps, hydraulics, vehicle motors) comes
+  from `Data/XML/AnimationSFXMaps.txt`, not from unit tags: `SOUND <clip> <time>
+  <SFXEvent>` and `SURFACE <clip> <time> <trigger> <bone>`, keyed by the `.ala`
+  stem, time in hundredths of a frame. Each land motion tick records the clip
+  span it advanced; every row inside the span plays once at the unit. A SURFACE
+  trigger plays the `SoundFX_Name` of the SurfaceFX `Surface_Settings` row of
+  the terrain surface under the unit (WLEN-32/33 numbers and names, water plane
+  included), else the `default` row; an authored `NONE` is silent (the original's
+  rule for `NONE` and for a missing row is unverified). Fields of the map file
+  separate on any blank (one stock row has a space). Deploy and pack-up clips
+  play their rows too, and so do death clips (ground slam, fall), at the body.
+  The idle clip plays its rows too, but the viewer only plays `idle_00`, so
+  the walker motor rows on `idle_01` stay silent until it alternates idle
+  variants. Bone positions and blended outgoing clips are not read.
 - Gate a shot on its shooter and a hit on its recipient against the local
   visibility mask at delivery, including script and stealth hiding. A ground or
   lifetime impact needs its created effect. A fogged shooter, or one that died

@@ -161,6 +161,7 @@ set(EAWR_VIEWER_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/ui_gallery_report.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/skirmish_setup_mode.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/campaign_setup_screen.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/galaxy_preview.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/story_selection_screen.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/front_end_mode.cpp"
     ${EAWR_VIEWER_GALACTIC_SOURCES}

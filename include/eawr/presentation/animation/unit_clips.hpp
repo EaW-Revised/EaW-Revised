@@ -67,6 +67,7 @@ inline constexpr std::size_t attack_idle = 6;
 inline constexpr std::size_t die = 7;
 inline constexpr std::size_t deploy = 25;
 inline constexpr std::size_t undeploy = 26;
+inline constexpr std::size_t transition = 75; // a capture point changing hands
 } // namespace clip_types
 static_assert(clip_type_names[clip_types::turn_left] == "TURNL" && clip_type_names[clip_types::turn_right] == "TURNR"
     && clip_type_names[clip_types::turn_left_begin] == "TURNL_BEGIN" && clip_type_names[clip_types::turn_left_end] == "TURNL_END"
@@ -77,6 +78,7 @@ static_assert(clip_type_names[clip_types::turn_left] == "TURNL" && clip_type_nam
     && clip_type_names[clip_types::turn_right_quarter] == "TURNR_QUARTER" && clip_type_names[clip_types::walk_move] == "WALKMOVE"
     && clip_type_names[clip_types::crouch_move] == "CROUCHMOVE" && clip_type_names[clip_types::crouch_idle] == "CROUCHIDLE",
     "the land clip type constants name the table's types");
+static_assert(clip_type_names[clip_types::transition] == "TRANS");
 
 // The logical ALA paths of `model_path`'s clips of `type`: the model's
 // directory and stem (or `anim_override`'s stem, the *_Model_Anim_Override_Name

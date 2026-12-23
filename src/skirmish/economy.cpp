@@ -34,6 +34,30 @@ namespace tactical = sim::tactical;
 
 using sim::math::Fixed;
 
+// WHE-13/14/53: resolve eligible recipients once from the same type closure as the battle.
+void append_combat_sources(std::vector<tactical::CommandBonusProfile>& profiles, const units::UnitType& type,
+    const std::span<const units::UnitType* const> targets) {
+    for (std::size_t slot = 0; slot < type.production.combat_bonuses.size(); ++slot) {
+        const auto& authored = type.production.combat_bonuses[slot];
+        if (!authored.enabled) continue;
+        tactical::CommandBonusProfile profile;
+        profile.type = type_id(type.id);
+        profile.slot = static_cast<std::uint32_t>(slot);
+        profile.specific_faction = authored.specific_faction.empty() ? 0 : type_id(authored.specific_faction);
+        profile.apply_to_self = authored.apply_to_self;
+        profile.bonus.stacking_category = authored.stacking_category;
+        profile.bonus.percentages = authored.percentages;
+        for (const auto* target : targets) {
+            const auto id = type_id(target->id);
+            if (target->category_bits != 0 && tactical::special_type_matches(authored.filter, id, target->category_bits)
+                && std::find(authored.excluded_containers.begin(), authored.excluded_containers.end(), id)
+                    == authored.excluded_containers.end()) profile.bonus.applicable.push_back(id);
+        }
+        std::sort(profile.bonus.applicable.begin(), profile.bonus.applicable.end());
+        profiles.push_back(std::move(profile));
+    }
+}
+
 // Shown on an upgrade the project cannot apply yet (its authored effect is outside the supported set).
 inline constexpr std::string_view unsupported_upgrade_reason =
     "Not available yet: this upgrade's effect is not supported in this version.";
@@ -369,6 +393,9 @@ static core::Result<tactical::EconomyRules> build_economy_rules(
     tactical::EconomyRules rules;
     std::map<tactical::TypeId, tactical::UpgradeProfile> mine_research;
     const units::ContentTypeSelection selection(tables);
+    std::vector<const units::UnitType*> command_targets;
+    for (const auto& target : tables.units)
+        if (selection.keeps(target) && !tables.is_script_named(target.id)) command_targets.push_back(&target);
     // The pad load owns land menus. Selected starting companies may bring additional bodies.
     std::optional<units::ContentTypeSelection> starting;
     if (tables.domain == tactical::BattleDomain::land && inputs.tables && inputs.tables != &tables)
@@ -752,27 +779,7 @@ static core::Result<tactical::EconomyRules> build_economy_rules(
         }
         if (placed) continue;
         if (!production.upgrade_object) {
-            // WHE-13/14/53: precompile exact type eligibility once from resolved content.
-            for (std::size_t slot = 0; slot < production.combat_bonuses.size(); ++slot) {
-                const auto& authored = production.combat_bonuses[slot];
-                if (!authored.enabled) continue;
-                tactical::CommandBonusProfile profile;
-                profile.type = type_id(type.id);
-                profile.slot = static_cast<std::uint32_t>(slot);
-                profile.specific_faction = authored.specific_faction.empty() ? 0 : type_id(authored.specific_faction);
-                profile.apply_to_self = authored.apply_to_self;
-                profile.bonus.stacking_category = authored.stacking_category;
-                profile.bonus.percentages = authored.percentages;
-                for (const auto& target : tables.units) {
-                    if (!selection.keeps(target) || tables.is_script_named(target.id)) continue; // SSU-09: lookup-only types join no rule list
-                    const auto id = type_id(target.id);
-                    if (target.category_bits != 0 && tactical::special_type_matches(authored.filter, id, target.category_bits)
-                        && std::find(authored.excluded_containers.begin(), authored.excluded_containers.end(), id)
-                            == authored.excluded_containers.end()) profile.bonus.applicable.push_back(id);
-                }
-                std::sort(profile.bonus.applicable.begin(), profile.bonus.applicable.end());
-                rules.command_bonuses.push_back(std::move(profile));
-            }
+            append_combat_sources(rules.command_bonuses, type, command_targets);
             // WBR-01: reuse the source-owned player ledger for automatic live-body
             // reveal. Campaign locks and carried sources bind in WGT-49..51 instead.
             if (!campaign && tables.domain == tactical::BattleDomain::space) {
@@ -1104,6 +1111,49 @@ core::Result<tactical::EconomyRules> economy_rules(
     const SkirmishStart& start, const StartInputs& inputs, const units::UnitTables& tables, const bool campaign,
     const LandStartBindings* land_bindings, std::span<const units::UnitType> placed_menus) {
     return build_economy_rules(start, inputs, tables, campaign, land_bindings, placed_menus, false);
+}
+
+void detail::bind_land_command_sources(tactical::EconomyRules& rules, const tactical::TacticalSetup& setup,
+    const std::span<const units::UnitTables* const> tables) {
+    std::map<tactical::TypeId, const units::UnitType*> types;
+    for (const auto* table : tables) {
+        const units::ContentTypeSelection selection(*table);
+        for (const auto& type : table->units)
+            if (selection.keeps(type) && !table->is_script_named(type.id)) types.try_emplace(type_id(type.id), &type);
+    }
+    std::vector<const units::UnitType*> targets;
+    for (const auto& entry : types) targets.push_back(entry.second);
+    std::vector<tactical::PlayerId> owners;
+    for (const auto& player : setup.players) owners.push_back(player.player_id);
+    std::sort(owners.begin(), owners.end());
+    for (const auto& [id, type] : types) {
+        if (type->production.upgrade_object) continue;
+        append_combat_sources(rules.command_bonuses, *type, targets);
+        auto slot = static_cast<std::uint32_t>(type->production.combat_bonuses.size());
+        for (const auto& authored : type->production.battlefield_bonuses) {
+            // WGT-50: defence and reveal use the player ledger. Reversed rows
+            // have no contribution while their source is present (WBR-04).
+            const auto source_slot = slot++;
+            if (!authored.enabled || authored.reverse || (authored.defence == Fixed{} && authored.reveal_delta == Fixed{}
+                && authored.stealth_delta == Fixed{} && authored.capture_delta == Fixed{} && !authored.special_weapons)) continue;
+            tactical::CommandBonusProfile profile;
+            profile.type = id;
+            profile.slot = source_slot;
+            profile.battlefield = true;
+            profile.all_allies = authored.all_allies;
+            profile.reveal_delta = authored.reveal_delta;
+            profile.stealth_delta = authored.stealth_delta;
+            profile.capture_delta = authored.capture_delta;
+            profile.special_weapons = authored.special_weapons;
+            profile.bonus.stacking_category = authored.category;
+            profile.bonus.percentages[4] = authored.defence;
+            profile.enabled_players = owners;
+            rules.command_bonuses.push_back(std::move(profile));
+        }
+    }
+    std::sort(rules.command_bonuses.begin(), rules.command_bonuses.end(), [](const auto& a, const auto& b) {
+        return std::pair{a.type, a.slot} < std::pair{b.type, b.slot};
+    });
 }
 
 core::Result<tactical::EconomyRules> detail::land_pad_economy(

@@ -123,6 +123,16 @@ std::vector<UnitState> TacticalSession::Impl::sorted_units() const {
         return result;
     }
 
+std::vector<UnitIdentity> TacticalSession::Impl::sorted_identities() const {
+        std::vector<UnitIdentity> result;
+        result.reserve(handles.size());
+        for (const auto& [id, handle] : handles) {
+            const auto& identity = registry.get<Identity>(handle);
+            result.push_back(UnitIdentity{id, identity.type_id, identity.owner});
+        }
+        return result;
+    }
+
 void TacticalSession::Impl::rebuild(const std::vector<LiveUnit>& units, const bool reverse) {
         registry.clear();
         handles.clear();

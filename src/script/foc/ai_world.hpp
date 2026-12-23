@@ -67,6 +67,7 @@ struct ViewUnit {
     // and its estimated time to death (WCC-15; none: never). Zero and none without tracking.
     math::Fixed damage_rate{};
     std::optional<math::Fixed> time_till_dead;
+    bool damage_tracking{};              // DT-01: only a DAMAGE_TRACKING unit keeps a threat record
     sim::EntityId squadron{};            // a craft's team container
     std::vector<sim::EntityId> members;  // a container's live craft
     // WHE-SQ-02: a team holds other objects; a lone flyer is its own flight group's only member, so it is not one.
@@ -85,6 +86,7 @@ struct ViewUnit {
     std::optional<math::Vec3> arrival_exit;
     sim::EntityId carrier{}; // a carried passenger's transport (WorldView::passengers); zero for every other row
     sim::EntityId company{}; // a carried company's member: that company; zero for an object the transport carries itself
+    std::uint32_t carried_order{}; // a passenger's place in its transport's (or company's) list, first taken in first
 };
 
 struct ViewPlayer {
@@ -110,8 +112,9 @@ struct WorldView {
     // `units` (no scan, selection or enemy query sees them); only a lookup by reference reaches them. Shared across
     // views, immutable.
     std::shared_ptr<const std::vector<ViewUnit>> hint_rows;
-    // The passengers the battle's transports carry (a hero company's member, its company), ascending ID. They ride with their
-    // transport: its position, owner and visibility, and it is their parent object. They are not battle objects either.
+    // The passengers the battle's transports carry (a hero company's member, its company), ascending ID. They take their
+    // transport's owner and visibility, and it is their parent object; their position is where they were taken in (EX-63).
+    // They are not battle objects either.
     std::vector<ViewUnit> passengers;
 
     [[nodiscard]] const ViewUnit* hint_row(sim::EntityId id) const {

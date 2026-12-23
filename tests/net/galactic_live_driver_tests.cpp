@@ -6,6 +6,7 @@
 #include "eawr/core/work_counters.hpp"
 #include "eawr/platform/save_agreement_log.hpp"
 #include "eawr/net/galactic_adapter.hpp"
+#include "eawr/net/gns_transport.hpp"
 #include "eawr/sim/galactic/observer.hpp"
 #include "eawr/sim/galactic/fleet_intelligence.hpp"
 
@@ -153,6 +154,8 @@ public:
     std::vector<bool> open_;
     // A peer's edge that sits in `connecting` (the host's retained listener) instead of `closed`.
     std::vector<bool> connecting_ = std::vector<bool>(16, false);
+    // #11147: a silent peer (no FIN): the links still read open, sends succeed and nothing to or from it arrives.
+    std::vector<bool> silent_ = std::vector<bool>(16, false);
     std::vector<std::vector<bool>> links_;
     std::optional<net::PeerIndex> drop_on_commit;
     // A peer whose recovery votes reach the others with one sealed-log digest bit flipped.
@@ -231,6 +234,7 @@ public:
             error.message = "pipe closed";
             return eawr::core::Result<void>::failure(std::move(error));
         }
+        if (pipes_->silent_[self_] || pipes_->silent_[to]) return eawr::core::Result<void>::success();
         // Delay this entire pair after the selected control; other senders may
         // overtake it at the receiver, while each pair remains FIFO.
         for (auto& pair : pipes_->held) {
@@ -5123,7 +5127,7 @@ struct RecoveryPeers {
     RecoveryPeers(std::uint32_t count, std::size_t workers, std::size_t log_limit = 8U * 1024U * 1024U,
         std::uint64_t timeout = 30'000, bool loading_barrier = true,
         std::optional<std::uint64_t> returning_timeout = {}, bool adaptive = false, std::uint64_t every = 10, bool deferred = false,
-        bool opposing_last = false)
+        bool opposing_last = false, std::optional<net::MeshIncidentOptions> mesh = {})
         : setup(policy_setup()), pipes(count), repair_arms(count), repair_attempts(count), repair_refusal(count),
           forced_publication(count, net::GalacticRecoveryRefusal::none) {
         setup.seats.clear();
@@ -5159,6 +5163,7 @@ struct RecoveryPeers {
             pools.push_back(std::make_unique<eawr::platform::ThreadWorkerAdapter>(workers));
         }
         net::GalacticAdapterOptions adapter_options; adapter_options.clock_policy = net::GalacticClockPolicy::limited;
+        adapter_options.host_seat = {1};
         net::GalacticSessionAdapter initial(*games.front(), *pools.front(), adapter_options);
         viewer::GalacticLanOptions captured;
         viewer::prepare_galactic_recovery_base(captured, *games.front(), &initial, 0);
@@ -5202,6 +5207,10 @@ struct RecoveryPeers {
             options.restart_recovery_repair = [this, peer] { ++repair_attempts[peer]; return eawr::core::Result<void>::success(); };
             options.recovery_repair_refusal = [this, peer] { return repair_refusal[peer]; };
             options.recovery_peer_released = [this](const net::PeerIndex other) { return other == released_seat; };
+            options.recovery_peer_attached = [this](const net::PeerIndex other) { return other != detached_seat; };
+            // #11147: every peer gets the room's Kick here; the match itself must leave it to the host.
+            options.kick_seat = [this, peer](const net::PeerIndex other) { kicks.emplace_back(peer, other); };
+            options.mesh = mesh; // #11147: the online room's pair-loss agreement; empty is the LAN form
             options.recovery_publication_probe = [this, peer] { return forced_publication[peer]; };
             transports.push_back(std::make_unique<PipeTransport>(pipes, peer));
             matches.push_back(std::make_unique<viewer::GalacticLanMatch>(*transports.back(), std::move(options)));
@@ -5223,6 +5232,12 @@ struct RecoveryPeers {
         };
         require(drivers[peer]->step(context, orders, ++now));
         if (after_swap && publications[peer] != previous_publications) after_swap(peer);
+    }
+    // A step of a peer whose match may end here: the driver then reports the failure that ended it.
+    void step_may_fail(std::uint32_t peer, bool advance) {
+        eawr::platform::LiveGameStepContext context{*games[peer], *pools[peer], advance, {}, [](auto) {}};
+        context.reject_order = [](const LiveGameOrder&, eawr::core::Diagnostic) {};
+        static_cast<void>(drivers[peer]->step(context, {}, ++now));
     }
     void run(std::uint64_t target, bool include_last = true) {
         const auto count = static_cast<std::uint32_t>(games.size()) - (include_last ? 0U : 1U);
@@ -5273,6 +5288,8 @@ struct RecoveryPeers {
     std::vector<unsigned> repair_arms, repair_attempts, repair_refusal;
     std::vector<net::GalacticRecoveryRefusal> forced_publication; // other than none: this peer's publication fails
     std::optional<net::PeerIndex> released_seat; // the (pretend) room released this seat
+    std::optional<net::PeerIndex> detached_seat; // the (pretend) room holds this seat: its player is not attached
+    std::vector<std::pair<net::PeerIndex, net::PeerIndex>> kicks; // (who asked, whom): the (pretend) room's Kick
 };
 
 // #9237: inspect the driver boundary itself, then put a chat request in the
@@ -6495,11 +6512,18 @@ void relay_failed_attempt_is_retried_contracts() {
     expect(attempts() == 1, "no retry before the first pause (5 s)");
     after(1'500);
     expect(attempts() == 2, "retried after 5 s");
-    after(8'000);
-    expect(attempts() == 2, "the second pause is longer");
-    after(2'500);
-    expect(attempts() == 3, "retried after 10 s");
+    after(5'000);
+    expect(attempts() == 3, "the pause stays 5 s while the others may still keep the player");
     expect(rig.repair_attempts[0] == 1, "a survivor whose own attempt did not fail keeps the 30 s cycle");
+    // #11147: a network that is back 40 to 50 s after the loss is tried before the others decide.
+    for (unsigned expected = 4; expected <= 12; ++expected) {
+        after(5'000);
+        expect(attempts() == expected, "retried every 5 s through the window (attempt " + std::to_string(expected) + ")");
+    }
+    after(10'000);
+    expect(attempts() == 12, "after the window the pause grows");
+    after(21'000);
+    expect(attempts() == 13, "and ends at the 30 s cycle");
     expect(rig.matches[2]->view().rejoin.unavailable != "seat_released", "a network failure is not a released seat");
     rig.repair_refusal[2] = 0;
     set_peer_links(rig, 2, true); after(0);
@@ -6552,6 +6576,370 @@ void relay_rejoin_press_and_expired_hold_contracts() {
         // The survivors are not told anything: they play on.
         rig.run(80, false);
         expect(rig.games[0]->state_sha256() == rig.games[1]->state_sha256(), "the survivors play on with equal hashes");
+    }
+}
+
+// #11147: what the room transport answers for an online room of three: it never releases a seat, and every new repair attempt
+// takes the "this pair failed" evidence back.
+net::MeshIncidentOptions held_room_hooks() {
+    net::MeshIncidentOptions mesh;
+    mesh.relay_failed = [](net::PeerIndex) { return false; };
+    mesh.relay_holds = [](net::PeerIndex) { return true; };
+    mesh.repair_open = [] { return true; };
+    return mesh;
+}
+// Quarter seconds of the driver's clock until `until`; the two survivors run up to `target`, the third peer only listens.
+void drive_without_the_third(RecoveryPeers& rig, const std::uint64_t until, const std::uint64_t target) {
+    while (rig.now < until) {
+        rig.now += 250;
+        for (std::uint32_t peer = 0; peer < 3; ++peer) rig.step(peer, peer != 2 && rig.games[peer]->completed_tick() < target);
+    }
+}
+
+// #11147: a player of a match of three falls silent. The others are frozen only for the link watchdog and the repair time,
+// not for the room's hold of the seat: both remove the seat at the same agreed tick and play on with equal hashes, and the
+// player takes the Rejoin, also long after the old 300 s hold. (Two players have no mesh: closed_link_applies_fallback.)
+void dropped_player_does_not_freeze_the_others() {
+    constexpr std::uint64_t watchdog_ms = 15'000; // the transport gives a silent link up
+    for (const auto workers : {1U, 8U}) for (const std::uint64_t back_after : {std::uint64_t{0}, std::uint64_t{100'000}, std::uint64_t{400'000}}) {
+        const bool fixed = back_after != 0; // 0: the room-hold wait alone, without the new limit (the freeze as it was)
+        const std::string label = "silent player, workers " + std::to_string(workers) + ", back after "
+            + std::to_string(back_after / 1000) + " s: ";
+        s_scenario = label;
+        // The production switch (the lobby calls the same function); false is a room that goes on waiting, as before.
+        const auto mesh = viewer::online_room_mesh(held_room_hooks(), fixed);
+        RecoveryPeers rig(3, workers, 8U * 1024U * 1024U, 30'000, true, {}, false, 10, false, false, mesh);
+        rig.run(20);
+        const auto dropped_at = rig.now;
+        { const std::lock_guard lock(rig.pipes.mutex); rig.pipes.silent_[2] = true; }
+        drive_without_the_third(rig, dropped_at + watchdog_ms, 60);
+        const auto stalled_tick = rig.games[0]->completed_tick();
+        expect(stalled_tick < 30, label + "lockstep stands still while the silent link reads open");
+        set_peer_links(rig, 2, false);
+        rig.detached_seat = 2;
+        if (!fixed) {
+            drive_without_the_third(rig, dropped_at + 200'000, 60);
+            expect(rig.games[0]->completed_tick() == stalled_tick && rig.games[1]->completed_tick() <= stalled_tick + 4,
+                label + "while the room holds the seat the others stand still");
+            continue;
+        }
+        while (rig.now < dropped_at + 300'000 && rig.games[0]->completed_tick() < 60)
+            drive_without_the_third(rig, rig.now + 250, 60);
+        expect(rig.games[0]->completed_tick() > stalled_tick && rig.now - dropped_at <= 90'000,
+            label + "the others play on when the watchdog and the 60 s are over, not after " + std::to_string((rig.now - dropped_at) / 1000) + " s");
+        rig.run(60, false);
+        expect(rig.games[0]->state_sha256() == rig.games[1]->state_sha256(), label + "the survivors keep equal hashes");
+        const auto first = rig.matches[0]->view(), second = rig.matches[1]->view();
+        expect(first.departed == std::vector<eawr::sim::SeatId>{{3}} && first.departed == second.departed && first.message == second.message,
+            label + "both removed the dropped seat at the same agreed tick");
+
+        drive_without_the_third(rig, dropped_at + back_after, 120);
+        expect(rig.games[0]->completed_tick() >= 120, label + "the match runs on without the player");
+        const auto attempts = rig.repair_attempts[0];
+        rig.detached_seat.reset(); // the room shows the player attached again, the pairs not open yet
+        drive_without_the_third(rig, rig.now + 1'000, 120);
+        if (back_after > 330'000)
+            expect(rig.repair_attempts[0] == attempts + 1, label + "a player back after the attempts ended gets a new one");
+        { const std::lock_guard lock(rig.pipes.mutex); rig.pipes.silent_[2] = false; }
+        set_peer_links(rig, 2, true);
+        // Back within the returner's own wait it hears that it was removed; later its match has already ended as a lost
+        // connection. Either way it offers the Rejoin. (These pipes name no link edges, so the player presses it.)
+        const auto offered = [&] {
+            const auto view = rig.matches[2]->view();
+            return view.phase == viewer::GalacticLanPhase::ended && view.rejoin.offered;
+        };
+        for (unsigned round = 0; round < 400 && !offered(); ++round) drive_without_the_third(rig, rig.now + 250, 120);
+        expect(offered(), label + "the dropped player is offered the Rejoin");
+        if (!offered()) continue;
+        auto pressed = rig.matches[2]->request_rejoin();
+        for (unsigned round = 0; round < 20'000 && rig.publications[2] == 0; ++round) {
+            rig.now += 5;
+            for (std::uint32_t peer = 0; peer < 3; ++peer) rig.step(peer, peer != 2 && rig.games[peer]->completed_tick() < 2'000);
+            std::this_thread::sleep_for(1ms);
+        }
+        expect(rig.publications[2] == 1, label + "the dropped player is back in the match");
+        static_cast<void>(pressed);
+        if (rig.publications[2] != 1) continue;
+        for (unsigned drain = 0; drain < 4; ++drain) for (std::uint32_t peer = 0; peer < 3; ++peer) rig.step(peer, false);
+        const auto goal = rig.games[0]->completed_tick() + 40;
+        rig.run(goal);
+        for (std::uint32_t peer = 1; peer < 3; ++peer)
+            expect(rig.games[peer]->state_sha256() == rig.games[0]->state_sha256(), label + "all three share one history again");
+    }
+    // A player who is back 48 s after the loss is seen, inside the window, keeps the seat: nothing to rejoin.
+    for (const auto workers : {1U, 8U}) {
+        s_scenario = "back inside the window, workers " + std::to_string(workers) + ": ";
+        RecoveryPeers rig(3, workers, 8U * 1024U * 1024U, 30'000, true, {}, false, 10, false, false,
+            viewer::online_room_mesh(held_room_hooks(), true));
+        rig.run(20);
+        set_peer_links(rig, 2, false);
+        const auto lost_at = rig.now;
+        drive_without_the_third(rig, lost_at + 48'000, 60);
+        set_peer_links(rig, 2, true);
+        rig.run(60);
+        expect(rig.matches[0]->view().departed.empty() && rig.matches[1]->view().departed.empty() && rig.publications[2] == 0,
+            s_scenario + "nobody was removed");
+        for (std::uint32_t peer = 1; peer < 3; ++peer)
+            expect(rig.games[peer]->state_sha256() == rig.games[0]->state_sha256(), s_scenario + "all three play on with one history");
+    }
+    // A quit is unchanged: the seat goes with its agreed leave, with no wait for a return.
+    {
+        s_scenario = "quit in an online match of three: ";
+        const auto mesh = viewer::online_room_mesh(held_room_hooks(), true);
+        RecoveryPeers rig(3, 2, 8U * 1024U * 1024U, 30'000, true, {}, false, 10, false, false, mesh);
+        rig.run(20);
+        const auto left_at = rig.now;
+        const std::array<LiveGameOrder, 1> leave{{{{3}, galactic::SeatLeave{}, {}}}};
+        rig.step(2, true, leave);
+        for (unsigned round = 0; round < 2'000 && rig.matches[2]->view().phase != viewer::GalacticLanPhase::ended; ++round)
+            for (std::uint32_t peer = 0; peer < 3; ++peer) rig.step(peer, true);
+        expect(rig.matches[2]->view().reason == viewer::GalacticLanReason::local_left, s_scenario + "the player who quit left");
+        rig.run(80, false);
+        expect(rig.now - left_at < 10'000 && rig.matches[0]->view().departed == std::vector<eawr::sim::SeatId>{{3}}
+            && rig.games[0]->state_sha256() == rig.games[1]->state_sha256(), s_scenario + "the others go on at once");
+    }
+}
+
+// #11147 (owner 12-21): the disconnect dialog's choice. "Keep the seat open" chosen 10 s after the loss goes on at once;
+// with no choice the others go on when the 60 s are over. Both remove the seat at the same agreed tick.
+void kept_open_seat_goes_on_at_once() {
+    constexpr std::uint64_t chosen_after_ms = 10'000;
+    for (const auto workers : {1U, 8U}) for (const bool choose : {false, true}) {
+        const std::string label = std::string(choose ? "Keep the seat open" : "nobody chooses") + ", workers "
+            + std::to_string(workers) + ": ";
+        s_scenario = label;
+        RecoveryPeers rig(3, workers, 8U * 1024U * 1024U, 30'000, true, {}, false, 10, false, false,
+            viewer::online_room_mesh(held_room_hooks(), true));
+        rig.run(20);
+        set_peer_links(rig, 2, false);
+        rig.detached_seat = 2;
+        const auto lost_at = rig.now;
+        drive_without_the_third(rig, lost_at + chosen_after_ms, 60);
+        const auto stalled_tick = rig.games[0]->completed_tick();
+        for (std::uint32_t peer = 0; peer < 2; ++peer) {
+            const auto view = rig.matches[peer]->view();
+            const auto& facts = view.disconnect;
+            expect(stalled_tick < 30 && facts.waited_ms > 3'000 && facts.waited_ms <= chosen_after_ms + 500,
+                label + "the dialog has the time the match has stood still (tick " + std::to_string(stalled_tick) + ", waited "
+                    + std::to_string(facts.waited_ms) + " ms)");
+            expect(facts.peers.size() == 2 && std::count_if(facts.peers.begin(), facts.peers.end(),
+                       [](const auto& row) { return row.lost && row.waited && row.peer == 2; }) == 1
+                    && std::count_if(facts.peers.begin(), facts.peers.end(), [](const auto& row) { return row.lost; }) == 1,
+                label + "only the dropped player is shown as lost (" + std::to_string(facts.peers.size()) + " rows, peer 2 lost "
+                    + std::to_string(std::count_if(facts.peers.begin(), facts.peers.end(), [](const auto& row) { return row.peer == 2 && row.lost; }))
+                    + " waited " + std::to_string(std::count_if(facts.peers.begin(), facts.peers.end(), [](const auto& row) { return row.peer == 2 && row.waited; })) + ")");
+            expect(facts.can_keep_open && !facts.keeping_open && facts.remaining_ms && *facts.remaining_ms >= 49'000
+                    && *facts.remaining_ms <= 51'000,
+                label + "the choice is offered and the countdown runs from 60 s");
+        }
+        if (choose) rig.matches[1]->keep_seats_open(); // any player, not the host
+        const auto removed = [&] { return !rig.matches[0]->view().departed.empty() && !rig.matches[1]->view().departed.empty(); };
+        while (rig.now < lost_at + 90'000 && !removed()) drive_without_the_third(rig, rig.now + 250, 60);
+        const auto after = rig.now - lost_at;
+        expect(choose ? after <= chosen_after_ms + 8'000 : after >= 59'000 && after <= 66'000,
+            label + "the seat was removed " + std::to_string(after / 1000) + " s after the loss");
+        rig.run(60, false);
+        expect(rig.games[0]->completed_tick() > stalled_tick, label + "the others play on");
+        expect(rig.games[0]->state_sha256() == rig.games[1]->state_sha256(), label + "equal hashes");
+        const auto first = rig.matches[0]->view(), second = rig.matches[1]->view();
+        expect(first.departed == std::vector<eawr::sim::SeatId>{{3}} && first.departed == second.departed
+                && first.message == second.message, label + "both removed the seat at the same agreed tick");
+        expect(first.disconnect.waited_ms == 0 && !first.disconnect.can_keep_open && first.disconnect.peers.size() == 1,
+            label + "the dialog's facts are clear again");
+    }
+}
+
+// #11147: one broken pair between two players who both still reach the third. Nobody is offered "Keep the seat open", also not
+// after the peer was silent for 30 s, and a choice made anyway removes nobody.
+void one_broken_pair_keeps_every_seat() {
+    for (const auto workers : {1U, 8U}) {
+        const std::string label = "one broken pair, workers " + std::to_string(workers) + ": ";
+        s_scenario = label;
+        RecoveryPeers rig(3, workers, 8U * 1024U * 1024U, 30'000, true, {}, false, 10, false, false,
+            viewer::online_room_mesh(held_room_hooks(), true));
+        rig.run(20);
+        { const std::lock_guard lock(rig.pipes.mutex); rig.pipes.links_[1][2] = rig.pipes.links_[2][1] = false; }
+        const auto drive = [&](const std::uint64_t until) {
+            while (rig.now < until) {
+                rig.now += 250;
+                for (std::uint32_t peer = 0; peer < 3; ++peer) rig.step(peer, rig.games[peer]->completed_tick() < 60);
+            }
+        };
+        drive(rig.now + 35'000);
+        bool silent = false;
+        for (std::uint32_t peer = 0; peer < 3; ++peer) {
+            const auto view = rig.matches[peer]->view();
+            expect(!view.disconnect.can_keep_open && !view.disconnect.remaining_ms && view.departed.empty(),
+                label + "no choice and no countdown");
+            silent = silent || std::any_of(view.disconnect.peers.begin(), view.disconnect.peers.end(), [](const auto& row) {
+                return row.waited && row.silent_ms >= viewer::galactic_lan_silent_ms;
+            });
+        }
+        expect(silent, label + "the case holds a player silent for 30 s on one side (waited "
+            + std::to_string(rig.matches[1]->view().disconnect.waited_ms) + " ms)");
+        for (std::uint32_t peer = 0; peer < 3; ++peer) rig.matches[peer]->keep_seats_open();
+        drive(rig.now + 40'000);
+        for (std::uint32_t peer = 0; peer < 3; ++peer)
+            expect(rig.matches[peer]->view().departed.empty(), label + "a seat somebody reaches keeps its place");
+    }
+}
+
+// #11147 (owner 12-21): the host's Kick. A hung player whose links read open, a lost one, and one whose seat is already free are
+// removed at the host's word: the others settle it at one tick with equal hashes, the room is told to deny that identity, the
+// seat stays free and the removed player reads why and gets no Rejoin. A guest's press does nothing.
+void host_removes_a_player() {
+    enum class Case { hung, lost, free_seat };
+    for (const auto workers : {1U, 2U, 4U, 8U}) for (const auto which : {Case::hung, Case::lost, Case::free_seat}) {
+        const std::string label = std::string(which == Case::hung ? "kick of a hung player" : which == Case::lost
+            ? "kick of a lost player" : "remove from a free seat") + ", workers " + std::to_string(workers) + ": ";
+        s_scenario = label;
+        RecoveryPeers rig(3, workers, 8U * 1024U * 1024U, 30'000, true, {}, false, 10, false, false,
+            viewer::online_room_mesh(held_room_hooks(), true));
+        rig.run(20);
+        for (std::uint32_t peer = 0; peer < 3; ++peer)
+            expect(rig.matches[peer]->view().may_remove == (peer == 0), label + "only the host may remove");
+        if (which != Case::hung) { set_peer_links(rig, 2, false); rig.detached_seat = 2; }
+        // Quarter seconds of the driver's clock; the two others run up to `target`. A hung player is not stepped at all, any
+        // other one only listens.
+        const auto drive = [&](const std::uint64_t until, const std::uint64_t target) {
+            while (rig.now < until) {
+                rig.now += 250;
+                for (std::uint32_t peer = 0; peer < (which == Case::hung ? 2U : 3U); ++peer)
+                    rig.step(peer, peer != 2 && rig.games[peer]->completed_tick() < target);
+            }
+        };
+        const auto began = rig.now;
+        drive(began + 7'000, 60);
+        if (which == Case::free_seat) {
+            rig.matches[1]->keep_seats_open();
+            drive(rig.now + 15'000, 60);
+            expect(rig.matches[0]->view().departed.size() == 1 && rig.matches[0]->view().removed_by_host.empty(),
+                label + "the seat is free and nobody was removed");
+        } else {
+            const auto facts = rig.matches[0]->view().disconnect;
+            expect(std::count_if(facts.peers.begin(), facts.peers.end(), [](const auto& row) { return row.peer == 2 && row.can_kick; }) == 1,
+                label + "the host is offered the Kick of the waited player (waited " + std::to_string(facts.waited_ms) + " ms)");
+            const auto guest = rig.matches[1]->view().disconnect;
+            expect(std::none_of(guest.peers.begin(), guest.peers.end(), [](const auto& row) { return row.can_kick; }),
+                label + "a guest is not");
+        }
+        // A guest's press, and a guest's own order (a forged command), change nothing.
+        rig.matches[1]->remove_player({3});
+        const std::array<LiveGameOrder, 1> forged{{{{2}, galactic::SeatKick{{3}}, {}}}};
+        rig.step(1, false, forged);
+        expect(rig.refused[1].size() == 1, label + "a guest's forged removal order is refused");
+        drive(rig.now + 3'000, 60);
+        expect(rig.kicks.empty() && rig.matches[0]->view().removed_by_host.empty() && rig.matches[1]->view().removed_by_host.empty(),
+            label + "a guest removes nobody");
+        expect(which == Case::free_seat || rig.matches[0]->view().departed.empty(), label + "and the seat is still held");
+
+        const auto pressed_at = rig.now;
+        const auto goal = std::max<std::uint64_t>(rig.games[0]->completed_tick(), 60) + 40;
+        rig.matches[0]->remove_player({3});
+        const auto done = [&] {
+            return rig.matches[0]->view().removed_by_host.size() == 1 && rig.matches[1]->view().removed_by_host.size() == 1
+                && !rig.matches[0]->view().departed.empty() && !rig.matches[1]->view().departed.empty();
+        };
+        while (rig.now < pressed_at + 30'000 && !done()) drive(rig.now + 250, goal);
+        expect(done() && rig.now - pressed_at <= 10'000, label + "both others removed the player after "
+            + std::to_string((rig.now - pressed_at) / 1000) + " s");
+        rig.run(goal, false);
+        const auto first = rig.matches[0]->view(), second = rig.matches[1]->view();
+        const std::vector<eawr::sim::SeatId> gone{{3}};
+        expect(first.removed_by_host == gone && second.removed_by_host == gone && first.departed == gone && second.departed == gone
+                && first.message == second.message, label + "one seat, removed at the same agreed tick");
+        expect(rig.games[0]->completed_tick() == rig.games[1]->completed_tick() && rig.games[0]->state_sha256() == rig.games[1]->state_sha256(),
+            label + "the others play on with equal hashes");
+        const auto seats = rig.games[0]->galaxy().seats();
+        expect(!seats[2].active && seats[2].kind == eawr::sim::SeatKind::human, label + "the seat stays free");
+        expect(!rig.kicks.empty() && std::all_of(rig.kicks.begin(), rig.kicks.end(), [](const auto& kick) {
+            return kick == std::pair<net::PeerIndex, net::PeerIndex>{0, 2};
+        }), label + "the host's room is told to deny that player, nobody else's");
+
+        // The removed player comes back to life. A hung one still has the host's word waiting; the others' room refuses them.
+        if (which != Case::hung) rig.repair_refusal[2] = net::gns_repair_seat_removed;
+        rig.detached_seat.reset();
+        for (unsigned round = 0; round < 400 && rig.matches[2]->view().reason != viewer::GalacticLanReason::removed; ++round) {
+            rig.now += 250;
+            if (rig.matches[2]->view().phase == viewer::GalacticLanPhase::ended
+                && rig.matches[2]->view().reason != viewer::GalacticLanReason::removed && !rig.matches[2]->view().rejoin.offered) break;
+            rig.step_may_fail(2, true);
+        }
+        const auto out = rig.matches[2]->view();
+        expect(out.phase == viewer::GalacticLanPhase::ended && out.reason == viewer::GalacticLanReason::removed && !out.rejoin.offered,
+            label + "the removed player is told so and offered no Rejoin (" + out.diagnostic_code + ")");
+    }
+}
+
+// #11147: Kick pressed while that player is on the way back is not lost. A return the host has not heard of yet ends with the
+// removal; one under way is waited for, and the player it brought back is removed.
+void host_removes_a_returning_player() {
+    enum class Press { unheard, before_fence, at_fence };
+    for (const auto workers : {1U, 8U}) for (const auto when : {Press::unheard, Press::before_fence, Press::at_fence}) {
+        const std::string label = std::string(when == Press::unheard ? "kick before the host hears of the return"
+            : when == Press::before_fence ? "kick during a return, before the fence" : "kick during a return, at the fence")
+            + ", workers " + std::to_string(workers) + ": ";
+        s_scenario = label;
+        RecoveryPeers rig(3, workers, 8U * 1024U * 1024U, 30'000, true, {}, false, 10, false, false,
+            viewer::online_room_mesh(held_room_hooks(), true));
+        rig.run(20);
+        drop_returner_for_rejoin(rig, 2, 40);
+        const std::vector<eawr::sim::SeatId> gone{{3}};
+        expect(rig.matches[0]->view().departed == gone, label + "the player dropped out");
+        // The source is the host or, for the press it has not heard of, the other survivor.
+        auto result = rig.matches[2]->request_recovery(when == Press::unheard ? 1U : 0U);
+        const auto drive = [&](const std::uint64_t limit) {
+            for (std::uint32_t peer = 0; peer < 3; ++peer) rig.step(peer, peer != 2 && rig.games[peer]->completed_tick() < limit);
+            std::this_thread::sleep_for(1ms);
+        };
+        std::uint64_t goal = rig.games[0]->completed_tick() + 200;
+        if (when == Press::unheard) {
+            rig.step(2, false); // the request is on its way to the other survivor
+            rig.matches[0]->remove_player({3});
+            rig.step(0, true);
+        } else {
+            std::uint64_t fence = 0;
+            for (unsigned round = 0; round < 20'000 && fence == 0; ++round) {
+                drive(2'000);
+                fence = rig.matches[2]->view().rejoin.fence_tick;
+            }
+            expect(fence > rig.games[0]->completed_tick() + 1, label + "the fence is ahead of the survivors");
+            goal = fence + 200;
+            if (when == Press::at_fence)
+                for (unsigned round = 0; round < 2'000 && (rig.games[0]->completed_tick() < fence
+                    || rig.games[1]->completed_tick() < fence); ++round) drive(fence);
+            rig.matches[0]->remove_player({3});
+            drive(when == Press::at_fence ? fence : rig.games[0]->completed_tick() + 1);
+            expect(rig.kicks.empty(), label + "the room is not told while the player is on the way back");
+        }
+        for (unsigned round = 0; round < 20'000 && result.wait_for(0ms) != std::future_status::ready; ++round) {
+            rig.now += 5;
+            drive(goal);
+        }
+        expect(result.wait_for(0ms) == std::future_status::ready, label + "the return settles");
+        if (result.wait_for(0ms) != std::future_status::ready) continue;
+        const auto outcome = result.get();
+        expect((outcome == net::GalacticRecoveryRefusal::none) == (when != Press::unheard),
+            label + (when == Press::unheard ? "the removal ends the return" : "the return completes first"));
+        const auto done = [&] {
+            return rig.matches[0]->view().removed_by_host == gone && rig.matches[1]->view().removed_by_host == gone
+                && rig.matches[0]->view().departed == gone && rig.matches[1]->view().departed == gone;
+        };
+        for (unsigned round = 0; round < 800 && !done(); ++round) {
+            rig.now += 250;
+            for (std::uint32_t peer = 0; peer < 2; ++peer) rig.step(peer, rig.games[peer]->completed_tick() < goal);
+            rig.step_may_fail(2, true);
+        }
+        expect(done(), label + "the player is removed all the same");
+        rig.run(goal, false);
+        expect(rig.games[0]->completed_tick() == rig.games[1]->completed_tick() && rig.games[0]->state_sha256() == rig.games[1]->state_sha256(),
+            label + "the others play on with equal hashes");
+        expect(!rig.games[0]->galaxy().seats()[2].active, label + "the seat stays free");
+        for (std::uint32_t peer = 0; peer < 2; ++peer)
+            expect(rig.matches[peer]->view().phase != viewer::GalacticLanPhase::ended, label + "nobody who stayed leaves");
+        expect(!rig.kicks.empty() && std::all_of(rig.kicks.begin(), rig.kicks.end(), [](const auto& kick) {
+            return kick == std::pair<net::PeerIndex, net::PeerIndex>{0, 2};
+        }), label + "the host's room is told to deny that player");
     }
 }
 
@@ -7157,6 +7545,11 @@ void live_recovery_protocol_contracts() {
     run_scenarios("relay repair attempts", relay_repair_attempt_contracts);
     run_scenarios("relay failed attempt retried", relay_failed_attempt_is_retried_contracts);
     run_scenarios("relay rejoin press and expired hold", relay_rejoin_press_and_expired_hold_contracts);
+    run_scenarios("dropped player", dropped_player_does_not_freeze_the_others);
+    run_scenarios("kept open seat", kept_open_seat_goes_on_at_once);
+    run_scenarios("one broken pair", one_broken_pair_keeps_every_seat);
+    run_scenarios("host removes a player", host_removes_a_player);
+    run_scenarios("host removes a returning player", host_removes_a_returning_player);
     // An abort inside the Rejoin entry case is a failure of its own and does not hide the contracts after it.
     try { rejoin_entry_contracts(); } catch (const std::exception& error) { expect(false, std::string("the Rejoin entry case aborted: ") + error.what()); }
     recovery_chat_rebind_before_first_pump();

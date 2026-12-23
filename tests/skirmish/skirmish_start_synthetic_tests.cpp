@@ -628,7 +628,15 @@ void synthetic_start() {
         if (view::drawable_land_point(model, tags, 1.0F)) bound.push_back(60U);
         tags.marker = true;
         if (view::drawable_land_point(model, tags, 1.0F)) bound.push_back(61U);
-        tags.marker = false;
+        model.capture_point = true;
+        expect(view::drawable_land_point(model, tags, 1.0F)
+            && eawr::scene::classify_live_unit(model, tags, false, 1.0F).role == eawr::scene::SpaceRole::marker,
+            "a live land capture marker draws its model without changing space marker admission");
+        model.capture_point = false;
+        model.reinforcement_point = true;
+        expect(view::drawable_land_point(model, tags, 1.0F)
+            && eawr::scene::classify_live_unit(model, tags, false, 1.0F).role == eawr::scene::SpaceRole::marker,
+            "a reinforcement-only marker draws its faction crest on land alone");
         model.surfaces.clear();
         if (view::drawable_land_point(model, tags, 1.0F)) bound.push_back(62U);
         expect(view::strip_session_owned_placements(markers, bound) == 1

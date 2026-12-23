@@ -1296,6 +1296,269 @@ void test_fixed_scatter_radius() {
     }
 }
 
+void test_immobile_kept_hardpoint() {
+    // T-09: an object without a locomotor aims at the hardpoint it took with its scanned target
+    // while it survives, targetable or not, even when another is nearer; once it is destroyed it
+    // fires at no hardpoint. A ship keeps it too (T-10); a shooter that is neither aims at its best
+    // standing one per shot (WCC-18, G-W3).
+    tactical::detail::CombatWorld world;
+    const std::vector<tactical::Player> owners{{1, 1, 1, tactical::player_flag_commandable},
+        {2, 2, 2, tactical::player_flag_commandable}};
+    const std::vector<tactical::SnapshotPlayer> relationships{{1, 1, false}, {2, 2, false}};
+    world.players = owners;
+    world.relationships = relationships;
+    world.seed = 777;
+    tactical::CombatProfile shooter_profile;
+    auto weapon = ion();
+    weapon.hardpoint = tactical::object_weapon;
+    weapon.cone_width = weapon.cone_height = units(360);
+    weapon.has_fire_b = false;
+    weapon.fire_a = {};
+    weapon.pulse_count = 1;
+    shooter_profile.weapons = {weapon};
+    tactical::CombatProfile target_profile;
+    target_profile.ranged_target_z_adjust = units(35);
+    target_profile.hardpoints = {{0, at(0, 30), true}, {1, at(-20, -10), true}};
+    tactical::DurabilityProfile durability;
+    durability.hardpoints.resize(2);
+    for (auto& hardpoint : durability.hardpoints) {
+        hardpoint.max_health = units(100);
+        hardpoint.destroyable = true;
+    }
+    tactical::DurabilityState health;
+    health.hull = units(1000);
+    health.hardpoints = {units(100), units(100)};
+    tactical::CombatState state;
+    tactical::detail::CombatUnit self;
+    self.id = 1;
+    self.owner = self.team = 1;
+    self.profile = &shooter_profile;
+    self.combat = &state;
+    self.transform = math::identity_matrix();
+    self.immobile = true;
+    tactical::detail::CombatUnit target;
+    target.id = 2;
+    target.owner = target.team = 2;
+    target.visible_to = 1;
+    target.position = target.previous_position = at(200, 0);
+    target.transform = math::to_matrix(math::identity_quat(), target.position).value();
+    target.profile = &target_profile;
+    target.durability_profile = &durability;
+    target.durability = &health;
+    world.units = {self, target};
+    const auto reset = [&](const std::uint32_t hardpoint) {
+        state = tactical::CombatState{};
+        state.attack_target = 2;
+        state.attack_hardpoint = hardpoint;
+        state.weapons.resize(1);
+    };
+    const auto shoot = [&](const std::uint64_t frame) -> std::optional<tactical::CombatEvent> {
+        state.weapons[0].countdown = 0;
+        state.weapons[0].pulses_left = 1;
+        world.frame = frame;
+        const auto step = tactical::detail::step_combat(world, world.units.front());
+        expect(static_cast<bool>(step), "T-09: the step succeeds");
+        if (!step) return std::nullopt;
+        state = step.value().state;
+        if (step.value().events.empty()) return std::nullopt;
+        return step.value().events.front();
+    };
+    reset(0);
+    for (std::uint64_t frame = 100; frame < 103; ++frame) {
+        const auto event = shoot(frame);
+        expect(event && event->target_hardpoint == 0 && event->aim == at(200, 30) && state.attack_hardpoint == 0,
+            "T-09: the kept hardpoint is the aim, not the nearer one");
+    }
+    world.units.front().immobile = false;
+    world.units.front().ship = true;
+    reset(0);
+    const auto ship = shoot(110);
+    expect(ship && ship->target_hardpoint == 0 && state.attack_hardpoint == 0,
+        "T-10: a ship keeps the hardpoint it took with its target as well");
+    world.units.front().ship = false;
+    reset(0);
+    const auto neither = shoot(111);
+    expect(neither && neither->target_hardpoint == 1 && state.attack_hardpoint == tactical::no_hardpoint,
+        "G-W3: a shooter that is neither drops a hardpoint it was not ordered at and aims at its best one");
+    world.units.front().immobile = true;
+    target_profile.hardpoints[0].targetable = false;
+    reset(0);
+    const auto untargetable = shoot(120);
+    expect(untargetable && untargetable->target_hardpoint == 0 && state.attack_hardpoint == 0,
+        "T-09: a kept hardpoint is aimed at while it survives, targetable or not");
+    target_profile.hardpoints[0].targetable = true;
+    health.hardpoints[0] = math::Fixed{};
+    reset(0);
+    for (std::uint64_t frame = 130; frame < 133; ++frame) {
+        const auto event = shoot(frame);
+        expect(event && event->target_hardpoint == tactical::no_hardpoint && event->aim == at(200, 0, 35)
+                && state.attack_hardpoint == tactical::no_hardpoint,
+            "T-09: after the kept hardpoint is destroyed the object fires at no hardpoint, not at the standing one");
+    }
+}
+
+void test_ship_formation_hardpoint() {
+    // T-10: a ship keeps the hardpoint it took with its target; in a movement formation a lost one is
+    // replaced by the formation's (while it stands) or the ship's best, and handed with the target to
+    // every weapon hardpoint, which aims at it and fires at that target while it is the formation's.
+    tactical::detail::CombatWorld world;
+    const std::vector<tactical::Player> owners{{1, 1, 1, tactical::player_flag_commandable},
+        {2, 2, 2, tactical::player_flag_commandable}};
+    const std::vector<tactical::SnapshotPlayer> relationships{{1, 1, false}, {2, 2, false}};
+    world.players = owners;
+    world.relationships = relationships;
+    world.seed = 777;
+    tactical::CombatProfile shooter_profile;
+    auto own = ion();
+    own.hardpoint = tactical::object_weapon;
+    own.cone_width = own.cone_height = units(360);
+    own.has_fire_b = false;
+    own.fire_a = {};
+    own.pulse_count = 1;
+    auto gun = ion();
+    gun.cone_width = gun.cone_height = units(360);
+    gun.pulse_count = 1;
+    gun.opportunity_when_idle = false;
+    gun.opportunity_when_targeting = false;
+    shooter_profile.weapons = {own, gun};
+    shooter_profile.hardpoints = {{0, at(5, 0), true}};
+    tactical::CombatProfile target_profile;
+    target_profile.ranged_target_z_adjust = units(35);
+    // Hardpoint 1 is the nearer one to the shooter (the best: no priority set), 0 the farther.
+    target_profile.hardpoints = {{0, at(0, 30), true}, {1, at(-20, -10), true}};
+    tactical::DurabilityProfile durability;
+    durability.hardpoints.resize(2);
+    for (auto& hardpoint : durability.hardpoints) {
+        hardpoint.max_health = units(100);
+        hardpoint.destroyable = true;
+    }
+    tactical::DurabilityState health;
+    tactical::CombatState state;
+    tactical::detail::CombatUnit self;
+    self.id = 1;
+    self.owner = self.team = 1;
+    self.profile = &shooter_profile;
+    self.combat = &state;
+    self.transform = math::identity_matrix();
+    self.ship = true;
+    tactical::detail::CombatUnit target;
+    target.id = 2;
+    target.owner = target.team = 2;
+    target.visible_to = 1;
+    target.position = target.previous_position = at(200, 0);
+    target.transform = math::to_matrix(math::identity_quat(), target.position).value();
+    target.profile = &target_profile;
+    target.durability_profile = &durability;
+    target.durability = &health;
+    const auto reset = [&](const bool formation, const eawr::sim::EntityId attack, const std::uint32_t hardpoint) {
+        health.hull = units(1000);
+        health.hardpoints = {units(100), units(100)};
+        state = tactical::CombatState{};
+        state.attack_target = attack;
+        state.attack_hardpoint = hardpoint;
+        state.weapons.resize(2);
+        self.ship_formation = formation;
+        self.order_target = 0;
+        self.order_hardpoint = tactical::no_hardpoint;
+    };
+    struct Shots {
+        std::optional<tactical::CombatEvent> own, gun;
+    };
+    const auto shoot = [&](const std::uint64_t frame) {
+        for (auto& weapon : state.weapons) {
+            weapon.countdown = 0;
+            weapon.pulses_left = 1;
+        }
+        world.frame = frame;
+        world.units = {self, target};
+        Shots shots;
+        const auto step = tactical::detail::step_combat(world, world.units.front());
+        expect(static_cast<bool>(step), "T-10: the step succeeds");
+        if (!step) return shots;
+        state = step.value().state;
+        for (const auto& event : step.value().events) {
+            if (event.kind != tactical::CombatEventKind::weapon_fired) continue;
+            if (event.weapon == tactical::object_weapon) shots.own = event;
+            else shots.gun = event;
+        }
+        return shots;
+    };
+
+    // Without a formation the ship keeps its scanned hardpoint, then fires at none; its weapon
+    // hardpoints are handed nothing.
+    reset(false, 2, 0);
+    auto shots = shoot(100);
+    expect(shots.own && shots.own->target_hardpoint == 0 && state.attack_hardpoint == 0,
+        "T-10: a ship keeps the hardpoint it took with its target, not the nearer one");
+    expect(!shots.gun && state.handed_target == 0, "T-10: a ship without a formation hands its weapons nothing");
+    health.hardpoints[0] = math::Fixed{};
+    shots = shoot(110);
+    expect(shots.own && shots.own->target_hardpoint == tactical::no_hardpoint && state.attack_hardpoint == tactical::no_hardpoint,
+        "T-10: without a formation a ship whose kept hardpoint is destroyed fires at no hardpoint");
+
+    // In a formation the destroyed hardpoint is replaced by the ship's best and handed to the weapons.
+    reset(true, 2, 0);
+    health.hardpoints[0] = math::Fixed{};
+    shots = shoot(120);
+    expect(state.attack_hardpoint == 1 && state.handed_target == 2 && state.handed_hardpoint == 1,
+        "T-10: in a formation the lost hardpoint is replaced by the best one and handed to the weapons");
+    expect(shots.own && shots.own->target_hardpoint == 1, "T-10: the ship's own weapon aims at the replacement");
+    expect(shots.gun && shots.gun->target == 2 && shots.gun->target_hardpoint == 1,
+        "T-10: a weapon hardpoint fires at the handed target and hardpoint while it is the formation's target");
+
+    // A handed hardpoint is aimed at while it stands, though another is nearer.
+    reset(true, 2, 0);
+    state.handed_target = 2;
+    state.handed_hardpoint = 0;
+    shots = shoot(130);
+    expect(shots.gun && shots.gun->target_hardpoint == 0, "T-10: a weapon hardpoint aims at its handed hardpoint, not its nearest");
+    health.hardpoints[0] = math::Fixed{};
+    state.attack_hardpoint = 1;
+    shots = shoot(140);
+    expect(shots.gun && shots.gun->target_hardpoint == 1 && state.handed_hardpoint == 0,
+        "T-10: once the handed hardpoint is destroyed the weapon aims at its nearest");
+
+    // The formation's own hardpoint for the target wins over the ship's best while it stands.
+    reset(true, 2, tactical::no_hardpoint);
+    self.order_target = 2;
+    self.order_hardpoint = 0;
+    shots = shoot(150);
+    expect(state.attack_hardpoint == 0 && state.handed_hardpoint == 0 && shots.gun && shots.gun->target_hardpoint == 0,
+        "T-10: the formation's hardpoint for the target is taken while it stands");
+
+    // A handed target that is no longer the formation's holds the weapon's fire, unless it may fire
+    // when idle.
+    reset(true, 0, tactical::no_hardpoint);
+    state.handed_target = 2;
+    state.handed_hardpoint = 0;
+    shots = shoot(160);
+    expect(!shots.gun && state.handed_target == 2, "T-10: a weapon holds fire at a handed target that is not the formation's");
+    shooter_profile.weapons[1].opportunity_when_idle = true;
+    reset(true, 0, tactical::no_hardpoint);
+    state.handed_target = 2;
+    state.handed_hardpoint = 0;
+    shots = shoot(170);
+    expect(shots.gun && shots.gun->target == 2 && shots.gun->target_hardpoint == 0,
+        "T-10: a weapon that may fire when idle fires at its handed target");
+    shooter_profile.weapons[1].opportunity_when_idle = false;
+
+    // A dead handed target is dropped; a script-created ship leaves its missing formation behind
+    // once it is in one.
+    reset(true, 0, tactical::no_hardpoint);
+    state.handed_target = 2;
+    state.handed_hardpoint = 0;
+    health.hull = math::Fixed{};
+    static_cast<void>(shoot(180));
+    expect(state.handed_target == 0 && state.handed_hardpoint == tactical::no_hardpoint, "T-10: a dead handed target is dropped");
+    reset(false, 0, tactical::no_hardpoint);
+    state.formationless = true;
+    static_cast<void>(shoot(190));
+    expect(state.formationless, "T-10: the missing formation stays until the ship is in one");
+    self.ship_formation = true;
+    static_cast<void>(shoot(191));
+    expect(!state.formationless, "T-10: the missing formation is cleared once the ship is in one");
+}
+
 void test_unit_weapon_targeting_and_muzzles() {
     tactical::detail::CombatWorld world;
     const std::vector<tactical::Player> owners{{1, 1, 1, tactical::player_flag_commandable},

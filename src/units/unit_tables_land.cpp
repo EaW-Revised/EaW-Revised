@@ -229,6 +229,7 @@ void Loader::load_land_body(Object& object, UnitType& unit, const bool landing_t
     const auto fog = read_land_reveal(object);
     unit.reveal = fog.reveal;
     unit.fow_reveal_range = fog.range;
+    unit.target_stealth_units = flag(object, "Target_Stealth_Units", false).value_or(false);
     unit.dense_fow_multiplier = fog.dense_multiplier;
     unit.multisample_fow = fog.multisample;
     unit.fog_box_offset.x = fog.box_x_offset;
@@ -280,10 +281,119 @@ void Loader::load_land_body(Object& object, UnitType& unit, const bool landing_t
     for (const auto* node : object.list("Death_Clone", report_)) unit.death_clones.push_back(trim(node->raw_text));
     unit.death_fade_time = object.fixed("Death_Fade_Time", report_, false);
     unit.death_persistence_duration = object.fixed("Death_Persistence_Duration", report_, false);
+    // WLAB-34: only the named user-input handler on a physical thief can board a vehicle.
+    if (!landing_target) {
+        unit.vehicle_thief_inside_clone = trim(object.text("Vehicle_Thief_Inside_Clone"));
+        if (!unit.vehicle_thief_inside_clone.empty() && !iequals(unit.vehicle_thief_inside_clone, unit.id))
+            enqueue(unit.vehicle_thief_inside_clone, UnitKind::ship);
+    }
     // WLAB-20, LR11-04: only a physical holder with the behaviour can run Hunt.
     // A company declaration cannot confer the behaviour on its members.
     unit.force_sensitive = flag(object, "Is_Force_Sensitive", false).value_or(false);
+    unit.stunnable = land_behavior(object, "STUNNABLE");
+    unit.earthquake_target = land_behavior(object, "EARTHQUAKE_TARGET");
+    unit.telekinesis_target = land_behavior(object, "TELEKINESIS_TARGET");
     load_unit_abilities(object, unit);
+    if (!landing_target) {
+        unit.conversion_replacement = trim(object.text("Conversion_Ability_Changes_To_Enemy"));
+        if (!unit.conversion_replacement.empty() && !iequals(unit.conversion_replacement, unit.id))
+            enqueue(unit.conversion_replacement, UnitKind::ship);
+        for (const auto& ability : unit.abilities) {
+            if (ability.type == "AREA_EFFECT_CONVERT" && !ability.spawned_object.empty()) {
+                auto projectile = resolve(*input_.catalog, ability.spawned_object, data::Category::game_object,
+                    unit.id, "Spawned_Object_Type", report_);
+                if (!projectile || !flag(*projectile, "Projectile_Convert_Enemy_On_Detonation", false).value_or(false)) continue;
+                const auto radius = projectile->fixed("Projectile_Convert_Enemy_Radius", report_, false);
+                const auto categories = enum_bits(tables_.categories,
+                    mask(projectile->text("Projectile_Convert_Enemy_Targets_Category_Mask")), ability.spawned_object,
+                    "Projectile_Convert_Enemy_Targets_Category_Mask", report_);
+                if (radius && radius->raw() > 0 && categories)
+                    unit.conversion_blast = UnitType::ConversionBlast{*radius, categories};
+            }
+            if (ability.type != "TACTICAL_BRIBE" || ability.gui_activated_ability_name.empty()) continue;
+            for (const auto* list : object.ability_lists("Abilities")) for (const auto& node : list->children) {
+                if (!iequals(node.name, "Tactical_Bribe_Ability")) continue;
+                const AbilityFields read{node};
+                if (!iequals(read("Activation_Style"), "User_Input")) continue;
+                for (const auto& attribute : node.attributes) {
+                    if (!iequals(attribute.name, "Name") || !iequals(attribute.value, ability.gui_activated_ability_name)) continue;
+                    data::tag_trace::used_attribute(node, attribute.name);
+                    const auto low = real(unit.id, "Activation_Min_Range", read("Activation_Min_Range"));
+                    const auto high = real(unit.id, "Activation_Max_Range", read("Activation_Max_Range"));
+                    if (low && high && *low <= *high) unit.land_bribe = std::pair{*low, *high};
+                }
+            }
+        }
+    }
+    if (!landing_target) for (const auto* list : object.ability_lists("Abilities")) for (const auto& node : list->children) {
+        const bool cable = iequals(node.name, "Cable_Ability");
+        if (!cable && !iequals(node.name, "Force_Confuse_Ability")) continue;
+        const AbilityFields read{node};
+        if (!iequals(read("Activation_Style"), "User_Input")) continue;
+        UnitType::CrowdControl rule;
+        for (const auto& attribute : node.attributes) if (iequals(attribute.name, "Name")) {
+            data::tag_trace::used_attribute(node, attribute.name);
+            rule.name = trim(attribute.value);
+        }
+        if (rule.name.empty() || std::none_of(unit.abilities.begin(), unit.abilities.end(), [&](const auto& slot) {
+            return slot.type == (cable ? "CABLE_ATTACK" : "FORCE_CONFUSE") && iequals(slot.gui_activated_ability_name, rule.name);
+        })) continue;
+        rule.targets = tokens(read("Applicable_Unit_Types"));
+        rule.categories = enum_bits(tables_.categories, mask(read("Applicable_Unit_Categories")),
+            unit.id, "Applicable_Unit_Categories", report_);
+        const auto field = [&](std::string_view key) { return real(unit.id, key, read(key)).value_or(Fixed{}); };
+        const auto count_frames = [&](std::string_view key, std::uint32_t rate) {
+            const auto raw = std::max<std::int64_t>(0, field(key).raw());
+            const auto count = static_cast<std::uint64_t>(raw / Fixed::scale) * rate
+                + static_cast<std::uint64_t>(raw % Fixed::scale) * rate / Fixed::scale;
+            return static_cast<std::uint32_t>(std::min<std::uint64_t>(count, std::numeric_limits<std::uint32_t>::max()));
+        };
+        if (cable) {
+            rule.minimum = field("Activation_Min_Range");
+            rule.maximum = field("Activation_Max_Range");
+            rule.chance = field("Activation_Chance");
+            rule.drop = count_frames("Drop_Phase_Duration", 1);
+            rule.pull = count_frames("Pull_Phase_Duration", 1);
+            rule.duration = count_frames("Paralyze_Phase_Duration", 1);
+            rule.length_fraction = field("Cable_Length_Fraction");
+            rule.end_speed_fraction = field("Cable_End_Speed_Fraction");
+            rule.cancel_on_move = boolean(read("Terminate_Effect_On_Move_Command")).value_or(false);
+            if (rule.maximum >= rule.minimum && rule.chance.raw() > 0) unit.cable = std::move(rule);
+        } else {
+            rule.maximum = field("Confuse_Range");
+            rule.duration = count_frames("Confuse_Time_In_Secs", sim::tactical::logical_frames_per_second);
+            rule.travel = count_frames("Confuse_Travel_Time_In_Secs", sim::tactical::logical_frames_per_second);
+            if (rule.maximum.raw() > 0 && rule.duration) unit.confusion = std::move(rule);
+        }
+    }
+    if (!landing_target && land_behavior(object, "VEHICLE_THIEF")) {
+        for (const auto* list : object.ability_lists("Abilities")) for (const auto& node : list->children) {
+            if (!iequals(node.name, "Vehicle_Thief_Ability")) continue;
+            const AbilityFields read{node};
+            if (!iequals(read("Activation_Style"), "User_Input")) continue;
+            UnitType::VehicleThief rule;
+            for (const auto& attribute : node.attributes) if (iequals(attribute.name, "Name")) {
+                data::tag_trace::used_attribute(node, attribute.name);
+                rule.name = trim(attribute.value);
+            }
+            if (rule.name.empty() || std::none_of(unit.abilities.begin(), unit.abilities.end(), [&](const auto& slot) {
+                    return slot.type == "CAPTURE_VEHICLE" && iequals(slot.gui_activated_ability_name, rule.name);
+                })) continue;
+            const auto field = [&](std::string_view key) { return real(unit.id, key, read(key)); };
+            const auto minimum = field("Activation_Min_Range"), maximum = field("Activation_Max_Range");
+            const auto chance = field("Activation_Chance");
+            rule.targets = tokens(read("Applicable_Unit_Types"));
+            if (!minimum || !maximum || !chance || *minimum > *maximum || rule.targets.empty()) {
+                report_.note(unit.id, node.name, rule.name, "missing or invalid vehicle theft targeting parameters");
+                continue;
+            }
+            rule.minimum = *minimum;
+            rule.maximum = *maximum;
+            rule.chance = *chance;
+            unit.vehicle_thief = std::move(rule);
+        }
+    }
+    load_land_attacks(object, unit);
     for (auto& row : unit.abilities) {
         if (row.type != "HUNT" || land_behavior(object, "HUNT")) continue;
         // Keep the authored spelling and list position (AB-20). Later modes
@@ -504,6 +614,21 @@ std::string movestart_clip_path(const std::string& model, const std::string_view
 }
 } // namespace
 
+std::uint32_t Loader::land_ability_clip_frames(const UnitType& unit, Object& object, const std::string_view kind) const {
+    if (!input_.filesystem) return 0;
+    const auto path = clip_path(unit.model_path, object.text("Land_Model_Anim_Override_Name"), kind);
+    if (path.empty()) return 0;
+    const auto clip = assets::load_animation(*input_.filesystem, path);
+    if (!clip || clip.value().playable_frame_count == 0) return 0;
+    const auto fps = clip_frames_per_second(clip.value());
+    if (!fps || fps->raw() <= 0) return 0;
+    const auto elapsed = static_cast<std::uint64_t>(clip.value().playable_frame_count)
+        * Fixed::scale * sim::tactical::logical_frames_per_second;
+    const auto step = static_cast<std::uint64_t>(fps->raw());
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        elapsed / step + (elapsed % step != 0), sim::tactical::max_ability_frames));
+}
+
 LandLocomotionData Loader::land_locomotion(Object& object) {
     LandLocomotionData member;
     // LR6-01/15, WLAB-16: a secondary flight behaviour can precede the walker in the list.
@@ -511,8 +636,14 @@ LandLocomotionData Loader::land_locomotion(Object& object) {
     const auto multiple = flag(object, "Uses_Multiple_Locomotors", false).value_or(false);
     const auto ordinary = locomotor_behavior(object);
     if (!multiple || iequals(ordinary, trim(object.text("Primary_Locomotor_Name")))) {
-        if (iequals(ordinary, "FLYING_LOCOMOTOR")) member.clearance = object.retail_float("Hover_Offset", report_);
-        else if (iequals(ordinary, "WALK_LOCOMOTOR")) {
+        if (iequals(ordinary, "FLYING_LOCOMOTOR")) {
+            member.clearance = object.retail_float("Hover_Offset", report_);
+            member.loiter_speed = object.retail_float("Min_Speed", report_);
+            const auto strafe = object.retail_float("Strafe_Distance", report_);
+            if (!strafe) report_.note(object.effective.object_id, "Strafe_Distance", {},
+                "absent on a flyer: the type constructor default 300 applies (FA-03)");
+            member.strafe_distance = strafe.value_or(Fixed::from_raw(300 * Fixed::scale)); // xml-fallback: Strafe_Distance
+        } else if (iequals(ordinary, "WALK_LOCOMOTOR")) {
             member.clearance = object.retail_float("Hover_Height", report_);
             member.overall_length = object.retail_float("Overall_Length", report_);
             member.overall_width = object.retail_float("Overall_Width", report_);
@@ -567,6 +698,19 @@ LandLocomotionData Loader::land_locomotion(Object& object) {
             if (const auto clip = assets::load_animation(*input_.filesystem, path)) {
                 member.start_clip_frames = clip.value().stored_frame_count;
                 member.start_clip_fps = clip_frames_per_second(clip.value()).value_or(Fixed{});
+            }
+        }
+        if (iequals(ordinary, "WALK_LOCOMOTOR")) {
+            constexpr std::string_view clips[]{"move", "move_endone", "move_endtwo", "move_endthree", "move_endfour"};
+            for (std::size_t i = 0; i < std::size(clips); ++i) {
+                const auto asset = clip_path(model_path(model_name), object.text("Land_Model_Anim_Override_Name"), clips[i]);
+                if (asset.empty()) break;
+                const auto clip = assets::load_animation(*input_.filesystem, asset);
+                if (!clip || !clip.value().playable_frame_count) break;
+                const auto fps = clip_frames_per_second(clip.value()).value_or(Fixed{});
+                if (fps <= Fixed{}) break;
+                member.stride_frames[i] = clip.value().playable_frame_count;
+                member.stride_fps[i] = fps;
             }
         }
     }
@@ -626,7 +770,7 @@ void Loader::load_land_company_production(Object& object, Production& production
 // LR5-02/03/05/09/18 (#6219): the landing transport of a company. Company_Transport_Unit names the transport; its
 // Landing_Transport_Variant, when it authors one, is the type that lands. A transport that does not resolve leaves the company
 // without landing data (the sim then lands it without a transport object, as before).
-LandLandingData Loader::land_landing(Object& company_object, const std::string& company_id) {
+LandLandingData Loader::land_landing(Object& company_object, const std::string& company_id, Object* cargo) {
     LandLandingData landing;
     const auto name = trim(company_object.text("Company_Transport_Unit"));
     if (name.empty()) return landing;
@@ -646,6 +790,24 @@ LandLandingData Loader::land_landing(Object& company_object, const std::string& 
     landing.type = lander.effective.object_id;
     landing.hover_offset = lander.retail_float("Hover_Offset", report_).value_or(Fixed{});
     landing.use_bounds_z = flag(lander, "Use_Transported_Object_Bounds_For_Landing_Z", false).value_or(true);
+    // LR5-03, LZ-01: raise the hover floor for the cargo, then create the lander on its own layer.
+    if (cargo && landing.use_bounds_z) {
+        const auto name_on_land = trim(cargo->text("Land_Model_Name"));
+        if (!name_on_land.empty()) {
+            if (const auto* body = frames(model_path(name_on_land), cargo->effective.object_id)) {
+                auto bounds = collision_bounds(*body->model, body->frames, true);
+                if (!bounds) bounds = collision_bounds(*body->model, body->frames);
+                const auto scale = cargo->retail_float("Scale_Factor", report_).value_or(Fixed::from_raw(Fixed::scale));
+                Fixed top;
+                if (bounds && sim::math::try_multiply(bounds->max.z, scale, top))
+                    landing.hover_offset = std::max(landing.hover_offset, top);
+            }
+        }
+    }
+    const auto layer = lander.retail_float("Layer_Z_Adjust", report_).value_or(Fixed{});
+    Fixed adjusted;
+    if (sim::math::try_add(landing.hover_offset, layer, adjusted)) landing.hover_offset = adjusted;
+    else report_.missing(landing.type, "Layer_Z_Adjust", {}, "landing height out of range");
     landing.valid_target = flag(lander, "Is_Valid_Target", false).value_or(true);
     const auto model_name = trim(lander.text("Land_Model_Name"));
     if (!model_name.empty()) {
@@ -684,6 +846,20 @@ LandLandingData Loader::land_landing(Object& company_object, const std::string& 
     lander.note_duplicates(report_);
     if (variant) transport->note_duplicates(report_);
     return landing;
+}
+
+// #10887: the original's console places a type without Company_Units as one object. A mobile body does that here
+// through the same placement-only company a scripted release uses.
+void Loader::load_land_placement_body(Object& object) {
+    const auto& id = object.effective.object_id;
+    if (std::none_of(input_.placement_bodies.begin(), input_.placement_bodies.end(),
+            [&](const auto& wanted) { return iequals(wanted, id); })) return;
+    const auto locomotor = locomotor_behavior(object);
+    if (structure_class(object.effective.type_name) || land_pad_object(object) || land_behavior(object, "LAND_OBSTACLE")
+        || land_behavior(object, "CAPTURE_POINT") || land_behavior(object, "REINFORCEMENT_POINT") || locomotor.empty()
+        || iequals(locomotor, "LAND_TEAM_CONTAINER_LOCOMOTOR") || iequals(locomotor, "SPACE_LOCOMOTOR")
+        || trim(object.text("MovementClass")).empty() || land_release_roots_.contains(lower(id))) return;
+    load_land_company(object, true);
 }
 
 // LC-51: only the animated, fog-managed path has evidence for leaving limbo. HIDE_WHEN_FOGGED
@@ -729,7 +905,6 @@ void Loader::load_land_company(Object& object, const bool starting_unit) {
     // combat and ability profiles. Only the body keeps the XML type key.
     if (!starting_unit) {
         company.transport = trim(object.text("Company_Transport_Unit"));
-        company.landing = land_landing(object, company.id);
         if (const auto* node = object.single("Population_Value")) {
             if (const auto value = data::retail::integer_value(node->raw_text); value && value->value >= 0)
                 company.population_value = static_cast<std::uint32_t>(value->value);
@@ -745,6 +920,7 @@ void Loader::load_land_company(Object& object, const bool starting_unit) {
     if (ids.empty()) {
         // The direct object is itself a capture candidate, even without a separate body row.
         if (!starting_unit && !flag(object, "Influences_Capture_Point", false).value_or(true)) load_land_static(object);
+        if (!starting_unit) company.landing = land_landing(object, company.id, nullptr);
         company.direct_object = true; // LC-01: no member list, the one object is attempted
         read_surface_selector(object, tables_, report_);
         company.members.push_back(land_member(object));
@@ -760,6 +936,8 @@ void Loader::load_land_company(Object& object, const bool starting_unit) {
         }
         record_layers(*member);
         auto source = land_member(*member);
+        // LR5-03: use the first listed body before resolving any unique ground carrier.
+        if (company.members.empty()) company.landing = land_landing(object, company.id, source.create_team ? nullptr : &*member);
         std::optional<Object> container;
         if (!source.unique_ground_unit.empty()) {
             // LC-43, LR5-12/13: only the model-less hero case has an unambiguous layout body.
@@ -842,7 +1020,34 @@ void Loader::load_land_company(Object& object, const bool starting_unit) {
                 UnitType team_scratch;
                 team_scratch.id = company.team_type;
                 load_unit_abilities(*team, team_scratch); // WLAB-03: the container's own rows
+                company.team_bribe_cost = team->fixed("Tactical_Bribe_Cost", report_, false);
+                for (const auto* list : team->ability_lists("Abilities")) for (const auto& node : list->children) {
+                    if (!iequals(node.name, "Hack_Ability")) continue;
+                    const AbilityFields read{node};
+                    if (!iequals(read("Activation_Style"), "User_Input")) continue;
+                    const auto low = real(company.id, "Activation_Min_Range", read("Activation_Min_Range"));
+                    const auto high = real(company.id, "Activation_Max_Range", read("Activation_Max_Range"));
+                    const auto member = read("Team_Member_With_Ability");
+                    if (!low || !high || *low > *high || member.empty() || !input_.filesystem) continue;
+                    auto hacker = resolve(*input_.catalog, member, data::Category::game_object, company.id,
+                        "Team_Member_With_Ability", report_);
+                    if (!hacker) continue;
+                    const auto path = clip_path(model_path(hacker->text("Land_Model_Name")),
+                        hacker->text("Land_Model_Anim_Override_Name"), "hacking");
+                    const auto clip = assets::load_animation(*input_.filesystem, path);
+                    if (!clip || !clip.value().playable_frame_count) continue;
+                    const auto fps = detail::clip_frames_per_second(clip.value());
+                    if (!fps || fps->raw() <= 0) continue;
+                    const auto duration = static_cast<std::int64_t>(clip.value().playable_frame_count)
+                        * Fixed::scale * sim::tactical::logical_frames_per_second;
+                    const auto ticks = duration / fps->raw() + (duration % fps->raw() != 0);
+                    if (ticks > std::numeric_limits<std::uint32_t>::max()) continue;
+                    company.hack = LandCompany::Hack{member, static_cast<std::uint32_t>(ticks),
+                        *low, *high, tokens(read("Applicable_Unit_Types"))};
+                }
+                load_land_nested_abilities(*team, team_scratch);
                 company.team_abilities = std::move(team_scratch.abilities);
+                company.team_special_abilities = std::move(team_scratch.special_abilities);
             }
             team->note_duplicates(report_);
         } else {

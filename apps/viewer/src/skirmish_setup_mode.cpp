@@ -1316,7 +1316,9 @@ void SkirmishSetupMode::State::refresh_map(const int index) {
         if (auto texture = assets::load_texture(map.embedded_preview, assets::Source{})) image = texture_image(texture.value(), failure);
     }
     if (image.is_null()) {
-        if (auto texture = assets::load_texture(*filesystem, "data/art/textures/generic_space.dds")) image = texture_image(texture.value(), failure);
+        const bool land = map.domain == sim::tactical::BattleDomain::land;
+        const char* const generic = land ? "data/art/textures/generic_land.dds" : "data/art/textures/generic_space.dds";
+        if (auto texture = assets::load_texture(*filesystem, generic)) image = texture_image(texture.value(), failure);
     }
     preview->set_texture(image.is_valid() ? ImageTexture::create_from_image(image) : Ref<ImageTexture>());
     start_icons.rebuild(*preview, map, *filesystem, skirmish::setup_factions(*catalog),
@@ -2292,6 +2294,14 @@ void SkirmishSetupMode::request_start() {
     }
 }
 std::optional<skirmish::FixtureOptions> SkirmishSetupMode::take_start() { return std::exchange(state_->pending, std::nullopt); }
+std::optional<skirmish::FixtureOptions> SkirmishSetupMode::previewed_start() const {
+    const auto& state = *state_;
+    if (!state.visible || state.online_mode || state.lan || state.editing || state.pending || state.lan_smoke) return std::nullopt;
+    if (state.connection == nullptr || state.connection->get_selected() != 0) return std::nullopt;
+    auto options = skirmish::setup_options(state.selection, state.maps);
+    if (!options || options.value().domain != sim::tactical::BattleDomain::space) return std::nullopt;
+    return std::move(options).value();
+}
 bool SkirmishSetupMode::start_pending() const { return state_->pending.has_value(); }
 std::shared_ptr<const BattleContent> SkirmishSetupMode::content() const { return state_->content; }
 const skirmish::SetupMap* SkirmishSetupMode::map(const std::string& path) const {

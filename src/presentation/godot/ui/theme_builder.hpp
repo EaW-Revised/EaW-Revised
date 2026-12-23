@@ -58,15 +58,24 @@ class UiTextures final {
 public:
     // An atlas and the textures cut from it. The atlas keeps its directory and page metadata, never the decoded pixels.
     struct Loaded;
+    struct SharedPage;
+
+    // read_atlas(): the atlas's stored file, or the live shared page of that file (then atlas.page_bytes is empty).
+    struct StoredAtlas final {
+        assets::EncodedMegaTextureAtlas atlas;
+        std::optional<detail::AtlasStampKey> stamp; // empty: a view with no source stamps
+        std::shared_ptr<const SharedPage> held;     // pins the page until load_atlas takes it
+    };
 
     // Reads the atlas (MTD and its backing page file), and takes the page into an engine image that is shared with every
     // other UiTextures built from the same atlas file (#8579): the page is only read (regions are cut from it), never
     // written. The stored page is looked up in the shared cache before it is decoded, so a page that is already held by
-    // another screen is not decoded again.
+    // another screen is not decoded again; one whose source stamp matches is not even read (read_atlas).
     [[nodiscard]] static core::Result<Loaded> load_atlas(const vfs::Vfs& filesystem, std::string_view mtd_path);
     // The bytes may be read on a worker; engine image creation still runs on the caller's thread.
+    [[nodiscard]] static core::Result<StoredAtlas> read_atlas(const vfs::Vfs& filesystem, std::string_view mtd_path);
     [[nodiscard]] static core::Result<Loaded> load_atlas(const vfs::Vfs& filesystem, std::string_view mtd_path,
-                                                         assets::EncodedMegaTextureAtlas stored);
+                                                         StoredAtlas stored);
 
     // For an atlas that is already decoded (a shadowed lower-layer atlas, or an empty one after a failed load): takes the
     // page into an engine image of its own and frees the decoded copy. Not shared; prefer load_atlas.

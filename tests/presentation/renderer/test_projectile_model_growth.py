@@ -97,6 +97,7 @@ struct SpacePopulation {
     std::vector<std::vector<sim::AssetId>> hull_surface_assets_;
     std::vector<int> live_mesh_names_;
     std::vector<std::optional<std::size_t>> live_decisions_, live_models_, live_clips_, live_alternate_clips_, live_bounds_, live_hull_bounds_, live_alternate_counts_;
+    std::map<std::size_t, int> capture_clips_;
     std::optional<scene::Scene> scene_{scene::Scene{}};
     space::PopulationIndex piece_index_;
     space::AttachmentMarks attachment_marks_;

@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -136,6 +137,29 @@ struct AbilityRangeContext {
     std::optional<math::Fixed> activation_min, activation_max; // Activation_Min_Range, Activation_Max_Range
     friend constexpr bool operator==(const AbilityRangeContext&, const AbilityRangeContext&) noexcept = default;
 };
+// A physical land body binds a named attack to its own Unit_Ability, independently of
+// the command card on the company wrapper.
+inline constexpr std::uint32_t land_attack_activation_slot = 0xfffe0016U;
+inline constexpr std::uint32_t land_confusion_destination_slot = 0xfffe0017U;
+enum class LandAttackStyle : std::uint8_t { manual, earthquake, generic, eat, sweep };
+struct LandAttackProfile {
+    LandAttackStyle style{};
+    AbilityKind kind{};
+    std::string name;
+    SpecialAbilityFilter filter;
+    AbilityRangeContext range;
+    friend bool operator==(const LandAttackProfile&, const LandAttackProfile&) = default;
+    math::Fixed amount{}, percentage{}, radius{}, chance{};
+    std::uint32_t interval{}, travel{};
+    bool terminate_on_move{};
+    std::uint32_t duration{}, max_victims{};
+    bool heal{};
+    std::uint32_t charge_frames{};
+    std::uint32_t attach_frame{}, damage_frame{};
+    math::Fixed heal_amount{}, arc_width{}, arc_min{}, arc_max{};
+    bool reverse_sweep{};
+};
+
 enum class AbilityRange : std::uint8_t { in_range, too_far, too_close };
 // With no target a handler is close enough and not too close. With one, `distance` is checked against the context's
 // maximum (the weapon's own `weapon_max` where the context has none or a non-positive one) and its minimum.
@@ -144,6 +168,7 @@ enum class AbilityRange : std::uint8_t { in_range, too_far, too_close };
 
 // What an effect may ask of the session beyond its own slot (#3239). The session supplies it on a switch; it is null on an
 // expiry and in a test that registers a plain effect, and an effect that needs it does nothing without it.
+struct AbilityUse;
 class LandAbilityWorld {
 public:
     virtual ~LandAbilityWorld() = default;
@@ -161,6 +186,10 @@ public:
     // WLAB-19: toggles the unit's current projectile index between 0 and 1 when its type has more than one projectile type;
     // otherwise nothing changes (the switch still succeeds).
     virtual void swap_weapon(EntityId unit) = 0;
+    [[nodiscard]] virtual bool can_spawn_projectile(const AbilityUse&) const { return false; }
+    virtual void spawn_projectile(const AbilityUse&) {}
+    [[nodiscard]] virtual bool can_start_channel(const AbilityUse&) const { return false; }
+    virtual void start_channel(const AbilityUse&) {}
 };
 struct AbilityUse {
     EntityId unit{};                    // the unit whose slot switches (a member when a container delegates)
@@ -184,6 +213,8 @@ struct AbilityTargetRule {
 class LandAbilityEffect {
 public:
     virtual ~LandAbilityEffect() = default;
+    [[nodiscard]] virtual bool controls_units() const noexcept { return false; }
+    [[nodiscard]] virtual bool named_attack() const { return false; }
     // Refuses a switch-on before anything changes.
     [[nodiscard]] virtual bool admit(const AbilityUse&) const { return true; }
     // After the slot changed: on is true for a switch-on, false for a switch-off or an expiry.

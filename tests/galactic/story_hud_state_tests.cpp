@@ -203,6 +203,16 @@ int case_galactic_story_hud_state_tests() {
         assert(view.objectives().empty() && view.lines().empty());
     }
     {
+        // WST-76: a story camera move of a plot no human seat owns reaches the local screen; one human's never reaches another.
+        eawr::platform::LiveStoryFeed feed;
+        std::vector<st::PresentationEvent> batch{{3, st::ConsumerRequest{st::Consumer::camera, "POSITION_CAMERA", {"Byss", "0,0,0"}}},
+            {2, st::ConsumerRequest{st::Consumer::camera, "SELECT_PLANET", {"Ryloth"}}}};
+        feed.publish(batch, [](auto) -> const st::GoalsState* { return nullptr; });
+        const auto got = feed.after(0, 1, {1, 2});
+        assert(got.events.size() == 1 && got.events.front().event.owner == 3);
+        assert(feed.after(0, 2, {1, 2}).events.size() == 2);
+    }
+    {
         // A single GUI burst can overrun the event window before a viewer reads it.
         // A late reader needs each property's latest value, scoped to its plot owner.
         eawr::platform::LiveStoryFeed feed;
@@ -373,6 +383,17 @@ int case_galactic_story_hud_state_tests() {
         assert(later.events.size() == 2 && view.apply(later.events[0].event) && view.lines().empty());
         const auto* movie = std::get_if<st::ConsumerRequest>(&later.events[1].event.payload);
         assert(movie && movie->consumer == Consumer::movie);
+        // The intro dialog of a plot another player owns: its goal row and summary request reach the local seat (#10764).
+        batch.push_back({7, st::GoalChanged{"intro_tag", std::nullopt}});
+        batch.push_back({7, st::SummaryRequest{st::SummaryAction::open, "intro_tag", 0}});
+        batch.push_back({8, st::SoundRequest{"other_seat_sound"}});
+        feed.publish(batch, [](st::Player) { return static_cast<const st::GoalsState*>(nullptr); });
+        const auto intro = feed.after(later.through, 1);
+        assert(intro.events.size() == 2 && std::holds_alternative<st::GoalChanged>(intro.events[0].event.payload)
+            && std::holds_alternative<st::SummaryRequest>(intro.events[1].event.payload));
+        // Two humans: player 7 is seated, so its dialog stays off seat 1; player 7 still gets its own.
+        const std::set<st::Player> humans{1, 7};
+        assert(feed.after(later.through, 1, humans).events.empty() && feed.after(later.through, 7, humans).events.size() == 2);
     }
     {
         // SCREEN_TEXT: defaults, until-removed, the removal form, colour and style, and the bound.
@@ -483,6 +504,12 @@ int case_galactic_story_hud_state_tests() {
         const auto wide = story_text_placement(metrics, 1080.0 / 768.0, 1920.0, true, 1);
         assert(wide.back_width == 1920.0 && wide.wrap > 1900.0 && wide.step > 15.4 && wide.step < 15.5 && wide.left == 7.0);
         assert(story_text_placement(metrics, 0.0, 1024.0, false, 3).back_height == 0.0); // no screen: nothing
+        // The text component's Text_Offset (y up) moves the rows and not the panel, in the same units at every resolution.
+        const eawr::viewer::galactic::StoryTextMetrics shifted{11.0, 512.0, 4.0, -32.0};
+        const auto moved = story_text_placement(shifted, 0.9375, 1280.0, false, 2);
+        assert(moved.left == 8.0 && moved.first_centre == 39.5 && moved.step == 11.0 * 0.9375);
+        assert(moved.back_top == story_text_placement(metrics, 0.9375, 1280.0, false, 2).back_top);
+        assert(story_text_placement(shifted, 1.40625, 1920.0, false, 0).first_centre == 59.5);
     }
     {
         // WGP-210: rows end at the last space before the limit; a row with no space ends one short of it.

@@ -68,10 +68,11 @@ inline core::Result<ValueList> fail_turn_read(std::string message) {
 
 inline core::Result<ValueList> none() { return core::Result<ValueList>::success(ValueList{}); }
 
-// RS-01: an argument or lookup error the original logs and then returns nil from. The call reports the
-// original's text as a nonfatal script warning and answers nothing; the thread runs on.
-inline core::Result<ValueList> soft_error(authoritative::BindingContext& context, std::string message) {
-    context.report(authoritative::codes::script_warning, std::move(message));
+// L-61: a script error the original raises. The call reports it, sets the script's exit flag and answers nothing; the
+// thread runs on to its yield or return, no other thread of the script is pumped after it, and the script then ends.
+inline core::Result<ValueList> script_error_exit(authoritative::BindingContext& context, std::string message) {
+    context.report(authoritative::codes::invalid_request, std::move(message));
+    context.request_exit();
     return none();
 }
 

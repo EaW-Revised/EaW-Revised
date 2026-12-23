@@ -295,6 +295,8 @@ void lazy_land_list_contract() {
         std::ofstream file(directory / "art/maps" / ("_mp_land_many_" + std::to_string(index) + ".ted"), std::ios::binary);
         file.write(file_bytes.data(), static_cast<std::streamsize>(file_bytes.size()));
     }
+    std::filesystem::create_directories(directory / "art/textures");
+    std::ofstream(directory / "art/textures/_mp_land_many_0.dds", std::ios::binary) << "picture";
     const vfs::MountSpec mount{.layer_id = "synthetic-land-list", .data_root = directory, .loose_logical_prefix = "data", .active_archives = {}};
     auto filesystem = std::make_shared<const vfs::Vfs>(take(vfs::Vfs::mount(std::span(&mount, 1))));
     const auto catalog = std::make_shared<const data::Catalog>();
@@ -330,6 +332,10 @@ void lazy_land_list_contract() {
     resolve->resolve(again);
     lp::active = nullptr;
     expect(!chosen.pending && chosen.name == listed.front().name, "choosing a map reads it");
+    // WSS-10: a land map takes the picture named after it, listed and chosen; a map without one has none.
+    expect(listed.front().preview_path == "data/art/textures/_mp_land_many_0.dds" && chosen.preview_path == listed.front().preview_path
+            && listed.back().preview_path.empty(),
+        "a land map carries the preview picture named after it");
     // The fixture has no XML, so the read ends in the map's own reason; the entry says so instead of staying pending.
     expect(!chosen.unavailable.empty() && chosen.unavailable == again.unavailable && !again.pending,
         "a map that cannot start says why, the same way the second time");
@@ -615,7 +621,7 @@ void research_deadlines(const skirmish::Fixture& fixture, skirmish::LandStartInp
     inputs.common.placements.push_back(target);
     for (const auto* name : {"Lab", "Survey"}) {
         units::LandStaticObject point;
-        point.id = name; point.capture_point = point.reinforcement_point = point.ownership_sticks = true;
+        point.id = name; point.capture_point = point.reinforcement_point = true;
         point.affiliation = "Mod_Dawn"; point.capture_radius = whole(200); point.capture_seconds = whole(10);
         inputs.static_tables.land_static_objects.push_back(point);
     }
@@ -634,6 +640,28 @@ void research_deadlines(const skirmish::Fixture& fixture, skirmish::LandStartInp
         throw std::runtime_error("missing research fixture root");
     };
     const auto station = find(type_id("Lab")), point = find(type_id("Survey")), squad = find(team);
+    {
+        const auto* post = economy.pads.point(type_id("Survey"));
+        testing::require(post && post->ownership_sticks, "WHZ-43: reinforcement behaviour alone retains control");
+        const auto claimant = skirmish::faction_id("Mod_Dawn");
+        const std::array<Player, 2> players{{{1, 1, claimant, 0}, {2, 2, claimant, 0}}};
+        const std::array<CaptureCandidate, 2> troops{{{{101, 1, {}}, member}, {{102, 2, {}}, member}}};
+        PadState state{};
+        auto owner = economy.pads.neutral;
+        const auto hold = [&](std::span<const CaptureCandidate> near) {
+            // One ten-second transition at the four-frame service cadence.
+            for (std::uint64_t frame = 0; frame < 10 * logical_frames_per_second; frame += 4)
+                owner = service_capture(*post, state, owner, economy.pads.neutral, players, near, economy.pads, point, {});
+        };
+        hold(std::span{troops}.first(1));
+        expect(owner == 1, "infantry takes the post");
+        hold({});
+        expect(owner == 1 && state.progress == Fixed{}, "an empty reinforcement point stays owned");
+        hold(troops);
+        expect(owner == economy.pads.neutral, "WHZ-42: opposing infantry neutralises a contested post");
+        hold(std::span{troops}.last(1));
+        expect(owner == 2, "the challenger can claim the neutral post alone");
+    }
     const auto soldier = session.land_movement()->members().front().object;
     expect(session.unit_state(squad)->owner == 1 && session.unit_state(soldier)->owner == 1
         && session.unit_state(soldier)->type_id == member, "bound team and physical member have separate live identities");
@@ -1510,7 +1538,12 @@ void contracts() {
         legacy.map.lobby.new_markers = false;
         legacy.map.lobby.start_positions.reset();
         legacy.common.new_markers = false;
+        legacy.common.placements[3].orientation_degrees->z = whole(-52);
+        legacy.common.placements[7].orientation_degrees->z = whole(117);
         const auto opposed = take(skirmish::build_land_start(fixture, legacy, bindings));
+        expect(opposed.content.economy.player(1)->reinforcement_yaw == whole(-52)
+            && opposed.content.economy.player(2)->reinforcement_yaw == whole(117),
+            "LR5-02: reinforcement facing follows each assigned spawn in reverse marker order");
         auto game = take(TacticalSession::create(opposed.start.setup, opposed.content));
         expect(game.submit({{0, 1, 0}, {}, QuitPayload{}}).has_value(), "two-team legacy land start admits Quit");
 
@@ -3379,7 +3412,8 @@ void stock_vehicle_start(const vfs::Vfs& filesystem, const data::Catalog& catalo
         const auto eligible = land_console_company(built.content.land, binding, built.content.economy);
         if (binding.company.id == "Imperial_Armor_Group" || binding.company.id == "Imperial_Anti_Infantry_Brigade"
             || binding.company.id == "Rebel_Heavy_Tank_Brigade")
-            expect(!eligible, "a stock vehicle company with a research prerequisite stays excluded");
+            expect(eligible && !binding.company.production.prerequisites.empty(),
+                "a bound stock vehicle company keeps its purchase prerequisite and is offered by the console");
         if (!eligible) continue;
         if (std::none_of(built.start.units.begin(), built.start.units.end(), [&](const auto& unit) {
             return unit.role == battle::UnitRole::free_unit && unit.state.type_id == binding.type;

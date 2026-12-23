@@ -388,6 +388,31 @@ void bounds_record() {
     const auto other = skirmish::map_bounds_bits(map_with_camera({{7, {-4600.0F, -4600.0F, -5000.0F}},
         {8, {4600.0F, 4600.0F, 5000.0F}}}, 261));
     expect(!other.map_box && !other.camera_box, "GS-10a: only chunk 1/259 is the bounds record");
+
+    // MV-51: the move bounds a space battle's map box carries, from the same record.
+    constexpr std::int64_t unit = std::int64_t{1} << 24;
+    const auto fixed = [](const std::int64_t value) { return eawr::sim::math::Fixed::from_raw(value * unit); };
+    const auto move_bounds = [](const skirmish::MapBoundsBits& bounds) {
+        skirmish::StartInputs inputs;
+        inputs.map_bounds = bounds;
+        return skirmish::map_box(inputs).move_bounds;
+    };
+    using Bounds = eawr::sim::tactical::MoveBounds;
+    const auto maw = skirmish::map_bounds_bits(map_with_camera({{4, {-5000.0F, -5000.0F, -5000.0F}},
+        {5, {5000.0F, 5000.0F, 5000.0F}}, {7, {-3500.0F, -4200.5F, -5000.0F}}, {8, {2800.0F, 4100.0F, 5000.0F}}}, 259));
+    expect(move_bounds(maw) == Bounds{fixed(-3500), eawr::sim::math::Fixed::from_raw(-(4200 * unit + unit / 2)), fixed(2800), fixed(4100)},
+        "MV-51: a map's own camera box is its move bounds, negative corners exact");
+    expect(move_bounds(zeros) == Bounds{fixed(-4600), fixed(-4600), fixed(4600), fixed(4600)},
+        "MV-51: without a camera box the map box less 400 on each side");
+    const auto wide = skirmish::map_bounds_bits(map_with_camera({{4, {-8000.0F, -6000.0F, -5000.0F}},
+        {5, {8000.0F, 6000.0F, 5000.0F}}}, 259));
+    expect(move_bounds(wide) == Bounds{fixed(-7600), fixed(-5600), fixed(7600), fixed(5600)},
+        "MV-51: the inset applies to the map's own map box");
+    expect(move_bounds(other) == Bounds{fixed(-4600), fixed(-4600), fixed(4600), fixed(4600)},
+        "MV-51: a map without a bounds record has the cube of 5000 less 400");
+    expect(skirmish::camera_box_bits(yavin) && !skirmish::camera_box_bits(yavin)->inset
+            && skirmish::camera_box_bits(zeros) && skirmish::camera_box_bits(zeros)->inset && !skirmish::camera_box_bits(other),
+        "GS-10a, MV-51: the camera box rule the AI regions and the move bounds share");
 }
 
 } // namespace

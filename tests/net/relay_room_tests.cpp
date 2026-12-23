@@ -610,24 +610,59 @@ void lock_and_battle() {
     // Host loss after Start does not end the room.
     w.rooms->disconnect(h.conn, w.now);
     expect(w.rooms->rooms() == 1 && w.roster(back).slots[0].first == 3, "The host is held like any seat");
-    // A held seat expires into left; its capability stops working.
+    // #11147: while a member is attached a held seat does not expire: its player takes it back long after the hold.
     w.rooms->disconnect(back, w.now);
     w.tick(61s);
-    expect(w.roster(second).slots[1].first == 4 && w.roster(second).slots[1].second == "peer-1", "A seat nobody repairs is marked left");
-    expect(std::find(w.sink.revoked.begin(), w.sink.revoked.end(), old_user) != w.sink.revoked.end(),
-        "The credential a reattach left valid is revoked when the seat ends");
+    w.tick(600s);
+    expect(w.roster(second).slots[1].first == 3 && w.roster(second).slots[0].first == 3, "Lost seats stay held while a member is attached");
     auto late = w.add(g1.prefix);
     w.send(late, g1.prefix, attach_request(Kind::room_reattach, h.room, g1.attached.capability, "peer-1"));
-    expect(w.failure_of(late) == room_capability, "A left seat cannot be reattached");
-    // Everyone gone: the started room is released.
+    w.settle_all();
+    expect(w.sink.take(late, Kind::room_attached) && w.roster(second).slots[1].first == 2, "A held seat is taken back after the hold");
+    // Nobody attached: a seat whose hold has passed ends at once, a fresh one waits its hold, then the room ends.
+    w.rooms->disconnect(late, w.now);
     w.send(second, g2.prefix, message(Kind::room_leave));
     w.tick(1ms);
-    expect(w.rooms->rooms() == 0 && w.rooms->members() == 0, "A started room with nobody attached or held ends");
+    expect(w.rooms->rooms() == 1, "A room nobody is attached to waits for a freshly lost seat");
+    auto gone = w.add(g2.prefix);
+    w.send(gone, g2.prefix, attach_request(Kind::room_reattach, h.room, g2.attached.capability, "peer-2"));
+    expect(w.failure_of(gone) == room_capability, "A left seat cannot be reattached");
+    w.tick(61s);
+    expect(w.rooms->rooms() == 0 && w.rooms->members() == 0, "A started room with nobody attached ends after the hold");
+    expect(std::find(w.sink.revoked.begin(), w.sink.revoked.end(), old_user) != w.sink.revoked.end(),
+        "The credential a reattach left valid is revoked when the seat ends");
+}
+
+// #11147: the host's Kick of a started room denies the identity for good and leaves the seat free of it, whether the player is
+// held, attached or has left; only the host may.
+void kick_after_start() {
+    World w; auto& h = w.host(4);
+    auto g1 = w.member(h, "Guest1", "peer-1"), g2 = w.member(h, "Guest2", "peer-2"), g3 = w.member(h, "Guest3", "peer-3");
+    w.send(h.conn, h.prefix, message(Kind::room_lock));
+    expect(w.sink.take(h.conn, Kind::room_ack).has_value(), "the room is started");
+    w.send(g2.conn, g2.prefix, slot_request(Kind::room_kick, 3));
+    expect(w.failure_of(g2.conn) == room_capability, "A guest cannot kick in battle");
+    expect(w.roster(h.conn).slots[3].first == 2, "The forged kick removed nobody");
+    w.rooms->disconnect(g1.conn, w.now);
+    w.send(h.conn, h.prefix, slot_request(Kind::room_kick, 1));
+    expect(w.sink.take(h.conn, Kind::room_ack) && w.roster(h.conn).slots[1].first == 4, "A held seat that is kicked is left");
+    const auto back = w.add(g1.prefix);
+    w.send(back, g1.prefix, attach_request(Kind::room_reattach, h.room, g1.attached.capability, "peer-1"));
+    expect(w.failure_of(back) == room_denied, "The kicked identity is refused when it comes back");
+    w.send(h.conn, h.prefix, slot_request(Kind::room_kick, 3));
+    expect(w.sink.take(h.conn, Kind::room_ack) && closed_reason(w.sink.closed.at(g3.conn)) == room_denied,
+        "An attached player is closed with the removal reason");
+    w.send(h.conn, h.prefix, slot_request(Kind::room_kick, 1));
+    expect(w.sink.take(h.conn, Kind::room_ack) && w.roster(h.conn).slots[1].first == 4, "A second kick of a left seat changes nothing");
+    const auto again = w.add(g1.prefix);
+    w.send(again, g1.prefix, attach_request(Kind::room_reattach, h.room, g1.attached.capability, "peer-1"));
+    expect(w.failure_of(again) == room_denied, "...and the identity stays out");
 }
 
 // Hot join PR E: a started room outlives its host being away for longer than one lease window, because any attached member's renewal
-// extends the room's lease; the host's seat is held for the hold and then ends, and the typed reason of a reattach after that is
-// the one a returning player is told "the room no longer holds your seat" for (1773).
+// extends the room's lease. The host's seat stays held past the hold while a member is attached (#11147). Once nobody is attached
+// and the hold has passed the seat ends, and a reattach is refused with the typed reason a returning player is told "the room no
+// longer holds your seat" for (1773).
 void room_outlives_an_away_host() {
     RoomOptions options; options.session_lifetime = 10s; options.max_session_lifetime = 120s; options.renewal_window = 5s;
     options.renew_cooldown = 1s; options.hold_timeout = 40s;
@@ -650,14 +685,18 @@ void room_outlives_an_away_host() {
     w.send(back, h.prefix, attach_request(Kind::room_reattach, h.room, h.opened.capability, "host-id"));
     w.settle_all();
     expect(w.sink.take(back, Kind::room_attached).has_value() && w.roster(a.conn).slots[0].first == 2, "a host that returns inside the hold takes its seat back");
-    // Away again, and this time past the hold: the seat ends, the room goes on, and the late reattach is refused with 1773.
+    // Away again, and this time past the hold: the seat stays held, because the guests are still there.
     w.rooms->disconnect(back, w.now);
     for (int round = 0; round < 10; ++round) { // the guests keep renewing in turn; a renewal ahead of the window is a harmless no-op
         w.tick(5s);
         w.rooms->renew(round % 2 ? a.conn : b.conn, w.now); w.settle();
         w.sink.take(a.conn, Kind::renew_refused); w.sink.take(b.conn, Kind::renew_refused);
     }
-    expect(w.rooms->rooms() == 1 && w.roster(b.conn).slots[0].first == 4, "after the hold the host's seat is left and the room goes on");
+    expect(w.rooms->rooms() == 1 && w.roster(b.conn).slots[0].first == 3, "past the hold the host's seat is still held for it");
+    // The guests lose the service too: the host's long-passed hold ends with that, their fresh ones keep the room a while.
+    w.rooms->disconnect(a.conn, w.now);
+    w.rooms->disconnect(b.conn, w.now);
+    w.tick(1s);
     auto late = w.add(h.prefix);
     w.send(late, h.prefix, attach_request(Kind::room_reattach, h.room, h.opened.capability, "host-id"));
     expect(w.failure_of(late) == room_capability, "a reattach after the hold is refused with the capability reason the returner reads as 'seat no longer held'");
@@ -1067,10 +1106,14 @@ void credential_revocation() {
         expect(revoked == issued, "A kick revokes the attach credential and every renewal credential");
     }
     {
-        // A held seat that times out into left, and a reattach, revoke what the seat held.
+        // A held seat keeps its credentials while a member is attached; once it times out into left they are revoked.
         World w(options); auto& h = w.host(3); auto a = w.member(h, "Guest1", "peer-1");
         w.send(h.conn, h.prefix, message(Kind::room_lock));
         w.rooms->disconnect(a.conn, w.now);
+        w.tick(6s);
+        expect(std::find(w.sink.revoked.begin(), w.sink.revoked.end(), a.attached.turn.username) == w.sink.revoked.end(),
+            "A held seat keeps its credentials while the host is attached");
+        w.rooms->disconnect(h.conn, w.now);
         w.tick(6s);
         expect(std::find(w.sink.revoked.begin(), w.sink.revoked.end(), a.attached.turn.username) != w.sink.revoked.end(),
             "A held seat that times out into left revokes its credentials");
@@ -1532,7 +1575,7 @@ int main(int argc, char** argv) {
         expect(argc == 2, "Artifact directory argument");
         run("formation_and_routing", formation_and_routing); run("admission_races", admission_races);
         run("reservation_expiry", reservation_expiry); run("moderation_and_refill", moderation_and_refill);
-        run("roster_lock", roster_lock_compares_membership); run("lock_and_battle", lock_and_battle); run("room_outlives_an_away_host", room_outlives_an_away_host); run("refused_guest_leave", refused_guest_leave_keeps_listing_valid); run("join_into_freed_seat", join_into_freed_seat_keeps_listing_valid); run("pre_start_rules", pre_start_rules);
+        run("roster_lock", roster_lock_compares_membership); run("lock_and_battle", lock_and_battle); run("kick_after_start", kick_after_start); run("room_outlives_an_away_host", room_outlives_an_away_host); run("refused_guest_leave", refused_guest_leave_keeps_listing_valid); run("join_into_freed_seat", join_into_freed_seat_keeps_listing_valid); run("pre_start_rules", pre_start_rules);
         run("turn_credentials", turn_credentials_contracts); run("lease", lease_contracts); run("budgets", budget_contracts);
         run("max_rooms", bounds_at_max_rooms);
         run("benign_races", benign_races_keep_connections); run("denylist_bound", denylist_bound);

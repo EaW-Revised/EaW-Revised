@@ -377,6 +377,21 @@ public:
     [[nodiscard]] const std::vector<MeshIncidentResult>& mesh_results() const noexcept { return mesh_results_; }
     [[nodiscard]] bool mesh_running() const noexcept { return mesh_ && mesh_->running(); }
     [[nodiscard]] std::uint64_t mesh_incident_id() const noexcept { return mesh_ ? mesh_->incident() : 0; }
+    // The disconnect dialog (#11147): what the running incident still waits for, at the last pump's time, and the players'
+    // choice to play on without seats (MeshIncident::release). Without a mesh both do nothing.
+    [[nodiscard]] std::optional<MeshWaitStatus> mesh_wait_status() const {
+        if (!mesh_ || !last_now_) return std::nullopt;
+        return mesh_->wait_status(std::chrono::milliseconds(static_cast<std::int64_t>(*last_now_)));
+    }
+    void release_mesh_seats(const MeshSeats seats) { if (mesh_) mesh_->release(seats); }
+    // The host's Kick of a seated player (MeshIncident::eject / can_eject / ejected).
+    void eject_mesh_seats(const MeshSeats seats) { if (mesh_) mesh_->eject(seats); }
+    [[nodiscard]] bool mesh_can_eject(const PeerIndex peer) const { return mesh_ && mesh_->can_eject(peer); }
+    [[nodiscard]] MeshSeats mesh_ejected() const { return mesh_ ? mesh_->ejected() : MeshSeats{}; }
+    // Whether the room mesh gives a missing seat up after a time (MeshIncidentOptions::drop_after).
+    [[nodiscard]] bool mesh_gives_seats_up() const noexcept { return mesh_ && options_.mesh && options_.mesh->drop_after.has_value(); }
+    // The pump time the latest frame of `peer` was read; 0 before the first one. Diagnostics only.
+    [[nodiscard]] std::uint64_t last_heard_ms(const PeerIndex peer) const noexcept { return peer < heard_ms_.size() ? heard_ms_[peer] : 0; }
     // Adaptive timing proposals pause while the host is gone or a pair-loss incident is running. Changes already agreed for
     // future ticks still apply; a returning host resumes the policy (EAWR-NET-1786 is the notice code).
     [[nodiscard]] bool timing_frozen() const noexcept;
@@ -443,6 +458,7 @@ private:
         SessionOptions options, SessionMonitor* monitor);
     std::shared_ptr<lockstep_detail::BusyNotifier> busy_;
     std::vector<std::uint64_t> busy_heard_; // per peer: the pump time its latest busy notice was read
+    std::vector<std::uint64_t> heard_ms_;   // per peer: the pump time its latest frame of any kind was read
     [[nodiscard]] core::Result<void> receive(Received received);
     [[nodiscard]] core::Result<void> seal();
     [[nodiscard]] core::Result<void> receive_timing(const Received& received);
